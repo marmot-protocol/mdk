@@ -484,6 +484,19 @@ struct StoredKeySecurity {
     key_security_byte: u8,
 }
 
+/// Whether `dir` holds the key-security marker and nothing else. An empty
+/// directory does not count: it keeps its old meaning of an unfinished label.
+fn holds_only_key_security(dir: &Path) -> AccountHomeResult<bool> {
+    let mut found_marker = false;
+    for entry in fs::read_dir(dir)? {
+        if entry?.file_name() != ACCOUNT_KEY_SECURITY_FILE {
+            return Ok(false);
+        }
+        found_marker = true;
+    }
+    Ok(found_marker)
+}
+
 fn external_database_credential(account: &AccountSummary) -> AccountSummary {
     synthetic_credential(account, EXTERNAL_DATABASE_CREDENTIAL_PREFIX)
 }
@@ -869,7 +882,7 @@ impl AccountHome {
                 return Err(AccountHomeError::AccountIdMismatch);
             }
         } else if let Err(err) = self.secret_store.write_secret(&account, &keys) {
-            let _ = fs::remove_dir_all(self.account_dir(&account.label));
+            self.remove_failed_import_dir(&account.label);
             self.invalidate_accounts_cache();
             return Err(err);
         }
@@ -877,12 +890,34 @@ impl AccountHome {
             if !reused_account_id_credential {
                 let _ = self.secret_store.remove_secret(&account);
             }
-            let _ = fs::remove_dir_all(self.account_dir(&account.label));
+            self.remove_failed_import_dir(&account.label);
             self.invalidate_accounts_cache();
             return Err(err);
         }
 
         Ok(NostrAccountImport { account })
+    }
+
+    /// Clean up what a failed import wrote under `label`, but keep
+    /// `key-security.json`: it records the key, not the account, and a retry
+    /// must still read 0x00 for a key the user already revealed.
+    fn remove_failed_import_dir(&self, label: &str) {
+        let Ok(entries) = fs::read_dir(self.account_dir(label)) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if entry.file_name() == ACCOUNT_KEY_SECURITY_FILE {
+                continue;
+            }
+            let path = entry.path();
+            let _ = if path.is_dir() {
+                fs::remove_dir_all(&path)
+            } else {
+                fs::remove_file(&path)
+            };
+        }
+        // Non-recursive: this only succeeds when nothing, marker included, is left.
+        let _ = fs::remove_dir(self.account_dir(label));
     }
 
     /// Create the durable setup journal for a newly-created account.
@@ -1225,11 +1260,63 @@ impl AccountHome {
         &self,
         account_ref: &str,
     ) -> AccountHomeResult<()> {
+        // One lock scope from the snapshot to the restore: a reveal that lands
+        // in between would be written into the directory that is about to move.
+        let _guard = self
+            .mutation_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.reconcile_pending_credential_cleanups_best_effort_locked();
         let account = self.account(account_ref)?;
         let preserve = self
             .secret_store
             .has_secret_for_account_id(&account.account_id_hex)?;
-        self.remove_account_inner(account_ref, Some(&account), preserve)
+        self.remove_account_keeping_key_security_locked(account, preserve)
+    }
+
+    /// Remove `account` like [`Self::remove_account_locked`], but keep a revealed
+    /// key (0x00) revealed. It is for removals that undo a setup and are
+    /// followed by an import of the same key: the whole account directory
+    /// moves away, `key-security.json` with it, and 0x00 never goes back to the
+    /// unknown default. An explicit removal still forgets it.
+    ///
+    /// A marker that cannot be read counts as revealed, so a damaged file neither
+    /// blocks the removal nor lowers the key's status. The removal can commit
+    /// and still report an error afterwards (the credential cleanup), so the
+    /// marker is restored before that error is returned. The restore goes to the
+    /// public-key label the reimport uses, unless a different record already
+    /// sits there.
+    fn remove_account_keeping_key_security_locked(
+        &self,
+        account: AccountSummary,
+        preserve_account_id_credential: bool,
+    ) -> AccountHomeResult<()> {
+        let was_weak = self
+            .key_security_byte(&account.label)
+            .map_or(true, |byte| byte == 0x00);
+        let removed = self.remove_account_locked(account.clone(), preserve_account_id_credential);
+        // A record that cannot be checked counts as occupied: skip the restore
+        // instead of writing into a directory that may belong to another account.
+        let reimport_slot_free = account.label == account.account_id_hex
+            || path_present(&self.account_record_path(&account.account_id_hex))
+                .is_ok_and(|present| !present);
+        let restored = if was_weak && reimport_slot_free {
+            let written = write_private_json(
+                self.account_dir(&account.account_id_hex)
+                    .join(ACCOUNT_KEY_SECURITY_FILE),
+                &StoredKeySecurity {
+                    key_security_byte: 0x00,
+                },
+            );
+            // The restore created a directory after the removal invalidated the
+            // account cache.
+            self.invalidate_accounts_cache();
+            written
+        } else {
+            Ok(())
+        };
+        removed?;
+        restored
     }
 
     pub fn add_public_account(&self, public_key: &str) -> AccountHomeResult<AccountSummary> {
@@ -2064,8 +2151,18 @@ impl AccountHome {
 
         self.reconcile_pending_credential_cleanups_best_effort_locked();
         before_remove()?;
-        self.remove_account_locked(account, setup.reused_account_id_credential)
-            .map_err(E::from)
+        // A cancelled generated identity is treated as discarded, so its marker
+        // goes with it; importing the same nsec later starts from the unknown
+        // default, as before. An import is retried, so its marker stays.
+        if setup.kind == AccountSetupKind::GeneratedIdentity {
+            self.remove_account_locked(account, setup.reused_account_id_credential)
+        } else {
+            self.remove_account_keeping_key_security_locked(
+                account,
+                setup.reused_account_id_credential,
+            )
+        }
+        .map_err(E::from)
     }
 
     /// Roll back an unpublished import, keeping any signing credential
@@ -2556,6 +2653,10 @@ impl AccountHome {
                     inventory.incomplete_labels.insert(dir_label);
                 }
                 inventory.accounts.push(account);
+            } else if holds_only_key_security(&entry.path())? {
+                // The reset and a failed import leave `key-security.json` behind
+                // on purpose. A directory with nothing else is no unfinished
+                // setup, and must not shield a label's credential from cleanup.
             } else {
                 inventory.incomplete_labels.insert(dir_label.clone());
                 if validate_existing_account_label(&dir_label).is_ok()
@@ -2773,6 +2874,12 @@ impl AccountHome {
     /// Mark `account_ref`'s key as handled insecurely (NIP-49 KEY_SECURITY_BYTE
     /// 0x00). Idempotent and monotonic: once 0x00 it stays 0x00 across restarts.
     pub fn mark_key_handled_insecurely(&self, account_ref: &str) -> AccountHomeResult<()> {
+        // Serialize with the setup reset, which snapshots this marker and moves
+        // the directory it lives in.
+        let _guard = self
+            .mutation_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let account = self.account(account_ref)?;
         let path = self
             .account_dir(&account.label)
