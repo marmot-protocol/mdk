@@ -1322,26 +1322,19 @@ fn authorize_proposal(
                 ));
             }
         }
-        Proposal::Add(add) => {
+        Proposal::Add(add)
             if add
                 .key_package()
                 .extensions()
                 .app_data_dictionary()
                 .is_some_and(|d| d.dictionary().contains(&GROUP_REINIT_COMPONENT_ID))
-                || leaf_has_reinit_proof(add.key_package().leaf_node())
-            {
-                return Err(StandaloneProposalRejection::invalid(
-                    "add_carries_reinit_component",
-                ));
-            }
-            if !sender_is_admin && commit != Some(crate::commit_class::CommitClass::SameAccount) {
-                return Err(StandaloneProposalRejection::authorization(
-                    "membership_proposal_sender_not_admin",
-                ));
-            }
-            validate_membership_proposal(mls_group, proposal)?;
+                || leaf_has_reinit_proof(add.key_package().leaf_node()) =>
+        {
+            return Err(StandaloneProposalRejection::invalid(
+                "add_carries_reinit_component",
+            ));
         }
-        Proposal::Remove(_) => {
+        Proposal::Add(_) | Proposal::Remove(_) => {
             // account-devices-v1.md, "Authorization": in a same-account
             // Commit every proposal is the committer's own by-value Add or
             // Remove of its account's leaves, which needs no admin. Such
@@ -2279,29 +2272,13 @@ fn validate_account_devices_transition(
     Ok(())
 }
 
-fn lifecycle_from_extensions(
-    extensions: &Extensions<GroupContext>,
-) -> Result<Option<GroupLifecycleV1>, EngineError> {
-    let Some(bytes) = extensions
-        .app_data_dictionary()
-        .and_then(|dictionary| dictionary.dictionary().get(&GROUP_LIFECYCLE_COMPONENT_ID))
-    else {
-        return Ok(None);
-    };
-    decode_group_lifecycle_v1(bytes).map(Some).map_err(|error| {
-        EngineError::Serialize(format!("invalid group lifecycle component: {error}"))
-    })
-}
-
 pub(crate) fn staged_commit_disbands(
     group: &MlsGroup,
     staged: &StagedCommit,
 ) -> Result<bool, EngineError> {
-    Ok(
-        lifecycle_from_extensions(group.extensions())? == Some(GroupLifecycleV1::Active)
-            && lifecycle_from_extensions(staged.group_context().extensions())?
-                == Some(GroupLifecycleV1::Disbanded),
-    )
+    Ok(lifecycle_of_group(group)? == Some(GroupLifecycleV1::Active)
+        && lifecycle_of_group_extensions(staged.group_context().extensions())?
+            == Some(GroupLifecycleV1::Disbanded))
 }
 
 /// Enforce lifecycle-v1 transition and terminal Commit shape at the shared
@@ -2313,8 +2290,8 @@ fn validate_group_lifecycle_transition_inner(
     committer_index: LeafNodeIndex,
     prevalidated_leaves: Option<&[LeafNode]>,
 ) -> Result<(), EngineError> {
-    let before = lifecycle_from_extensions(group.extensions())?;
-    let after = lifecycle_from_extensions(staged.group_context().extensions())?;
+    let before = lifecycle_of_group(group)?;
+    let after = lifecycle_of_group_extensions(staged.group_context().extensions())?;
     let before_required =
         required_app_components_of_group(group)?.contains(GROUP_LIFECYCLE_COMPONENT_ID);
     let after_required = optional_required_app_components_of_extensions(
@@ -3558,37 +3535,57 @@ mod tests {
     use openmls::extensions::RequiredCapabilitiesExtension;
     use openmls_traits::OpenMlsProvider;
 
-    fn current_profile_extensions(
-        required_components: impl IntoIterator<Item = AppComponentId>,
-        include_admin_state: bool,
-        include_leaf_only_proof_state: bool,
-        required_extensions: &[ExtensionType],
-        required_proposals: &[ProposalType],
-    ) -> Extensions<GroupContext> {
-        let required_components = required_components.into_iter().collect();
-        let mut dictionary = AppDataDictionary::new();
-        dictionary.insert(
-            APP_COMPONENTS_COMPONENT_ID,
-            encode_components_list(&required_components),
-        );
-        if include_admin_state {
+    const MANDATORY: [AppComponentId; 2] = [
+        GROUP_ADMIN_POLICY_COMPONENT_ID,
+        ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
+    ];
+
+    struct CurrentContext<'a> {
+        components: &'a [AppComponentId],
+        admin_state: bool,
+        proof_state: bool,
+        extensions: &'a [ExtensionType],
+        proposals: &'a [ProposalType],
+    }
+
+    const CURRENT: CurrentContext<'static> = CurrentContext {
+        components: &MANDATORY,
+        admin_state: true,
+        proof_state: false,
+        extensions: &[ExtensionType::AppDataDictionary],
+        proposals: &[ProposalType::AppDataUpdate],
+    };
+
+    impl CurrentContext<'_> {
+        fn extensions(&self, extra: Option<&AppComponentData>) -> Extensions<GroupContext> {
+            let required_components = self.components.iter().copied().collect();
+            let mut dictionary = AppDataDictionary::new();
             dictionary.insert(
-                GROUP_ADMIN_POLICY_COMPONENT_ID,
-                encode_admin_policy(&[[1; 32]]).unwrap(),
+                APP_COMPONENTS_COMPONENT_ID,
+                encode_components_list(&required_components),
             );
+            if self.admin_state {
+                dictionary.insert(
+                    GROUP_ADMIN_POLICY_COMPONENT_ID,
+                    encode_admin_policy(&[[1; 32]]).unwrap(),
+                );
+            }
+            if self.proof_state {
+                dictionary.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, vec![0; 104]);
+            }
+            if let Some(component) = extra {
+                dictionary.insert(component.component_id, component.data.clone());
+            }
+            Extensions::from_vec(vec![
+                Extension::RequiredCapabilities(RequiredCapabilitiesExtension::new(
+                    self.extensions,
+                    self.proposals,
+                    &[],
+                )),
+                Extension::AppDataDictionary(AppDataDictionaryExtension::new(dictionary)),
+            ])
+            .unwrap()
         }
-        if include_leaf_only_proof_state {
-            dictionary.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, vec![0; 104]);
-        }
-        Extensions::from_vec(vec![
-            Extension::RequiredCapabilities(RequiredCapabilitiesExtension::new(
-                required_extensions,
-                required_proposals,
-                &[],
-            )),
-            Extension::AppDataDictionary(AppDataDictionaryExtension::new(dictionary)),
-        ])
-        .unwrap()
     }
 
     /// `group_tree_leaves` borrows exactly the leaves, at exactly the leaf
@@ -3670,7 +3667,7 @@ mod tests {
     /// passes the engine's own `validate_app_component_update`. Regression for
     /// mdk#174: the engine wrote zero bytes for a required blossom-image
     /// at creation, which its own `validate_group_image` rejects.
-    fn assert_creation_state_self_validates(required: AppComponentSet) {
+    fn creation_dictionary(required: &AppComponentSet) -> AppDataDictionaryExtension {
         let initial = InitialComponentState {
             name: "name".to_string(),
             description: "desc".to_string(),
@@ -3678,11 +3675,16 @@ mod tests {
             app_components: Vec::new(),
             optional_app_components: Vec::new(),
         };
-        let ext = app_data_dictionary_extension_for_group(&required, &initial)
+        let ext = app_data_dictionary_extension_for_group(required, &initial)
             .expect("creation dictionary should build");
         let Extension::AppDataDictionary(ext) = ext else {
             panic!("expected an AppDataDictionary extension");
         };
+        ext
+    }
+
+    fn assert_creation_state_self_validates(required: AppComponentSet) {
+        let ext = creation_dictionary(&required);
         let actual_ids: BTreeSet<_> = ext.dictionary().entries().map(|entry| entry.id()).collect();
         let expected_ids = required
             .ids
@@ -3722,21 +3724,18 @@ mod tests {
 
     #[test]
     fn group_creation_blossom_image_state_self_validates() {
-        let mut ids = BTreeSet::new();
-        ids.insert(GROUP_BLOSSOM_IMAGE_COMPONENT_ID);
-        assert_creation_state_self_validates(AppComponentSet::from(ids));
+        assert_creation_state_self_validates(AppComponentSet::new([
+            GROUP_BLOSSOM_IMAGE_COMPONENT_ID,
+        ]));
     }
 
     #[test]
     fn group_creation_full_required_set_self_validates() {
-        let ids: BTreeSet<AppComponentId> = [
+        assert_creation_state_self_validates(AppComponentSet::new([
             GROUP_PROFILE_COMPONENT_ID,
             GROUP_BLOSSOM_IMAGE_COMPONENT_ID,
             GROUP_ADMIN_POLICY_COMPONENT_ID,
-        ]
-        .into_iter()
-        .collect();
-        assert_creation_state_self_validates(AppComponentSet::from(ids));
+        ]));
     }
 
     #[test]
@@ -3776,19 +3775,7 @@ mod tests {
     #[test]
     fn group_creation_dictionary_does_not_enable_safe_aad_framing() {
         let required = AppComponentSet::from(default_group_components());
-        let initial = InitialComponentState {
-            name: "name".to_string(),
-            description: "desc".to_string(),
-            admins: vec![[7u8; 32]],
-            app_components: Vec::new(),
-            optional_app_components: Vec::new(),
-        };
-
-        let ext = app_data_dictionary_extension_for_group(&required, &initial)
-            .expect("creation dictionary should build");
-        let Extension::AppDataDictionary(ext) = ext else {
-            panic!("expected an AppDataDictionary extension");
-        };
+        let ext = creation_dictionary(&required);
 
         assert!(
             ext.dictionary().get(&SAFE_AAD_COMPONENT_ID).is_none(),
@@ -3809,6 +3796,46 @@ mod tests {
             Err(EngineError::Other(reason)) if reason == "safe_aad group-component state is not supported yet"));
     }
 
+    fn assert_opaque_group_entry(component: &AppComponentData, expected_id: AppComponentId) {
+        let id = component.component_id;
+        validate_app_component_update(component).expect("opaque update");
+        validate_standalone_app_data_update(&AppDataUpdateProposal::update(
+            id,
+            component.data.clone(),
+        ))
+        .expect("opaque standalone update");
+        validate_current_profile_group_context(&CURRENT.extensions(Some(component)), "optional")
+            .expect("an unrequired GroupContext entry is unknown data");
+        let required = CurrentContext {
+            components: &[MANDATORY[0], MANDATORY[1], id],
+            ..CURRENT
+        };
+        let error = validate_current_profile_group_context(
+            &required.extensions(Some(component)),
+            "required",
+        )
+        .expect_err("unknown required component fails closed");
+        assert!(
+            error.to_string().contains(&format!(
+                "unsupported required component {expected_id:#06x}"
+            )),
+            "{error}"
+        );
+    }
+
+    fn assert_leaf_only(component: &AppComponentData, expected_id: AppComponentId) {
+        for result in [
+            validate_initial_app_component(component),
+            refuse_local_group_context_entry(component.component_id),
+        ] {
+            assert!(
+                matches!(result, Err(EngineError::Other(reason)) if reason == format!(
+                    "app component {expected_id:#06x} lives only in LeafNodes and cannot be set in GroupContext"
+                ))
+            );
+        }
+    }
+
     #[test]
     fn withdrawn_join_authorization_id_validates_like_an_unassigned_id() {
         // The registry withdrew 0x800a (marmot#427). Every validator that once
@@ -3822,52 +3849,7 @@ mod tests {
                 data: vec![0; 104],
             };
             validate_initial_app_component(&component).expect("opaque initial data");
-            validate_app_component_update(&component).expect("opaque update");
-            validate_standalone_app_data_update(&AppDataUpdateProposal::update(
-                component_id,
-                component.data.clone(),
-            ))
-            .expect("opaque standalone update");
-
-            let mandatory = [
-                GROUP_ADMIN_POLICY_COMPONENT_ID,
-                ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
-            ];
-            let with_data = |required: &[AppComponentId]| {
-                let extensions = current_profile_extensions(
-                    required.iter().copied(),
-                    true,
-                    false,
-                    &[ExtensionType::AppDataDictionary],
-                    &[ProposalType::AppDataUpdate],
-                );
-                let mut dictionary = extensions
-                    .app_data_dictionary()
-                    .unwrap()
-                    .dictionary()
-                    .clone();
-                dictionary.insert(component_id, component.data.clone());
-                Extensions::from_vec(vec![
-                    Extension::RequiredCapabilities(
-                        extensions.required_capabilities().unwrap().clone(),
-                    ),
-                    Extension::AppDataDictionary(AppDataDictionaryExtension::new(dictionary)),
-                ])
-                .unwrap()
-            };
-            validate_current_profile_group_context(&with_data(&mandatory), "optional")
-                .expect("unknown optional state is preserved");
-            let error = validate_current_profile_group_context(
-                &with_data(&[mandatory[0], mandatory[1], component_id]),
-                "required",
-            )
-            .expect_err("unknown required component fails closed");
-            assert!(
-                error.to_string().contains(&format!(
-                    "unsupported required component {component_id:#06x}"
-                )),
-                "{error}"
-            );
+            assert_opaque_group_entry(&component, component_id);
         }
     }
 
@@ -3880,62 +3862,8 @@ mod tests {
             component_id: DEVICE_TAG_COMPONENT_ID,
             data: vec![0x77; 128],
         };
-        validate_app_component_update(&component).expect("received entry is unknown data");
-        validate_standalone_app_data_update(&AppDataUpdateProposal::update(
-            DEVICE_TAG_COMPONENT_ID,
-            component.data.clone(),
-        ))
-        .expect("received standalone update is unknown data");
-
-        let mandatory = [
-            GROUP_ADMIN_POLICY_COMPONENT_ID,
-            ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
-        ];
-        let with_entry = |required: &[AppComponentId]| {
-            let extensions = current_profile_extensions(
-                required.iter().copied(),
-                true,
-                false,
-                &[ExtensionType::AppDataDictionary],
-                &[ProposalType::AppDataUpdate],
-            );
-            let mut dictionary = extensions
-                .app_data_dictionary()
-                .unwrap()
-                .dictionary()
-                .clone();
-            dictionary.insert(DEVICE_TAG_COMPONENT_ID, component.data.clone());
-            Extensions::from_vec(vec![
-                Extension::RequiredCapabilities(
-                    extensions.required_capabilities().unwrap().clone(),
-                ),
-                Extension::AppDataDictionary(AppDataDictionaryExtension::new(dictionary)),
-            ])
-            .unwrap()
-        };
-        validate_current_profile_group_context(&with_entry(&mandatory), "optional")
-            .expect("an unrequired GroupContext entry is unknown data");
-        let error = validate_current_profile_group_context(
-            &with_entry(&[mandatory[0], mandatory[1], DEVICE_TAG_COMPONENT_ID]),
-            "required",
-        )
-        .expect_err("no group may require the device tag");
-        assert!(
-            error
-                .to_string()
-                .contains("unsupported required component 0x800f"),
-            "{error}"
-        );
-
-        for result in [
-            validate_initial_app_component(&component),
-            refuse_local_group_context_entry(DEVICE_TAG_COMPONENT_ID),
-        ] {
-            assert!(
-                matches!(result, Err(EngineError::Other(reason)) if reason ==
-                "app component 0x800f lives only in LeafNodes and cannot be set in GroupContext")
-            );
-        }
+        assert_opaque_group_entry(&component, 0x800f);
+        assert_leaf_only(&component, 0x800f);
         refuse_local_group_context_entry(DEVICE_ROSTER_COMPONENT_ID)
             .expect("only never-required LeafNode ids are refused");
     }
@@ -3946,61 +3874,16 @@ mod tests {
             component_id: LEAF_INSTANCE_COMPONENT_ID,
             data: vec![0xaa; 32],
         };
-        validate_app_component_update(&component).expect("received entry is unknown data");
-        validate_standalone_app_data_update(&AppDataUpdateProposal::update(
-            LEAF_INSTANCE_COMPONENT_ID,
-            component.data.clone(),
-        ))
-        .expect("received standalone update is unknown data");
-
-        let mandatory = [
-            GROUP_ADMIN_POLICY_COMPONENT_ID,
-            ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
-        ];
-        let with_entry = |required: &[AppComponentId]| {
-            let extensions = current_profile_extensions(
-                required.iter().copied(),
-                true,
-                false,
-                &[ExtensionType::AppDataDictionary],
-                &[ProposalType::AppDataUpdate],
-            );
-            let mut dictionary = extensions
-                .app_data_dictionary()
-                .unwrap()
-                .dictionary()
-                .clone();
-            dictionary.insert(LEAF_INSTANCE_COMPONENT_ID, component.data.clone());
-            Extensions::from_vec(vec![
-                Extension::RequiredCapabilities(
-                    extensions.required_capabilities().unwrap().clone(),
-                ),
-                Extension::AppDataDictionary(AppDataDictionaryExtension::new(dictionary)),
-            ])
-            .unwrap()
-        };
-        validate_current_profile_group_context(&with_entry(&mandatory), "optional")
-            .expect("an unrequired GroupContext entry is unknown data");
-        let error = validate_current_profile_group_context(
-            &with_entry(&[mandatory[0], mandatory[1], LEAF_INSTANCE_COMPONENT_ID]),
-            "required",
-        )
-        .expect_err("no group may require leaf_instance");
-        assert!(
-            error
-                .to_string()
-                .contains("unsupported required component 0x8013"),
-            "{error}"
-        );
+        assert_opaque_group_entry(&component, 0x8013);
 
         let batch_err = validate_app_data_update_batch_against(
-            AppComponentSet::new(mandatory),
+            AppComponentSet::new(MANDATORY),
             ProtocolProfile::Legacy,
             &[AppDataUpdateProposal::update(
                 APP_COMPONENTS_COMPONENT_ID,
                 encode_components_list(&BTreeSet::from([
-                    mandatory[0],
-                    mandatory[1],
+                    MANDATORY[0],
+                    MANDATORY[1],
                     LEAF_INSTANCE_COMPONENT_ID,
                 ])),
             )],
@@ -4008,15 +3891,7 @@ mod tests {
         .expect_err("legacy batch update also forbids requiring 0x8013");
         assert!(batch_err.to_string().contains("0x8013"), "{batch_err}");
 
-        for result in [
-            validate_initial_app_component(&component),
-            refuse_local_group_context_entry(LEAF_INSTANCE_COMPONENT_ID),
-        ] {
-            assert!(
-                matches!(result, Err(EngineError::Other(reason)) if reason ==
-                "app component 0x8013 lives only in LeafNodes and cannot be set in GroupContext")
-            );
-        }
+        assert_leaf_only(&component, 0x8013);
     }
 
     #[test]
@@ -4164,17 +4039,19 @@ mod tests {
             ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
         ]);
 
-        let neither_proof = [GROUP_ADMIN_POLICY_COMPONENT_ID].into_iter().collect();
-        let neither_err = validate_app_data_update_batch_against_checked(
-            with_both.clone(),
-            ProtocolProfile::Current,
-            [AppDataUpdateProposal::update(
+        let change = |initial, required: BTreeSet<_>| {
+            let update = AppDataUpdateProposal::update(
                 APP_COMPONENTS_COMPONENT_ID,
-                encode_components_list(&neither_proof),
-            )]
-            .iter(),
-        )
-        .expect_err("current-profile groups must require 0x8009 or 0x8011");
+                encode_components_list(&required),
+            );
+            validate_app_data_update_batch_against_checked(
+                initial,
+                ProtocolProfile::Current,
+                [&update],
+            )
+        };
+        let neither_err = change(with_both.clone(), [GROUP_ADMIN_POLICY_COMPONENT_ID].into())
+            .expect_err("current-profile groups must require 0x8009 or 0x8011");
         assert!(matches!(
             neither_err,
             AppDataUpdateBatchError::Invalid(EngineError::InvalidAccountIdentityProof(ref reason))
@@ -4184,43 +4061,14 @@ mod tests {
         let v3_only = [
             GROUP_ADMIN_POLICY_COMPONENT_ID,
             ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
-        ]
-        .into_iter()
-        .collect();
+        ];
         assert!(
-            validate_app_data_update_batch_against_checked(
-                with_both,
-                ProtocolProfile::Current,
-                [AppDataUpdateProposal::update(
-                    APP_COMPONENTS_COMPONENT_ID,
-                    encode_components_list(&v3_only),
-                )]
-                .iter(),
-            )
-            .is_ok(),
+            change(with_both, v3_only.into()).is_ok(),
             "0x8009 may be un-required once 0x8011 is required"
         );
 
-        let v3_initial = AppComponentSet::new([
-            GROUP_ADMIN_POLICY_COMPONENT_ID,
-            ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
-        ]);
-        let v2_only = [
-            GROUP_ADMIN_POLICY_COMPONENT_ID,
-            ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
-        ]
-        .into_iter()
-        .collect();
-        let downgrade_err = validate_app_data_update_batch_against_checked(
-            v3_initial,
-            ProtocolProfile::Current,
-            [AppDataUpdateProposal::update(
-                APP_COMPONENTS_COMPONENT_ID,
-                encode_components_list(&v2_only),
-            )]
-            .iter(),
-        )
-        .expect_err("dropping 0x8011 once required must fail authorization");
+        let downgrade_err = change(AppComponentSet::new(v3_only), MANDATORY.into())
+            .expect_err("dropping 0x8011 once required must fail authorization");
         assert!(matches!(
             downgrade_err,
             AppDataUpdateBatchError::Authorization(
@@ -4287,148 +4135,90 @@ mod tests {
 
     #[test]
     fn current_profile_group_context_requires_the_complete_mandatory_set() {
-        struct Case {
-            label: &'static str,
-            components: Vec<AppComponentId>,
-            admin_state: bool,
-            proof_state: bool,
-            extensions: Vec<ExtensionType>,
-            proposals: Vec<ProposalType>,
-            expected_error: &'static str,
-        }
-        let mandatory = vec![
-            GROUP_ADMIN_POLICY_COMPONENT_ID,
-            ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
-        ];
-        let cases = [
-            Case {
-                label: "missing admin requirement",
-                components: vec![ACCOUNT_IDENTITY_PROOF_COMPONENT_ID],
-                admin_state: true,
-                proof_state: false,
-                extensions: vec![ExtensionType::AppDataDictionary],
-                proposals: vec![ProposalType::AppDataUpdate],
-                expected_error: "0x8003",
+        let reject = |label: &str, context: CurrentContext<'_>, expected: &str| {
+            let error = validate_current_profile_group_context(&context.extensions(None), label)
+                .expect_err(label);
+            assert!(error.to_string().contains(expected), "{label}: {error}");
+        };
+        reject(
+            "missing admin requirement",
+            CurrentContext {
+                components: &[ACCOUNT_IDENTITY_PROOF_COMPONENT_ID],
+                ..CURRENT
             },
-            Case {
-                label: "missing proof requirement",
-                components: vec![GROUP_ADMIN_POLICY_COMPONENT_ID],
-                admin_state: true,
-                proof_state: false,
-                extensions: vec![ExtensionType::AppDataDictionary],
-                proposals: vec![ProposalType::AppDataUpdate],
-                expected_error: "0x8009",
+            "0x8003",
+        );
+        reject(
+            "missing proof requirement",
+            CurrentContext {
+                components: &[GROUP_ADMIN_POLICY_COMPONENT_ID],
+                ..CURRENT
             },
-            Case {
-                label: "missing admin state",
-                components: mandatory.clone(),
+            "0x8009",
+        );
+        reject(
+            "missing admin state",
+            CurrentContext {
                 admin_state: false,
-                proof_state: false,
-                extensions: vec![ExtensionType::AppDataDictionary],
-                proposals: vec![ProposalType::AppDataUpdate],
-                expected_error: "has no GroupContext state",
+                ..CURRENT
             },
-            Case {
-                label: "proof incorrectly in GroupContext",
-                components: mandatory.clone(),
-                admin_state: true,
+            "has no GroupContext state",
+        );
+        reject(
+            "proof incorrectly in GroupContext",
+            CurrentContext {
                 proof_state: true,
-                extensions: vec![ExtensionType::AppDataDictionary],
-                proposals: vec![ProposalType::AppDataUpdate],
-                expected_error: "leaf-only account proof",
+                ..CURRENT
             },
-            Case {
-                label: "unknown required component",
-                components: vec![
-                    GROUP_ADMIN_POLICY_COMPONENT_ID,
-                    ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
-                    0xF301,
-                ],
-                admin_state: true,
-                proof_state: false,
-                extensions: vec![ExtensionType::AppDataDictionary],
-                proposals: vec![ProposalType::AppDataUpdate],
-                expected_error: "unsupported required component 0xf301",
+            "leaf-only account proof",
+        );
+        reject(
+            "unknown required component",
+            CurrentContext {
+                components: &[MANDATORY[0], MANDATORY[1], 0xF301],
+                ..CURRENT
             },
-            Case {
-                label: "missing dictionary capability",
-                components: mandatory.clone(),
-                admin_state: true,
-                proof_state: false,
-                extensions: vec![],
-                proposals: vec![ProposalType::AppDataUpdate],
-                expected_error: "not a required extension",
+            "unsupported required component 0xf301",
+        );
+        reject(
+            "missing dictionary capability",
+            CurrentContext {
+                extensions: &[],
+                ..CURRENT
             },
-            Case {
-                label: "missing update capability",
-                components: mandatory,
-                admin_state: true,
-                proof_state: false,
-                extensions: vec![ExtensionType::AppDataDictionary],
-                proposals: vec![],
-                expected_error: "not a required proposal",
+            "not a required extension",
+        );
+        reject(
+            "missing update capability",
+            CurrentContext {
+                proposals: &[],
+                ..CURRENT
             },
-        ];
-
-        for case in cases {
-            let extensions = current_profile_extensions(
-                case.components,
-                case.admin_state,
-                case.proof_state,
-                &case.extensions,
-                &case.proposals,
-            );
-            let error = validate_current_profile_group_context(&extensions, case.label)
-                .expect_err(case.label);
-            assert!(
-                error.to_string().contains(case.expected_error),
-                "{}: {error}",
-                case.label
-            );
-        }
+            "not a required proposal",
+        );
     }
 
     #[test]
     fn current_profile_group_context_accepts_unknown_optional_state() {
-        let mut extensions = current_profile_extensions(
-            [
-                GROUP_ADMIN_POLICY_COMPONENT_ID,
-                ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
-            ],
-            true,
-            false,
-            &[ExtensionType::AppDataDictionary],
-            &[ProposalType::AppDataUpdate],
-        );
-        let mut dictionary = extensions
-            .app_data_dictionary()
-            .unwrap()
-            .dictionary()
-            .clone();
-        dictionary.insert(0xF301, vec![0xde, 0xad, 0xbe, 0xef]);
-        extensions = Extensions::from_vec(vec![
-            Extension::RequiredCapabilities(extensions.required_capabilities().unwrap().clone()),
-            Extension::AppDataDictionary(AppDataDictionaryExtension::new(dictionary)),
-        ])
-        .unwrap();
-
+        let extensions = CURRENT.extensions(Some(&AppComponentData {
+            component_id: 0xF301,
+            data: vec![0xde, 0xad, 0xbe, 0xef],
+        }));
         validate_current_profile_group_context(&extensions, "test")
             .expect("unknown optional component state is opaque");
     }
 
     #[test]
     fn current_profile_rejects_frozen_encrypted_media_v1() {
-        let extensions = current_profile_extensions(
-            [
-                GROUP_ADMIN_POLICY_COMPONENT_ID,
-                ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
+        let extensions = CurrentContext {
+            components: &[
+                MANDATORY[0],
+                MANDATORY[1],
                 GROUP_ENCRYPTED_MEDIA_V1_COMPONENT_ID,
             ],
-            true,
-            false,
-            &[ExtensionType::AppDataDictionary],
-            &[ProposalType::AppDataUpdate],
-        );
+            ..CURRENT
+        }
+        .extensions(None);
         let error = validate_current_profile_group_context(&extensions, "test").unwrap_err();
         assert!(
             error.to_string().contains("encrypted-media V1"),
@@ -4478,88 +4268,73 @@ mod tests {
             );
         }
     }
+    type ProcessingError = ProcessMessageError<std::io::Error>;
+
+    fn decryption(error: MessageDecryptionError) -> ProcessingError {
+        ProcessingError::ValidationError(ValidationError::UnableToDecrypt(error))
+    }
+
+    fn tree_error(error: SecretTreeError) -> ProcessingError {
+        decryption(MessageDecryptionError::SecretTreeError(error))
+    }
+
     #[test]
     fn process_message_rejection_taxonomy_keeps_parent_dependent_failures_retryable() {
-        use ProposalRejectionCategory::{InvalidEncoding, InvalidSignature, UnsupportedProposal};
-        type Error = ProcessMessageError<std::io::Error>;
+        use ProcessingError as Error;
+        use ProposalRejectionCategory::{
+            AuthorizationFailed, InvalidEncoding, InvalidSignature, UnsupportedProposal,
+        };
+        use ProposalValidationError as ProposalError;
+        use ValidationError as Validation;
         let proposal = ContentType::Proposal;
         let commit = ContentType::Commit;
+        let validation = Error::ValidationError;
+        let staged = Error::InvalidCommit;
+        let invalid_proposal = |error| staged(StageCommitError::ProposalValidationError(error));
+        let external = |error| staged(StageCommitError::ExternalCommitValidation(error));
+        let signature = Some(InvalidSignature);
+        let encoding = Some(InvalidEncoding);
+        let unsupported = Some(UnsupportedProposal);
         let rows = [
+            (proposal, Error::UnsupportedProposalType, unsupported),
+            (proposal, Error::IncompatibleWireFormat, encoding),
+            (proposal, validation(Validation::WrongEpoch), None),
+            (proposal, validation(Validation::UnknownMember), None),
+            (proposal, validation(Validation::InvalidMembershipTag), None),
             (
                 proposal,
-                Error::UnsupportedProposalType,
-                Some(UnsupportedProposal),
-            ),
-            (
-                proposal,
-                Error::IncompatibleWireFormat,
-                Some(InvalidEncoding),
-            ),
-            (
-                proposal,
-                Error::ValidationError(ValidationError::WrongEpoch),
-                None,
+                validation(Validation::MissingMembershipTag),
+                signature,
             ),
             (
                 proposal,
-                Error::ValidationError(ValidationError::UnknownMember),
-                None,
+                validation(Validation::InvalidSignature),
+                signature,
             ),
             (
                 proposal,
-                Error::ValidationError(ValidationError::InvalidMembershipTag),
-                None,
+                validation(Validation::UnauthorizedExternalSender),
+                signature,
             ),
             (
                 proposal,
-                Error::ValidationError(ValidationError::MissingMembershipTag),
-                Some(InvalidSignature),
+                validation(Validation::NoExternalSendersExtension),
+                signature,
             ),
             (
                 proposal,
-                Error::ValidationError(ValidationError::InvalidSignature),
-                Some(InvalidSignature),
+                validation(Validation::InvalidLeafNodeSignature),
+                signature,
             ),
             (
                 proposal,
-                Error::ValidationError(ValidationError::UnauthorizedExternalSender),
-                Some(InvalidSignature),
+                validation(Validation::InvalidSenderType),
+                signature,
             ),
-            (
-                proposal,
-                Error::ValidationError(ValidationError::NoExternalSendersExtension),
-                Some(InvalidSignature),
-            ),
-            (
-                proposal,
-                Error::ValidationError(ValidationError::InvalidLeafNodeSignature),
-                Some(InvalidSignature),
-            ),
-            (
-                proposal,
-                Error::ValidationError(ValidationError::InvalidSenderType),
-                Some(InvalidSignature),
-            ),
-            (
-                proposal,
-                Error::ValidationError(ValidationError::WrongGroupId),
-                Some(InvalidEncoding),
-            ),
-            (
-                commit,
-                Error::ValidationError(ValidationError::WrongWireFormat),
-                Some(InvalidEncoding),
-            ),
-            (
-                commit,
-                Error::ValidationError(ValidationError::UnknownMember),
-                None,
-            ),
-            (
-                commit,
-                Error::ValidationError(ValidationError::InvalidSignature),
-                None,
-            ),
+            (proposal, validation(Validation::WrongGroupId), encoding),
+            (commit, validation(Validation::WrongWireFormat), encoding),
+            (commit, validation(Validation::UnknownMember), None),
+            (commit, validation(Validation::InvalidSignature), None),
             (
                 ContentType::Application,
                 Error::UnsupportedProposalType,
@@ -4572,110 +4347,68 @@ mod tests {
             ),
             (
                 commit,
-                Error::InvalidCommit(StageCommitError::ProposalValidationError(
-                    ProposalValidationError::InsufficientCapabilities,
-                )),
-                Some(UnsupportedProposal),
+                invalid_proposal(ProposalError::InsufficientCapabilities),
+                unsupported,
             ),
             (
                 commit,
-                Error::InvalidCommit(StageCommitError::ProposalValidationError(
-                    ProposalValidationError::UnsupportedProposalType,
-                )),
-                Some(UnsupportedProposal),
+                invalid_proposal(ProposalError::UnsupportedProposalType),
+                unsupported,
             ),
             (
                 commit,
-                Error::InvalidCommit(StageCommitError::ProposalValidationError(
-                    ProposalValidationError::UnknownMember,
-                )),
-                Some(InvalidSignature),
+                invalid_proposal(ProposalError::UnknownMember),
+                signature,
             ),
             (
                 commit,
-                Error::InvalidCommit(StageCommitError::ProposalValidationError(
-                    ProposalValidationError::UpdateFromNonMember,
-                )),
-                Some(InvalidSignature),
+                invalid_proposal(ProposalError::UpdateFromNonMember),
+                signature,
             ),
             (
                 commit,
-                Error::InvalidCommit(StageCommitError::ProposalValidationError(
-                    ProposalValidationError::DuplicateSignatureKey,
-                )),
-                Some(InvalidEncoding),
+                invalid_proposal(ProposalError::DuplicateSignatureKey),
+                encoding,
             ),
             (
                 commit,
-                Error::InvalidCommit(StageCommitError::AppDataUpdateValidationError(
+                staged(StageCommitError::AppDataUpdateValidationError(
                     openmls::prelude::AppDataUpdateValidationError::CannotUpdateDictionaryDirectly,
                 )),
-                Some(InvalidEncoding),
+                encoding,
             ),
-            (
-                commit,
-                Error::InvalidCommit(StageCommitError::MissingProposal),
-                None,
-            ),
-            (commit, Error::IncompatibleWireFormat, Some(InvalidEncoding)),
-            (commit, Error::MalformedSafeAad, Some(InvalidEncoding)),
+            (commit, staged(StageCommitError::MissingProposal), None),
+            (commit, Error::IncompatibleWireFormat, encoding),
+            (commit, Error::MalformedSafeAad, encoding),
             (
                 commit,
                 Error::UnauthorizedExternalCommitMessage,
-                Some(ProposalRejectionCategory::AuthorizationFailed),
+                Some(AuthorizationFailed),
             ),
+            (commit, validation(Validation::WrongGroupId), encoding),
+            (commit, validation(Validation::InvalidMembershipTag), None),
+            (commit, decryption(MessageDecryptionError::AeadError), None),
             (
                 commit,
-                Error::ValidationError(ValidationError::WrongGroupId),
-                Some(InvalidEncoding),
-            ),
-            (
-                commit,
-                Error::ValidationError(ValidationError::InvalidMembershipTag),
+                staged(StageCommitError::ConfirmationTagMismatch),
                 None,
             ),
             (
                 commit,
-                Error::ValidationError(ValidationError::UnableToDecrypt(
-                    MessageDecryptionError::AeadError,
-                )),
-                None,
+                staged(StageCommitError::ConfirmationTagMissing),
+                encoding,
             ),
-            (
-                commit,
-                Error::InvalidCommit(StageCommitError::ConfirmationTagMismatch),
-                None,
-            ),
-            (
-                commit,
-                Error::InvalidCommit(StageCommitError::ConfirmationTagMissing),
-                Some(InvalidEncoding),
-            ),
-            (proposal, Error::MalformedSafeAad, Some(InvalidEncoding)),
+            (proposal, Error::MalformedSafeAad, encoding),
+            (proposal, validation(Validation::NoPastEpochData), None),
             (
                 proposal,
-                Error::ValidationError(ValidationError::NoPastEpochData),
+                tree_error(SecretTreeError::TooDistantInThePast),
                 None,
             ),
-            (
-                proposal,
-                Error::ValidationError(ValidationError::UnableToDecrypt(
-                    MessageDecryptionError::SecretTreeError(SecretTreeError::TooDistantInThePast),
-                )),
-                None,
-            ),
-            (
-                proposal,
-                Error::ValidationError(ValidationError::UnableToDecrypt(
-                    MessageDecryptionError::SecretTreeError(SecretTreeError::LibraryError),
-                )),
-                None,
-            ),
+            (proposal, tree_error(SecretTreeError::LibraryError), None),
             (
                 commit,
-                Error::InvalidCommit(StageCommitError::ProposalValidationError(
-                    ProposalValidationError::Psk(PskError::Storage),
-                )),
+                invalid_proposal(ProposalError::Psk(PskError::Storage)),
                 None,
             ),
             (
@@ -4686,36 +4419,32 @@ mod tests {
             (
                 proposal,
                 Error::UnauthorizedExternalApplicationMessage,
-                Some(InvalidSignature),
+                signature,
             ),
             (
                 proposal,
-                Error::ValidationError(ValidationError::UnableToDecrypt(
-                    MessageDecryptionError::AeadError,
-                )),
-                Some(InvalidEncoding),
+                decryption(MessageDecryptionError::AeadError),
+                encoding,
             ),
             (
                 commit,
-                Error::InvalidCommit(StageCommitError::SenderTypeExternal),
-                Some(InvalidSignature),
+                staged(StageCommitError::SenderTypeExternal),
+                signature,
             ),
             (
                 commit,
-                Error::InvalidCommit(StageCommitError::SenderTypeNewMemberProposal),
-                Some(InvalidSignature),
+                staged(StageCommitError::SenderTypeNewMemberProposal),
+                signature,
             ),
             (
                 commit,
-                Error::InvalidCommit(StageCommitError::ExternalCommitValidation(
-                    ExternalCommitValidationError::NoExternalInitProposals,
-                )),
-                Some(InvalidEncoding),
+                external(ExternalCommitValidationError::NoExternalInitProposals),
+                encoding,
             ),
             (
                 commit,
-                Error::InvalidCommit(StageCommitError::ExternalCommitValidation(
-                    ExternalCommitValidationError::LibraryError(test_library_error()),
+                external(ExternalCommitValidationError::LibraryError(
+                    test_library_error(),
                 )),
                 None,
             ),
@@ -4752,205 +4481,110 @@ mod tests {
      {
         use DirectProcessMessageRejection::{Application, ProposalOrCommit};
         use InputRejectionCategory as AppCat;
+        use ProcessingError as Error;
         use ProposalRejectionCategory as PropCat;
+        use ValidationError as Validation;
         use openmls::group::MlsGroupStateError;
-        type Error = ProcessMessageError<std::io::Error>;
-
         let app = ContentType::Application;
         let proposal = ContentType::Proposal;
         let commit = ContentType::Commit;
-
-        let rows: Vec<(ContentType, Error, Option<DirectProcessMessageRejection>)> = vec![
+        let validation = Error::ValidationError;
+        let staged = Error::InvalidCommit;
+        let app_encoding = Some(Application(AppCat::InvalidEncoding));
+        let app_signature = Some(Application(AppCat::InvalidSignature));
+        let encoding = Some(ProposalOrCommit(PropCat::InvalidEncoding));
+        let signature = Some(ProposalOrCommit(PropCat::InvalidSignature));
+        let future = || tree_error(SecretTreeError::TooDistantInTheFuture);
+        let storage = || Error::StorageError(std::io::Error::other("sqlite busy"));
+        let rows = [
             // Application: deterministic crypto, framing, and signature errors terminalize.
-            (
-                app,
-                Error::IncompatibleWireFormat,
-                Some(Application(AppCat::InvalidEncoding)),
-            ),
-            (
-                app,
-                Error::MalformedSafeAad,
-                Some(Application(AppCat::InvalidEncoding)),
-            ),
+            (app, Error::IncompatibleWireFormat, app_encoding),
+            (app, Error::MalformedSafeAad, app_encoding),
             (
                 app,
                 Error::UnauthorizedExternalApplicationMessage,
-                Some(Application(AppCat::InvalidSignature)),
+                app_signature,
             ),
             (
                 app,
-                Error::ValidationError(ValidationError::UnableToDecrypt(
-                    MessageDecryptionError::AeadError,
-                )),
-                Some(Application(AppCat::InvalidEncoding)),
+                decryption(MessageDecryptionError::AeadError),
+                app_encoding,
             ),
             (
                 app,
-                Error::ValidationError(ValidationError::UnableToDecrypt(
-                    MessageDecryptionError::GenerationOutOfBound,
-                )),
-                Some(Application(AppCat::InvalidEncoding)),
+                decryption(MessageDecryptionError::GenerationOutOfBound),
+                app_encoding,
             ),
             (
                 app,
-                Error::ValidationError(ValidationError::UnableToDecrypt(
-                    MessageDecryptionError::SecretTreeError(SecretTreeError::SecretReuseError),
-                )),
-                Some(Application(AppCat::InvalidEncoding)),
+                tree_error(SecretTreeError::SecretReuseError),
+                app_encoding,
+            ),
+            (app, future(), None),
+            (proposal, future(), None),
+            (commit, future(), None),
+            (app, validation(Validation::InvalidSignature), app_signature),
+            (app, validation(Validation::UnknownMember), app_signature),
+            (
+                app,
+                validation(Validation::NonMemberApplicationMessage),
+                app_signature,
             ),
             (
                 app,
-                Error::ValidationError(ValidationError::UnableToDecrypt(
-                    MessageDecryptionError::SecretTreeError(SecretTreeError::TooDistantInTheFuture),
-                )),
-                None,
+                validation(Validation::UnencryptedApplicationMessage),
+                app_encoding,
             ),
-            (
-                proposal,
-                Error::ValidationError(ValidationError::UnableToDecrypt(
-                    MessageDecryptionError::SecretTreeError(SecretTreeError::TooDistantInTheFuture),
-                )),
-                None,
-            ),
-            (
-                commit,
-                Error::ValidationError(ValidationError::UnableToDecrypt(
-                    MessageDecryptionError::SecretTreeError(SecretTreeError::TooDistantInTheFuture),
-                )),
-                None,
-            ),
-            (
-                app,
-                Error::ValidationError(ValidationError::InvalidSignature),
-                Some(Application(AppCat::InvalidSignature)),
-            ),
-            (
-                app,
-                Error::ValidationError(ValidationError::UnknownMember),
-                Some(Application(AppCat::InvalidSignature)),
-            ),
-            (
-                app,
-                Error::ValidationError(ValidationError::NonMemberApplicationMessage),
-                Some(Application(AppCat::InvalidSignature)),
-            ),
-            (
-                app,
-                Error::ValidationError(ValidationError::UnencryptedApplicationMessage),
-                Some(Application(AppCat::InvalidEncoding)),
-            ),
-            (
-                app,
-                Error::ValidationError(ValidationError::WrongGroupId),
-                Some(Application(AppCat::InvalidEncoding)),
-            ),
+            (app, validation(Validation::WrongGroupId), app_encoding),
             // Direct Commit: non-convergence past commits terminalize deterministic errors.
+            (commit, validation(Validation::InvalidSignature), signature),
+            (commit, validation(Validation::UnknownMember), signature),
             (
                 commit,
-                Error::ValidationError(ValidationError::InvalidSignature),
-                Some(ProposalOrCommit(PropCat::InvalidSignature)),
+                decryption(MessageDecryptionError::AeadError),
+                encoding,
             ),
             (
                 commit,
-                Error::ValidationError(ValidationError::UnknownMember),
-                Some(ProposalOrCommit(PropCat::InvalidSignature)),
-            ),
-            (
-                commit,
-                Error::ValidationError(ValidationError::UnableToDecrypt(
-                    MessageDecryptionError::AeadError,
-                )),
-                Some(ProposalOrCommit(PropCat::InvalidEncoding)),
-            ),
-            (
-                commit,
-                Error::InvalidCommit(StageCommitError::ConfirmationTagMismatch),
-                Some(ProposalOrCommit(PropCat::InvalidEncoding)),
+                staged(StageCommitError::ConfirmationTagMismatch),
+                encoding,
             ),
             // Guards that MUST stay None across all content types:
             // WrongEpoch, NoPastEpochData, TooDistantInThePast, StorageError, GroupStateError,
             // LibraryError, and parent-dependent Proposal errors.
-            (
-                app,
-                Error::ValidationError(ValidationError::WrongEpoch),
-                None,
-            ),
-            (
-                proposal,
-                Error::ValidationError(ValidationError::WrongEpoch),
-                None,
-            ),
-            (
-                commit,
-                Error::ValidationError(ValidationError::WrongEpoch),
-                None,
-            ),
-            (
-                app,
-                Error::ValidationError(ValidationError::NoPastEpochData),
-                None,
-            ),
-            (
-                app,
-                Error::ValidationError(ValidationError::UnableToDecrypt(
-                    MessageDecryptionError::SecretTreeError(SecretTreeError::TooDistantInThePast),
-                )),
-                None,
-            ),
-            (
-                proposal,
-                Error::ValidationError(ValidationError::UnknownMember),
-                None,
-            ),
-            (
-                proposal,
-                Error::ValidationError(ValidationError::InvalidMembershipTag),
-                None,
-            ),
-            (
-                app,
-                Error::StorageError(std::io::Error::other("sqlite busy")),
-                None,
-            ),
-            (
-                commit,
-                Error::StorageError(std::io::Error::other("sqlite busy")),
-                None,
-            ),
+            (app, validation(Validation::WrongEpoch), None),
+            (proposal, validation(Validation::WrongEpoch), None),
+            (commit, validation(Validation::WrongEpoch), None),
+            (app, validation(Validation::NoPastEpochData), None),
+            (app, tree_error(SecretTreeError::TooDistantInThePast), None),
+            (proposal, validation(Validation::UnknownMember), None),
+            (proposal, validation(Validation::InvalidMembershipTag), None),
+            (app, storage(), None),
+            (commit, storage(), None),
             (
                 app,
                 Error::GroupStateError(MlsGroupStateError::PendingCommit),
                 None,
             ),
-            (
-                app,
-                Error::ValidationError(ValidationError::UnableToDecrypt(
-                    MessageDecryptionError::SecretTreeError(SecretTreeError::LibraryError),
-                )),
-                None,
-            ),
+            (app, tree_error(SecretTreeError::LibraryError), None),
+            (commit, staged(StageCommitError::MissingProposal), None),
             (
                 commit,
-                Error::InvalidCommit(StageCommitError::MissingProposal),
-                None,
-            ),
-            (
-                commit,
-                Error::ValidationError(ValidationError::UpdatePathError(
+                validation(Validation::UpdatePathError(
                     openmls::treesync::errors::UpdatePathError::InvalidType,
                 )),
-                Some(ProposalOrCommit(PropCat::InvalidEncoding)),
+                encoding,
             ),
             (
                 commit,
-                Error::InvalidCommit(StageCommitError::UpdatePathError(
+                staged(StageCommitError::UpdatePathError(
                     ApplyUpdatePathError::PathMismatch,
                 )),
-                Some(ProposalOrCommit(PropCat::InvalidEncoding)),
+                encoding,
             ),
             (
                 commit,
-                Error::InvalidCommit(StageCommitError::UpdatePathError(
+                staged(StageCommitError::UpdatePathError(
                     ApplyUpdatePathError::LibraryError(test_library_error()),
                 )),
                 None,
@@ -4990,10 +4624,6 @@ mod tests {
             AppComponentSet::new([GROUP_PROFILE_COMPONENT_ID, GROUP_ADMIN_POLICY_COMPONENT_ID]);
         let without_admin: BTreeSet<AppComponentId> =
             [GROUP_PROFILE_COMPONENT_ID].into_iter().collect();
-        let unrequire_only = [AppDataUpdateProposal::update(
-            APP_COMPONENTS_COMPONENT_ID,
-            encode_components_list(&without_admin),
-        )];
         let unrequire_and_remove = [
             AppDataUpdateProposal::update(
                 APP_COMPONENTS_COMPONENT_ID,
@@ -5003,7 +4633,7 @@ mod tests {
         ];
 
         for profile in [ProtocolProfile::Current, ProtocolProfile::Legacy] {
-            for batch in [unrequire_only.as_slice(), unrequire_and_remove.as_slice()] {
+            for batch in [&unrequire_and_remove[..1], &unrequire_and_remove[..]] {
                 let error =
                     validate_app_data_update_batch_against(initial.clone(), profile, batch.iter())
                         .expect_err("un-requiring admin policy must be rejected in every profile");
@@ -5172,23 +4802,16 @@ mod tests {
         let leaf = group_tree_leaves(&group).next().unwrap().1;
         let none = AppComponentSet::default();
 
-        let missing_proposal = Extensions::from_vec(vec![Extension::RequiredCapabilities(
+        for required in [
             RequiredCapabilitiesExtension::new(&[], &[ProposalType::Custom(0x0999)], &[]),
-        )])
-        .unwrap();
-        assert!(matches!(
-            validate_resulting_leaf_capabilities(std::iter::once(leaf), &missing_proposal, &none),
-            Err(EngineError::Other(msg)) if msg.contains("required MLS capability")
-        ));
-
-        let missing_credential = Extensions::from_vec(vec![Extension::RequiredCapabilities(
             RequiredCapabilitiesExtension::new(&[], &[], &[CredentialType::X509]),
-        )])
-        .unwrap();
-        assert!(matches!(
-            validate_resulting_leaf_capabilities(std::iter::once(leaf), &missing_credential, &none),
-            Err(EngineError::Other(msg)) if msg.contains("required MLS capability")
-        ));
+        ] {
+            let extensions = Extensions::single(Extension::RequiredCapabilities(required)).unwrap();
+            assert!(matches!(
+                validate_resulting_leaf_capabilities(std::iter::once(leaf), &extensions, &none),
+                Err(EngineError::Other(msg)) if msg.contains("required MLS capability")
+            ));
+        }
     }
 
     struct RawMember {
@@ -5559,19 +5182,7 @@ mod tests {
             .load_psks(committer.provider.storage())
             .unwrap();
         let mut app_data = builder.app_data_dictionary_updater();
-        for proposal in builder.app_data_update_proposals() {
-            match proposal.operation() {
-                AppDataUpdateOperation::Update(data) => {
-                    app_data.set(ComponentData::from_parts(
-                        proposal.component_id(),
-                        data.clone(),
-                    ));
-                }
-                AppDataUpdateOperation::Remove => {
-                    app_data.remove(&proposal.component_id());
-                }
-            }
-        }
+        apply_app_data_updates(false, &mut app_data, builder.app_data_update_proposals()).unwrap();
         builder.with_app_data_dictionary_updates(app_data.changes());
         let bundle = builder
             .build(committer.provider.crypto(), &committer.signer, |_| true)
@@ -5588,21 +5199,9 @@ mod tests {
             .unwrap();
         let resolved = match processed.content() {
             ProcessedMessageContent::UnresolvedAppDataCommit(unresolved) => {
-                let updates: Vec<_> = unresolved.app_data_update_proposals().cloned().collect();
                 let mut updater = receiver.group.app_data_dictionary_updater();
-                for proposal in updates {
-                    match proposal.operation() {
-                        AppDataUpdateOperation::Update(data) => {
-                            updater.set(ComponentData::from_parts(
-                                proposal.component_id(),
-                                data.clone(),
-                            ));
-                        }
-                        AppDataUpdateOperation::Remove => {
-                            updater.remove(&proposal.component_id());
-                        }
-                    }
-                }
+                apply_app_data_updates(false, &mut updater, unresolved.app_data_update_proposals())
+                    .unwrap();
                 receiver
                     .group
                     .resolve_app_data_commit(&receiver.provider, processed, updater.changes())
@@ -5616,17 +5215,47 @@ mod tests {
         *staged
     }
 
-    #[test]
-    fn app_owned_entries_and_dictionary_validation_filter_and_validate() {
+    fn admin_dictionary(required: &[AppComponentId]) -> AppDataDictionary {
         let mut dict = AppDataDictionary::new();
-        dict.insert(
-            APP_COMPONENTS_COMPONENT_ID,
-            encode_components_list(&[GROUP_ADMIN_POLICY_COMPONENT_ID].into()),
-        );
+        if !required.is_empty() {
+            dict.insert(
+                APP_COMPONENTS_COMPONENT_ID,
+                encode_components_list(&required.iter().copied().collect()),
+            );
+        }
         dict.insert(
             GROUP_ADMIN_POLICY_COMPONENT_ID,
             encode_admin_policy(&[raw_pubkey(0x11)]).unwrap(),
         );
+        dict
+    }
+
+    const WITH_LIFECYCLE: [AppComponentId; 2] = [
+        GROUP_ADMIN_POLICY_COMPONENT_ID,
+        GROUP_LIFECYCLE_COMPONENT_ID,
+    ];
+
+    fn active_group(advertised: &[AppComponentId]) -> (RawMember, RawMember) {
+        let mut dict = admin_dictionary(&WITH_LIFECYCLE);
+        dict.insert(
+            GROUP_LIFECYCLE_COMPONENT_ID,
+            encode_group_lifecycle_v1(GroupLifecycleV1::Active),
+        );
+        raw_two_member_group(dict, advertised, advertised)
+    }
+
+    fn clear_pending(alice: &mut RawMember, bob: &mut RawMember) {
+        for member in [alice, bob] {
+            member
+                .group
+                .clear_pending_commit(member.provider.storage())
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn app_owned_entries_and_dictionary_validation_filter_and_validate() {
+        let mut dict = admin_dictionary(&[GROUP_ADMIN_POLICY_COMPONENT_ID]);
         dict.insert(
             cgka_traits::app_components::APP_OWNED_APP_COMPONENT_ID_START - 1,
             vec![1],
@@ -5672,94 +5301,39 @@ mod tests {
     fn authorize_standalone_proposal_covers_non_list_lifecycle_roster_remove_and_legacy_gce() {
         // Group with lifecycle required: covers non-APP_COMPONENTS update, keeping vs dropping
         // 0x800c, and removing 0x800e when not required.
-        let mut dict = AppDataDictionary::new();
-        let req_with_lifecycle: BTreeSet<_> = [
-            GROUP_ADMIN_POLICY_COMPONENT_ID,
-            GROUP_LIFECYCLE_COMPONENT_ID,
-        ]
-        .into();
-        dict.insert(
+        let (mut alice, mut bob) = active_group(&WITH_LIFECYCLE);
+        let mut authorize = |id, operation| {
+            let (msg, _) = alice
+                .group
+                .propose_app_data_update(&alice.provider, &alice.signer, id, operation)
+                .unwrap();
+            let proposal = process_proposal(&mut bob, msg);
+            authorize_standalone_proposal(&bob.group, &proposal)
+        };
+        let update = |data: Vec<u8>| AppDataUpdateOperation::Update(data.into());
+        authorize(
+            GROUP_PROFILE_COMPONENT_ID,
+            update(encode_group_profile("name", "desc").unwrap()),
+        )
+        .unwrap();
+        authorize(
             APP_COMPONENTS_COMPONENT_ID,
-            encode_components_list(&req_with_lifecycle),
-        );
-        dict.insert(
-            GROUP_ADMIN_POLICY_COMPONENT_ID,
-            encode_admin_policy(&[raw_pubkey(0x11)]).unwrap(),
-        );
-        dict.insert(
-            GROUP_LIFECYCLE_COMPONENT_ID,
-            encode_group_lifecycle_v1(GroupLifecycleV1::Active),
-        );
-        let (mut alice, mut bob) = raw_two_member_group(
-            dict,
-            &[
-                GROUP_ADMIN_POLICY_COMPONENT_ID,
-                GROUP_LIFECYCLE_COMPONENT_ID,
-            ],
-            &[
-                GROUP_ADMIN_POLICY_COMPONENT_ID,
-                GROUP_LIFECYCLE_COMPONENT_ID,
-            ],
-        );
-
-        let (profile_msg, _) = alice
-            .group
-            .propose_app_data_update(
-                &alice.provider,
-                &alice.signer,
-                GROUP_PROFILE_COMPONENT_ID,
-                AppDataUpdateOperation::Update(
-                    encode_group_profile("name", "desc").unwrap().into(),
-                ),
-            )
-            .unwrap();
-        let profile_prop = process_proposal(&mut bob, profile_msg);
-        authorize_standalone_proposal(&bob.group, &profile_prop).unwrap();
-
-        let (keep_lifecycle_msg, _) = alice
-            .group
-            .propose_app_data_update(
-                &alice.provider,
-                &alice.signer,
+            update(encode_components_list(&WITH_LIFECYCLE.into())),
+        )
+        .unwrap();
+        let without_lifecycle = [GROUP_ADMIN_POLICY_COMPONENT_ID].into();
+        assert!(
+            authorize(
                 APP_COMPONENTS_COMPONENT_ID,
-                AppDataUpdateOperation::Update(encode_components_list(&req_with_lifecycle).into()),
+                update(encode_components_list(&without_lifecycle))
             )
-            .unwrap();
-        let keep_lifecycle_prop = process_proposal(&mut bob, keep_lifecycle_msg);
-        authorize_standalone_proposal(&bob.group, &keep_lifecycle_prop).unwrap();
-
-        let without_lifecycle: BTreeSet<_> = [GROUP_ADMIN_POLICY_COMPONENT_ID].into();
-        let (drop_lifecycle_msg, _) = alice
-            .group
-            .propose_app_data_update(
-                &alice.provider,
-                &alice.signer,
-                APP_COMPONENTS_COMPONENT_ID,
-                AppDataUpdateOperation::Update(encode_components_list(&without_lifecycle).into()),
-            )
-            .unwrap();
-        let drop_lifecycle_prop = process_proposal(&mut bob, drop_lifecycle_msg);
-        assert!(authorize_standalone_proposal(&bob.group, &drop_lifecycle_prop).is_err());
-
-        let (remove_roster_msg, _) = alice
-            .group
-            .propose_app_data_update(
-                &alice.provider,
-                &alice.signer,
-                DEVICE_ROSTER_COMPONENT_ID,
-                AppDataUpdateOperation::Remove,
-            )
-            .unwrap();
-        let remove_roster_prop = process_proposal(&mut bob, remove_roster_msg);
-        authorize_standalone_proposal(&bob.group, &remove_roster_prop).unwrap();
+            .is_err()
+        );
+        authorize(DEVICE_ROSTER_COMPONENT_ID, AppDataUpdateOperation::Remove).unwrap();
 
         // Legacy group with no initial app_components list: standalone GCE setting 0x0001
         // without 0x8003 must still be rejected.
-        let mut legacy_dict = AppDataDictionary::new();
-        legacy_dict.insert(
-            GROUP_ADMIN_POLICY_COMPONENT_ID,
-            encode_admin_policy(&[raw_pubkey(0x11)]).unwrap(),
-        );
+        let legacy_dict = admin_dictionary(&[]);
         let (mut leg_alice, mut leg_bob) = raw_two_member_group(legacy_dict, &[], &[]);
         let mut gce_exts = leg_alice.group.extensions().clone();
         let mut gce_dict = gce_exts.app_data_dictionary().unwrap().dictionary().clone();
@@ -5785,61 +5359,27 @@ mod tests {
     #[test]
     fn staged_integrity_coupling_batch_and_admin_self_remove_enforce_guards() {
         let gid = GroupId::new(vec![0x77; 16]);
-        let mut dict = AppDataDictionary::new();
-        let req: BTreeSet<_> = [
+        let mut dict = admin_dictionary(&[
             GROUP_ADMIN_POLICY_COMPONENT_ID,
             ACCOUNT_DEVICES_COMPONENT_ID,
-        ]
-        .into();
-        dict.insert(APP_COMPONENTS_COMPONENT_ID, encode_components_list(&req));
-        dict.insert(
-            GROUP_ADMIN_POLICY_COMPONENT_ID,
-            encode_admin_policy(&[raw_pubkey(0x11)]).unwrap(),
-        );
+        ]);
         dict.insert(ACCOUNT_DEVICES_COMPONENT_ID, vec![1, 2]);
         let (mut alice, mut bob) = raw_two_member_group(dict, &[], &[]);
 
         // Legacy group dropping 0x0001 must fail even when is_current is false.
-        let drop_0001 = build_and_process_commit(
-            &mut alice,
-            &mut bob,
-            vec![],
-            vec![Proposal::AppDataUpdate(Box::new(
-                AppDataUpdateProposal::remove(APP_COMPONENTS_COMPONENT_ID),
-            ))],
-        );
-        let err_0001 =
-            validate_app_component_integrity_for_staged_commit(&bob.group, &gid, &drop_0001)
-                .expect_err("legacy drop of 0x0001 must fail");
-        assert!(err_0001.to_string().contains("0x0001"), "{err_0001}");
-        alice
-            .group
-            .clear_pending_commit(alice.provider.storage())
-            .unwrap();
-        bob.group
-            .clear_pending_commit(bob.provider.storage())
-            .unwrap();
-
         // Legacy group dropping required no-data component 0x800d must still fail (&& vs ||).
-        let drop_800d = build_and_process_commit(
-            &mut alice,
-            &mut bob,
-            vec![],
-            vec![Proposal::AppDataUpdate(Box::new(
-                AppDataUpdateProposal::remove(ACCOUNT_DEVICES_COMPONENT_ID),
-            ))],
-        );
-        let err_800d =
-            validate_app_component_integrity_for_staged_commit(&bob.group, &gid, &drop_800d)
-                .expect_err("legacy drop of 0x800d must fail");
-        assert!(err_800d.to_string().contains("0x800d"), "{err_800d}");
-        alice
-            .group
-            .clear_pending_commit(alice.provider.storage())
-            .unwrap();
-        bob.group
-            .clear_pending_commit(bob.provider.storage())
-            .unwrap();
+        for (id, expected) in [
+            (APP_COMPONENTS_COMPONENT_ID, "0x0001"),
+            (ACCOUNT_DEVICES_COMPONENT_ID, "0x800d"),
+        ] {
+            let remove = Proposal::AppDataUpdate(Box::new(AppDataUpdateProposal::remove(id)));
+            let staged = build_and_process_commit(&mut alice, &mut bob, vec![], vec![remove]);
+            let error =
+                validate_app_component_integrity_for_staged_commit(&bob.group, &gid, &staged)
+                    .expect_err("legacy drop of a required component must fail");
+            assert!(error.to_string().contains(expected), "{error}");
+            clear_pending(&mut alice, &mut bob);
+        }
 
         // Committing an admin's SelfRemove proposal fails reject_admin_self_remove_proposals.
         let sr_msg = alice
@@ -5855,32 +5395,15 @@ mod tests {
             reject_admin_self_remove_proposals(&alice.group, &gid, &sr_staged),
             Err(EngineError::AdminCannotSelfRemove { .. })
         ));
-        alice
-            .group
-            .clear_pending_commit(alice.provider.storage())
-            .unwrap();
-        bob.group
-            .clear_pending_commit(bob.provider.storage())
-            .unwrap();
+        clear_pending(&mut alice, &mut bob);
 
         // Batch validation on a Current-profile device group accepts valid non-roster updates
         // and rejects malformed 0x800e updates.
-        let mut roster_dict = AppDataDictionary::new();
-        roster_dict.insert(
-            APP_COMPONENTS_COMPONENT_ID,
-            encode_components_list(
-                &[
-                    ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
-                    GROUP_ADMIN_POLICY_COMPONENT_ID,
-                    DEVICE_ROSTER_COMPONENT_ID,
-                ]
-                .into(),
-            ),
-        );
-        roster_dict.insert(
+        let mut roster_dict = admin_dictionary(&[
+            ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
             GROUP_ADMIN_POLICY_COMPONENT_ID,
-            encode_admin_policy(&[raw_pubkey(0x11)]).unwrap(),
-        );
+            DEVICE_ROSTER_COMPONENT_ID,
+        ]);
         roster_dict.insert(
             DEVICE_ROSTER_COMPONENT_ID,
             cgka_traits::app_components::encode_device_roster_v1(
@@ -5906,213 +5429,100 @@ mod tests {
     fn staged_commit_disbands_and_lifecycle_transitions_cover_edge_branches() {
         // Active lifecycle group: non-disband commit, extra forbidden AppDataUpdate on disband,
         // and clean disband.
-        let mut active_dict = AppDataDictionary::new();
-        let req_lc: BTreeSet<_> = [
-            GROUP_ADMIN_POLICY_COMPONENT_ID,
-            GROUP_LIFECYCLE_COMPONENT_ID,
-        ]
-        .into();
-        active_dict.insert(APP_COMPONENTS_COMPONENT_ID, encode_components_list(&req_lc));
-        active_dict.insert(
-            GROUP_ADMIN_POLICY_COMPONENT_ID,
-            encode_admin_policy(&[raw_pubkey(0x11)]).unwrap(),
-        );
-        active_dict.insert(
-            GROUP_LIFECYCLE_COMPONENT_ID,
-            encode_group_lifecycle_v1(GroupLifecycleV1::Active),
-        );
-        let (mut alice, mut bob) = raw_two_member_group(
-            active_dict,
-            &[GROUP_LIFECYCLE_COMPONENT_ID],
-            &[GROUP_LIFECYCLE_COMPONENT_ID],
-        );
-        let profile_only = build_and_process_commit(
-            &mut alice,
-            &mut bob,
-            vec![],
-            vec![Proposal::AppDataUpdate(Box::new(
-                AppDataUpdateProposal::update(
-                    GROUP_PROFILE_COMPONENT_ID,
-                    encode_group_profile("p", "d").unwrap(),
-                ),
-            ))],
-        );
+        let (mut alice, mut bob) = active_group(&[GROUP_LIFECYCLE_COMPONENT_ID]);
+        let update = |id, data: Vec<u8>| {
+            Proposal::AppDataUpdate(Box::new(AppDataUpdateProposal::update(id, data)))
+        };
+        let profile = |name, description| {
+            update(
+                GROUP_PROFILE_COMPONENT_ID,
+                encode_group_profile(name, description).unwrap(),
+            )
+        };
+        let lifecycle = |state| {
+            update(
+                GROUP_LIFECYCLE_COMPONENT_ID,
+                encode_group_lifecycle_v1(state),
+            )
+        };
+        let validate = |member: &RawMember, staged: &StagedCommit| {
+            validate_group_lifecycle_transition_inner(
+                &member.group,
+                staged,
+                LeafNodeIndex::new(0),
+                None,
+            )
+        };
+        let profile_only =
+            build_and_process_commit(&mut alice, &mut bob, vec![], vec![profile("p", "d")]);
         assert!(!staged_commit_disbands(&bob.group, &profile_only).unwrap());
-        alice
-            .group
-            .clear_pending_commit(alice.provider.storage())
-            .unwrap();
-        bob.group
-            .clear_pending_commit(bob.provider.storage())
-            .unwrap();
+        clear_pending(&mut alice, &mut bob);
 
         // Legacy disband commit carrying an unrelated profile update must be rejected with
         // "forbidden proposal" (not misinterpreted as an admin-policy update).
         let alice_pk = alice.pk;
-        let forbidden_disband = build_and_process_commit(
-            &mut alice,
-            &mut bob,
-            vec![LeafNodeIndex::new(1)],
-            vec![
-                Proposal::AppDataUpdate(Box::new(AppDataUpdateProposal::update(
-                    GROUP_LIFECYCLE_COMPONENT_ID,
-                    encode_group_lifecycle_v1(GroupLifecycleV1::Disbanded),
-                ))),
-                Proposal::AppDataUpdate(Box::new(AppDataUpdateProposal::update(
+        let disband = |alice: &mut RawMember, bob: &mut RawMember, extra: Option<Proposal>| {
+            let mut proposals = vec![
+                lifecycle(GroupLifecycleV1::Disbanded),
+                update(
                     GROUP_ADMIN_POLICY_COMPONENT_ID,
                     encode_admin_policy(&[alice_pk]).unwrap(),
-                ))),
-                Proposal::AppDataUpdate(Box::new(AppDataUpdateProposal::update(
-                    GROUP_PROFILE_COMPONENT_ID,
-                    encode_group_profile("x", "y").unwrap(),
-                ))),
-            ],
-        );
+                ),
+            ];
+            proposals.extend(extra);
+            build_and_process_commit(alice, bob, vec![LeafNodeIndex::new(1)], proposals)
+        };
+        let forbidden_disband = disband(&mut alice, &mut bob, Some(profile("x", "y")));
         assert!(matches!(
-            validate_group_lifecycle_transition_inner(
-                &bob.group,
-                &forbidden_disband,
-                LeafNodeIndex::new(0),
-                None,
-            ),
+            validate(&bob, &forbidden_disband),
             Err(EngineError::Other(msg)) if msg == "commit is invalid: disband contains a forbidden proposal"
         ));
-        alice
-            .group
-            .clear_pending_commit(alice.provider.storage())
-            .unwrap();
-        bob.group
-            .clear_pending_commit(bob.provider.storage())
-            .unwrap();
+        clear_pending(&mut alice, &mut bob);
 
-        let clean_disband = build_and_process_commit(
-            &mut alice,
-            &mut bob,
-            vec![LeafNodeIndex::new(1)],
-            vec![
-                Proposal::AppDataUpdate(Box::new(AppDataUpdateProposal::update(
-                    GROUP_LIFECYCLE_COMPONENT_ID,
-                    encode_group_lifecycle_v1(GroupLifecycleV1::Disbanded),
-                ))),
-                Proposal::AppDataUpdate(Box::new(AppDataUpdateProposal::update(
-                    GROUP_ADMIN_POLICY_COMPONENT_ID,
-                    encode_admin_policy(&[alice_pk]).unwrap(),
-                ))),
-            ],
-        );
+        let clean_disband = disband(&mut alice, &mut bob, None);
         assert!(staged_commit_disbands(&bob.group, &clean_disband).unwrap());
-        validate_group_lifecycle_transition_inner(
-            &bob.group,
-            &clean_disband,
-            LeafNodeIndex::new(0),
-            None,
-        )
-        .unwrap();
+        validate(&bob, &clean_disband).unwrap();
 
         // Parent with no lifecycle component: staged commit setting Disbanded has
         // staged_commit_disbands == false; non-lifecycle legacy leaves pass ordinary commits;
         // enabling lifecycle with an unrelated AppDataUpdate fails.
-        let mut no_lc_dict = AppDataDictionary::new();
-        no_lc_dict.insert(
-            APP_COMPONENTS_COMPONENT_ID,
-            encode_components_list(&[GROUP_ADMIN_POLICY_COMPONENT_ID].into()),
-        );
-        no_lc_dict.insert(
-            GROUP_ADMIN_POLICY_COMPONENT_ID,
-            encode_admin_policy(&[raw_pubkey(0x11)]).unwrap(),
-        );
-        let (mut n_alice, mut n_bob) = raw_two_member_group(no_lc_dict, &[], &[]);
-
-        let no_lc_profile = build_and_process_commit(
-            &mut n_alice,
-            &mut n_bob,
-            vec![],
-            vec![Proposal::AppDataUpdate(Box::new(
-                AppDataUpdateProposal::update(
-                    GROUP_PROFILE_COMPONENT_ID,
-                    encode_group_profile("p", "d").unwrap(),
-                ),
-            ))],
-        );
-        validate_group_lifecycle_transition_inner(
-            &n_bob.group,
-            &no_lc_profile,
-            LeafNodeIndex::new(0),
-            None,
-        )
-        .unwrap();
-        n_alice
-            .group
-            .clear_pending_commit(n_alice.provider.storage())
-            .unwrap();
-        n_bob
-            .group
-            .clear_pending_commit(n_bob.provider.storage())
-            .unwrap();
-
+        let no_lifecycle_group = |advertised: &[AppComponentId]| {
+            raw_two_member_group(
+                admin_dictionary(&[GROUP_ADMIN_POLICY_COMPONENT_ID]),
+                advertised,
+                advertised,
+            )
+        };
+        let (mut n_alice, mut n_bob) = no_lifecycle_group(&[]);
+        let no_lc_profile =
+            build_and_process_commit(&mut n_alice, &mut n_bob, vec![], vec![profile("p", "d")]);
+        validate(&n_bob, &no_lc_profile).unwrap();
+        clear_pending(&mut n_alice, &mut n_bob);
         let fake_disband = build_and_process_commit(
             &mut n_alice,
             &mut n_bob,
             vec![],
-            vec![Proposal::AppDataUpdate(Box::new(
-                AppDataUpdateProposal::update(
-                    GROUP_LIFECYCLE_COMPONENT_ID,
-                    encode_group_lifecycle_v1(GroupLifecycleV1::Disbanded),
-                ),
-            ))],
+            vec![lifecycle(GroupLifecycleV1::Disbanded)],
         );
         assert!(!staged_commit_disbands(&n_bob.group, &fake_disband).unwrap());
-        n_alice
-            .group
-            .clear_pending_commit(n_alice.provider.storage())
-            .unwrap();
-        n_bob
-            .group
-            .clear_pending_commit(n_bob.provider.storage())
-            .unwrap();
+        clear_pending(&mut n_alice, &mut n_bob);
 
-        let (mut lc_alice, mut lc_bob) = raw_two_member_group(
-            {
-                let mut d = AppDataDictionary::new();
-                d.insert(
-                    APP_COMPONENTS_COMPONENT_ID,
-                    encode_components_list(&[GROUP_ADMIN_POLICY_COMPONENT_ID].into()),
-                );
-                d.insert(
-                    GROUP_ADMIN_POLICY_COMPONENT_ID,
-                    encode_admin_policy(&[raw_pubkey(0x11)]).unwrap(),
-                );
-                d
-            },
-            &[GROUP_LIFECYCLE_COMPONENT_ID],
-            &[GROUP_LIFECYCLE_COMPONENT_ID],
-        );
+        let (mut lc_alice, mut lc_bob) = no_lifecycle_group(&[GROUP_LIFECYCLE_COMPONENT_ID]);
         let unrelated_enable = build_and_process_commit(
             &mut lc_alice,
             &mut lc_bob,
             vec![],
             vec![
-                Proposal::AppDataUpdate(Box::new(AppDataUpdateProposal::update(
+                update(
                     APP_COMPONENTS_COMPONENT_ID,
-                    encode_components_list(&req_lc),
-                ))),
-                Proposal::AppDataUpdate(Box::new(AppDataUpdateProposal::update(
-                    GROUP_LIFECYCLE_COMPONENT_ID,
-                    encode_group_lifecycle_v1(GroupLifecycleV1::Active),
-                ))),
-                Proposal::AppDataUpdate(Box::new(AppDataUpdateProposal::update(
-                    GROUP_PROFILE_COMPONENT_ID,
-                    encode_group_profile("extra", "prop").unwrap(),
-                ))),
+                    encode_components_list(&WITH_LIFECYCLE.into()),
+                ),
+                lifecycle(GroupLifecycleV1::Active),
+                profile("extra", "prop"),
             ],
         );
         assert!(matches!(
-            validate_group_lifecycle_transition_inner(
-                &lc_bob.group,
-                &unrelated_enable,
-                LeafNodeIndex::new(0),
-                None,
-            ),
+            validate(&lc_bob, &unrelated_enable),
             Err(EngineError::Other(msg)) if msg == "commit is invalid: lifecycle enablement contains unrelated proposals"
         ));
     }
@@ -6132,18 +5542,15 @@ mod tests {
         assert!(refuse_local_group_context_entry(NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID).is_err());
         assert!(validate_initial_app_component(&bad_component).is_err());
 
-        let mandatory = [
-            GROUP_ADMIN_POLICY_COMPONENT_ID,
-            ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
-            NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
-        ];
-        let required_ctx = current_profile_extensions(
-            mandatory,
-            true,
-            false,
-            &[ExtensionType::AppDataDictionary],
-            &[ProposalType::AppDataUpdate],
-        );
+        let required_ctx = CurrentContext {
+            components: &[
+                MANDATORY[0],
+                MANDATORY[1],
+                NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
+            ],
+            ..CURRENT
+        }
+        .extensions(None);
         let err =
             validate_current_profile_group_context(&required_ctx, "required 0x8014").unwrap_err();
         assert!(
@@ -6152,15 +5559,7 @@ mod tests {
             "{err}"
         );
 
-        let mut base_dict = AppDataDictionary::new();
-        base_dict.insert(
-            APP_COMPONENTS_COMPONENT_ID,
-            encode_components_list(&[GROUP_ADMIN_POLICY_COMPONENT_ID].into()),
-        );
-        base_dict.insert(
-            GROUP_ADMIN_POLICY_COMPONENT_ID,
-            encode_admin_policy(&[raw_pubkey(0x11)]).unwrap(),
-        );
+        let base_dict = admin_dictionary(&[GROUP_ADMIN_POLICY_COMPONENT_ID]);
         let (mut r_alice, mut r_bob) = raw_two_member_group(base_dict, &[], &[]);
         let staged_update = build_and_process_commit(
             &mut r_alice,
@@ -6191,15 +5590,7 @@ mod tests {
         )
         .expect("a Commit's AppDataUpdate for 0x8014 is an opaque replacement");
 
-        let mut eph_dict = AppDataDictionary::new();
-        eph_dict.insert(
-            APP_COMPONENTS_COMPONENT_ID,
-            encode_components_list(&[GROUP_ADMIN_POLICY_COMPONENT_ID].into()),
-        );
-        eph_dict.insert(
-            GROUP_ADMIN_POLICY_COMPONENT_ID,
-            encode_admin_policy(&[raw_pubkey(0x11)]).unwrap(),
-        );
+        let eph_dict = admin_dictionary(&[GROUP_ADMIN_POLICY_COMPONENT_ID]);
         let eph_caps = openmls::prelude::Capabilities::new(
             None,
             Some(&[crate::engine::DEFAULT_CIPHERSUITE]),

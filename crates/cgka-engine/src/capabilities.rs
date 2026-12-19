@@ -108,14 +108,15 @@ pub(crate) fn leaf_capabilities(
     )
 }
 
-/// Derive the `RequiredCapabilities` extension for a new group. Includes
-/// every `Required` feature + every `TransportRequired` feature whose
-/// transport is listed in `active_transports`.
-pub(crate) fn required_capabilities_extension(
+/// Derive the group's capabilities and its MLS `RequiredCapabilities` extension.
+/// Include every `Required` feature, each `TransportRequired` feature for an
+/// active transport, and caller-requested features even when `Optional`.
+pub(crate) fn required_capabilities_extension_for_features(
     registry: &FeatureRegistry,
     active_transports: &[TransportKind],
+    requested: &[Feature],
     protocol_profile: ProtocolProfile,
-) -> (GroupCapabilities, RequiredCapabilitiesExtension) {
+) -> Result<(GroupCapabilities, RequiredCapabilitiesExtension), EngineError> {
     let mut caps = GroupCapabilities::default();
     caps.insert(CTCapability::Extension(u16::from(
         ExtensionType::AppDataDictionary,
@@ -142,33 +143,6 @@ pub(crate) fn required_capabilities_extension(
             _ => {}
         }
     }
-
-    let ext_types: Vec<ExtensionType> = caps
-        .extensions
-        .iter()
-        .map(|t| ExtensionType::from(*t))
-        .collect();
-    let proposal_types: Vec<ProposalType> = caps
-        .proposals
-        .iter()
-        .map(|t| ProposalType::from(*t))
-        .collect();
-
-    let ext = RequiredCapabilitiesExtension::new(&ext_types, &proposal_types, &[]);
-    (caps, ext)
-}
-
-/// Derive RequiredCapabilities and additionally force specific caller-
-/// requested features to be required for this group, even when their registry
-/// level is `Optional`.
-pub(crate) fn required_capabilities_extension_for_features(
-    registry: &FeatureRegistry,
-    active_transports: &[TransportKind],
-    requested: &[Feature],
-    protocol_profile: ProtocolProfile,
-) -> Result<(GroupCapabilities, RequiredCapabilitiesExtension), EngineError> {
-    let (mut caps, _) =
-        required_capabilities_extension(registry, active_transports, protocol_profile);
     for feature in requested {
         let req = registry
             .get(feature)
@@ -194,7 +168,8 @@ pub(crate) fn required_capabilities_extension_for_features(
                 .into(),
         ));
     }
-    Ok((caps.clone(), extension_from_group_capabilities(&caps)))
+    let extension = extension_from_group_capabilities(&caps);
+    Ok((caps, extension))
 }
 
 pub(crate) fn extension_from_group_capabilities(
@@ -232,8 +207,7 @@ pub(crate) fn advertised_capabilities_of_leaf(
     leaf: &openmls::prelude::LeafNode,
 ) -> GroupCapabilities {
     let mut out = advertised_capabilities_from_caps(leaf.capabilities());
-    out.app_components = crate::app_components::app_components_of_leaf(leaf)
-        .unwrap_or_else(|_| AppComponentSet::default());
+    out.app_components = crate::app_components::app_components_of_leaf(leaf).unwrap_or_default();
     out
 }
 

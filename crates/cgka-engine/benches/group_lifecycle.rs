@@ -242,6 +242,16 @@ impl TransportPeeler for DeferredBenchPeeler {
 
 // ── Engine construction ─────────────────────────────────────────────────────
 
+fn bench_builder(
+    identity: &[u8],
+    storage: SqliteAccountStorage,
+) -> EngineBuilder<SqliteAccountStorage> {
+    EngineBuilder::new(storage)
+        .identity(pad32(identity))
+        .account_identity_proof_signer(proof_signer(identity))
+        .protocol_profile(ProtocolProfile::Current)
+}
+
 fn build_client(identity: &[u8]) -> Engine<SqliteAccountStorage> {
     build_client_with_storage(identity, SqliteAccountStorage::in_memory().unwrap())
 }
@@ -250,25 +260,19 @@ fn build_client_with_storage(
     identity: &[u8],
     storage: SqliteAccountStorage,
 ) -> Engine<SqliteAccountStorage> {
-    EngineBuilder::new(storage)
-        .identity(pad32(identity))
-        .account_identity_proof_signer(proof_signer(identity))
-        .protocol_profile(ProtocolProfile::Current)
+    bench_builder(identity, storage)
         .peeler(Box::new(BenchPeeler))
         .build()
         .expect("build bench engine")
 }
 
 fn build_retention_client(identity: &[u8]) -> Engine<SqliteAccountStorage> {
-    EngineBuilder::new(SqliteAccountStorage::in_memory().unwrap())
-        .identity(pad32(identity))
-        .account_identity_proof_signer(proof_signer(identity))
+    bench_builder(identity, SqliteAccountStorage::in_memory().unwrap())
         .supported_app_components(
             default_group_components()
                 .into_iter()
                 .chain([GROUP_MESSAGE_RETENTION_COMPONENT_ID]),
         )
-        .protocol_profile(ProtocolProfile::Current)
         .peeler(Box::new(BenchPeeler))
         .build()
         .expect("build retention bench engine")
@@ -280,10 +284,7 @@ fn build_deferred_bench_client(
     peeler: DeferredBenchPeeler,
     audit: &marmot_forensics::SharedRecorder,
 ) -> Engine<SqliteAccountStorage> {
-    EngineBuilder::new(storage)
-        .identity(pad32(identity))
-        .account_identity_proof_signer(proof_signer(identity))
-        .protocol_profile(ProtocolProfile::Current)
+    bench_builder(identity, storage)
         .peeler(Box::new(peeler))
         .recorder(Box::new(audit.clone()))
         .build()
@@ -332,31 +333,23 @@ fn bench_retained_anchor_snapshot(c: &mut Criterion) {
 /// Mint one fresh KeyPackage per invitee identity. Each identity gets its own
 /// throwaway engine because a KeyPackage binds the identity's MLS signer.
 fn invitee_key_packages(count: usize) -> Vec<KeyPackage> {
-    let mut out = Vec::with_capacity(count);
-    for index in 0..count {
-        let identity = format!("bench-invitee-{index}");
-        let mut engine = build_client(identity.as_bytes());
-        out.push(
-            engine
+    (0..count)
+        .map(|index| {
+            build_client(format!("bench-invitee-{index}").as_bytes())
                 .fresh_key_package()
-                .expect("mint invitee key package"),
-        );
-    }
-    out
+                .expect("mint invitee key package")
+        })
+        .collect()
 }
 
 fn retention_invitee_key_packages(count: usize) -> Vec<KeyPackage> {
-    let mut out = Vec::with_capacity(count);
-    for index in 0..count {
-        let identity = format!("bench-retention-invitee-{index}");
-        let mut engine = build_retention_client(identity.as_bytes());
-        out.push(
-            engine
+    (0..count)
+        .map(|index| {
+            build_retention_client(format!("bench-retention-invitee-{index}").as_bytes())
                 .fresh_key_package()
-                .expect("mint retention-aware invitee key package"),
-        );
-    }
-    out
+                .expect("mint retention-aware invitee key package")
+        })
+        .collect()
 }
 
 fn create_request(members: Vec<KeyPackage>) -> CreateGroupRequest {
@@ -480,6 +473,44 @@ fn bench_create_group(c: &mut Criterion) {
 
 // ── join_welcome ────────────────────────────────────────────────────────────
 
+fn short(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+    measurement_ms: u64,
+) {
+    group.warm_up_time(std::time::Duration::from_millis(200));
+    group.measurement_time(std::time::Duration::from_millis(measurement_ms));
+    group.sample_size(10);
+}
+
+fn measure_join(
+    b: &mut criterion::Bencher<'_>,
+    bob: &mut Engine<SqliteAccountStorage>,
+    mut next: impl FnMut() -> TransportMessage,
+) {
+    b.iter_batched(
+        || {
+            let welcome = next();
+            let unsealed = raw_unseal(&welcome);
+            (welcome, unsealed)
+        },
+        |(welcome, unsealed)| bob.join_welcome(welcome, unsealed).expect("join succeeds"),
+        BatchSize::PerIteration,
+    );
+}
+
+fn create_welcomes(
+    alice: &mut Engine<SqliteAccountStorage>,
+    members: Vec<KeyPackage>,
+) -> (GroupId, Vec<TransportMessage>) {
+    let (group_id, result) = alice
+        .create_group(create_request(members))
+        .expect("create_group succeeds");
+    let SendResult::FoundingGroupCreated { welcomes } = result else {
+        panic!("expected FoundingGroupCreated, got {result:?}");
+    };
+    (group_id, seal_and_bind(alice, &welcomes))
+}
+
 fn bench_join_welcome(c: &mut Criterion) {
     let mut group = c.benchmark_group("join_welcome");
     // A join consumes its Welcome, so every iteration needs a fresh one.
@@ -487,9 +518,7 @@ fn bench_join_welcome(c: &mut Criterion) {
     // keep the pool comfortably larger than the iteration count, and keep
     // the iteration count bounded so the joining engine does not accumulate
     // an unrealistic number of groups.
-    group.warm_up_time(std::time::Duration::from_millis(200));
-    group.measurement_time(std::time::Duration::from_millis(300));
-    group.sample_size(10);
+    short(&mut group, 300);
     const PREGENERATED_WELCOMES: usize = 800;
     for stored_key_packages in [1_usize, 8, 32] {
         let mut bob = build_client(b"bench-bob-join");
@@ -505,30 +534,18 @@ fn bench_join_welcome(c: &mut Criterion) {
         // Untimed setup: alice founds a fresh group inviting bob per Welcome.
         let mut welcomes = Vec::with_capacity(PREGENERATED_WELCOMES);
         for _ in 0..PREGENERATED_WELCOMES {
-            let (_group_id, result) = alice
-                .create_group(create_request(vec![bob_kp.clone()]))
-                .expect("create_group succeeds");
-            match result {
-                SendResult::FoundingGroupCreated { welcomes: outbound } => {
-                    welcomes.push(seal_and_bind(&mut alice, &outbound).remove(0));
-                }
-                other => panic!("expected FoundingGroupCreated, got {other:?}"),
-            }
+            welcomes.push(
+                create_welcomes(&mut alice, vec![bob_kp.clone()])
+                    .1
+                    .remove(0),
+            );
         }
         group.bench_function(
             BenchmarkId::from_parameter(format!("{stored_key_packages} stored key packages")),
             |b| {
-                b.iter_batched(
-                    || {
-                        let welcome = welcomes.pop().expect("pre-generated welcome pool");
-                        let unsealed = raw_unseal(&welcome);
-                        (welcome, unsealed)
-                    },
-                    |(welcome, unsealed)| {
-                        bob.join_welcome(welcome, unsealed).expect("join succeeds")
-                    },
-                    BatchSize::PerIteration,
-                );
+                measure_join(b, &mut bob, || {
+                    welcomes.pop().expect("pre-generated welcome pool")
+                })
             },
         );
     }
@@ -539,9 +556,7 @@ fn bench_join_welcome(c: &mut Criterion) {
 /// scan over the group's stored messages.
 fn bench_join_welcome_large_group(c: &mut Criterion) {
     let mut group = c.benchmark_group("join_welcome_large_group");
-    group.warm_up_time(std::time::Duration::from_millis(200));
-    group.measurement_time(std::time::Duration::from_millis(300));
-    group.sample_size(10);
+    short(&mut group, 300);
     const PREGENERATED_WELCOMES: usize = 400;
     const OTHER_MEMBERS: usize = 31;
     let mut bob = build_client(b"bench-bob-join-large");
@@ -552,27 +567,13 @@ fn bench_join_welcome_large_group(c: &mut Criterion) {
     for _ in 0..PREGENERATED_WELCOMES {
         let mut members = other_key_packages.clone();
         members.push(bob_kp.clone());
-        let (_group_id, result) = alice
-            .create_group(create_request(members))
-            .expect("create_group succeeds");
-        match result {
-            SendResult::FoundingGroupCreated { welcomes: outbound } => {
-                // bob's KeyPackage was last, so his Welcome is last.
-                welcomes.push(seal_and_bind(&mut alice, &outbound).pop().unwrap());
-            }
-            other => panic!("expected FoundingGroupCreated, got {other:?}"),
-        }
+        // bob's KeyPackage was last, so his Welcome is last.
+        welcomes.push(create_welcomes(&mut alice, members).1.pop().unwrap());
     }
     group.bench_function("32 members", |b| {
-        b.iter_batched(
-            || {
-                let welcome = welcomes.pop().expect("pre-generated welcome pool");
-                let unsealed = raw_unseal(&welcome);
-                (welcome, unsealed)
-            },
-            |(welcome, unsealed)| bob.join_welcome(welcome, unsealed).expect("join succeeds"),
-            BatchSize::PerIteration,
-        );
+        measure_join(b, &mut bob, || {
+            welcomes.pop().expect("pre-generated welcome pool")
+        });
     });
     group.finish();
 }
@@ -590,9 +591,7 @@ fn prepare_app_send() -> (Engine<SqliteAccountStorage>, GroupId, Vec<u8>) {
 /// Pure application-message encryption and normalized-row persistence.
 fn bench_app_message_send(c: &mut Criterion) {
     let mut group = c.benchmark_group("send_app_message");
-    group.warm_up_time(std::time::Duration::from_millis(200));
-    group.measurement_time(std::time::Duration::from_millis(300));
-    group.sample_size(10);
+    short(&mut group, 300);
     group.bench_function("current profile", |b| {
         b.iter_batched(
             prepare_app_send,
@@ -856,9 +855,7 @@ fn assert_deferred_preflight_contract(
 /// compared on the same machine; they are not a shared-runner CI threshold.
 fn bench_deferred_outbound_preflight_matrix(c: &mut Criterion) {
     let mut group = c.benchmark_group("deferred_outbound_preflight");
-    group.warm_up_time(std::time::Duration::from_millis(200));
-    group.measurement_time(std::time::Duration::from_millis(500));
-    group.sample_size(10);
+    short(&mut group, 500);
 
     for recorder_enabled in [false, true] {
         for members in [1_usize, 5, 9] {
@@ -902,13 +899,8 @@ fn prepare_app_ingest() -> (Engine<SqliteAccountStorage>, TransportMessage) {
     let mut alice = build_client(b"bench-alice-app-ingest");
     let mut bob = build_client(b"bench-bob-app-ingest");
     let bob_kp = bob.fresh_key_package().expect("mint bob key package");
-    let (group_id, create) = alice
-        .create_group(create_request(vec![bob_kp]))
-        .expect("create_group succeeds");
-    let SendResult::FoundingGroupCreated { welcomes } = create else {
-        panic!("expected FoundingGroupCreated");
-    };
-    let welcome = seal_and_bind(&mut alice, &welcomes).remove(0);
+    let (group_id, mut welcomes) = create_welcomes(&mut alice, vec![bob_kp]);
+    let welcome = welcomes.remove(0);
     let unsealed = raw_unseal(&welcome);
     bob.join_welcome(welcome, unsealed).expect("bob joins");
     let result = alice
@@ -929,9 +921,7 @@ fn prepare_app_ingest() -> (Engine<SqliteAccountStorage>, TransportMessage) {
 /// inbound application message.
 fn bench_app_message_ingest(c: &mut Criterion) {
     let mut group = c.benchmark_group("ingest_app_message");
-    group.warm_up_time(std::time::Duration::from_millis(200));
-    group.measurement_time(std::time::Duration::from_millis(300));
-    group.sample_size(10);
+    short(&mut group, 300);
     group.bench_function("current profile", |b| {
         b.iter_batched(
             prepare_app_ingest,
@@ -956,13 +946,8 @@ fn prepare_rejoin_with_history(
     let bob_kp = bob
         .fresh_key_package()
         .expect("mint initial bob key package");
-    let (group_id, create) = alice
-        .create_group(create_request(vec![bob_kp]))
-        .expect("create_group succeeds");
-    let SendResult::FoundingGroupCreated { welcomes } = create else {
-        panic!("expected FoundingGroupCreated");
-    };
-    let welcome = seal_and_bind(&mut alice, &welcomes).remove(0);
+    let (group_id, mut welcomes) = create_welcomes(&mut alice, vec![bob_kp]);
+    let welcome = welcomes.remove(0);
     let unsealed = raw_unseal(&welcome);
     bob.join_welcome(welcome, unsealed)
         .expect("initial join succeeds");
@@ -1023,9 +1008,7 @@ fn prepare_rejoin_with_history(
 /// timed interval; only the second `join_welcome` call is measured.
 fn bench_rejoin_welcome_with_history(c: &mut Criterion) {
     let mut group = c.benchmark_group("rejoin_welcome_with_history");
-    group.warm_up_time(std::time::Duration::from_millis(200));
-    group.measurement_time(std::time::Duration::from_millis(300));
-    group.sample_size(10);
+    short(&mut group, 300);
     for retained_commits in [0_usize, 8, 32] {
         group.bench_function(
             BenchmarkId::from_parameter(format!("{retained_commits} retained commits")),
@@ -1072,9 +1055,7 @@ fn prepare_canonical_advance(
 /// timed interval.
 fn bench_canonical_advance_with_history(c: &mut Criterion) {
     let mut group = c.benchmark_group("canonical_advance_with_history");
-    group.warm_up_time(std::time::Duration::from_millis(200));
-    group.measurement_time(std::time::Duration::from_millis(300));
-    group.sample_size(10);
+    short(&mut group, 300);
     for retained_commits in [0_usize, 8, 32] {
         group.bench_function(
             BenchmarkId::from_parameter(format!("{retained_commits} retained commits")),
@@ -1135,14 +1116,11 @@ mod post_quantum {
     /// chat requires.
     fn build(identity: &[u8], suite: Ciphersuite) -> Engine<SqliteAccountStorage> {
         let seed: [u8; 32] = Sha256::digest(identity).into();
-        EngineBuilder::new(SqliteAccountStorage::in_memory().unwrap())
-            .identity(pad32(identity))
-            .account_identity_proof_signer(proof_signer(identity))
+        bench_builder(identity, SqliteAccountStorage::in_memory().unwrap())
             .account_identity_proof_v3_signer(Arc::new(BenchV3Signer {
                 classical: signing_key(identity),
                 pq: MlDsa44ProofKeyPair::from_seed(seed),
             }))
-            .protocol_profile(ProtocolProfile::Current)
             .ciphersuite(suite)
             .peeler(Box::new(BenchPeeler))
             .build()
@@ -1212,15 +1190,9 @@ mod post_quantum {
         msg
     }
 
-    fn short(group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>) {
-        group.warm_up_time(std::time::Duration::from_millis(200));
-        group.measurement_time(std::time::Duration::from_millis(500));
-        group.sample_size(10);
-    }
-
     pub(super) fn bench(c: &mut Criterion) {
         let mut group = c.benchmark_group("pq_group_lifecycle");
-        short(&mut group);
+        short(&mut group, 500);
         for (label, suite) in SUITES {
             for invitees in [1_usize, 8, 32] {
                 let members = key_packages("bench-pq-invitee", suite, invitees);
@@ -1238,18 +1210,10 @@ mod post_quantum {
                 .expect("mint bob key package");
             let mut alice = build(b"bench-pq-alice-join", suite);
             group.bench_function(format!("join_welcome/{label}"), |b| {
-                b.iter_batched(
-                    || {
-                        let (_, outbound) = create(&mut alice, suite, vec![bob_kp.clone()]);
-                        let welcome = seal_and_bind(&mut alice, &outbound).remove(0);
-                        let unsealed = raw_unseal(&welcome);
-                        (welcome, unsealed)
-                    },
-                    |(welcome, unsealed)| {
-                        bob.join_welcome(welcome, unsealed).expect("join succeeds")
-                    },
-                    BatchSize::PerIteration,
-                );
+                measure_join(b, &mut bob, || {
+                    let (_, outbound) = create(&mut alice, suite, vec![bob_kp.clone()]);
+                    seal_and_bind(&mut alice, &outbound).remove(0)
+                });
             });
 
             // Sending alone runs alice's sender ratchet ahead of bob, so the
