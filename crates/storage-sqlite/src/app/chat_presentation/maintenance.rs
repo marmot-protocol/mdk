@@ -105,35 +105,14 @@ impl SqliteAppStorage {
         after: Option<&str>,
     ) -> StorageResult<Vec<ChatPresentationInput>> {
         let after = canonical_group_id_hex_opt(after);
-        self.connection.with_transaction(|| {
-            let groups = {
-                let conn = self.lock()?;
-                let mut query = conn
-                    .prepare_cached(
-                        "SELECT group_id_hex FROM chat_list_rows WHERE group_id_hex>?1
-                     ORDER BY group_id_hex LIMIT ?2",
-                    )
-                    .storage()?;
-                query
-                    .query_map(
-                        params![
-                            after.as_deref().unwrap_or(""),
-                            CHAT_PRESENTATION_BATCH_LIMIT as i64
-                        ],
-                        |row| row.get::<_, String>(0),
-                    )
-                    .storage()?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .storage()?
-            };
-            groups
-                .iter()
-                .map(|group| {
-                    self.chat_presentation_input(group)?
-                        .ok_or_else(|| invalid("presentation row disappeared"))
-                })
-                .collect()
-        })
+        self.presentation_batch_inputs(
+            "SELECT group_id_hex FROM chat_list_rows WHERE group_id_hex>?1
+               ORDER BY group_id_hex LIMIT ?2",
+            params![
+                after.as_deref().unwrap_or(""),
+                CHAT_PRESENTATION_BATCH_LIMIT as i64
+            ],
+        )
     }
 
     /// Refresh and complete one queued initialization in the same transaction.

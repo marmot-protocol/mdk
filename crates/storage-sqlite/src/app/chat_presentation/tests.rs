@@ -1,16 +1,11 @@
 use super::*;
 use crate::SqlCipherKey;
-#[cfg(test)]
 use crate::SqliteAccountStorage;
 
 #[test]
 fn presented_rows_expose_draft_versions_for_identical_edits_and_deletion() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "11");
-    let input = app.chat_presentation_input("11").unwrap().unwrap();
-    app.store_chat_presentation(&input, &value("bb", "Peer", 1))
-        .unwrap();
+    let (_store, app) = seeded_chat();
+    save_selected(&app, &value("bb", "Peer", 1));
     let read = || {
         app.read_presented_chat_list(crate::ChatListQuery::default(), Some("11"))
             .unwrap()
@@ -149,6 +144,47 @@ fn presented_row_named_by_a_head_resolved_before_a_stitch_reads_the_successor() 
     assert!(snapshot.rows[0].presentation.title == PresentationText::Literal("Successor".into()));
 }
 
+#[track_caller]
+fn seeded_chat() -> (SqliteAccountStorage, SqliteAppStorage) {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    seed(&store, "11");
+    (store, app)
+}
+
+#[track_caller]
+fn write_sql(store: &SqliteAccountStorage, sql: &str, params: impl rusqlite::Params) {
+    store.lock().unwrap().execute(sql, params).unwrap();
+}
+
+#[track_caller]
+fn fixture_input(app: &SqliteAppStorage) -> ChatPresentationInput {
+    app.chat_presentation_input("11").unwrap().unwrap()
+}
+
+#[track_caller]
+fn selected_chat(app: &SqliteAppStorage) -> ChatPresentationRead {
+    app.chat_presentation("11").unwrap()
+}
+
+#[track_caller]
+fn pending_inputs(app: &SqliteAppStorage) -> Vec<ChatPresentationInput> {
+    app.pending_chat_presentation_inputs().unwrap()
+}
+
+#[track_caller]
+fn peer_dependents(app: &SqliteAppStorage) -> Vec<String> {
+    app.chat_presentation_dependents(&"bb".repeat(32), None)
+        .unwrap()
+}
+
+#[track_caller]
+fn initialize_row(app: &SqliteAppStorage, id: &str) -> bool {
+    app.initialize_chat_presentation_row(&"aa".repeat(32), id, &|_, _| false)
+        .unwrap()
+}
+
+#[track_caller]
 fn seed(store: &SqliteAccountStorage, id: &str) {
     let conn = store.lock().unwrap();
     conn.execute("INSERT INTO account_groups(group_id_hex, endpoint, profile_name, updated_at, member_count) VALUES (?1, 'fixture', '', 7, 2)", [id]).unwrap();
@@ -185,9 +221,7 @@ fn value(peer: &str, name: &str, rev: u64) -> StoredChatPresentation {
 
 #[test]
 fn presented_chat_preview_retention_comes_from_selected_message() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "11");
+    let (_store, app) = seeded_chat();
     let event = crate::StoredAppEvent {
         group_id_hex: "11".to_owned(),
         message_id_hex: "message".to_owned(),
@@ -212,9 +246,7 @@ fn presented_chat_preview_retention_comes_from_selected_message() {
     .unwrap();
     app.refresh_chat_list_rows(&"aa".repeat(32), &|_, _| false)
         .unwrap();
-    let input = app.chat_presentation_input("11").unwrap().unwrap();
-    app.store_chat_presentation(&input, &value("bb", "Peer", 1))
-        .unwrap();
+    save_selected(&app, &value("bb", "Peer", 1));
     for group in [None, Some("11")] {
         let snapshot = app
             .read_presented_chat_list(crate::ChatListQuery::default(), group)
@@ -235,11 +267,7 @@ fn selected_value_reopens_without_mutation_and_keeps_activity() {
     let key = SqlCipherKey::raw([0x21; 32]);
     let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
     seed(&store, "11");
-    let input = store
-        .app_storage()
-        .chat_presentation_input("11")
-        .unwrap()
-        .unwrap();
+    let input = fixture_input(&store.app_storage());
     let expected = value("bb", "Peer name", 4);
     assert_eq!(
         store
@@ -264,15 +292,11 @@ fn selected_value_reopens_without_mutation_and_keeps_activity() {
     let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
     let app = store.app_storage();
     assert_eq!(
-        app.chat_presentation("11").unwrap(),
+        selected_chat(&app),
         ChatPresentationRead::Ready(Box::new(expected))
     );
     assert_eq!(app.chat_presentation_version().unwrap(), version);
-    assert_eq!(
-        app.chat_presentation_dependents(&"bb".repeat(32), None)
-            .unwrap(),
-        ["11"]
-    );
+    assert_eq!(peer_dependents(&app), ["11"]);
     assert_eq!(
         store
             .lock()
@@ -282,16 +306,14 @@ fn selected_value_reopens_without_mutation_and_keeps_activity() {
             .unwrap(),
         19
     );
-    assert!(app.pending_chat_presentation_inputs().unwrap().is_empty());
+    assert!(pending_inputs(&app).is_empty());
 }
 #[test]
 fn source_generation_and_store_epoch_reject_stale_preparation() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "11");
+    let (store, app) = seeded_chat();
     let other = SqliteAccountStorage::in_memory().unwrap();
     seed(&other, "11");
-    let old = app.chat_presentation_input("11").unwrap().unwrap();
+    let old = fixture_input(&app);
     let v = value("bb", "Old peer", 1);
     assert_eq!(
         other
@@ -303,42 +325,26 @@ fn source_generation_and_store_epoch_reject_stale_preparation() {
     app.store_chat_presentation(&old, &v).unwrap();
     app.set_chat_presentation_members("11", &["aa".repeat(32), "cc".repeat(32)])
         .unwrap();
-    assert_eq!(
-        app.chat_presentation("11").unwrap(),
-        ChatPresentationRead::Pending
-    );
-    assert!(
-        app.chat_presentation_dependents(&"bb".repeat(32), None)
-            .unwrap()
-            .is_empty()
-    );
+    assert_eq!(selected_chat(&app), ChatPresentationRead::Pending);
+    assert!(peer_dependents(&app).is_empty());
     assert_eq!(
         app.store_chat_presentation(&old, &v).unwrap(),
         ChatPresentationWrite::Stale
     );
-    let current = app.chat_presentation_input("11").unwrap().unwrap();
+    let current = fixture_input(&app);
     app.store_chat_presentation(&current, &value("cc", "New peer", 2))
         .unwrap();
-    store
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE account_groups SET profile_name = 'Custom' WHERE group_id_hex = '11'",
-            [],
-        )
-        .unwrap();
+    write_sql(
+        &store,
+        "UPDATE account_groups SET profile_name = 'Custom' WHERE group_id_hex = '11'",
+        [],
+    );
     assert_eq!(
         app.store_chat_presentation(&current, &value("cc", "New peer", 2))
             .unwrap(),
         ChatPresentationWrite::Stale
     );
-    assert_eq!(
-        app.chat_presentation_input("11")
-            .unwrap()
-            .unwrap()
-            .group_name,
-        "Custom"
-    );
+    assert_eq!(fixture_input(&app).group_name, "Custom");
 }
 #[test]
 fn backfill_is_bounded_and_resumes_from_persisted_pending_rows() {
@@ -349,10 +355,7 @@ fn backfill_is_bounded_and_resumes_from_persisted_pending_rows() {
     for i in 0..57 {
         seed(&store, &format!("{i:04x}"));
     }
-    let first = store
-        .app_storage()
-        .pending_chat_presentation_inputs()
-        .unwrap();
+    let first = pending_inputs(&store.app_storage());
     assert_eq!(first.len(), 50);
     for input in first.iter().take(13) {
         store
@@ -363,61 +366,49 @@ fn backfill_is_bounded_and_resumes_from_persisted_pending_rows() {
     drop(store);
     let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
     let app = store.app_storage();
-    let next = app.pending_chat_presentation_inputs().unwrap();
+    let next = pending_inputs(&app);
     assert_eq!(next.len(), 44);
     assert_eq!(next[0].group_id_hex, "000d");
     for input in next {
         app.store_chat_presentation(&input, &value("bb", "Peer", 0))
             .unwrap();
     }
-    assert!(app.pending_chat_presentation_inputs().unwrap().is_empty());
+    assert!(pending_inputs(&app).is_empty());
     // The worker's presentation pass rests once nothing is pending.
     assert!(!app.chat_presentation_work_pending().unwrap());
     seed(&store, "0000a"); // New work can sort before the previous completion boundary.
-    assert_eq!(app.pending_chat_presentation_inputs().unwrap().len(), 1);
+    assert_eq!(pending_inputs(&app).len(), 1);
     assert!(app.chat_presentation_work_pending().unwrap());
 }
 #[test]
 fn failed_dependency_write_rolls_back_value_and_revision() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "11");
+    let (store, app) = seeded_chat();
     let before = app.chat_presentation_version().unwrap();
     store.lock().unwrap().execute_batch("CREATE TRIGGER fail_dependency BEFORE INSERT ON chat_presentation_dependencies BEGIN SELECT RAISE(ABORT, 'injected'); END;").unwrap();
-    let input = app.chat_presentation_input("11").unwrap().unwrap();
+    let input = fixture_input(&app);
     assert_fails_with(
         app.store_chat_presentation(&input, &value("bb", "Peer", 1)),
         "injected",
     );
-    assert_eq!(
-        app.chat_presentation("11").unwrap(),
-        ChatPresentationRead::Pending
-    );
+    assert_eq!(selected_chat(&app), ChatPresentationRead::Pending);
     assert_eq!(app.chat_presentation_version().unwrap(), before);
 }
 #[test]
 fn oversized_presentation_is_refused_before_it_is_stored() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "11");
+    let (_store, app) = seeded_chat();
     let before = app.chat_presentation_version().unwrap();
-    let input = app.chat_presentation_input("11").unwrap().unwrap();
+    let input = fixture_input(&app);
     assert_fails_with(
         app.store_chat_presentation(&input, &value("bb", &"x".repeat(70_000), 1)),
         "oversized chat presentation",
     );
-    assert_eq!(
-        app.chat_presentation("11").unwrap(),
-        ChatPresentationRead::Pending
-    );
+    assert_eq!(selected_chat(&app), ChatPresentationRead::Pending);
     assert_eq!(app.chat_presentation_version().unwrap(), before);
 }
 #[test]
 fn profile_order_and_missing_unknown_format_are_explicit() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "11");
-    let input = app.chat_presentation_input("11").unwrap().unwrap();
+    let (store, app) = seeded_chat();
+    let input = fixture_input(&app);
     app.store_chat_presentation(&input, &value("bb", "New", 9))
         .unwrap();
     assert_eq!(
@@ -434,14 +425,11 @@ fn profile_order_and_missing_unknown_format_are_explicit() {
         value: value("bb", "Peer", 0),
     })
     .unwrap();
-    store
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE chat_list_rows SET presentation_json = ?1",
-            [serde_json::to_vec(&json).unwrap()],
-        )
-        .unwrap();
+    write_sql(
+        &store,
+        "UPDATE chat_list_rows SET presentation_json = ?1",
+        [serde_json::to_vec(&json).unwrap()],
+    );
     assert_fails_with(
         app.chat_presentation("11"),
         "unsupported chat presentation format",
@@ -452,17 +440,14 @@ fn profile_order_and_missing_unknown_format_are_explicit() {
         ChatPresentationWrite::Applied
     );
     assert!(matches!(
-        app.chat_presentation("11").unwrap(),
+        selected_chat(&app),
         ChatPresentationRead::Ready(_)
     ));
-    store
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE chat_list_rows SET presentation_json = ?1",
-            [br#"{"format":"private profile sentinel"}"#.as_slice()],
-        )
-        .unwrap();
+    write_sql(
+        &store,
+        "UPDATE chat_list_rows SET presentation_json = ?1",
+        [br#"{"format":"private profile sentinel"}"#.as_slice()],
+    );
     let error = app.chat_presentation("11").unwrap_err();
     assert!(!format!("{error:?}").contains("private profile sentinel"));
     let before_repair = app.chat_presentation_version().unwrap();
@@ -473,36 +458,28 @@ fn profile_order_and_missing_unknown_format_are_explicit() {
     );
     assert!(app.chat_presentation_version().unwrap().revision > before_repair.revision);
     assert!(matches!(
-        app.chat_presentation("11").unwrap(),
+        selected_chat(&app),
         ChatPresentationRead::Ready(_)
     ));
     // Reset/deletion cannot leave a dependency behind.
-    store
-        .lock()
-        .unwrap()
-        .execute("DELETE FROM account_groups WHERE group_id_hex = '11'", [])
-        .unwrap();
-    assert!(
-        app.chat_presentation_dependents(&"bb".repeat(32), None)
-            .unwrap()
-            .is_empty()
+    write_sql(
+        &store,
+        "DELETE FROM account_groups WHERE group_id_hex = '11'",
+        [],
     );
+    assert!(peer_dependents(&app).is_empty());
 }
 
 #[test]
 fn deleted_and_recreated_row_rejects_old_prepared_value() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     seed(&store, "11");
-    let old = store
-        .app_storage()
-        .chat_presentation_input("11")
-        .unwrap()
-        .unwrap();
-    store
-        .lock()
-        .unwrap()
-        .execute("DELETE FROM account_groups WHERE group_id_hex = '11'", [])
-        .unwrap();
+    let old = fixture_input(&store.app_storage());
+    write_sql(
+        &store,
+        "DELETE FROM account_groups WHERE group_id_hex = '11'",
+        [],
+    );
     assert!(
         store
             .app_storage()
@@ -523,10 +500,8 @@ fn deleted_and_recreated_row_rejects_old_prepared_value() {
 
 #[test]
 fn bookkeeping_only_profile_progress_does_not_notify_or_allow_unversioned_rollback() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "11");
-    let input = app.chat_presentation_input("11").unwrap().unwrap();
+    let (_store, app) = seeded_chat();
+    let input = fixture_input(&app);
     app.store_chat_presentation(&input, &value("bb", "Same name", 1))
         .unwrap();
     let version = app.chat_presentation_version().unwrap();
@@ -543,35 +518,24 @@ fn bookkeeping_only_profile_progress_does_not_notify_or_allow_unversioned_rollba
 
 #[test]
 fn unchanged_source_observations_keep_a_ready_selection_and_generation() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "11");
-    let input = app.chat_presentation_input("11").unwrap().unwrap();
+    let (store, app) = seeded_chat();
+    let input = fixture_input(&app);
     let selected = value("bb", "Peer", 1);
     app.store_chat_presentation(&input, &selected).unwrap();
     let version = app.chat_presentation_version().unwrap();
     app.set_chat_presentation_members("11", &["BB".repeat(32), "aa".repeat(32)])
         .unwrap();
-    store
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE account_groups SET updated_at = 9, profile_name = '' WHERE group_id_hex = '11'",
-            [],
-        )
-        .unwrap();
+    write_sql(
+        &store,
+        "UPDATE account_groups SET updated_at = 9, profile_name = '' WHERE group_id_hex = '11'",
+        [],
+    );
     assert_eq!(
-        app.chat_presentation("11").unwrap(),
+        selected_chat(&app),
         ChatPresentationRead::Ready(Box::new(selected))
     );
     assert_eq!(app.chat_presentation_version().unwrap(), version);
-    assert_eq!(
-        app.chat_presentation_input("11")
-            .unwrap()
-            .unwrap()
-            .source_version,
-        input.source_version
-    );
+    assert_eq!(fixture_input(&app).source_version, input.source_version);
 }
 
 #[test]
@@ -581,25 +545,18 @@ fn same_subject_source_changes_reopen_as_last_known_and_identical_repair_does_no
     let key = SqlCipherKey::raw([0x23; 32]);
     let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
     seed(&store, "11");
-    let input = store
-        .app_storage()
-        .chat_presentation_input("11")
-        .unwrap()
-        .unwrap();
+    let input = fixture_input(&store.app_storage());
     let selected = value("bb", "Peer", 1);
     store
         .app_storage()
         .store_chat_presentation(&input, &selected)
         .unwrap();
     let version = store.app_storage().chat_presentation_version().unwrap();
-    store
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE account_groups SET image_media_type='image/jpeg' WHERE group_id_hex='11'",
-            [],
-        )
-        .unwrap();
+    write_sql(
+        &store,
+        "UPDATE account_groups SET image_media_type='image/jpeg' WHERE group_id_hex='11'",
+        [],
+    );
     drop(store);
     let store = SqliteAccountStorage::open_encrypted(&path, &key)
         .unwrap()
@@ -607,11 +564,11 @@ fn same_subject_source_changes_reopen_as_last_known_and_identical_repair_does_no
     let mut last_known = selected.clone();
     last_known.presentation.resolution = PresentationResolution::LastKnown;
     assert_eq!(
-        store.chat_presentation("11").unwrap(),
+        selected_chat(&store),
         ChatPresentationRead::Ready(Box::new(last_known))
     );
     assert_eq!(store.chat_presentation_version().unwrap(), version);
-    let pending = store.pending_chat_presentation_inputs().unwrap();
+    let pending = pending_inputs(&store);
     assert_eq!(pending.len(), 1);
     assert_eq!(
         store
@@ -619,10 +576,10 @@ fn same_subject_source_changes_reopen_as_last_known_and_identical_repair_does_no
             .unwrap(),
         ChatPresentationWrite::Applied
     ); // Applied can mean only that durable source progress became clean.
-    assert!(store.pending_chat_presentation_inputs().unwrap().is_empty());
+    assert!(pending_inputs(&store).is_empty());
     assert_eq!(store.chat_presentation_version().unwrap(), version);
     assert_eq!(
-        store.chat_presentation("11").unwrap(),
+        selected_chat(&store),
         ChatPresentationRead::Ready(Box::new(selected))
     );
 }
@@ -635,15 +592,7 @@ fn malformed_member_identity_clears_peer_evidence() {
         .app_storage()
         .set_chat_presentation_members("11", &["aa".repeat(32), "bb".repeat(16)])
         .unwrap();
-    assert!(
-        store
-            .app_storage()
-            .chat_presentation_input("11")
-            .unwrap()
-            .unwrap()
-            .members
-            .is_empty()
-    );
+    assert!(fixture_input(&store.app_storage()).members.is_empty());
 }
 
 #[track_caller]
@@ -658,8 +607,9 @@ fn assert_fails_with<T: std::fmt::Debug, E: std::fmt::Display>(
     );
 }
 
+#[track_caller]
 fn save_selected(store: &SqliteAppStorage, selected: &StoredChatPresentation) {
-    let input = store.chat_presentation_input("11").unwrap().unwrap();
+    let input = fixture_input(store);
     store.store_chat_presentation(&input, selected).unwrap();
 }
 fn put_avatar_component(store: &SqliteAccountStorage, url: &str) {
@@ -680,15 +630,13 @@ fn put_avatar_component(store: &SqliteAccountStorage, url: &str) {
 }
 #[test]
 fn avatar_component_insert_replace_clear_and_delete_keep_work_and_display_consistent() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "11");
+    let (store, app) = seeded_chat();
     let peer = value("bb", "Peer", 1);
     save_selected(&app, &peer);
     let initial = app.chat_presentation_version().unwrap();
     put_avatar_component(&store, "https://example.com/first.png");
-    assert_eq!(app.pending_chat_presentation_inputs().unwrap().len(), 1);
-    let ChatPresentationRead::Ready(retained) = app.chat_presentation("11").unwrap() else {
+    assert_eq!(pending_inputs(&app).len(), 1);
+    let ChatPresentationRead::Ready(retained) = selected_chat(&app) else {
         panic!("lost peer display");
     };
     assert_eq!(
@@ -705,11 +653,11 @@ fn avatar_component_insert_replace_clear_and_delete_keep_work_and_display_consis
     save_selected(&app, &group);
     let ready = app.chat_presentation_version().unwrap();
     put_avatar_component(&store, "https://example.com/first.png");
-    assert!(app.pending_chat_presentation_inputs().unwrap().is_empty());
+    assert!(pending_inputs(&app).is_empty());
     put_avatar_component(&store, "https://example.com/second.png");
-    assert_eq!(app.pending_chat_presentation_inputs().unwrap().len(), 1);
+    assert_eq!(pending_inputs(&app).len(), 1);
     assert_eq!(app.chat_presentation_version().unwrap(), ready);
-    let ChatPresentationRead::Ready(retained) = app.chat_presentation("11").unwrap() else {
+    let ChatPresentationRead::Ready(retained) = selected_chat(&app) else {
         panic!("lost replacement display");
     };
     assert!(retained.presentation.avatar == group.presentation.avatar);
@@ -720,32 +668,19 @@ fn avatar_component_insert_replace_clear_and_delete_keep_work_and_display_consis
     save_selected(&app, &group);
     // Clearing uses a valid encoded absent component, not just deletion of its row.
     put_avatar_component(&store, "");
-    assert_eq!(
-        app.chat_presentation("11").unwrap(),
-        ChatPresentationRead::Pending
-    );
-    assert!(
-        app.chat_presentation_dependents(&"bb".repeat(32), None)
-            .unwrap()
-            .is_empty()
-    );
-    assert_eq!(app.pending_chat_presentation_inputs().unwrap().len(), 1);
+    assert_eq!(selected_chat(&app), ChatPresentationRead::Pending);
+    assert!(peer_dependents(&app).is_empty());
+    assert_eq!(pending_inputs(&app).len(), 1);
     save_selected(&app, &peer);
     put_avatar_component(&store, "https://example.com/second.png");
     save_selected(&app, &group);
-    store
-        .lock()
-        .unwrap()
-        .execute(
-            "DELETE FROM account_group_app_components WHERE group_id_hex='11' AND component_id=?1",
-            [GROUP_AVATAR_URL_COMPONENT_ID],
-        )
-        .unwrap();
-    assert_eq!(
-        app.chat_presentation("11").unwrap(),
-        ChatPresentationRead::Pending
+    write_sql(
+        &store,
+        "DELETE FROM account_group_app_components WHERE group_id_hex='11' AND component_id=?1",
+        [GROUP_AVATAR_URL_COMPONENT_ID],
     );
-    assert_eq!(app.pending_chat_presentation_inputs().unwrap().len(), 1);
+    assert_eq!(selected_chat(&app), ChatPresentationRead::Pending);
+    assert_eq!(pending_inputs(&app).len(), 1);
 }
 #[test]
 fn removing_group_name_or_required_image_material_never_returns_removed_display() {
@@ -756,15 +691,13 @@ fn removing_group_name_or_required_image_material_never_returns_removed_display(
         "image_nonce_hex",
         "image_upload_key_hex",
     ] {
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        let app = store.app_storage();
-        seed(&store, "11");
+        let (store, app) = seeded_chat();
         store.lock().unwrap().execute(
             "UPDATE account_groups SET profile_name='Custom', image_hash_hex=?1, image_key_hex=?2,
                 image_nonce_hex=?3, image_upload_key_hex=?4 WHERE group_id_hex='11'",
             params!["01".repeat(32), "02".repeat(32), "03".repeat(12), "04".repeat(32)],
         ).unwrap();
-        let input = app.chat_presentation_input("11").unwrap().unwrap();
+        let input = fixture_input(&app);
         let mut selected = value("bb", "Custom", 1);
         selected.presentation.title_source = PresentationSource::Group;
         selected.presentation.avatar_source = PresentationSource::Group;
@@ -773,33 +706,28 @@ fn removing_group_name_or_required_image_material_never_returns_removed_display(
             cache_key: "group fixture".into(),
         };
         save_selected(&app, &selected);
-        store
-            .lock()
-            .unwrap()
-            .execute(
-                &format!("UPDATE account_groups SET {column}='' WHERE group_id_hex='11'"),
-                [],
-            )
-            .unwrap();
+        write_sql(
+            &store,
+            &format!("UPDATE account_groups SET {column}='' WHERE group_id_hex='11'"),
+            [],
+        );
         assert_eq!(
-            app.chat_presentation("11").unwrap(),
+            selected_chat(&app),
             ChatPresentationRead::Pending,
             "{column}"
         );
-        assert_eq!(app.pending_chat_presentation_inputs().unwrap().len(), 1);
+        assert_eq!(pending_inputs(&app).len(), 1);
     }
 }
 
 #[test]
 fn catchup_checkpoint_and_batch_roll_back_together_and_fence_old_workers() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "11");
+    let (store, app) = seeded_chat();
     seed(&store, "22");
     let initial = app.chat_presentation_checkpoint().unwrap();
     let mut next = initial.state.clone();
     next.shared_epoch = vec![3; 16];
-    let first = app.chat_presentation_input("11").unwrap().unwrap();
+    let first = fixture_input(&app);
     let second = app.chat_presentation_input("22").unwrap().unwrap();
     assert_fails_with(
         app.commit_chat_presentation_batch(
@@ -812,10 +740,7 @@ fn catchup_checkpoint_and_batch_roll_back_together_and_fence_old_workers() {
         ),
         "presentation peer is not in captured roster",
     );
-    assert!(matches!(
-        app.chat_presentation("11").unwrap(),
-        ChatPresentationRead::Pending
-    ));
+    assert!(matches!(selected_chat(&app), ChatPresentationRead::Pending));
     assert_eq!(
         app.chat_presentation_checkpoint().unwrap().generation,
         initial.generation
@@ -831,10 +756,7 @@ fn catchup_checkpoint_and_batch_roll_back_together_and_fence_old_workers() {
         app.commit_chat_presentation_batch(&initial, &next, &[(first.clone(), other_directory)]),
         "presentation batch directory epoch mismatch",
     );
-    assert!(matches!(
-        app.chat_presentation("11").unwrap(),
-        ChatPresentationRead::Pending
-    ));
+    assert!(matches!(selected_chat(&app), ChatPresentationRead::Pending));
     let unchanged = app.chat_presentation_checkpoint().unwrap();
     assert_eq!(unchanged.generation, initial.generation);
     assert!(unchanged.state == initial.state);
@@ -851,23 +773,21 @@ fn catchup_checkpoint_and_batch_roll_back_together_and_fence_old_workers() {
             .unwrap()
     );
     assert_eq!(
-        app.chat_presentation("11").unwrap(),
+        selected_chat(&app),
         ChatPresentationRead::Ready(Box::new(value("bb", "Current", 2)))
     );
 }
 
 #[test]
 fn initialization_completes_an_upsert_over_an_existing_chat_row() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "11");
+    let (store, app) = seeded_chat();
     // Inject overlapping queued/existing state defensively. Normal snapshot
     // pruning cascades the chat row; it does not create this overlap.
-    store
-        .lock()
-        .unwrap()
-        .execute("INSERT INTO chat_presentation_row_work VALUES ('11')", [])
-        .unwrap();
+    write_sql(
+        &store,
+        "INSERT INTO chat_presentation_row_work VALUES ('11')",
+        [],
+    );
     app.refresh_chat_list_row(&"aa".repeat(32), "11", &|_, _| false)
         .unwrap();
     assert_eq!(
@@ -875,28 +795,12 @@ fn initialization_completes_an_upsert_over_an_existing_chat_row() {
         ["11"],
         "an upsert alone does not run the INSERT-only completion trigger"
     );
-    let row_epoch = app
-        .chat_presentation_input("11")
-        .unwrap()
-        .unwrap()
-        .row_epoch;
-    assert!(
-        app.initialize_chat_presentation_row(&"aa".repeat(32), "11", &|_, _| false)
-            .unwrap()
-    );
+    let row_epoch = fixture_input(&app).row_epoch;
+    assert!(initialize_row(&app, "11"));
     assert!(app.pending_chat_presentation_rows().unwrap().is_empty());
-    assert_eq!(
-        app.chat_presentation_input("11")
-            .unwrap()
-            .unwrap()
-            .row_epoch,
-        row_epoch
-    );
+    assert_eq!(fixture_input(&app).row_epoch, row_epoch);
     let row = app.chat_list_row("11").unwrap();
-    assert!(
-        !app.initialize_chat_presentation_row(&"aa".repeat(32), "11", &|_, _| false)
-            .unwrap()
-    );
+    assert!(!initialize_row(&app, "11"));
     assert_eq!(app.chat_list_row("11").unwrap(), row);
 }
 
@@ -955,10 +859,7 @@ fn initialization_completion_failure_rolls_back_refresh_and_retries_after_reopen
             .unwrap()
             .execute_batch("DROP TRIGGER prevent_completion")
             .unwrap();
-        assert!(
-            app.initialize_chat_presentation_row(&"aa".repeat(32), "11", &|_, _| false)
-                .unwrap()
-        );
+        assert!(initialize_row(&app, "11"));
         assert!(app.pending_chat_presentation_rows().unwrap().is_empty());
         assert_ne!(app.chat_list_row("11").unwrap(), before);
     }
@@ -970,30 +871,22 @@ fn initialization_completes_a_new_row_and_ignores_deleted_work() {
     let app = store.app_storage();
     store.lock().unwrap().execute("INSERT INTO account_groups(group_id_hex,endpoint,profile_name,updated_at) VALUES ('11','fixture','New',7)", []).unwrap();
     assert_eq!(app.pending_chat_presentation_rows().unwrap(), ["11"]);
-    assert!(
-        app.initialize_chat_presentation_row(&"aa".repeat(32), "11", &|_, _| false)
-            .unwrap()
-    );
+    assert!(initialize_row(&app, "11"));
     assert!(app.chat_list_row("11").unwrap().is_some());
     assert!(app.pending_chat_presentation_rows().unwrap().is_empty());
     store.lock().unwrap().execute("INSERT INTO account_groups(group_id_hex,endpoint,profile_name,updated_at) VALUES ('22','fixture','Removed',7)", []).unwrap();
-    store
-        .lock()
-        .unwrap()
-        .execute("DELETE FROM account_groups WHERE group_id_hex='22'", [])
-        .unwrap();
-    assert!(
-        !app.initialize_chat_presentation_row(&"aa".repeat(32), "22", &|_, _| false)
-            .unwrap()
+    write_sql(
+        &store,
+        "DELETE FROM account_groups WHERE group_id_hex='22'",
+        [],
     );
+    assert!(!initialize_row(&app, "22"));
     assert!(app.chat_list_row("22").unwrap().is_none());
 }
 
 #[test]
 fn presented_snapshot_is_complete_read_only_and_clears_replaced_peer() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "11");
+    let (store, app) = seeded_chat();
     let query = crate::ChatListQuery {
         include_archived: true,
     };
@@ -1002,9 +895,7 @@ fn presented_snapshot_is_complete_read_only_and_clears_replaced_peer() {
             .unwrap()
             .is_none()
     );
-    let input = app.chat_presentation_input("11").unwrap().unwrap();
-    app.store_chat_presentation(&input, &value("bb", "Peer", 1))
-        .unwrap();
+    save_selected(&app, &value("bb", "Peer", 1));
     let before: i64 = store
         .lock()
         .unwrap()
@@ -1044,10 +935,8 @@ fn presented_snapshot_is_complete_read_only_and_clears_replaced_peer() {
 
 #[test]
 fn dirty_fallback_remains_fallback_in_both_presentation_reads() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "11");
-    let input = app.chat_presentation_input("11").unwrap().unwrap();
+    let (store, app) = seeded_chat();
+    let input = fixture_input(&app);
     let mut fallback = value("bb", "Peer", 1);
     fallback.presentation.resolution = PresentationResolution::Fallback;
     fallback.presentation.title_source = PresentationSource::PeerFallback;
@@ -1056,7 +945,7 @@ fn dirty_fallback_remains_fallback_in_both_presentation_reads() {
         "UPDATE chat_list_rows SET presentation_source_revision = presentation_source_revision + 1",
         [],
     ).unwrap();
-    let ChatPresentationRead::Ready(retained) = app.chat_presentation("11").unwrap() else {
+    let ChatPresentationRead::Ready(retained) = selected_chat(&app) else {
         panic!("same-subject fallback remains renderable");
     };
     assert_eq!(
@@ -1080,10 +969,8 @@ fn dirty_fallback_remains_fallback_in_both_presentation_reads() {
 
 #[test]
 fn selected_avatar_and_demand_commit_atomically() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "11");
-    let input = app.chat_presentation_input("11").unwrap().unwrap();
+    let (store, app) = seeded_chat();
+    let input = fixture_input(&app);
     let mut selected = value("bb", "Peer", 1);
     selected.presentation.avatar = SelectedAvatar::RemoteImage {
         url: "https://example.com/a.png".into(),
@@ -1101,7 +988,7 @@ fn selected_avatar_and_demand_commit_atomically() {
     };
     assert_fails_with(app.store_chat_presentation(&input, &changed), "injected");
     assert_eq!(
-        app.chat_presentation("11").unwrap(),
+        selected_chat(&app),
         ChatPresentationRead::Ready(Box::new(selected))
     );
     assert_eq!(app.chat_avatar_reference("11").unwrap(), Some(reference));
@@ -1147,9 +1034,7 @@ fn chat_list_draft_preview_reopens_from_encrypted_store_without_projection_write
     let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
     let app = store.app_storage();
     seed(&store, "11");
-    let input = app.chat_presentation_input("11").unwrap().unwrap();
-    app.store_chat_presentation(&input, &value("bb", "Peer", 1))
-        .unwrap();
+    save_selected(&app, &value("bb", "Peer", 1));
     app.save_message_draft("11", "persisted draft", None, &[])
         .unwrap();
     store.close().unwrap();

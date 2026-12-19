@@ -431,8 +431,46 @@ pub(crate) fn retire_all_encrypted_media_secrets_for_group_tx(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::StoredAppEvent;
-    use cgka_traits::app_event::MARMOT_APP_EVENT_KIND_CHAT;
+
+    #[track_caller]
+    fn remember_key(app: &SqliteAppStorage, epoch: u64, secret: &[u8]) {
+        app.remember_encrypted_media_epoch_secret("aa", 0x8008, epoch, secret)
+            .unwrap();
+    }
+
+    #[track_caller]
+    fn media_key(app: &SqliteAppStorage, epoch: u64) -> Option<Vec<u8>> {
+        app.encrypted_media_epoch_secret("aa", 0x8008, epoch)
+            .unwrap()
+    }
+
+    #[track_caller]
+    fn may_serve(app: &SqliteAppStorage, epoch: u64) -> bool {
+        app.encrypted_media_epoch_secret_may_be_served("aa", epoch)
+            .unwrap()
+    }
+
+    #[track_caller]
+    fn sweep_media(
+        app: &SqliteAppStorage,
+        before: u64,
+    ) -> crate::app::timeline::SecurePruneAppEventsResult {
+        app.secure_prune_app_events_before("aa", before, "local", &no_mentions)
+            .unwrap()
+    }
+
+    #[track_caller]
+    fn epochs(store: &SqliteAccountStorage, sql: &str) -> Vec<i64> {
+        store
+            .lock()
+            .unwrap()
+            .prepare(sql)
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
 
     fn no_mentions(_plaintext: &str, _tags: &[Vec<String>]) -> bool {
         false
@@ -505,36 +543,16 @@ mod tests {
     #[test]
     fn encrypted_media_epoch_secret_round_trips_and_replaces() {
         let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-        let group_id_hex = "aa";
         store
             .record_app_event(&media_event("retained", 10, 7))
             .unwrap();
-        assert_eq!(
-            store
-                .encrypted_media_epoch_secret(group_id_hex, 0x8008, 7)
-                .unwrap(),
-            None
-        );
+        assert_eq!(media_key(&store, 7), None);
 
-        store
-            .remember_encrypted_media_epoch_secret(group_id_hex, 0x8008, 7, &[1, 2, 3])
-            .unwrap();
-        assert_eq!(
-            store
-                .encrypted_media_epoch_secret(group_id_hex, 0x8008, 7)
-                .unwrap(),
-            Some(vec![1, 2, 3])
-        );
+        remember_key(&store, 7, &[1, 2, 3]);
+        assert_eq!(media_key(&store, 7), Some(vec![1, 2, 3]));
 
-        store
-            .remember_encrypted_media_epoch_secret(group_id_hex, 0x8008, 7, &[4, 5, 6])
-            .unwrap();
-        assert_eq!(
-            store
-                .encrypted_media_epoch_secret(group_id_hex, 0x8008, 7)
-                .unwrap(),
-            Some(vec![4, 5, 6])
-        );
+        remember_key(&store, 7, &[4, 5, 6]);
+        assert_eq!(media_key(&store, 7), Some(vec![4, 5, 6]));
     }
 
     #[test]
@@ -565,10 +583,7 @@ mod tests {
     #[test]
     fn duplicate_attachments_create_one_epoch_secret_reference() {
         let store = SqliteAccountStorage::in_memory().unwrap();
-        store
-            .app_storage()
-            .remember_encrypted_media_epoch_secret("aa", 0x8008, 7, &[1, 2, 3])
-            .unwrap();
+        remember_key(&store.app_storage(), 7, &[1, 2, 3]);
         let duplicate = media_event_with_versions(
             "duplicate",
             10,
@@ -602,21 +617,12 @@ mod tests {
         let replay = media_event("stable", 20, 8);
         store.app_storage().record_app_event(&replay).unwrap();
 
-        let referenced_epochs = {
-            let conn = store.lock().unwrap();
-            let mut statement = conn
-                .prepare(
-                    "SELECT DISTINCT source_epoch
+        let referenced_epochs = epochs(
+            &store,
+            "SELECT DISTINCT source_epoch
                      FROM encrypted_media_epoch_secret_references
                      WHERE group_id_hex = 'aa' AND message_id_hex = 'stable'",
-                )
-                .unwrap();
-            statement
-                .query_map([], |row| row.get::<_, i64>(0))
-                .unwrap()
-                .collect::<Result<Vec<_>, _>>()
-                .unwrap()
-        };
+        );
         assert_eq!(referenced_epochs, vec![7]);
     }
 
@@ -655,44 +661,24 @@ mod tests {
     #[test]
     fn reaction_imeta_retains_a_media_secret() {
         let store = SqliteAccountStorage::in_memory().unwrap();
+        let app = store.app_storage();
         let mut reaction = media_event("reaction", 20, 8);
         reaction.kind = cgka_traits::app_event::MARMOT_APP_EVENT_KIND_REACTION;
-        store.app_storage().record_app_event(&reaction).unwrap();
+        app.record_app_event(&reaction).unwrap();
 
-        let epochs: Vec<i64> = {
-            let conn = store.lock().unwrap();
-            let mut statement = conn
-                .prepare(
-                    "SELECT source_epoch FROM encrypted_media_epoch_secret_references
+        let epochs = epochs(
+            &store,
+            "SELECT source_epoch FROM encrypted_media_epoch_secret_references
                      WHERE message_id_hex = 'reaction'",
-                )
-                .unwrap();
-            statement
-                .query_map([], |row| row.get::<_, i64>(0))
-                .unwrap()
-                .collect::<Result<Vec<_>, _>>()
-                .unwrap()
-        };
+        );
         assert_eq!(epochs, vec![8]);
-        store
-            .app_storage()
-            .remember_encrypted_media_epoch_secret("aa", 0x8008, 8, &[1, 2, 3])
-            .unwrap();
-        let swept = store
-            .app_storage()
-            .secure_prune_app_events_before("aa", 21, "local", &no_mentions)
-            .unwrap();
+        remember_key(&app, 8, &[1, 2, 3]);
+        let swept = sweep_media(&app, 21);
         assert_eq!(
             swept.pruned_media_epoch_secrets, 1,
             "the last reaction reference retires its source key"
         );
-        assert_eq!(
-            store
-                .app_storage()
-                .encrypted_media_epoch_secret("aa", 0x8008, 8)
-                .unwrap(),
-            None
-        );
+        assert_eq!(media_key(&app, 8), None);
     }
 
     #[test]
@@ -720,28 +706,18 @@ mod tests {
                     .unwrap();
             }
 
-            let sweep = app
-                .secure_prune_app_events_before("aa", 15, "local", &no_mentions)
-                .unwrap();
+            let sweep = sweep_media(&app, 15);
             assert_eq!(sweep.pruned_messages, 1);
-            assert!(
-                app.encrypted_media_epoch_secret_may_be_served("aa", 7)
-                    .unwrap()
-            );
+            assert!(may_serve(&app, 7));
             assert_eq!(
                 app.encrypted_media_epoch_secret("aa", component_id, 7)
                     .unwrap(),
                 Some(vec![1, 2, 3])
             );
 
-            let final_sweep = app
-                .secure_prune_app_events_before("aa", 21, "local", &no_mentions)
-                .unwrap();
+            let final_sweep = sweep_media(&app, 21);
             assert_eq!(final_sweep.pruned_media_epoch_secrets, 1);
-            assert!(
-                !app.encrypted_media_epoch_secret_may_be_served("aa", 7)
-                    .unwrap()
-            );
+            assert!(!may_serve(&app, 7));
             assert_eq!(
                 app.encrypted_media_epoch_secret("aa", component_id, 7)
                     .unwrap(),
@@ -760,8 +736,7 @@ mod tests {
                 event.kind = 1111;
                 event.tags.push(vec!["k".into(), "9".into()]);
                 app.record_app_event(&event).unwrap();
-                app.remember_encrypted_media_epoch_secret("aa", 0x8008, epoch, &[1, 2, 3])
-                    .unwrap();
+                remember_key(&app, epoch, &[1, 2, 3]);
             }
             if damaged {
                 store
@@ -773,27 +748,13 @@ mod tests {
                     )
                     .unwrap();
             }
-            let swept = app
-                .secure_prune_app_events_before("aa", 11, "local", &no_mentions)
-                .unwrap();
+            let swept = sweep_media(&app, 11);
             assert_eq!(swept.pruned_media_epoch_secrets, 1);
-            assert!(
-                !app.encrypted_media_epoch_secret_may_be_served("aa", 7)
-                    .unwrap()
-            );
-            assert_eq!(
-                app.encrypted_media_epoch_secret("aa", 0x8008, 7).unwrap(),
-                None
-            );
+            assert!(!may_serve(&app, 7));
+            assert_eq!(media_key(&app, 7), None);
             assert_eq!(store.lock().unwrap().query_row("SELECT count(*) FROM encrypted_media_epoch_secrets WHERE group_id_hex='aa' AND source_epoch=7", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
-            assert!(
-                app.encrypted_media_epoch_secret_may_be_served("aa", 6)
-                    .unwrap()
-            );
-            assert_eq!(
-                app.encrypted_media_epoch_secret("aa", 0x8008, 6).unwrap(),
-                Some(vec![1, 2, 3])
-            );
+            assert!(may_serve(&app, 6));
+            assert_eq!(media_key(&app, 6), Some(vec![1, 2, 3]));
         }
     }
 
@@ -801,31 +762,20 @@ mod tests {
     fn shared_epoch_secret_survives_partial_sweep_until_final_reference() {
         let store = SqliteAccountStorage::in_memory().unwrap();
         let app = store.app_storage();
-        app.remember_encrypted_media_epoch_secret("aa", 0x8008, 7, &[1, 2, 3])
-            .unwrap();
+        remember_key(&app, 7, &[1, 2, 3]);
         app.record_app_event(&media_event("old", 10, 7)).unwrap();
         app.record_app_event(&media_event("new", 20, 7)).unwrap();
 
-        let partial = app
-            .secure_prune_app_events_before("aa", 15, "local", &no_mentions)
-            .unwrap();
+        let partial = sweep_media(&app, 15);
         assert_eq!(partial.pruned_messages, 1);
         assert_eq!(partial.pruned_media_epoch_secrets, 0);
         assert!(secret_is_referenced(&store, "aa", 0x8008, 7));
-        assert_eq!(
-            app.encrypted_media_epoch_secret("aa", 0x8008, 7).unwrap(),
-            Some(vec![1, 2, 3])
-        );
+        assert_eq!(media_key(&app, 7), Some(vec![1, 2, 3]));
 
-        let final_sweep = app
-            .secure_prune_app_events_before("aa", 21, "local", &no_mentions)
-            .unwrap();
+        let final_sweep = sweep_media(&app, 21);
         assert_eq!(final_sweep.pruned_messages, 1);
         assert_eq!(final_sweep.pruned_media_epoch_secrets, 1);
-        assert_eq!(
-            app.encrypted_media_epoch_secret("aa", 0x8008, 7).unwrap(),
-            None
-        );
+        assert_eq!(media_key(&app, 7), None);
     }
 
     #[test]
@@ -859,9 +809,7 @@ mod tests {
             GROUP_ENCRYPTED_MEDIA_V1_COMPONENT_ID,
             7,
         ));
-        let outcome = app
-            .secure_prune_app_events_before("aa", 11, "local", &no_mentions)
-            .unwrap();
+        let outcome = sweep_media(&app, 11);
         assert_eq!(outcome.pruned_media_epoch_secrets, 1);
         assert_eq!(
             app.encrypted_media_epoch_secret("aa", GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID, 7,)
@@ -873,39 +821,23 @@ mod tests {
     #[test]
     fn retired_secret_cannot_be_rehydrated_without_a_new_retained_reference() {
         let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-        store
-            .remember_encrypted_media_epoch_secret("aa", 0x8008, 7, &[1, 2, 3])
-            .unwrap();
+        remember_key(&store, 7, &[1, 2, 3]);
         store.record_app_event(&media_event("old", 10, 7)).unwrap();
-        store
-            .secure_prune_app_events_before("aa", 11, "local", &no_mentions)
-            .unwrap();
+        sweep_media(&store, 11);
 
-        store
-            .remember_encrypted_media_epoch_secret("aa", 0x8008, 7, &[9, 9, 9])
-            .unwrap();
-        assert!(
-            !store
-                .encrypted_media_epoch_secret_may_be_served("aa", 7)
-                .unwrap()
-        );
+        remember_key(&store, 7, &[9, 9, 9]);
+        assert!(!may_serve(&store, 7));
         assert_eq!(
-            store.encrypted_media_epoch_secret("aa", 0x8008, 7).unwrap(),
+            media_key(&store, 7),
             None,
             "eager current-epoch caching must not resurrect a retired secret"
         );
 
         store.record_app_event(&media_event("late", 20, 7)).unwrap();
-        assert!(
-            store
-                .encrypted_media_epoch_secret_may_be_served("aa", 7)
-                .unwrap()
-        );
-        store
-            .remember_encrypted_media_epoch_secret("aa", 0x8008, 7, &[9, 9, 9])
-            .unwrap();
+        assert!(may_serve(&store, 7));
+        remember_key(&store, 7, &[9, 9, 9]);
         assert_eq!(
-            store.encrypted_media_epoch_secret("aa", 0x8008, 7).unwrap(),
+            media_key(&store, 7),
             Some(vec![9, 9, 9]),
             "a newly retained sibling makes the source epoch usable again"
         );
@@ -914,51 +846,24 @@ mod tests {
     #[test]
     fn retirement_watermark_is_bounded_and_advances_monotonically() {
         let store = SqliteAccountStorage::in_memory().unwrap();
-        store
-            .app_storage()
-            .remember_encrypted_media_epoch_secret("aa", 0x8008, 7, &[1, 2, 3])
-            .unwrap();
-        store
-            .app_storage()
-            .record_app_event(&media_event("seven", 10, 7))
-            .unwrap();
-        store
-            .app_storage()
-            .secure_prune_app_events_before("aa", 11, "local", &no_mentions)
-            .unwrap();
+        let app = store.app_storage();
+        remember_key(&app, 7, &[1, 2, 3]);
+        app.record_app_event(&media_event("seven", 10, 7)).unwrap();
+        sweep_media(&app, 11);
 
-        store
-            .app_storage()
-            .remember_encrypted_media_epoch_secret("aa", 0x8008, 6, &[6])
-            .unwrap();
-        store
-            .app_storage()
-            .remember_encrypted_media_epoch_secret("aa", 0x8008, 8, &[8])
-            .unwrap();
+        remember_key(&app, 6, &[6]);
+        remember_key(&app, 8, &[8]);
         let durable_epochs = |store: &SqliteAccountStorage| {
-            let conn = store.lock().unwrap();
-            let mut statement = conn
-                .prepare(
-                    "SELECT source_epoch FROM encrypted_media_epoch_secrets
+            epochs(
+                store,
+                "SELECT source_epoch FROM encrypted_media_epoch_secrets
                      ORDER BY source_epoch",
-                )
-                .unwrap();
-            statement
-                .query_map([], |row| row.get::<_, i64>(0))
-                .unwrap()
-                .collect::<Result<Vec<_>, _>>()
-                .unwrap()
+            )
         };
         assert_eq!(durable_epochs(&store), vec![8]);
 
-        store
-            .app_storage()
-            .record_app_event(&media_event("eight", 20, 8))
-            .unwrap();
-        store
-            .app_storage()
-            .secure_prune_app_events_before("aa", 21, "local", &no_mentions)
-            .unwrap();
+        app.record_app_event(&media_event("eight", 20, 8)).unwrap();
+        sweep_media(&app, 21);
         let watermark = |store: &SqliteAccountStorage| -> (i64, i64) {
             store
                 .lock()
@@ -975,22 +880,15 @@ mod tests {
 
         // Retiring a lower epoch afterwards never lowers it: epoch 8 is not
         // cached again.
-        let app = store.app_storage();
         let retire = |id: &str, at: u64, epoch: u64| {
             app.record_app_event(&media_event(id, at, epoch)).unwrap();
-            let pruned = app
-                .secure_prune_app_events_before("aa", at + 1, "local", &no_mentions)
-                .unwrap();
+            let pruned = sweep_media(&app, at + 1);
             assert_eq!(pruned.pruned_messages, 1, "{id}");
         };
         retire("five", 30, 5);
         assert_eq!(watermark(&store), (1, 8));
-        app.remember_encrypted_media_epoch_secret("aa", 0x8008, 8, &[8])
-            .unwrap();
-        assert_eq!(
-            app.encrypted_media_epoch_secret("aa", 0x8008, 8).unwrap(),
-            None
-        );
+        remember_key(&app, 8, &[8]);
+        assert_eq!(media_key(&app, 8), None);
 
         // Nor after a wipe of the group's data, whose barrier covers every
         // epoch.
@@ -999,12 +897,8 @@ mod tests {
         assert_eq!(watermark(&store), (1, i64::MAX));
         retire("three", 50, 3);
         assert_eq!(watermark(&store), (1, i64::MAX));
-        app.remember_encrypted_media_epoch_secret("aa", 0x8008, 5, &[5])
-            .unwrap();
-        assert_eq!(
-            app.encrypted_media_epoch_secret("aa", 0x8008, 5).unwrap(),
-            None
-        );
+        remember_key(&app, 5, &[5]);
+        assert_eq!(media_key(&app, 5), None);
     }
 
     /// A retired epoch stays unavailable in session and after a reopen
@@ -1026,16 +920,13 @@ mod tests {
             let store = open();
             let app = store.app_storage();
             if cached_before_prune {
-                app.remember_encrypted_media_epoch_secret("aa", 0x8008, 7, &[1, 2, 3])
-                    .unwrap();
+                remember_key(&app, 7, &[1, 2, 3]);
             }
             app.record_app_event(&media_event("old", 10, 7)).unwrap();
-            app.secure_prune_app_events_before("aa", 11, "local", &no_mentions)
-                .unwrap();
-            app.remember_encrypted_media_epoch_secret("aa", 0x8008, 7, &[9, 9, 9])
-                .unwrap();
+            sweep_media(&app, 11);
+            remember_key(&app, 7, &[9, 9, 9]);
             assert_eq!(
-                app.encrypted_media_epoch_secret("aa", 0x8008, 7).unwrap(),
+                media_key(&app, 7),
                 None,
                 "cached before the prune: {cached_before_prune}; retirement must not \
                  depend on a key row existing at prune time"
@@ -1044,13 +935,9 @@ mod tests {
             drop(store);
 
             let reopened = open().app_storage();
-            reopened
-                .remember_encrypted_media_epoch_secret("aa", 0x8008, 7, &[4, 5, 6])
-                .unwrap();
+            remember_key(&reopened, 7, &[4, 5, 6]);
             assert_eq!(
-                reopened
-                    .encrypted_media_epoch_secret("aa", 0x8008, 7)
-                    .unwrap(),
+                media_key(&reopened, 7),
                 None,
                 "cached before the prune: {cached_before_prune}"
             );
@@ -1085,9 +972,7 @@ mod tests {
             ))
             .unwrap();
 
-        let partial = store
-            .secure_prune_app_events_before("aa", 15, "local", &no_mentions)
-            .unwrap();
+        let partial = sweep_media(&store, 15);
         assert_eq!(partial.pruned_messages, 1);
         assert_eq!(partial.pruned_media_epoch_secrets, 0);
         assert_eq!(
@@ -1098,9 +983,7 @@ mod tests {
             "a retained V2 sibling needs the same source-epoch exporter secret"
         );
 
-        let final_sweep = store
-            .secure_prune_app_events_before("aa", 21, "local", &no_mentions)
-            .unwrap();
+        let final_sweep = sweep_media(&store, 21);
         assert_eq!(final_sweep.pruned_messages, 1);
         assert_eq!(final_sweep.pruned_media_epoch_secrets, 1);
         assert_eq!(
@@ -1115,8 +998,7 @@ mod tests {
     fn prune_failure_rolls_back_message_reference_secret_and_retirement() {
         let store = SqliteAccountStorage::in_memory().unwrap();
         let app = store.app_storage();
-        app.remember_encrypted_media_epoch_secret("aa", 0x8008, 7, &[1, 2, 3])
-            .unwrap();
+        remember_key(&app, 7, &[1, 2, 3]);
         app.record_app_event(&media_event("old", 10, 7)).unwrap();
         store
             .lock()
@@ -1136,10 +1018,7 @@ mod tests {
         assert!(format!("{error}").contains("abort media secret delete"));
         assert_eq!(app.app_message_count().unwrap(), 1);
         assert!(secret_is_referenced(&store, "aa", 0x8008, 7));
-        assert_eq!(
-            app.encrypted_media_epoch_secret("aa", 0x8008, 7).unwrap(),
-            Some(vec![1, 2, 3])
-        );
+        assert_eq!(media_key(&app, 7), Some(vec![1, 2, 3]));
         let retirement_watermarks: i64 = store
             .lock()
             .unwrap()
