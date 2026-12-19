@@ -110,10 +110,14 @@ impl AuditOtlpSender {
     /// A receiver can compare this with the observed Content-Length. This
     /// returns `None` for a destination mismatch or an unencodable batch.
     pub fn request_body_bytes(&self, batch: &DeliveryBatch) -> Option<usize> {
-        (batch.token.destination() == self.destination.as_str())
-            .then(|| encode_batch(batch.clone()))
-            .flatten()
-            .map(|wire| wire.len())
+        self.request_body(batch).map(|wire| wire.len())
+    }
+
+    fn request_body(&self, batch: &DeliveryBatch) -> Option<Vec<u8>> {
+        if batch.token.destination() != self.destination.as_str() {
+            return None;
+        }
+        encode_batch(batch)
     }
 
     /// Create an inactive sender for a dedicated `https://.../v1/logs` gateway.
@@ -182,12 +186,10 @@ impl AuditOtlpSender {
     /// match the identity passed to `LocalAuditDelivery::open`; a mismatch is
     /// blocked before dialing. No local lease or file handle is held here.
     pub async fn send(&self, batch: DeliveryBatch) -> AuditOtlpSendResult {
-        if batch.token.destination() != self.destination.as_str() {
-            return AuditOtlpSendResult::Blocked { http_status: None };
-        }
-        let Some(body) = encode_batch(batch) else {
+        let Some(body) = self.request_body(&batch) else {
             return AuditOtlpSendResult::Blocked { http_status: None };
         };
+        drop(batch);
         match tokio::time::timeout(self.timeout, self.send_body(body)).await {
             Ok(result) => result,
             Err(_) => AuditOtlpSendResult::Unknown,
@@ -286,7 +288,7 @@ struct StringValue<'a> {
     string_value: &'a str,
 }
 
-fn encode_batch(batch: DeliveryBatch) -> Option<Vec<u8>> {
+fn encode_batch(batch: &DeliveryBatch) -> Option<Vec<u8>> {
     if !(1..=MAX_RECORDS).contains(&batch.bodies.len()) {
         return None;
     }

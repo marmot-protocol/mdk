@@ -478,6 +478,7 @@ pub struct ProductAnalytics {
     send_lock: Arc<tokio::sync::Mutex<()>>,
     consent_lock: Arc<Mutex<()>>,
 }
+#[derive(Default)]
 struct State {
     config: ProductAnalyticsRuntimeConfig,
     registry_revision: String,
@@ -514,6 +515,18 @@ struct QueuedEvent {
 static DEFAULT_REGISTRY_REVISION: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| ProductAnalyticsRuntimeConfig::default().registry_revision());
 
+fn operation_properties(
+    operation: &str,
+    outcome: &str,
+    unit: ProductUnit,
+) -> BTreeMap<String, String> {
+    BTreeMap::from([
+        ("operation".into(), operation.into()),
+        ("outcome".into(), outcome.into()),
+        ("unit".into(), unit.as_str().into()),
+    ])
+}
+
 impl Default for ProductAnalytics {
     fn default() -> Self {
         let config = ProductAnalyticsRuntimeConfig::default();
@@ -522,25 +535,8 @@ impl Default for ProductAnalytics {
             inner: Arc::new(Mutex::new(State {
                 config,
                 registry_revision: DEFAULT_REGISTRY_REVISION.clone(),
-                settings: UsageDiagnosticsSettings::default(),
-                diagnostic_id: String::new(),
                 scope,
-                telemetry_origin: String::new(),
-                persistence_failed: false,
-                silent: false,
-                cancel: CancellationToken::new(),
-                granted_at: Duration::ZERO,
-                window: None,
-                availability: None,
-                last_clock: None,
-                cells: BTreeMap::new(),
-                backlog: BTreeMap::new(),
-                queue: VecDeque::new(),
-                queue_bytes: 0,
-                session: None,
-                seen: BTreeSet::new(),
-                foreground: false,
-                status: UsageDiagnosticsStatus::default(),
+                ..Default::default()
             })),
             clock: Arc::new(SystemClock(Instant::now())),
             generation: Arc::new(AtomicU64::new(0)),
@@ -906,16 +902,18 @@ impl ProductAnalytics {
         if builtin.is_none() && host.is_none() {
             return false;
         }
-        if let Some(host) = host {
-            if host
+        let missing_properties = |schema: &ProductEventSchema| {
+            schema
                 .properties
                 .iter()
                 .any(|property| !props.contains_key(&property.name))
-                || (host.mode == ProductEventMode::Aggregate
+                || (schema.mode == ProductEventMode::Aggregate
                     && ["count_bucket", "partial"]
                         .iter()
                         .any(|key| !props.contains_key(*key)))
-            {
+        };
+        if let Some(host) = host {
+            if missing_properties(host) {
                 return false;
             }
         } else if name == "mdk_maintenance_health" {
@@ -949,16 +947,7 @@ impl ProductAnalytics {
             if !props.contains_key("launch_reason") {
                 return false;
             }
-        } else if let Some(schema) = approved_host
-            && (schema
-                .properties
-                .iter()
-                .any(|property| !props.contains_key(&property.name))
-                || (schema.mode == ProductEventMode::Aggregate
-                    && ["count_bucket", "partial"]
-                        .iter()
-                        .any(|key| !props.contains_key(*key))))
-        {
+        } else if approved_host.is_some_and(missing_properties) {
             return false;
         }
         props.iter().all(|(key, value)| {
@@ -1078,34 +1067,56 @@ impl ProductAnalytics {
         if !family.operations().contains(&operation) || !PRODUCT_OUTCOMES.contains(&outcome) {
             return;
         }
+        let Some(mut s) = self.observation_state(permit, duration) else {
+            return;
+        };
+        let mut props = operation_properties(operation, outcome, unit);
+        if let Some(d) = duration {
+            props.insert("duration_bucket".into(), product_duration_bucket(d).into());
+        }
+        self.accumulate(&mut s, family.as_str(), props);
+    }
+
+    fn observation_state(
+        &self,
+        permit: Option<&DiagnosticsPermit>,
+        duration: Option<Duration>,
+    ) -> Option<std::sync::MutexGuard<'_, State>> {
         let mut s = self.lock();
         if !permit.is_some_and(DiagnosticsPermit::valid)
             || !Self::enabled(&s)
             || duration.is_some_and(|d| d > self.clock.monotonic().saturating_sub(s.granted_at))
         {
-            return;
+            return None;
         }
         self.advance(&mut s);
-        let mut props = BTreeMap::from([
-            ("operation".into(), operation.into()),
-            ("outcome".into(), outcome.into()),
-            ("unit".into(), unit.as_str().into()),
-        ]);
-        if let Some(d) = duration {
-            props.insert("duration_bucket".into(), product_duration_bucket(d).into());
-        }
-        self.accumulate(&mut s, family.as_str(), props);
+        Some(s)
+    }
+
+    fn timed_attempt(
+        &self,
+        operation: &str,
+        duration: Duration,
+        success: bool,
+    ) -> Option<(std::sync::MutexGuard<'_, State>, BTreeMap<String, String>)> {
+        let permit = self.permit()?;
+        let state = self.observation_state(Some(&permit), Some(duration))?;
+        let outcome = if success { "success" } else { "failure" };
+        let mut props = operation_properties(operation, outcome, ProductUnit::Attempt);
+        props.insert(
+            "duration_bucket".into(),
+            product_duration_bucket(duration).into(),
+        );
+        Some((state, props))
     }
     pub(crate) fn observe_audit_expiry_health(
         &self,
         permit: &DiagnosticsPermit,
         health: crate::MaintenanceHealth,
     ) {
-        let mut s = self.lock();
-        if !permit.valid() || !Self::enabled(&s) {
+        let Some(mut s) = self.observation_state(Some(permit), None) else {
             return;
-        }
-        self.advance(&mut s);
+        };
         let due_age = match health.oldest_due_age {
             Some(age) if age <= Duration::from_secs(15 * 60) => "le_15m",
             Some(age) if age <= Duration::from_secs(60 * 60) => "le_60m",
@@ -1147,15 +1158,9 @@ impl ProductAnalytics {
         success: bool,
         media_type: &str,
     ) {
-        let Some(permit) = self.permit() else { return };
-        let mut s = self.lock();
-        if !permit.valid()
-            || !Self::enabled(&s)
-            || duration > self.clock.monotonic().saturating_sub(s.granted_at)
-        {
+        let Some((mut s, mut props)) = self.timed_attempt(operation, duration, success) else {
             return;
-        }
-        self.advance(&mut s);
+        };
         let kind = if media_type.starts_with("image/") {
             "image"
         } else if media_type.starts_with("video/") {
@@ -1167,23 +1172,8 @@ impl ProductAnalytics {
         } else {
             "other"
         };
-        self.accumulate(
-            &mut s,
-            ProductFamily::Media.as_str(),
-            BTreeMap::from([
-                ("operation".into(), operation.into()),
-                (
-                    "outcome".into(),
-                    if success { "success" } else { "failure" }.into(),
-                ),
-                ("unit".into(), "attempt".into()),
-                (
-                    "duration_bucket".into(),
-                    product_duration_bucket(duration).into(),
-                ),
-                ("media_kind".into(), kind.into()),
-            ]),
-        );
+        props.insert("media_kind".into(), kind.into());
+        self.accumulate(&mut s, ProductFamily::Media.as_str(), props);
     }
     pub(crate) fn observe_sync(
         &self,
@@ -1191,32 +1181,10 @@ impl ProductAnalytics {
         duration: Duration,
         failure: Option<crate::SyncFailureClassification>,
     ) {
-        let Some(permit) = self.permit() else { return };
-        let mut s = self.lock();
-        if !permit.valid()
-            || !Self::enabled(&s)
-            || duration > self.clock.monotonic().saturating_sub(s.granted_at)
-        {
+        let Some((mut s, mut props)) = self.timed_attempt(operation, duration, failure.is_none())
+        else {
             return;
-        }
-        self.advance(&mut s);
-        let mut props = BTreeMap::from([
-            ("operation".into(), operation.into()),
-            (
-                "outcome".into(),
-                if failure.is_some() {
-                    "failure"
-                } else {
-                    "success"
-                }
-                .into(),
-            ),
-            ("unit".into(), "attempt".into()),
-            (
-                "duration_bucket".into(),
-                product_duration_bucket(duration).into(),
-            ),
-        ]);
+        };
         if let Some(failure) = failure {
             props.insert(
                 "failure_stage".into(),
@@ -1225,20 +1193,14 @@ impl ProductAnalytics {
             props.insert("error_class".into(), failure.error_class.as_str().into());
         }
         self.accumulate(&mut s, ProductFamily::Sync.as_str(), props);
-        if let Some(failure) = failure {
-            let operation = StorageFailureKind::from_sync_class(failure.error_class)
-                .map(StorageFailureKind::as_str);
-            if let Some(operation) = operation {
-                self.accumulate(
-                    &mut s,
-                    ProductFamily::Storage.as_str(),
-                    BTreeMap::from([
-                        ("operation".into(), operation.into()),
-                        ("unit".into(), "attempt".into()),
-                        ("outcome".into(), "failure".into()),
-                    ]),
-                );
-            }
+        if let Some(kind) =
+            failure.and_then(|failure| StorageFailureKind::from_sync_class(failure.error_class))
+        {
+            self.accumulate(
+                &mut s,
+                ProductFamily::Storage.as_str(),
+                operation_properties(kind.as_str(), "failure", ProductUnit::Attempt),
+            );
         }
     }
     pub(crate) fn observe_count(
@@ -1256,38 +1218,28 @@ impl ProductAnalytics {
         {
             return;
         }
-        let mut s = self.lock();
-        if !permit.valid() || !Self::enabled(&s) {
+        let Some(mut s) = self.observation_state(Some(permit), None) else {
             return;
-        }
-        self.advance(&mut s);
-        let props = BTreeMap::from([
-            ("operation".into(), operation.into()),
-            ("outcome".into(), outcome.into()),
-            ("unit".into(), unit.as_str().into()),
-        ]);
-        self.accumulate(&mut s, family.as_str(), props.clone());
-        if let Some(value) = s.cells.get_mut(&(family.as_str().into(), props)) {
-            *value = value.saturating_add(count - 1);
-        }
+        };
+        let props = operation_properties(operation, outcome, unit);
+        Self::accumulate_count(&mut s, family.as_str(), props, count);
     }
     fn accumulate(&self, s: &mut State, name: &str, props: BTreeMap<String, String>) {
+        Self::accumulate_count(s, name, props, 1);
+    }
+    fn accumulate_count(s: &mut State, name: &str, props: BTreeMap<String, String>, amount: u64) {
         let key = (name.to_owned(), props);
         if !s.cells.contains_key(&key) && s.cells.len() + s.backlog.len() >= MAX_CELLS - 3 {
             let key = (
                 "mdk_runtime_summary".into(),
-                BTreeMap::from([
-                    ("operation".into(), "overflow".into()),
-                    ("outcome".into(), "capacity".into()),
-                    ("unit".into(), "attempt".into()),
-                ]),
+                operation_properties("overflow", "capacity", ProductUnit::Attempt),
             );
             let count = s.cells.entry(key).or_default();
             *count = count.saturating_add(1);
             return;
         }
         let count = s.cells.entry(key).or_default();
-        *count = count.saturating_add(1);
+        *count = count.saturating_add(amount);
     }
     pub(crate) fn backlog(
         &self,
@@ -1300,11 +1252,9 @@ impl ProductAnalytics {
         if !family.operations().contains(&operation) {
             return;
         }
-        let mut s = self.lock();
-        if !permit.valid() || !Self::enabled(&s) {
+        let Some(mut s) = self.observation_state(Some(permit), None) else {
             return;
-        }
-        self.advance(&mut s);
+        };
         let key = (
             family.as_str().into(),
             BTreeMap::from([
@@ -1337,23 +1287,20 @@ impl ProductAnalytics {
             .iter()
             .chain(builtins.iter())
             .find(|v| v.name == event.name)
-            .ok_or(ProductAnalyticsError::InvalidEvent)?
-            .clone();
-        if event.properties.len() != schema.properties.len() {
+            .ok_or(ProductAnalyticsError::InvalidEvent)?;
+        if event.properties.len() != schema.properties.len()
+            || schema.properties.iter().any(|rule| {
+                !event
+                    .properties
+                    .get(&rule.name)
+                    .is_some_and(|v| valid_property(&rule.rule, v))
+            })
+        {
             return Err(ProductAnalyticsError::InvalidEvent);
         }
-        for rule in &schema.properties {
-            let v = event
-                .properties
-                .get(&rule.name)
-                .ok_or(ProductAnalyticsError::InvalidEvent)?;
-            let valid = valid_property(&rule.rule, v);
-            if !valid {
-                return Err(ProductAnalyticsError::InvalidEvent);
-            }
-        }
+        let aggregate = schema.mode == ProductEventMode::Aggregate;
         self.advance(&mut s);
-        if schema.mode == ProductEventMode::Aggregate {
+        if aggregate {
             if s.foreground {
                 self.ensure_session(&mut s, "ordinary");
             }
@@ -1439,11 +1386,7 @@ impl ProductAnalytics {
                     self.accumulate(
                         &mut s,
                         ProductFamily::Runtime.as_str(),
-                        BTreeMap::from([
-                            ("operation".into(), "resume".into()),
-                            ("outcome".into(), "success".into()),
-                            ("unit".into(), "action".into()),
-                        ]),
+                        operation_properties("resume", "success", ProductUnit::Action),
                     );
                 }
                 if !s.foreground && (!s.cells.is_empty() || !s.backlog.is_empty()) {
@@ -1467,11 +1410,7 @@ impl ProductAnalytics {
                 self.accumulate(
                     &mut s,
                     ProductFamily::Account.as_str(),
-                    BTreeMap::from([
-                        ("operation".into(), "switch".into()),
-                        ("outcome".into(), "success".into()),
-                        ("unit".into(), "action".into()),
-                    ]),
+                    operation_properties("switch", "success", ProductUnit::Action),
                 );
                 self.seal(&mut s, true);
                 s.session = None;
@@ -1594,22 +1533,12 @@ impl ProductObservation {
         {
             return;
         }
-        let mut state = self.collector.lock();
-        if !self.permit.valid() || !ProductAnalytics::enabled(&state) {
+        let Some(mut state) = self.collector.observation_state(Some(&self.permit), None) else {
             return;
-        }
-        self.collector.advance(&mut state);
-        let props = BTreeMap::from([
-            ("operation".into(), self.operation.into()),
-            ("outcome".into(), outcome.into()),
-            ("unit".into(), self.unit.as_str().into()),
-            ("source".into(), source.into()),
-        ]);
-        self.collector
-            .accumulate(&mut state, self.family.as_str(), props.clone());
-        if let Some(value) = state.cells.get_mut(&(self.family.as_str().into(), props)) {
-            *value = value.saturating_add(count - 1);
-        }
+        };
+        let mut props = operation_properties(self.operation, outcome, self.unit);
+        props.insert("source".into(), source.into());
+        ProductAnalytics::accumulate_count(&mut state, self.family.as_str(), props, count);
     }
     pub(crate) fn duration_sample(&self, outcome: &str, duration: Duration) {
         self.collector.observe_with_permit(
@@ -1631,32 +1560,18 @@ impl ProductObservation {
     }
     pub(crate) fn finish_with_duration(mut self, outcome: &str, duration: Duration) {
         self.finished = true;
-        self.collector.observe_with_permit(
-            Some(&self.permit),
-            self.family,
-            self.operation,
-            outcome,
-            self.unit,
-            Some(duration),
-        );
+        self.duration_sample(outcome, duration);
     }
 }
 impl Drop for ProductObservation {
     fn drop(&mut self) {
         if !self.finished && self.permit.valid() {
-            self.collector.observe_with_permit(
-                Some(&self.permit),
-                self.family,
-                self.operation,
-                "cancelled",
-                self.unit,
-                Some(
-                    self.collector
-                        .clock
-                        .monotonic()
-                        .saturating_sub(self.started),
-                ),
-            );
+            let duration = self
+                .collector
+                .clock
+                .monotonic()
+                .saturating_sub(self.started);
+            self.duration_sample("cancelled", duration);
         }
     }
 }

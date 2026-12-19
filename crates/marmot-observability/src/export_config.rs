@@ -415,47 +415,32 @@ mod tests {
         );
 
         // https is accepted; plain http to a remote host is rejected.
-        assert!(
-            RelayTelemetryExportConfig::enabled("https://otlp.example.org/v1/metrics")
+        let allowed = |endpoint| {
+            RelayTelemetryExportConfig::enabled(endpoint)
                 .with_runtime_config(runtime_config())
                 .export_allowed()
-        );
-        assert!(
-            !RelayTelemetryExportConfig::enabled("http://otlp.example.org/v1/metrics")
-                .with_runtime_config(runtime_config())
-                .export_allowed()
-        );
-        assert!(
-            !RelayTelemetryExportConfig::enabled("ftp://otlp.example.org/v1/metrics")
-                .with_runtime_config(runtime_config())
-                .export_allowed()
-        );
-        assert!(
-            !RelayTelemetryExportConfig::enabled("not a url")
-                .with_runtime_config(runtime_config())
-                .export_allowed()
-        );
+        };
+        assert!(allowed("https://otlp.example.org/v1/metrics"));
+        for endpoint in [
+            "http://otlp.example.org/v1/metrics",
+            "ftp://otlp.example.org/v1/metrics",
+            "not a url",
+        ] {
+            assert!(!allowed(endpoint), "accepted {endpoint}");
+        }
         assert!(
             !RelayTelemetryExportConfig::enabled("https://otlp.example.org/v1/metrics")
                 .export_allowed()
         );
 
         // http is allowed only for loopback collectors (local testing).
-        assert!(
-            RelayTelemetryExportConfig::enabled("http://127.0.0.1:4318/v1/metrics")
-                .with_runtime_config(runtime_config())
-                .export_allowed()
-        );
-        assert!(
-            RelayTelemetryExportConfig::enabled("http://[::1]:4318/v1/metrics")
-                .with_runtime_config(runtime_config())
-                .export_allowed()
-        );
-        assert!(
-            RelayTelemetryExportConfig::enabled("http://localhost:4318/v1/metrics")
-                .with_runtime_config(runtime_config())
-                .export_allowed()
-        );
+        for endpoint in [
+            "http://127.0.0.1:4318/v1/metrics",
+            "http://[::1]:4318/v1/metrics",
+            "http://localhost:4318/v1/metrics",
+        ] {
+            assert!(allowed(endpoint), "rejected {endpoint}");
+        }
     }
 
     #[test]

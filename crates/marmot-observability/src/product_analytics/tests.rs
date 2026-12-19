@@ -335,26 +335,25 @@ fn onboarding_pauses_count_closed_labels_under_the_current_grant() {
 }
 
 #[cfg(feature = "product-analytics-export")]
+fn maintenance_success(collector: &ProductAnalytics, operation: &str) {
+    collector.observe(
+        ProductFamily::Maintenance,
+        operation,
+        "success",
+        ProductUnit::Attempt,
+        None,
+    );
+}
+
+#[cfg(feature = "product-analytics-export")]
 #[test]
 fn no_preconsent_backlog_and_idempotent_background() {
     let (c, clock) = configured();
-    c.observe(
-        ProductFamily::Maintenance,
-        "retention",
-        "success",
-        ProductUnit::Attempt,
-        None,
-    );
+    maintenance_success(&c, "retention");
     assert!(c.lock().cells.is_empty());
     grant(&c);
     c.activity(ProductAnalyticsActivity::Foreground);
-    c.observe(
-        ProductFamily::Maintenance,
-        "retention",
-        "success",
-        ProductUnit::Attempt,
-        None,
-    );
+    maintenance_success(&c, "retention");
     c.activity(ProductAnalyticsActivity::Background);
     let count = c.lock().queue.len();
     assert!(c.lock().queue.iter().any(|row| {
@@ -366,13 +365,7 @@ fn no_preconsent_backlog_and_idempotent_background() {
 
     clock.mono.store(1000, Ordering::Relaxed);
     clock.wall.store(1801, Ordering::Relaxed);
-    c.observe(
-        ProductFamily::Maintenance,
-        "deferred",
-        "success",
-        ProductUnit::Attempt,
-        None,
-    );
+    maintenance_success(&c, "deferred");
     let backlog = c.backlog_source();
     backlog.sample(
         &c.permit().unwrap(),
@@ -384,18 +377,17 @@ fn no_preconsent_backlog_and_idempotent_background() {
     let resumed = c.test_payloads();
     let background = &resumed[count..];
     assert_eq!(background.len(), 4);
-    let tuples: BTreeSet<_> = background
-        .iter()
-        .map(|row| {
-            (
-                row["eventName"].as_str().unwrap(),
-                row["props"]["operation"].as_str().unwrap(),
-                row["props"]["unit"].as_str().unwrap(),
-                row["props"]["outcome"].as_str().unwrap_or(""),
-                row["props"]["count_bucket"].as_str().unwrap(),
-            )
-        })
-        .collect();
+    fn summary(row: &serde_json::Value) -> (&str, &str, &str, &str, &str) {
+        let props = &row["props"];
+        (
+            row["eventName"].as_str().unwrap(),
+            props["operation"].as_str().unwrap(),
+            props["unit"].as_str().unwrap(),
+            props["outcome"].as_str().unwrap_or(""),
+            props["count_bucket"].as_str().unwrap(),
+        )
+    }
+    let tuples: BTreeSet<_> = background.iter().map(summary).collect();
     assert_eq!(
         tuples,
         BTreeSet::from([
@@ -432,18 +424,7 @@ fn no_preconsent_backlog_and_idempotent_background() {
     let rows = c.test_payloads();
     let foreground = &rows[resumed.len()..];
     assert_eq!(foreground.len(), 3);
-    let foreground_tuples: BTreeSet<_> = foreground
-        .iter()
-        .map(|row| {
-            (
-                row["eventName"].as_str().unwrap(),
-                row["props"]["operation"].as_str().unwrap(),
-                row["props"]["unit"].as_str().unwrap(),
-                row["props"]["outcome"].as_str().unwrap_or(""),
-                row["props"]["count_bucket"].as_str().unwrap(),
-            )
-        })
-        .collect();
+    let foreground_tuples: BTreeSet<_> = foreground.iter().map(summary).collect();
     assert_eq!(
         foreground_tuples,
         BTreeSet::from([
@@ -489,13 +470,7 @@ fn unsealed_windows_expire_at_the_ttl_without_emitting_old_observations() {
         let (collector, clock) = configured();
         grant(&collector);
         for operation in ["retention", "retention", "self_update"] {
-            collector.observe(
-                ProductFamily::Maintenance,
-                operation,
-                "success",
-                ProductUnit::Attempt,
-                None,
-            );
+            maintenance_success(&collector, operation);
         }
         clock.mono.store(
             EVENT_TTL.as_millis() as u64 - u64::from(!expired),
@@ -515,13 +490,7 @@ fn unsealed_windows_expire_at_the_ttl_without_emitting_old_observations() {
                 2,
                 "expiry counts distinct cells rather than the three observations"
             );
-            collector.observe(
-                ProductFamily::Maintenance,
-                "deferred",
-                "success",
-                ProductUnit::Attempt,
-                None,
-            );
+            maintenance_success(&collector, "deferred");
             let fresh = collector.test_payloads();
             assert_eq!(
                 fresh.len(),
@@ -672,22 +641,10 @@ fn session_expiry_queue_bounds_and_clock_jump() {
     }
     let (collector, clock) = configured();
     grant(&collector);
-    collector.observe(
-        ProductFamily::Maintenance,
-        "retention",
-        "success",
-        ProductUnit::Attempt,
-        None,
-    );
+    maintenance_success(&collector, "retention");
     clock.mono.store(1000, Ordering::Relaxed);
     clock.wall.store(1900, Ordering::Relaxed); // Same 15-minute window, but a wall-clock jump.
-    collector.observe(
-        ProductFamily::Maintenance,
-        "retention",
-        "success",
-        ProductUnit::Attempt,
-        None,
-    );
+    maintenance_success(&collector, "retention");
     let state = collector.lock();
     let rows: Vec<_> = state
         .queue
@@ -708,21 +665,9 @@ fn session_expiry_queue_bounds_and_clock_jump() {
 #[cfg(feature = "product-analytics-export")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stock_wire_batch_preserves_prefix_and_never_contains_diagnostic_identity() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     crate::collector_host_safety::hand_in_direct_http_builder();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (c, clock) = configured();
-    clock.wall.store(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs(),
-        Ordering::Relaxed,
-    );
-    let mut config = c.lock().config.clone();
-    config.events_endpoint = Some(format!("http://{address}/prefix/api/v0/events"));
-    c.configure(config, String::new()).unwrap();
+    let (listener, c, _clock) = loopback_collector("/prefix").await;
     c.activity(ProductAnalyticsActivity::Foreground);
     c.flush().await;
     assert!(
@@ -744,39 +689,15 @@ async fn stock_wire_batch_preserves_prefix_and_never_contains_diagnostic_identit
     c.seal_partial();
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
-        let mut bytes = Vec::new();
-        let (header_end, content_length) = loop {
-            let mut buf = [0u8; 4096];
-            let len = socket.read(&mut buf).await.unwrap();
-            assert!(len > 0);
-            bytes.extend_from_slice(&buf[..len]);
-            if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
-                let headers = std::str::from_utf8(&bytes[..end]).unwrap();
-                assert!(headers.starts_with("POST /prefix/api/v0/events HTTP/1.1"));
-                assert!(
-                    headers
-                        .to_ascii_lowercase()
-                        .contains("app-key: a-sh-123456")
-                );
-                let length = headers
-                    .lines()
-                    .find_map(|line| {
-                        line.to_ascii_lowercase()
-                            .strip_prefix("content-length: ")
-                            .map(|v| v.parse::<usize>().unwrap())
-                    })
-                    .unwrap();
-                break (end + 4, length);
-            }
-        };
-        while bytes.len() < header_end + content_length {
-            let mut buf = [0u8; 4096];
-            let n = socket.read(&mut buf).await.unwrap();
-            assert!(n > 0);
-            bytes.extend_from_slice(&buf[..n]);
-        }
-        let value: serde_json::Value =
-            serde_json::from_slice(&bytes[header_end..header_end + content_length]).unwrap();
+        let (bytes, body) = read_product_request(&mut socket).await;
+        let headers = std::str::from_utf8(&bytes[..body.start]).unwrap();
+        assert!(headers.starts_with("POST /prefix/api/v0/events HTTP/1.1"));
+        assert!(
+            headers
+                .to_ascii_lowercase()
+                .contains("app-key: a-sh-123456")
+        );
+        let value: serde_json::Value = serde_json::from_slice(&bytes[body]).unwrap();
         socket
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             .await
@@ -956,21 +877,12 @@ fn machine_catalogue_matches_builtins_and_buckets() {
 fn stale_operation_completion_after_regrant_is_discarded() {
     let (c, clock) = configured();
     grant(&c);
-    let ticket = c
-        .begin(
-            ProductFamily::Maintenance,
-            "self_update",
-            ProductUnit::Attempt,
-        )
-        .unwrap();
-    let counts = c
-        .begin(
-            ProductFamily::Maintenance,
-            "retention",
-            ProductUnit::Attempt,
-        )
-        .unwrap()
-        .counts_only();
+    let begin = |operation| {
+        c.begin(ProductFamily::Maintenance, operation, ProductUnit::Attempt)
+            .unwrap()
+    };
+    let ticket = begin("self_update");
+    let counts = begin("retention").counts_only();
     clock.mono.store(100, Ordering::Relaxed);
     c.revoke_memory();
     grant(&c);
@@ -979,14 +891,7 @@ fn stale_operation_completion_after_regrant_is_discarded() {
     assert!(c.lock().cells.is_empty());
     counts.count("success", ProductUnit::Transition, 50);
     assert!(c.lock().cells.is_empty());
-    let current = c
-        .begin(
-            ProductFamily::Maintenance,
-            "retention",
-            ProductUnit::Attempt,
-        )
-        .unwrap()
-        .counts_only();
+    let current = begin("retention").counts_only();
     current.count("success", ProductUnit::Transition, 0);
     current.count("raw_outcome", ProductUnit::Transition, 1001);
     assert!(c.lock().cells.is_empty());
@@ -1079,62 +984,47 @@ fn serialization_rechecks_closed_schema_and_uuid() {
         invalid["props"][field] = serde_json::json!(value);
         assert!(!collector.valid_payload(&state.config, &invalid));
     }
-    let mut invalid = payload.clone();
-    invalid["systemProps"]["deviceModel"] = serde_json::json!("unreviewed");
-    assert!(!collector.valid_payload(&state.config, &invalid));
-    invalid = payload.clone();
-    invalid["extra"] = serde_json::json!("unreviewed");
-    assert!(!collector.valid_payload(&state.config, &invalid));
-    let mut invalid = payload.clone();
-    invalid["sessionId"] = serde_json::json!("zzzzzzzz-zzzz-4zzz-8zzz-zzzzzzzzzzzz");
-    assert!(!collector.valid_payload(&state.config, &invalid));
-    invalid = payload.clone();
-    invalid["eventName"] = serde_json::json!("mdk_unreviewed_event");
-    assert!(!collector.valid_payload(&state.config, &invalid));
-    for case in [
-        "not_object",
-        "missing_envelope",
-        "missing_launch_reason",
-        "missing_common",
-        "non_string_property",
-        "invalid_stamp",
-        "negative_stamp",
-        "future_stamp",
-        "not_uuid_v4",
-        "not_uuid_variant",
-    ] {
+    let reject = |case: &str, mutate: fn(&mut serde_json::Value)| {
         let mut invalid = payload.clone();
-        match case {
-            "not_object" => invalid = serde_json::json!([]),
-            "missing_envelope" => {
-                invalid.as_object_mut().unwrap().remove("timestamp");
-            }
-            "missing_launch_reason" => {
-                invalid["props"]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("launch_reason");
-            }
-            "missing_common" => {
-                invalid["props"]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("schema_version");
-            }
-            "non_string_property" => invalid["props"]["launch_reason"] = serde_json::json!(true),
-            "invalid_stamp" => invalid["timestamp"] = serde_json::json!("not-a-date"),
-            "negative_stamp" => invalid["timestamp"] = serde_json::json!("1969-12-31T23:59:59Z"),
-            "future_stamp" => invalid["timestamp"] = serde_json::json!("1970-01-01T00:40:01Z"),
-            "not_uuid_v4" => {
-                invalid["sessionId"] = serde_json::json!("00000000-0000-1000-8000-000000000000")
-            }
-            "not_uuid_variant" => {
-                invalid["sessionId"] = serde_json::json!("00000000-0000-4000-c000-000000000000")
-            }
-            _ => unreachable!(),
-        }
+        mutate(&mut invalid);
         assert!(!collector.valid_payload(&state.config, &invalid), "{case}");
-    }
+    };
+    reject("device_model", |v| {
+        v["systemProps"]["deviceModel"] = "unreviewed".into()
+    });
+    reject("extra", |v| v["extra"] = "unreviewed".into());
+    reject("invalid_uuid", |v| {
+        v["sessionId"] = "zzzzzzzz-zzzz-4zzz-8zzz-zzzzzzzzzzzz".into()
+    });
+    reject("unknown_event", |v| {
+        v["eventName"] = "mdk_unreviewed_event".into()
+    });
+    reject("not_object", |v| *v = serde_json::json!([]));
+    reject("missing_envelope", |v| {
+        v.as_object_mut().unwrap().remove("timestamp");
+    });
+    reject("missing_launch_reason", |v| {
+        v["props"].as_object_mut().unwrap().remove("launch_reason");
+    });
+    reject("missing_common", |v| {
+        v["props"].as_object_mut().unwrap().remove("schema_version");
+    });
+    reject("non_string_property", |v| {
+        v["props"]["launch_reason"] = true.into()
+    });
+    reject("invalid_stamp", |v| v["timestamp"] = "not-a-date".into());
+    reject("negative_stamp", |v| {
+        v["timestamp"] = "1969-12-31T23:59:59Z".into()
+    });
+    reject("future_stamp", |v| {
+        v["timestamp"] = "1970-01-01T00:40:01Z".into()
+    });
+    reject("not_uuid_v4", |v| {
+        v["sessionId"] = "00000000-0000-1000-8000-000000000000".into()
+    });
+    reject("not_uuid_variant", |v| {
+        v["sessionId"] = "00000000-0000-4000-c000-000000000000".into()
+    });
     for name in ["mdk_session_started", "app_screen_viewed", "app_test_view"] {
         let row = rows.iter().find(|row| row["eventName"] == name).unwrap();
         assert!(collector.valid_payload(&state.config, row), "{name}");
@@ -1165,7 +1055,7 @@ fn stale_backlog_sample_cannot_enter_new_grant() {
 #[cfg(feature = "product-analytics-export")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rejection_suspends_only_product_and_ambiguous_failure_is_not_retried() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     crate::collector_host_safety::hand_in_direct_http_builder();
     for (status, expire_during_retry) in [
         (400u16, false),
@@ -1182,21 +1072,7 @@ async fn rejection_suspends_only_product_and_ambiguous_failure_is_not_retried() 
         (429, false),
         (429, true),
     ] {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let (c, clock) = configured();
-        clock.wall.store(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs(),
-            Ordering::Relaxed,
-        );
-        let mut config = c.lock().config.clone();
-        config.events_endpoint = Some(format!(
-            "http://{}/api/v0/events",
-            listener.local_addr().unwrap()
-        ));
-        c.configure(config, String::new()).unwrap();
+        let (listener, c, clock) = loopback_collector("").await;
         grant(&c);
         let permit = c.permit().unwrap();
         c.activity(ProductAnalyticsActivity::Foreground);
@@ -1205,27 +1081,7 @@ async fn rejection_suspends_only_product_and_ambiguous_failure_is_not_retried() 
         let server = tokio::spawn(async move {
             loop {
                 let (mut socket, _) = listener.accept().await.unwrap();
-                let mut bytes = Vec::new();
-                loop {
-                    let mut buffer = [0u8; 4096];
-                    let n = socket.read(&mut buffer).await.unwrap();
-                    assert!(n > 0);
-                    bytes.extend_from_slice(&buffer[..n]);
-                    if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
-                        let headers = std::str::from_utf8(&bytes[..end]).unwrap();
-                        let length: usize = headers
-                            .lines()
-                            .find_map(|line| {
-                                line.to_ascii_lowercase()
-                                    .strip_prefix("content-length: ")
-                                    .map(|v| v.parse().unwrap())
-                            })
-                            .unwrap();
-                        if bytes.len() >= end + 4 + length {
-                            break;
-                        }
-                    }
-                }
+                read_product_request(&mut socket).await;
                 let index = accepted.fetch_add(1, Ordering::Relaxed);
                 if expire_during_retry {
                     clock
@@ -1280,23 +1136,9 @@ async fn rejection_suspends_only_product_and_ambiguous_failure_is_not_retried() 
 #[cfg(feature = "product-analytics-export")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bounded_flush_drains_multiple_batches_without_reviving_old_senders() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     crate::collector_host_safety::hand_in_direct_http_builder();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (c, clock) = configured();
-    clock.wall.store(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs(),
-        Ordering::Relaxed,
-    );
-    let mut config = c.lock().config.clone();
-    config.events_endpoint = Some(format!(
-        "http://{}/api/v0/events",
-        listener.local_addr().unwrap()
-    ));
-    c.configure(config, String::new()).unwrap();
+    let (listener, c, _clock) = loopback_collector("").await;
     grant(&c);
     let old = c.permit().unwrap();
     c.activity(ProductAnalyticsActivity::Foreground);
@@ -1314,30 +1156,7 @@ async fn bounded_flush_drains_multiple_batches_without_reviving_old_senders() {
         let mut batch_sizes = Vec::new();
         for _ in 0..3 {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let mut bytes = Vec::new();
-            let batch = loop {
-                let mut buffer = [0u8; 4096];
-                let n = socket.read(&mut buffer).await.unwrap();
-                assert!(n > 0);
-                bytes.extend_from_slice(&buffer[..n]);
-                if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
-                    let headers = std::str::from_utf8(&bytes[..end]).unwrap();
-                    let length: usize = headers
-                        .lines()
-                        .find_map(|line| {
-                            line.to_ascii_lowercase()
-                                .strip_prefix("content-length: ")
-                                .map(|v| v.parse().unwrap())
-                        })
-                        .unwrap();
-                    if bytes.len() >= end + 4 + length {
-                        break serde_json::from_slice::<Vec<serde_json::Value>>(
-                            &bytes[end + 4..end + 4 + length],
-                        )
-                        .unwrap();
-                    }
-                }
-            };
+            let batch = read_product_batch(&mut socket).await;
             batch_sizes.push(batch.len());
             socket
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -2282,17 +2101,43 @@ fn backlog_sources_are_bounded_and_existing_sources_can_update_at_capacity() {
 }
 
 #[cfg(feature = "product-analytics-export")]
-async fn read_product_batch(stream: &mut tokio::net::TcpStream) -> Vec<serde_json::Value> {
+async fn loopback_collector(
+    prefix: &str,
+) -> (
+    tokio::net::TcpListener,
+    ProductAnalytics,
+    Arc<crate::FakeClock>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (collector, clock) = configured();
+    clock.wall.store(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+        Ordering::Relaxed,
+    );
+    let mut config = collector.lock().config.clone();
+    config.events_endpoint = Some(format!("http://{address}{prefix}/api/v0/events"));
+    collector.configure(config, String::new()).unwrap();
+    (listener, collector, clock)
+}
+
+#[cfg(feature = "product-analytics-export")]
+async fn read_product_request(
+    stream: &mut tokio::net::TcpStream,
+) -> (Vec<u8>, std::ops::Range<usize>) {
     use tokio::io::AsyncReadExt;
     let mut bytes = Vec::new();
-    loop {
-        let mut buffer = [0; 4096];
-        let length = stream.read(&mut buffer).await.unwrap();
-        assert!(length > 0, "request ended before its body");
-        bytes.extend_from_slice(&buffer[..length]);
+    let body = loop {
+        assert!(
+            stream.read_buf(&mut bytes).await.unwrap() > 0,
+            "request ended before headers"
+        );
         if let Some(end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
             let headers = std::str::from_utf8(&bytes[..end]).unwrap();
-            let content_length: usize = headers
+            let length: usize = headers
                 .lines()
                 .find_map(|line| {
                     line.to_ascii_lowercase()
@@ -2300,11 +2145,22 @@ async fn read_product_batch(stream: &mut tokio::net::TcpStream) -> Vec<serde_jso
                         .map(|value| value.parse().unwrap())
                 })
                 .unwrap();
-            if bytes.len() >= end + 4 + content_length {
-                return serde_json::from_slice(&bytes[end + 4..end + 4 + content_length]).unwrap();
-            }
+            break end + 4..end + 4 + length;
         }
+    };
+    while bytes.len() < body.end {
+        assert!(
+            stream.read_buf(&mut bytes).await.unwrap() > 0,
+            "request ended before its body"
+        );
     }
+    (bytes, body)
+}
+
+#[cfg(feature = "product-analytics-export")]
+async fn read_product_batch(stream: &mut tokio::net::TcpStream) -> Vec<serde_json::Value> {
+    let (bytes, body) = read_product_request(stream).await;
+    serde_json::from_slice(&bytes[body]).unwrap()
 }
 
 #[cfg(feature = "product-analytics-export")]
@@ -2474,21 +2330,7 @@ async fn delivery_retry_budget_and_long_cooldowns_drop_an_unaccepted_batch_once(
     use tokio::io::AsyncWriteExt;
     crate::collector_host_safety::hand_in_direct_http_builder();
     for (retry_after, expected_attempts) in [("0", 4), ("301", 1)] {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let (collector, clock) = configured();
-        clock.wall.store(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs(),
-            Ordering::Relaxed,
-        );
-        let mut config = collector.lock().config.clone();
-        config.events_endpoint = Some(format!(
-            "http://{}/api/v0/events",
-            listener.local_addr().unwrap()
-        ));
-        collector.configure(config, String::new()).unwrap();
+        let (listener, collector, _clock) = loopback_collector("").await;
         grant(&collector);
         collector.activity(ProductAnalyticsActivity::Foreground);
         let attempts = Arc::new(Mutex::new(Vec::new()));
@@ -2582,21 +2424,7 @@ async fn refused_resolution_backoff_and_expiry_drop_the_detached_batch_once() {
 async fn detached_delivery_cancellation_and_flush_deadline_preserve_generation_accounting() {
     crate::collector_host_safety::hand_in_direct_http_builder();
     for stop in ["revoke", "abort", "flush_deadline"] {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let (collector, clock) = configured();
-        clock.wall.store(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs(),
-            Ordering::Relaxed,
-        );
-        let mut config = collector.lock().config.clone();
-        config.events_endpoint = Some(format!(
-            "http://{}/api/v0/events",
-            listener.local_addr().unwrap()
-        ));
-        collector.configure(config, String::new()).unwrap();
+        let (listener, collector, _clock) = loopback_collector("").await;
         grant(&collector);
         let old = collector.permit().unwrap();
         collector.activity(ProductAnalyticsActivity::Foreground);
