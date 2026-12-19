@@ -17,31 +17,21 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_tuple, schema_at};
     use crate::base::migrations::{MIGRATIONS, run};
 
     #[test]
     fn preparation_deferral_migration_preserves_jobs() {
-        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
-        run(&mut conn, &MIGRATIONS[..98]).unwrap();
+        let mut conn = schema_at(98);
         conn.execute_batch("PRAGMA foreign_keys=OFF;
             INSERT INTO attachment_acquisition(token,group_id_hex,message_id_hex,attachment_index,source_message_id_hex,source_epoch,slot_json,plaintext_digest,state,attempts,due)
             VALUES(randomblob(16),'g','m',0,'s',1,'[\"imeta\"]',randomblob(32),2,7,1234);").unwrap();
         run(&mut conn, MIGRATIONS).unwrap();
         run(&mut conn, MIGRATIONS).unwrap();
-        let row = conn
-            .query_row(
-                "SELECT state,attempts,due,preparation_deferrals FROM attachment_acquisition",
-                [],
-                |r| {
-                    Ok((
-                        r.get::<_, u8>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, i64>(2)?,
-                        r.get::<_, i64>(3)?,
-                    ))
-                },
-            )
-            .unwrap();
+        let row = query_tuple::<(u8, i64, i64, i64)>(
+            &conn,
+            "SELECT state,attempts,due,preparation_deferrals FROM attachment_acquisition",
+        );
         assert_eq!(row, (2, 7, 1234, 0));
     }
 }

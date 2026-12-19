@@ -59,16 +59,15 @@ CREATE INDEX backup_restore_catalog_by_chat
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_tuple, schema_at_fk};
     use crate::base::migrations::run_through;
-    use rusqlite::{Connection, Error, ErrorCode, params};
+    use rusqlite::{Error, ErrorCode, params};
 
     /// Existing sibling provenance survives the nullable-column upgrade;
     /// backup provenance is an alternative, never a fabricated sibling.
     #[test]
     fn backup_source_upgrade_preserves_sibling_imports_and_requires_one_complete_source() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        run_through(&mut conn, 167).unwrap();
+        let mut conn = schema_at_fk(167);
         for message in ["legacy", "backup"] {
             conn.execute(
                 "INSERT INTO app_events
@@ -85,15 +84,12 @@ mod tests {
         )
         .unwrap();
         run_through(&mut conn, 168).unwrap();
-        let preserved: (Vec<u8>, i64, String) = conn
-            .query_row(
-                "SELECT i.source_slot,i.imported_at,e.plaintext FROM app_event_imports i
+        let preserved: (Vec<u8>, i64, String) = query_tuple(
+            &conn,
+            "SELECT i.source_slot,i.imported_at,e.plaintext FROM app_event_imports i
              JOIN app_events e USING(group_id_hex,message_id_hex)
              WHERE i.group_id_hex='chat' AND i.message_id_hex='legacy'",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .unwrap();
+        );
         assert_eq!(preserved, (slot.clone(), 137, "held history".into()));
         conn.execute(
             "INSERT INTO app_event_imports(group_id_hex,message_id_hex,source_slot,imported_at,
@@ -107,11 +103,8 @@ mod tests {
         )
         .unwrap();
         type BackupSourceRow = (Option<Vec<u8>>, i64, Vec<u8>, Vec<u8>, Vec<u8>, i64);
-        let backup: BackupSourceRow = conn.query_row(
-            "SELECT source_slot,imported_at,backup_recovery_key,backup_id,backup_head_sha256,backup_written_at
-             FROM app_event_imports WHERE group_id_hex='chat' AND message_id_hex='backup'",
-            [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?)),
-        ).unwrap();
+        let backup: BackupSourceRow = query_tuple(&conn, "SELECT source_slot,imported_at,backup_recovery_key,backup_id,backup_head_sha256,backup_written_at
+             FROM app_event_imports WHERE group_id_hex='chat' AND message_id_hex='backup'");
         assert_eq!(
             backup,
             (None, 149, vec![2; 32], vec![3; 16], vec![4; 32], 127)

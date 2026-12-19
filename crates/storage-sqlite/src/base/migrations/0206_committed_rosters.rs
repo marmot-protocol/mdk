@@ -46,20 +46,15 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{count, schema_at_fk};
     use crate::base::migrations::run_through;
-    use rusqlite::{Connection, params};
-
-    fn count(conn: &Connection, sql: &str) -> i64 {
-        conn.query_row(sql, [], |row| row.get(0)).unwrap()
-    }
+    use rusqlite::params;
 
     /// Existing groups start with no roster, whatever their records hold, and
     /// a group's roster goes with its record.
     #[test]
     fn seeds_no_roster_and_drops_a_roster_with_its_group() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        run_through(&mut conn, 205).unwrap();
+        let mut conn = schema_at_fk(205);
         conn.execute(
             "INSERT INTO cgka_groups(id, epoch, record) VALUES (?1, 7, x'00')",
             params![vec![1u8; 16]],

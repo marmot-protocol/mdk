@@ -23,14 +23,12 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use crate::base::migrations::run_through;
-    use rusqlite::Connection;
+    use crate::base::migrations::fixtures::{query_value, schema_at};
 
     /// The column arrives unset on a schema-204 database and admits only 0 or 1.
     #[test]
     fn adds_an_unset_readmission_flag() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 205).unwrap();
+        let conn = schema_at(205);
         let columns: Vec<(String, String, i64, Option<String>)> = conn
             .prepare("PRAGMA table_info(attachment_acquisition)")
             .unwrap()
@@ -46,13 +44,10 @@ mod tests {
             1,
             Some("0".into())
         )));
-        let sql: String = conn
-            .query_row(
-                "SELECT sql FROM sqlite_master WHERE name='attachment_acquisition'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let sql: String = query_value(
+            &conn,
+            "SELECT sql FROM sqlite_master WHERE name='attachment_acquisition'",
+        );
         assert!(sql.contains("CHECK(storage_readmitted IN (0,1))"));
     }
 }

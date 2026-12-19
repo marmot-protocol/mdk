@@ -21,13 +21,12 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_value, schema_at};
     use crate::base::migrations::run_through;
-    use rusqlite::Connection;
 
     #[test]
     fn upgrade_leaves_existing_epoch_gap_floor_nullable() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 223).unwrap();
+        let mut conn = schema_at(223);
         conn.execute_batch(
             "INSERT INTO cgka_groups (id,epoch,record) VALUES (x'0a',7,x'00');
              INSERT INTO account_recovery_obligations
@@ -36,13 +35,10 @@ mod tests {
         )
         .unwrap();
         run_through(&mut conn, 224).unwrap();
-        let floor: Option<i64> = conn
-            .query_row(
-                "SELECT evidence_floor_epoch FROM account_recovery_obligations WHERE demand_key='epoch:0a'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let floor: Option<i64> = query_value(
+            &conn,
+            "SELECT evidence_floor_epoch FROM account_recovery_obligations WHERE demand_key='epoch:0a'",
+        );
         assert_eq!(floor, None);
     }
 }

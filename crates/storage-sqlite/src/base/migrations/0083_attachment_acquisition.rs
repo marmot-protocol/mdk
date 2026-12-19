@@ -88,13 +88,13 @@ END;
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_value, schema_at};
     use crate::base::migrations::{MIGRATIONS, run};
     use rusqlite::Connection;
 
     #[test]
     fn attachment_acquisition_upgrade_preserves_discovery() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run(&mut conn, &MIGRATIONS[..82]).unwrap();
+        let mut conn = schema_at(82);
         conn.execute_batch(r#"
             INSERT INTO message_timeline(group_id_hex,message_id_hex,source_message_id_hex,
                 direction,sender,plaintext,kind,tags_json,timeline_at,received_at,reactions_json,media_json)
@@ -102,8 +102,7 @@ mod tests {
                 '{"imeta":[["imeta","url https://example.com/a"],null]}');
         "#).unwrap();
         let count = |conn: &Connection, table: &str| -> i64 {
-            conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
-                .unwrap()
+            query_value(conn, &format!("SELECT count(*) FROM {table}"))
         };
         run(&mut conn, MIGRATIONS).unwrap();
         run(&mut conn, MIGRATIONS).unwrap();

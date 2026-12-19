@@ -62,13 +62,13 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_value, schema_at};
     use crate::base::migrations::run_through;
     use rusqlite::params;
 
     #[test]
     fn existing_rows_get_the_classifier_kind_and_revision_triggers_go() {
-        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 177).unwrap();
+        let mut conn = schema_at(177);
         // (id, group name, member count, kind): 0 Unknown, 1 Direct, 2 Group.
         let rows: [(&str, &str, Option<i64>, i64); 7] = [
             ("01", "", None, 0),
@@ -103,23 +103,17 @@ mod tests {
                 .unwrap();
             assert_eq!(stored, kind, "{id}");
         }
-        let revision_triggers: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM sqlite_master WHERE type = 'trigger'
+        let revision_triggers: i64 = query_value(
+            &conn,
+            "SELECT count(*) FROM sqlite_master WHERE type = 'trigger'
                  AND name LIKE 'chat_list_navigation_%'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        );
         assert_eq!(revision_triggers, 0);
         // The pin-rewrite flag the pin triggers read is still there.
-        let rewriting: i64 = conn
-            .query_row(
-                "SELECT pin_rewrite_in_progress FROM chat_list_navigation_meta",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let rewriting: i64 = query_value(
+            &conn,
+            "SELECT pin_rewrite_in_progress FROM chat_list_navigation_meta",
+        );
         assert_eq!(rewriting, 0);
     }
 }

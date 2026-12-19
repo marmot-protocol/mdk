@@ -108,6 +108,7 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::query_value;
     use crate::base::migrations::{MIGRATIONS, run};
     use rusqlite::Connection;
 
@@ -140,13 +141,8 @@ mod tests {
         assert!(span(0, Some(0)).is_err());
         assert!(span(1, None).is_err());
         span(1, Some(2)).unwrap();
-        let revision: i64 = conn
-            .query_row(
-                "SELECT revision FROM account_recovery_park_revision",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let revision: i64 =
+            query_value(&conn, "SELECT revision FROM account_recovery_park_revision");
         assert_eq!(revision, 0);
     }
 }

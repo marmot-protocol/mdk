@@ -50,6 +50,7 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::base::migrations::fixtures::query_value;
 
     fn upgraded() -> rusqlite::Connection {
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();
@@ -73,18 +74,11 @@ mod tests {
     fn populated_upgrade_preserves_bytes_and_usage() {
         let conn = upgraded();
         assert_eq!(
-            conn.query_row("SELECT bytes FROM retained_attachment_bytes", [], |row| row
-                .get::<_, Vec<u8>>(0))
-                .unwrap(),
+            query_value::<Vec<u8>>(&conn, "SELECT bytes FROM retained_attachment_bytes"),
             vec![1, 2, 3, 4]
         );
         assert_eq!(
-            conn.query_row(
-                "SELECT byte_count FROM attachment_retention_usage",
-                [],
-                |row| row.get::<_, i64>(0)
-            )
-            .unwrap(),
+            query_value::<i64>(&conn, "SELECT byte_count FROM attachment_retention_usage"),
             4
         );
         // Legacy callers omit byte_len. Normalize it on insert so deletion
@@ -97,32 +91,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            conn.query_row(
-                "SELECT byte_len FROM retained_attachment_bytes WHERE token=x'02'",
-                [],
-                |r| r.get::<_, i64>(0)
-            )
-            .unwrap(),
+            query_value::<i64>(
+                &conn,
+                "SELECT byte_len FROM retained_attachment_bytes WHERE token=x'02'"
+            ),
             8192
         );
         assert_eq!(
-            conn.query_row(
-                "SELECT byte_count FROM attachment_retention_usage",
-                [],
-                |r| r.get::<_, i64>(0)
-            )
-            .unwrap(),
+            query_value::<i64>(&conn, "SELECT byte_count FROM attachment_retention_usage"),
             8196
         );
         conn.execute("DELETE FROM attachment_acquisition", [])
             .unwrap();
         assert_eq!(
-            conn.query_row(
-                "SELECT byte_count FROM attachment_retention_usage",
-                [],
-                |row| row.get::<_, i64>(0)
-            )
-            .unwrap(),
+            query_value::<i64>(&conn, "SELECT byte_count FROM attachment_retention_usage"),
             0
         );
     }

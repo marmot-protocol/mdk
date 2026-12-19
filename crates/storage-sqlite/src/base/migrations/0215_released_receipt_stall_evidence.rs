@@ -18,13 +18,12 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_value, schema_at};
     use crate::base::migrations::run_through;
-    use rusqlite::Connection;
 
     #[test]
     fn upgrade_keeps_an_unconsumed_release_as_stall_evidence() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 214).unwrap();
+        let mut conn = schema_at(214);
         conn.execute_batch(
             "INSERT INTO cgka_groups (id,epoch,record) VALUES (x'0a',7,x'00');
              INSERT INTO cgka_released_transport_receipts (id,group_id,epoch)
@@ -32,13 +31,10 @@ mod tests {
         )
         .unwrap();
         run_through(&mut conn, 215).unwrap();
-        let evidence: i64 = conn
-            .query_row(
-                "SELECT stall_evidence FROM cgka_released_transport_receipts",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let evidence: i64 = query_value(
+            &conn,
+            "SELECT stall_evidence FROM cgka_released_transport_receipts",
+        );
         assert_eq!(evidence, 1);
     }
 }

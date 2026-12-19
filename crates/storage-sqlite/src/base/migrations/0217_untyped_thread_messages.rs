@@ -23,14 +23,13 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_value, schema_at};
     use crate::base::migrations::run_through;
-    use rusqlite::Connection;
     use serde_json::{Value, json};
 
     #[test]
     fn e_only_thread_messages_become_comments() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 216).unwrap();
+        let mut conn = schema_at(216);
         conn.execute_batch(r#"
             INSERT INTO account_groups(group_id_hex, endpoint, updated_at) VALUES ('11', 'fixture', 0);
             INSERT INTO app_events(group_id_hex,message_id_hex,direction,sender,plaintext,kind,tags_json,source_epoch,recorded_at,received_at)
@@ -58,7 +57,7 @@ mod tests {
                 "SELECT plaintext,reply_to_message_id_hex,media_json,edit_json
                  FROM message_timeline WHERE message_id_hex=?1",
                 [id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| row.try_into(),
             )
             .unwrap()
         };
@@ -78,31 +77,25 @@ mod tests {
             json!({"imeta":[["imeta","v encrypted-media-v1","url a"]]})
         );
         assert_eq!(
-            conn.query_row(
+            query_value::<i64>(
+                &conn,
                 "SELECT count(*) FROM encrypted_media_epoch_secret_references
-                 WHERE message_id_hex='linux-media' AND source_epoch=7",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap(),
+                 WHERE message_id_hex='linux-media' AND source_epoch=7"
+            ),
             1
         );
         assert_eq!(
-            conn.query_row(
-                "SELECT count(*) FROM attachment_history WHERE message_id_hex='linux-media'",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap(),
+            query_value::<i64>(
+                &conn,
+                "SELECT count(*) FROM attachment_history WHERE message_id_hex='linux-media'"
+            ),
             1
         );
         assert_eq!(
-            conn.query_row(
-                "SELECT count(*) FROM (SELECT * FROM untouched EXCEPT SELECT * FROM message_timeline)",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap(),
+            query_value::<i64>(
+                &conn,
+                "SELECT count(*) FROM (SELECT * FROM untouched EXCEPT SELECT * FROM message_timeline)"
+            ),
             0,
             "comments without e, and comments schema 208 already owned, stay as they were"
         );

@@ -21,13 +21,13 @@ ALTER TABLE local_group_deletion_frontiers ADD COLUMN via_welcome_message_id_hex
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_tuple, schema_at};
     use crate::base::migrations::run_through;
-    use rusqlite::{Connection, Error, ErrorCode};
+    use rusqlite::{Error, ErrorCode};
 
     #[test]
     fn existing_frontiers_keep_an_unknown_invitation_standing() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 222).unwrap();
+        let mut conn = schema_at(222);
         conn.execute(
             "INSERT INTO local_group_deletion_frontiers (group_id_hex, message_insert_order)
              VALUES ('aa', 7)",
@@ -36,23 +36,12 @@ mod tests {
         .unwrap();
         run_through(&mut conn, 223).unwrap();
 
-        let row: (i64, String, Option<i64>, Option<String>, Option<String>) = conn
-            .query_row(
-                "SELECT message_insert_order, prior_nostr_routes_json, pending_confirmation,
+        let row: (i64, String, Option<i64>, Option<String>, Option<String>) = query_tuple(
+            &conn,
+            "SELECT message_insert_order, prior_nostr_routes_json, pending_confirmation,
                         welcomer_account_id_hex, via_welcome_message_id_hex
                  FROM local_group_deletion_frontiers WHERE group_id_hex = 'aa'",
-                [],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                    ))
-                },
-            )
-            .unwrap();
+        );
         assert_eq!(row, (7, "[]".to_owned(), None, None, None));
         let err = conn
             .execute(

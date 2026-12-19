@@ -43,13 +43,14 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_value, schema_at, schema_at_fk};
     use crate::base::migrations::run_through;
     use rusqlite::Connection;
 
     fn rows(conn: &Connection, sql: &str) -> Vec<(String, i64, i64)> {
         conn.prepare(sql)
             .unwrap()
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .query_map([], |row| row.try_into())
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap()
@@ -57,9 +58,7 @@ mod tests {
 
     #[test]
     fn migration_243_moves_every_anchor_and_the_projection_version() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        run_through(&mut conn, 242).unwrap();
+        let mut conn = schema_at_fk(242);
         conn.execute_batch(
             "INSERT INTO account_groups (group_id_hex, endpoint, profile_name, updated_at)
              VALUES ('aa', 'relay', '', 1), ('bb', 'relay', '', 1), ('cc', 'relay', '', 1);
@@ -91,36 +90,26 @@ mod tests {
             ),
             before
         );
-        let version: i64 = conn
-            .query_row(
-                "SELECT version FROM cache_schema_versions WHERE cache = 'chat_list'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let version: i64 = query_value(
+            &conn,
+            "SELECT version FROM cache_schema_versions WHERE cache = 'chat_list'",
+        );
         assert_eq!(version, 4);
-        let leftovers: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM pragma_table_info('chat_list_rows')
+        let leftovers: i64 = query_value(
+            &conn,
+            "SELECT count(*) FROM pragma_table_info('chat_list_rows')
                  WHERE name IN ('retained_activity_sort_at', 'accepted_activity_insert_order')",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        );
         assert_eq!(leftovers, 0);
     }
 
     #[test]
     fn migration_243_records_no_version_for_a_projection_never_built() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 243).unwrap();
-        let recorded: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM cache_schema_versions WHERE cache = 'chat_list'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let conn = schema_at(243);
+        let recorded: i64 = query_value(
+            &conn,
+            "SELECT count(*) FROM cache_schema_versions WHERE cache = 'chat_list'",
+        );
         assert_eq!(recorded, 0);
     }
 }

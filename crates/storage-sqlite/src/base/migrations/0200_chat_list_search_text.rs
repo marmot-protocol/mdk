@@ -75,6 +75,7 @@ UPDATE chat_list_rows SET presentation_source_revision = presentation_source_rev
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_tuple, query_value, schema_at};
     use crate::base::migrations::run_through;
     use rusqlite::{Connection, params};
 
@@ -90,8 +91,7 @@ mod tests {
 
     #[test]
     fn stored_presentations_are_redone_and_descriptions_invalidate() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 199).unwrap();
+        let mut conn = schema_at(199);
         conn.execute(
             "INSERT INTO account_groups(group_id_hex, endpoint, updated_at) VALUES ('01', '', 0)",
             [],
@@ -114,13 +114,10 @@ mod tests {
         run_through(&mut conn, 200).unwrap();
         // The search column is filled when the worker re-prepares the row.
         assert!(pending(&conn, "01"));
-        let roles: i64 = conn
-            .query_row(
-                "SELECT roles FROM chat_presentation_dependencies WHERE group_id_hex = '01'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let roles: i64 = query_value(
+            &conn,
+            "SELECT roles FROM chat_presentation_dependencies WHERE group_id_hex = '01'",
+        );
         assert_eq!(roles, 3, "dependencies survive the rebuild");
         conn.execute(
             "UPDATE chat_presentation_dependencies SET roles = 7 WHERE group_id_hex = '01'",
@@ -140,15 +137,12 @@ mod tests {
         .unwrap();
         assert!(pending(&conn, "01"));
         // Only a membership change drops the selected value or its dependencies.
-        let kept: (bool, i64) = conn
-            .query_row(
-                "SELECT presentation_json IS NOT NULL,
+        let kept: (bool, i64) = query_tuple(
+            &conn,
+            "SELECT presentation_json IS NOT NULL,
                         (SELECT count(*) FROM chat_presentation_dependencies)
                  FROM chat_list_rows WHERE group_id_hex = '01'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
+        );
         assert_eq!(kept, (true, 1));
     }
 }

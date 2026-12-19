@@ -18,12 +18,12 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use rusqlite::{Connection, params};
+    use crate::base::migrations::fixtures::{query_value, schema_at};
+    use rusqlite::params;
 
     #[test]
     fn migration_0262_adds_content_scrubbed_column_and_uses_kind_index() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        crate::base::migrations::run_through(&mut conn, 261).unwrap();
+        let mut conn = schema_at(261);
         conn.execute(
             "INSERT INTO app_events(
                 group_id_hex, message_id_hex, source_message_id_hex, source_epoch,
@@ -35,14 +35,11 @@ mod tests {
 
         crate::base::migrations::run_through(&mut conn, 262).unwrap();
 
-        let scrubbed: i64 = conn
-            .query_row(
-                "SELECT content_scrubbed FROM app_events
+        let scrubbed: i64 = query_value(
+            &conn,
+            "SELECT content_scrubbed FROM app_events
                  WHERE group_id_hex = 'aa' AND message_id_hex = 'm1'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        );
         assert_eq!(scrubbed, 0);
 
         let check_err = conn.execute(

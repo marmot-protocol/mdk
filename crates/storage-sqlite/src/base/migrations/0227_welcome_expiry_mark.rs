@@ -14,22 +14,10 @@ pub(crate) fn apply(_tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use crate::base::migrations::run_through;
-    use cgka_traits::storage::StorageError;
-    use rusqlite::Connection;
+    use crate::base::migrations::fixtures::assert_downgrade_refused;
 
     #[test]
     fn schema_227_blocks_old_readers() {
-        let mut connection = Connection::open_in_memory().unwrap();
-        run_through(&mut connection, 227).unwrap();
-        let before = connection.total_changes();
-        assert!(matches!(
-            run_through(&mut connection, 226),
-            Err(StorageError::UnsupportedSchemaVersion {
-                found: 227,
-                latest_supported: 226
-            })
-        ));
-        assert_eq!(connection.total_changes(), before);
+        assert_downgrade_refused(227, 226);
     }
 }

@@ -121,23 +121,14 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{
+        query_column, query_value, schema_at_fk, table_exists,
+    };
     use crate::base::migrations::run_through;
-    use rusqlite::Connection;
-
-    fn table_exists(conn: &Connection, name: &str) -> bool {
-        conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
-            [name],
-            |row| row.get(0),
-        )
-        .unwrap()
-    }
 
     #[test]
     fn schema_231_migrates_epoch_gaps_and_drops_dead_tables() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        run_through(&mut conn, 231).unwrap();
+        let mut conn = schema_at_fk(231);
 
         conn.execute_batch(
             "INSERT INTO cgka_groups (id, epoch, record) VALUES
@@ -219,22 +210,16 @@ mod tests {
         assert!(!table_exists(&conn, "app_epoch_stall_evidence"));
         assert!(!table_exists(&conn, "app_group_recovery_failures"));
 
-        let remaining_obligations: Vec<i64> = conn
-            .prepare("SELECT cause FROM account_recovery_obligations ORDER BY id")
-            .unwrap()
-            .query_map([], |row| row.get(0))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
+        let remaining_obligations: Vec<i64> = query_column(
+            &conn,
+            "SELECT cause FROM account_recovery_obligations ORDER BY id",
+        );
         assert_eq!(remaining_obligations, vec![4]);
 
-        let reopened: i64 = conn
-            .query_row(
-                "SELECT epoch_gaps_reopened FROM account_recovery_conversion WHERE singleton = 1",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let reopened: i64 = query_value(
+            &conn,
+            "SELECT epoch_gaps_reopened FROM account_recovery_conversion WHERE singleton = 1",
+        );
         assert_eq!(reopened, 1);
 
         #[derive(Debug, PartialEq, Eq)]

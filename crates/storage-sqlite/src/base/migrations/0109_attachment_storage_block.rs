@@ -44,11 +44,11 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_tuple, query_value};
     use crate::base::migrations::{MIGRATIONS, run};
 
     fn partials(conn: &rusqlite::Connection) -> i64 {
-        conn.query_row("SELECT count(*) FROM attachment_partial", [], |r| r.get(0))
-            .unwrap()
+        query_value(conn, "SELECT count(*) FROM attachment_partial")
     }
 
     #[test]
@@ -60,12 +60,10 @@ mod tests {
         assert_eq!(MIGRATIONS[108].version, 109);
         assert_eq!(MIGRATIONS[108].name, "0109_attachment_storage_block");
         let trigger = |conn: &rusqlite::Connection| -> String {
-            conn.query_row(
+            query_value(
+                conn,
                 "SELECT sql FROM sqlite_master WHERE name='attachment_partial_terminal'",
-                [],
-                |r| r.get(0),
             )
-            .unwrap()
         };
         let before = trigger(&conn);
         assert!(
@@ -80,21 +78,10 @@ mod tests {
         // Through this migration only: 0112 later drops database checkpoints.
         run(&mut conn, &MIGRATIONS[..109]).unwrap();
         run(&mut conn, &MIGRATIONS[..109]).unwrap();
-        let row = conn
-            .query_row(
-                "SELECT state,attempts,due,storage_blocked_headroom,storage_park_count FROM attachment_acquisition",
-                [],
-                |r| {
-                    Ok((
-                        r.get::<_, u8>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, i64>(2)?,
-                        r.get::<_, Option<i64>>(3)?,
-                        r.get::<_, i64>(4)?,
-                    ))
-                },
-            )
-            .unwrap();
+        let row = query_tuple::<(u8, i64, i64, Option<i64>, i64)>(
+            &conn,
+            "SELECT state,attempts,due,storage_blocked_headroom,storage_park_count FROM attachment_acquisition",
+        );
         assert_eq!(row, (2, 7, 1234, None, 0));
         let after = trigger(&conn);
         assert!(
