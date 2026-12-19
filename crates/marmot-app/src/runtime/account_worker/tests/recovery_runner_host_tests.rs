@@ -26,6 +26,7 @@ const SETTLE: Duration = Duration::from_secs(30);
 struct HeldSweep {
     route: Arc<Mutex<Option<String>>>,
     release: Arc<tokio::sync::Notify>,
+    changed: Arc<tokio::sync::Notify>,
     /// The earliest `since` a held request asked from.
     oldest_since: Arc<AtomicU64>,
     /// Requests it has held.
@@ -41,6 +42,32 @@ impl HeldSweep {
     fn release(&self) {
         *self.route.lock().unwrap() = None;
         self.release.notify_waiters();
+    }
+
+    async fn wait_until(&self, what: &str, condition: impl Fn() -> bool) {
+        timeout(SETTLE, async {
+            loop {
+                let notified = self.changed.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if condition() {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect(what);
+    }
+}
+
+async fn recv_or_lagged(
+    events: &mut broadcast::Receiver<MarmotAppEvent>,
+) -> Option<MarmotAppEvent> {
+    match events.recv().await {
+        Ok(event) => Some(event),
+        Err(broadcast::error::RecvError::Lagged(_)) => None,
+        Err(broadcast::error::RecvError::Closed) => panic!("runtime event stream closed"),
     }
 }
 
@@ -74,6 +101,7 @@ impl QueryPolicy for HeldSweep {
                 let since = query.since.map_or(0, |since| since.as_secs());
                 self.oldest_since.fetch_min(since, Ordering::SeqCst);
                 self.held.fetch_add(1, Ordering::SeqCst);
+                self.changed.notify_waiters();
                 released.await;
             }
             QueryPolicyResult::Accept
@@ -257,51 +285,42 @@ async fn the_workers_runner_announces_what_it_catches_up() {
     hold.arm(&worker.route_hex);
     worker.lose_a_day();
     let _pass = worker.pass().await;
-    let announced = |events: &mut broadcast::Receiver<MarmotAppEvent>| {
-        let mut announced = false;
-        while let Ok(event) = events.try_recv() {
-            announced |= matches!(event, MarmotAppEvent::RecoveryStatusChanged { .. });
-        }
-        announced
-    };
     timeout(SETTLE, async {
-        while !status()
-            .await
-            .catching_up_group_ids_hex
-            .contains(&group_hex)
-        {
-            sleep(Duration::from_millis(25)).await;
+        loop {
+            if matches!(
+                recv_or_lagged(&mut events).await,
+                Some(MarmotAppEvent::RecoveryStatusChanged { .. })
+            ) && status()
+                .await
+                .catching_up_group_ids_hex
+                .contains(&group_hex)
+            {
+                break;
+            }
         }
     })
     .await
-    .expect("the group's newly owed day is catching up");
-    timeout(SETTLE, async {
-        while !announced(&mut events) {
-            sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .expect("the change is announced");
+    .expect("the group's newly owed day is catching up and announced");
 
+    // Re-subscribe before releasing so buffered phase-1 events cannot satisfy phase 2.
+    let mut events = worker.runtime.subscribe();
     hold.release();
     timeout(SETTLE, async {
-        while status()
-            .await
-            .catching_up_group_ids_hex
-            .contains(&group_hex)
-        {
-            sleep(Duration::from_millis(25)).await;
+        loop {
+            if matches!(
+                recv_or_lagged(&mut events).await,
+                Some(MarmotAppEvent::RecoveryStatusChanged { .. })
+            ) && !status()
+                .await
+                .catching_up_group_ids_hex
+                .contains(&group_hex)
+            {
+                break;
+            }
         }
     })
     .await
-    .expect("the served day leaves the status");
-    timeout(SETTLE, async {
-        while !announced(&mut events) {
-            sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .expect("so is its leaving");
+    .expect("the served day leaves the status and is announced");
     worker.runtime.shutdown_and_close().await.unwrap();
 }
 
@@ -395,13 +414,10 @@ async fn a_reconnected_workers_runner_still_announces_what_it_catches_up() {
     let held = |count: usize| {
         let hold = hold.clone();
         async move {
-            timeout(SETTLE, async {
-                while hold.held.load(Ordering::SeqCst) < count {
-                    sleep(Duration::from_millis(25)).await;
-                }
+            hold.wait_until("a sweep of the owed day reaches the relay", || {
+                hold.held.load(Ordering::SeqCst) >= count
             })
-            .await
-            .expect("a sweep of the owed day reaches the relay");
+            .await;
         }
     };
 
@@ -412,21 +428,17 @@ async fn a_reconnected_workers_runner_still_announces_what_it_catches_up() {
     let mut events = worker.runtime.subscribe();
     let _pass = worker.pass().await;
     held(1).await;
-    let announced = |events: &mut broadcast::Receiver<MarmotAppEvent>| {
-        let mut announced = false;
-        while let Ok(event) = events.try_recv() {
-            announced |= matches!(event, MarmotAppEvent::RecoveryStatusChanged { .. });
-        }
-        announced
-    };
     timeout(SETTLE, async {
-        while !announced(&mut events) {
-            sleep(Duration::from_millis(25)).await;
-        }
+        while !matches!(
+            recv_or_lagged(&mut events).await,
+            Some(MarmotAppEvent::RecoveryStatusChanged { .. })
+        ) {}
     })
     .await
     .expect("the change is announced");
 
+    // Re-subscribe before triggering reconnect so buffered phase-1 events cannot satisfy phase 2.
+    let mut events = worker.runtime.subscribe();
     // The reconnect's client starts knowing nothing; its runner's first
     // survey finds the day still owed, and that is announced.
     worker
@@ -436,9 +448,10 @@ async fn a_reconnected_workers_runner_still_announces_what_it_catches_up() {
         .simulate_notification_consumer_exit_for_test();
     held(2).await;
     timeout(SETTLE, async {
-        while !announced(&mut events) {
-            sleep(Duration::from_millis(25)).await;
-        }
+        while !matches!(
+            recv_or_lagged(&mut events).await,
+            Some(MarmotAppEvent::RecoveryStatusChanged { .. })
+        ) {}
     })
     .await
     .expect("the new runner's survey is announced");
@@ -647,13 +660,11 @@ async fn shutdown_and_close_stops_the_runner_mid_quantum() {
     hold.arm(&worker.route_hex);
     worker.lose_a_day();
     let pass = worker.pass().await;
-    timeout(SETTLE, async {
-        while hold.oldest_since.load(Ordering::SeqCst) >= started - HOUR {
-            sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .expect("the pass's sweep of the newly owed day reaches the relay");
+    hold.wait_until(
+        "the pass's sweep of the newly owed day reaches the relay",
+        || hold.oldest_since.load(Ordering::SeqCst) < started - HOUR,
+    )
+    .await;
     assert!(
         available_credits(&worker.credits) < MAX_CONCURRENT_JOBS,
         "the quantum holds its credit"
@@ -707,13 +718,10 @@ async fn a_reconnect_mid_quantum_gives_the_preempted_attempt_back() {
     let held = |count: usize| {
         let hold = hold.clone();
         async move {
-            timeout(SETTLE, async {
-                while hold.held.load(Ordering::SeqCst) < count {
-                    sleep(Duration::from_millis(25)).await;
-                }
+            hold.wait_until("a sweep of the owed day reaches the relay", || {
+                hold.held.load(Ordering::SeqCst) >= count
             })
-            .await
-            .expect("a sweep of the owed day reaches the relay");
+            .await;
         }
     };
 
@@ -801,6 +809,7 @@ async fn successive_group_joins_lose_nothing_and_catch_up() {
     runtime.publish_key_package(&joiner.label).await.unwrap();
     let storage = app.account_storage(&joiner.label).unwrap().app_storage();
     let before = storage.recovery_coverage_mark().unwrap();
+    let mut events = runtime.subscribe();
     let mut groups = Vec::new();
     for index in 0..GROUPS {
         let group = runtime
@@ -870,7 +879,7 @@ async fn successive_group_joins_lose_nothing_and_catch_up() {
             {
                 break;
             }
-            sleep(Duration::from_millis(50)).await;
+            let _ = recv_or_lagged(&mut events).await;
         }
     })
     .await
@@ -930,6 +939,7 @@ async fn a_burst_of_quiet_joins_costs_recovery_linear_in_the_joins() {
     runtime.reconcile_accounts().await.unwrap();
     runtime.publish_key_package(&joiner.label).await.unwrap();
     let storage = app.account_storage(&joiner.label).unwrap().app_storage();
+    let mut events = runtime.subscribe();
     let mut groups = Vec::new();
     for index in 0..GROUPS {
         let group = hex::encode(
@@ -953,7 +963,7 @@ async fn a_burst_of_quiet_joins_costs_recovery_linear_in_the_joins() {
         // second, past the earlier groups' last events.
         timeout(Duration::from_secs(20), async {
             while app.group(&joiner.label, &group).unwrap().is_none() {
-                sleep(Duration::from_millis(25)).await;
+                let _ = recv_or_lagged(&mut events).await;
             }
         })
         .await
@@ -982,7 +992,7 @@ async fn a_burst_of_quiet_joins_costs_recovery_linear_in_the_joins() {
             }) {
                 break;
             }
-            sleep(Duration::from_millis(50)).await;
+            let _ = recv_or_lagged(&mut events).await;
         }
     })
     .await
@@ -1027,14 +1037,6 @@ async fn a_rejoin_the_survey_does_not_show_is_still_announced() {
     timeout(SETTLE, worker.pass().await).await.unwrap().unwrap();
     let storage = worker.app.account_storage(&worker.label).unwrap();
     let mut events = worker.runtime.subscribe();
-    let drain = |events: &mut broadcast::Receiver<MarmotAppEvent>| {
-        let (mut notices, mut status) = (false, false);
-        while let Ok(event) = events.try_recv() {
-            notices |= matches!(event, MarmotAppEvent::HistoryNoticesChanged { .. });
-            status |= matches!(event, MarmotAppEvent::RecoveryStatusChanged { .. });
-        }
-        (notices, status)
-    };
 
     // The group's relay rate-limited it and cools down: a lost day keeps the
     // group catching up, and nothing is swept.
@@ -1051,13 +1053,17 @@ async fn a_rejoin_the_survey_does_not_show_is_still_announced() {
     worker.lose_a_day();
     timeout(SETTLE, worker.pass().await).await.unwrap().unwrap();
     timeout(SETTLE, async {
-        while !drain(&mut events).1 {
-            sleep(Duration::from_millis(25)).await;
-        }
+        while !matches!(
+            recv_or_lagged(&mut events).await,
+            Some(MarmotAppEvent::RecoveryStatusChanged { .. })
+        ) {}
     })
     .await
     .expect("the group is catching up");
 
+    // Re-subscribe before installing the replacement Welcome so buffered phase-1
+    // events cannot satisfy the rejoin announcement check.
+    let mut events = worker.runtime.subscribe();
     // A replacement Welcome installs a new copy two hours old. The next debt
     // turn retires what lay before it; the new copy's span is still owed.
     let mut copy = storage.get_group(&worker.group).unwrap();
@@ -1072,10 +1078,10 @@ async fn a_rejoin_the_survey_does_not_show_is_still_announced() {
     let (mut notices_changed, mut status_changed) = (false, false);
     timeout(SETTLE, async {
         while !(notices_changed && status_changed) {
-            let (notices, status) = drain(&mut events);
-            notices_changed |= notices;
-            status_changed |= status;
-            sleep(Duration::from_millis(25)).await;
+            if let Some(event) = recv_or_lagged(&mut events).await {
+                notices_changed |= matches!(event, MarmotAppEvent::HistoryNoticesChanged { .. });
+                status_changed |= matches!(event, MarmotAppEvent::RecoveryStatusChanged { .. });
+            }
         }
     })
     .await

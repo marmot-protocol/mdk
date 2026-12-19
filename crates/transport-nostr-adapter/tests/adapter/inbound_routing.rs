@@ -1147,7 +1147,7 @@ async fn stored_events_replayed_during_group_sync_subscribe_are_delivered() {
     assert_eq!(sync.first_event.sample_count(), 2);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn reissued_live_subscription_keeps_synchronous_callbacks() {
     let relay = Arc::new(StoredReplayRelayClient::default());
     let adapter = NostrTransportAdapter::new(relay.clone());
@@ -1373,7 +1373,7 @@ async fn failed_group_sync_rolls_back_staged_routes_and_telemetry() {
     assert_eq!(delivery.group_id_hint, Some(group_id));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn cancelled_group_sync_rolls_back_staged_routes_and_telemetry() {
     let relay = Arc::new(BlockingSubscribeRelayClient::default());
     let adapter = NostrTransportAdapter::new(relay.clone());
@@ -1775,7 +1775,7 @@ async fn deduplicated_delivery_path_does_not_record_spread() {
     assert_eq!(spread.spread.sample_count(), 0);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn forged_event_id_fails_closed_before_ingest() {
     // #351 — a subscribed, otherwise well-formed event whose self-reported id
     // does not match the event hash must not poison the routed wire identity.
@@ -1820,7 +1820,7 @@ async fn forged_event_id_fails_closed_before_ingest() {
     assert_no_delivery(&adapter).await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn unsigned_and_tampered_group_events_fail_before_ingest() {
     let adapter = NostrTransportAdapter::new(Arc::new(FakeRelayClient::default()));
     let account = MemberId::new(vec![0xa1; 32]);
@@ -1874,7 +1874,7 @@ async fn unsigned_and_tampered_group_events_fail_before_ingest() {
     assert_eq!(adapter.metrics().await.inbound_events_delivered, 0);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn non_exact_kind_445_shape_is_typed_invalid_encoding() {
     let relay = Arc::new(FakeRelayClient::default());
     let adapter = NostrTransportAdapter::new(relay);
@@ -3009,7 +3009,7 @@ async fn ensure_account_group_subscribed_skips_unrelated_dirty_families_and_unsu
 /// out, as at activation, so the stored events and EOSE a relay sends inside
 /// the subscribe window count for it. The family the sync left alone keeps
 /// the coverage its own batch earned.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_repacked_family_counts_the_replay_inside_its_subscribe_window() {
     const A: &str = "wss://a.example";
     const B: &str = "wss://b.example";
@@ -4572,7 +4572,7 @@ fn issued_group_id(issued: &[NostrSubscription], group: &cgka_traits::GroupId) -
         .subscription_id()
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn source_change_wakes_owner() {
     let relay = Arc::new(FakeRelayClient::default());
     let adapter = NostrTransportAdapter::new(relay.clone());
@@ -5141,7 +5141,7 @@ async fn live_suffix_reuses_budget() {
     .expect("the exact full replay is followed by the live message");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn overflow_keeps_live_order() {
     let relay = Arc::new(FakeRelayClient::default());
     let adapter = NostrTransportAdapter::new(relay.clone());
@@ -5798,6 +5798,25 @@ struct ReleasableSubscribeRelayClient {
     /// When set, `unsubscribe_account` releases every held subscribe and
     /// waits until they have returned before it does.
     release_during_sweep: AtomicBool,
+    changed: Notify,
+}
+
+impl ReleasableSubscribeRelayClient {
+    async fn wait_until(&self, what: &str, condition: impl Fn() -> bool) {
+        tokio::time::timeout(concurrent_subscribe_timeout(), async {
+            loop {
+                let changed = self.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                if condition() {
+                    return;
+                }
+                changed.await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting until {what}"));
+    }
 }
 
 #[async_trait]
@@ -5810,9 +5829,13 @@ impl NostrRelayClient for ReleasableSubscribeRelayClient {
             let released = self.release.notified();
             tokio::pin!(released);
             released.as_mut().enable();
-            self.held.fetch_add(1, Ordering::SeqCst);
-            released.await;
-            self.released.fetch_add(1, Ordering::SeqCst);
+            if self.hold.load(Ordering::SeqCst) {
+                self.held.fetch_add(1, Ordering::SeqCst);
+                self.changed.notify_waiters();
+                released.await;
+                self.released.fetch_add(1, Ordering::SeqCst);
+                self.changed.notify_waiters();
+            }
         }
         self.log
             .lock()
@@ -5829,12 +5852,16 @@ impl NostrRelayClient for ReleasableSubscribeRelayClient {
             let released = self.release_unsubscribes.notified();
             tokio::pin!(released);
             released.as_mut().enable();
-            self.unsubscribes_held.fetch_add(1, Ordering::SeqCst);
-            released.await;
+            if self.hold_unsubscribes.load(Ordering::SeqCst) {
+                self.unsubscribes_held.fetch_add(1, Ordering::SeqCst);
+                self.changed.notify_waiters();
+                released.await;
+            }
         }
         let id = subscription.subscription_id();
         self.log.lock().unwrap().push(format!("-{id}"));
         self.unsubscribed.lock().unwrap().push(id);
+        self.changed.notify_waiters();
         Ok(())
     }
 
@@ -5847,15 +5874,19 @@ impl NostrRelayClient for ReleasableSubscribeRelayClient {
             let released = self.release_unsubscribe_account.notified();
             tokio::pin!(released);
             released.as_mut().enable();
-            self.unsubscribe_account_held.fetch_add(1, Ordering::SeqCst);
-            released.await;
+            if self.hold_unsubscribe_account.load(Ordering::SeqCst) {
+                self.unsubscribe_account_held.fetch_add(1, Ordering::SeqCst);
+                self.changed.notify_waiters();
+                released.await;
+            }
         }
         if self.release_during_sweep.swap(false, Ordering::SeqCst) {
             let held = self.held.load(Ordering::SeqCst);
             self.release.notify_waiters();
-            while self.released.load(Ordering::SeqCst) < held {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
+            self.wait_until("held subscribes return during sweep", || {
+                self.released.load(Ordering::SeqCst) >= held
+            })
+            .await;
         }
         Ok(())
     }
@@ -5874,7 +5905,7 @@ impl NostrRelayClient for ReleasableSubscribeRelayClient {
 /// next activation's straggler wait, that activation retires the barrier and
 /// sweeps without it, so the task must close the REQ it registers afterwards
 /// itself (#2262).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn subscribe_tasks_outliving_the_straggler_wait_close_their_reqs() {
     let relay = Arc::new(ReleasableSubscribeRelayClient::default());
     let adapter = NostrTransportAdapter::new(relay.clone());
@@ -5899,13 +5930,11 @@ async fn subscribe_tasks_outliving_the_straggler_wait_close_their_reqs() {
         let activation = activation();
         async move { adapter.activate_account(activation).await }
     });
-    tokio::time::timeout(concurrent_subscribe_timeout(), async {
-        while relay.held.load(Ordering::SeqCst) < 2 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("both subscribes are held");
+    relay
+        .wait_until("both subscribes are held", || {
+            relay.held.load(Ordering::SeqCst) >= 2
+        })
+        .await;
     dropped.abort();
     assert!(dropped.await.unwrap_err().is_cancelled());
 
@@ -5917,13 +5946,11 @@ async fn subscribe_tasks_outliving_the_straggler_wait_close_their_reqs() {
     assert!(relay.unsubscribed.lock().unwrap().is_empty());
 
     relay.release.notify_waiters();
-    tokio::time::timeout(concurrent_subscribe_timeout(), async {
-        while relay.unsubscribed.lock().unwrap().len() < 2 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the late subscribes close their own REQs");
+    relay
+        .wait_until("the late subscribes close their own REQs", || {
+            relay.unsubscribed.lock().unwrap().len() >= 2
+        })
+        .await;
 
     let attempt = adapter
         .account_subscription_attempt(&account_id)
@@ -5945,16 +5972,6 @@ async fn subscribe_tasks_outliving_the_straggler_wait_close_their_reqs() {
         unsubscribed.iter().all(|id| !live.contains(id)),
         "only the superseded attempt's REQs are closed"
     );
-}
-
-async fn wait_until(what: &str, condition: impl Fn() -> bool) {
-    tokio::time::timeout(concurrent_subscribe_timeout(), async {
-        while !condition() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("timed out waiting until {what}"));
 }
 
 fn sync_fixture_group(byte: u8) -> TransportGroupSubscription {
@@ -6020,10 +6037,11 @@ async fn cancel_held_group_sync(
         };
         async move { adapter.sync_account_groups(sync).await }
     });
-    wait_until("the added group's subscribe is held", || {
-        relay.held.load(Ordering::SeqCst) > held_before
-    })
-    .await;
+    relay
+        .wait_until("the added group's subscribe is held", || {
+            relay.held.load(Ordering::SeqCst) > held_before
+        })
+        .await;
     sync.abort();
     assert!(sync.await.unwrap_err().is_cancelled());
     relay.hold.store(false, Ordering::SeqCst);
@@ -6032,7 +6050,7 @@ async fn cancel_held_group_sync(
 /// A cancelled group sync's subscribe task keeps running and can register its
 /// group after the sync rolled back. The rolled-back group is in no committed
 /// route, so no later sync would close it: the sync's cleanup must (#2262).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn cancelled_group_sync_closes_the_reqs_it_installed() {
     let relay = Arc::new(ReleasableSubscribeRelayClient::default());
     let adapter = NostrTransportAdapter::new(relay.clone());
@@ -6055,10 +6073,11 @@ async fn cancelled_group_sync_closes_the_reqs_it_installed() {
     // Released within the straggler wait: the task registers under the
     // current barrier, so only the sync's own cleanup can close it.
     relay.release.notify_waiters();
-    wait_until("the cancelled sync closes its REQ", || {
-        relay.unsubscribed.lock().unwrap().contains(&added_id)
-    })
-    .await;
+    relay
+        .wait_until("the cancelled sync closes its REQ", || {
+            relay.unsubscribed.lock().unwrap().contains(&added_id)
+        })
+        .await;
 
     adapter
         .sync_account_groups(TransportGroupSync {
@@ -6077,7 +6096,7 @@ async fn cancelled_group_sync_closes_the_reqs_it_installed() {
 /// abandoned batch's id: numbers are spent when a sync stages them. So the
 /// straggler closes only its own abandoned REQ, and the retry's batch stays
 /// open.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn retired_subscribe_closes_only_its_abandoned_batch() {
     let relay = Arc::new(ReleasableSubscribeRelayClient::default());
     let adapter = NostrTransportAdapter::new(relay.clone());
@@ -6115,10 +6134,11 @@ async fn retired_subscribe_closes_only_its_abandoned_batch() {
     .await;
     // The held task outlives the cancelled sync's cleanup wait, which retires
     // the barrier and closes the not-yet-registered id.
-    wait_until("the cleanup closes the abandoned id", || {
-        closes_of_added() == 1
-    })
-    .await;
+    relay
+        .wait_until("the cleanup closes the abandoned id", || {
+            closes_of_added() == 1
+        })
+        .await;
     adapter
         .sync_account_groups(TransportGroupSync {
             account_id: account_id.clone(),
@@ -6131,16 +6151,18 @@ async fn retired_subscribe_closes_only_its_abandoned_batch() {
     assert_ne!(live_id, added_id, "the retry goes out in a new batch");
 
     relay.release.notify_waiters();
-    wait_until("the straggler returns", || {
-        relay.released.load(Ordering::SeqCst) == 1
-    })
-    .await;
+    relay
+        .wait_until("the straggler returns", || {
+            relay.released.load(Ordering::SeqCst) == 1
+        })
+        .await;
     // The straggler registers the abandoned id, which no route wants, and
     // closes it again.
-    wait_until("the straggler closes its abandoned REQ", || {
-        closes_of_added() == 2
-    })
-    .await;
+    relay
+        .wait_until("the straggler closes its abandoned REQ", || {
+            closes_of_added() == 2
+        })
+        .await;
     // The observed CLOSE is produced while the straggler holds the lifecycle
     // lock. A subsequent public lifecycle operation returns only after that
     // producer released the lock; no settling sleep is needed.
@@ -6181,12 +6203,36 @@ async fn route_group_copy(
     adapter.handle_group_relay_copy(copy, None).await.unwrap();
 }
 
+async fn try_receive_settled(
+    adapter: &NostrTransportAdapter,
+) -> Option<Result<Option<cgka_traits::TransportDelivery>, cgka_traits::TransportAdapterError>> {
+    // All callers run under `#[tokio::test(start_paused = true)]`. Poll the
+    // pinned receiver across yields first, then step virtual time up to 1s so
+    // any timer-scheduled admission finishes without real-time waiting.
+    tokio::time::advance(Duration::ZERO).await;
+    let receive = adapter.receive();
+    tokio::pin!(receive);
+    for _ in 0..64 {
+        if let Poll::Ready(delivery) = poll_fn(|cx| Poll::Ready(receive.as_mut().poll(cx))).await {
+            return Some(delivery);
+        }
+        tokio::task::yield_now().await;
+    }
+    for _ in 0..1000 {
+        tokio::time::advance(Duration::from_millis(1)).await;
+        if let Poll::Ready(delivery) = poll_fn(|cx| Poll::Ready(receive.as_mut().poll(cx))).await {
+            return Some(delivery);
+        }
+    }
+    None
+}
+
 async fn assert_group_delivery(
     adapter: &NostrTransportAdapter,
     account: &MemberId,
     event: &NostrTransportEvent,
 ) {
-    let delivery = tokio::time::timeout(Duration::from_secs(1), adapter.receive())
+    let delivery = try_receive_settled(adapter)
         .await
         .expect("group event is admitted")
         .unwrap()
@@ -6218,7 +6264,7 @@ fn retained_delivery(
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn local_publish_joins_native_history_and_fans_out_once_per_account_route() {
     let relay = Arc::new(FakeRelayClient::default());
     let adapter = NostrTransportAdapter::new(relay.clone());
@@ -6338,42 +6384,67 @@ async fn replay_loss(
     adapter: &NostrTransportAdapter,
     account: &MemberId,
 ) -> NostrNotificationLossFloor {
-    tokio::time::timeout(Duration::from_secs(1), async {
-        loop {
-            if let Some(loss) = adapter.take_replay_status(account).await.loss {
-                return loss;
-            }
-            tokio::time::sleep(Duration::from_millis(1)).await;
+    tokio::time::advance(Duration::ZERO).await;
+    for _ in 0..64 {
+        if let Some(loss) = adapter.take_replay_status(account).await.loss {
+            return loss;
         }
-    })
-    .await
-    .expect("discarded history reports loss")
+        tokio::task::yield_now().await;
+    }
+    for _ in 0..1000 {
+        tokio::time::advance(Duration::from_millis(1)).await;
+        if let Some(loss) = adapter.take_replay_status(account).await.loss {
+            return loss;
+        }
+    }
+    panic!("discarded history reports loss");
 }
 
 async fn assert_no_delivery(adapter: &NostrTransportAdapter) {
+    // All callers run under `#[tokio::test(start_paused = true)]`. Advance
+    // virtual time across a 25ms window in 1ms steps while polling the pinned
+    // receiver so timer-scheduled or delayed deliveries still surface.
+    let receive = adapter.receive();
+    tokio::pin!(receive);
+    for _ in 0..25 {
+        tokio::time::advance(Duration::from_millis(1)).await;
+        for _ in 0..8 {
+            assert!(
+                poll_fn(|cx| Poll::Ready(receive.as_mut().poll(cx)))
+                    .await
+                    .is_pending(),
+                "unavailable historical copies must not reach the consumer"
+            );
+            tokio::task::yield_now().await;
+        }
+    }
     assert!(
-        tokio::time::timeout(Duration::from_millis(25), adapter.receive())
+        poll_fn(|cx| Poll::Ready(receive.as_mut().poll(cx)))
             .await
-            .is_err(),
+            .is_pending(),
         "unavailable historical copies must not reach the consumer"
     );
 }
 
 async fn assert_replay_idle(adapter: &NostrTransportAdapter, account: &MemberId) {
-    tokio::time::timeout(Duration::from_secs(1), async {
-        loop {
-            {
-                let status = adapter.take_replay_status(account).await;
-                assert!(status.loss.is_none(), "loss was already imported");
-                if !status.pending {
-                    return;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(1)).await;
+    tokio::time::advance(Duration::ZERO).await;
+    for _ in 0..64 {
+        let status = adapter.take_replay_status(account).await;
+        assert!(status.loss.is_none(), "loss was already imported");
+        if !status.pending {
+            return;
         }
-    })
-    .await
-    .expect("acknowledged available input leaves no permanent admission pin");
+        tokio::task::yield_now().await;
+    }
+    for _ in 0..1000 {
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let status = adapter.take_replay_status(account).await;
+        assert!(status.loss.is_none(), "loss was already imported");
+        if !status.pending {
+            return;
+        }
+    }
+    panic!("acknowledged available input leaves no permanent admission pin");
 }
 
 async fn expire_admission() {
@@ -6435,8 +6506,7 @@ async fn late_replay_keeps_proof(stored: usize) {
         .collect::<Vec<_>>();
     let mut delivered = Vec::new();
     while delivered.len() < expected.len() {
-        let Ok(delivery) = tokio::time::timeout(Duration::from_secs(1), adapter.receive()).await
-        else {
+        let Some(delivery) = try_receive_settled(&adapter).await else {
             break;
         };
         let delivery = delivery.unwrap().unwrap();
@@ -6483,7 +6553,7 @@ async fn late_clamp_replay_keeps_proof() {
     late_replay_keeps_proof(transport_nostr_adapter::RELAY_REPLAY_PAGE_LIMIT).await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn refused_peer_releases_history() {
     let relay = Arc::new(FakeRelayClient::default());
     let adapter = NostrTransportAdapter::new(relay.clone());
@@ -6547,7 +6617,7 @@ async fn refused_peer_releases_history() {
 /// Receiver loss ends a source's admission without IO of the adapter's own.
 /// The source's late stored suffix still belongs to the cut historical owner,
 /// so it is owed, not delivered; only input after the physical EOSE is live.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn forced_replay_holds_history() {
     let relay = Arc::new(FakeRelayClient::default());
     let adapter = NostrTransportAdapter::new(relay.clone());
@@ -6985,7 +7055,7 @@ async fn a_full_page_replay_is_delivered_without_completing_coverage() {
 /// the outgoing activation's routes, which list its id. Its check must wait
 /// for that activation to install its new routes, then close the superseded
 /// REQ (#2262).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn straggler_registering_during_the_next_sweep_closes_its_req() {
     let relay = Arc::new(ReleasableSubscribeRelayClient::default());
     let adapter = NostrTransportAdapter::new(relay.clone());
@@ -7010,10 +7080,11 @@ async fn straggler_registering_during_the_next_sweep_closes_its_req() {
         let activation = activation();
         async move { adapter.activate_account(activation).await }
     });
-    wait_until("both subscribes are held", || {
-        relay.held.load(Ordering::SeqCst) >= held_before + 2
-    })
-    .await;
+    relay
+        .wait_until("both subscribes are held", || {
+            relay.held.load(Ordering::SeqCst) >= held_before + 2
+        })
+        .await;
     dropped.abort();
     assert!(dropped.await.unwrap_err().is_cancelled());
     let dropped_group = {
@@ -7046,10 +7117,11 @@ async fn straggler_registering_during_the_next_sweep_closes_its_req() {
         .activate_account(activation())
         .await
         .expect("the next activation proceeds after the straggler wait");
-    wait_until("the stragglers close their superseded REQs", || {
-        relay.unsubscribed.lock().unwrap().contains(&dropped_group)
-    })
-    .await;
+    relay
+        .wait_until("the stragglers close their superseded REQs", || {
+            relay.unsubscribed.lock().unwrap().contains(&dropped_group)
+        })
+        .await;
     let live = group_subscription_id(&adapter, &account_id, &group).await;
     assert!(
         !relay.unsubscribed.lock().unwrap().contains(&live),
@@ -7062,7 +7134,7 @@ async fn straggler_registering_during_the_next_sweep_closes_its_req() {
 /// after the straggler's CLOSE, so the live route keeps its REQ. The retry
 /// repacks the route into a fresh batch, so the straggler's CLOSE never names
 /// it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn retired_straggler_close_cannot_interleave_with_a_retry() {
     let relay = Arc::new(ReleasableSubscribeRelayClient::default());
     let adapter = NostrTransportAdapter::new(relay.clone());
@@ -7090,18 +7162,20 @@ async fn retired_straggler_close_cannot_interleave_with_a_retry() {
     .await;
     // The cancelled sync's cleanup outlives the wait, retires the barrier and
     // closes the not-yet-registered id.
-    wait_until("the cleanup closes the abandoned id", || {
-        relay.unsubscribed.lock().unwrap().contains(&added_id)
-    })
-    .await;
+    relay
+        .wait_until("the cleanup closes the abandoned id", || {
+            relay.unsubscribed.lock().unwrap().contains(&added_id)
+        })
+        .await;
 
     // The straggler registers, finds the id unwanted, and stalls in its CLOSE.
     relay.hold_unsubscribes.store(true, Ordering::SeqCst);
     relay.release.notify_waiters();
-    wait_until("the straggler's CLOSE is in flight", || {
-        relay.unsubscribes_held.load(Ordering::SeqCst) == 1
-    })
-    .await;
+    relay
+        .wait_until("the straggler's CLOSE is in flight", || {
+            relay.unsubscribes_held.load(Ordering::SeqCst) == 1
+        })
+        .await;
     let retry = adapter.sync_account_groups(TransportGroupSync {
         account_id: account_id.clone(),
         group_subscriptions: vec![kept, added.clone()],
@@ -7118,17 +7192,18 @@ async fn retired_straggler_close_cannot_interleave_with_a_retry() {
     relay.release_unsubscribes.notify_waiters();
     retry.await.expect("the retry makes the group live");
     // The straggler is detached: wait for its CLOSE to land as well.
-    wait_until("the straggler's CLOSE lands", || {
-        relay
-            .unsubscribed
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|id| **id == added_id)
-            .count()
-            == 2
-    })
-    .await;
+    relay
+        .wait_until("the straggler's CLOSE lands", || {
+            relay
+                .unsubscribed
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|id| **id == added_id)
+                .count()
+                == 2
+        })
+        .await;
 
     let live_id = group_subscription_id(&adapter, &account_id, &added).await;
     assert_ne!(live_id, added_id, "the retry goes out in a new batch");
@@ -7200,48 +7275,43 @@ async fn ensure_account_group_subscribed_fast_path_skips_subscription_lock_for_c
                 .await
         }
     });
-    wait_until("account B sync is holding subscription_lock", || {
-        relay.held.load(Ordering::SeqCst) > held_before
-    })
-    .await;
+    relay
+        .wait_until("account B sync is holding subscription_lock", || {
+            relay.held.load(Ordering::SeqCst) > held_before
+        })
+        .await;
 
     // Account A's committed matching target route and active-only check must
-    // complete immediately on first poll without waiting behind account B's
-    // lock holder.
-    {
-        let target_fast = adapter.ensure_account_group_subscribed(
+    // complete without waiting behind account B's held `subscription_lock`
+    // (which is not released until after both calls return).
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        adapter.ensure_account_group_subscribed(
             TransportGroupSync {
                 account_id: account_a.clone(),
                 group_subscriptions: vec![group_a.clone()],
                 since: None,
             },
             Some(&group_a.group_id),
-        );
-        tokio::pin!(target_fast);
-        assert!(
-            matches!(
-                poll_fn(|cx| Poll::Ready(target_fast.as_mut().poll(cx))).await,
-                Poll::Ready(Ok(()))
-            ),
-            "committed matching target route must complete immediately on the lock-free fast path"
-        );
-        let active_fast = adapter.ensure_account_group_subscribed(
+        ),
+    )
+    .await
+    .expect("committed matching target route must complete without waiting for subscription_lock")
+    .expect("committed matching target route succeeds");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        adapter.ensure_account_group_subscribed(
             TransportGroupSync {
                 account_id: account_a.clone(),
                 group_subscriptions: Vec::new(),
                 since: None,
             },
             None,
-        );
-        tokio::pin!(active_fast);
-        assert!(
-            matches!(
-                poll_fn(|cx| Poll::Ready(active_fast.as_mut().poll(cx))).await,
-                Poll::Ready(Ok(()))
-            ),
-            "committed active-only check must complete immediately on the lock-free fast path"
-        );
-    }
+        ),
+    )
+    .await
+    .expect("committed active-only check must complete without waiting for subscription_lock")
+    .expect("committed active-only check succeeds");
 
     // Release account B's sync.
     relay.hold.store(false, Ordering::SeqCst);
@@ -7269,11 +7339,12 @@ async fn ensure_account_group_subscribed_fast_path_skips_subscription_lock_for_c
                 .await
         }
     });
-    wait_until(
-        "account A reactivation is held in unsubscribe_account",
-        || relay.unsubscribe_account_held.load(Ordering::SeqCst) > teardown_before,
-    )
-    .await;
+    relay
+        .wait_until(
+            "account A reactivation is held in unsubscribe_account",
+            || relay.unsubscribe_account_held.load(Ordering::SeqCst) > teardown_before,
+        )
+        .await;
 
     let a_target_during_teardown = adapter.ensure_account_group_subscribed(
         TransportGroupSync {
@@ -7310,16 +7381,16 @@ async fn ensure_account_group_subscribed_fast_path_skips_subscription_lock_for_c
         .hold_unsubscribe_account
         .store(false, Ordering::SeqCst);
     relay.release_unsubscribe_account.notify_waiters();
-    a_reactivate
-        .await
+    let (a_reactivate_res, a_target_res, a_active_res) = tokio::join!(
+        a_reactivate,
+        a_target_during_teardown,
+        a_active_during_teardown,
+    );
+    a_reactivate_res
         .unwrap()
         .expect("account A reactivation completes");
-    a_target_during_teardown
-        .await
-        .expect("TargetGroup check succeeds after reactivation commits");
-    a_active_during_teardown
-        .await
-        .expect("ActiveOnly check succeeds after reactivation commits");
+    a_target_res.expect("TargetGroup check succeeds after reactivation commits");
+    a_active_res.expect("ActiveOnly check succeeds after reactivation commits");
 
     // An in-progress (uncommitted) activation on account C must NOT take the
     // fast path: `ensure_account_group_subscribed` must wait for activation to
@@ -7341,10 +7412,11 @@ async fn ensure_account_group_subscribed_fast_path_skips_subscription_lock_for_c
                 .await
         }
     });
-    wait_until("account C activation has staged routes and is held", || {
-        relay.held.load(Ordering::SeqCst) >= held_before + 2
-    })
-    .await;
+    relay
+        .wait_until("account C activation has staged routes and is held", || {
+            relay.held.load(Ordering::SeqCst) >= held_before + 2
+        })
+        .await;
 
     let c_check = adapter.ensure_account_group_subscribed(
         TransportGroupSync {
@@ -7364,11 +7436,9 @@ async fn ensure_account_group_subscribed_fast_path_skips_subscription_lock_for_c
 
     relay.hold.store(false, Ordering::SeqCst);
     relay.release.notify_waiters();
-    c_activate
-        .await
+    let (c_activate_res, c_check_res) = tokio::join!(c_activate, c_check);
+    c_activate_res
         .unwrap()
         .expect("account C activation completes");
-    c_check
-        .await
-        .expect("account C check succeeds once activation commits");
+    c_check_res.expect("account C check succeeds once activation commits");
 }

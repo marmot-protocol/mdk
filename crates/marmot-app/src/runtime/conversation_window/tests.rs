@@ -51,6 +51,7 @@ struct Fixture {
     store: SqliteAccountStorage,
     mode: Arc<AtomicUsize>,
     captures: Arc<AtomicUsize>,
+    capture_seen: Arc<Notify>,
     captured: Arc<Notify>,
     release: Arc<Notify>,
 }
@@ -73,12 +74,14 @@ impl Fixture {
         let runtime = MarmotAppRuntime::new(app.clone());
         let mode = Arc::new(AtomicUsize::new(0));
         let captures = Arc::new(AtomicUsize::new(0));
+        let capture_seen = Arc::new(Notify::new());
         let captured = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
         let (commands, mut rx) = crate::runtime::test_worker_channel(8);
         let (shutdown, mut stop) = oneshot::channel();
         let m = mode.clone();
         let n = captures.clone();
+        let seen = capture_seen.clone();
         let reached = captured.clone();
         let resume = release.clone();
         // Exercise the real worker capture, with controllable contention and
@@ -90,6 +93,7 @@ impl Fixture {
                     command = rx.recv() => match command {
                         Some(AccountWorkerCommand::CaptureConversation { group_id, query, store_epoch, observer, respond, queued }) => {
                             n.fetch_add(1, Ordering::SeqCst);
+                            seen.notify_waiters();
                             client.register_conversation_capture(observer);
                             let mode = m.load(Ordering::SeqCst);
                             if mode == 5 {
@@ -138,6 +142,7 @@ impl Fixture {
             store,
             mode,
             captures,
+            capture_seen,
             captured,
             release,
         };
@@ -232,6 +237,21 @@ impl Fixture {
             subscription.snapshot = next(&mut subscription).await;
         }
         subscription
+    }
+    async fn wait_captures(&self, min: usize) {
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let notified = self.capture_seen.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.captures.load(Ordering::SeqCst) >= min {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("expected conversation capture to run");
     }
     async fn close(self) {
         self.runtime.shutdown_and_close().await.unwrap();
@@ -518,7 +538,8 @@ async fn mutations_during_initial_capture_are_reconciled_after_delivery() {
     f.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// Only the display-budget wait uses the paused clock; fixture open/present use real time.
+#[tokio::test(flavor = "current_thread")]
 async fn quiet_busy_retries_keep_cancelled_command_position() {
     let f = Fixture::new(20).await;
     let mut sub = f.open(ConversationOpenTarget::Latest, 5).await;
@@ -531,7 +552,9 @@ async fn quiet_busy_retries_keep_cancelled_command_position() {
         .unwrap();
     caller.abort();
     let _ = caller.await;
-    tokio::time::sleep(Duration::from_millis(100)).await; // exceed the display budget
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(100)).await; // exceed the display budget
+    tokio::time::resume();
     f.mode.store(0, Ordering::SeqCst);
     f.release.notify_one();
     let jumped = next(&mut sub).await;
@@ -686,11 +709,17 @@ async fn lag_recovers_newer_draft_and_missing_explicit_target_does_not_close_han
             .await,
         Err(ConversationWindowError::Query(_))
     ));
-    assert!(
-        timeout(Duration::from_millis(20), sub.recv())
-            .await
-            .is_err()
-    );
+    // Synchronize through the actor loop so any erroneous stream publication
+    // from the failed jump would already be visible on `sub.recv()`.
+    let stale = ConversationWindowRevision {
+        generation: format!("{}-sync", sub.snapshot.revision.generation),
+        ..sub.snapshot.revision.clone()
+    };
+    assert!(matches!(
+        handle.return_to_latest(&stale).await,
+        Err(ConversationWindowError::StaleWindow)
+    ));
+    assert!(futures::FutureExt::now_or_never(sub.recv()).is_none());
     f.store
         .app_storage()
         .save_message_draft(&f.group_hex(), "newest", None, &[])
@@ -793,7 +822,8 @@ async fn retained_anchor_recovers_after_expiry_and_profile_only_updates_refresh_
     f.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// Only the quiet no-redraw check uses the paused clock; fixture open/present use real time.
+#[tokio::test(flavor = "current_thread")]
 async fn draft_acceptance_cannot_erase_newer_edit_and_unrelated_signals_do_not_redraw() {
     let f = Fixture::new(6).await;
     f.draft("accepted draft");
@@ -810,12 +840,44 @@ async fn draft_acceptance_cannot_erase_newer_edit_and_unrelated_signals_do_not_r
     assert_eq!(refreshed.draft.draft.unwrap().content, "new edit");
     // An unchanged account-wide invalidation may read once but must not create a redraw loop.
     let before = f.captures.load(Ordering::SeqCst);
+    let telemetry = f.runtime.shared.app_performance_telemetry();
+    let presentation_successes = || {
+        telemetry
+            .snapshot()
+            .runtime_operations
+            .into_iter()
+            .find(|s| s.operation == RuntimeOp::ConversationPresentation)
+            .map_or(0, |s| s.successes)
+    };
+    let presentations_before = presentation_successes();
     f.signal();
+    f.wait_captures(before + 1).await;
+    // Wait for that single read (including its blocking presentation task) to
+    // return to the actor before pausing the clock and checking for redraws.
+    timeout(Duration::from_secs(5), async {
+        while presentation_successes() <= presentations_before {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("unchanged invalidation read finishes");
+    // Perform an explicit actor round-trip after presentation completes so the
+    // actor is guaranteed back in its idle select loop before pausing time.
+    let stale = ConversationWindowRevision {
+        generation: format!("{}-sync", refreshed.revision.generation),
+        ..refreshed.revision.clone()
+    };
+    assert!(matches!(
+        sub.window_handle().return_to_latest(&stale).await,
+        Err(ConversationWindowError::StaleWindow)
+    ));
+    tokio::time::pause();
     assert!(
         timeout(Duration::from_millis(100), sub.recv())
             .await
             .is_err()
     );
+    tokio::time::resume();
     assert_eq!(f.captures.load(Ordering::SeqCst), before + 1);
     f.close().await;
 }
@@ -1443,7 +1505,8 @@ async fn conversation_mentions_viewer_survives_paging_edits_and_live_updates() {
 
 // The window must render retained local rows even when a live capture cannot
 // run. This is the public first-open boundary, not just a SQL paging test.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// Only the quiet-retry preemption check uses the paused clock; SQLite opens use real time.
+#[tokio::test(flavor = "current_thread")]
 async fn cold_open_returns_stored_history_while_authority_is_not_ready() {
     let f = Fixture::new(200).await;
     f.store
@@ -1452,26 +1515,32 @@ async fn cold_open_returns_stored_history_while_authority_is_not_ready() {
         .unwrap();
     f.mode.store(1, Ordering::SeqCst);
     let started = std::time::Instant::now();
-    let result = timeout(
-        Duration::from_millis(500),
-        f.runtime.open_conversation_window(
+    tokio::time::pause();
+    let paused_open = tokio::time::Instant::now();
+    let result = f
+        .runtime
+        .open_conversation_window(
             "alice",
             &f.group,
             ConversationOpenQuery {
                 target: ConversationOpenTarget::Latest,
                 limit: 50,
             },
-        ),
-    )
-    .await;
+        )
+        .await;
+    let open_delay = paused_open.elapsed();
+    tokio::time::resume();
     eprintln!(
-        "cold local open: history=200 elapsed_ms={} completed={}",
+        "cold local open: history=200 elapsed_ms={} virtual_ms={} completed={}",
         started.elapsed().as_millis(),
+        open_delay.as_millis(),
         result.is_ok()
     );
-    let mut sub = result
-        .expect("stored messages must not wait for engine/relay readiness")
-        .unwrap();
+    assert!(
+        open_delay < Duration::from_millis(500),
+        "stored messages must not wait for quiet retry or engine/relay readiness (elapsed={open_delay:?})"
+    );
+    let mut sub = result.expect("stored messages must not wait for engine/relay readiness");
     assert_eq!(sub.snapshot.page.page().messages.len(), 50);
     assert_eq!(ids(&sub.snapshot).last(), Some(&id(199)));
     assert!(!sub.snapshot.presentation.header.capabilities.can_send);
@@ -1490,13 +1559,38 @@ async fn cold_open_returns_stored_history_while_authority_is_not_ready() {
     assert_eq!(sample(RuntimeOp::ConversationSendReady).successes, 0);
     // Wait for the first authority attempt to settle into quiet retry, then
     // ensure local draft invalidation is not held behind that one-second timer.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Initial open does one local read (successes == 1); the first background
+    // authority attempt runs capture_live (NotReady) then a second local read
+    // before parking on its one-second quiet retry timer.
+    timeout(Duration::from_secs(5), async {
+        while sample(RuntimeOp::ConversationAuthorityAttempt).not_ready == 0
+            || sample(RuntimeOp::ConversationLocalRead).successes < 2
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("first authority attempt settles into quiet retry");
+    let stale = ConversationWindowRevision {
+        generation: format!("{}-sync", sub.snapshot.revision.generation),
+        ..sub.snapshot.revision.clone()
+    };
+    assert!(matches!(
+        sub.window_handle().return_to_latest(&stale).await,
+        Err(ConversationWindowError::StaleWindow)
+    ));
+    let captures_before_draft = f.captures.load(Ordering::SeqCst);
+    tokio::time::pause();
+    let paused_start = tokio::time::Instant::now();
     f.draft("local update during catch-up");
-    let local = timeout(Duration::from_millis(500), sub.recv())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    f.wait_captures(captures_before_draft + 1).await;
+    let draft_delay = paused_start.elapsed();
+    tokio::time::resume();
+    assert!(
+        draft_delay < Duration::from_millis(500),
+        "local draft invalidation must fire before the one-second quiet retry timer (elapsed={draft_delay:?})"
+    );
+    let local = next(&mut sub).await;
     assert_eq!(
         local.draft.draft.as_ref().unwrap().content,
         "local update during catch-up"
@@ -1835,7 +1929,8 @@ async fn checkpoint_older_than_drained_draft_invalidation_is_followed_by_a_fresh
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// Only the held-capture quiet checks use the paused clock; fixture reads use real time.
+#[tokio::test(flavor = "current_thread")]
 async fn busy_live_window_keeps_complete_snapshot_until_coherent_membership_update() {
     let f = Fixture::new(8).await;
     let mut sub = f.open(ConversationOpenTarget::Latest, 5).await;
@@ -1850,6 +1945,7 @@ async fn busy_live_window_keeps_complete_snapshot_until_coherent_membership_upda
     f.app
         .set_group_self_membership("alice", &f.group_hex(), crate::SelfMembership::Removed)
         .unwrap();
+    tokio::time::pause();
     assert!(
         timeout(Duration::from_millis(100), &mut read)
             .await
@@ -1862,11 +1958,12 @@ async fn busy_live_window_keeps_complete_snapshot_until_coherent_membership_upda
             .await
             .is_err()
     );
+    tokio::time::resume();
     f.mode.store(0, Ordering::SeqCst);
     f.release.notify_one();
-    let updated = timeout(Duration::from_millis(500), read)
+    let updated = timeout(Duration::from_secs(5), read)
         .await
-        .unwrap()
+        .expect("live capture finishes once released")
         .unwrap()
         .unwrap();
     assert!(updated.presentation.header.epoch.is_some());
@@ -1881,10 +1978,12 @@ async fn busy_live_window_keeps_complete_snapshot_until_coherent_membership_upda
     f.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// Only the quiet NotReady/retry timers use the paused clock; fixture reads use real time.
+#[tokio::test(flavor = "current_thread")]
 async fn busy_live_window_does_not_disable_composer() {
     let f = Fixture::new(8).await;
     let mut sub = f.open(ConversationOpenTarget::Latest, 5).await;
+    tokio::time::pause();
     f.mode.store(1, Ordering::SeqCst);
     f.draft("changed while sync is busy");
     assert!(
@@ -1901,6 +2000,7 @@ async fn busy_live_window_does_not_disable_composer() {
         ),
         "quiet NotReady must not hide a later storage failure"
     );
+    tokio::time::resume();
     f.mode.store(0, Ordering::SeqCst);
     let updated = next(&mut sub).await;
     assert!(updated.presentation.header.capabilities.can_send);
@@ -1912,7 +2012,8 @@ async fn busy_live_window_does_not_disable_composer() {
     f.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// Only the tearing-down quiet retry check uses the paused clock; opens use real time.
+#[tokio::test(flavor = "current_thread")]
 async fn transient_worker_acquisition_failure_retries_without_closing_local_window() {
     let f = Fixture::new(8).await;
     let worker = f
@@ -1941,11 +2042,13 @@ async fn transient_worker_acquisition_failure_retries_without_closing_local_wind
         .unwrap();
     // Reconcile deliberately cannot start this account yet. That temporary
     // missing-worker result must not become a terminal stream error.
+    tokio::time::pause();
     assert!(
         timeout(Duration::from_millis(150), sub.recv())
             .await
             .is_err()
     );
+    tokio::time::resume();
     f.draft("still usable locally");
     let local = next(&mut sub).await;
     assert!(local.presentation.header.epoch.is_none());
@@ -1962,7 +2065,8 @@ async fn transient_worker_acquisition_failure_retries_without_closing_local_wind
     f.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// Only the held-teardown shutdown check uses the paused clock; opens use real time.
+#[tokio::test(flavor = "current_thread")]
 async fn closing_window_cannot_abandon_reconcile_worker_teardown() {
     let f = Fixture::new(8).await;
     // A missing requested worker forces reconciliation of the stale worker.
@@ -2000,29 +2104,27 @@ async fn closing_window_cannot_abandon_reconcile_worker_teardown() {
             tasks: Default::default(),
         },
     );
-    let mut sub = f
-        .runtime
-        .open_conversation_window(
+    let mut sub = timeout(
+        Duration::from_secs(5),
+        f.runtime.open_conversation_window(
             "alice",
             &f.group,
             ConversationOpenQuery {
                 target: ConversationOpenTarget::Latest,
                 limit: 5,
             },
-        )
-        .await
-        .unwrap();
+        ),
+    )
+    .await
+    .expect("local open must not wait for stale worker teardown")
+    .unwrap();
     timeout(Duration::from_secs(5), entered.notified())
         .await
         .unwrap();
     // Reconcile is awaiting stale-worker teardown inside worker_transactions.
     // Local invalidations must stay usable while that lifecycle work progresses.
     f.draft("local during worker teardown");
-    let local = timeout(Duration::from_millis(500), sub.recv())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    let local = next(&mut sub).await;
     assert!(local.presentation.header.epoch.is_none());
     assert_eq!(
         local.draft.draft.as_ref().unwrap().content,
@@ -2030,6 +2132,7 @@ async fn closing_window_cannot_abandon_reconcile_worker_teardown() {
     );
     drop(sub);
     let runtime = f.runtime.clone();
+    tokio::time::pause();
     let mut closing = tokio::spawn(async move { runtime.shutdown_and_close().await });
     assert!(
         timeout(Duration::from_millis(150), &mut closing)
@@ -2037,6 +2140,7 @@ async fn closing_window_cannot_abandon_reconcile_worker_teardown() {
             .is_err(),
         "shutdown must still own the stale worker until its teardown finishes"
     );
+    tokio::time::resume();
     release.notify_one();
     timeout(Duration::from_secs(10), closing)
         .await
@@ -2045,7 +2149,8 @@ async fn closing_window_cannot_abandon_reconcile_worker_teardown() {
         .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// Only the queue-capacity wait and closure checks use the paused clock; opens/presents use real time.
+#[tokio::test(flavor = "current_thread")]
 async fn live_window_waits_for_queue_capacity_without_a_display_retry_delay() {
     let f = Fixture::new(8).await;
     let sub = f.open(ConversationOpenTarget::Latest, 5).await;
@@ -2062,6 +2167,8 @@ async fn live_window_waits_for_queue_capacity_without_a_display_retry_delay() {
     let permits = sender.reserve_many(8).await.unwrap();
     let handle = sub.window_handle();
     let revision = sub.snapshot.revision.clone();
+    let captures_before_release = f.captures.load(Ordering::SeqCst);
+    tokio::time::pause();
     let mut read = tokio::spawn(async move { handle.return_to_latest(&revision).await });
     assert!(
         timeout(Duration::from_millis(100), &mut read)
@@ -2071,10 +2178,18 @@ async fn live_window_waits_for_queue_capacity_without_a_display_retry_delay() {
     );
     f.add(8);
     f.draft("stored while command queue was full");
+    let released_at = tokio::time::Instant::now();
     drop(permits);
-    let updated = timeout(Duration::from_millis(500), read)
+    f.wait_captures(captures_before_release + 1).await;
+    let dispatch_delay = released_at.elapsed();
+    tokio::time::resume();
+    assert!(
+        dispatch_delay < Duration::from_millis(500),
+        "freeing queue capacity must dispatch the queued capture without a retry delay (elapsed={dispatch_delay:?})"
+    );
+    let updated = timeout(Duration::from_secs(5), read)
         .await
-        .unwrap()
+        .expect("queued capture finishes once queue capacity frees")
         .unwrap()
         .unwrap();
     assert!(updated.presentation.header.capabilities.can_send);
@@ -2089,6 +2204,7 @@ async fn live_window_waits_for_queue_capacity_without_a_display_retry_delay() {
     // an outstanding command clone keeps its own channel alive.
     let permits = sender.reserve_many(8).await.unwrap();
     let handle = sub.window_handle();
+    tokio::time::pause();
     let mut closing_read =
         tokio::spawn(async move { handle.return_to_latest(&updated.revision).await });
     assert!(
@@ -2104,6 +2220,7 @@ async fn live_window_waits_for_queue_capacity_without_a_display_retry_delay() {
             .unwrap(),
         Err(ConversationWindowError::Closed)
     ));
+    tokio::time::resume();
     drop(permits);
     f.close().await;
 }
@@ -2381,7 +2498,7 @@ fn return_to_latest_reuses_checkpoint_when_background_presentation_is_cancelled(
                     {
                         break;
                     }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    tokio::task::yield_now().await;
                 }
             })
             .await
