@@ -66,17 +66,10 @@ struct PushV2Device {
 }
 
 impl PushV2Device {
-    async fn create(
-        home: &AccountHome,
-        app: &MarmotApp,
-        label: &str,
-        relay: &Arc<ScriptedPushRelayClient>,
-    ) -> Self {
+    async fn create(home: &AccountHome, app: &MarmotApp, label: &str) -> Self {
         let account = home.create_account(label).unwrap();
         remember_test_member_inbox(app, &account.account_id_hex, RELAY);
-        let dev = Self::open_existing(app, label, &account.account_id_hex, 0).await;
-        let _ = relay;
-        dev
+        Self::open_existing(app, label, &account.account_id_hex, 0).await
     }
 
     async fn open_existing(
@@ -182,6 +175,144 @@ impl PushV2Device {
             }
         }
         summary
+    }
+
+    async fn create_pair_group(&mut self, peer: &Self, name: &str) -> (GroupId, String) {
+        let group = self
+            .client
+            .create_group(name, &[&peer.account_id_hex])
+            .await
+            .unwrap()
+            .operation
+            .expect("group created");
+        let group_hex = hex::encode(group.as_slice());
+        (group, group_hex)
+    }
+
+    async fn join_and_update(
+        &mut self,
+        relay: &ScriptedPushRelayClient,
+        group: &GroupId,
+        creator: &mut Self,
+    ) {
+        self.join(relay, group).await;
+        self.self_update(group).await;
+        creator.deliver(relay).await;
+    }
+
+    async fn invite(&mut self, group: &GroupId, kp: KeyPackage) {
+        let invite_eff = self
+            .client
+            .runtime
+            .send(SendIntent::Invite {
+                group_id: group.clone(),
+                key_packages: vec![kp],
+                initial_admins: vec![],
+            })
+            .await
+            .unwrap();
+        self.client
+            .observe_drained_session_events(&invite_eff)
+            .await
+            .unwrap();
+    }
+
+    async fn share(
+        &mut self,
+        platform: PushPlatform,
+        token: &str,
+        server: &str,
+        kem: Option<&[u8]>,
+    ) -> notifications::PushRegistrationSyncResult {
+        self.client
+            .upsert_and_share_push_registration_v2(
+                platform,
+                token,
+                server,
+                kem,
+                Some(RELAY.to_owned()),
+            )
+            .await
+            .unwrap()
+    }
+
+    fn signed_removal(
+        &self,
+        group: &GroupId,
+        token: &[u8],
+    ) -> (PushTokenRemovalPayloadV2, u32, u64) {
+        let other_server = Keys::generate().public_key().to_hex();
+        let fp_str = notifications::push_token_fingerprint(
+            group.as_slice(),
+            &self.account_id_hex,
+            PushPlatform::Fcm,
+            token,
+        )
+        .unwrap();
+        let rem_ts = notifications::unix_now_ms() as u64;
+        let rem_signed = self
+            .client
+            .runtime
+            .sign_push_record_v2(
+                group,
+                PushPlatform::Fcm.platform_byte(),
+                hex::decode(&other_server).unwrap().try_into().unwrap(),
+                notifications::fingerprint_bytes(&fp_str).unwrap(),
+                rem_ts,
+                PushSignedRecordV2Payload::Removal,
+            )
+            .unwrap();
+        let rem_payload = PushTokenRemovalPayloadV2 {
+            v: PUSH_VERSION_V2.to_owned(),
+            removals: vec![
+                PushTokenRemovalRecordV2 {
+                    member_id_hex: self.account_id_hex.clone(),
+                    leaf_index: rem_signed.leaf_index,
+                    leaf_instance_id_hex: rem_signed.leaf_instance_id.to_hex(),
+                    platform: PushPlatform::Fcm,
+                    token_fingerprint: fp_str,
+                    server_pubkey_hex: other_server,
+                    owner_ts: rem_ts,
+                    owner_sig: rem_signed.owner_sig,
+                }
+                .to_entry(),
+            ],
+        };
+
+        (rem_payload, rem_signed.leaf_index, rem_ts)
+    }
+
+    fn v1_gossip(
+        &self,
+        group: &GroupId,
+        group_hex: &str,
+        platform: PushPlatform,
+        token: &[u8],
+        server: &str,
+        keys: &Keys,
+    ) -> String {
+        let mut record = GroupPushTokenRecord {
+            group_id_hex: group_hex.to_owned(),
+            member_id_hex: self.account_id_hex.clone(),
+            leaf_index: self.client.runtime.own_leaf_index(group).unwrap(),
+            platform,
+            token_fingerprint: notifications::push_token_fingerprint(
+                group.as_slice(),
+                &self.account_id_hex,
+                platform,
+                token,
+            )
+            .unwrap(),
+            server_pubkey_hex: server.to_owned(),
+            relay_hint: Some(RELAY.to_owned()),
+            encrypted_token: vec![0x5a; notifications::PUSH_ENCRYPTED_TOKEN_LEN],
+            owner_ts: notifications::unix_now_ms(),
+            owner_sig: String::new(),
+            updated_at_ms: 0,
+        };
+        record.sign_owner(keys).unwrap();
+
+        v1_gossip_json(&record)
     }
 
     async fn join(&mut self, relay: &ScriptedPushRelayClient, group: &GroupId) {
@@ -317,6 +448,43 @@ fn decrypt_v1_trigger_tokens(
     tokens
 }
 
+fn v2_update(client: &AppClient, from: usize) -> Option<String> {
+    client.test_sent_push_gossip[from..]
+        .iter()
+        .find_map(|(_, ev)| {
+            let v: serde_json::Value = serde_json::from_str(&ev.content).ok()?;
+            (v["v"] == PUSH_VERSION_V2 && v["tokens"].as_array().is_some_and(|a| !a.is_empty()))
+                .then(|| ev.content.clone())
+        })
+}
+
+fn alice_tokens(app: &MarmotApp, group_hex: &str) -> Vec<notifications::StoredGroupPushTokenV2> {
+    app.active_group_push_tokens_v2("alice", group_hex).unwrap()
+}
+
+fn ingest_update(
+    client: &mut AppClient,
+    group: &GroupId,
+    sender: &str,
+    epoch: u64,
+    version: &str,
+    content: String,
+    leaf: u32,
+) {
+    client.ingest_push_gossip_for_group(
+        &synthetic_received_gossip(
+            group,
+            sender,
+            epoch,
+            notifications::MARMOT_APP_EVENT_KIND_PUSH_TOKEN_UPDATE,
+            version,
+            content,
+        ),
+        Some(leaf),
+        None,
+    );
+}
+
 fn synthetic_received_gossip(
     group_id: &GroupId,
     sender_hex: &str,
@@ -382,8 +550,8 @@ async fn push_v2_authenticated_server_kem_fail_closed_rotation_and_trigger_decry
     let (sk1, pk1) = derive_test_xwing_keypair(0x11);
     let (sk2, pk2) = derive_test_xwing_keypair(0x22);
 
-    let mut alice = PushV2Device::create(&home, &app, "alice", &relay).await;
-    let mut bob = PushV2Device::create(&home, &app, "bob", &relay).await;
+    let mut alice = PushV2Device::create(&home, &app, "alice").await;
+    let mut bob = PushV2Device::create(&home, &app, "bob").await;
 
     // Fail closed on malformed server pubkeys and wrong KEM lengths.
     for bad_len in [
@@ -424,31 +592,19 @@ async fn push_v2_authenticated_server_kem_fail_closed_rotation_and_trigger_decry
             .is_none()
     );
 
-    let group = alice
-        .client
-        .create_group("v2 server kem", &[&bob.account_id_hex])
-        .await
-        .unwrap()
-        .operation
-        .expect("group created");
-    let group_hex = hex::encode(group.as_slice());
+    let (group, group_hex) = alice.create_pair_group(&bob, "v2 server kem").await;
     alice.can_fetch().await;
-    bob.join(&relay, &group).await;
-    bob.self_update(&group).await;
-    alice.deliver(&relay).await;
+    bob.join_and_update(&relay, &group, &mut alice).await;
 
     app.set_native_push_enabled("bob", true).unwrap();
     let sync_res = bob
-        .client
-        .upsert_and_share_push_registration_v2(
+        .share(
             PushPlatform::Apns,
             &"11".repeat(32),
             &server_hex,
             Some(&pk1),
-            Some(RELAY.to_owned()),
         )
-        .await
-        .unwrap();
+        .await;
     assert_eq!(sync_res.share.succeeded_groups, 1);
     let stored_kem = app
         .push_server_kem_config("bob", &server_hex)
@@ -458,9 +614,7 @@ async fn push_v2_authenticated_server_kem_fail_closed_rotation_and_trigger_decry
     let key_id1 = stored_kem.server_key_id_hex.clone();
 
     alice.deliver(&relay).await;
-    let active_v2 = app
-        .active_group_push_tokens_v2("alice", &group_hex)
-        .unwrap();
+    let active_v2 = alice_tokens(&app, &group_hex);
     assert_eq!(active_v2.len(), 1);
     assert_eq!(active_v2[0].record.member_id_hex, bob.account_id_hex);
     assert_eq!(
@@ -494,9 +648,7 @@ async fn push_v2_authenticated_server_kem_fail_closed_rotation_and_trigger_decry
         .unwrap();
     assert_ne!(rotated.server_key_id_hex, key_id1);
     alice.deliver(&relay).await;
-    let active_v2_after = app
-        .active_group_push_tokens_v2("alice", &group_hex)
-        .unwrap();
+    let active_v2_after = alice_tokens(&app, &group_hex);
     assert_eq!(active_v2_after.len(), 1);
     assert_eq!(
         hex::encode(
@@ -553,17 +705,8 @@ async fn push_v2_multi_device_sibling_leaves_and_restart_persistence() {
     let mut alice = PushV2Device::open_existing(&app1, "alice", &alice_acc.account_id_hex, 0).await;
     let mut bob1 = PushV2Device::open_existing(&app1, "bob", &bob_acc.account_id_hex, 0).await;
 
-    let group = alice
-        .client
-        .create_group("multi-device v2", &[&bob1.account_id_hex])
-        .await
-        .unwrap()
-        .operation
-        .expect("group");
-    let group_hex = hex::encode(group.as_slice());
-    bob1.join(&relay, &group).await;
-    bob1.self_update(&group).await;
-    alice.deliver(&relay).await;
+    let (group, group_hex) = alice.create_pair_group(&bob1, "multi-device v2").await;
+    bob1.join_and_update(&relay, &group, &mut alice).await;
 
     // Second Bob sibling device publishes a fresh KeyPackage and joins the group.
     let sibling_cursor = relay.published_events.lock().unwrap().len();
@@ -596,38 +739,14 @@ async fn push_v2_multi_device_sibling_leaves_and_restart_persistence() {
     // Register all three devices with distinct tokens under v2 KEM.
     app1.set_native_push_enabled("alice", true).unwrap();
     alice
-        .client
-        .upsert_and_share_push_registration_v2(
-            PushPlatform::Apns,
-            &"01".repeat(32),
-            &server_hex,
-            Some(&pk),
-            Some(RELAY.to_owned()),
-        )
-        .await
-        .unwrap();
+        .share(PushPlatform::Apns, &"01".repeat(32), &server_hex, Some(&pk))
+        .await;
     app1.set_native_push_enabled("bob", true).unwrap();
-    bob1.client
-        .upsert_and_share_push_registration_v2(
-            PushPlatform::Apns,
-            &"02".repeat(32),
-            &server_hex,
-            Some(&pk),
-            Some(RELAY.to_owned()),
-        )
-        .await
-        .unwrap();
+    bob1.share(PushPlatform::Apns, &"02".repeat(32), &server_hex, Some(&pk))
+        .await;
     app2.set_native_push_enabled("bob", true).unwrap();
-    bob2.client
-        .upsert_and_share_push_registration_v2(
-            PushPlatform::Fcm,
-            "bob-tablet",
-            &server_hex,
-            Some(&pk),
-            Some(RELAY.to_owned()),
-        )
-        .await
-        .unwrap();
+    bob2.share(PushPlatform::Fcm, "bob-tablet", &server_hex, Some(&pk))
+        .await;
 
     alice.deliver(&relay).await;
     let stored = app1
@@ -676,17 +795,10 @@ async fn push_v2_post_join_self_update_and_same_leaf_index_reuse_replay_rejectio
     let server_hex = server.public_key().to_hex();
     let (_sk, pk) = derive_test_xwing_keypair(0x41);
 
-    let mut alice = PushV2Device::create(&home, &app, "alice", &relay).await;
-    let mut bob = PushV2Device::create(&home, &app, "bob", &relay).await;
+    let mut alice = PushV2Device::create(&home, &app, "alice").await;
+    let mut bob = PushV2Device::create(&home, &app, "bob").await;
 
-    let group = alice
-        .client
-        .create_group("leaf reuse v2", &[&bob.account_id_hex])
-        .await
-        .unwrap()
-        .operation
-        .expect("group");
-    let group_hex = hex::encode(group.as_slice());
+    let (group, group_hex) = alice.create_pair_group(&bob, "leaf reuse v2").await;
     bob.join(&relay, &group).await;
 
     // Before post-join SelfUpdate, Bob lacks LeafNode[0x8013] so v2 signing refuses and coexistence emits v1 only.
@@ -713,16 +825,8 @@ async fn push_v2_post_join_self_update_and_same_leaf_index_reuse_replay_rejectio
     );
     app.set_native_push_enabled("bob", true).unwrap();
     let gossip_before = bob.client.test_sent_push_gossip.len();
-    bob.client
-        .upsert_and_share_push_registration_v2(
-            PushPlatform::Fcm,
-            "bob-tok",
-            &server_hex,
-            Some(&pk),
-            Some(RELAY.to_owned()),
-        )
-        .await
-        .unwrap();
+    bob.share(PushPlatform::Fcm, "bob-tok", &server_hex, Some(&pk))
+        .await;
     assert!(
         bob.client.test_sent_push_gossip[gossip_before..]
             .iter()
@@ -744,20 +848,12 @@ async fn push_v2_post_join_self_update_and_same_leaf_index_reuse_replay_rejectio
         .expect("0x8013 set by SelfUpdate");
     let v2_gossip_idx = bob.client.test_sent_push_gossip.len();
     bob.client.share_push_registration().await.unwrap();
-    let old_v2_content = bob.client.test_sent_push_gossip[v2_gossip_idx..]
-        .iter()
-        .find_map(|(_, ev)| {
-            let v: serde_json::Value = serde_json::from_str(&ev.content).ok()?;
-            (v["v"] == PUSH_VERSION_V2 && v["tokens"].as_array().is_some_and(|a| !a.is_empty()))
-                .then(|| ev.content.clone())
-        })
-        .expect("v2 self-update emitted");
+    let old_v2_content = v2_update(&bob.client, v2_gossip_idx).expect("v2 self-update emitted");
 
     alice.deliver(&relay).await;
     let bob_leaf = bob.client.runtime.own_leaf_index(&group).unwrap();
     assert_eq!(
-        app.active_group_push_tokens_v2("alice", &group_hex)
-            .unwrap()[0]
+        alice_tokens(&app, &group_hex)[0]
             .record
             .leaf_instance_id_hex,
         inst1.to_hex()
@@ -777,24 +873,8 @@ async fn push_v2_post_join_self_update_and_same_leaf_index_reuse_replay_rejectio
     // The KeyPackage in the suite chats found at (`0x0020` on the shipped default).
     let fresh_kp =
         super::canonical_membership::published_key_package(&mut bob.client, &relay).await;
-    let invite_eff = alice
-        .client
-        .runtime
-        .send(SendIntent::Invite {
-            group_id: group.clone(),
-            key_packages: vec![fresh_kp],
-            initial_admins: vec![],
-        })
-        .await
-        .unwrap();
-    alice
-        .client
-        .observe_drained_session_events(&invite_eff)
-        .await
-        .unwrap();
-    bob.join(&relay, &group).await;
-    bob.self_update(&group).await;
-    alice.deliver(&relay).await;
+    alice.invite(&group, fresh_kp).await;
+    bob.join_and_update(&relay, &group, &mut alice).await;
 
     let new_bob_leaf = bob.client.runtime.own_leaf_index(&group).unwrap();
     let inst2 = bob
@@ -809,21 +889,17 @@ async fn push_v2_post_join_self_update_and_same_leaf_index_reuse_replay_rejectio
 
     // Replaying the old inst1 v2 kind-447 record must fail closed against inst2!
     let epoch_now = alice.client.runtime.epoch_state(&group).unwrap().epoch().0;
-    alice.client.ingest_push_gossip_for_group(
-        &synthetic_received_gossip(
-            &group,
-            &bob.account_id_hex,
-            epoch_now,
-            notifications::MARMOT_APP_EVENT_KIND_PUSH_TOKEN_UPDATE,
-            PUSH_VERSION_V2,
-            old_v2_content,
-        ),
-        Some(bob_leaf),
-        None,
+    ingest_update(
+        &mut alice.client,
+        &group,
+        &bob.account_id_hex,
+        epoch_now,
+        PUSH_VERSION_V2,
+        old_v2_content,
+        bob_leaf,
     );
     assert!(
-        app.active_group_push_tokens_v2("alice", &group_hex)
-            .unwrap()
+        alice_tokens(&app, &group_hex)
             .into_iter()
             .all(|s| s.record.leaf_instance_id_hex != inst1.to_hex()),
         "replayed inst1 record must not resurrect on reused leaf_index"
@@ -840,72 +916,19 @@ async fn push_v2_rollback_horizon_inactive_tombstones_and_purge() {
     let server_hex = server.public_key().to_hex();
     let (_sk, pk) = derive_test_xwing_keypair(0x51);
 
-    let mut alice = PushV2Device::create(&home, &app, "alice", &relay).await;
-    let mut bob = PushV2Device::create(&home, &app, "bob", &relay).await;
+    let mut alice = PushV2Device::create(&home, &app, "alice").await;
+    let mut bob = PushV2Device::create(&home, &app, "bob").await;
 
-    let group = alice
-        .client
-        .create_group("rollback horizon v2", &[&bob.account_id_hex])
-        .await
-        .unwrap()
-        .operation
-        .expect("group");
-    let group_hex = hex::encode(group.as_slice());
-    bob.join(&relay, &group).await;
-    bob.self_update(&group).await;
-    alice.deliver(&relay).await;
+    let (group, group_hex) = alice.create_pair_group(&bob, "rollback horizon v2").await;
+    bob.join_and_update(&relay, &group, &mut alice).await;
 
     // Seed both an active v2 token and an active v2 tombstone for Bob's leaf.
     app.set_native_push_enabled("bob", true).unwrap();
-    bob.client
-        .upsert_and_share_push_registration_v2(
-            PushPlatform::Apns,
-            &"03".repeat(32),
-            &server_hex,
-            Some(&pk),
-            Some(RELAY.to_owned()),
-        )
-        .await
-        .unwrap();
+    bob.share(PushPlatform::Apns, &"03".repeat(32), &server_hex, Some(&pk))
+        .await;
     alice.deliver(&relay).await;
 
-    let other_server = Keys::generate().public_key().to_hex();
-    let fp_str = notifications::push_token_fingerprint(
-        group.as_slice(),
-        &bob.account_id_hex,
-        PushPlatform::Fcm,
-        b"bob-retired-fcm",
-    )
-    .unwrap();
-    let rem_ts = notifications::unix_now_ms() as u64;
-    let rem_signed = bob
-        .client
-        .runtime
-        .sign_push_record_v2(
-            &group,
-            PushPlatform::Fcm.platform_byte(),
-            hex::decode(&other_server).unwrap().try_into().unwrap(),
-            notifications::fingerprint_bytes(&fp_str).unwrap(),
-            rem_ts,
-            PushSignedRecordV2Payload::Removal,
-        )
-        .unwrap();
-    let rem_payload = PushTokenRemovalPayloadV2 {
-        v: PUSH_VERSION_V2.to_owned(),
-        removals: vec![
-            PushTokenRemovalRecordV2 {
-                member_id_hex: bob.account_id_hex.clone(),
-                leaf_index: rem_signed.leaf_index,
-                leaf_instance_id_hex: rem_signed.leaf_instance_id.to_hex(),
-                platform: PushPlatform::Fcm,
-                token_fingerprint: fp_str,
-                server_pubkey_hex: other_server,
-                owner_ts: rem_ts,
-                owner_sig: rem_signed.owner_sig,
-            }
-            .to_entry(),
-        ],
-    };
+    let (rem_payload, leaf, _) = bob.signed_removal(&group, b"bob-retired-fcm");
     let rem_epoch = bob.client.runtime.epoch_state(&group).unwrap().epoch().0;
     alice.client.ingest_push_gossip_for_group(
         &synthetic_received_gossip(
@@ -916,15 +939,10 @@ async fn push_v2_rollback_horizon_inactive_tombstones_and_purge() {
             PUSH_VERSION_V2,
             serde_json::to_string(&rem_payload).unwrap(),
         ),
-        Some(rem_signed.leaf_index),
+        Some(leaf),
         None,
     );
-    assert_eq!(
-        app.active_group_push_tokens_v2("alice", &group_hex)
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(alice_tokens(&app, &group_hex).len(), 1);
     assert_eq!(
         app.active_group_push_token_tombstones_v2("alice", &group_hex)
             .unwrap()
@@ -939,11 +957,7 @@ async fn push_v2_rollback_horizon_inactive_tombstones_and_purge() {
         .await
         .unwrap();
     let removal_epoch = alice.client.runtime.epoch_state(&group).unwrap().epoch().0;
-    assert!(
-        app.active_group_push_tokens_v2("alice", &group_hex)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(alice_tokens(&app, &group_hex).is_empty());
     assert!(
         app.active_group_push_token_tombstones_v2("alice", &group_hex)
             .unwrap()
@@ -1026,37 +1040,15 @@ async fn push_v2_same_height_branch_switch_reactivates_withdrawn_bindings() {
     let server_hex = Keys::generate().public_key().to_hex();
     let (_sk, pk) = derive_test_xwing_keypair(0x52);
 
-    let mut alice = PushV2Device::create(&home, &app, "alice", &relay).await;
-    let mut bob = PushV2Device::create(&home, &app, "bob", &relay).await;
-    let group = alice
-        .client
-        .create_group("branch switch v2", &[&bob.account_id_hex])
-        .await
-        .unwrap()
-        .operation
-        .expect("group");
-    let group_hex = hex::encode(group.as_slice());
-    bob.join(&relay, &group).await;
-    bob.self_update(&group).await;
-    alice.deliver(&relay).await;
+    let mut alice = PushV2Device::create(&home, &app, "alice").await;
+    let mut bob = PushV2Device::create(&home, &app, "bob").await;
+    let (group, group_hex) = alice.create_pair_group(&bob, "branch switch v2").await;
+    bob.join_and_update(&relay, &group, &mut alice).await;
     app.set_native_push_enabled("bob", true).unwrap();
-    bob.client
-        .upsert_and_share_push_registration_v2(
-            PushPlatform::Apns,
-            &"04".repeat(32),
-            &server_hex,
-            Some(&pk),
-            Some(RELAY.to_owned()),
-        )
-        .await
-        .unwrap();
+    bob.share(PushPlatform::Apns, &"04".repeat(32), &server_hex, Some(&pk))
+        .await;
     alice.deliver(&relay).await;
-    assert_eq!(
-        app.active_group_push_tokens_v2("alice", &group_hex)
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(alice_tokens(&app, &group_hex).len(), 1);
 
     // The losing branch removed Bob: his record went inactive.
     let ctx = alice.client.runtime.group_push_v2_context(&group).unwrap();
@@ -1081,11 +1073,7 @@ async fn push_v2_same_height_branch_switch_reactivates_withdrawn_bindings() {
         ctx.max_rewind_commits,
     )
     .unwrap();
-    assert!(
-        app.active_group_push_tokens_v2("alice", &group_hex)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(alice_tokens(&app, &group_hex).is_empty());
 
     // Branch selection rolls that removal back at the same height.
     alice
@@ -1100,9 +1088,7 @@ async fn push_v2_same_height_branch_switch_reactivates_withdrawn_bindings() {
         .await
         .unwrap();
     assert_eq!(
-        app.active_group_push_tokens_v2("alice", &group_hex)
-            .unwrap()
-            .len(),
+        alice_tokens(&app, &group_hex).len(),
         1,
         "the canonical tree holds Bob again, so his record is live"
     );
@@ -1118,46 +1104,20 @@ async fn push_v2_signature_key_rotation_reconciles_and_rejects_old_key_replay() 
     let server_hex = server.public_key().to_hex();
     let (_sk, pk) = derive_test_xwing_keypair(0x61);
 
-    let mut alice = PushV2Device::create(&home, &app, "alice", &relay).await;
-    let mut bob = PushV2Device::create(&home, &app, "bob", &relay).await;
+    let mut alice = PushV2Device::create(&home, &app, "alice").await;
+    let mut bob = PushV2Device::create(&home, &app, "bob").await;
 
-    let group = alice
-        .client
-        .create_group("sig rotation v2", &[&bob.account_id_hex])
-        .await
-        .unwrap()
-        .operation
-        .expect("group");
-    let group_hex = hex::encode(group.as_slice());
-    bob.join(&relay, &group).await;
-    bob.self_update(&group).await;
-    alice.deliver(&relay).await;
+    let (group, group_hex) = alice.create_pair_group(&bob, "sig rotation v2").await;
+    bob.join_and_update(&relay, &group, &mut alice).await;
 
     app.set_native_push_enabled("bob", true).unwrap();
     let gossip_idx = bob.client.test_sent_push_gossip.len();
-    bob.client
-        .upsert_and_share_push_registration_v2(
-            PushPlatform::Apns,
-            &"04".repeat(32),
-            &server_hex,
-            Some(&pk),
-            Some(RELAY.to_owned()),
-        )
-        .await
-        .unwrap();
-    let sig1_v2_content = bob.client.test_sent_push_gossip[gossip_idx..]
-        .iter()
-        .find_map(|(_, ev)| {
-            let v: serde_json::Value = serde_json::from_str(&ev.content).ok()?;
-            (v["v"] == PUSH_VERSION_V2 && v["tokens"].as_array().is_some_and(|a| !a.is_empty()))
-                .then(|| ev.content.clone())
-        })
-        .unwrap();
+    bob.share(PushPlatform::Apns, &"04".repeat(32), &server_hex, Some(&pk))
+        .await;
+    let sig1_v2_content = v2_update(&bob.client, gossip_idx).unwrap();
 
     alice.deliver(&relay).await;
-    let active_sig1 = app
-        .active_group_push_tokens_v2("alice", &group_hex)
-        .unwrap();
+    let active_sig1 = alice_tokens(&app, &group_hex);
     assert_eq!(active_sig1.len(), 1);
     let sig1_hash = active_sig1[0].leaf_sig_key_hash_hex.clone();
     let inst1 = bob
@@ -1172,9 +1132,7 @@ async fn push_v2_signature_key_rotation_reconciles_and_rejects_old_key_replay() 
     // Ordinary HPKE-only SelfUpdate leaves LeafNode.signature_key and v2 tokens valid.
     bob.self_update(&group).await;
     alice.deliver(&relay).await;
-    let still_valid = app
-        .active_group_push_tokens_v2("alice", &group_hex)
-        .unwrap();
+    let still_valid = alice_tokens(&app, &group_hex);
     assert_eq!(still_valid.len(), 1);
     assert_eq!(still_valid[0].leaf_sig_key_hash_hex, sig1_hash);
 
@@ -1359,30 +1317,23 @@ async fn push_v2_signature_key_rotation_reconciles_and_rejects_old_key_replay() 
         "Alice must see same (member, leaf_index, instance_id) with rotated signature_key"
     );
     assert!(
-        app.active_group_push_tokens_v2("alice", &group_hex)
-            .unwrap()
-            .is_empty(),
+        alice_tokens(&app, &group_hex).is_empty(),
         "old sig_key record deactivates on signature_key rotation"
     );
 
     // Replaying old sig1 signed record is rejected fail-closed.
     let epoch_now = alice.client.runtime.epoch_state(&group).unwrap().epoch().0;
-    alice.client.ingest_push_gossip_for_group(
-        &synthetic_received_gossip(
-            &group,
-            &bob_member_id_hex,
-            epoch_now,
-            notifications::MARMOT_APP_EVENT_KIND_PUSH_TOKEN_UPDATE,
-            PUSH_VERSION_V2,
-            sig1_v2_content,
-        ),
-        Some(bob_leaf),
-        None,
+    ingest_update(
+        &mut alice.client,
+        &group,
+        &bob_member_id_hex,
+        epoch_now,
+        PUSH_VERSION_V2,
+        sig1_v2_content,
+        bob_leaf,
     );
     assert!(
-        app.active_group_push_tokens_v2("alice", &group_hex)
-            .unwrap()
-            .is_empty(),
+        alice_tokens(&app, &group_hex).is_empty(),
         "replayed old signature_key record rejected fail-closed"
     );
 
@@ -1485,9 +1436,7 @@ async fn push_v2_signature_key_rotation_reconciles_and_rejects_old_key_replay() 
         .push(NostrTransportEvent::from_transport_message(&wrapped_msg).unwrap());
 
     alice.deliver(&relay).await;
-    let after = app
-        .active_group_push_tokens_v2("alice", &group_hex)
-        .unwrap();
+    let after = alice_tokens(&app, &group_hex);
     assert_eq!(after.len(), 1);
     assert_eq!(after[0].record.leaf_instance_id_hex, inst1.to_hex());
     assert_eq!(after[0].leaf_sig_key_hash_hex, sig2_hash);
@@ -1495,16 +1444,8 @@ async fn push_v2_signature_key_rotation_reconciles_and_rejects_old_key_replay() 
     // Also verify own-leaf signature_key rotation queues a fresh v2 share for the local leaf.
     app.set_native_push_enabled("alice", true).unwrap();
     alice
-        .client
-        .upsert_and_share_push_registration_v2(
-            PushPlatform::Apns,
-            &"05".repeat(32),
-            &server_hex,
-            Some(&pk),
-            Some(RELAY.to_owned()),
-        )
-        .await
-        .unwrap();
+        .share(PushPlatform::Apns, &"05".repeat(32), &server_hex, Some(&pk))
+        .await;
     let _ = alice.client.take_queued_push_registration_share();
     let mut rotated_own_ctx = alice.client.runtime.group_push_v2_context(&group).unwrap();
     let new_own_sig_hash = [0xee_u8; 32];
@@ -1523,8 +1464,7 @@ async fn push_v2_signature_key_rotation_reconciles_and_rejects_old_key_replay() 
         "own signature_key rotation must queue a fresh v2 share"
     );
     assert!(
-        app.active_group_push_tokens_v2("alice", &group_hex)
-            .unwrap()
+        alice_tokens(&app, &group_hex)
             .into_iter()
             .all(|s| s.record.member_id_hex != alice.account_id_hex),
         "own old sig_key v2 token deactivated on own signature_key rotation"
@@ -1546,8 +1486,8 @@ async fn push_v2_coexistence_trigger_preference_no_mixing_and_v1_retirement() {
     let server_hex = server.public_key().to_hex();
     let (sk, pk) = derive_test_xwing_keypair(0x71);
 
-    let mut alice = PushV2Device::create(&home, &app, "alice", &relay).await;
-    let mut bob = PushV2Device::create(&home, &app, "bob", &relay).await;
+    let mut alice = PushV2Device::create(&home, &app, "alice").await;
+    let mut bob = PushV2Device::create(&home, &app, "bob").await;
     let charlie_dir = tempfile::tempdir().unwrap();
     let charlie_home = AccountHome::open(charlie_dir.path());
     let charlie_app = app_at_with_config(&charlie_dir, relay.clone(), classical_cfg());
@@ -1594,35 +1534,12 @@ async fn push_v2_coexistence_trigger_preference_no_mixing_and_v1_retirement() {
         kp
     };
 
-    let group = alice
-        .client
-        .create_group("coexistence chat", &[&bob.account_id_hex])
-        .await
-        .unwrap()
-        .operation
-        .expect("group");
-    let group_hex = hex::encode(group.as_slice());
-    bob.join(&relay, &group).await;
-    bob.self_update(&group).await;
-    alice.deliver(&relay).await;
+    let (group, group_hex) = alice.create_pair_group(&bob, "coexistence chat").await;
+    bob.join_and_update(&relay, &group, &mut alice).await;
     alice.client.refresh_routing().unwrap();
 
     // Invite Charlie (leaf without 0xf2e3).
-    let invite_eff = alice
-        .client
-        .runtime
-        .send(SendIntent::Invite {
-            group_id: group.clone(),
-            key_packages: vec![charlie_kp],
-            initial_admins: vec![],
-        })
-        .await
-        .unwrap();
-    alice
-        .client
-        .observe_drained_session_events(&invite_eff)
-        .await
-        .unwrap();
+    alice.invite(&group, charlie_kp).await;
     let charlie_client = charlie_app.client("charlie").await.unwrap();
     let mut charlie = PushV2Device {
         label: "charlie".to_owned(),
@@ -1645,35 +1562,14 @@ async fn push_v2_coexistence_trigger_preference_no_mixing_and_v1_retirement() {
         .set_native_push_enabled("charlie", true)
         .unwrap();
     charlie
-        .client
-        .upsert_and_share_push_registration_v2(
-            PushPlatform::Fcm,
-            "charlie-v1-only",
-            &server_hex,
-            None,
-            Some(RELAY.to_owned()),
-        )
-        .await
-        .unwrap();
+        .share(PushPlatform::Fcm, "charlie-v1-only", &server_hex, None)
+        .await;
     app.set_native_push_enabled("bob", true).unwrap();
-    bob.client
-        .upsert_and_share_push_registration_v2(
-            PushPlatform::Apns,
-            &"05".repeat(32),
-            &server_hex,
-            Some(&pk),
-            Some(RELAY.to_owned()),
-        )
-        .await
-        .unwrap();
+    bob.share(PushPlatform::Apns, &"05".repeat(32), &server_hex, Some(&pk))
+        .await;
 
     alice.deliver(&relay).await;
-    assert_eq!(
-        app.active_group_push_tokens_v2("alice", &group_hex)
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(alice_tokens(&app, &group_hex).len(), 1);
     assert_eq!(
         app.group_push_tokens("alice", &group_hex).unwrap().len(),
         2,
@@ -1720,12 +1616,7 @@ async fn push_v2_coexistence_trigger_preference_no_mixing_and_v1_retirement() {
     assert!(bob.client.take_queued_push_registration_share());
     bob.client.share_push_registration().await.unwrap();
     alice.deliver(&relay).await;
-    assert_eq!(
-        app.active_group_push_tokens_v2("alice", &group_hex)
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(alice_tokens(&app, &group_hex).len(), 1);
     assert!(
         app.group_push_tokens("alice", &group_hex)
             .unwrap()
@@ -1766,69 +1657,38 @@ async fn push_v2_anti_downgrade_rejects_v1_in_strict_groups() {
     let server_hex = server.public_key().to_hex();
     let (sk, pk) = derive_test_xwing_keypair(0x81);
 
-    let mut alice = PushV2Device::create(&home, &app, "alice", &relay).await;
-    let mut bob = PushV2Device::create(&home, &app, "bob", &relay).await;
+    let mut alice = PushV2Device::create(&home, &app, "alice").await;
+    let mut bob = PushV2Device::create(&home, &app, "bob").await;
     let bob_keys = app.account_home().load_signing_keys("bob").unwrap();
 
-    let group = alice
-        .client
-        .create_group("strict v2-only", &[&bob.account_id_hex])
-        .await
-        .unwrap()
-        .operation
-        .expect("group");
-    let group_hex = hex::encode(group.as_slice());
+    let (group, group_hex) = alice.create_pair_group(&bob, "strict v2-only").await;
     bob.join(&relay, &group).await;
 
     // Sharing in a strict v2-only group before SelfUpdate (or without KEM) emits ZERO v1 gossip.
     app.set_native_push_enabled("bob", true).unwrap();
     let before_gossip = bob.client.test_sent_push_gossip.len();
-    bob.client
-        .upsert_and_share_push_registration_v2(
-            PushPlatform::Apns,
-            &"06".repeat(32),
-            &server_hex,
-            None,
-            Some(RELAY.to_owned()),
-        )
-        .await
-        .unwrap();
+    bob.share(PushPlatform::Apns, &"06".repeat(32), &server_hex, None)
+        .await;
     assert!(bob.client.test_sent_push_gossip[before_gossip..].is_empty());
 
     // Validly signed marmot-push-v1 kind 447 injected into Alice is dropped as advisory-invalid.
-    let mut forged_v1 = GroupPushTokenRecord {
-        group_id_hex: group_hex.clone(),
-        member_id_hex: bob.account_id_hex.clone(),
-        leaf_index: bob.client.runtime.own_leaf_index(&group).unwrap(),
-        platform: PushPlatform::Apns,
-        token_fingerprint: notifications::push_token_fingerprint(
-            group.as_slice(),
-            &bob.account_id_hex,
-            PushPlatform::Apns,
-            b"bob-v1",
-        )
-        .unwrap(),
-        server_pubkey_hex: server_hex.clone(),
-        relay_hint: Some(RELAY.to_owned()),
-        encrypted_token: vec![0x5a; notifications::PUSH_ENCRYPTED_TOKEN_LEN],
-        owner_ts: notifications::unix_now_ms(),
-        owner_sig: String::new(),
-        updated_at_ms: 0,
-    };
-    forged_v1.sign_owner(&bob_keys).unwrap();
-    let v1_json = v1_gossip_json(&forged_v1);
+    let v1_json = bob.v1_gossip(
+        &group,
+        &group_hex,
+        PushPlatform::Apns,
+        b"bob-v1",
+        &server_hex,
+        &bob_keys,
+    );
     let epoch = alice.client.runtime.epoch_state(&group).unwrap().epoch().0;
-    alice.client.ingest_push_gossip_for_group(
-        &synthetic_received_gossip(
-            &group,
-            &bob.account_id_hex,
-            epoch,
-            notifications::MARMOT_APP_EVENT_KIND_PUSH_TOKEN_UPDATE,
-            notifications::PUSH_VERSION,
-            v1_json,
-        ),
-        Some(1),
-        None,
+    ingest_update(
+        &mut alice.client,
+        &group,
+        &bob.account_id_hex,
+        epoch,
+        notifications::PUSH_VERSION,
+        v1_json,
+        1,
     );
     assert!(
         app.group_push_tokens("alice", &group_hex)
@@ -1844,12 +1704,7 @@ async fn push_v2_anti_downgrade_rejects_v1_in_strict_groups() {
         .await
         .unwrap();
     alice.deliver(&relay).await;
-    assert_eq!(
-        app.active_group_push_tokens_v2("alice", &group_hex)
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(alice_tokens(&app, &group_hex).len(), 1);
     let from = relay.published_events.lock().unwrap().len();
     alice.client.send(&group, b"strict trigger").await.unwrap();
     assert_eq!(
@@ -1889,16 +1744,9 @@ async fn push_v2_deployment_key_reaches_v2_only_groups_and_a_pinned_key_wins() {
             .with_deployment(deployment),
     );
 
-    let mut alice = PushV2Device::create(&home, &app, "alice", &relay).await;
-    let mut bob = PushV2Device::create(&home, &app, "bob", &relay).await;
-    let group = alice
-        .client
-        .create_group("deployment kem", &[&bob.account_id_hex])
-        .await
-        .unwrap()
-        .operation
-        .expect("group");
-    let group_hex = hex::encode(group.as_slice());
+    let mut alice = PushV2Device::create(&home, &app, "alice").await;
+    let mut bob = PushV2Device::create(&home, &app, "bob").await;
+    let (group, group_hex) = alice.create_pair_group(&bob, "deployment kem").await;
     bob.join(&relay, &group).await;
     bob.self_update(&group).await;
 
@@ -1915,9 +1763,7 @@ async fn push_v2_deployment_key_reaches_v2_only_groups_and_a_pinned_key_wins() {
         .unwrap();
     alice.deliver(&relay).await;
     assert_eq!(
-        app.active_group_push_tokens_v2("alice", &group_hex)
-            .unwrap()
-            .len(),
+        alice_tokens(&app, &group_hex).len(),
         1,
         "the deployment's key lets the v2-only group take Bob's token"
     );
@@ -1963,60 +1809,36 @@ async fn push_v2_pq_ciphersuite_enforces_strict_anti_downgrade() {
     let server_hex = server.public_key().to_hex();
     let (sk, pk) = derive_test_xwing_keypair(0x82);
 
-    let mut alice = PushV2Device::create(&home, &app, "alice", &relay).await;
-    let mut bob = PushV2Device::create(&home, &app, "bob", &relay).await;
+    let mut alice = PushV2Device::create(&home, &app, "alice").await;
+    let mut bob = PushV2Device::create(&home, &app, "bob").await;
     alice.client.run_due_maintenance().await.unwrap();
     bob.client.run_due_maintenance().await.unwrap();
     let bob_keys = app.account_home().load_signing_keys("bob").unwrap();
 
-    let group = alice
-        .client
-        .create_group("pq strict v2", &[&bob.account_id_hex])
-        .await
-        .unwrap()
-        .operation
-        .expect("pq group");
-    let group_hex = hex::encode(group.as_slice());
-    bob.join(&relay, &group).await;
-    bob.self_update(&group).await;
-    alice.deliver(&relay).await;
+    let (group, group_hex) = alice.create_pair_group(&bob, "pq strict v2").await;
+    bob.join_and_update(&relay, &group, &mut alice).await;
 
     let ctx = alice.client.runtime.group_push_v2_context(&group).unwrap();
     assert_eq!(ctx.ciphersuite_id, 0x0020);
     assert!(ctx.is_pq_ciphersuite);
 
     // Reject v1 gossip even with require_push_v2_only == false.
-    let mut v1_rec = GroupPushTokenRecord {
-        group_id_hex: group_hex.clone(),
-        member_id_hex: bob.account_id_hex.clone(),
-        leaf_index: bob.client.runtime.own_leaf_index(&group).unwrap(),
-        platform: PushPlatform::Fcm,
-        token_fingerprint: notifications::push_token_fingerprint(
-            group.as_slice(),
-            &bob.account_id_hex,
-            PushPlatform::Fcm,
-            b"pq-v1",
-        )
-        .unwrap(),
-        server_pubkey_hex: server_hex.clone(),
-        relay_hint: Some(RELAY.to_owned()),
-        encrypted_token: vec![0x5a; notifications::PUSH_ENCRYPTED_TOKEN_LEN],
-        owner_ts: notifications::unix_now_ms(),
-        owner_sig: String::new(),
-        updated_at_ms: 0,
-    };
-    v1_rec.sign_owner(&bob_keys).unwrap();
-    alice.client.ingest_push_gossip_for_group(
-        &synthetic_received_gossip(
-            &group,
-            &bob.account_id_hex,
-            ctx.epoch,
-            notifications::MARMOT_APP_EVENT_KIND_PUSH_TOKEN_UPDATE,
-            notifications::PUSH_VERSION,
-            v1_gossip_json(&v1_rec),
-        ),
-        Some(1),
-        None,
+    let v1_json = bob.v1_gossip(
+        &group,
+        &group_hex,
+        PushPlatform::Fcm,
+        b"pq-v1",
+        &server_hex,
+        &bob_keys,
+    );
+    ingest_update(
+        &mut alice.client,
+        &group,
+        &bob.account_id_hex,
+        ctx.epoch,
+        notifications::PUSH_VERSION,
+        v1_json,
+        1,
     );
     assert!(
         app.group_push_tokens("alice", &group_hex)
@@ -2025,23 +1847,10 @@ async fn push_v2_pq_ciphersuite_enforces_strict_anti_downgrade() {
     );
 
     app.set_native_push_enabled("bob", true).unwrap();
-    bob.client
-        .upsert_and_share_push_registration_v2(
-            PushPlatform::Fcm,
-            "bob-pq-v2",
-            &server_hex,
-            Some(&pk),
-            Some(RELAY.to_owned()),
-        )
-        .await
-        .unwrap();
+    bob.share(PushPlatform::Fcm, "bob-pq-v2", &server_hex, Some(&pk))
+        .await;
     alice.deliver(&relay).await;
-    assert_eq!(
-        app.active_group_push_tokens_v2("alice", &group_hex)
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(alice_tokens(&app, &group_hex).len(), 1);
     let from = relay.published_events.lock().unwrap().len();
     alice.client.send(&group, b"pq wake").await.unwrap();
     assert_eq!(
@@ -2085,14 +1894,7 @@ async fn push_v2_reinit_rotates_and_rejects_predecessor_replay() {
     let g1_hex = hex::encode(g1.as_slice());
     let gossip_before = client.test_sent_push_gossip.len();
     client.share_push_registration().await.unwrap();
-    let g1_v2_content = client.test_sent_push_gossip[gossip_before..]
-        .iter()
-        .find_map(|(_, ev)| {
-            let v: serde_json::Value = serde_json::from_str(&ev.content).ok()?;
-            (v["v"] == PUSH_VERSION_V2 && v["tokens"].as_array().is_some_and(|a| !a.is_empty()))
-                .then(|| ev.content.clone())
-        })
-        .expect("G1 v2 share emitted");
+    let g1_v2_content = v2_update(&client, gossip_before).expect("G1 v2 share emitted");
     assert_eq!(
         app.active_group_push_tokens_v2("alice", &g1_hex)
             .unwrap()
@@ -2227,17 +2029,14 @@ async fn push_v2_reinit_rotates_and_rejects_predecessor_replay() {
     assert_eq!(g2_tokens[0].record.leaf_instance_id_hex, g2_inst.to_hex());
 
     // Replaying G1's signed v2 record into G2 fails closed.
-    client.ingest_push_gossip_for_group(
-        &synthetic_received_gossip(
-            &g2,
-            &alice_acc.account_id_hex,
-            1,
-            notifications::MARMOT_APP_EVENT_KIND_PUSH_TOKEN_UPDATE,
-            PUSH_VERSION_V2,
-            g1_v2_content,
-        ),
-        Some(0),
-        None,
+    ingest_update(
+        &mut client,
+        &g2,
+        &alice_acc.account_id_hex,
+        1,
+        PUSH_VERSION_V2,
+        g1_v2_content,
+        0,
     );
     let g2_tokens_after = app.active_group_push_tokens_v2("alice", &g2_hex).unwrap();
     assert_eq!(g2_tokens_after.len(), 1);
@@ -2270,73 +2069,22 @@ async fn push_v2_snapshot_announce_and_repair_round_trip() {
     let server_hex = server.public_key().to_hex();
     let (_sk, pk) = derive_test_xwing_keypair(0xa1);
 
-    let mut alice = PushV2Device::create(&home, &app, "alice", &relay).await;
-    let mut bob = PushV2Device::create(&home, &app, "bob", &relay).await;
-    let mut carol = PushV2Device::create(&home, &app, "carol", &relay).await;
+    let mut alice = PushV2Device::create(&home, &app, "alice").await;
+    let mut bob = PushV2Device::create(&home, &app, "bob").await;
+    let mut carol = PushV2Device::create(&home, &app, "carol").await;
 
-    let group = alice
-        .client
-        .create_group("snapshot announce repair v2", &[&bob.account_id_hex])
-        .await
-        .unwrap()
-        .operation
-        .expect("group");
-    let group_hex = hex::encode(group.as_slice());
-    bob.join(&relay, &group).await;
-    bob.self_update(&group).await;
-    alice.deliver(&relay).await;
+    let (group, group_hex) = alice
+        .create_pair_group(&bob, "snapshot announce repair v2")
+        .await;
+    bob.join_and_update(&relay, &group, &mut alice).await;
 
     // Seed Bob's active v2 token + active v2 tombstone + one inactive v2 record that snapshot MUST omit.
     app.set_native_push_enabled("bob", true).unwrap();
-    bob.client
-        .upsert_and_share_push_registration_v2(
-            PushPlatform::Apns,
-            &"07".repeat(32),
-            &server_hex,
-            Some(&pk),
-            Some(RELAY.to_owned()),
-        )
-        .await
-        .unwrap();
+    bob.share(PushPlatform::Apns, &"07".repeat(32), &server_hex, Some(&pk))
+        .await;
     alice.deliver(&relay).await;
 
-    let other_server = Keys::generate().public_key().to_hex();
-    let fp_str = notifications::push_token_fingerprint(
-        group.as_slice(),
-        &bob.account_id_hex,
-        PushPlatform::Fcm,
-        b"bob-snap-rem",
-    )
-    .unwrap();
-    let ts_now = notifications::unix_now_ms() as u64;
-    let rem_signed = bob
-        .client
-        .runtime
-        .sign_push_record_v2(
-            &group,
-            PushPlatform::Fcm.platform_byte(),
-            hex::decode(&other_server).unwrap().try_into().unwrap(),
-            notifications::fingerprint_bytes(&fp_str).unwrap(),
-            ts_now,
-            PushSignedRecordV2Payload::Removal,
-        )
-        .unwrap();
-    let rem_payload = PushTokenRemovalPayloadV2 {
-        v: PUSH_VERSION_V2.to_owned(),
-        removals: vec![
-            PushTokenRemovalRecordV2 {
-                member_id_hex: bob.account_id_hex.clone(),
-                leaf_index: rem_signed.leaf_index,
-                leaf_instance_id_hex: rem_signed.leaf_instance_id.to_hex(),
-                platform: PushPlatform::Fcm,
-                token_fingerprint: fp_str,
-                server_pubkey_hex: other_server,
-                owner_ts: ts_now,
-                owner_sig: rem_signed.owner_sig,
-            }
-            .to_entry(),
-        ],
-    };
+    let (rem_payload, leaf, ts_now) = bob.signed_removal(&group, b"bob-snap-rem");
     alice.client.ingest_push_gossip_for_group(
         &synthetic_received_gossip(
             &group,
@@ -2346,7 +2094,7 @@ async fn push_v2_snapshot_announce_and_repair_round_trip() {
             PUSH_VERSION_V2,
             serde_json::to_string(&rem_payload).unwrap(),
         ),
-        Some(rem_signed.leaf_index),
+        Some(leaf),
         None,
     );
     // Insert an inactive record for a non-canonical leaf (within rollback horizon) that MUST NOT appear in snapshots.
@@ -2371,12 +2119,7 @@ async fn push_v2_snapshot_announce_and_repair_round_trip() {
     alice
         .client
         .cleanup_stale_push_v2_tokens_best_effort(&group);
-    assert_eq!(
-        app.active_group_push_tokens_v2("alice", &group_hex)
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(alice_tokens(&app, &group_hex).len(), 1);
 
     // Inviting Carol owes Alice a snapshot; sending it emits active v2 448 + 449 and omits inactive rows.
     alice.can_fetch().await;
@@ -2447,7 +2190,7 @@ async fn push_v2_snapshot_announce_and_repair_round_trip() {
     // A newcomer whose adder never sent the snapshot, holding no records and
     // no server KEM key, still asks in v2 at the end of its join window: peers
     // that retired their v1 records can only answer a v2 ask.
-    let mut dave = PushV2Device::create(&home, &app, "dave", &relay).await;
+    let mut dave = PushV2Device::create(&home, &app, "dave").await;
     alice.deliver(&relay).await;
     alice
         .client
@@ -2533,80 +2276,56 @@ async fn push_v2_token_fingerprint_is_group_and_member_salted_across_shares_and_
     let mut cfg = default_cfg();
     cfg.require_push_v2_only = true;
     let app = app_at_with_config(&dir, relay.clone(), cfg);
-    let mut alice = PushV2Device::create(&home, &app, "alice", &relay).await;
-    let mut bob = PushV2Device::create(&home, &app, "bob", &relay).await;
-    let mut carol = PushV2Device::create(&home, &app, "carol", &relay).await;
+    let mut alice = PushV2Device::create(&home, &app, "alice").await;
+    let mut bob = PushV2Device::create(&home, &app, "bob").await;
+    let mut carol = PushV2Device::create(&home, &app, "carol").await;
 
     let server_hex = Keys::generate().public_key().to_hex();
     let (_sk, pk) = derive_test_xwing_keypair(0x52);
 
     // Two distinct groups with Alice, Bob, and Carol.
-    let g1 = alice
-        .client
-        .create_group(
-            "Salted Group 1",
-            &[&bob.account_id_hex, &carol.account_id_hex],
-        )
-        .await
-        .unwrap()
-        .operation
-        .unwrap();
-    let g1_hex = hex::encode(g1.as_slice());
-    bob.join(&relay, &g1).await;
-    carol.join(&relay, &g1).await;
-    bob.self_update(&g1).await;
-    carol.deliver(&relay).await;
-    carol.self_update(&g1).await;
-    bob.deliver(&relay).await;
-    alice.deliver(&relay).await;
+    async fn salted_group(
+        name: &str,
+        alice: &mut PushV2Device,
+        bob: &mut PushV2Device,
+        carol: &mut PushV2Device,
+        relay: &ScriptedPushRelayClient,
+    ) -> (GroupId, String) {
+        let group = alice
+            .client
+            .create_group(name, &[&bob.account_id_hex, &carol.account_id_hex])
+            .await
+            .unwrap()
+            .operation
+            .unwrap();
+        let group_hex = hex::encode(group.as_slice());
+        bob.join(relay, &group).await;
+        carol.join(relay, &group).await;
+        bob.self_update(&group).await;
+        carol.deliver(relay).await;
+        carol.self_update(&group).await;
+        bob.deliver(relay).await;
+        alice.deliver(relay).await;
 
-    let g2 = alice
-        .client
-        .create_group(
-            "Salted Group 2",
-            &[&bob.account_id_hex, &carol.account_id_hex],
-        )
-        .await
-        .unwrap()
-        .operation
-        .unwrap();
-    let g2_hex = hex::encode(g2.as_slice());
-    bob.join(&relay, &g2).await;
-    carol.join(&relay, &g2).await;
-    bob.self_update(&g2).await;
-    carol.deliver(&relay).await;
-    carol.self_update(&g2).await;
-    bob.deliver(&relay).await;
-    alice.deliver(&relay).await;
+        (group, group_hex)
+    }
+    let (g1, g1_hex) =
+        salted_group("Salted Group 1", &mut alice, &mut bob, &mut carol, &relay).await;
+    let (g2, g2_hex) =
+        salted_group("Salted Group 2", &mut alice, &mut bob, &mut carol, &relay).await;
 
     // Both Bob and Carol register the exact same raw FCM token (simulating two
     // accounts on the same physical device).
     let shared_raw_token = "same-physical-device-fcm-token";
     app.set_native_push_enabled("bob", true).unwrap();
     let bob_reg = bob
-        .client
-        .upsert_and_share_push_registration_v2(
-            PushPlatform::Fcm,
-            shared_raw_token,
-            &server_hex,
-            Some(&pk),
-            Some(RELAY.to_owned()),
-        )
+        .share(PushPlatform::Fcm, shared_raw_token, &server_hex, Some(&pk))
         .await
-        .unwrap()
         .registration;
     app.set_native_push_enabled("carol", true).unwrap();
     let carol_reg = carol
-        .client
-        .upsert_and_share_push_registration_v2(
-            PushPlatform::Fcm,
-            shared_raw_token,
-            &server_hex,
-            Some(&pk),
-            Some(RELAY.to_owned()),
-        )
+        .share(PushPlatform::Fcm, shared_raw_token, &server_hex, Some(&pk))
         .await
-        .unwrap()
         .registration;
     alice.deliver(&relay).await;
 

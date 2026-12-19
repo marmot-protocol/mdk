@@ -1,6 +1,62 @@
 //! Source projection must not wait for the rest of a queued publication batch.
 use super::*;
 
+fn progress_app() -> (tempfile::TempDir, Arc<ScriptedPushRelayClient>, MarmotApp) {
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = MarmotApp::with_relay(dir.path(), "wss://progress.example")
+        .with_test_relay_client(relay.clone());
+
+    (dir, relay, app)
+}
+
+async fn committed_progress(client: &mut AppClient) -> SyncSummary {
+    tokio::time::timeout(Duration::from_secs(5), client.next_event())
+        .await
+        .expect("committed progress must reach the public consumer")
+        .unwrap()
+}
+
+fn snapshots<'a>(
+    summary: &'a SyncSummary,
+    message_id: &str,
+) -> Vec<&'a storage_sqlite::TimelineMessageRecord> {
+    summary
+        .projection_updates
+        .iter()
+        .flat_map(|update| &update.timeline_messages)
+        .filter(|row| row.message_id_hex == message_id)
+        .collect()
+}
+
+async fn live_window(
+    app: &MarmotApp,
+    group: &cgka_traits::GroupId,
+) -> (
+    crate::MarmotAppRuntime,
+    crate::RuntimeConversationWindowSubscription,
+) {
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
+    runtime.reconcile_accounts().await.unwrap();
+    runtime.catch_up_accounts().await.unwrap();
+    let mut window = runtime
+        .open_conversation_window("alice", group, Default::default())
+        .await
+        .unwrap();
+    while window.snapshot.presentation.header.epoch.is_none() {
+        window.snapshot = tokio::time::timeout(Duration::from_secs(5), window.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    (runtime, window)
+}
+
 async fn queued_messages(app: &MarmotApp) -> (AppClient, cgka_traits::GroupId, Vec<String>) {
     let mut client = client_on_app_relay_plane(app, "alice").await;
     let group = client
@@ -41,13 +97,7 @@ async fn queued_messages(app: &MarmotApp) -> (AppClient, cgka_traits::GroupId, V
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queued_publication_projects_first_message_before_later_publish_finishes() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://progress.example")
-        .with_test_relay_client(relay.clone());
+    let (_dir, relay, app) = progress_app();
     let (mut client, group, ids) = queued_messages(&app).await;
     let published_before = relay.published_events.lock().unwrap().len();
     let updates = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -155,13 +205,7 @@ fn projection_connection(app: &MarmotApp) -> rusqlite::Connection {
 /// receipts repair both rows after reopen without publishing their bytes again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queued_publication_projection_failure_reopens_without_republishing() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://progress.example")
-        .with_test_relay_client(relay.clone());
+    let (_dir, relay, app) = progress_app();
     let (mut client, group, ids) = queued_messages(&app).await;
     let connection = projection_connection(&app);
     connection
@@ -250,13 +294,7 @@ async fn queued_publication_projection_failure_reopens_without_republishing() {
 /// Cancelling a batch must drop its callback as well as its network wait.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queued_publication_cancel_removes_scoped_observer() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://progress.example")
-        .with_test_relay_client(relay.clone());
+    let (_dir, relay, app) = progress_app();
     let (mut client, group, _) = queued_messages(&app).await;
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counter = calls.clone();
@@ -293,13 +331,7 @@ async fn queued_publication_cancel_removes_scoped_observer() {
 /// absent event or clear a convergence withdrawal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queued_publication_progress_does_not_revive_deleted_or_withdrawn_rows() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app =
-        MarmotApp::with_relay(dir.path(), "wss://progress.example").with_test_relay_client(relay);
+    let (_dir, _relay, app) = progress_app();
     let (mut client, group, ids) = queued_messages(&app).await;
     let connection = projection_connection(&app);
     connection
@@ -341,13 +373,7 @@ async fn queued_publication_progress_does_not_revive_deleted_or_withdrawn_rows()
 /// finalizer's newer guarded revival of the same local row.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queued_publication_mixed_failure_keeps_progress_before_revival() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://progress.example")
-        .with_test_relay_client(relay.clone());
+    let (_dir, relay, app) = progress_app();
     let (mut client, group, ids) = queued_messages(&app).await;
     let group_hex = hex::encode(group.as_slice());
     app.invalidate_timeline_app_event(
@@ -390,10 +416,7 @@ async fn queued_publication_mixed_failure_keeps_progress_before_revival() {
                 .is_err()
         );
     }
-    let summary = tokio::time::timeout(Duration::from_secs(5), client.next_event())
-        .await
-        .expect("committed progress must reach the public consumer")
-        .unwrap();
+    let summary = committed_progress(&mut client).await;
     assert!(client.take_pending_projection_updates().is_empty());
     assert!(
         client
@@ -402,12 +425,7 @@ async fn queued_publication_mixed_failure_keeps_progress_before_revival() {
             .is_empty(),
         "the public consumer transfers the retained output exactly once"
     );
-    let first_snapshots = summary
-        .projection_updates
-        .iter()
-        .flat_map(|update| &update.timeline_messages)
-        .filter(|row| row.message_id_hex == ids[0])
-        .collect::<Vec<_>>();
+    let first_snapshots = snapshots(&summary, &ids[0]);
     assert!(first_snapshots.len() >= 2);
     assert_eq!(
         first_snapshots
@@ -428,13 +446,7 @@ async fn queued_publication_mixed_failure_keeps_progress_before_revival() {
 /// updates for the next public consumer without sending accepted bytes again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queued_publication_cancel_retains_committed_progress_once() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://progress.example")
-        .with_test_relay_client(relay.clone());
+    let (_dir, relay, app) = progress_app();
     let (mut client, group, ids) = queued_messages(&app).await;
     relay.block_next_publish();
     {
@@ -452,16 +464,8 @@ async fn queued_publication_cancel_retains_committed_progress_once() {
         }
     }
     let accepted = relay.published_event_ids().last().unwrap().clone();
-    let summary = tokio::time::timeout(Duration::from_secs(5), client.next_event())
-        .await
-        .expect("committed progress must reach the public consumer")
-        .unwrap();
-    let first = summary
-        .projection_updates
-        .iter()
-        .flat_map(|update| &update.timeline_messages)
-        .filter(|row| row.message_id_hex == ids[0])
-        .collect::<Vec<_>>();
+    let summary = committed_progress(&mut client).await;
+    let first = snapshots(&summary, &ids[0]);
     assert_eq!(first.len(), 1, "cancellation retains the committed prefix");
     let source = first[0].source_message_id_hex.clone();
     assert!(source.is_some());
@@ -506,13 +510,7 @@ async fn queued_publication_cancel_retains_committed_progress_once() {
 /// older source snapshot before that revival in the shared retained summary.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queued_publication_cancel_finalizer_keeps_progress_before_revival() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://progress.example")
-        .with_test_relay_client(relay.clone());
+    let (_dir, relay, app) = progress_app();
     let (mut client, group, ids) = queued_messages(&app).await;
     let group_hex = hex::encode(group.as_slice());
     let pending_route = client
@@ -558,16 +556,8 @@ async fn queued_publication_cancel_finalizer_keeps_progress_before_revival() {
     }
     relay.release_subscribe();
     let attempts = relay.attempted_event_ids();
-    let summary = tokio::time::timeout(Duration::from_secs(5), client.next_event())
-        .await
-        .expect("committed progress must reach the public consumer")
-        .unwrap();
-    let first = summary
-        .projection_updates
-        .iter()
-        .flat_map(|update| &update.timeline_messages)
-        .filter(|row| row.message_id_hex == ids[0])
-        .collect::<Vec<_>>();
+    let summary = committed_progress(&mut client).await;
+    let first = snapshots(&summary, &ids[0]);
     assert_eq!(first.len(), 2);
     assert_eq!(
         first[0].invalidation_status.as_deref(),
@@ -623,20 +613,7 @@ async fn queued_publication_updates_live_window_before_later_publish_finishes() 
         .unwrap()
         .insert(account.account_id_hex.clone());
     let held_schedule = HeldSchedule(account.account_id_hex);
-    let runtime = crate::MarmotAppRuntime::new(app.clone());
-    runtime.reconcile_accounts().await.unwrap();
-    runtime.catch_up_accounts().await.unwrap();
-    let mut window = runtime
-        .open_conversation_window("alice", &group, Default::default())
-        .await
-        .unwrap();
-    while window.snapshot.presentation.header.epoch.is_none() {
-        window.snapshot = tokio::time::timeout(Duration::from_secs(5), window.recv())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-    }
+    let (runtime, mut window) = live_window(&app, &group).await;
     assert!(window.snapshot.presentation.header.capabilities.can_send);
     assert!(
         window
@@ -753,13 +730,7 @@ async fn durable_send_interrupts_due_secondary_retry_and_updates_live_window() {
 }
 
 async fn send_during_secondary_retry(foreground: ForegroundSend) {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://progress.example")
-        .with_test_relay_client(relay.clone());
+    let (_dir, relay, app) = progress_app();
     let mut client = client_on_app_relay_plane(&app, "alice").await;
     let group = client
         .create_group_with_options(
@@ -787,20 +758,7 @@ async fn send_during_secondary_retry(foreground: ForegroundSend) {
         None,
     )
     .unwrap();
-    let runtime = crate::MarmotAppRuntime::new(app.clone());
-    runtime.reconcile_accounts().await.unwrap();
-    runtime.catch_up_accounts().await.unwrap();
-    let mut window = runtime
-        .open_conversation_window("alice", &group, Default::default())
-        .await
-        .unwrap();
-    while window.snapshot.presentation.header.epoch.is_none() {
-        window.snapshot = tokio::time::timeout(Duration::from_secs(5), window.recv())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-    }
+    let (runtime, mut window) = live_window(&app, &group).await;
     // Fail the initial secondary relay attempt so the fanout schedules its
     // normal persisted retry deadline (quorum-met secondary sends now finish
     // in detached background tails instead of being cancelled into a retry).
