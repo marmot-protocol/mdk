@@ -10692,6 +10692,12 @@ impl AccountManager {
             Ok(_) | Err(AccountHomeError::UnknownAccount(_)) => return Ok(false),
             Err(err) => return Err(err.into()),
         };
+        // A record stored under this label that belongs to another key is not
+        // this credential's account. Refuse it before the check opens its
+        // database or writes any state for it.
+        if account.account_id_hex != account_id {
+            return Err(AppError::IdentityKeyMismatch);
+        }
         if self
             .app
             .account_home()
