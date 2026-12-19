@@ -1477,9 +1477,9 @@ async fn run_app_runtime_account_worker(
         convergence_settlement_delay(&app),
         scheduled_convergence_test_delay(&app),
     );
-    let mut scheduled_push_retry = ScheduledPushRegistrationRetry::new();
+    let mut scheduled_push_retry = ScheduledRetry::new(RetryKind::PushRegistration);
     let mut scheduled_runtime_group_subscription_refresh =
-        ScheduledRuntimeGroupSubscriptionRefresh::new();
+        ScheduledRetry::new(RetryKind::RuntimeGroupSubscriptions);
 
     // The local open has settled account authority and seeded the chats.
     // Neither transport activation nor an unrelated chat's MLS load gates
@@ -2444,6 +2444,7 @@ async fn run_app_runtime_account_worker(
             yield_to_convergence,
         );
         let mut run_scheduled = false;
+        let mut run_local_submission = false;
         tokio::select! {
             biased;
             _ = wait_for_runtime_shutdown(&mut lifecycle_shutdown) => {
@@ -2910,11 +2911,12 @@ async fn run_app_runtime_account_worker(
                                     .await;
                                     active_catch_up = outcome.active;
                                     if outcome.local_submission_woke {
-                                        commands.owe_submission_turn(&mut pending);
-                                        if !local_submission_due {
-                                            local_submission_due = true;
-                                            local_submission_retry_at = TokioInstant::now();
-                                        }
+                                        wake_owed_submission(
+                                            &mut commands,
+                                            &mut pending,
+                                            &mut local_submission_due,
+                                            &mut local_submission_retry_at,
+                                        );
                                     }
                                     if let Some(stop) = outcome.worker_stopped {
                                         if stop.is_ok() {
@@ -3002,19 +3004,7 @@ async fn run_app_runtime_account_worker(
                 {
                     continue 'worker;
                 }
-                let retry = crate::client::boxed(|| {
-                    publish_next_local_submission(
-                        &mut client, &app, &shared, &unit, &events,
-                        &account_id_hex, &account_label,
-                    )
-                })
-                .await;
-                commands.took_submission_turn();
-                local_submission_due = retry.is_some();
-                if let Some(delay) = retry {
-                    local_submission_retry_at = TokioInstant::now() + delay;
-                    schedule_pending_convergence_groups(&mut scheduled_convergence, &mut client);
-                }
+                run_local_submission = true;
             }
             _ = scheduled_convergence.timer.as_mut(), if !scheduled_convergence_held_for_test(&account_id_hex) => {
                 client.open_read_state_unit();
@@ -3185,13 +3175,9 @@ async fn run_app_runtime_account_worker(
                 // Durable work can arrive after a direct send ended the relay
                 // wait. Poll again before deciding whether it is owed a turn.
                 if yield_observation.now_or_never().is_some() {
-                    commands.owe_submission_turn(&mut pending);
-                    // Never erase the ordinary drain's contention/completion
-                    // backoff merely because another optional pass yielded.
-                    if !local_submission_due {
-                        local_submission_due = true;
-                        local_submission_retry_at = TokioInstant::now();
-                    }
+                    wake_owed_submission(
+                        &mut commands, &mut pending, &mut local_submission_due, &mut local_submission_retry_at,
+                    );
                 }
 
                 phase.finish(TelemetryOutcome::Success);
@@ -3263,11 +3249,9 @@ async fn run_app_runtime_account_worker(
                 .await;
                 active_catch_up = outcome.active;
                 if outcome.local_submission_woke {
-                    commands.owe_submission_turn(&mut pending);
-                    if !local_submission_due {
-                        local_submission_due = true;
-                        local_submission_retry_at = TokioInstant::now();
-                    }
+                    wake_owed_submission(
+                        &mut commands, &mut pending, &mut local_submission_due, &mut local_submission_retry_at,
+                    );
                 }
                 if let Some(succeeded) = outcome.startup_finished
                     && !client.device_unlinked()
@@ -3864,8 +3848,7 @@ async fn run_app_runtime_account_worker(
                                         reopened.retry_pending_push_registration_shares_best_effort()
                                     })
                                     .await;
-                                    scheduled_push_retry
-                                        .schedule_after_attempt(pending, &command_tx);
+                                    scheduled_push_retry.restart_after_attempt(pending, &command_tx);
                                     publish_client_pending_applied_summary(
                                         &mut reopened,
                                         &events,
@@ -3950,18 +3933,7 @@ async fn run_app_runtime_account_worker(
             _ = tokio::time::sleep_until(local_submission_retry_at),
                 if local_submission_due && !local_submission_service_owed => {
                 client.open_read_state_unit();
-                let retry = crate::client::boxed(|| {
-                    publish_next_local_submission(
-                        &mut client, &app, &shared, &unit, &events,
-                        &account_id_hex, &account_label,
-                    )
-                })
-                .await;
-                local_submission_due = retry.is_some();
-                if let Some(delay) = retry {
-                    local_submission_retry_at = TokioInstant::now() + delay;
-                    schedule_pending_convergence_groups(&mut scheduled_convergence, &mut client);
-                }
+                run_local_submission = true;
             }
             result = presentation_wakeups.changed() => {
                 if result.is_ok() {
@@ -4105,6 +4077,28 @@ async fn run_app_runtime_account_worker(
                     )
                 })
                 .await;
+            }
+        }
+        if run_local_submission {
+            let retry = crate::client::boxed(|| {
+                publish_next_local_submission(
+                    &mut client,
+                    &app,
+                    &shared,
+                    &unit,
+                    &events,
+                    &account_id_hex,
+                    &account_label,
+                )
+            })
+            .await;
+            if local_submission_service_owed {
+                commands.took_submission_turn();
+            }
+            local_submission_due = retry.is_some();
+            if let Some(delay) = retry {
+                local_submission_retry_at = TokioInstant::now() + delay;
+                schedule_pending_convergence_groups(&mut scheduled_convergence, &mut client);
             }
         }
         if run_scheduled {
@@ -6415,8 +6409,7 @@ async fn handle_startup_hydration_command(
             mut respond,
         } => {
             respond.dispatched();
-            let resolved = client.resolve_group_id(&group_id).unwrap_or(group_id);
-            let _ = client.runtime.ensure_group_hydrated(&resolved);
+            let resolved = promote_group_on_demand(client, group_id);
             let _ = reply(respond, client.members(&resolved), client);
         }
         AccountWorkerCommand::GroupCoMembers { mut respond } => {
@@ -6443,33 +6436,22 @@ async fn handle_startup_hydration_command(
             mut respond,
         } => {
             respond.dispatched();
-            if let Some(queued) = queued {
-                (*queued).finish(if respond.is_closed() {
-                    TelemetryOutcome::Cancelled
-                } else {
-                    TelemetryOutcome::Success
-                });
-            }
-            if !respond.is_closed() {
-                client.register_conversation_capture(observer);
-                let capture = client
-                    .runtime_telemetry
-                    .as_ref()
-                    .map(|t| t.observe(RuntimeOp::ConversationCapture));
-                let result = capture_conversation(client, &group_id, *query, &store_epoch);
-                if let Some(capture) = capture {
-                    capture.finish(super::conversation_window::telemetry_outcome(&result));
-                }
-                let _ = reply(respond, result, client);
-            }
+            serve_conversation_capture(
+                client,
+                queued,
+                &group_id,
+                *query,
+                &store_epoch,
+                observer,
+                respond,
+            );
         }
         AccountWorkerCommand::GroupMlsState {
             group_id,
             mut respond,
         } => {
             respond.dispatched();
-            let resolved = client.resolve_group_id(&group_id).unwrap_or(group_id);
-            let _ = client.runtime.ensure_group_hydrated(&resolved);
+            let resolved = promote_group_on_demand(client, group_id);
             let _ = reply(respond, client.group_mls_state(&resolved), client);
         }
         AccountWorkerCommand::GroupRoster {
@@ -6492,8 +6474,7 @@ async fn handle_startup_hydration_command(
             // commands the pipeline defers and behind a forget accepted
             // before it.
             respond.dispatched();
-            let failure = hydrate_named_groups(client, &group_ids);
-            acknowledge_hydration(client, respond, failure);
+            acknowledge_hydration(client, &group_ids, respond);
         }
         // A forget runs at its position, as it does once startup ends, so no
         // command accepted after it, a read's hydration request included,
@@ -6532,8 +6513,7 @@ async fn handle_startup_hydration_command(
             mut respond,
         } => {
             respond.dispatched();
-            let resolved = client.resolve_group_id(&group_id).unwrap_or(group_id);
-            let _ = client.runtime.ensure_group_hydrated(&resolved);
+            let resolved = promote_group_on_demand(client, group_id);
             let _ = reply(respond, client.group_push_debug_info(&resolved), client);
         }
         AccountWorkerCommand::AccountDevicesActivation {
@@ -6541,8 +6521,7 @@ async fn handle_startup_hydration_command(
             mut respond,
         } => {
             respond.dispatched();
-            let resolved = client.resolve_group_id(&group_id).unwrap_or(group_id);
-            let _ = client.runtime.ensure_group_hydrated(&resolved);
+            let resolved = promote_group_on_demand(client, group_id);
             let _ = reply(
                 respond,
                 client.account_devices_activation(&resolved),
@@ -7988,30 +7967,64 @@ fn acknowledge_from_published(
     }
 }
 
-/// Hydrate the named groups in order, as the group reads did before they
-/// answered from A: the first hydration error, if any, is the read's.
-fn hydrate_named_groups(client: &mut AppClient, group_ids: &[GroupId]) -> Option<AppError> {
-    group_ids.iter().find_map(|group_id| {
-        let resolved = match client.resolve_group_id(group_id) {
-            Ok(id) => id,
-            Err(error) => return Some(error),
-        };
-        client
-            .runtime
-            .ensure_group_hydrated(&resolved)
-            .err()
-            .map(AppError::from)
-    })
+fn serve_conversation_capture(
+    client: &mut AppClient,
+    queued: Option<Box<Observation>>,
+    group_id: &GroupId,
+    query: storage_sqlite::ConversationWindowQuery,
+    store_epoch: &[u8],
+    observer: Option<std::sync::Weak<super::SendCapture>>,
+    respond: ReadReply<Result<CapturedConversation, ConversationWindowError>>,
+) {
+    if let Some(queued) = queued {
+        (*queued).finish(if respond.is_closed() {
+            TelemetryOutcome::Cancelled
+        } else {
+            TelemetryOutcome::Success
+        });
+    }
+    if respond.is_closed() {
+        return;
+    }
+    client.register_conversation_capture(observer);
+    let capture = client
+        .runtime_telemetry
+        .as_ref()
+        .map(|t| t.observe(RuntimeOp::ConversationCapture));
+    let result = capture_conversation(client, group_id, query, store_epoch);
+    if let Some(capture) = capture {
+        capture.finish(super::conversation_window::telemetry_outcome(&result));
+    }
+    let _ = reply(respond, result, client);
 }
 
-/// Answer a hydration request at a quiescent point: publish A, then reply
-/// with that version, which shows each named group live, quarantined or
-/// gone (mdk#3273 PR 4).
+/// If startup hydration stopped early, promote the group on demand (mdk#1161).
+/// These commands report the result of the operation even if promotion failed.
+fn promote_group_on_demand(client: &mut AppClient, group_id: GroupId) -> GroupId {
+    let resolved = client.resolve_group_id(&group_id).unwrap_or(group_id);
+    let _ = client.runtime.ensure_group_hydrated(&resolved);
+    resolved
+}
+
+fn resolve_and_hydrate_group(
+    client: &mut AppClient,
+    group_id: &GroupId,
+) -> Result<GroupId, AppError> {
+    let resolved = client.resolve_group_id(group_id)?;
+    client.runtime.ensure_group_hydrated(&resolved)?;
+    Ok(resolved)
+}
+
+/// Hydrate in request order, stopping at the first error. Publish A, then
+/// reply with that version and the error, if any (mdk#3273 PR 4).
 fn acknowledge_hydration(
-    client: &AppClient,
+    client: &mut AppClient,
+    group_ids: &[GroupId],
     respond: ReadReply<Result<crate::client::read_state::HydrationAck, AppError>>,
-    failure: Option<AppError>,
 ) {
+    let failure = group_ids
+        .iter()
+        .find_map(|group_id| resolve_and_hydrate_group(client, group_id).err());
     client.publish_read_state();
     let ack = client
         .published_read_state()
@@ -8691,12 +8704,7 @@ fn account_worker_command_future<'a>(
         }
         AccountWorkerCommand::Members { group_id, respond } => {
             crate::client::boxed(move || async move {
-                // On-demand promotion (mdk#1161): normally a no-op (the startup
-                // pipeline hydrated everything), but if the pipeline aborted on a
-                // storage error the leftover groups must still promote on first
-                // read instead of surfacing GroupHydrationPending forever.
-                let resolved = client.resolve_group_id(&group_id).unwrap_or(group_id);
-                let _ = client.runtime.ensure_group_hydrated(&resolved);
+                let resolved = promote_group_on_demand(client, group_id);
                 let result = client.members(&resolved);
                 let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
                 true
@@ -8731,33 +8739,20 @@ fn account_worker_command_future<'a>(
             observer,
             respond,
         } => crate::client::boxed(move || async move {
-            if let Some(queued) = queued {
-                (*queued).finish(if respond.is_closed() {
-                    TelemetryOutcome::Cancelled
-                } else {
-                    TelemetryOutcome::Success
-                });
-            }
-            if !respond.is_closed() {
-                client.register_conversation_capture(observer);
-                let capture = client
-                    .runtime_telemetry
-                    .as_ref()
-                    .map(|t| t.observe(RuntimeOp::ConversationCapture));
-                let result = capture_conversation(client, &group_id, *query, &store_epoch);
-                if let Some(capture) = capture {
-                    capture.finish(super::conversation_window::telemetry_outcome(&result));
-                }
-                let _ = reply(respond, result, client);
-            }
+            serve_conversation_capture(
+                client,
+                queued,
+                &group_id,
+                *query,
+                &store_epoch,
+                observer,
+                respond,
+            );
             true
         }),
         AccountWorkerCommand::GroupMlsState { group_id, respond } => {
             crate::client::boxed(move || async move {
-                // See the Members arm: on-demand promotion for pipeline-abort
-                // leftovers.
-                let resolved = client.resolve_group_id(&group_id).unwrap_or(group_id);
-                let _ = client.runtime.ensure_group_hydrated(&resolved);
+                let resolved = promote_group_on_demand(client, group_id);
                 let result = client.group_mls_state(&resolved);
                 let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
                 true
@@ -8772,8 +8767,7 @@ fn account_worker_command_future<'a>(
         }
         AccountWorkerCommand::HydrateGroups { group_ids, respond } => {
             crate::client::boxed(move || async move {
-                let failure = hydrate_named_groups(client, &group_ids);
-                acknowledge_hydration(client, respond, failure);
+                acknowledge_hydration(client, &group_ids, respond);
                 true
             })
         }
@@ -8795,8 +8789,7 @@ fn account_worker_command_future<'a>(
         }
         AccountWorkerCommand::AccountDevicesActivation { group_id, respond } => {
             crate::client::boxed(move || async move {
-                let resolved = client.resolve_group_id(&group_id).unwrap_or(group_id);
-                let _ = client.runtime.ensure_group_hydrated(&resolved);
+                let resolved = promote_group_on_demand(client, group_id);
                 let result = client.account_devices_activation(&resolved);
                 let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
                 true
@@ -8909,11 +8902,8 @@ fn account_worker_command_future<'a>(
             component_id,
             respond,
         } => crate::client::boxed(move || async move {
-            let result = (|| {
-                let resolved = client.resolve_group_id(&group_id)?;
-                client.runtime.ensure_group_hydrated(&resolved)?;
-                client.group_app_component(&resolved, component_id)
-            })();
+            let result = resolve_and_hydrate_group(client, &group_id)
+                .and_then(|resolved| client.group_app_component(&resolved, component_id));
             let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
             true
         }),
@@ -9669,10 +9659,7 @@ fn account_worker_command_future<'a>(
         }
         AccountWorkerCommand::GroupChangesNotDelivered { group_id, respond } => {
             crate::client::boxed(move || async move {
-                // The records answer only for a live group. See the Members
-                // arm: on-demand promotion for pipeline-abort leftovers.
-                let resolved = client.resolve_group_id(&group_id).unwrap_or(group_id);
-                let _ = client.runtime.ensure_group_hydrated(&resolved);
+                let resolved = promote_group_on_demand(client, group_id);
                 let _ = respond_diagnosed(
                     shared,
                     storage_permit.as_ref(),
@@ -9685,10 +9672,7 @@ fn account_worker_command_future<'a>(
         }
         AccountWorkerCommand::GroupPendingCommit { group_id, respond } => {
             crate::client::boxed(move || async move {
-                // See the Members arm: on-demand promotion for pipeline-abort
-                // leftovers.
-                let resolved = client.resolve_group_id(&group_id).unwrap_or(group_id);
-                let _ = client.runtime.ensure_group_hydrated(&resolved);
+                let resolved = promote_group_on_demand(client, group_id);
                 let _ = respond_diagnosed(
                     shared,
                     storage_permit.as_ref(),
@@ -9704,8 +9688,7 @@ fn account_worker_command_future<'a>(
             commit_id_hex,
             respond,
         } => crate::client::boxed(move || async move {
-            let resolved = client.resolve_group_id(&group_id).unwrap_or(group_id);
-            let _ = client.runtime.ensure_group_hydrated(&resolved);
+            let resolved = promote_group_on_demand(client, group_id);
             let _ = respond_diagnosed(
                 shared,
                 storage_permit.as_ref(),
@@ -10774,10 +10757,7 @@ fn account_worker_command_future<'a>(
         }),
         AccountWorkerCommand::GroupPushDebugInfo { group_id, respond } => {
             crate::client::boxed(move || async move {
-                // See the Members arm: on-demand promotion for pipeline-abort
-                // leftovers.
-                let resolved = client.resolve_group_id(&group_id).unwrap_or(group_id);
-                let _ = client.runtime.ensure_group_hydrated(&resolved);
+                let resolved = promote_group_on_demand(client, group_id);
                 let result = client.group_push_debug_info(&resolved);
                 let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
                 true
@@ -10819,9 +10799,22 @@ fn group_recovery_after_hydration(
     client: &mut AppClient,
     group_id: &GroupId,
 ) -> Result<crate::GroupRecoveryStatus, AppError> {
-    let resolved = client.resolve_group_id(group_id)?;
-    client.runtime.ensure_group_hydrated(&resolved)?;
+    let resolved = resolve_and_hydrate_group(client, group_id)?;
     client.group_recovery_status(&resolved)
+}
+
+fn wake_owed_submission(
+    commands: &mut WorkerInbox,
+    pending: &mut VecDeque<QueuedCommand>,
+    due: &mut bool,
+    retry_at: &mut TokioInstant,
+) {
+    commands.owe_submission_turn(pending);
+    // A yielding pass must not shorten the ordinary drain's backoff.
+    if !*due {
+        *due = true;
+        *retry_at = TokioInstant::now();
+    }
 }
 
 fn local_submission_pending(
@@ -11033,8 +11026,7 @@ pub(super) fn group_roster_after_hydration(
     client: &mut AppClient,
     group_id: &GroupId,
 ) -> Result<crate::groups::AppGroupRosterSession, AppError> {
-    let resolved = client.resolve_group_id(group_id)?;
-    client.runtime.ensure_group_hydrated(&resolved)?;
+    let resolved = resolve_and_hydrate_group(client, group_id)?;
     client.group_roster_session(&resolved)
 }
 
@@ -11059,9 +11051,7 @@ fn member_ids_page_after_hydration(
     // that gate so callers never receive a partial page.
     let mut resolved_ids = Vec::with_capacity(group_ids.len());
     for group_id in group_ids {
-        let resolved = client.resolve_group_id(group_id)?;
-        let _live = client.runtime.ensure_group_hydrated(&resolved)?;
-        resolved_ids.push(resolved);
+        resolved_ids.push(resolve_and_hydrate_group(client, group_id)?);
     }
     client.member_ids_page(&resolved_ids)
 }
@@ -11112,30 +11102,6 @@ fn account_worker_reconnect_jitter() -> Duration {
     Duration::from_millis(jitter_ms)
 }
 
-fn push_registration_retry_base_delay() -> Duration {
-    if cfg!(test) {
-        Duration::from_millis(25)
-    } else {
-        Duration::from_secs(5)
-    }
-}
-
-fn push_registration_retry_max_delay() -> Duration {
-    if cfg!(test) {
-        Duration::from_millis(1_600)
-    } else {
-        Duration::from_secs(5 * 60)
-    }
-}
-
-fn push_registration_retry_delay(attempt: u32) -> Duration {
-    let shift = attempt.saturating_sub(1).min(6);
-    let multiplier = 1u32 << shift;
-    push_registration_retry_base_delay()
-        .saturating_mul(multiplier)
-        .min(push_registration_retry_max_delay())
-}
-
 /// Arm the push retry for the work a worker turn left: a member add on any
 /// ingest or send path that queued a share or owed a snapshot, a sent message
 /// that owes the periodic announce, a received announce or request to decide
@@ -11147,7 +11113,7 @@ fn push_registration_retry_delay(attempt: u32) -> Duration {
 /// tick.
 fn schedule_push_work_after_turn(
     client: &mut AppClient,
-    scheduled: &mut ScheduledPushRegistrationRetry,
+    scheduled: &mut ScheduledRetry,
     commands: &WorkerCommands,
 ) {
     client.retry_pending_member_add_push_shares();
@@ -11160,121 +11126,46 @@ fn schedule_push_work_after_turn(
     }
 }
 
-/// A bounded backoff timer that exists only while durable push outbox rows
-/// remain. This is not a periodic poll: successful drain disarms it completely.
-struct ScheduledPushRegistrationRetry {
-    timer_task: Option<JoinHandle<()>>,
+#[derive(Clone, Copy)]
+enum RetryKind {
+    PushRegistration,
+    RuntimeGroupSubscriptions,
 }
 
-impl ScheduledPushRegistrationRetry {
-    fn new() -> Self {
-        Self { timer_task: None }
-    }
-
-    fn is_armed(&self) -> bool {
-        self.timer_task
-            .as_ref()
-            .is_some_and(|task| !task.is_finished())
-    }
-
-    fn observe_pending(&mut self, pending: bool, commands: &WorkerCommands) {
-        if !pending {
-            self.disarm();
-        } else if !self.is_armed() {
-            self.arm(commands.clone(), 1);
-        }
-    }
-
-    fn schedule_after_attempt(&mut self, pending: bool, commands: &WorkerCommands) {
-        if !pending {
-            self.disarm();
-            return;
-        }
-        self.arm(commands.clone(), 1);
-    }
-
-    fn arm(&mut self, commands: WorkerCommands, first_attempt: u32) {
-        if let Some(task) = self.timer_task.take() {
-            task.abort();
-        }
-        self.timer_task = Some(tokio::spawn(async move {
-            let mut attempt = first_attempt;
-            loop {
-                sleep(push_registration_retry_delay(attempt)).await;
-                let (respond, response) = oneshot::channel();
-                if commands
-                    .send(AccountWorkerCommand::RetryPushRegistration { respond })
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-                match response.await {
-                    Ok(true) => {
-                        attempt = attempt.saturating_add(1);
-                    }
-                    Ok(false) | Err(_) => return,
+impl RetryKind {
+    fn bounds(self) -> (Duration, Duration) {
+        if cfg!(test) {
+            (Duration::from_millis(25), Duration::from_millis(1_600))
+        } else {
+            match self {
+                Self::PushRegistration => (Duration::from_secs(5), Duration::from_secs(5 * 60)),
+                Self::RuntimeGroupSubscriptions => {
+                    (Duration::from_secs(1), Duration::from_secs(60))
                 }
             }
-        }));
-    }
-
-    fn disarm(&mut self) {
-        if let Some(task) = self.timer_task.take() {
-            task.abort();
         }
     }
 
-    async fn end(&mut self) {
-        if let Some(task) = self.timer_task.take() {
-            task.abort();
-            let _ = task.await;
-        }
+    fn delay(self, attempt: u32) -> Duration {
+        let (base, max) = self.bounds();
+        let shift = attempt.saturating_sub(1).min(6);
+        base.saturating_mul(1 << shift).min(max)
     }
 }
 
-impl Drop for ScheduledPushRegistrationRetry {
-    fn drop(&mut self) {
-        if let Some(task) = self.timer_task.take() {
-            task.abort();
-        }
-    }
-}
-
-fn runtime_group_subscription_retry_base_delay() -> Duration {
-    if cfg!(test) {
-        Duration::from_millis(25)
-    } else {
-        Duration::from_secs(1)
-    }
-}
-
-fn runtime_group_subscription_retry_max_delay() -> Duration {
-    if cfg!(test) {
-        Duration::from_millis(1_600)
-    } else {
-        Duration::from_secs(60)
-    }
-}
-
-fn runtime_group_subscription_retry_delay(attempt: u32) -> Duration {
-    let shift = attempt.saturating_sub(1).min(6);
-    let multiplier = 1u32 << shift;
-    runtime_group_subscription_retry_base_delay()
-        .saturating_mul(multiplier)
-        .min(runtime_group_subscription_retry_max_delay())
-}
-
-/// Bounded retry for an ordinary group-subscription rebuild that follows a
-/// durable live ingest. The task speaks through the worker queue so it never
-/// races the engine-owning [`AppClient`]; successful refresh disarms it.
-struct ScheduledRuntimeGroupSubscriptionRefresh {
+/// Each kind owns its own backoff task. Only the worker touches the client,
+/// and its reply stops the timer once the work drains.
+struct ScheduledRetry {
+    kind: RetryKind,
     timer_task: Option<JoinHandle<()>>,
 }
 
-impl ScheduledRuntimeGroupSubscriptionRefresh {
-    fn new() -> Self {
-        Self { timer_task: None }
+impl ScheduledRetry {
+    fn new(kind: RetryKind) -> Self {
+        Self {
+            kind,
+            timer_task: None,
+        }
     }
 
     fn is_armed(&self) -> bool {
@@ -11284,33 +11175,35 @@ impl ScheduledRuntimeGroupSubscriptionRefresh {
     }
 
     fn observe_pending(&mut self, pending: bool, commands: &WorkerCommands) {
-        if !pending {
-            self.disarm();
-        } else if !self.is_armed() {
-            self.arm(commands.clone());
+        if !pending || !self.is_armed() {
+            self.restart_after_attempt(pending, commands);
         }
     }
 
-    fn arm(&mut self, commands: WorkerCommands) {
-        if let Some(task) = self.timer_task.take() {
-            task.abort();
+    fn restart_after_attempt(&mut self, pending: bool, commands: &WorkerCommands) {
+        self.disarm();
+        if !pending {
+            return;
         }
+        let kind = self.kind;
+        let commands = commands.clone();
         self.timer_task = Some(tokio::spawn(async move {
             let mut attempt = 1u32;
             loop {
-                sleep(runtime_group_subscription_retry_delay(attempt)).await;
+                sleep(kind.delay(attempt)).await;
                 let (respond, response) = oneshot::channel();
-                if commands
-                    .send(AccountWorkerCommand::RetryRuntimeGroupSubscriptions { respond })
-                    .await
-                    .is_err()
-                {
+                let command = match kind {
+                    RetryKind::PushRegistration => {
+                        AccountWorkerCommand::RetryPushRegistration { respond }
+                    }
+                    RetryKind::RuntimeGroupSubscriptions => {
+                        AccountWorkerCommand::RetryRuntimeGroupSubscriptions { respond }
+                    }
+                };
+                if commands.send(command).await.is_err() || !matches!(response.await, Ok(true)) {
                     return;
                 }
-                match response.await {
-                    Ok(true) => attempt = attempt.saturating_add(1),
-                    Ok(false) | Err(_) => return,
-                }
+                attempt = attempt.saturating_add(1);
             }
         }));
     }
@@ -11329,7 +11222,7 @@ impl ScheduledRuntimeGroupSubscriptionRefresh {
     }
 }
 
-impl Drop for ScheduledRuntimeGroupSubscriptionRefresh {
+impl Drop for ScheduledRetry {
     fn drop(&mut self) {
         self.disarm();
     }
@@ -11841,7 +11734,7 @@ struct ReceiveTailContext<'a> {
     account_id_hex: &'a str,
     account_label: &'a str,
     shared: &'a RuntimeSharedServices,
-    scheduled_push_retry: &'a mut ScheduledPushRegistrationRetry,
+    scheduled_push_retry: &'a mut ScheduledRetry,
     command_tx: &'a WorkerCommands,
 }
 
@@ -13453,8 +13346,7 @@ mod tests {
         // The worker's arms, in that order.
         let _ = respond.send(client.forget_group_local(&group).await);
         assert!(forgotten.await.unwrap().unwrap());
-        let failure = hydrate_named_groups(&mut client, &group_ids);
-        acknowledge_hydration(&client, ack_reply, failure);
+        acknowledge_hydration(&mut client, &group_ids, ack_reply);
         let ack = ack.await.unwrap().unwrap();
         assert!(ack.failure.is_none());
         assert!(!ack.state.groups.contains_key(&group));
@@ -15271,17 +15163,13 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn push_registration_retry_is_bounded_and_disarms_when_drained() {
-        assert_eq!(
-            push_registration_retry_delay(1),
-            push_registration_retry_base_delay()
-        );
-        assert_eq!(
-            push_registration_retry_delay(u32::MAX),
-            push_registration_retry_max_delay()
-        );
+        let kind = RetryKind::PushRegistration;
+        let (base, max) = kind.bounds();
+        assert_eq!(kind.delay(1), base);
+        assert_eq!(kind.delay(u32::MAX), max);
 
         let (commands, mut received_commands) = test_worker_channel(2);
-        let mut scheduled = ScheduledPushRegistrationRetry::new();
+        let mut scheduled = ScheduledRetry::new(kind);
         scheduled.observe_pending(true, &commands);
         assert!(scheduled.is_armed());
         let first = received_commands.recv().await.unwrap();
@@ -15297,7 +15185,7 @@ mod tests {
         respond.send(false).unwrap();
         tokio::task::yield_now().await;
 
-        scheduled.schedule_after_attempt(false, &commands);
+        scheduled.restart_after_attempt(false, &commands);
         assert!(!scheduled.is_armed());
     }
 
@@ -15328,7 +15216,7 @@ mod tests {
                 .unwrap()
         );
         let (commands, mut received) = test_worker_channel(2);
-        let mut scheduled = ScheduledPushRegistrationRetry::new();
+        let mut scheduled = ScheduledRetry::new(RetryKind::PushRegistration);
         schedule_push_work_after_turn(&mut client, &mut scheduled, &commands);
         assert!(!scheduled.is_armed());
 
@@ -15394,7 +15282,7 @@ mod tests {
         client.push_announce_timing.catch_up_settle = Duration::ZERO;
         client.advance_push_join_windows().await;
         let (commands, mut received) = test_worker_channel(2);
-        let mut scheduled = ScheduledPushRegistrationRetry::new();
+        let mut scheduled = ScheduledRetry::new(RetryKind::PushRegistration);
         schedule_push_work_after_turn(&mut client, &mut scheduled, &commands);
         assert!(!scheduled.is_armed(), "nothing is owed before a send");
 
@@ -15490,7 +15378,7 @@ mod tests {
         let shared = RuntimeSharedServices::default();
         let (events, _) = broadcast::channel(8);
         let (commands, mut received) = test_worker_channel(2);
-        let mut scheduled = ScheduledPushRegistrationRetry::new();
+        let mut scheduled = ScheduledRetry::new(RetryKind::PushRegistration);
         relay.block_next_publish();
         let responsive = {
             let mut tail = std::pin::pin!(finish_receive_after_recovery(
@@ -15551,17 +15439,13 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn runtime_group_subscription_retry_is_bounded_and_disarms_when_refreshed() {
-        assert_eq!(
-            runtime_group_subscription_retry_delay(1),
-            runtime_group_subscription_retry_base_delay()
-        );
-        assert_eq!(
-            runtime_group_subscription_retry_delay(u32::MAX),
-            runtime_group_subscription_retry_max_delay()
-        );
+        let kind = RetryKind::RuntimeGroupSubscriptions;
+        let (base, max) = kind.bounds();
+        assert_eq!(kind.delay(1), base);
+        assert_eq!(kind.delay(u32::MAX), max);
 
         let (commands, mut received_commands) = test_worker_channel(2);
-        let mut scheduled = ScheduledRuntimeGroupSubscriptionRefresh::new();
+        let mut scheduled = ScheduledRetry::new(kind);
         scheduled.observe_pending(true, &commands);
         assert!(scheduled.is_armed());
 
