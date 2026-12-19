@@ -2,8 +2,8 @@
 name: review-local
 description: >-
   Get two independent, read-only reviews of the current branch's committed
-  local diff from the two default agent seats that are not you (Codex GPT-6.1
-  Sol, Claude Opus 5.5, Antigravity Gemini 4 Neon), before any PR exists, with
+  local diff from the two default agent seats that are not you (Codex GPT-6.3
+  Astra, Claude Opus 5.5, Antigravity Gemini 4 Neon), before any PR exists, with
   Cursor Grok medium-fast as an alternative and free Numes models in OpenCode
   as the fallback when seats are out of usage. Then answer their findings.
   Nothing is posted to GitHub. Use from land-change step 3, or when asked for a
@@ -25,7 +25,7 @@ pinned head on your machine.
 
 | Seat | Model |
 | --- | --- |
-| `codex` | `gpt-6.1-sol`, medium reasoning |
+| `codex` | `gpt-6.3-astra`, medium reasoning |
 | `claude` | `claude-opus-5-5` (not the `opus` alias), `--effort medium` |
 | `antigravity` | `gemini-4-neon`, `--effort medium` (via `agy`) |
 | `cursor` | alternative / first fallback: the newest `grok-*-medium-fast` in `agent --list-models`, resolved at launch (Cursor names the reasoning level in the model id) |
