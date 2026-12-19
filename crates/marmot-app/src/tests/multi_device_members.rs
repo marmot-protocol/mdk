@@ -84,6 +84,50 @@ fn member_view(client: &AppClient, group: &GroupId) -> Vec<(String, u32)> {
     sorted
 }
 
+fn member_fixture(
+    dir: &tempfile::TempDir,
+) -> (
+    AccountHome,
+    String,
+    String,
+    Arc<ScriptedPushRelayClient>,
+    MarmotApp,
+) {
+    let home = AccountHome::open(dir.path());
+    let alice_id = home.create_account("alice").unwrap().account_id_hex;
+    let bob_id = home.create_account("bob").unwrap().account_id_hex;
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = app_at(dir, relay.clone());
+    remember_test_member_inbox(&app, &bob_id, "wss://relay.example");
+    (home, alice_id, bob_id, relay, app)
+}
+
+fn create_chat(
+    client: &mut AppClient,
+    name: &str,
+    members: &[&str],
+) -> impl Future<Output = GroupId> {
+    crate::client::boxed(move || async move {
+        client
+            .create_group(name, members)
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members")
+    })
+}
+
+fn invite_bob(alice: &mut AppClient, group: &GroupId, bob_id: &str) -> impl Future<Output = ()> {
+    crate::client::boxed(move || async move {
+        alice
+            .invite_members(group, &[bob_id])
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members");
+    })
+}
+
 fn sorted(mut rows: Vec<(String, u32)>) -> Vec<(String, u32)> {
     rows.sort();
     rows
@@ -278,21 +322,11 @@ async fn welcome_rumor_key_packages(
 async fn invite_adds_every_device_of_the_account_in_one_commit() {
     let dir = tempfile::tempdir().unwrap();
     let device_dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
-    let home = AccountHome::open(dir.path());
-    let alice_id = home.create_account("alice").unwrap().account_id_hex;
-    let bob_id = home.create_account("bob").unwrap().account_id_hex;
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_at(&dir, relay.clone());
-    remember_test_member_inbox(&app, &bob_id, "wss://relay.example");
+    let (home, alice_id, bob_id, relay, app) = member_fixture(&dir);
     let (mut bobs, bob_apps, key_packages) =
         devices_with_key_packages(&app, &home, "bob", &device_dirs, &relay).await;
     let mut alice = app.client("alice").await.unwrap();
-    let group = alice
-        .create_group("team", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group = create_chat(&mut alice, "team", &[]).await;
 
     let before = relay.published_events.lock().unwrap().len();
     let invited = alice
@@ -349,27 +383,12 @@ async fn invite_adds_every_device_of_the_account_in_one_commit() {
 async fn reinviting_an_account_adds_only_its_device_outside_the_group() {
     let dir = tempfile::tempdir().unwrap();
     let laptop_dir = tempfile::tempdir().unwrap();
-    let home = AccountHome::open(dir.path());
-    let alice_id = home.create_account("alice").unwrap().account_id_hex;
-    let bob_id = home.create_account("bob").unwrap().account_id_hex;
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_at(&dir, relay.clone());
-    remember_test_member_inbox(&app, &bob_id, "wss://relay.example");
+    let (home, alice_id, bob_id, relay, app) = member_fixture(&dir);
     let (mut phones, _apps, _) = devices_with_key_packages(&app, &home, "bob", &[], &relay).await;
     let phone = &mut phones[0];
     let mut alice = app.client("alice").await.unwrap();
-    let group = alice
-        .create_group("team", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    alice
-        .invite_members(&group, &[bob_id.as_str()])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group = create_chat(&mut alice, "team", &[]).await;
+    invite_bob(&mut alice, &group, &bob_id).await;
     let mut phone_cursor = 0;
     deliver_new(phone, &relay, &mut phone_cursor).await;
     phone.sync().await.unwrap();
@@ -404,12 +423,7 @@ async fn reinviting_an_account_adds_only_its_device_outside_the_group() {
     );
 
     let before = relay.published_events.lock().unwrap().len();
-    alice
-        .invite_members(&group, &[bob_id.as_str()])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    invite_bob(&mut alice, &group, &bob_id).await;
     let published = relay.published_events.lock().unwrap()[before..].to_vec();
     assert_eq!(
         published
@@ -447,12 +461,7 @@ async fn direct_chat_created_with_a_two_device_account_adds_both_and_stays_direc
     let dir = tempfile::tempdir().unwrap();
     let bob_dirs = [tempfile::tempdir().unwrap()];
     let alice_dirs = [tempfile::tempdir().unwrap()];
-    let home = AccountHome::open(dir.path());
-    let alice_id = home.create_account("alice").unwrap().account_id_hex;
-    let bob_id = home.create_account("bob").unwrap().account_id_hex;
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_at(&dir, relay.clone());
-    remember_test_member_inbox(&app, &bob_id, "wss://relay.example");
+    let (home, alice_id, bob_id, relay, app) = member_fixture(&dir);
     remember_test_member_inbox(&app, &alice_id, "wss://relay.example");
     let (mut bobs, bob_apps, bob_key_packages) =
         devices_with_key_packages(&app, &home, "bob", &bob_dirs, &relay).await;
@@ -462,12 +471,7 @@ async fn direct_chat_created_with_a_two_device_account_adds_both_and_stays_direc
     let alice = &mut alices[0];
 
     let before = relay.published_events.lock().unwrap().len();
-    let group = alice
-        .create_group("", &[&bob_id])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group = create_chat(alice, "", &[&bob_id]).await;
     let published = relay.published_events.lock().unwrap()[before..].to_vec();
     let mut expected_key_packages = bob_key_packages;
     expected_key_packages.sort();
@@ -517,12 +521,7 @@ async fn direct_chat_created_with_a_two_device_account_adds_both_and_stays_direc
 async fn creating_a_group_with_the_creators_own_account_publishes_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let alice_dirs = [tempfile::tempdir().unwrap()];
-    let home = AccountHome::open(dir.path());
-    let alice_id = home.create_account("alice").unwrap().account_id_hex;
-    let bob_id = home.create_account("bob").unwrap().account_id_hex;
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_at(&dir, relay.clone());
-    remember_test_member_inbox(&app, &bob_id, "wss://relay.example");
+    let (home, alice_id, bob_id, relay, app) = member_fixture(&dir);
     remember_test_member_inbox(&app, &alice_id, "wss://relay.example");
     let _bob = devices_with_key_packages(&app, &home, "bob", &[], &relay).await;
     let (mut alices, _alice_apps, alice_key_packages) =
@@ -553,24 +552,14 @@ async fn creating_a_group_with_the_creators_own_account_publishes_nothing() {
 async fn inviting_the_inviters_own_account_publishes_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let alice_dirs = [tempfile::tempdir().unwrap()];
-    let home = AccountHome::open(dir.path());
-    let alice_id = home.create_account("alice").unwrap().account_id_hex;
-    let bob_id = home.create_account("bob").unwrap().account_id_hex;
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_at(&dir, relay.clone());
-    remember_test_member_inbox(&app, &bob_id, "wss://relay.example");
+    let (home, alice_id, bob_id, relay, app) = member_fixture(&dir);
     remember_test_member_inbox(&app, &alice_id, "wss://relay.example");
     let _bob = devices_with_key_packages(&app, &home, "bob", &[], &relay).await;
     let (mut alices, _alice_apps, alice_key_packages) =
         devices_with_key_packages(&app, &home, "alice", &alice_dirs, &relay).await;
     assert_eq!(alice_key_packages.len(), 2);
     let alice = &mut alices[0];
-    let group = alice
-        .create_group("team", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group = create_chat(alice, "team", &[]).await;
     let alone = vec![(alice_id.clone(), 1)];
 
     let before = relay.published_events.lock().unwrap().len();
@@ -587,12 +576,7 @@ async fn inviting_the_inviters_own_account_publishes_nothing() {
     assert_eq!(relay.published_events.lock().unwrap().len(), before);
     assert_eq!(member_view(alice, &group), alone);
 
-    alice
-        .invite_members(&group, &[bob_id.as_str()])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    invite_bob(alice, &group, &bob_id).await;
     assert_eq!(
         member_view(alice, &group),
         sorted(vec![(alice_id.clone(), 1), (bob_id.clone(), 1)])
@@ -627,12 +611,7 @@ async fn direct_chat_with_a_two_device_account_stays_direct() {
     bob.sync().await.unwrap();
     let mut alice = app.client("alice").await.unwrap();
     let mut bob_cursor = 0;
-    let group = alice
-        .create_group("", &[&bob_id])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group = create_chat(&mut alice, "", &[&bob_id]).await;
     deliver_new(&mut bob, &relay, &mut bob_cursor).await;
     bob.sync().await.unwrap();
     bob.accept_group_invite(&group).unwrap();
@@ -718,12 +697,7 @@ async fn second_device_joins_and_leaves_without_membership_notices() {
     carol.sync().await.unwrap();
     let mut alice = app.client("alice").await.unwrap();
     let (mut alice_cursor, mut bob_cursor, mut carol_cursor) = (0, 0, 0);
-    let group = alice
-        .create_group("team", &[&bob_id, &carol_id])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group = create_chat(&mut alice, "team", &[&bob_id, &carol_id]).await;
     deliver_new(&mut bob, &relay, &mut bob_cursor).await;
     bob.sync().await.unwrap();
     bob.accept_group_invite(&group).unwrap();
@@ -744,12 +718,7 @@ async fn second_device_joins_and_leaves_without_membership_notices() {
     deliver_new(&mut bob_second, &relay, &mut bob_second_cursor).await;
     bob_second.sync().await.unwrap();
     bob_second.accept_group_invite(&group).unwrap();
-    for client in [&mut bob, &mut carol] {
-        let cursor = if client.state.label == "bob" {
-            &mut bob_cursor
-        } else {
-            &mut carol_cursor
-        };
+    for (client, cursor) in [(&mut bob, &mut bob_cursor), (&mut carol, &mut carol_cursor)] {
         deliver_new(client, &relay, cursor).await;
         client.sync().await.unwrap();
     }
@@ -789,12 +758,7 @@ async fn second_device_joins_and_leaves_without_membership_notices() {
     ))
     .await;
     alice.retry_group_convergence(&group).await.unwrap();
-    for client in [&mut bob, &mut carol] {
-        let cursor = if client.state.label == "bob" {
-            &mut bob_cursor
-        } else {
-            &mut carol_cursor
-        };
+    for (client, cursor) in [(&mut bob, &mut bob_cursor), (&mut carol, &mut carol_cursor)] {
         deliver_new(client, &relay, cursor).await;
         client.sync().await.unwrap();
     }

@@ -23,19 +23,96 @@ use cgka_traits::EpochId;
 /// passing wait returns as soon as its state appears.
 const CONVERGENCE_DEADLINE: Duration = Duration::from_secs(90);
 
+fn alice_id(device: &Device) -> String {
+    device
+        .app
+        .account_home()
+        .account("alice")
+        .unwrap()
+        .account_id_hex
+}
+
+fn saved_chat(device: &Device, chat_hex: &str) -> crate::AppGroupRecord {
+    device.app.group("alice", chat_hex).unwrap().unwrap()
+}
+
+fn create_chat(device: &mut Device, name: &str) -> impl Future<Output = GroupId> {
+    boxed(move || async move {
+        device
+            .client
+            .create_group(name, &[])
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members")
+    })
+}
+
+fn retention_chat(device: &mut Device, name: &str) -> impl Future<Output = GroupId> {
+    boxed(move || async move {
+        device
+            .client
+            .create_group_with_options(
+                name,
+                &[],
+                AppCreateGroupOptions {
+                    disappearing_message_secs: 60,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members")
+    })
+}
+
+fn add_linked_devices(device: &mut Device) -> impl Future<Output = usize> {
+    boxed(move || async move {
+        device
+            .client
+            .add_linked_devices_to_chats(&[], &mut Default::default())
+            .await
+    })
+}
+
+fn fill_gaps(device: &mut Device, budget: usize) -> impl Future<Output = ()> {
+    boxed(move || async move {
+        device
+            .client
+            .fill_sibling_chat_gaps(&[], budget, &mut Default::default())
+            .await
+    })
+}
+
+fn in_slot_order(first: Device, second: Device) -> (Device, Device) {
+    if first.slot_hex() < second.slot_hex() {
+        (first, second)
+    } else {
+        (second, first)
+    }
+}
+
+fn advance_pending(client: &mut AppClient) -> impl Future<Output = ()> {
+    boxed(move || async move {
+        for group in client.take_pending_convergence_groups() {
+            client
+                .advance_convergence_with_projection_progress_and_yield(
+                    &group,
+                    None,
+                    std::future::pending(),
+                )
+                .await
+                .unwrap();
+        }
+    })
+}
+
 /// `count` chats `device` makes on its own.
 async fn chats(device: &mut Device, count: usize) -> Vec<GroupId> {
     let mut chats = Vec::with_capacity(count);
     for index in 0..count {
-        chats.push(
-            device
-                .client
-                .create_group(&format!("chat {index}"), &[])
-                .await
-                .unwrap()
-                .operation
-                .expect("eligible fixture members"),
-        );
+        chats.push(create_chat(device, &format!("chat {index}")).await);
     }
     chats
 }
@@ -58,18 +135,13 @@ fn passes<'a>(
     })
 }
 
-/// Lose a real opt-out to a sibling's longer non-user branch. Its retained
-/// intention must wait for D37 recovery or a covered user cancellation.
-fn lose_gap_opt_out<'a>(
-    relay: &'a ScriptedPushRelayClient,
-    editor: &'a mut Device,
-    target: &'a mut Device,
-    group: &'a GroupId,
-) -> impl std::future::Future<Output = ()> + 'a {
-    crate::client::boxed(move || async move {
-        for device in [&mut *editor, &mut *target] {
-            converge_device_group(&mut device.client, relay, &mut device.cursor, group, 8).await;
-        }
+fn fork_opt_out(
+    editor: &mut Device,
+    target: &mut Device,
+    group: &GroupId,
+    platforms: [&str; 2],
+) -> impl Future<Output = (String, [u8; 32])> {
+    boxed(move || async move {
         let slot_hex = target.slot_hex();
         let slot = hex::decode(&slot_hex).unwrap().try_into().unwrap();
         editor
@@ -77,7 +149,7 @@ fn lose_gap_opt_out<'a>(
             .update_linked_device_settings(&slot_hex, Some(false), None, None)
             .await
             .unwrap();
-        for platform in ["held-claim-fork-a", "held-claim-fork-b"] {
+        for platform in platforms {
             let edit = target
                 .client
                 .runtime
@@ -91,6 +163,29 @@ fn lose_gap_opt_out<'a>(
                 marmot_session::DeviceRosterEdit::Committed(_)
             ));
         }
+        (slot_hex, slot)
+    })
+}
+
+/// Lose a real opt-out to a sibling's longer non-user branch. Its retained
+/// intention must wait for D37 recovery or a covered user cancellation.
+fn lose_gap_opt_out<'a>(
+    relay: &'a ScriptedPushRelayClient,
+    editor: &'a mut Device,
+    target: &'a mut Device,
+    group: &'a GroupId,
+) -> impl std::future::Future<Output = ()> + 'a {
+    crate::client::boxed(move || async move {
+        for device in [&mut *editor, &mut *target] {
+            converge_device_group(&mut device.client, relay, &mut device.cursor, group, 8).await;
+        }
+        let (_, slot) = fork_opt_out(
+            editor,
+            target,
+            group,
+            ["held-claim-fork-a", "held-claim-fork-b"],
+        )
+        .await;
         for device in [&mut *editor, &mut *target] {
             converge_device_group(&mut device.client, relay, &mut device.cursor, group, 8).await;
         }
@@ -399,6 +494,44 @@ async fn a_linked_devices_block_holds_a_forwarded_acceptance() {
     forwarded_invitation_case(true).await;
 }
 
+fn bob_inviting_alice(
+    relay: &Arc<ScriptedPushRelayClient>,
+    phone: &Device,
+) -> impl Future<Output = (tempfile::TempDir, AppClient, String, String)> {
+    boxed(move || async move {
+        let alice = alice_id(phone);
+        let dir = tempfile::tempdir().unwrap();
+        let bob_id = AccountHome::open(dir.path())
+            .create_account("bob")
+            .unwrap()
+            .account_id_hex;
+        let app = crate::tests::canonical_membership::app_at(&dir, relay.clone());
+        remember_test_member_inbox(&app, &alice, "wss://relay.example");
+        let bob = app.client("bob").await.unwrap();
+        (dir, bob, alice, bob_id)
+    })
+}
+
+fn accept_from_bob(
+    relay: &Arc<ScriptedPushRelayClient>,
+    phone: &mut Device,
+    name: &str,
+) -> impl Future<Output = (tempfile::TempDir, AppClient, String, GroupId)> {
+    boxed(move || async move {
+        let (dir, mut bob, alice, bob_id) = bob_inviting_alice(relay, phone).await;
+        let chat = bob
+            .create_group(name, &[&alice])
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members");
+        deliver_new(&mut phone.client, relay, &mut phone.cursor).await;
+        phone.client.sync().await.unwrap();
+        phone.client.accept_group_invite(&chat).unwrap();
+        (dir, bob, bob_id, chat)
+    })
+}
+
 /// The laptop pinned another key for the inviter than the one in the chat,
 /// so an acceptance the phone made holds there as an invitation until the
 /// laptop's user confirms the key (mdk#4157).
@@ -406,29 +539,8 @@ async fn a_linked_devices_block_holds_a_forwarded_acceptance() {
 async fn a_linked_devices_pin_conflict_holds_a_forwarded_acceptance() {
     crate::client::boxed(|| async {
         let (relay, [mut phone]) = alice_devices::<1>().await;
-        let alice = phone
-            .app
-            .account_home()
-            .account("alice")
-            .unwrap()
-            .account_id_hex;
-        let bob_dir = tempfile::tempdir().unwrap();
-        let bob_id = AccountHome::open(bob_dir.path())
-            .create_account("bob")
-            .unwrap()
-            .account_id_hex;
-        let bob_app = crate::tests::canonical_membership::app_at(&bob_dir, relay.clone());
-        remember_test_member_inbox(&bob_app, &alice, "wss://relay.example");
-        let mut bob = bob_app.client("bob").await.unwrap();
-        let chat = bob
-            .create_group("pinned elsewhere", &[&alice])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
-        deliver_new(&mut phone.client, &relay, &mut phone.cursor).await;
-        phone.client.sync().await.unwrap();
-        phone.client.accept_group_invite(&chat).unwrap();
+        let (_bob_dir, _bob, bob_id, chat) =
+            accept_from_bob(&relay, &mut phone, "pinned elsewhere").await;
 
         let mut laptop = another_alice_device(&relay, &phone).await;
         laptop
@@ -469,20 +581,7 @@ async fn a_linked_devices_pin_conflict_holds_a_forwarded_acceptance() {
 fn forwarded_invitation_case(laptop_blocks_bob: bool) -> impl std::future::Future<Output = ()> {
     crate::client::boxed(move || async move {
         let (relay, [mut phone]) = alice_devices::<1>().await;
-        let alice = phone
-            .app
-            .account_home()
-            .account("alice")
-            .unwrap()
-            .account_id_hex;
-        let bob_dir = tempfile::tempdir().unwrap();
-        let bob_id = AccountHome::open(bob_dir.path())
-            .create_account("bob")
-            .unwrap()
-            .account_id_hex;
-        let bob_app = crate::tests::canonical_membership::app_at(&bob_dir, relay.clone());
-        remember_test_member_inbox(&bob_app, &alice, "wss://relay.example");
-        let mut bob = bob_app.client("bob").await.unwrap();
+        let (_bob_dir, mut bob, alice, bob_id) = bob_inviting_alice(&relay, &phone).await;
         let mut invite = async |name: &str| {
             bob.create_group(name, &[&alice])
                 .await
@@ -597,28 +696,8 @@ fn forwarded_invitation_case(laptop_blocks_bob: bool) -> impl std::future::Futur
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_recorded_acceptance_holds_every_new_device_until_it_is_sent() {
     let (relay, [mut phone]) = alice_devices::<1>().await;
-    let alice = phone
-        .app
-        .account_home()
-        .account("alice")
-        .unwrap()
-        .account_id_hex;
-    let bob_dir = tempfile::tempdir().unwrap();
-    AccountHome::open(bob_dir.path())
-        .create_account("bob")
-        .unwrap();
-    let bob_app = crate::tests::canonical_membership::app_at(&bob_dir, relay.clone());
-    remember_test_member_inbox(&bob_app, &alice, "wss://relay.example");
-    let mut bob = bob_app.client("bob").await.unwrap();
-    let chat = bob
-        .create_group("accepted, no decision", &[&alice])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    deliver_new(&mut phone.client, &relay, &mut phone.cursor).await;
-    phone.client.sync().await.unwrap();
-    phone.client.accept_group_invite(&chat).unwrap();
+    let (_bob_dir, _bob, _, chat) =
+        accept_from_bob(&relay, &mut phone, "accepted, no decision").await;
     account_database(&phone.app)
         .execute(
             "DELETE FROM invitation_decisions WHERE group_id_hex = ?1",
@@ -633,10 +712,7 @@ async fn a_recorded_acceptance_holds_every_new_device_until_it_is_sent() {
     link(&relay, &mut phone, &mut tablet, "Tablet").await;
     hold_key_packages(&relay, &mut phone, &mut laptop).await;
     hold_key_packages(&relay, &mut phone, &mut tablet).await;
-    phone
-        .client
-        .add_linked_devices_to_chats(&[], &mut Default::default())
-        .await;
+    add_linked_devices(&mut phone).await;
     assert_eq!(
         (taken_from(&phone, &laptop), taken_from(&phone, &tablet)),
         (0, 0)
@@ -663,28 +739,7 @@ async fn a_recorded_acceptance_holds_every_new_device_until_it_is_sent() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_device_linked_soon_after_another_gets_an_accepted_chat_accepted() {
     let (relay, [mut phone]) = alice_devices::<1>().await;
-    let alice = phone
-        .app
-        .account_home()
-        .account("alice")
-        .unwrap()
-        .account_id_hex;
-    let bob_dir = tempfile::tempdir().unwrap();
-    AccountHome::open(bob_dir.path())
-        .create_account("bob")
-        .unwrap();
-    let bob_app = crate::tests::canonical_membership::app_at(&bob_dir, relay.clone());
-    remember_test_member_inbox(&bob_app, &alice, "wss://relay.example");
-    let mut bob = bob_app.client("bob").await.unwrap();
-    let chat = bob
-        .create_group("accepted", &[&alice])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    deliver_new(&mut phone.client, &relay, &mut phone.cursor).await;
-    phone.client.sync().await.unwrap();
-    phone.client.accept_group_invite(&chat).unwrap();
+    let (_bob_dir, _bob, _, chat) = accept_from_bob(&relay, &mut phone, "accepted").await;
     let mut laptop = another_alice_device(&relay, &phone).await;
     let mut tablet = another_alice_device(&relay, &phone).await;
     link(&relay, &mut phone, &mut laptop, "Laptop").await;
@@ -730,28 +785,7 @@ async fn an_owed_decision_holds_its_chats_gap_fill_until_it_goes_out() {
 
 async fn owed_decision_case(gap_fill: bool) {
     let (relay, [mut phone]) = alice_devices::<1>().await;
-    let alice = phone
-        .app
-        .account_home()
-        .account("alice")
-        .unwrap()
-        .account_id_hex;
-    let bob_dir = tempfile::tempdir().unwrap();
-    AccountHome::open(bob_dir.path())
-        .create_account("bob")
-        .unwrap();
-    let bob_app = crate::tests::canonical_membership::app_at(&bob_dir, relay.clone());
-    remember_test_member_inbox(&bob_app, &alice, "wss://relay.example");
-    let mut bob = bob_app.client("bob").await.unwrap();
-    let chat = bob
-        .create_group("accepted", &[&alice])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    deliver_new(&mut phone.client, &relay, &mut phone.cursor).await;
-    phone.client.sync().await.unwrap();
-    phone.client.accept_group_invite(&chat).unwrap();
+    let (_bob_dir, _bob, _, chat) = accept_from_bob(&relay, &mut phone, "accepted").await;
     let mut laptop = another_alice_device(&relay, &phone).await;
     link(&relay, &mut phone, &mut laptop, "Laptop").await;
     hold_key_packages(&relay, &mut phone, &mut laptop).await;
@@ -773,15 +807,9 @@ async fn owed_decision_case(gap_fill: bool) {
         .unwrap();
     let add = async |phone: &mut Device| {
         if gap_fill {
-            phone
-                .client
-                .fill_sibling_chat_gaps(&[], 1, &mut Default::default())
-                .await;
+            fill_gaps(phone, 1).await;
         } else {
-            phone
-                .client
-                .add_linked_devices_to_chats(&[], &mut Default::default())
-                .await;
+            add_linked_devices(phone).await;
         }
     };
     add(&mut phone).await;
@@ -874,17 +902,7 @@ fn invite_account_pending<'a>(
     relays: Option<Vec<String>>,
 ) -> impl std::future::Future<Output = (tempfile::TempDir, AppClient, GroupId)> + 'a {
     crate::client::boxed(move || async move {
-        let alice = phone
-            .app
-            .account_home()
-            .account("alice")
-            .unwrap()
-            .account_id_hex;
-        let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path()).create_account("bob").unwrap();
-        let app = crate::tests::canonical_membership::app_at(&dir, relay.clone());
-        remember_test_member_inbox(&app, &alice, "wss://relay.example");
-        let mut bob = app.client("bob").await.unwrap();
+        let (dir, mut bob, alice, _) = bob_inviting_alice(relay, phone).await;
         let chat = bob
             .create_group_with_options(
                 "account departure",
@@ -1078,12 +1096,7 @@ async fn user_account_leave_case(admin: bool) {
     );
     assert_eq!(choice_before_publish.version, 2);
     await_account_departure(&relay, &mut phone, &mut laptop, &mut bob, &chat).await;
-    let alice = phone
-        .app
-        .account_home()
-        .account("alice")
-        .unwrap()
-        .account_id_hex;
+    let alice = alice_id(&phone);
     assert!(
         !bob.runtime
             .admin_pubkeys(&chat)
@@ -1103,12 +1116,7 @@ async fn user_account_leave_case(admin: bool) {
         for device in [&phone, &laptop] {
             assert!(device.client.runtime.group_record(&chat).unwrap().removed);
             assert_eq!(
-                device
-                    .app
-                    .group("alice", &chat_hex)
-                    .unwrap()
-                    .unwrap()
-                    .self_membership,
+                saved_chat(device, &chat_hex).self_membership,
                 crate::SelfMembership::Left
             );
         }
@@ -1190,17 +1198,7 @@ async fn one_undelivered_commit_ack_admits_an_admin_account_leave() {
     assert!(store.leave_request(&chat).unwrap().is_some());
     // The engine stages the step-down from the leave request on the next
     // drain, with no second acknowledgment.
-    for group in phone.client.take_pending_convergence_groups() {
-        phone
-            .client
-            .advance_convergence_with_projection_progress_and_yield(
-                &group,
-                None,
-                std::future::pending(),
-            )
-            .await
-            .unwrap();
-    }
+    advance_pending(&mut phone.client).await;
     let own = phone.client.runtime.self_id();
     assert!(
         !phone
@@ -1271,12 +1269,7 @@ async fn the_last_admin_account_cannot_leave_from_either_device() {
         );
         assert!(!device.client.runtime.group_record(&chat).unwrap().removed);
         assert_eq!(
-            device
-                .app
-                .group("alice", &chat_hex)
-                .unwrap()
-                .unwrap()
-                .self_membership,
+            saved_chat(device, &chat_hex).self_membership,
             crate::SelfMembership::Member
         );
     }
@@ -1578,7 +1571,7 @@ async fn a_delayed_accept_retires_only_its_disbanded_invitation_work() {
     let native = phone.client.runtime.group_record(&chat).unwrap();
     assert!(native.disbanded.is_some());
     assert!(!native.removed && !native.unrecoverable);
-    let saved = phone.app.group("alice", &chat_hex).unwrap().unwrap();
+    let saved = saved_chat(&phone, &chat_hex);
     assert!(saved.disbanded && saved.pending_confirmation);
     assert_eq!(saved.self_membership, crate::SelfMembership::Member);
     assert!(account.leave_request(&chat).unwrap().is_none());
@@ -1623,7 +1616,7 @@ async fn a_delayed_accept_retires_only_its_disbanded_invitation_work() {
     );
     assert_eq!(storage.unsent_invitation_decisions().unwrap(), unsent);
     assert!(account.leave_request(&chat).unwrap().is_none());
-    let saved = phone.app.group("alice", &chat_hex).unwrap().unwrap();
+    let saved = saved_chat(&phone, &chat_hex);
     assert!(
         saved.disbanded && saved.pending_confirmation,
         "retiring work does not accept or rewrite the terminal projection"
@@ -1648,19 +1641,7 @@ async fn invitation_work_preserves_a_pending_chat_projection() {
 
     let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
     link(&relay, &mut phone, &mut laptop, "Laptop").await;
-    let alice = phone
-        .app
-        .account_home()
-        .account("alice")
-        .unwrap()
-        .account_id_hex;
-    let bob_dir = tempfile::tempdir().unwrap();
-    AccountHome::open(bob_dir.path())
-        .create_account("bob")
-        .unwrap();
-    let bob_app = crate::tests::canonical_membership::app_at(&bob_dir, relay.clone());
-    remember_test_member_inbox(&bob_app, &alice, "wss://relay.example");
-    let mut bob = bob_app.client("bob").await.unwrap();
+    let (_bob_dir, mut bob, alice, _) = bob_inviting_alice(&relay, &phone).await;
     let chat = bob
         .create_group("old invitation profile", &[])
         .await
@@ -1698,13 +1679,7 @@ async fn invitation_work_preserves_a_pending_chat_projection() {
             .any(|work| work.decision.generation == generation && work.decline_owed)
     );
     assert_eq!(
-        phone
-            .app
-            .group("alice", &chat_hex)
-            .unwrap()
-            .unwrap()
-            .profile
-            .name,
+        saved_chat(&phone, &chat_hex).profile.name,
         "old invitation profile"
     );
 
@@ -1760,13 +1735,7 @@ async fn invitation_work_preserves_a_pending_chat_projection() {
         "new native profile"
     );
     assert_eq!(
-        phone
-            .app
-            .group("alice", &chat_hex)
-            .unwrap()
-            .unwrap()
-            .profile
-            .name,
+        saved_chat(&phone, &chat_hex).profile.name,
         "old invitation profile"
     );
     assert!(
@@ -1813,13 +1782,7 @@ async fn invitation_work_preserves_a_pending_chat_projection() {
 
     phone.client.run_due_maintenance().await.unwrap();
     assert_eq!(
-        phone
-            .app
-            .group("alice", &chat_hex)
-            .unwrap()
-            .unwrap()
-            .profile
-            .name,
+        saved_chat(&phone, &chat_hex).profile.name,
         "new native profile"
     );
     assert!(
@@ -1852,14 +1815,7 @@ async fn invitation_work_preserves_a_pending_chat_projection() {
         .unwrap();
     phone.client.drive_invitation_decisions().await;
     assert!(phone.client.state_group_record(&chat).unwrap().archived);
-    assert!(
-        phone
-            .app
-            .group("alice", &chat_hex)
-            .unwrap()
-            .unwrap()
-            .archived
-    );
+    assert!(saved_chat(&phone, &chat_hex).archived);
     assert!(store.leave_request(&chat).unwrap().is_none());
 }
 
@@ -1923,11 +1879,7 @@ async fn a_declined_generation_holds_automatic_adds_until_a_later_accept() {
         })
     }
     let (relay, [first, second, mut laptop]) = alice_devices::<3>().await;
-    let (mut tablet, mut phone) = if first.slot_hex() < second.slot_hex() {
-        (first, second)
-    } else {
-        (second, first)
-    };
+    let (mut tablet, mut phone) = in_slot_order(first, second);
     let group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
     link(&relay, &mut phone, &mut tablet, "Tablet").await;
     boxed(|| hold_key_packages(&relay, &mut phone, &mut laptop)).await;
@@ -1952,12 +1904,7 @@ async fn a_declined_generation_holds_automatic_adds_until_a_later_accept() {
         .create_account("bob")
         .unwrap();
     let bob_app = crate::tests::canonical_membership::app_at(&bob_dir, relay.clone());
-    let alice = phone
-        .app
-        .account_home()
-        .account("alice")
-        .unwrap()
-        .account_id_hex;
+    let alice = alice_id(&phone);
     remember_test_member_inbox(&bob_app, &alice, "wss://relay.example");
     let mut bob = boxed(|| bob_app.client("bob")).await.unwrap();
     let mut invitations = Vec::new();
@@ -2307,11 +2254,7 @@ async fn a_declined_generation_holds_automatic_adds_until_a_later_accept() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sibling_fills_missing_chats_while_the_approver_is_offline() {
     let (relay, [first, second, mut tablet]) = alice_devices::<3>().await;
-    let (mut laptop, mut phone) = if first.slot_hex() < second.slot_hex() {
-        (first, second)
-    } else {
-        (second, first)
-    };
+    let (mut laptop, mut phone) = in_slot_order(first, second);
     let chats = chats(&mut phone, 2).await;
     let group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
     passes(&relay, &mut [&mut phone, &mut laptop], 4).await;
@@ -2322,10 +2265,7 @@ async fn a_sibling_fills_missing_chats_while_the_approver_is_offline() {
     // can then do every Add and the tablet still recognizes completion.
     passes(&relay, &mut [&mut phone], 1).await;
     hold_key_packages(&relay, &mut laptop, &mut tablet).await;
-    laptop
-        .client
-        .add_linked_devices_to_chats(&[], &mut Default::default())
-        .await;
+    add_linked_devices(&mut laptop).await;
     assert!(held_from(&laptop, &tablet) > 0);
     assert_eq!(taken_from(&laptop, &tablet), 0);
     assert!(!chats.iter().any(|chat| joined(&tablet, chat)));
@@ -2333,10 +2273,7 @@ async fn a_sibling_fills_missing_chats_while_the_approver_is_offline() {
     // The phone approved the link just now, so it is active: the laptop
     // neither claims nor spends stock for the tablet.
     let before = relay.published_event_ids().len();
-    laptop
-        .client
-        .fill_sibling_chat_gaps(&[], LINK_CHAT_ADDS_PER_PASS, &mut Default::default())
-        .await;
+    fill_gaps(&mut laptop, LINK_CHAT_ADDS_PER_PASS).await;
     assert_eq!(relay.published_event_ids().len(), before);
     assert_eq!(taken_from(&laptop, &tablet), 0);
 
@@ -2354,16 +2291,7 @@ async fn a_sibling_fills_missing_chats_while_the_approver_is_offline() {
         while !chats.iter().all(|chat| joined(&tablet, chat)) {
             passes(&relay, &mut [&mut laptop, &mut tablet], 1).await;
             for client in [&mut laptop.client, &mut tablet.client] {
-                for group in client.take_pending_convergence_groups() {
-                    client
-                        .advance_convergence_with_projection_progress_and_yield(
-                            &group,
-                            None,
-                            std::future::pending(),
-                        )
-                        .await
-                        .unwrap();
-                }
+                advance_pending(client).await;
             }
             tokio::task::yield_now().await;
         }
@@ -2409,11 +2337,7 @@ async fn a_sibling_fills_missing_chats_while_the_approver_is_offline() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_returning_approver_leaves_a_claimed_chat_to_a_higher_sibling() {
     let (relay, [first, second, mut tablet]) = alice_devices::<3>().await;
-    let (mut phone, mut laptop) = if first.slot_hex() < second.slot_hex() {
-        (first, second)
-    } else {
-        (second, first)
-    };
+    let (mut phone, mut laptop) = in_slot_order(first, second);
     let chats = chats(&mut phone, 2).await;
     let group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
     passes(&relay, &mut [&mut phone, &mut laptop], 4).await;
@@ -2482,16 +2406,7 @@ async fn a_sibling_fills_a_chat_its_active_approver_is_not_in() {
         while !joined(&tablet, &chat) {
             passes(&relay, &mut [&mut laptop, &mut tablet], 1).await;
             for client in [&mut laptop.client, &mut tablet.client] {
-                for group in client.take_pending_convergence_groups() {
-                    client
-                        .advance_convergence_with_projection_progress_and_yield(
-                            &group,
-                            None,
-                            std::future::pending(),
-                        )
-                        .await
-                        .unwrap();
-                }
+                advance_pending(client).await;
             }
             tokio::task::yield_now().await;
         }
@@ -2508,11 +2423,7 @@ async fn a_sibling_fills_a_chat_its_active_approver_is_not_in() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lower_sibling_claim_holds_only_its_chat() {
     let (relay, [first, second, mut target]) = alice_devices::<3>().await;
-    let (mut low, mut high) = if first.slot_hex() < second.slot_hex() {
-        (first, second)
-    } else {
-        (second, first)
-    };
+    let (mut low, mut high) = in_slot_order(first, second);
     let chats = crate::client::boxed(|| chats(&mut low, 2)).await;
     let group = link(&relay, &mut low, &mut high, "Other device").await;
     passes(&relay, &mut [&mut low, &mut high], 4).await;
@@ -2599,16 +2510,7 @@ async fn a_lower_sibling_claim_holds_only_its_chat() {
             while !joined(&target, &chats[1]) {
                 passes(&relay, &mut [&mut high, &mut target], 1).await;
                 for client in [&mut high.client, &mut target.client] {
-                    for group in client.take_pending_convergence_groups() {
-                        client
-                            .advance_convergence_with_projection_progress_and_yield(
-                                &group,
-                                None,
-                                std::future::pending(),
-                            )
-                            .await
-                            .unwrap();
-                    }
+                    advance_pending(client).await;
                 }
                 tokio::task::yield_now().await;
             }
@@ -2664,12 +2566,7 @@ async fn a_lower_sibling_claim_holds_only_its_chat() {
     let before = relay.published_event_ids().len();
     let stock = held_from(&low, &target);
     assert!(stock > 0);
-    crate::client::boxed(|| async {
-        low.client
-            .fill_sibling_chat_gaps(&[], 1, &mut Default::default())
-            .await
-    })
-    .await;
+    fill_gaps(&mut low, 1).await;
     assert_eq!(relay.published_events.lock().unwrap().len(), before);
     assert_eq!(held_from(&low, &target), stock);
 
@@ -2680,22 +2577,11 @@ async fn a_lower_sibling_claim_holds_only_its_chat() {
                 // Run the actual gap/Welcome paths without the separate removal
                 // driver: the assertion must hold while the claimant is Leaving,
                 // before its ordinary removal could also invalidate the claim.
-                high.client
-                    .fill_sibling_chat_gaps(&[], LINK_CHAT_ADDS_PER_PASS, &mut Default::default())
-                    .await;
+                fill_gaps(&mut high, LINK_CHAT_ADDS_PER_PASS).await;
                 deliver_new(&mut target.client, &relay, &mut target.cursor).await;
                 target.client.join_stashed_sibling_welcomes().await;
                 for client in [&mut high.client, &mut target.client] {
-                    for group in client.take_pending_convergence_groups() {
-                        client
-                            .advance_convergence_with_projection_progress_and_yield(
-                                &group,
-                                None,
-                                std::future::pending(),
-                            )
-                            .await
-                            .unwrap();
-                    }
+                    advance_pending(client).await;
                 }
                 tokio::task::yield_now().await;
             }
@@ -2753,10 +2639,7 @@ async fn a_terminal_gap_add_waits_for_its_existing_claim_before_retrying() {
     assert_eq!(leaves_of(&phone, &laptop, &chats[1], &group), 1);
     assert_eq!(taken_from(&phone, &laptop), 2);
     let published = relay.published_event_ids();
-    phone
-        .client
-        .fill_sibling_chat_gaps(&[], 2, &mut Default::default())
-        .await;
+    fill_gaps(&mut phone, 2).await;
     assert_eq!(
         relay.published_event_ids(),
         published,
@@ -2778,10 +2661,7 @@ async fn a_terminal_gap_add_waits_for_its_existing_claim_before_retrying() {
     );
     release_and_cancel_gap_opt_out(&relay, &mut phone, &laptop, &group, staged).await;
     let published = relay.published_event_ids();
-    phone
-        .client
-        .fill_sibling_chat_gaps(&[], 2, &mut Default::default())
-        .await;
+    fill_gaps(&mut phone, 2).await;
     assert_eq!(
         relay.published_event_ids().len(),
         published.len(),
@@ -2802,11 +2682,7 @@ async fn a_terminal_gap_add_waits_for_its_existing_claim_before_retrying() {
 async fn unreadable_target_state_does_not_starve_another_sibling_in_the_same_chat() {
     for (corrupt_settings, direct) in [(false, false), (true, false), (true, true)] {
         let (relay, [mut phone, first, second]) = alice_devices::<3>().await;
-        let (mut first, mut second) = if first.slot_hex() < second.slot_hex() {
-            (first, second)
-        } else {
-            (second, first)
-        };
+        let (mut first, mut second) = in_slot_order(first, second);
         let chat = chats(&mut phone, 1).await.remove(0);
         let group = link(&relay, &mut phone, &mut first, "First").await;
         hold_key_packages(&relay, &mut phone, &mut first).await;
@@ -2860,15 +2736,9 @@ async fn unreadable_target_state_does_not_starve_another_sibling_in_the_same_cha
                 vec![first.slot_hex().as_str(), second.slot_hex().as_str()],
                 "the unreadable device precedes the healthy device in the direct pass"
             );
-            phone
-                .client
-                .add_linked_devices_to_chats(&[], &mut Default::default())
-                .await;
+            add_linked_devices(&mut phone).await;
         } else {
-            phone
-                .client
-                .fill_sibling_chat_gaps(&[], 2, &mut Default::default())
-                .await;
+            fill_gaps(&mut phone, 2).await;
         }
         assert_eq!(taken_from(&phone, &first), 0);
         assert_eq!(
@@ -2890,11 +2760,7 @@ async fn unreadable_history_target_does_not_starve_another_sibling() {
 
     for blossom in [false, true] {
         let (relay, [mut phone, first, second]) = alice_devices::<3>().await;
-        let (mut first, mut second) = if first.slot_hex() < second.slot_hex() {
-            (first, second)
-        } else {
-            (second, first)
-        };
+        let (mut first, mut second) = in_slot_order(first, second);
         if blossom {
             // Only this real HTTP fixture needs the existing dev dial opt-in;
             // reopen so both transports are built with that configuration.
@@ -2928,13 +2794,7 @@ async fn unreadable_history_target_does_not_starve_another_sibling() {
         crate::client::boxed(|| hold_key_packages(&relay, &mut phone, &mut first)).await;
         link(&relay, &mut phone, &mut second, "Second").await;
         crate::client::boxed(|| hold_key_packages(&relay, &mut phone, &mut second)).await;
-        crate::client::boxed(|| async {
-            phone
-                .client
-                .fill_sibling_chat_gaps(&[], 2, &mut Default::default())
-                .await
-        })
-        .await;
+        fill_gaps(&mut phone, 2).await;
         for receiver in [&first, &second] {
             assert_eq!(leaves_of(&phone, receiver, &chat, &group), 1);
         }
@@ -3055,11 +2915,7 @@ async fn unreadable_history_target_does_not_starve_another_sibling() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pending_gap_add_does_not_claim_the_next_sibling() {
     let (relay, [mut phone, first, second]) = alice_devices::<3>().await;
-    let (mut first, mut second) = if first.slot_hex() < second.slot_hex() {
-        (first, second)
-    } else {
-        (second, first)
-    };
+    let (mut first, mut second) = in_slot_order(first, second);
     let chat = chats(&mut phone, 1).await.remove(0);
     let group = link(&relay, &mut phone, &mut first, "First").await;
     hold_key_packages(&relay, &mut phone, &mut first).await;
@@ -3116,19 +2972,13 @@ async fn recovering_a_quarantined_chat_wakes_gap_filling() {
     let mut phone = reopen(phone).await;
     assert_eq!(phone.client.quarantined_groups().len(), 1);
     assert_eq!(taken_from(&phone, &laptop), 0);
-    phone
-        .client
-        .add_linked_devices_to_chats(&[], &mut Default::default())
-        .await;
+    add_linked_devices(&mut phone).await;
     let progress = laptop.step(&relay).await.chat_progress;
     assert_eq!(progress.len(), 1);
     assert_eq!((progress[0].total, progress[0].remaining), (0, 0));
 
     let pin = phone.client.runtime.epoch_pin(&group).unwrap();
-    phone
-        .client
-        .fill_sibling_chat_gaps(&[], 1, &mut Default::default())
-        .await;
+    fill_gaps(&mut phone, 1).await;
     assert_eq!(taken_from(&phone, &laptop), 0);
 
     storage.put_group(&original).unwrap();
@@ -3136,16 +2986,10 @@ async fn recovering_a_quarantined_chat_wakes_gap_filling() {
     phone.client.drain_pending_session_events().await.unwrap();
     assert_eq!(phone.client.runtime.epoch_pin(&group).unwrap(), pin);
     assert_eq!(leaves_of(&phone, &laptop, &chat, &group), 0);
-    phone
-        .client
-        .fill_sibling_chat_gaps(&[], 1, &mut Default::default())
-        .await;
+    fill_gaps(&mut phone, 1).await;
     assert_eq!(taken_from(&phone, &laptop), 1);
     assert_eq!(leaves_of(&phone, &laptop, &chat, &group), 1);
-    phone
-        .client
-        .add_linked_devices_to_chats(&[], &mut Default::default())
-        .await;
+    add_linked_devices(&mut phone).await;
     passes(&relay, &mut [&mut laptop], 2).await;
     let progress = laptop.op(DeviceLinkOp::Read).await.chat_progress;
     assert_eq!(progress.len(), 1);
@@ -3178,13 +3022,7 @@ async fn a_new_device_without_add_to_all_my_chats_is_added_to_none() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_device_being_removed_is_added_to_no_chat() {
     let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
-    let chat = phone
-        .client
-        .create_group("chat", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let chat = create_chat(&mut phone, "chat").await;
     let group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
     hold_key_packages(&relay, &mut phone, &mut laptop).await;
     phone
@@ -3199,18 +3037,9 @@ async fn a_device_being_removed_is_added_to_no_chat() {
         )
         .unwrap();
 
-    let founded = phone
-        .client
-        .create_group("new while removing", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let founded = create_chat(&mut phone, "new while removing").await;
     assert_eq!(leaves_of(&phone, &laptop, &founded, &group), 0);
-    phone
-        .client
-        .add_linked_devices_to_chats(&[], &mut Default::default())
-        .await;
+    add_linked_devices(&mut phone).await;
     assert_eq!(taken_from(&phone, &laptop), 0);
     assert_eq!(leaves_of(&phone, &laptop, &chat, &group), 0);
 }
@@ -3223,30 +3052,15 @@ async fn a_device_being_removed_is_added_to_no_chat() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_device_a_dropped_removal_held_as_removed_is_added_to_no_chat() {
     let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
-    let chat = phone
-        .client
-        .create_group("chat", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let chat = create_chat(&mut phone, "chat").await;
     let group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
     hold_key_packages(&relay, &mut phone, &mut laptop).await;
     drop_a_removal_decided_elsewhere(&relay, &mut phone, &mut laptop, &group, false).await;
     let mut phone = reopen(phone).await;
 
-    let founded = phone
-        .client
-        .create_group("new after dropped removal", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let founded = create_chat(&mut phone, "new after dropped removal").await;
     assert_eq!(leaves_of(&phone, &laptop, &founded, &group), 0);
-    phone
-        .client
-        .add_linked_devices_to_chats(&[], &mut Default::default())
-        .await;
+    add_linked_devices(&mut phone).await;
     assert_eq!(taken_from(&phone, &laptop), 0);
     assert_eq!(leaves_of(&phone, &laptop, &chat, &group), 0);
 }
@@ -3258,13 +3072,7 @@ async fn a_device_a_dropped_removal_held_as_removed_is_added_to_no_chat() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_device_that_answers_after_its_removal_is_dropped_is_added_to_no_chat() {
     let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
-    let chat = phone
-        .client
-        .create_group("chat", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let chat = create_chat(&mut phone, "chat").await;
     let group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
     // The laptop takes the account seed before the removal forks the device
     // group: a seed sent on the dropped branch repeats only an hour later.
@@ -3274,10 +3082,7 @@ async fn a_device_that_answers_after_its_removal_is_dropped_is_added_to_no_chat(
     assert_eq!(held_from(&phone, &laptop), 0);
     hold_key_packages(&relay, &mut phone, &mut laptop).await;
 
-    phone
-        .client
-        .add_linked_devices_to_chats(&[], &mut Default::default())
-        .await;
+    add_linked_devices(&mut phone).await;
     assert_eq!(taken_from(&phone, &laptop), 0);
     assert_eq!(leaves_of(&phone, &laptop, &chat, &group), 0);
 }
@@ -3292,13 +3097,7 @@ async fn a_link_whose_first_commit_a_branch_drops_is_added_to_no_chat() {
     let (relay, [mut phone, mut laptop, mut tablet]) = alice_devices::<3>().await;
     let group = link(&relay, &mut phone, &mut tablet, "Tablet").await;
     passes(&relay, &mut [&mut phone, &mut tablet], 2).await;
-    let chat = phone
-        .client
-        .create_group("chat", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let chat = create_chat(&mut phone, "chat").await;
     let slot_hex = choose_link(&relay, &mut phone, &mut laptop).await;
     laptop.op(DeviceLinkOp::ConfirmMatch).await;
     laptop.step(&relay).await; // phone's confirm in, laptop's out
@@ -3350,10 +3149,7 @@ async fn a_link_whose_first_commit_a_branch_drops_is_added_to_no_chat() {
     );
 
     let before = taken_from(&phone, &laptop);
-    phone
-        .client
-        .add_linked_devices_to_chats(&[], &mut Default::default())
-        .await;
+    add_linked_devices(&mut phone).await;
     assert_eq!(taken_from(&phone, &laptop), before);
     assert_eq!(leaves_of(&phone, &laptop, &chat, &group), 0);
 }
@@ -3366,13 +3162,7 @@ async fn a_link_whose_first_commit_a_branch_drops_is_added_to_no_chat() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn chats_closed_to_linked_devices_are_listed_and_take_no_key_package() {
     let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
-    let open = phone
-        .client
-        .create_group("open", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let open = create_chat(&mut phone, "open").await;
     // One relay named twice, spelled two ways.
     let closed = phone
         .client
@@ -3481,12 +3271,7 @@ async fn a_classical_chat_that_already_holds_the_new_device_gets_no_add() {
 
 async fn already_holds_case(classical_inviter: bool) {
     let (relay, [mut phone, mut laptop]) = alice_devices_sharing_key::<2>().await;
-    let alice_id = phone
-        .app
-        .account_home()
-        .account("alice")
-        .unwrap()
-        .account_id_hex;
+    let alice_id = alice_id(&phone);
     let bob_dir = tempfile::tempdir().unwrap();
     AccountHome::open(bob_dir.path())
         .create_account("bob")
@@ -3513,13 +3298,7 @@ async fn already_holds_case(classical_inviter: bool) {
     for device in [&mut phone, &mut laptop] {
         device.client.accept_group_invite(&invited).unwrap();
     }
-    let alone = phone
-        .client
-        .create_group("alone", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let alone = create_chat(&mut phone, "alone").await;
     let group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
     assert_eq!(leaves_of(&phone, &laptop, &invited, &group), 1);
     passes(&relay, &mut [&mut phone, &mut laptop], 4).await;
@@ -3558,13 +3337,7 @@ async fn gap_filling_covers_a_link_older_than_the_approvers_burst() {
         )
         .unwrap();
     hold_key_packages(&relay, &mut phone, &mut laptop).await;
-    assert_eq!(
-        phone
-            .client
-            .add_linked_devices_to_chats(&[], &mut Default::default())
-            .await,
-        0
-    );
+    assert_eq!(add_linked_devices(&mut phone).await, 0);
     assert!(held_from(&phone, &laptop) > 0);
     assert_eq!(taken_from(&phone, &laptop), 0);
     assert!(!joined(&laptop, &chats[0]));
@@ -3587,27 +3360,8 @@ async fn automatic_adds_wait_for_a_lost_local_old_chat_toggle() {
         for device in [&mut phone, &mut laptop] {
             converge_device_group(&mut device.client, &relay, &mut device.cursor, &group, 8).await;
         }
-        let slot_hex = laptop.slot_hex();
-        let slot: [u8; 32] = hex::decode(&slot_hex).unwrap().try_into().unwrap();
-        phone
-            .client
-            .update_linked_device_settings(&slot_hex, Some(false), None, None)
-            .await
-            .unwrap();
-        for platform in ["fork-a", "fork-b"] {
-            let edit = laptop
-                .client
-                .runtime
-                .edit_device_roster_entry(&group, &slot, &[], |entry| {
-                    entry.platform = platform.to_owned();
-                })
-                .await
-                .unwrap();
-            assert!(matches!(
-                edit,
-                marmot_session::DeviceRosterEdit::Committed(_)
-            ));
-        }
+        let (slot_hex, slot) =
+            fork_opt_out(&mut phone, &mut laptop, &group, ["fork-a", "fork-b"]).await;
         for device in [&mut phone, &mut laptop] {
             converge_device_group(&mut device.client, &relay, &mut device.cursor, &group, 8).await;
         }
@@ -3618,17 +3372,8 @@ async fn automatic_adds_wait_for_a_lost_local_old_chat_toggle() {
             "the opt-out lost to the longer non-user branch"
         );
         assert!(held_from(&phone, &laptop) > 0);
-        assert_eq!(
-            phone
-                .client
-                .add_linked_devices_to_chats(&[], &mut Default::default())
-                .await,
-            0
-        );
-        phone
-            .client
-            .fill_sibling_chat_gaps(&[], 1, &mut Default::default())
-            .await;
+        assert_eq!(add_linked_devices(&mut phone).await, 0);
+        fill_gaps(&mut phone, 1).await;
         assert_eq!(
             taken_from(&phone, &laptop),
             0,
@@ -3657,25 +3402,10 @@ async fn automatic_adds_wait_for_a_lost_local_old_chat_toggle() {
                     [i64::try_from(LINK_CHAT_ADD_SECS).unwrap()],
                 )
                 .unwrap();
-            assert_eq!(
-                phone
-                    .client
-                    .add_linked_devices_to_chats(&[], &mut Default::default())
-                    .await,
-                0
-            );
-            phone
-                .client
-                .fill_sibling_chat_gaps(&[], 1, &mut Default::default())
-                .await;
+            assert_eq!(add_linked_devices(&mut phone).await, 0);
+            fill_gaps(&mut phone, 1).await;
         } else {
-            assert_eq!(
-                phone
-                    .client
-                    .add_linked_devices_to_chats(&[], &mut Default::default())
-                    .await,
-                1
-            );
+            assert_eq!(add_linked_devices(&mut phone).await, 1);
         }
         assert_eq!(taken_from(&phone, &laptop), 1);
         assert_eq!(leaves_of(&phone, &laptop, &chat, &group), 1);
@@ -3698,27 +3428,8 @@ async fn cancelling_a_lost_toggle_wakes_gap_targets_without_a_roster_change() {
     for device in [&mut phone, &mut laptop, &mut tablet] {
         converge_device_group(&mut device.client, &relay, &mut device.cursor, &group, 8).await;
     }
-    let slot_hex = laptop.slot_hex();
-    let slot: [u8; 32] = hex::decode(&slot_hex).unwrap().try_into().unwrap();
-    phone
-        .client
-        .update_linked_device_settings(&slot_hex, Some(false), None, None)
-        .await
-        .unwrap();
-    for platform in ["fork-a", "fork-b"] {
-        let edit = laptop
-            .client
-            .runtime
-            .edit_device_roster_entry(&group, &slot, &[], |entry| {
-                entry.platform = platform.to_owned();
-            })
-            .await
-            .unwrap();
-        assert!(matches!(
-            edit,
-            marmot_session::DeviceRosterEdit::Committed(_)
-        ));
-    }
+    let (slot_hex, slot) =
+        fork_opt_out(&mut phone, &mut laptop, &group, ["fork-a", "fork-b"]).await;
     for device in [&mut phone, &mut laptop, &mut tablet] {
         converge_device_group(&mut device.client, &relay, &mut device.cursor, &group, 8).await;
     }
@@ -3730,15 +3441,9 @@ async fn cancelling_a_lost_toggle_wakes_gap_targets_without_a_roster_change() {
     assert!(held_from(&phone, &laptop) > 0);
     let pin = phone.client.runtime.epoch_pin(&group).unwrap();
     let tablet_taken = taken_from(&phone, &tablet);
-    phone
-        .client
-        .fill_sibling_chat_gaps(&[], 1, &mut Default::default())
-        .await;
+    fill_gaps(&mut phone, 1).await;
     let published = relay.published_event_ids();
-    phone
-        .client
-        .fill_sibling_chat_gaps(&[], 1, &mut Default::default())
-        .await;
+    fill_gaps(&mut phone, 1).await;
     assert_eq!(
         relay.published_event_ids(),
         published,
@@ -3756,10 +3461,7 @@ async fn cancelling_a_lost_toggle_wakes_gap_targets_without_a_roster_change() {
         .await
         .unwrap();
     assert_eq!(phone.client.runtime.epoch_pin(&group).unwrap(), pin);
-    phone
-        .client
-        .fill_sibling_chat_gaps(&[], 1, &mut Default::default())
-        .await;
+    fill_gaps(&mut phone, 1).await;
     assert_eq!(
         taken_from(&phone, &laptop),
         1,
@@ -3777,13 +3479,7 @@ async fn cancelling_a_lost_toggle_wakes_gap_targets_without_a_roster_change() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_chat_busy_with_the_approving_devices_commit_waits_for_it() {
     let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
-    let chat = phone
-        .client
-        .create_group("busy", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let chat = create_chat(&mut phone, "busy").await;
     link(&relay, &mut phone, &mut laptop, "Laptop").await;
     let marmot_session::PreparedSessionSend::Commit(staged) = phone
         .client
@@ -3988,13 +3684,7 @@ async fn a_new_chat_founds_with_its_linked_sibling_even_with_old_chats_off() {
     .await;
     hold_key_packages(&relay, &mut phone, &mut laptop).await;
     let before = taken_from(&phone, &laptop);
-    let chat = phone
-        .client
-        .create_group("new chat", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let chat = create_chat(&mut phone, "new chat").await;
     assert_eq!(phone.client.runtime.device_tag_group(), Some(&group));
     assert_eq!(
         leaves_of(&phone, &laptop, &chat, &group),
@@ -4046,13 +3736,7 @@ async fn a_new_chat_founds_with_its_linked_sibling_even_with_old_chats_off() {
         cursor,
     };
     assert_eq!(phone.client.runtime.device_tag_group(), None);
-    let chat = phone
-        .client
-        .create_group("after deferred open", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let chat = create_chat(&mut phone, "after deferred open").await;
     assert_eq!(phone.client.runtime.device_tag_group(), Some(&group));
     assert!(!phone.client.runtime.unhydrated_group_ids().is_empty());
     assert!(
@@ -4079,13 +3763,7 @@ async fn a_new_chat_founds_with_its_linked_sibling_even_with_old_chats_off() {
     // while leaving the unrelated old chat unhydrated. Initial delivery for
     // the next creation must not depend on that old chat's readiness.
     assert!(phone.client.ensure_device_group_route(&group).unwrap());
-    let ready = phone
-        .client
-        .create_group("ready device group", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let ready = create_chat(&mut phone, "ready device group").await;
     assert!(!phone.client.runtime.unhydrated_group_ids().is_empty());
     assert_eq!(leaves_of(&phone, &laptop, &ready, &group), 1);
     assert_eq!(taken_from(&phone, &laptop), before + 2);
@@ -4312,13 +3990,7 @@ async fn founding_sibling_selection_uses_private_stock_and_linked_status() {
     .await;
     let slot = hex::decode(laptop.slot_hex()).unwrap().try_into().unwrap();
     // No hand-off has arrived yet, though the laptop's public slot is valid.
-    let missing = phone
-        .client
-        .create_group("no private stock", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let missing = create_chat(&mut phone, "no private stock").await;
     assert_eq!(leaves_of(&phone, &laptop, &missing, &group), 0);
     hold_key_packages(&relay, &mut phone, &mut laptop).await;
     let before = taken_from(&phone, &laptop);
@@ -4380,13 +4052,7 @@ async fn founding_sibling_selection_uses_private_stock_and_linked_status() {
             .await
             .unwrap();
         let before = taken_from(&phone, &laptop);
-        let chat = phone
-            .client
-            .create_group("status", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let chat = create_chat(&mut phone, "status").await;
         assert_eq!(leaves_of(&phone, &laptop, &chat, &group), expected);
         assert_eq!(taken_from(&phone, &laptop), before + expected);
     }
@@ -4426,13 +4092,7 @@ async fn founding_sibling_selection_uses_private_stock_and_linked_status() {
             );
         }
         let before = taken_from(&phone, &laptop);
-        let chat = phone
-            .client
-            .create_group("unmade link", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let chat = create_chat(&mut phone, "unmade link").await;
         assert_eq!(leaves_of(&phone, &laptop, &chat, &group), 0);
         assert_eq!(taken_from(&phone, &laptop), before);
     }
@@ -4495,13 +4155,7 @@ async fn a_later_link_by_another_approver_outlives_a_local_failed_link() {
         "another approver's link does not rewrite this device's old record"
     );
     hold_key_packages(&relay, &mut phone, &mut laptop).await;
-    let chat = phone
-        .client
-        .create_group("after another approver linked", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let chat = create_chat(&mut phone, "after another approver linked").await;
     assert_eq!(
         leaves_of(&phone, &laptop, &chat, &group),
         1,
@@ -4688,34 +4342,32 @@ async fn hand_over_stock(
     deliver_new(&mut phone.client, relay, &mut phone.cursor).await;
 }
 
+fn chat_stock(laptop: &Device, receiver: &str) -> cgka_traits::storage::IssuedPrivateKeyPackage {
+    laptop
+        .client
+        .runtime
+        .issued_private_key_packages()
+        .unwrap()
+        .into_iter()
+        .find(|record| {
+            // The stock for the chats: in the phone's founding suite.
+            hex::encode(record.recipient_slot) == receiver
+                && marmot_session::private_key_package_ciphersuite_id(&record.key_package)
+                    == Some(crate::tests::founding_suite())
+        })
+        .unwrap()
+}
+
 async fn compatible_private_stock_reaches_the_chat(founding: bool) {
     use cgka_traits::app_components::GROUP_MESSAGE_RETENTION_COMPONENT_ID;
     let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
-    let options = || AppCreateGroupOptions {
-        disappearing_message_secs: 60,
-        ..AppCreateGroupOptions::default()
-    };
     let existing = if founding {
         None
     } else {
-        Some(
-            phone
-                .client
-                .create_group_with_options("existing retention", &[], options())
-                .await
-                .unwrap()
-                .operation
-                .expect("eligible fixture members"),
-        )
+        Some(retention_chat(&mut phone, "existing retention").await)
     };
     let plain = if let Some(retention) = &existing {
-        let plain = phone
-            .client
-            .create_group("plain", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let plain = create_chat(&mut phone, "plain").await;
         phone
             .app
             .set_chat_pinned("alice", &hex::encode(retention.as_slice()), true)
@@ -4742,19 +4394,7 @@ async fn compatible_private_stock_reaches_the_chat(founding: bool) {
     hold_key_packages(&relay, &mut phone, &mut laptop).await;
     let issuer = laptop.slot_hex();
     let receiver = phone.slot_hex();
-    let newer = laptop
-        .client
-        .runtime
-        .issued_private_key_packages()
-        .unwrap()
-        .into_iter()
-        .find(|record| {
-            // The stock for the chats: in the phone's founding suite.
-            hex::encode(record.recipient_slot) == receiver
-                && marmot_session::private_key_package_ciphersuite_id(&record.key_package)
-                    == Some(crate::tests::founding_suite())
-        })
-        .unwrap();
+    let newer = chat_stock(&laptop, &receiver);
     let older = older_private_package_without_retention(&laptop, &phone, &group, &newer);
     let older_metadata = marmot_session::private_key_package_metadata(&older).unwrap();
     let mut older_refs = vec![older_metadata.key_package_ref_hex.clone()];
@@ -4793,18 +4433,9 @@ async fn compatible_private_stock_reaches_the_chat(founding: bool) {
         "the real trusted hand-off admits the older stock"
     );
     let no_compatible = if founding {
-        phone
-            .client
-            .create_group_with_options("no compatible stock", &[], options())
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members")
+        retention_chat(&mut phone, "no compatible stock").await
     } else {
-        phone
-            .client
-            .add_linked_devices_to_chats(&[], &mut Default::default())
-            .await;
+        add_linked_devices(&mut phone).await;
         existing.clone().unwrap()
     };
     assert_eq!(leaves_of(&phone, &laptop, &no_compatible, &group), 0);
@@ -4826,19 +4457,10 @@ async fn compatible_private_stock_reaches_the_chat(founding: bool) {
     hand_over_stock(&relay, &mut phone, &mut laptop, &group, vec![newer_package]).await;
     assert_eq!(held_from(&phone, &laptop), 2);
     let chat = if founding {
-        phone
-            .client
-            .create_group_with_options("compatible stock", &[], options())
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members")
+        retention_chat(&mut phone, "compatible stock").await
     } else {
         phone.client.link_chat_add_due_at = None;
-        phone
-            .client
-            .add_linked_devices_to_chats(&[], &mut Default::default())
-            .await;
+        add_linked_devices(&mut phone).await;
         existing.unwrap()
     };
     assert_eq!(
@@ -4893,39 +4515,14 @@ async fn hold_only_stock_lacking_retention(
     phone: &mut Device,
     laptop: &mut Device,
 ) -> (GroupId, GroupId, String) {
-    let chat = phone
-        .client
-        .create_group_with_options(
-            "retention",
-            &[],
-            AppCreateGroupOptions {
-                disappearing_message_secs: 60,
-                ..AppCreateGroupOptions::default()
-            },
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let chat = retention_chat(phone, "retention").await;
     let group = link(relay, phone, laptop, "Laptop").await;
     hold_key_packages(relay, phone, laptop).await;
     // Held stock settles the first request's need, so a later request is
     // not paced behind it.
     phone.client.sibling_key_package_upkeep(&[]).await;
     let issuer = laptop.slot_hex();
-    let template = laptop
-        .client
-        .runtime
-        .issued_private_key_packages()
-        .unwrap()
-        .into_iter()
-        .find(|record| {
-            // The stock for the chats: in the phone's founding suite.
-            hex::encode(record.recipient_slot) == phone.slot_hex()
-                && marmot_session::private_key_package_ciphersuite_id(&record.key_package)
-                    == Some(crate::tests::founding_suite())
-        })
-        .unwrap();
+    let template = chat_stock(laptop, &phone.slot_hex());
     let older = older_private_package_without_retention(laptop, phone, &group, &template);
     let older_ref = marmot_session::private_key_package_metadata(&older)
         .unwrap()
@@ -5097,29 +4694,11 @@ async fn send_heartbeat(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unopenable_add_leaf_is_retired_and_the_sibling_added_again() {
     let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
-    let chat = phone
-        .client
-        .create_group("stale add", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let chat = create_chat(&mut phone, "stale add").await;
     let group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
     hold_key_packages(&relay, &mut phone, &mut laptop).await;
     let issuer = laptop.slot_hex();
-    let template = laptop
-        .client
-        .runtime
-        .issued_private_key_packages()
-        .unwrap()
-        .into_iter()
-        .find(|record| {
-            // The stock for the chats: in the phone's founding suite.
-            hex::encode(record.recipient_slot) == phone.slot_hex()
-                && marmot_session::private_key_package_ciphersuite_id(&record.key_package)
-                    == Some(crate::tests::founding_suite())
-        })
-        .unwrap();
+    let template = chat_stock(&laptop, &phone.slot_hex());
     // A KeyPackage that lives a few seconds. The laptop is away until it has
     // expired, and discards its keys then, so the Welcome for it can never
     // open.
@@ -5212,36 +4791,11 @@ async fn an_unopenable_add_leaf_is_retired_and_the_sibling_added_again() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn compatible_private_stock_keeps_usable_order_and_longest_fallback() {
     let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
-    let chat = phone
-        .client
-        .create_group_with_options(
-            "retention",
-            &[],
-            AppCreateGroupOptions {
-                disappearing_message_secs: 60,
-                ..AppCreateGroupOptions::default()
-            },
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let chat = retention_chat(&mut phone, "retention").await;
     let group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
     hold_key_packages(&relay, &mut phone, &mut laptop).await;
     let issuer = hex::decode(laptop.slot_hex()).unwrap().try_into().unwrap();
-    let template = laptop
-        .client
-        .runtime
-        .issued_private_key_packages()
-        .unwrap()
-        .into_iter()
-        .find(|row| {
-            // The stock for the chats: in the phone's founding suite.
-            hex::encode(row.recipient_slot) == phone.slot_hex()
-                && marmot_session::private_key_package_ciphersuite_id(&row.key_package)
-                    == Some(crate::tests::founding_suite())
-        })
-        .unwrap();
+    let template = chat_stock(&laptop, &phone.slot_hex());
     let now = crate::unix_now_seconds();
     let day = 24 * 3600;
     let definitions = [
@@ -5787,10 +5341,7 @@ async fn a_persistently_failing_chat_does_not_block_later_chats_under_one_add_pe
     // Pass 2: clear the pacing cooldown while `failed_chat` stays backed off.
     // The second chat must be added without retrying `failed_chat`.
     phone.client.link_chat_add_due_at = None;
-    let used_second = phone
-        .client
-        .add_linked_devices_to_chats(&[], &mut Default::default())
-        .await;
+    let used_second = add_linked_devices(&mut phone).await;
     assert_eq!(used_second, 1);
     assert_eq!(
         leaves_of(&phone, &laptop, &other_chat, &group),
@@ -5810,10 +5361,7 @@ async fn a_persistently_failing_chat_does_not_block_later_chats_under_one_add_pe
     // Pass 3: with only `failed_chat` backed off, `add_linked_devices_to_chats`
     // spends zero budget so sibling gap filling is not starved, and
     // `device_group_due` wakes no later than `retry_at`.
-    let used_third = phone
-        .client
-        .add_linked_devices_to_chats(&[], &mut Default::default())
-        .await;
+    let used_third = add_linked_devices(&mut phone).await;
     assert_eq!(used_third, 0);
     let due = phone.client.device_group_due(&[]).unwrap();
     assert!(
@@ -5828,10 +5376,7 @@ async fn a_persistently_failing_chat_does_not_block_later_chats_under_one_add_pe
     passes(&relay, &mut [&mut laptop], 1).await;
     deliver_new(&mut phone.client, &relay, &mut phone.cursor).await;
     phone.client.link_chat_add_due_at = None;
-    let used_fourth = phone
-        .client
-        .add_linked_devices_to_chats(&[], &mut Default::default())
-        .await;
+    let used_fourth = add_linked_devices(&mut phone).await;
     assert_eq!(used_fourth, 1);
     assert_eq!(leaves_of(&phone, &laptop, &failed_chat, &group), 1);
     assert!(phone.client.link_chat_add_failed_until.is_empty());

@@ -28,6 +28,21 @@ fn device_package(app: &MarmotApp, account: &AccountSummary, last_resort: bool) 
     package_expiring_at(app, account, unix_now_seconds() + 3_000, last_resort)
 }
 
+fn device_candidate(
+    app: &MarmotApp,
+    account: &AccountSummary,
+    slot: &str,
+    timestamp: u64,
+) -> NostrTransportEvent {
+    candidate(
+        account,
+        device_package(app, account, true),
+        slot,
+        None,
+        timestamp,
+    )
+}
+
 fn select(
     app: &MarmotApp,
     account: &AccountSummary,
@@ -65,10 +80,44 @@ fn ids(events: &[&NostrTransportEvent]) -> Vec<String> {
     events.iter().map(|event| event.id.clone()).collect()
 }
 
-fn selection_availability_states(
+fn remember_follows(app: &MarmotApp, owner: &AccountSummary, follows: Vec<String>) {
+    app.directory()
+        .remember_directory_follow_list_for_test(
+            &owner.account_id_hex,
+            &nostr_directory::FetchedFollowList {
+                follows,
+                source_relays: Vec::new(),
+                created_at: 0,
+            },
+        )
+        .unwrap();
+}
+
+fn availability_owner(app: &MarmotApp, followed: &AccountSummary) -> AccountSummary {
+    let owner = app
+        .account_home()
+        .create_account("availability-owner")
+        .unwrap();
+    remember_follows(app, &owner, vec![followed.account_id_hex.clone()]);
+    owner
+}
+
+fn refresh_availability(
     app: &MarmotApp,
     owner: &AccountSummary,
-) -> BTreeMap<String, FollowAvailabilityState> {
+) -> impl std::future::Future<Output = nostr_directory::FollowAvailabilityRefreshStatus> {
+    crate::client::boxed(move || async move {
+        app.directory()
+            .refresh_follow_availability(&crate::directory_resources::directory_account(owner))
+            .await
+            .unwrap()
+    })
+}
+
+fn availability_page(
+    app: &MarmotApp,
+    owner: &AccountSummary,
+) -> nostr_directory::FollowAvailabilityPage {
     app.directory()
         .follow_availability_page(
             &crate::directory_resources::directory_account(owner),
@@ -76,6 +125,13 @@ fn selection_availability_states(
             100,
         )
         .unwrap()
+}
+
+fn selection_availability_states(
+    app: &MarmotApp,
+    owner: &AccountSummary,
+) -> BTreeMap<String, FollowAvailabilityState> {
+    availability_page(app, owner)
         .rows
         .into_iter()
         .map(|row| (row.account_id_hex, row.state))
@@ -173,34 +229,16 @@ async fn every_fresh_device_slot_is_selected_newest_first() {
         Some("whitenoise"),
         now - 10,
     );
-    let tablet = candidate(
-        account,
-        device_package(&app, account, true),
-        "tablet",
-        None,
-        now - 20,
-    );
+    let tablet = device_candidate(&app, account, "tablet", now - 20);
     let expected = ids(&[&phone, &laptop, &tablet]);
     assert_eq!(
         selected(&app, account, &[&tablet, &phone, &laptop]),
         expected
     );
     // Malformed and future-dated slots are skipped, not fatal.
-    let mut malformed = candidate(
-        account,
-        device_package(&app, account, true),
-        "malformed",
-        None,
-        now,
-    );
+    let mut malformed = device_candidate(&app, account, "malformed", now);
     malformed.content = "not base64".into();
-    let mut future = candidate(
-        account,
-        device_package(&app, account, true),
-        "future",
-        None,
-        now,
-    );
+    let mut future = device_candidate(&app, account, "future", now);
     future.created_at = u64::MAX;
     assert_eq!(
         selected(
@@ -218,15 +256,7 @@ async fn selection_keeps_the_highest_ranked_slots_up_to_the_cap() {
     let account = &accounts[0];
     let now = unix_now_seconds();
     let events = (0..MAX_KEY_PACKAGES_PER_ACCOUNT as u64 + 5)
-        .map(|age| {
-            candidate(
-                account,
-                device_package(&app, account, true),
-                &format!("device-{age}"),
-                None,
-                now - age,
-            )
-        })
+        .map(|age| device_candidate(&app, account, &format!("device-{age}"), now - age))
         .collect::<Vec<_>>();
     let all = events.iter().rev().collect::<Vec<_>>();
     assert_eq!(
@@ -248,24 +278,15 @@ async fn the_account_slot_read_keeps_every_valid_slot() {
     let account = &accounts[0];
     let now = unix_now_seconds();
     let mut events = (0..MAX_KEY_PACKAGES_PER_ACCOUNT as u64 + 2)
-        .map(|age| {
-            candidate(
-                account,
-                device_package(&app, account, true),
-                &format!("device-{age}"),
-                None,
-                now - age,
-            )
-        })
+        .map(|age| device_candidate(&app, account, &format!("device-{age}"), now - age))
         .collect::<Vec<_>>();
     let package = device_package(&app, account, true);
     events.push(candidate(account, package.clone(), "first", None, now));
     events.push(candidate(account, package, "copy", None, now - 10));
-    let stale = candidate(
+    let stale = device_candidate(
+        &app,
         account,
-        device_package(&app, account, true),
         "stale",
-        None,
         now - KEY_PACKAGE_FRESHNESS.as_secs() - 60,
     );
     let records = events
@@ -313,9 +334,7 @@ async fn the_own_slot_read_takes_each_relays_current_publication() {
     let account = &accounts[0];
     let now = unix_now_seconds();
     let own = "own-slot";
-    let published = |slot: &str, at: u64| {
-        candidate(account, device_package(&app, account, true), slot, None, at)
-    };
+    let published = |slot: &str, at: u64| device_candidate(&app, account, slot, at);
     let older = published(own, now - 10);
     let newer = published(own, now);
     let other_slot = published("other", now + 50);
@@ -386,15 +405,7 @@ async fn only_a_finished_read_finds_the_own_slot_empty() {
     let account = &accounts[0];
     let now = unix_now_seconds();
     let own = "own-slot";
-    let published = |slot: &str| {
-        candidate(
-            account,
-            device_package(&app, account, true),
-            slot,
-            None,
-            now,
-        )
-    };
+    let published = |slot: &str| device_candidate(&app, account, slot, now);
     let in_slot = published(own);
     let other_slot = published("other");
     let mut someone_else = published(own);
@@ -444,25 +455,11 @@ async fn stale_slots_are_a_single_fallback_only_when_none_is_fresh() {
     let account = &accounts[0];
     let stale_at = unix_now_seconds() - KEY_PACKAGE_FRESHNESS.as_secs() - 60;
     let stale = (0..3)
-        .map(|age| {
-            candidate(
-                account,
-                device_package(&app, account, true),
-                &format!("stale-{age}"),
-                None,
-                stale_at - age,
-            )
-        })
+        .map(|age| device_candidate(&app, account, &format!("stale-{age}"), stale_at - age))
         .collect::<Vec<_>>();
     let all = stale.iter().collect::<Vec<_>>();
     assert_eq!(selected(&app, account, &all), ids(&[&stale[0]]));
-    let fresh = candidate(
-        account,
-        device_package(&app, account, true),
-        "fresh",
-        None,
-        unix_now_seconds() - 60,
-    );
+    let fresh = device_candidate(&app, account, "fresh", unix_now_seconds() - 60);
     let mut with_fresh = all.clone();
     with_fresh.push(&fresh);
     assert_eq!(selected(&app, account, &with_fresh), ids(&[&fresh]));
@@ -473,34 +470,10 @@ async fn deletion_by_slot_address_or_event_id_skips_a_slot() {
     let (_dir, app, accounts, _) = member_resolution_fixture(1, false).await;
     let account = &accounts[0];
     let now = unix_now_seconds();
-    let phone = candidate(
-        account,
-        device_package(&app, account, true),
-        "phone",
-        None,
-        now,
-    );
-    let older_laptop = candidate(
-        account,
-        device_package(&app, account, true),
-        "laptop",
-        None,
-        now - 40,
-    );
-    let laptop = candidate(
-        account,
-        device_package(&app, account, true),
-        "laptop",
-        None,
-        now - 10,
-    );
-    let tablet = candidate(
-        account,
-        device_package(&app, account, true),
-        "tablet",
-        None,
-        now - 20,
-    );
+    let phone = device_candidate(&app, account, "phone", now);
+    let older_laptop = device_candidate(&app, account, "laptop", now - 40);
+    let laptop = device_candidate(&app, account, "laptop", now - 10);
+    let tablet = device_candidate(&app, account, "tablet", now - 20);
     let slots = [&phone, &older_laptop, &laptop, &tablet];
     let with = |deletion: &NostrTransportEvent| {
         let mut events = slots.to_vec();
@@ -684,13 +657,7 @@ async fn last_resort_packages_rank_after_the_rest() {
     let (_dir, app, accounts, _) = member_resolution_fixture(1, false).await;
     let account = &accounts[0];
     let now = unix_now_seconds();
-    let last_resort = candidate(
-        account,
-        device_package(&app, account, true),
-        "last-resort",
-        None,
-        now,
-    );
+    let last_resort = device_candidate(&app, account, "last-resort", now);
     let single_use = candidate(
         account,
         device_package(&app, account, false),
@@ -722,13 +689,7 @@ async fn one_device_in_several_slots_is_selected_once() {
     let package = device_package(&app, account, true);
     let newest = candidate(account, package.clone(), "first", None, now);
     let older = candidate(account, package, "second", None, now - 10);
-    let other = candidate(
-        account,
-        device_package(&app, account, true),
-        "other",
-        None,
-        now - 20,
-    );
+    let other = device_candidate(&app, account, "other", now - 20);
     // A Commit cannot add two leaves with one signature key.
     assert_eq!(
         selected(&app, account, &[&older, &other, &newest]),
@@ -741,20 +702,8 @@ async fn equal_timestamps_rank_by_key_package_ref_and_replace_by_lower_event_id(
     let (_dir, app, accounts, _) = member_resolution_fixture(1, false).await;
     let account = &accounts[0];
     let now = unix_now_seconds();
-    let first = candidate(
-        account,
-        device_package(&app, account, true),
-        "first",
-        None,
-        now,
-    );
-    let second = candidate(
-        account,
-        device_package(&app, account, true),
-        "second",
-        None,
-        now,
-    );
+    let first = device_candidate(&app, account, "first", now);
+    let second = device_candidate(&app, account, "second", now);
     let reference = |event: &NostrTransportEvent| event.tag_value("i").unwrap().to_owned();
     let mut expected = [&first, &second];
     expected.sort_by_key(|event| reference(event));
@@ -862,13 +811,7 @@ async fn every_device_is_resolved_from_a_single_author_read() {
                 now,
             );
             // Deleted by a request that arrives only with the KeyPackage read.
-            let deleted = candidate(
-                account,
-                device_package(&app, account, true),
-                "deleted",
-                None,
-                now,
-            );
+            let deleted = device_candidate(&app, account, "deleted", now);
             let deletion = signed_deletion(
                 &app,
                 account,
@@ -1116,6 +1059,110 @@ async fn per_author_refetch_preserves_slot_replacements_seen_in_batch() {
 
 const UPDATED_DIRECT_OUTBOX: &str = "wss://new-outbox.example";
 
+fn start_with_retention(
+    runtime: &MarmotAppRuntime,
+    bob: &AccountSummary,
+) -> impl std::future::Future<Output = Result<GroupId, AppError>> {
+    crate::client::boxed(|| {
+        runtime.start_direct_conversation_with_options(
+            "alice",
+            &bob.account_id_hex,
+            crate::DirectConversationOptions {
+                disappearing_message_secs: 300,
+            },
+        )
+    })
+}
+
+fn prewarm(app: &MarmotApp, account: &AccountSummary) -> impl std::future::Future<Output = ()> {
+    crate::client::boxed(move || async move {
+        app.directory()
+            .prewarm_group_member_key_packages(&[account.account_id_hex.as_str()])
+            .await
+            .unwrap();
+    })
+}
+
+fn without_retention(
+    app: &MarmotApp,
+    account: &AccountSummary,
+) -> impl std::future::Future<Output = KeyPackage> {
+    crate::client::boxed(move || async move {
+        fresh_key_package_with_components(
+            app,
+            account,
+            false,
+            app.supported_app_component_ids()
+                .into_iter()
+                .filter(|id| {
+                    *id != cgka_traits::app_components::GROUP_MESSAGE_RETENTION_COMPONENT_ID
+                })
+                .collect(),
+        )
+        .await
+    })
+}
+
+fn resolve_for_commit(
+    directory: &nostr_directory::Directory<MarmotApp>,
+    account: &AccountSummary,
+    requirements: &cgka_engine::key_package::KeyPackageRequirements,
+) -> impl std::future::Future<Output = Result<nostr_directory::ResolvedMemberKeyPackages, DirectoryError>>
+{
+    crate::client::boxed(|| {
+        directory.resolve_compatible_member_key_packages(
+            vec![account.account_id_hex.clone()],
+            requirements,
+            nostr_directory::MemberResolutionPurpose::Commit,
+            nostr_directory::MemberResolutionPolicy::Atomic,
+        )
+    })
+}
+
+#[track_caller]
+fn assert_incompatible(result: Result<nostr_directory::ResolvedMemberKeyPackages, DirectoryError>) {
+    assert!(
+        matches!(result, Err(DirectoryError::KeyPackageRequirements(_))),
+        "{:?}",
+        result.err()
+    );
+}
+
+#[track_caller]
+fn assert_selected_source(
+    resolved: nostr_directory::ResolvedMemberKeyPackages,
+    compatible: String,
+) {
+    assert_eq!(
+        resolved
+            .key_packages
+            .iter()
+            .map(|package| hex::encode(package.source.as_ref().unwrap().event_id.as_slice()))
+            .collect::<Vec<_>>(),
+        vec![compatible]
+    );
+}
+
+fn move_compatible_package(
+    fetcher: &MemberResolutionDirectoryFetcher,
+    relay: &str,
+) -> NostrTransportEvent {
+    let mut by_endpoint = fetcher.events_by_endpoint.lock().unwrap();
+    let compatible = by_endpoint[UPDATED_DIRECT_OUTBOX]
+        .iter()
+        .find(|event| event.kind == KIND_MARMOT_KEY_PACKAGE)
+        .unwrap()
+        .clone();
+    for old in ["wss://shared.example", "wss://directory.example"] {
+        by_endpoint
+            .get_mut(old)
+            .unwrap()
+            .retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE);
+    }
+    by_endpoint.insert(relay.into(), vec![compatible.clone()]);
+    compatible
+}
+
 async fn direct_start_outbox_fixture() -> (
     tempfile::TempDir,
     MarmotApp,
@@ -1125,16 +1172,7 @@ async fn direct_start_outbox_fixture() -> (
     let (dir, app, accounts, fetcher) = member_resolution_fixture(1, false).await;
     let bob = accounts.into_iter().next().unwrap();
     app.account_home().create_account("alice").unwrap();
-    let limited = fresh_key_package_with_components(
-        &app,
-        &bob,
-        false,
-        app.supported_app_component_ids()
-            .into_iter()
-            .filter(|id| *id != cgka_traits::app_components::GROUP_MESSAGE_RETENTION_COMPONENT_ID)
-            .collect(),
-    )
-    .await;
+    let limited = without_retention(&app, &bob).await;
     let mut known_records = fetcher.events.lock().unwrap().clone();
     known_records.retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE);
     known_records.push(candidate(
@@ -1192,15 +1230,9 @@ fn advertise_updated_direct_outbox(
 async fn direct_start_retries_after_incomplete_outbox_discovery() {
     let (_dir, app, bob, fetcher) = direct_start_outbox_fixture().await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let options = crate::DirectConversationOptions {
-        disappearing_message_secs: 300,
-    };
     *fetcher.incomplete_query_kind.lock().unwrap() = Some(KIND_NIP65_RELAY_LIST);
     *fetcher.incomplete_endpoint.lock().unwrap() = Some("wss://directory.example".into());
-    let error = runtime
-        .start_direct_conversation_with_options("alice", &bob.account_id_hex, options)
-        .await
-        .unwrap_err();
+    let error = start_with_retention(&runtime, &bob).await.unwrap_err();
     assert!(
         matches!(&error, AppError::DirectoryLookupIncomplete(account) if account == &bob.account_id_hex),
         "{error}"
@@ -1209,10 +1241,7 @@ async fn direct_start_retries_after_incomplete_outbox_discovery() {
 
     advertise_updated_direct_outbox(&fetcher, &bob, &[UPDATED_DIRECT_OUTBOX]);
     *fetcher.incomplete_endpoint.lock().unwrap() = None;
-    let created = runtime
-        .start_direct_conversation_with_options("alice", &bob.account_id_hex, options)
-        .await
-        .unwrap();
+    let created = start_with_retention(&runtime, &bob).await.unwrap();
     let groups = app.groups("alice").unwrap();
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0].group_id_hex, hex::encode(created.as_slice()));
@@ -1255,15 +1284,9 @@ async fn incomplete_relay_lists_cannot_confirm_key_package_absence() {
 async fn direct_start_requires_complete_discovery_for_incompatibility() {
     let (_dir, app, bob, fetcher) = direct_start_outbox_fixture().await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let options = crate::DirectConversationOptions {
-        disappearing_message_secs: 300,
-    };
     *fetcher.incomplete_query_kind.lock().unwrap() = Some(KIND_MARMOT_KEY_PACKAGE);
     *fetcher.incomplete_endpoint.lock().unwrap() = Some("wss://directory.example".into());
-    let error = runtime
-        .start_direct_conversation_with_options("alice", &bob.account_id_hex, options)
-        .await
-        .unwrap_err();
+    let error = start_with_retention(&runtime, &bob).await.unwrap_err();
     assert!(
         matches!(&error, AppError::DirectoryLookupIncomplete(account) if account == &bob.account_id_hex),
         "{error}"
@@ -1271,10 +1294,7 @@ async fn direct_start_requires_complete_discovery_for_incompatibility() {
     assert!(app.groups("alice").unwrap().is_empty());
 
     *fetcher.incomplete_endpoint.lock().unwrap() = None;
-    let error = runtime
-        .start_direct_conversation_with_options("alice", &bob.account_id_hex, options)
-        .await
-        .unwrap_err();
+    let error = start_with_retention(&runtime, &bob).await.unwrap_err();
     assert!(
         matches!(error, AppError::IncompatibleKeyPackage(_)),
         "{error}"
@@ -1296,10 +1316,7 @@ async fn direct_start_requires_complete_discovery_for_incompatibility() {
     // While that read does not finish, the slot may be deleted.
     *fetcher.incomplete_query_kind.lock().unwrap() = Some(5);
     *fetcher.incomplete_endpoint.lock().unwrap() = Some("wss://directory.example".into());
-    let error = runtime
-        .start_direct_conversation_with_options("alice", &bob.account_id_hex, options)
-        .await
-        .unwrap_err();
+    let error = start_with_retention(&runtime, &bob).await.unwrap_err();
     assert!(
         matches!(&error, AppError::DirectoryLookupIncomplete(account) if account == &bob.account_id_hex),
         "{error}"
@@ -1326,10 +1343,7 @@ async fn direct_start_requires_complete_discovery_for_incompatibility() {
             published_at,
         ));
     }
-    let error = runtime
-        .start_direct_conversation_with_options("alice", &bob.account_id_hex, options)
-        .await
-        .unwrap_err();
+    let error = start_with_retention(&runtime, &bob).await.unwrap_err();
     assert!(
         matches!(error, AppError::MissingKeyPackage { .. }),
         "{error}"
@@ -1353,24 +1367,8 @@ async fn a_deleted_incompatible_slot_leaves_the_next_one_to_decide() {
     let (_dir, app, bob, fetcher) = direct_start_outbox_fixture().await;
     let requirements = retention_requirements(&app).await;
     let directory = app.directory();
-    let resolve = || {
-        directory.resolve_compatible_member_key_packages(
-            vec![bob.account_id_hex.clone()],
-            &requirements,
-            nostr_directory::MemberResolutionPurpose::Commit,
-            nostr_directory::MemberResolutionPolicy::Atomic,
-        )
-    };
-    let older = fresh_key_package_with_components(
-        &app,
-        &bob,
-        false,
-        app.supported_app_component_ids()
-            .into_iter()
-            .filter(|id| *id != cgka_traits::app_components::GROUP_MESSAGE_RETENTION_COMPONENT_ID)
-            .collect(),
-    )
-    .await;
+    let resolve = || resolve_for_commit(&directory, &bob, &requirements);
+    let older = without_retention(&app, &bob).await;
     let now = unix_now_seconds();
     let older = candidate(&bob, older, "older", None, now - 60);
     let delete = |slot: &str| {
@@ -1438,10 +1436,7 @@ async fn direct_start_after_prewarm_finds_a_moved_outbox() {
     let old_outbox = "wss://shared.example";
     for old_outbox_incomplete in [false, true] {
         let (_dir, app, bob, fetcher) = direct_start_outbox_fixture().await;
-        app.directory()
-            .prewarm_group_member_key_packages(&[bob.account_id_hex.as_str()])
-            .await
-            .unwrap();
+        prewarm(&app, &bob).await;
         if old_outbox_incomplete {
             // The recipient keeps the old outbox alongside the new one.
             advertise_updated_direct_outbox(&fetcher, &bob, &[old_outbox, UPDATED_DIRECT_OUTBOX]);
@@ -1452,14 +1447,7 @@ async fn direct_start_after_prewarm_finds_a_moved_outbox() {
         }
         fetcher.requests.lock().unwrap().clear();
         let runtime = MarmotAppRuntime::new(app.clone());
-        let created = runtime
-            .start_direct_conversation_with_options(
-                "alice",
-                &bob.account_id_hex,
-                crate::DirectConversationOptions {
-                    disappearing_message_secs: 300,
-                },
-            )
+        let created = start_with_retention(&runtime, &bob)
             .await
             .unwrap_or_else(|error| {
                 panic!("old outbox incomplete={old_outbox_incomplete}: {error}")
@@ -1487,21 +1475,9 @@ async fn direct_start_after_prewarm_finds_a_moved_outbox() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_start_after_prewarm_reports_incompatibility_on_first_attempt() {
     let (_dir, app, bob, _fetcher) = direct_start_outbox_fixture().await;
-    app.directory()
-        .prewarm_group_member_key_packages(&[bob.account_id_hex.as_str()])
-        .await
-        .unwrap();
+    prewarm(&app, &bob).await;
     let runtime = MarmotAppRuntime::new(app.clone());
-    let error = runtime
-        .start_direct_conversation_with_options(
-            "alice",
-            &bob.account_id_hex,
-            crate::DirectConversationOptions {
-                disappearing_message_secs: 300,
-            },
-        )
-        .await
-        .unwrap_err();
+    let error = start_with_retention(&runtime, &bob).await.unwrap_err();
     assert!(
         matches!(error, AppError::IncompatibleKeyPackage(_)),
         "{error}"
@@ -1525,22 +1501,10 @@ async fn direct_start_after_prewarm_reads_relay_lists() {
     let (_dir, app, accounts, fetcher) = member_resolution_fixture(1, false).await;
     app.account_home().create_account("alice").unwrap();
     let bob = &accounts[0];
-    app.directory()
-        .prewarm_group_member_key_packages(&[bob.account_id_hex.as_str()])
-        .await
-        .unwrap();
+    prewarm(&app, bob).await;
     fetcher.requests.lock().unwrap().clear();
     let runtime = MarmotAppRuntime::new(app.clone());
-    let created = runtime
-        .start_direct_conversation_with_options(
-            "alice",
-            &bob.account_id_hex,
-            crate::DirectConversationOptions {
-                disappearing_message_secs: 300,
-            },
-        )
-        .await
-        .unwrap();
+    let created = start_with_retention(&runtime, bob).await.unwrap();
     let groups = app.groups("alice").unwrap();
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0].group_id_hex, hex::encode(created.as_slice()));
@@ -1713,10 +1677,7 @@ async fn group_create_after_prewarm_decides_on_current_routes() {
         MemberResolutionStatus::Incomplete,
     ] {
         let (_dir, app, bob, fetcher) = direct_start_outbox_fixture().await;
-        app.directory()
-            .prewarm_group_member_key_packages(&[bob.account_id_hex.as_str()])
-            .await
-            .unwrap();
+        prewarm(&app, &bob).await;
         let selected = status == MemberResolutionStatus::Selected;
         if selected {
             advertise_updated_direct_outbox(&fetcher, &bob, &[UPDATED_DIRECT_OUTBOX]);
@@ -1832,14 +1793,7 @@ async fn unread_outbox_defers_verdict() {
             compatible_id
         };
         let directory = app.directory();
-        let resolve = || {
-            directory.resolve_compatible_member_key_packages(
-                vec![bob.account_id_hex.clone()],
-                &requirements,
-                nostr_directory::MemberResolutionPurpose::Commit,
-                nostr_directory::MemberResolutionPolicy::Atomic,
-            )
-        };
+        let resolve = || resolve_for_commit(&directory, &bob, &requirements);
         let result = resolve().await;
         assert!(
             matches!(
@@ -1877,10 +1831,7 @@ async fn a_moved_outbox_cannot_revive_a_package_prewarm_saw_replaced() {
             *event = signed(&app, &bob, event.clone());
         }
     }
-    app.directory()
-        .prewarm_group_member_key_packages(&[bob.account_id_hex.as_str()])
-        .await
-        .unwrap();
+    prewarm(&app, &bob).await;
     let compatible = fresh_key_package_for_account(&app, &bob, false).await;
     {
         let mut by_endpoint = fetcher.events_by_endpoint.lock().unwrap();
@@ -1919,16 +1870,7 @@ async fn a_moved_outbox_cannot_revive_a_package_prewarm_saw_replaced() {
     }
     fetcher.requests.lock().unwrap().clear();
     let runtime = MarmotAppRuntime::new(app.clone());
-    let error = runtime
-        .start_direct_conversation_with_options(
-            "alice",
-            &bob.account_id_hex,
-            crate::DirectConversationOptions {
-                disappearing_message_secs: 300,
-            },
-        )
-        .await
-        .unwrap_err();
+    let error = start_with_retention(&runtime, &bob).await.unwrap_err();
     // The new outbox was read, but its only copy was superseded and the
     // publication the journal knows went unread.
     assert!(
@@ -1984,10 +1926,7 @@ async fn a_replacement_only_the_journal_knows_decides_no_incompatibility() {
     }
     let older = fresh_key_package_for_account(&app, &bob, false).await;
     retire_journaled_key_packages(&app, &bob).await;
-    app.directory()
-        .prewarm_group_member_key_packages(&[bob.account_id_hex.as_str()])
-        .await
-        .unwrap();
+    prewarm(&app, &bob).await;
     let limited = {
         let mut by_endpoint = fetcher.events_by_endpoint.lock().unwrap();
         let records = by_endpoint.get_mut("wss://directory.example").unwrap();
@@ -2022,15 +1961,7 @@ async fn a_replacement_only_the_journal_knows_decides_no_incompatibility() {
         limited
     };
     let runtime = MarmotAppRuntime::new(app.clone());
-    let start = || {
-        runtime.start_direct_conversation_with_options(
-            "alice",
-            &bob.account_id_hex,
-            crate::DirectConversationOptions {
-                disappearing_message_secs: 300,
-            },
-        )
-    };
+    let start = || start_with_retention(&runtime, &bob);
     for served in ["an older copy and another slot", "another slot", "nothing"] {
         fetcher
             .events_by_endpoint
@@ -2134,10 +2065,7 @@ async fn a_journaled_package_past_the_freshness_window_still_blocks_a_verdict() 
             .unwrap()
             .push(aged.clone());
     }
-    app.directory()
-        .prewarm_group_member_key_packages(&[bob.account_id_hex.as_str()])
-        .await
-        .unwrap();
+    prewarm(&app, &bob).await;
     assert!(
         app.shared_storage()
             .unwrap()
@@ -2167,15 +2095,7 @@ async fn a_journaled_package_past_the_freshness_window_still_blocks_a_verdict() 
         limited
     };
     let runtime = MarmotAppRuntime::new(app.clone());
-    let start = || {
-        runtime.start_direct_conversation_with_options(
-            "alice",
-            &bob.account_id_hex,
-            crate::DirectConversationOptions {
-                disappearing_message_secs: 300,
-            },
-        )
-    };
+    let start = || start_with_retention(&runtime, &bob);
     for (served, events) in [
         ("a newer incompatible package", vec![limited.clone()]),
         ("nothing", vec![]),
@@ -2319,15 +2239,7 @@ async fn a_deletion_only_the_proof_read_finds_accounts_for_another_slot() {
             .unwrap()
             .extend([served, deletion]);
     }
-    let result = app
-        .directory()
-        .resolve_compatible_member_key_packages(
-            vec![bob.account_id_hex.clone()],
-            &requirements,
-            nostr_directory::MemberResolutionPurpose::Commit,
-            nostr_directory::MemberResolutionPolicy::Atomic,
-        )
-        .await;
+    let result = resolve_for_commit(&app.directory(), &bob, &requirements).await;
     assert!(
         matches!(result, Err(DirectoryError::MissingKeyPackage { .. })),
         "{:?}",
@@ -2558,36 +2470,12 @@ async fn a_tied_relay_list_is_read_but_decides_nothing() {
     let (_dir, app, bob, fetcher) = direct_start_outbox_fixture().await;
     let requirements = retention_requirements(&app).await;
     // The first lookup remembers the list naming the old outbox.
-    let first = app
-        .directory()
-        .resolve_compatible_member_key_packages(
-            vec![bob.account_id_hex.clone()],
-            &requirements,
-            nostr_directory::MemberResolutionPurpose::Commit,
-            nostr_directory::MemberResolutionPolicy::Atomic,
-        )
-        .await;
-    assert!(
-        matches!(first, Err(DirectoryError::KeyPackageRequirements(_))),
-        "{:?}",
-        first.err()
-    );
+    let first = resolve_for_commit(&app.directory(), &bob, &requirements).await;
+    assert_incompatible(first);
 
     tie_directory_relay_list(&fetcher, &bob, &["wss://shared.example/"]);
-    let same_relay = app
-        .directory()
-        .resolve_compatible_member_key_packages(
-            vec![bob.account_id_hex.clone()],
-            &requirements,
-            nostr_directory::MemberResolutionPurpose::Commit,
-            nostr_directory::MemberResolutionPolicy::Atomic,
-        )
-        .await;
-    assert!(
-        matches!(same_relay, Err(DirectoryError::KeyPackageRequirements(_))),
-        "{:?}",
-        same_relay.err()
-    );
+    let same_relay = resolve_for_commit(&app.directory(), &bob, &requirements).await;
+    assert_incompatible(same_relay);
 
     tie_directory_relay_list(&fetcher, &bob, &[UPDATED_DIRECT_OUTBOX]);
     let compatible = {
@@ -2605,15 +2493,7 @@ async fn a_tied_relay_list_is_read_but_decides_nothing() {
         std::mem::replace(&mut new_outbox[position], incompatible)
     };
     // With only incompatible packages on both outboxes, the tie decides nothing.
-    let unresolved = app
-        .directory()
-        .resolve_compatible_member_key_packages(
-            vec![bob.account_id_hex.clone()],
-            &requirements,
-            nostr_directory::MemberResolutionPurpose::Commit,
-            nostr_directory::MemberResolutionPolicy::Atomic,
-        )
-        .await;
+    let unresolved = resolve_for_commit(&app.directory(), &bob, &requirements).await;
     assert!(
         matches!(
             &unresolved,
@@ -2629,24 +2509,10 @@ async fn a_tied_relay_list_is_read_but_decides_nothing() {
         new_outbox.push(compatible.clone());
     }
     let compatible = compatible.id;
-    let resolved = app
-        .directory()
-        .resolve_compatible_member_key_packages(
-            vec![bob.account_id_hex.clone()],
-            &requirements,
-            nostr_directory::MemberResolutionPurpose::Commit,
-            nostr_directory::MemberResolutionPolicy::Atomic,
-        )
+    let resolved = resolve_for_commit(&app.directory(), &bob, &requirements)
         .await
         .unwrap();
-    assert_eq!(
-        resolved
-            .key_packages
-            .iter()
-            .map(|package| hex::encode(package.source.as_ref().unwrap().event_id.as_slice()))
-            .collect::<Vec<_>>(),
-        vec![compatible]
-    );
+    assert_selected_source(resolved, compatible);
     app.close_storage().unwrap();
 }
 
@@ -2698,27 +2564,9 @@ async fn a_losing_same_second_relay_list_is_still_a_tie() {
                 .id
                 .clone()
         };
-        let result = app
-            .directory()
-            .resolve_compatible_member_key_packages(
-                vec![bob.account_id_hex.clone()],
-                &requirements,
-                nostr_directory::MemberResolutionPurpose::Commit,
-                nostr_directory::MemberResolutionPolicy::Atomic,
-            )
-            .await;
+        let result = resolve_for_commit(&app.directory(), &bob, &requirements).await;
         if marker == "write" {
-            assert_eq!(
-                result
-                    .unwrap()
-                    .key_packages
-                    .iter()
-                    .map(|package| hex::encode(
-                        package.source.as_ref().unwrap().event_id.as_slice()
-                    ))
-                    .collect::<Vec<_>>(),
-                vec![compatible]
-            );
+            assert_selected_source(result.unwrap(), compatible);
         } else {
             assert!(
                 matches!(
@@ -2773,24 +2621,10 @@ async fn a_tied_outbox_does_not_displace_the_directory_relays() {
     };
     *fetcher.incomplete_endpoint.lock().unwrap() = Some("wss://offline.example".into());
     *fetcher.incomplete_query_kind.lock().unwrap() = Some(KIND_MARMOT_KEY_PACKAGE);
-    let resolved = app
-        .directory()
-        .resolve_compatible_member_key_packages(
-            vec![bob.account_id_hex.clone()],
-            &requirements,
-            nostr_directory::MemberResolutionPurpose::Commit,
-            nostr_directory::MemberResolutionPolicy::Atomic,
-        )
+    let resolved = resolve_for_commit(&app.directory(), &bob, &requirements)
         .await
         .unwrap();
-    assert_eq!(
-        resolved
-            .key_packages
-            .iter()
-            .map(|package| hex::encode(package.source.as_ref().unwrap().event_id.as_slice()))
-            .collect::<Vec<_>>(),
-        vec![compatible]
-    );
+    assert_selected_source(resolved, compatible);
     app.close_storage().unwrap();
 }
 
@@ -2804,21 +2638,10 @@ async fn a_tied_relay_list_too_long_to_add_still_reads_the_remembered_outbox() {
     let (_dir, app, bob, fetcher) = direct_start_outbox_fixture().await;
     let requirements = retention_requirements(&app).await;
     let directory = app.directory();
-    let resolve = || {
-        directory.resolve_compatible_member_key_packages(
-            vec![bob.account_id_hex.clone()],
-            &requirements,
-            nostr_directory::MemberResolutionPurpose::Commit,
-            nostr_directory::MemberResolutionPolicy::Atomic,
-        )
-    };
+    let resolve = || resolve_for_commit(&directory, &bob, &requirements);
     // The first lookup remembers the list naming the old outbox.
     let first = resolve().await;
-    assert!(
-        matches!(first, Err(DirectoryError::KeyPackageRequirements(_))),
-        "{:?}",
-        first.err()
-    );
+    assert_incompatible(first);
     let tied = (0..16)
         .map(|relay| format!("wss://tied-{relay}.example"))
         .collect::<Vec<_>>();
@@ -2827,22 +2650,7 @@ async fn a_tied_relay_list_too_long_to_add_still_reads_the_remembered_outbox() {
         &bob,
         &tied.iter().map(String::as_str).collect::<Vec<_>>(),
     );
-    let compatible = {
-        let mut by_endpoint = fetcher.events_by_endpoint.lock().unwrap();
-        let compatible = by_endpoint[UPDATED_DIRECT_OUTBOX]
-            .iter()
-            .find(|event| event.kind == KIND_MARMOT_KEY_PACKAGE)
-            .unwrap()
-            .clone();
-        for relay in ["wss://shared.example", "wss://directory.example"] {
-            by_endpoint
-                .get_mut(relay)
-                .unwrap()
-                .retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE);
-        }
-        by_endpoint.insert(tied[0].clone(), vec![compatible.clone()]);
-        compatible
-    };
+    let compatible = move_compatible_package(&fetcher, &tied[0]);
     let skipped = resolve().await;
     assert!(
         matches!(
@@ -2861,14 +2669,7 @@ async fn a_tied_relay_list_too_long_to_add_still_reads_the_remembered_outbox() {
         .push(compatible.clone());
     let compatible = compatible.id;
     let resolved = resolve().await.unwrap();
-    assert_eq!(
-        resolved
-            .key_packages
-            .iter()
-            .map(|package| hex::encode(package.source.as_ref().unwrap().event_id.as_slice()))
-            .collect::<Vec<_>>(),
-        vec![compatible]
-    );
+    assert_selected_source(resolved, compatible);
     app.close_storage().unwrap();
 }
 
@@ -2881,14 +2682,7 @@ async fn a_tied_outbox_recovery_reads_leaves_absence_decided() {
     let (_dir, app, bob, fetcher) = direct_start_outbox_fixture().await;
     let requirements = retention_requirements(&app).await;
     let directory = app.directory();
-    let resolve = || {
-        directory.resolve_compatible_member_key_packages(
-            vec![bob.account_id_hex.clone()],
-            &requirements,
-            nostr_directory::MemberResolutionPurpose::Commit,
-            nostr_directory::MemberResolutionPolicy::Atomic,
-        )
-    };
+    let resolve = || resolve_for_commit(&directory, &bob, &requirements);
     for events in fetcher.events_by_endpoint.lock().unwrap().values_mut() {
         events.retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE);
     }
@@ -2926,21 +2720,10 @@ async fn a_tied_list_repeating_a_listed_relay_does_not_use_up_the_route_limit() 
     let (_dir, app, bob, fetcher) = direct_start_outbox_fixture().await;
     let requirements = retention_requirements(&app).await;
     let directory = app.directory();
-    let resolve = || {
-        directory.resolve_compatible_member_key_packages(
-            vec![bob.account_id_hex.clone()],
-            &requirements,
-            nostr_directory::MemberResolutionPurpose::Commit,
-            nostr_directory::MemberResolutionPolicy::Atomic,
-        )
-    };
+    let resolve = || resolve_for_commit(&directory, &bob, &requirements);
     // The first lookup remembers the list naming the old outbox.
     let first = resolve().await;
-    assert!(
-        matches!(first, Err(DirectoryError::KeyPackageRequirements(_))),
-        "{:?}",
-        first.err()
-    );
+    assert_incompatible(first);
     let added = (0..15)
         .map(|relay| format!("wss://tied-{relay}.example"))
         .collect::<Vec<_>>();
@@ -2948,31 +2731,9 @@ async fn a_tied_list_repeating_a_listed_relay_does_not_use_up_the_route_limit() 
         .chain(added.iter().map(String::as_str))
         .collect::<Vec<_>>();
     tie_directory_relay_list(&fetcher, &bob, &tied);
-    let compatible = {
-        let mut by_endpoint = fetcher.events_by_endpoint.lock().unwrap();
-        let compatible = by_endpoint[UPDATED_DIRECT_OUTBOX]
-            .iter()
-            .find(|event| event.kind == KIND_MARMOT_KEY_PACKAGE)
-            .unwrap()
-            .clone();
-        for relay in ["wss://shared.example", "wss://directory.example"] {
-            by_endpoint
-                .get_mut(relay)
-                .unwrap()
-                .retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE);
-        }
-        by_endpoint.insert(added[0].clone(), vec![compatible.clone()]);
-        compatible.id
-    };
+    let compatible = move_compatible_package(&fetcher, &added[0]).id;
     let resolved = resolve().await.unwrap();
-    assert_eq!(
-        resolved
-            .key_packages
-            .iter()
-            .map(|package| hex::encode(package.source.as_ref().unwrap().event_id.as_slice()))
-            .collect::<Vec<_>>(),
-        vec![compatible]
-    );
+    assert_selected_source(resolved, compatible);
     app.close_storage().unwrap();
 }
 
@@ -2984,14 +2745,7 @@ async fn a_relay_listed_twice_counts_once_toward_the_route_limit() {
     let (_dir, app, bob, fetcher) = direct_start_outbox_fixture().await;
     let requirements = retention_requirements(&app).await;
     let directory = app.directory();
-    let resolve = || {
-        directory.resolve_compatible_member_key_packages(
-            vec![bob.account_id_hex.clone()],
-            &requirements,
-            nostr_directory::MemberResolutionPurpose::Commit,
-            nostr_directory::MemberResolutionPolicy::Atomic,
-        )
-    };
+    let resolve = || resolve_for_commit(&directory, &bob, &requirements);
     let more = (0..14)
         .map(|relay| format!("wss://listed-{relay}.example"))
         .collect::<Vec<_>>();
@@ -3002,37 +2756,11 @@ async fn a_relay_listed_twice_counts_once_toward_the_route_limit() {
     advertise_updated_direct_outbox(&fetcher, &bob, &listed);
     // The first lookup remembers that list.
     let first = resolve().await;
-    assert!(
-        matches!(first, Err(DirectoryError::KeyPackageRequirements(_))),
-        "{:?}",
-        first.err()
-    );
+    assert_incompatible(first);
     tie_directory_relay_list(&fetcher, &bob, &["wss://tied.example"]);
-    let compatible = {
-        let mut by_endpoint = fetcher.events_by_endpoint.lock().unwrap();
-        let compatible = by_endpoint[UPDATED_DIRECT_OUTBOX]
-            .iter()
-            .find(|event| event.kind == KIND_MARMOT_KEY_PACKAGE)
-            .unwrap()
-            .clone();
-        for relay in ["wss://shared.example", "wss://directory.example"] {
-            by_endpoint
-                .get_mut(relay)
-                .unwrap()
-                .retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE);
-        }
-        by_endpoint.insert("wss://tied.example".into(), vec![compatible.clone()]);
-        compatible.id
-    };
+    let compatible = move_compatible_package(&fetcher, "wss://tied.example").id;
     let resolved = resolve().await.unwrap();
-    assert_eq!(
-        resolved
-            .key_packages
-            .iter()
-            .map(|package| hex::encode(package.source.as_ref().unwrap().event_id.as_slice()))
-            .collect::<Vec<_>>(),
-        vec![compatible]
-    );
+    assert_selected_source(resolved, compatible);
     app.close_storage().unwrap();
 }
 
@@ -3051,20 +2779,8 @@ async fn a_full_route_list_naming_one_relay_twice_is_still_read() {
         .chain(more.iter().map(String::as_str))
         .collect::<Vec<_>>();
     advertise_updated_direct_outbox(&fetcher, &bob, &listed);
-    let result = app
-        .directory()
-        .resolve_compatible_member_key_packages(
-            vec![bob.account_id_hex.clone()],
-            &requirements,
-            nostr_directory::MemberResolutionPurpose::Commit,
-            nostr_directory::MemberResolutionPolicy::Atomic,
-        )
-        .await;
-    assert!(
-        matches!(result, Err(DirectoryError::KeyPackageRequirements(_))),
-        "{:?}",
-        result.err()
-    );
+    let result = resolve_for_commit(&app.directory(), &bob, &requirements).await;
+    assert_incompatible(result);
     app.close_storage().unwrap();
 }
 
@@ -3111,15 +2827,7 @@ async fn a_relay_list_only_an_indexer_serves_decides_no_incompatibility() {
         by_endpoint.insert("wss://elsewhere.example".into(), limited);
     }
 
-    let result = app
-        .directory()
-        .resolve_compatible_member_key_packages(
-            vec![bob.account_id_hex.clone()],
-            &requirements,
-            nostr_directory::MemberResolutionPurpose::Commit,
-            nostr_directory::MemberResolutionPolicy::Atomic,
-        )
-        .await;
+    let result = resolve_for_commit(&app.directory(), &bob, &requirements).await;
     assert!(
         matches!(result, Err(DirectoryError::DirectoryLookupIncomplete(_))),
         "{:?}",
@@ -3184,20 +2892,8 @@ async fn an_outbox_relisted_with_a_root_slash_was_already_read() {
         "wss://shared.example",
         "wss://shared.example",
     );
-    let result = app
-        .directory()
-        .resolve_compatible_member_key_packages(
-            vec![bob.account_id_hex.clone()],
-            &requirements,
-            nostr_directory::MemberResolutionPurpose::Commit,
-            nostr_directory::MemberResolutionPolicy::Atomic,
-        )
-        .await;
-    assert!(
-        matches!(result, Err(DirectoryError::KeyPackageRequirements(_))),
-        "{:?}",
-        result.err()
-    );
+    let result = resolve_for_commit(&app.directory(), &bob, &requirements).await;
+    assert_incompatible(result);
     assert!(relay_lists_were_read_from(&fetcher, "wss://shared.example"));
     app.close_storage().unwrap();
 }
@@ -3215,20 +2911,8 @@ async fn a_directory_relay_listed_with_a_root_slash_is_not_read_again() {
         "wss://directory.example",
         "wss://directory.example",
     );
-    let result = app
-        .directory()
-        .resolve_compatible_member_key_packages(
-            vec![bob.account_id_hex.clone()],
-            &requirements,
-            nostr_directory::MemberResolutionPurpose::Commit,
-            nostr_directory::MemberResolutionPolicy::Atomic,
-        )
-        .await;
-    assert!(
-        matches!(result, Err(DirectoryError::KeyPackageRequirements(_))),
-        "{:?}",
-        result.err()
-    );
+    let result = resolve_for_commit(&app.directory(), &bob, &requirements).await;
+    assert_incompatible(result);
     assert!(relay_lists_were_read_from(
         &fetcher,
         "wss://directory.example"
@@ -3252,16 +2936,7 @@ async fn what_only_an_unfinished_batch_returned_decides_nothing() {
     app.account_home().create_account("alice").unwrap();
     let requirements = retention_requirements(&app).await;
     let (bob, carol) = (&accounts[0], &accounts[1]);
-    let limited = fresh_key_package_with_components(
-        &app,
-        bob,
-        false,
-        app.supported_app_component_ids()
-            .into_iter()
-            .filter(|id| *id != cgka_traits::app_components::GROUP_MESSAGE_RETENTION_COMPONENT_ID)
-            .collect(),
-    )
-    .await;
+    let limited = without_retention(&app, bob).await;
     let mut events = fetcher.events.lock().unwrap().clone();
     events.retain(|event| {
         event.kind != KIND_MARMOT_KEY_PACKAGE || event.pubkey != bob.account_id_hex
@@ -3296,11 +2971,7 @@ async fn what_only_an_unfinished_batch_returned_decides_nothing() {
     };
     // Complete reads make the incompatible package the verdict.
     let complete = resolve().await;
-    assert!(
-        matches!(complete, Err(DirectoryError::KeyPackageRequirements(_))),
-        "{:?}",
-        complete.err()
-    );
+    assert_incompatible(complete);
 
     // Batches that stop early alone decide nothing: the retries serve the
     // list and the package again.
@@ -3308,11 +2979,7 @@ async fn what_only_an_unfinished_batch_returned_decides_nothing() {
         .closed_multi_author_reads
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let retried = resolve().await;
-    assert!(
-        matches!(retried, Err(DirectoryError::KeyPackageRequirements(_))),
-        "{:?}",
-        retried.err()
-    );
+    assert_incompatible(retried);
 
     let future_replacement = candidate(
         bob,
@@ -3430,18 +3097,7 @@ async fn what_only_an_unfinished_batch_returned_decides_nothing() {
         unconfirmed.err()
     );
     let now = unix_now_seconds();
-    app.shared_storage()
-        .unwrap()
-        .put_public_key_package_barrier(&storage_sqlite::PublicKeyPackageBarrierRecord {
-            account_id_hex: bob.account_id_hex.clone(),
-            key_package_id: "journaled".into(),
-            event_id_hex: "ab".repeat(32),
-            deleted_event_id: Some(journaled.id),
-            event_created_at: now,
-            observed_at: now,
-            kind: storage_sqlite::PublicKeyPackageBarrierKind::Deletion,
-        })
-        .unwrap();
+    journal_deletion(&app, bob, "journaled".into(), journaled.id, now);
     let barred = resolve().await;
     assert!(
         matches!(barred, Err(DirectoryError::MissingKeyPackage { .. })),
@@ -3498,21 +3154,10 @@ async fn an_unconfirmed_remembered_relay_list_decides_no_incompatibility() {
         let (_dir, app, bob, fetcher) = direct_start_outbox_fixture().await;
         let requirements = retention_requirements(&app).await;
         let directory = app.directory();
-        let resolve = || {
-            directory.resolve_compatible_member_key_packages(
-                vec![bob.account_id_hex.clone()],
-                &requirements,
-                nostr_directory::MemberResolutionPurpose::Commit,
-                nostr_directory::MemberResolutionPolicy::Atomic,
-            )
-        };
+        let resolve = || resolve_for_commit(&directory, &bob, &requirements);
         if remembered {
             let first = resolve().await;
-            assert!(
-                matches!(first, Err(DirectoryError::KeyPackageRequirements(_))),
-                "{:?}",
-                first.err()
-            );
+            assert_incompatible(first);
         }
         for relays in fetcher.events_by_endpoint.lock().unwrap().values_mut() {
             relays.retain(|event| event.kind != KIND_NIP65_RELAY_LIST);
@@ -3543,10 +3188,7 @@ async fn direct_start_reads_a_prewarmed_outbox_when_discovery_fails() {
         .get_mut("wss://directory.example")
         .unwrap()
         .retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE);
-    app.directory()
-        .prewarm_group_member_key_packages(&[bob.account_id_hex.as_str()])
-        .await
-        .unwrap();
+    prewarm(&app, &bob).await;
     *fetcher.failing_endpoint.lock().unwrap() = Some("wss://directory.example".into());
     *fetcher.failing_endpoint_kind.lock().unwrap() = Some(KIND_NIP65_RELAY_LIST);
     let runtime = MarmotAppRuntime::new(app.clone());
@@ -3560,6 +3202,27 @@ async fn direct_start_reads_a_prewarmed_outbox_when_discovery_fails() {
     assert_eq!(groups[0].group_id_hex, hex::encode(created.as_slice()));
     runtime.shutdown().await;
     app.close_storage().unwrap();
+}
+
+fn journal_deletion(
+    app: &MarmotApp,
+    bob: &AccountSummary,
+    slot: String,
+    event_id: String,
+    now: u64,
+) {
+    app.shared_storage()
+        .unwrap()
+        .put_public_key_package_barrier(&storage_sqlite::PublicKeyPackageBarrierRecord {
+            account_id_hex: bob.account_id_hex.clone(),
+            key_package_id: slot,
+            event_id_hex: "ab".repeat(32),
+            deleted_event_id: Some(event_id),
+            event_created_at: now,
+            observed_at: now,
+            kind: storage_sqlite::PublicKeyPackageBarrierKind::Deletion,
+        })
+        .unwrap();
 }
 
 /// A deletion another lookup journals while this one waits on a slow relay
@@ -3585,18 +3248,13 @@ async fn a_deletion_journaled_during_the_read_bars_the_package() {
     };
     entered.notified().await;
     let now = unix_now_seconds();
-    app.shared_storage()
-        .unwrap()
-        .put_public_key_package_barrier(&storage_sqlite::PublicKeyPackageBarrierRecord {
-            account_id_hex: bob.account_id_hex.clone(),
-            key_package_id: package.tag_value("d").unwrap().to_owned(),
-            event_id_hex: "ab".repeat(32),
-            deleted_event_id: Some(package.id.clone()),
-            event_created_at: now,
-            observed_at: now,
-            kind: storage_sqlite::PublicKeyPackageBarrierKind::Deletion,
-        })
-        .unwrap();
+    journal_deletion(
+        &app,
+        &bob,
+        package.tag_value("d").unwrap().to_owned(),
+        package.id,
+        now,
+    );
     release.notify_one();
     let result = lookup.await.unwrap();
     assert!(
@@ -3652,18 +3310,13 @@ async fn a_deletion_journaled_during_the_supplementary_read_bars_the_package() {
     }
     entered.notified().await;
     let now = unix_now_seconds();
-    app.shared_storage()
-        .unwrap()
-        .put_public_key_package_barrier(&storage_sqlite::PublicKeyPackageBarrierRecord {
-            account_id_hex: bob.account_id_hex.clone(),
-            key_package_id: package.tag_value("d").unwrap().to_owned(),
-            event_id_hex: "ab".repeat(32),
-            deleted_event_id: Some(package.id.clone()),
-            event_created_at: now,
-            observed_at: now,
-            kind: storage_sqlite::PublicKeyPackageBarrierKind::Deletion,
-        })
-        .unwrap();
+    journal_deletion(
+        &app,
+        &bob,
+        package.tag_value("d").unwrap().to_owned(),
+        package.id,
+        now,
+    );
     release.notify_one();
     let result = lookup.await.unwrap();
     assert!(
@@ -3730,18 +3383,7 @@ async fn a_deletion_journaled_during_the_proof_leaves_an_unproven_alternate() {
         (entered, release) = next;
     }
     entered.notified().await;
-    app.shared_storage()
-        .unwrap()
-        .put_public_key_package_barrier(&storage_sqlite::PublicKeyPackageBarrierRecord {
-            account_id_hex: bob.account_id_hex.clone(),
-            key_package_id: "preferred".into(),
-            event_id_hex: "ab".repeat(32),
-            deleted_event_id: Some(preferred.id.clone()),
-            event_created_at: now,
-            observed_at: now,
-            kind: storage_sqlite::PublicKeyPackageBarrierKind::Deletion,
-        })
-        .unwrap();
+    journal_deletion(&app, &bob, "preferred".into(), preferred.id, now);
     release.notify_one();
     let result = lookup.await.unwrap();
     assert!(
@@ -4122,20 +3764,7 @@ async fn legacy_slots_never_select_or_mask_current_slots() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn availability_expired() {
     let (_root, app, accounts, fetcher) = member_resolution_fixture(1, false).await;
-    let owner = app
-        .account_home()
-        .create_account("availability-owner")
-        .unwrap();
-    app.directory()
-        .remember_directory_follow_list_for_test(
-            &owner.account_id_hex,
-            &nostr_directory::FetchedFollowList {
-                follows: vec![accounts[0].account_id_hex.clone()],
-                source_relays: Vec::new(),
-                created_at: 0,
-            },
-        )
-        .unwrap();
+    let owner = availability_owner(&app, &accounts[0]);
     let expired = package_expiring_at(&app, &accounts[0], unix_now_seconds() - 1, false);
     let mut publication = member_resolution_key_package_event(
         &accounts[0],
@@ -4150,21 +3779,10 @@ async fn availability_expired() {
         .retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE);
     fetcher.events.lock().unwrap().push(publication);
 
-    let status = app
-        .directory()
-        .refresh_follow_availability(&crate::directory_resources::directory_account(&owner))
-        .await
-        .unwrap();
+    let status = refresh_availability(&app, &owner).await;
     assert_eq!(status.ready, 0);
     assert_eq!(status.unknown, 1);
-    let page = app
-        .directory()
-        .follow_availability_page(
-            &crate::directory_resources::directory_account(&owner),
-            None,
-            100,
-        )
-        .unwrap();
+    let page = availability_page(&app, &owner);
     assert_eq!(
         page.rows[0].state,
         nostr_directory::FollowAvailabilityState::Unknown
@@ -4177,20 +3795,7 @@ async fn availability_obsolete_only() {
     let now = unix_now_seconds();
     let clock = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(now));
     app.inner_mut().directory_test_clock = Some(clock.clone());
-    let owner = app
-        .account_home()
-        .create_account("availability-owner")
-        .unwrap();
-    app.directory()
-        .remember_directory_follow_list_for_test(
-            &owner.account_id_hex,
-            &nostr_directory::FetchedFollowList {
-                follows: vec![account.account_id_hex.clone()],
-                source_relays: Vec::new(),
-                created_at: 0,
-            },
-        )
-        .unwrap();
+    let owner = availability_owner(&app, &account);
 
     let (entered, release) = fetcher.hold_fetches();
     let task_app = app.clone();
@@ -4212,17 +3817,7 @@ async fn availability_obsolete_only() {
         selection_availability_states(&app, &owner)[&account.account_id_hex],
         nostr_directory::FollowAvailabilityState::NotFound
     );
-    let checked_at = app
-        .directory()
-        .follow_availability_page(
-            &crate::directory_resources::directory_account(&owner),
-            None,
-            100,
-        )
-        .unwrap()
-        .rows[0]
-        .checked_at
-        .unwrap();
+    let checked_at = availability_page(&app, &owner).rows[0].checked_at.unwrap();
     app.shared_storage()
         .unwrap()
         .put_public_key_package_replacement(&storage_sqlite::PublicKeyPackageReplacementRecord {
@@ -4243,20 +3838,7 @@ async fn availability_obsolete_only() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn availability_multi_slot() {
     let (_root, app, accounts, fetcher) = member_resolution_fixture(1, false).await;
-    let owner = app
-        .account_home()
-        .create_account("availability-owner")
-        .unwrap();
-    app.directory()
-        .remember_directory_follow_list_for_test(
-            &owner.account_id_hex,
-            &nostr_directory::FetchedFollowList {
-                follows: vec![accounts[0].account_id_hex.clone()],
-                source_relays: Vec::new(),
-                created_at: 0,
-            },
-        )
-        .unwrap();
+    let owner = availability_owner(&app, &accounts[0]);
     let last_resort = package_expiring_at(&app, &accounts[0], unix_now_seconds() + 3_000, true);
     let mut publication = member_resolution_key_package_event(&accounts[0], last_resort);
     publication.id = "bb".repeat(32);
@@ -4279,20 +3861,9 @@ async fn availability_multi_slot() {
     };
     assert_eq!(selected.value.len(), 1);
 
-    let status = app
-        .directory()
-        .refresh_follow_availability(&crate::directory_resources::directory_account(&owner))
-        .await
-        .unwrap();
+    let status = refresh_availability(&app, &owner).await;
     assert_eq!(status.ready, 1, "{status:?}");
-    let page = app
-        .directory()
-        .follow_availability_page(
-            &crate::directory_resources::directory_account(&owner),
-            None,
-            100,
-        )
-        .unwrap();
+    let page = availability_page(&app, &owner);
     assert_eq!(
         page.rows[0].state,
         nostr_directory::FollowAvailabilityState::Ready,
@@ -4303,20 +3874,7 @@ async fn availability_multi_slot() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn availability_fenced_first_slot_uses_alternative() {
     let (_root, app, accounts, fetcher) = member_resolution_fixture(1, false).await;
-    let owner = app
-        .account_home()
-        .create_account("availability-owner")
-        .unwrap();
-    app.directory()
-        .remember_directory_follow_list_for_test(
-            &owner.account_id_hex,
-            &nostr_directory::FetchedFollowList {
-                follows: vec![accounts[0].account_id_hex.clone()],
-                source_relays: Vec::new(),
-                created_at: 0,
-            },
-        )
-        .unwrap();
+    let owner = availability_owner(&app, &accounts[0]);
     let first = fetcher
         .events
         .lock()
@@ -4359,20 +3917,9 @@ async fn availability_fenced_first_slot_uses_alternative() {
         })
         .unwrap();
 
-    let status = app
-        .directory()
-        .refresh_follow_availability(&crate::directory_resources::directory_account(&owner))
-        .await
-        .unwrap();
+    let status = refresh_availability(&app, &owner).await;
     assert_eq!(status.ready, 1, "{status:?}");
-    let page = app
-        .directory()
-        .follow_availability_page(
-            &crate::directory_resources::directory_account(&owner),
-            None,
-            100,
-        )
-        .unwrap();
+    let page = availability_page(&app, &owner);
     assert_eq!(
         page.rows[0].state,
         nostr_directory::FollowAvailabilityState::Ready
@@ -4386,20 +3933,7 @@ async fn availability_fenced_first_slot_uses_alternative() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn availability_recovery_stays_bounded() {
     let (_root, app, accounts, fetcher) = member_resolution_fixture(1, false).await;
-    let owner = app
-        .account_home()
-        .create_account("availability-owner")
-        .unwrap();
-    app.directory()
-        .remember_directory_follow_list_for_test(
-            &owner.account_id_hex,
-            &nostr_directory::FetchedFollowList {
-                follows: vec![accounts[0].account_id_hex.clone()],
-                source_relays: Vec::new(),
-                created_at: 0,
-            },
-        )
-        .unwrap();
+    let owner = availability_owner(&app, &accounts[0]);
 
     let omitted = fetcher
         .events
@@ -4439,11 +3973,7 @@ async fn availability_recovery_stays_bounded() {
         by_endpoint.insert("wss://outbox-4.example".into(), vec![omitted]);
     }
 
-    let status = app
-        .directory()
-        .refresh_follow_availability(&crate::directory_resources::directory_account(&owner))
-        .await
-        .unwrap();
+    let status = refresh_availability(&app, &owner).await;
     assert_eq!(status.unknown, 1, "{status:?}");
     assert_eq!(status.not_found, 0, "{status:?}");
     let requests = fetcher.requests.lock().unwrap();
@@ -4455,14 +3985,7 @@ async fn availability_recovery_stays_bounded() {
     );
     drop(requests);
 
-    let page = app
-        .directory()
-        .follow_availability_page(
-            &crate::directory_resources::directory_account(&owner),
-            None,
-            100,
-        )
-        .unwrap();
+    let page = availability_page(&app, &owner);
     assert_eq!(
         page.rows[0].state,
         nostr_directory::FollowAvailabilityState::Unknown,
@@ -4480,25 +4003,8 @@ async fn availability_discovery_is_bounded() {
             .collect(),
     )
     .await;
-    let owner = app
-        .account_home()
-        .create_account("availability-owner")
-        .unwrap();
-    app.directory()
-        .remember_directory_follow_list_for_test(
-            &owner.account_id_hex,
-            &nostr_directory::FetchedFollowList {
-                follows: vec![accounts[0].account_id_hex.clone()],
-                source_relays: Vec::new(),
-                created_at: 0,
-            },
-        )
-        .unwrap();
-    let status = app
-        .directory()
-        .refresh_follow_availability(&crate::directory_resources::directory_account(&owner))
-        .await
-        .unwrap();
+    let owner = availability_owner(&app, &accounts[0]);
+    let status = refresh_availability(&app, &owner).await;
     assert_eq!(status.ready, 1, "{status:?}");
     let requests = fetcher.requests.lock().unwrap();
     assert!(requests.iter().any(|request| {
@@ -4552,21 +4058,8 @@ async fn availability_unusable_cached_route_rediscovers() {
         by_endpoint.insert("wss://directory.example".into(), vec![relay_list]);
         by_endpoint.insert("wss://usable.example".into(), vec![package]);
     }
-    app.directory()
-        .remember_directory_follow_list_for_test(
-            &owner.account_id_hex,
-            &nostr_directory::FetchedFollowList {
-                follows: vec![account.account_id_hex.clone()],
-                source_relays: Vec::new(),
-                created_at: 0,
-            },
-        )
-        .unwrap();
-    let status = app
-        .directory()
-        .refresh_follow_availability(&crate::directory_resources::directory_account(&owner))
-        .await
-        .unwrap();
+    remember_follows(&app, &owner, vec![account.account_id_hex.clone()]);
+    let status = refresh_availability(&app, &owner).await;
     assert_eq!(status.ready, 1, "{status:?}");
 }
 
@@ -4577,32 +4070,16 @@ async fn availability_live_deletions_are_fenced() {
         .account_home()
         .create_account("availability-live-delete-owner")
         .unwrap();
-    app.directory()
-        .remember_directory_follow_list_for_test(
-            &owner.account_id_hex,
-            &nostr_directory::FetchedFollowList {
-                follows: accounts
-                    .iter()
-                    .map(|account| account.account_id_hex.clone())
-                    .collect(),
-                source_relays: Vec::new(),
-                created_at: 0,
-            },
-        )
-        .unwrap();
-    app.directory()
-        .refresh_follow_availability(&crate::directory_resources::directory_account(&owner))
-        .await
-        .unwrap();
-    let rows = app
-        .directory()
-        .follow_availability_page(
-            &crate::directory_resources::directory_account(&owner),
-            None,
-            100,
-        )
-        .unwrap()
-        .rows;
+    remember_follows(
+        &app,
+        &owner,
+        accounts
+            .iter()
+            .map(|account| account.account_id_hex.clone())
+            .collect(),
+    );
+    refresh_availability(&app, &owner).await;
+    let rows = availability_page(&app, &owner).rows;
     let selected = |index: usize| {
         rows.iter()
             .find(|row| row.account_id_hex == accounts[index].account_id_hex)
@@ -4650,34 +4127,10 @@ async fn availability_live_deletions_are_fenced() {
 #[tokio::test]
 async fn availability_deleted_stays_not_found() {
     let (_root, app, accounts, fetcher) = member_resolution_fixture(1, false).await;
-    let owner = app
-        .account_home()
-        .create_account("availability-owner")
-        .unwrap();
-    app.directory()
-        .remember_directory_follow_list_for_test(
-            &owner.account_id_hex,
-            &nostr_directory::FetchedFollowList {
-                follows: vec![accounts[0].account_id_hex.clone()],
-                source_relays: Vec::new(),
-                created_at: 0,
-            },
-        )
-        .unwrap();
-    app.directory()
-        .refresh_follow_availability(&crate::directory_resources::directory_account(&owner))
-        .await
-        .unwrap();
+    let owner = availability_owner(&app, &accounts[0]);
+    refresh_availability(&app, &owner).await;
 
-    let selected = app
-        .directory()
-        .follow_availability_page(
-            &crate::directory_resources::directory_account(&owner),
-            None,
-            100,
-        )
-        .unwrap()
-        .rows[0]
+    let selected = availability_page(&app, &owner).rows[0]
         .key_package_event_id
         .clone()
         .unwrap();
@@ -4693,10 +4146,7 @@ async fn availability_deleted_stays_not_found() {
     fetcher.events.lock().unwrap().push(deletion.clone());
     app.directory()
         .reset_availability_for_test(&owner.account_id_hex);
-    app.directory()
-        .refresh_follow_availability(&crate::directory_resources::directory_account(&owner))
-        .await
-        .unwrap();
+    refresh_availability(&app, &owner).await;
     let shared_revision = app
         .shared_storage()
         .unwrap()
@@ -4735,10 +4185,7 @@ async fn availability_deleted_stays_not_found() {
     app.drop_account_caches(&owner.label);
     app.directory()
         .reset_availability_for_test(&owner.account_id_hex);
-    app.directory()
-        .refresh_follow_availability(&crate::directory_resources::directory_account(&owner))
-        .await
-        .unwrap();
+    refresh_availability(&app, &owner).await;
     assert_eq!(
         selection_availability_states(&app, &owner)[&accounts[0].account_id_hex],
         nostr_directory::FollowAvailabilityState::Unknown,
@@ -5265,20 +4712,8 @@ async fn availability_primary_deletion_invalidates_derived_secondary_across_stal
     );
     *fetcher.events.lock().unwrap() = vec![nip65.clone(), inbox.clone(), kp_s_old.clone()];
 
-    app.directory()
-        .remember_directory_follow_list_for_test(
-            &owner.account_id_hex,
-            &nostr_directory::FetchedFollowList {
-                follows: vec![bob.account_id_hex.clone()],
-                source_relays: Vec::new(),
-                created_at: 0,
-            },
-        )
-        .unwrap();
-    app.directory()
-        .refresh_follow_availability(&crate::directory_resources::directory_account(&owner))
-        .await
-        .unwrap();
+    remember_follows(&app, &owner, vec![bob.account_id_hex.clone()]);
+    refresh_availability(&app, &owner).await;
     assert_eq!(
         selection_availability_states(&app, &owner)[&bob.account_id_hex],
         FollowAvailabilityState::Ready
@@ -5302,10 +4737,7 @@ async fn availability_primary_deletion_invalidates_derived_secondary_across_stal
     // deletion must stay Unknown, never resurrecting Ready.
     app.directory()
         .reset_availability_for_test(&owner.account_id_hex);
-    app.directory()
-        .refresh_follow_availability(&crate::directory_resources::directory_account(&owner))
-        .await
-        .unwrap();
+    refresh_availability(&app, &owner).await;
     assert_eq!(
         selection_availability_states(&app, &owner)[&bob.account_id_hex],
         FollowAvailabilityState::Unknown,
@@ -5316,10 +4748,7 @@ async fn availability_primary_deletion_invalidates_derived_secondary_across_stal
     *fetcher.events.lock().unwrap() = vec![nip65, inbox, kp_s_new];
     app.directory()
         .reset_availability_for_test(&owner.account_id_hex);
-    app.directory()
-        .refresh_follow_availability(&crate::directory_resources::directory_account(&owner))
-        .await
-        .unwrap();
+    refresh_availability(&app, &owner).await;
     assert_eq!(
         selection_availability_states(&app, &owner)[&bob.account_id_hex],
         FollowAvailabilityState::Ready
@@ -5455,29 +4884,14 @@ async fn availability_falls_back_to_same_device_sibling_when_newer_slot_is_journ
             .unwrap();
     }
 
-    app.directory()
-        .remember_directory_follow_list_for_test(
-            &owner.account_id_hex,
-            &nostr_directory::FetchedFollowList {
-                follows: vec![bob.account_id_hex.clone(), carol.account_id_hex.clone()],
-                source_relays: Vec::new(),
-                created_at: 0,
-            },
-        )
-        .unwrap();
-    app.directory()
-        .refresh_follow_availability(&crate::directory_resources::directory_account(&owner))
-        .await
-        .unwrap();
+    remember_follows(
+        &app,
+        &owner,
+        vec![bob.account_id_hex.clone(), carol.account_id_hex.clone()],
+    );
+    refresh_availability(&app, &owner).await;
 
-    let rows: BTreeMap<_, _> = app
-        .directory()
-        .follow_availability_page(
-            &crate::directory_resources::directory_account(&owner),
-            None,
-            100,
-        )
-        .unwrap()
+    let rows: BTreeMap<_, _> = availability_page(&app, &owner)
         .rows
         .into_iter()
         .map(|row| (row.account_id_hex.clone(), row))

@@ -160,6 +160,22 @@ fn kind5_targets(relay: &ScriptedPushRelayClient) -> Vec<String> {
         .collect()
 }
 
+fn inventory_app(
+    directory: &tempfile::TempDir,
+    relay: &Arc<ScriptedPushRelayClient>,
+    fetcher: &Arc<MemberResolutionDirectoryFetcher>,
+) -> MarmotApp {
+    let mut app =
+        MarmotApp::with_relay(directory.path(), DIRECTORY).with_test_relay_client(relay.clone());
+    app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
+        Some(Duration::from_secs(120)),
+        relay.clone(),
+        fetcher.clone(),
+        false,
+    );
+    app
+}
+
 async fn inventory_fixture() -> (
     tempfile::TempDir,
     MarmotApp,
@@ -172,14 +188,7 @@ async fn inventory_fixture() -> (
     let account = home.create_account("inventory").unwrap();
     let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let mut app =
-        MarmotApp::with_relay(directory.path(), DIRECTORY).with_test_relay_client(relay.clone());
-    app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
-        Some(Duration::from_secs(120)),
-        relay.clone(),
-        fetcher.clone(),
-        false,
-    );
+    let app = inventory_app(&directory, &relay, &fetcher);
     (directory, app, account, fetcher, relay)
 }
 
@@ -394,42 +403,56 @@ fn slot_deletion_tags(account: &AccountSummary, slot_id: &str) -> Vec<Vec<String
     ]
 }
 
+fn withdrawal_fixture() -> impl std::future::Future<
+    Output = (
+        tempfile::TempDir,
+        MarmotAppRuntime,
+        AccountSummary,
+        Arc<ScriptedPushRelayClient>,
+    ),
+> {
+    crate::client::boxed(|| async {
+        let directory = tempfile::tempdir().unwrap();
+        let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        fetcher.serve_relay_lists_published_through(relay.clone());
+        let mut app = MarmotApp::with_relay_and_config(
+            directory.path(),
+            DIRECTORY,
+            // This device's one slot; the session owns withdrawing the
+            // derived post-quantum slot with it.
+            MarmotAppConfig::default()
+                .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID]),
+        )
+        .with_test_relay_client(relay.clone());
+        app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
+            Some(Duration::from_secs(120)),
+            relay.clone(),
+            fetcher.clone(),
+            false,
+        );
+        let runtime = MarmotAppRuntime::new(app.clone());
+        runtime.start().await.unwrap();
+        let created = runtime
+            .create_identity(AccountSetupRequest {
+                default_relays: vec![endpoint(DIRECTORY)],
+                bootstrap_relays: vec![endpoint(DIRECTORY)],
+                publish_initial_key_package: false,
+                ..AccountSetupRequest::default()
+            })
+            .await
+            .unwrap();
+        let account = created.account;
+        // Other devices' publications of this account, in their own slots.
+        let (older, newer, other) = same_slot_events(&app, &account).await;
+        seed_fetcher(&fetcher, &account, vec![older, newer, other], &[DIRECTORY]);
+        (directory, runtime, account, relay)
+    })
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sign_out_deletes_this_devices_slot_with_every_version_in_it() {
-    let directory = tempfile::tempdir().unwrap();
-    let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    fetcher.serve_relay_lists_published_through(relay.clone());
-    let mut app = MarmotApp::with_relay_and_config(
-        directory.path(),
-        DIRECTORY,
-        // This device's one slot; the session owns withdrawing the
-        // derived post-quantum slot with it.
-        MarmotAppConfig::default()
-            .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID]),
-    )
-    .with_test_relay_client(relay.clone());
-    app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
-        Some(Duration::from_secs(120)),
-        relay.clone(),
-        fetcher.clone(),
-        false,
-    );
-    let runtime = MarmotAppRuntime::new(app.clone());
-    runtime.start().await.unwrap();
-    let created = runtime
-        .create_identity(AccountSetupRequest {
-            default_relays: vec![endpoint(DIRECTORY)],
-            bootstrap_relays: vec![endpoint(DIRECTORY)],
-            publish_initial_key_package: false,
-            ..AccountSetupRequest::default()
-        })
-        .await
-        .unwrap();
-    let account = created.account;
-    // Other devices' publications of this account, in their own slots.
-    let (older, newer, other) = same_slot_events(&app, &account).await;
-    seed_fetcher(&fetcher, &account, vec![older, newer, other], &[DIRECTORY]);
+    let (_directory, runtime, account, relay) = withdrawal_fixture().await;
     // Two publications in this device's slot: a superseded one and the
     // current one.
     for _ in 0..2 {
@@ -469,40 +492,7 @@ async fn sign_out_deletes_this_devices_slot_with_every_version_in_it() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wipe_deletes_no_key_package_this_device_did_not_publish() {
-    let directory = tempfile::tempdir().unwrap();
-    let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    fetcher.serve_relay_lists_published_through(relay.clone());
-    let mut app = MarmotApp::with_relay_and_config(
-        directory.path(),
-        DIRECTORY,
-        // This device's one slot; the session owns withdrawing the
-        // derived post-quantum slot with it.
-        MarmotAppConfig::default()
-            .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID]),
-    )
-    .with_test_relay_client(relay.clone());
-    app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
-        Some(Duration::from_secs(120)),
-        relay.clone(),
-        fetcher.clone(),
-        false,
-    );
-    let runtime = MarmotAppRuntime::new(app.clone());
-    runtime.start().await.unwrap();
-    let created = runtime
-        .create_identity(AccountSetupRequest {
-            default_relays: vec![endpoint(DIRECTORY)],
-            bootstrap_relays: vec![endpoint(DIRECTORY)],
-            publish_initial_key_package: false,
-            ..AccountSetupRequest::default()
-        })
-        .await
-        .unwrap();
-    let account = created.account;
-    // Other devices' publications of this account, in their own slots.
-    let (older, newer, other) = same_slot_events(&app, &account).await;
-    seed_fetcher(&fetcher, &account, vec![older, newer, other], &[DIRECTORY]);
+    let (_directory, runtime, account, relay) = withdrawal_fixture().await;
     runtime
         .rotate_key_package(&account.account_id_hex)
         .await
@@ -580,14 +570,7 @@ async fn runtime_inventory_fixture() -> (
     let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
     let relay = Arc::new(ScriptedPushRelayClient::default());
     fetcher.serve_relay_lists_published_through(relay.clone());
-    let mut app =
-        MarmotApp::with_relay(directory.path(), DIRECTORY).with_test_relay_client(relay.clone());
-    app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
-        Some(Duration::from_secs(120)),
-        relay.clone(),
-        fetcher.clone(),
-        false,
-    );
+    let app = inventory_app(&directory, &relay, &fetcher);
     let runtime = MarmotAppRuntime::new(app);
     runtime.start().await.unwrap();
     let created = runtime
@@ -877,14 +860,7 @@ async fn local_inventory_reports_signed_pending_replacement() {
     let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
     let relay = Arc::new(ScriptedPushRelayClient::default());
     relay.block_next_publish();
-    let mut app =
-        MarmotApp::with_relay(directory.path(), DIRECTORY).with_test_relay_client(relay.clone());
-    app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
-        Some(Duration::from_secs(120)),
-        relay.clone(),
-        fetcher.clone(),
-        false,
-    );
+    let app = inventory_app(&directory, &relay, &fetcher);
     let runtime = MarmotAppRuntime::new(app);
     runtime.start().await.unwrap();
     let create_runtime = runtime.clone();
