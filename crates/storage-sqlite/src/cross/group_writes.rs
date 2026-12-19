@@ -1185,118 +1185,56 @@ mod tests {
     #[test]
     fn reinit_lineage_writes_move_both_endpoints_including_replace_collisions() {
         let storage = SqliteAccountStorage::in_memory().unwrap();
-        let g1 = GroupId::new(vec![1; 16]);
-        let g2 = GroupId::new(vec![2; 16]);
-        let g3 = GroupId::new(vec![3; 16]);
-        let g4 = GroupId::new(vec![4; 16]);
-        let untouched = GroupId::new(vec![9; 16]);
+        let [g1, g2, g3, g4, untouched] = [1, 2, 3, 4, 9].map(|id| GroupId::new(vec![id; 16]));
+        let state = |group| generation(&storage, group).state;
+        let exercise = |target: &str, [k1, k2, k3, k4]: [&dyn rusqlite::ToSql; 4]| {
+            let replace = format!("INSERT OR REPLACE INTO {target} VALUES (?1, ?2, ?3, 33, ?4)");
+            let before = (state(&g1), state(&g2), state(&untouched));
+            storage
+                .lock()
+                .unwrap()
+                .execute(
+                    &format!("INSERT INTO {target} VALUES (?1, ?2, 4, 33, 100)"),
+                    [k1, k2],
+                )
+                .unwrap();
+            assert!(state(&g1) > before.0);
+            assert!(state(&g2) > before.1);
+            assert_eq!(state(&untouched), before.2);
 
-        let before = (
-            generation(&storage, &g1).state,
-            generation(&storage, &g2).state,
-            generation(&storage, &untouched).state,
+            // Collision on PK(predecessor_group_id): replacing (g1 -> g2) with (g1 -> g3) moves g2 too.
+            let before = (state(&g2), state(&g3));
+            storage
+                .lock()
+                .unwrap()
+                .execute(&replace, rusqlite::params![k1, k3, 5, 200])
+                .unwrap();
+            assert!(state(&g2) > before.0);
+            assert!(state(&g3) > before.1);
+
+            // Collision on UNIQUE(successor_group_id): replacing (g1 -> g3) with (g4 -> g3) moves g1 too.
+            let before = (state(&g1), state(&g4));
+            storage
+                .lock()
+                .unwrap()
+                .execute(&replace, rusqlite::params![k4, k3, 6, 300])
+                .unwrap();
+            assert!(state(&g1) > before.0);
+            assert!(state(&g4) > before.1);
+        };
+        exercise(
+            "cgka_group_reinit_lineage
+             (predecessor_group_id, successor_group_id, old_group_epoch, new_ciphersuite, authenticated_at)",
+            [&g1.as_slice(), &g2.as_slice(), &g3.as_slice(), &g4.as_slice()],
         );
-        storage
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO cgka_group_reinit_lineage
-                 (predecessor_group_id, successor_group_id, old_group_epoch, new_ciphersuite, authenticated_at)
-                 VALUES (?1, ?2, 4, 33, 100)",
-                rusqlite::params![g1.as_slice(), g2.as_slice()],
-            )
-            .unwrap();
-        assert!(generation(&storage, &g1).state > before.0);
-        assert!(generation(&storage, &g2).state > before.1);
-        assert_eq!(generation(&storage, &untouched).state, before.2);
-
-        // Collision on PK(predecessor_group_id): replacing (g1 -> g2) with (g1 -> g3) moves g2 too.
-        let before_g2 = generation(&storage, &g2).state;
-        let before_g3 = generation(&storage, &g3).state;
-        storage
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT OR REPLACE INTO cgka_group_reinit_lineage
-                 (predecessor_group_id, successor_group_id, old_group_epoch, new_ciphersuite, authenticated_at)
-                 VALUES (?1, ?2, 5, 33, 200)",
-                rusqlite::params![g1.as_slice(), g3.as_slice()],
-            )
-            .unwrap();
-        assert!(generation(&storage, &g2).state > before_g2);
-        assert!(generation(&storage, &g3).state > before_g3);
-
-        // Collision on UNIQUE(successor_group_id): replacing (g1 -> g3) with (g4 -> g3) moves g1 too.
-        let before_g1 = generation(&storage, &g1).state;
-        let before_g4 = generation(&storage, &g4).state;
-        storage
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT OR REPLACE INTO cgka_group_reinit_lineage
-                 (predecessor_group_id, successor_group_id, old_group_epoch, new_ciphersuite, authenticated_at)
-                 VALUES (?1, ?2, 6, 33, 300)",
-                rusqlite::params![g4.as_slice(), g3.as_slice()],
-            )
-            .unwrap();
-        assert!(generation(&storage, &g1).state > before_g1);
-        assert!(generation(&storage, &g4).state > before_g4);
 
         // Repeat for app_group_reinit_continuity (HEX_ID two-endpoint table).
-        let app_before = (
-            generation(&storage, &g1).state,
-            generation(&storage, &g2).state,
-            generation(&storage, &untouched).state,
+        let [h1, h2, h3, h4] = [&g1, &g2, &g3, &g4].map(|group| hex::encode(group.as_slice()));
+        exercise(
+            "app_group_reinit_continuity
+             (predecessor_group_id_hex, successor_group_id_hex, old_group_epoch, new_ciphersuite, stitched_at)",
+            [&h1, &h2, &h3, &h4],
         );
-        let (h1, h2, h3, h4) = (
-            hex::encode(g1.as_slice()),
-            hex::encode(g2.as_slice()),
-            hex::encode(g3.as_slice()),
-            hex::encode(g4.as_slice()),
-        );
-        storage
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO app_group_reinit_continuity
-                 (predecessor_group_id_hex, successor_group_id_hex, old_group_epoch, new_ciphersuite, stitched_at)
-                 VALUES (?1, ?2, 4, 33, 100)",
-                rusqlite::params![&h1, &h2],
-            )
-            .unwrap();
-        assert!(generation(&storage, &g1).state > app_before.0);
-        assert!(generation(&storage, &g2).state > app_before.1);
-        assert_eq!(generation(&storage, &untouched).state, app_before.2);
-
-        let before_app_g2 = generation(&storage, &g2).state;
-        let before_app_g3 = generation(&storage, &g3).state;
-        storage
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT OR REPLACE INTO app_group_reinit_continuity
-                 (predecessor_group_id_hex, successor_group_id_hex, old_group_epoch, new_ciphersuite, stitched_at)
-                 VALUES (?1, ?2, 5, 33, 200)",
-                rusqlite::params![&h1, &h3],
-            )
-            .unwrap();
-        assert!(generation(&storage, &g2).state > before_app_g2);
-        assert!(generation(&storage, &g3).state > before_app_g3);
-
-        let before_app_g1 = generation(&storage, &g1).state;
-        let before_app_g4 = generation(&storage, &g4).state;
-        storage
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT OR REPLACE INTO app_group_reinit_continuity
-                 (predecessor_group_id_hex, successor_group_id_hex, old_group_epoch, new_ciphersuite, stitched_at)
-                 VALUES (?1, ?2, 6, 33, 300)",
-                rusqlite::params![&h4, &h3],
-            )
-            .unwrap();
-        assert!(generation(&storage, &g1).state > before_app_g1);
-        assert!(generation(&storage, &g4).state > before_app_g4);
     }
 
     fn write_device_group(storage: &SqliteAccountStorage, group: &GroupId) {
@@ -1470,26 +1408,19 @@ mod tests {
     fn a_write_moves_the_files_count_once_another_connection_can_read_it() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("group-writes.sqlite");
-        let open = || {
-            SqliteAccountStorage::from_connection_with_options(
-                rusqlite::Connection::open(&path).unwrap(),
-                crate::SqliteStorageOptions::default(),
-            )
-            .unwrap()
-        };
-        let engine = open();
-        let app = open();
+        let engine = open_file(&path);
+        let app = open_file(&path);
         assert!(!engine.shares_connection_with(&app));
         let group = GroupId::new(vec![4; 16]);
         let before = generation(&engine, &group);
         let writes = engine.write_count();
 
-        app.lock().unwrap().execute_batch("BEGIN").unwrap();
+        execute(&app, "BEGIN");
         write_device_group(&app, &group);
         assert_eq!(generation(&engine, &group), before);
         assert_eq!(engine.write_count(), writes);
 
-        app.lock().unwrap().execute_batch("COMMIT").unwrap();
+        execute(&app, "COMMIT");
         assert!(generation(&engine, &group).state > before.state);
         assert!(engine.write_count() > writes);
     }
@@ -1501,6 +1432,10 @@ mod tests {
         )
         .unwrap()
     }
+
+    const INSERT_UNTRUSTED: &str =
+        "INSERT INTO device_groups (group_id_hex, trust, key_package_ref_hex, recorded_at)
+             VALUES ('ff', 'untrusted', NULL, 0)";
 
     fn execute(storage: &SqliteAccountStorage, sql: &str) {
         storage.lock().unwrap().execute_batch(sql).unwrap();
@@ -1831,44 +1766,28 @@ mod tests {
         assert!(!moved(), "a group's write or a KeyPackage write");
 
         let group_hex = hex::encode(group.as_slice());
-        for (sql, moves) in [
-            (
-                format!(
-                    "INSERT INTO account_recovery_epoch_gaps
-                         (group_id, stalled_epoch, evidence_floor_epoch, opened_at_ms, updated_at_ms)
-                     VALUES (x'{group_hex}', 0, 0, 0, 0)"
-                ),
-                true,
+        for sql in [
+            &format!(
+                "INSERT INTO account_recovery_epoch_gaps
+                     (group_id, stalled_epoch, evidence_floor_epoch, opened_at_ms, updated_at_ms)
+                 VALUES (x'{group_hex}', 0, 0, 0, 0)"
             ),
-            (
-                "UPDATE account_recovery_epoch_gaps SET exhausted = 1, parked_at_ms = 2".to_owned(),
-                true,
+            "UPDATE account_recovery_epoch_gaps SET exhausted = 1, parked_at_ms = 2",
+            "DELETE FROM account_recovery_epoch_gaps",
+            &format!(
+                "INSERT INTO account_recovery_copies (group_id, install_epoch)
+                 VALUES (x'{group_hex}', 0)"
             ),
-            ("DELETE FROM account_recovery_epoch_gaps".to_owned(), true),
-            (
-                format!(
-                    "INSERT INTO account_recovery_copies (group_id, install_epoch)
-                     VALUES (x'{group_hex}', 0)"
-                ),
-                true,
+            "UPDATE account_recovery_copies SET floor_seconds = 4, notice_revision = 1,
+                 noticed_at_seconds = 4",
+            &format!(
+                "INSERT OR REPLACE INTO account_recovery_copies (group_id, install_epoch)
+                 VALUES (x'{group_hex}', 1)"
             ),
-            (
-                "UPDATE account_recovery_copies SET floor_seconds = 4, notice_revision = 1,
-                     noticed_at_seconds = 4"
-                    .to_owned(),
-                true,
-            ),
-            (
-                format!(
-                    "INSERT OR REPLACE INTO account_recovery_copies (group_id, install_epoch)
-                     VALUES (x'{group_hex}', 1)"
-                ),
-                true,
-            ),
-            ("DELETE FROM account_recovery_copies".to_owned(), true),
+            "DELETE FROM account_recovery_copies",
         ] {
-            execute(&storage, &sql);
-            assert_eq!(moved(), moves, "{sql}");
+            execute(&storage, sql);
+            assert!(moved(), "{sql}");
         }
     }
 
@@ -1949,11 +1868,7 @@ mod tests {
         drop(reopened);
 
         let raw = rusqlite::Connection::open(&path).unwrap();
-        raw.execute_batch(
-            "INSERT INTO device_groups (group_id_hex, trust, key_package_ref_hex, recorded_at)
-             VALUES ('ff', 'untrusted', NULL, 0)",
-        )
-        .unwrap();
+        raw.execute_batch(INSERT_UNTRUSTED).unwrap();
         let before = {
             let counts = engine.group_writes.lock();
             (counts.writes, counts.key_packages, counts.recovery_notices)
@@ -2128,13 +2043,7 @@ mod tests {
 
         let guard = app.lock().unwrap();
         app.connection.begin_close();
-        guard
-            .execute(
-                "INSERT INTO device_groups (group_id_hex, trust, key_package_ref_hex, recorded_at)
-                 VALUES ('ff', 'untrusted', NULL, 0)",
-                [],
-            )
-            .unwrap();
+        guard.execute(INSERT_UNTRUSTED, []).unwrap();
         engine.write_count();
         drop(guard);
         engine.write_count();
@@ -2169,13 +2078,7 @@ mod tests {
             started.recv().unwrap();
             let late = SqliteAccountStorage::from_opened(opened).unwrap();
             let guard = late.lock().unwrap();
-            guard
-                .execute(
-                    "INSERT INTO device_groups (group_id_hex, trust, key_package_ref_hex, recorded_at)
-                     VALUES ('ff', 'untrusted', NULL, 0)",
-                    [],
-                )
-                .unwrap();
+            guard.execute(INSERT_UNTRUSTED, []).unwrap();
             committed.send(()).unwrap();
             released.recv().unwrap();
             drop(guard);
@@ -2228,11 +2131,7 @@ mod tests {
         expect_uncounted_writes_for_test(&path);
 
         let raw = rusqlite::Connection::open(&path).unwrap();
-        raw.execute_batch(
-            "INSERT INTO device_groups (group_id_hex, trust, key_package_ref_hex, recorded_at)
-             VALUES ('ff', 'untrusted', NULL, 0)",
-        )
-        .unwrap();
+        raw.execute_batch(INSERT_UNTRUSTED).unwrap();
         write_device_group(&app, &GroupId::new(vec![13; 16]));
         let before = generation(&engine, &group);
         engine.write_count();
@@ -2255,11 +2154,7 @@ mod tests {
         expect_uncounted_writes_for_test(&link);
 
         let raw = rusqlite::Connection::open(&real).unwrap();
-        raw.execute_batch(
-            "INSERT INTO device_groups (group_id_hex, trust, key_package_ref_hex, recorded_at)
-             VALUES ('ff', 'untrusted', NULL, 0)",
-        )
-        .unwrap();
+        raw.execute_batch(INSERT_UNTRUSTED).unwrap();
         let before = generation(&engine, &group);
         engine.write_count();
         assert!(generation(&engine, &group).committed > before.committed);

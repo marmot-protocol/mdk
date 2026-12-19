@@ -97,7 +97,7 @@ define_openmls_value_labels! {
 
 pub(super) const VALUE_STORAGE_KEY_V1: &[u8] = b"mdk.openmls.value-key.v1";
 
-pub(crate) fn build_key(label: &[u8], key: Vec<u8>) -> Vec<u8> {
+pub(crate) fn build_key(label: &[u8], key: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(
         VALUE_STORAGE_KEY_V1.len() + 8 + label.len() + 8 + key.len() + std::mem::size_of::<u16>(),
     );
@@ -105,7 +105,7 @@ pub(crate) fn build_key(label: &[u8], key: Vec<u8>) -> Vec<u8> {
     out.extend_from_slice(&(label.len() as u64).to_be_bytes());
     out.extend_from_slice(label);
     out.extend_from_slice(&(key.len() as u64).to_be_bytes());
-    out.extend_from_slice(&key);
+    out.extend_from_slice(key);
     out.extend_from_slice(&CURRENT_VERSION.to_be_bytes());
     out
 }
@@ -126,9 +126,10 @@ pub(in crate::protocol::openmls_storage) fn label_of_key(storage_key: &[u8]) -> 
 /// `(label = "A", key = "BC")` and `(label = "AB", key = "C")` collide. New
 /// writes must use [`build_key`]. Legacy keys remain readable/deletable so
 /// upgraded databases do not strand OpenMLS rows written by older builds.
-pub(crate) fn build_key_legacy(label: &[u8], key: Vec<u8>) -> Vec<u8> {
-    let mut out = label.to_vec();
-    out.extend_from_slice(&key);
+pub(crate) fn build_key_legacy(label: &[u8], key: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(label.len() + key.len() + std::mem::size_of::<u16>());
+    out.extend_from_slice(label);
+    out.extend_from_slice(key);
     out.extend_from_slice(&CURRENT_VERSION.to_be_bytes());
     out
 }
