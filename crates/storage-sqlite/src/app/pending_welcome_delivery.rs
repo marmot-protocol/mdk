@@ -108,15 +108,13 @@ impl SqliteAppStorage {
         &self,
     ) -> StorageResult<Vec<PendingWelcomeDeliveryRecord>> {
         let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT message_id_hex, group_id_hex, recipient_hex, recorded_at, size_class
+        let records = crate::app::query_rows(
+            &conn,
+            "SELECT message_id_hex, group_id_hex, recipient_hex, recorded_at, size_class
                  FROM app_pending_welcome_delivery
                  ORDER BY recorded_at ASC, message_id_hex ASC",
-            )
-            .storage()?;
-        let records = stmt
-            .query_map([], |row| {
+            [],
+            |row| {
                 Ok((
                     row.get(0)?,
                     row.get(1)?,
@@ -124,10 +122,8 @@ impl SqliteAppStorage {
                     row.get::<_, i64>(3)?,
                     row.get_ref(4)?.as_str().ok().map(str::to_owned),
                 ))
-            })
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?;
+            },
+        )?;
         records
             .into_iter()
             .map(

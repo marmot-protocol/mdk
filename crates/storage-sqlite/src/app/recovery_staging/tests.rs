@@ -5,24 +5,13 @@ use crate::{
     RecoveryUnitOutcome, RecoveryUnitPolicy, RecoveryUnitSpan, SqlCipherKey, SqliteAccountStorage,
 };
 use cgka_traits::storage::StorageError;
-use cgka_traits::transport::{TransportEnvelope, TransportMessage, TransportSource};
-use cgka_traits::{MemberId, MessageId, TransportDeliveryPlane, TransportDeliverySource};
 
 const RELAY: &str = "wss://a.example";
 const OTHER: &str = "wss://b.example";
 const NOW: u64 = 1_000_000;
 const ADMITTED: StagedRecoverySettlement = StagedRecoverySettlement::Admitted;
 
-fn group(byte: u8) -> TransportReconciliationRoute {
-    TransportReconciliationRoute::Group([byte; 32])
-}
-
-fn range(since: u64, until: u64) -> RecoveryCoverageRange {
-    RecoveryCoverageRange {
-        since_seconds: since,
-        until_seconds: until,
-    }
-}
+use crate::app::recovery_coverage::fixtures::{group, range, record, widen};
 
 /// An event sent at second `id`.
 fn delivery(id: u8) -> TransportDelivery {
@@ -31,28 +20,7 @@ fn delivery(id: u8) -> TransportDelivery {
 
 /// Event `id`, sent at second `at`.
 fn delivery_at(id: u8, at: u64) -> TransportDelivery {
-    TransportDelivery {
-        account_id: MemberId::new(vec![0xAA; 32]),
-        group_id_hint: None,
-        message: TransportMessage {
-            id: MessageId::new(vec![id; 32]),
-            payload: vec![id; 64],
-            timestamp: cgka_traits::transport::Timestamp(at),
-            causal_deps: Vec::new(),
-            source: TransportSource("nostr".to_owned()),
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: vec![0x42; 32],
-            },
-        },
-        received_at: cgka_traits::transport::Timestamp(7),
-        source: TransportDeliverySource {
-            transport: TransportSource("nostr".to_owned()),
-            plane: TransportDeliveryPlane::Group,
-            endpoint: None,
-            subscription_id: Some("recovery".to_owned()),
-            wire: None,
-        },
-    }
+    test_delivery(id, at, 0x42, 7)
 }
 
 fn mark_seen(app: &SqliteAppStorage, id: u8) {
@@ -460,34 +428,10 @@ fn staging_trims_the_units_parked_spans() {
     let app = storage.app_storage();
     let route = group(1);
     let policy = RecoveryUnitPolicy {
-        backoff_base_seconds: 30,
-        backoff_cap_seconds: 3_600,
         break_after_no_progress: 1,
-        unreachable_retry_seconds: 30,
-        cooldown_after_unreachable: 3,
-        cooldown_base_seconds: 60,
-        cooldown_cap_seconds: 3_600,
-        max_attempts_per_hour: 720,
-        max_event_bytes_per_hour: 256 << 20,
-        recheck_interval_seconds: 86_400,
-        recheck_after_cooldown_seconds: 3_600,
-        recheck_cooldown_skew_seconds: 900,
-        probe_base_seconds: 3_600,
-        probe_cap_seconds: 86_400,
-        max_broken_probes: 10,
-        slow_route_demote_streak: 2,
-        slow_route_backoff_streak: 4,
-        slow_route_backoff_base_seconds: 30,
-        slow_route_backoff_cap_seconds: 1_800,
-        max_route_attempts_per_hour: 600,
-        max_route_event_bytes_per_hour: 128 << 20,
+        ..crate::app::recovery_units::TEST_POLICY
     };
-    app.widen_recovery_coverage_goals(
-        std::slice::from_ref(&route),
-        NOW - 100,
-        crate::CopyFloorReason::Clamp,
-    )
-    .unwrap();
+    widen(&app, &route, NOW - 100);
     app.begin_recovery_unit_attempt(&route, RELAY, None, NOW)
         .unwrap();
     app.settle_recovery_unit(&route, RELAY, RecoveryUnitOutcome::NoProgress, &policy, NOW)
@@ -516,12 +460,7 @@ fn a_crash_between_staging_and_settling_refetches_nothing() {
     {
         let storage = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
         let app = storage.app_storage();
-        app.widen_recovery_coverage_goals(
-            std::slice::from_ref(&route),
-            0,
-            crate::CopyFloorReason::Clamp,
-        )
-        .unwrap();
+        widen(&app, &route, 0);
         app.begin_recovery_unit_attempt(&route, RELAY, None, NOW)
             .unwrap();
         let mark = app.recovery_coverage_mark().unwrap();
@@ -659,42 +598,31 @@ fn stage_recovery_slice_counting_covered_counts_only_newly_inserted_covered_even
         delivery_at(4, 25), // outside covered_ranges (retired hole), newly inserted -> staged only
         delivery_at(5, 35), // in covered_ranges, newly inserted -> +1
     ];
-    let (staged, in_covered) = app
-        .stage_recovery_slice_counting_covered(
+    let stage_recheck = |events: &[TransportDelivery], now| {
+        app.stage_recovery_slice_counting_covered(
             &RecoveryStagedSlice {
                 route: &route,
                 relay: RELAY,
-                events: &events,
+                events,
                 fetched_bytes: 0,
                 covered: &[range(10, 40)],
                 proof: RecoveryCoverageProof::Recheck,
                 mark,
             },
             &covered_ranges,
-            100,
+            now,
         )
-        .unwrap();
+        .unwrap()
+    };
+    let (staged, in_covered) = stage_recheck(&events, 100);
     assert!(staged.covered);
     assert_eq!(staged.staged, 3);
     assert_eq!(in_covered, 2);
 
     // Mixed batch where the only covered-second event is an already-staged
     // duplicate and only the retired-hole event is newly inserted -> 0 covered.
-    let (staged_only_hole, in_covered_only_hole) = app
-        .stage_recovery_slice_counting_covered(
-            &RecoveryStagedSlice {
-                route: &route,
-                relay: RELAY,
-                events: &[delivery_at(2, 12), delivery_at(6, 26)],
-                fetched_bytes: 0,
-                covered: &[range(10, 40)],
-                proof: RecoveryCoverageProof::Recheck,
-                mark,
-            },
-            &covered_ranges,
-            101,
-        )
-        .unwrap();
+    let (staged_only_hole, in_covered_only_hole) =
+        stage_recheck(&[delivery_at(2, 12), delivery_at(6, 26)], 101);
     assert!(staged_only_hole.covered);
     assert_eq!(staged_only_hole.staged, 1);
     assert_eq!(in_covered_only_hole, 0);
@@ -708,20 +636,22 @@ fn stage_recovery_slice_reports_exact_newly_covered_seconds() {
     let mark = app.recovery_coverage_mark().unwrap();
 
     // Empty covered slice reports 0 newly covered seconds.
-    let empty = app
-        .stage_recovery_slice(
+    let stage_empty = |covered: &[RecoveryCoverageRange], fetched_bytes| {
+        app.stage_recovery_slice(
             &RecoveryStagedSlice {
                 route: &route,
                 relay: RELAY,
                 events: &[],
-                fetched_bytes: 42,
-                covered: &[],
+                fetched_bytes,
+                covered,
                 proof: RecoveryCoverageProof::SweepSlice,
                 mark,
             },
             NOW,
         )
-        .unwrap();
+        .unwrap()
+    };
+    let empty = stage_empty(&[], 42);
     assert_eq!(
         empty,
         RecoveryStaged {
@@ -745,48 +675,20 @@ fn stage_recovery_slice_reports_exact_newly_covered_seconds() {
 
     // Pre-existing LiveBoundary coverage on [305, 324] is deduplicated across
     // proofs for multi-range slices ([300, 309], [320, 329] -> 5 + 5 = 10s).
-    app.record_recovery_coverage(
-        &[RecoveryCoverageSlice {
-            route: &route,
-            relay: RELAY,
-            since_seconds: 305,
-            until_seconds: 324,
-            proof: RecoveryCoverageProof::LiveBoundary,
-        }],
+    record(
+        &app,
+        &route,
+        RELAY,
+        305,
+        324,
+        RecoveryCoverageProof::LiveBoundary,
         NOW,
-    )
-    .unwrap();
-    let multi = app
-        .stage_recovery_slice(
-            &RecoveryStagedSlice {
-                route: &route,
-                relay: RELAY,
-                events: &[],
-                fetched_bytes: 0,
-                covered: &[range(300, 309), range(320, 329)],
-                proof: RecoveryCoverageProof::SweepSlice,
-                mark,
-            },
-            NOW,
-        )
-        .unwrap();
+    );
+    let multi = stage_empty(&[range(300, 309), range(320, 329)], 0);
     assert_eq!(multi.newly_covered_seconds, 10);
 
     // Overlapping input ranges in `slice.covered` are deduplicated: [400, 410] U [405, 415] = 16s.
-    let overlapping_input = app
-        .stage_recovery_slice(
-            &RecoveryStagedSlice {
-                route: &route,
-                relay: RELAY,
-                events: &[],
-                fetched_bytes: 0,
-                covered: &[range(400, 410), range(405, 415)],
-                proof: RecoveryCoverageProof::SweepSlice,
-                mark,
-            },
-            NOW,
-        )
-        .unwrap();
+    let overlapping_input = stage_empty(&[range(400, 410), range(405, 415)], 0);
     assert_eq!(overlapping_input.newly_covered_seconds, 16);
 
     // Mid-fetch uncover on [550, ..] subtracts from [500, 599], leaving 50 newly covered seconds.

@@ -122,20 +122,14 @@ fn covered_in_window_tx(
         return Ok(Vec::new());
     };
     let max_until_i64 = i64::try_from(max_until).unwrap_or(i64::MAX);
-    let rows = conn
-        .prepare_cached(
-            "SELECT since_seconds, until_seconds FROM account_recovery_coverage
+    let rows = crate::app::query_rows::<(i64, i64)>(
+        conn,
+        "SELECT since_seconds, until_seconds FROM account_recovery_coverage
              WHERE route_kind = ?1 AND route_id = ?2 AND relay = ?3
                AND since_seconds <= ?5 AND until_seconds >= ?4",
-        )
-        .storage()?
-        .query_map(
-            params![kind, id, relay, min_since_i64, max_until_i64],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-        )
-        .storage()?
-        .collect::<Result<Vec<_>, _>>()
-        .storage()?;
+        params![kind, id, relay, min_since_i64, max_until_i64],
+        |row| row.try_into(),
+    )?;
     let mut ranges = Vec::with_capacity(rows.len());
     for (since, until) in rows {
         ranges.push(RecoveryCoverageRange {
@@ -298,17 +292,7 @@ impl SqliteAppStorage {
                 .storage()?
                 .query_map(
                     params![kind, id, integer(before_seconds)?, integer(limit as u64)?],
-                    |row| {
-                        Ok((
-                            row.get(0)?,
-                            row.get(1)?,
-                            row.get(2)?,
-                            row.get(3)?,
-                            row.get(4)?,
-                            row.get(5)?,
-                            row.get(6)?,
-                        ))
-                    },
+                    |row| StagedRow::try_from(row),
                 )
                 .storage()?
                 .collect::<Result<Vec<StagedRow>, _>>()
@@ -495,16 +479,13 @@ impl SqliteAppStorage {
             let mut removed = 0;
             for route in routes {
                 let (kind, id) = route.storage_key();
-                let seconds = conn
-                    .prepare_cached(
-                        "DELETE FROM account_recovery_staged WHERE route_kind = ?1 AND route_id = ?2
+                let seconds = crate::app::query_rows(
+                    &conn,
+                    "DELETE FROM account_recovery_staged WHERE route_kind = ?1 AND route_id = ?2
                          RETURNING created_at_seconds",
-                    )
-                    .storage()?
-                    .query_map(params![kind, id], |row| row.get::<_, i64>(0))
-                    .storage()?
-                    .collect::<Result<Vec<_>, _>>()
-                    .storage()?;
+                    params![kind, id],
+                    |row| row.get::<_, i64>(0),
+                )?;
                 removed += seconds.len();
                 for second in seconds.into_iter().collect::<BTreeSet<_>>() {
                     uncover_second_tx(&conn, route, i64_to_u64(second)?)?;
@@ -571,5 +552,38 @@ impl SqliteAppStorage {
             events: i64_to_u64(events)?,
             bytes: i64_to_u64(bytes)?,
         })
+    }
+}
+
+#[cfg(test)]
+pub(super) fn test_delivery(
+    id: u8,
+    at: u64,
+    transport_group: u8,
+    received: u64,
+) -> TransportDelivery {
+    use cgka_traits::transport::{TransportEnvelope, TransportMessage, TransportSource};
+    use cgka_traits::{MemberId, MessageId, TransportDeliveryPlane, TransportDeliverySource};
+    TransportDelivery {
+        account_id: MemberId::new(vec![0xAA; 32]),
+        group_id_hint: None,
+        message: TransportMessage {
+            id: MessageId::new(vec![id; 32]),
+            payload: vec![id; 64],
+            timestamp: cgka_traits::transport::Timestamp(at),
+            causal_deps: Vec::new(),
+            source: TransportSource("nostr".to_owned()),
+            envelope: TransportEnvelope::GroupMessage {
+                transport_group_id: vec![transport_group; 32],
+            },
+        },
+        received_at: cgka_traits::transport::Timestamp(received),
+        source: TransportDeliverySource {
+            transport: TransportSource("nostr".to_owned()),
+            plane: TransportDeliveryPlane::Group,
+            endpoint: None,
+            subscription_id: Some("recovery".to_owned()),
+            wire: None,
+        },
     }
 }

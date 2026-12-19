@@ -379,31 +379,22 @@ impl SqliteAppStorage {
 
     /// Every rejoin notice not yet dismissed, oldest first.
     pub fn recovery_rejoin_notices(&self) -> StorageResult<Vec<RecoveryRejoinNotice>> {
-        self.lock()?
-            .prepare_cached(
-                "SELECT group_id, notice_revision, noticed_at_seconds FROM account_recovery_copies
+        crate::app::query_rows::<(Vec<u8>, i64, i64)>(
+            &*self.lock()?,
+            "SELECT group_id, notice_revision, noticed_at_seconds FROM account_recovery_copies
                  WHERE notice_revision IS NOT NULL ORDER BY noticed_at_seconds, group_id",
-            )
-            .storage()?
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, Vec<u8>>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                ))
+            [],
+            |row| row.try_into(),
+        )?
+        .into_iter()
+        .map(|(group_id, revision, noticed_at)| {
+            Ok(RecoveryRejoinNotice {
+                group_id,
+                revision: i64_to_u64(revision)?,
+                noticed_at_seconds: i64_to_u64(noticed_at)?,
             })
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?
-            .into_iter()
-            .map(|(group_id, revision, noticed_at)| {
-                Ok(RecoveryRejoinNotice {
-                    group_id,
-                    revision: i64_to_u64(revision)?,
-                    noticed_at_seconds: i64_to_u64(noticed_at)?,
-                })
-            })
-            .collect()
+        })
+        .collect()
     }
 
     /// Dismiss the group's rejoin notice at `revision`. It retires nothing
@@ -439,4 +430,34 @@ pub(crate) fn delete_recovery_copy_tx(conn: &Connection, group_id: &[u8]) -> Sto
         conn.execute_cached(sql, [group_id]).storage()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod fixtures {
+    use super::*;
+
+    pub(super) const RELAY: &str = "wss://a.example";
+    pub(super) const OTHER: &str = "wss://b.example";
+    pub(super) const GROUP: &[u8] = &[7; 16];
+
+    /// Break `route`'s unit on `RELAY`, which parks what it owes.
+    pub(super) fn park(
+        app: &SqliteAppStorage,
+        route: &TransportReconciliationRoute,
+        now: u64,
+    ) -> u64 {
+        use crate::RecoveryUnitOutcome;
+        use crate::app::recovery_units::TEST_POLICY as POLICY;
+        let mut revision = None;
+        for _ in 0..POLICY.break_after_no_progress {
+            app.begin_recovery_unit_attempt(route, RELAY, None, now)
+                .unwrap();
+            revision = app
+                .settle_recovery_unit(route, RELAY, RecoveryUnitOutcome::NoProgress, &POLICY, now)
+                .unwrap()
+                .park
+                .map(|park| park.revision);
+        }
+        revision.expect("the budget breaks the unit")
+    }
 }
