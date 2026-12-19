@@ -20,6 +20,7 @@ use cgka_traits::ingest::{IngestOutcome, LocalIngestState};
 use cgka_traits::storage::{DeferredPeelGeneration, DeferredPeelGenerationStorage};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::AtomicUsize;
+use storage_sqlite::{SqlCipherHardening, open_hardened_sqlcipher};
 use support::raw_inbox::raw_unseal;
 
 /// Carol observes a group Alice and Bob administer.
@@ -44,7 +45,7 @@ fn carol_builder(storage: SqliteAccountStorage) -> EngineBuilder<SqliteAccountSt
 
 fn build_carol(storage: SqliteAccountStorage) -> Engine<SqliteAccountStorage> {
     carol_builder(storage)
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(MockPeeler::DEFAULT))
         .build()
         .expect("build carol")
 }
@@ -73,7 +74,7 @@ impl TransportPeeler for UnreadablePeeler {
         payload: &EncryptedPayload,
         ctx: &GroupContextSnapshot,
     ) -> Result<TransportMessage, PeelerError> {
-        MockPeeler.wrap_group_message(payload, ctx)
+        MockPeeler::DEFAULT.wrap_group_message(payload, ctx)
     }
 }
 
@@ -235,7 +236,7 @@ impl Window {
         let builder = carol_builder(fork.storage.clone());
         let builder = match self {
             Self::PastPeel => builder.peeler(Box::new(UnreadablePeeler::default())),
-            _ => builder.peeler(Box::new(MockPeeler)),
+            _ => builder.peeler(Box::new(MockPeeler::DEFAULT)),
         };
         // A reopen rebases the pass's monotonic cutoff onto the new engine's
         // clock, and slices take their deadline from it: hold that clock past
@@ -724,7 +725,7 @@ fn past_peel_failure_is_atomic() {
 fn past_peel_excludes_writers() {
     use std::sync::mpsc;
     use std::time::Duration;
-    use storage_sqlite::{SqlCipherHardening, SqlCipherKey, open_hardened_sqlcipher};
+    use storage_sqlite::SqlCipherKey;
 
     static BUSY_CALLS: AtomicUsize = AtomicUsize::new(0);
     fn on_busy(_: i32) -> bool {
@@ -1337,7 +1338,7 @@ fn carol_without_savepoints(
         .legacy_compatibility_profile()
         .identity(pad32(CAROL))
         .account_identity_proof_signer(proof_signer(CAROL))
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(MockPeeler::DEFAULT))
         .convergence_clock(Arc::new(
             cgka_engine::convergence_clock::ManualConvergenceClock::new(
                 3_000_000,

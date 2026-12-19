@@ -17,89 +17,17 @@ use cgka_traits::capabilities::{
     Capability, CapabilityRequirement, Feature, FeatureStatus, RequirementLevel,
 };
 use cgka_traits::engine::{CgkaEngine, CreateGroupRequest, SendResult};
-use cgka_traits::error::PeelerError;
-use cgka_traits::group_context::GroupContextSnapshot;
-use cgka_traits::ingest::{PeeledContent, PeeledMessage};
-use cgka_traits::peeler::TransportPeeler;
 use cgka_traits::storage::GroupStorage;
-use cgka_traits::transport::{
-    EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage, TransportSource,
-};
-use cgka_traits::types::{GroupId, MemberId, MessageId};
+use cgka_traits::transport::{Timestamp, TransportEnvelope, TransportMessage, TransportSource};
+use cgka_traits::types::{GroupId, MemberId};
 use storage_sqlite::SqliteAccountStorage;
 
 #[path = "capabilities/leaf_advertisement.rs"]
 mod leaf_advertisement;
 
 use crate::support;
-use support::proof_signer;
 use support::raw_inbox::{join_raw, seal_and_bind};
-
-fn pad32(name: &[u8]) -> Vec<u8> {
-    // Marmot credential identities MUST be a valid 32-byte x-only secp256k1
-    // public key (spec/foundation/identity.md). Derive one deterministically
-    // from the ergonomic label so admin/member tracking stays stable across a
-    // run while the engine accepts the identity.
-    use k256::schnorr::SigningKey;
-    use sha2::{Digest, Sha256};
-    let mut counter = 0u64;
-    loop {
-        let mut material = [0u8; 32];
-        let mut hasher = Sha256::new();
-        hasher.update(b"cgka-engine-test-identity-v1");
-        hasher.update(name);
-        hasher.update(counter.to_be_bytes());
-        material.copy_from_slice(&hasher.finalize());
-        if let Ok(sk) = SigningKey::from_slice(&material) {
-            return sk.verifying_key().to_bytes().to_vec();
-        }
-        counter += 1;
-    }
-}
-
-struct MockPeeler;
-
-fn hash_id(bytes: &[u8]) -> MessageId {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut h = DefaultHasher::new();
-    bytes.hash(&mut h);
-    MessageId::new(h.finish().to_be_bytes().to_vec())
-}
-
-impl TransportPeeler for MockPeeler {
-    fn peel_group_message(
-        &self,
-        msg: &cgka_traits::peeler::PreparedGroupMessage<'_>,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<PeeledMessage, PeelerError> {
-        Ok(PeeledMessage {
-            id: msg.message.id.clone(),
-            group_id: None,
-            sender: None,
-            content: PeeledContent::MlsMessage {
-                bytes: msg.message.payload.clone(),
-            },
-            origin: msg.message.clone(),
-        })
-    }
-    fn wrap_group_message(
-        &self,
-        payload: &EncryptedPayload,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<TransportMessage, PeelerError> {
-        Ok(TransportMessage {
-            id: hash_id(&payload.ciphertext),
-            payload: payload.ciphertext.clone(),
-            timestamp: Timestamp(0),
-            causal_deps: vec![],
-            source: TransportSource("mock".into()),
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: vec![],
-            },
-        })
-    }
-}
+use support::{MockPeeler, hash_id, pad32, proof_signer, selfremove_registry};
 
 const REACTIONS_PROPOSAL: u16 = 0xFF01;
 const TEST_APP_COMPONENT: u16 = 0x8101;
@@ -125,21 +53,8 @@ fn registry_selfremove_required_and_reactions_optional() -> FeatureRegistry {
     r
 }
 
-fn registry_selfremove_only() -> FeatureRegistry {
-    let mut r = FeatureRegistry::new();
-    r.register(
-        Feature("self-remove"),
-        CapabilityRequirement {
-            requires: Capability::Proposal(10),
-            level: RequirementLevel::Required,
-            description: "MIP-03",
-        },
-    );
-    r
-}
-
 fn registry_selfremove_required_and_component_optional() -> FeatureRegistry {
-    let mut r = registry_selfremove_only();
+    let mut r = selfremove_registry();
     r.register(
         Feature("test-app-component"),
         CapabilityRequirement {
@@ -157,7 +72,7 @@ fn build_client(id: &[u8], registry: FeatureRegistry) -> Engine<SqliteAccountSto
         .identity(pad32(id))
         .account_identity_proof_signer(proof_signer(id))
         .feature_registry(registry)
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(MockPeeler::DEFAULT))
         .build()
         .unwrap()
 }
@@ -171,7 +86,7 @@ fn build_engine_with_components(
         .identity(pad32(id))
         .account_identity_proof_signer(proof_signer(id))
         .supported_app_components(components)
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(MockPeeler::DEFAULT))
         .build()
         .unwrap()
 }
@@ -187,7 +102,7 @@ fn build_engine_with_registry_and_components(
         .account_identity_proof_signer(proof_signer(id))
         .feature_registry(registry)
         .supported_app_components(components)
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(MockPeeler::DEFAULT))
         .build()
         .unwrap()
 }
@@ -204,7 +119,7 @@ fn build_engine_on_storage_with_registry_and_components(
         .account_identity_proof_signer(proof_signer(id))
         .feature_registry(registry)
         .supported_app_components(components)
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(MockPeeler::DEFAULT))
         .build()
         .unwrap()
 }
@@ -579,7 +494,7 @@ fn create_group_rejects_invitee_missing_requested_optional_feature() {
         b"alice",
         registry_selfremove_required_and_reactions_optional(),
     );
-    let mut bob = build_client(b"bob", registry_selfremove_only());
+    let mut bob = build_client(b"bob", selfremove_registry());
     let bob_kp = bob.fresh_key_package().unwrap();
 
     let err = alice
@@ -1042,7 +957,7 @@ fn build_concrete_with_storage(
         .identity(pad32(id))
         .account_identity_proof_signer(proof_signer(id))
         .feature_registry(registry)
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(MockPeeler::DEFAULT))
         .build()
         .unwrap();
     (engine, storage)
@@ -1144,7 +1059,7 @@ use cgka_traits::agent_text_stream::{
 /// a KeyPackage minted with it carries the `receive`/`send`/`fanout` backing
 /// extension types.
 fn registry_with_agent_stream_roles() -> FeatureRegistry {
-    let mut r = registry_selfremove_only();
+    let mut r = selfremove_registry();
     for (feature, capability) in [
         (
             AGENT_TEXT_STREAM_QUIC_RECEIVE_FEATURE,
@@ -1207,7 +1122,7 @@ fn create_group_rejects_invitee_missing_required_role_capability() {
     // (registry without the role features), so his KeyPackage lacks `receive`.
     let mut bob = build_engine_with_registry_and_components(
         b"bob",
-        registry_selfremove_only(),
+        selfremove_registry(),
         agent_stream_supported_components(),
     );
     let bob_kp = bob.fresh_key_package().unwrap();
@@ -1296,7 +1211,7 @@ fn invite_rejects_member_missing_required_role_capability() {
     // Bob supports the component but advertises no role capability.
     let mut bob = build_engine_with_registry_and_components(
         b"bob",
-        registry_selfremove_only(),
+        selfremove_registry(),
         agent_stream_supported_components(),
     );
     let bob_kp = bob.fresh_key_package().unwrap();
@@ -1373,7 +1288,7 @@ fn join_welcome_self_check_rejects_local_member_missing_required_role() {
     let mut downgraded_bob = build_engine_on_storage_with_registry_and_components(
         b"bob",
         bob_storage,
-        registry_selfremove_only(),
+        selfremove_registry(),
         agent_stream_supported_components(),
     );
     let err = join_raw(&mut downgraded_bob, welcome)
@@ -1408,7 +1323,7 @@ fn device_on(
         .account_identity_proof_signer(proof_signer(account))
         .feature_registry(registry_selfremove_required_and_component_optional())
         .supported_app_components(supported)
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(MockPeeler::DEFAULT))
         .build()
         .unwrap();
     engine.hydrate_stable_groups_from_storage().unwrap();
@@ -1830,7 +1745,7 @@ fn account_devices_becomes_eligible_only_for_explicit_activation() {
             .account_identity_proof_signer(proof_signer(b"explicit-activation"))
             .feature_registry(registry)
             .supported_app_components(supported)
-            .peeler(Box::new(MockPeeler))
+            .peeler(Box::new(MockPeeler::DEFAULT))
             .build()
             .unwrap();
         engine.hydrate_all_stored_groups().unwrap();
@@ -1904,7 +1819,7 @@ fn account_devices_becomes_eligible_only_for_explicit_activation() {
 /// default advertisements, and retains the requirement owner's profile/suite.
 #[test]
 fn key_package_metadata_filter_keeps_implicit_defaults_profile_and_suite() {
-    let mut registry = registry_selfremove_only();
+    let mut registry = selfremove_registry();
     for (feature, requires) in [
         (Feature("implicit-extension"), Capability::Extension(1)),
         (Feature("implicit-proposal"), Capability::Proposal(1)),

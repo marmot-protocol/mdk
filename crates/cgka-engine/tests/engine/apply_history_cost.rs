@@ -22,19 +22,11 @@
     reason = "tests read stored records directly to assert what the engine persisted"
 )]
 
-use cgka_engine::feature_registry::FeatureRegistry;
 use cgka_engine::{Engine, EngineBuilder};
 use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
-use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, RequirementLevel};
 use cgka_traits::engine::{CgkaEngine, CreateGroupRequest, SendIntent, SendResult};
-use cgka_traits::error::PeelerError;
-use cgka_traits::group_context::GroupContextSnapshot;
-use cgka_traits::ingest::{IngestOutcome, PeeledContent, PeeledMessage};
-use cgka_traits::peeler::TransportPeeler;
+use cgka_traits::ingest::IngestOutcome;
 use cgka_traits::storage::{GroupStorage, MessageStorage};
-use cgka_traits::transport::{
-    EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage, TransportSource,
-};
 use cgka_traits::types::{EpochId, GroupId, MessageId};
 use marmot_forensics::audit::{AuditEventKind, AuditRecord, ConvergencePhase, ForensicRecorder};
 use std::path::Path;
@@ -44,72 +36,19 @@ use std::time::{Duration, Instant};
 use storage_sqlite::{SqlCipherKey, SqliteAccountStorage};
 
 use crate::support;
-use support::proof_signer;
 use support::raw_inbox::{join_raw, seal_and_bind};
+use support::{MockPeeler, pad32, proof_signer, route_group_message, selfremove_registry};
 
 const HISTORY_SIZES: &[usize] = &[0, 1_000, 5_000, 20_000, 50_000];
 const COMMITS_PER_SIZE: usize = 5;
 const PROBE_SNAPSHOT: &str = "apply-history-probe-full-snapshot";
-
-fn pad32(name: &[u8]) -> Vec<u8> {
-    use k256::schnorr::SigningKey;
-    use sha2::{Digest, Sha256};
-    let mut counter = 0u64;
-    loop {
-        let mut material = [0u8; 32];
-        let mut hasher = Sha256::new();
-        hasher.update(b"cgka-engine-test-identity-v1");
-        hasher.update(name);
-        hasher.update(counter.to_be_bytes());
-        material.copy_from_slice(&hasher.finalize());
-        if let Ok(sk) = SigningKey::from_slice(&material) {
-            return sk.verifying_key().to_bytes().to_vec();
-        }
-        counter += 1;
-    }
-}
 
 fn hash_id(bytes: &[u8]) -> MessageId {
     use sha2::{Digest, Sha256};
     MessageId::new(Sha256::digest(bytes)[..16].to_vec())
 }
 
-struct MockPeeler;
-
-impl TransportPeeler for MockPeeler {
-    fn peel_group_message(
-        &self,
-        msg: &cgka_traits::peeler::PreparedGroupMessage<'_>,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<PeeledMessage, PeelerError> {
-        Ok(PeeledMessage {
-            id: msg.message.id.clone(),
-            group_id: None,
-            sender: None,
-            content: PeeledContent::MlsMessage {
-                bytes: msg.message.payload.clone(),
-            },
-            origin: msg.message.clone(),
-        })
-    }
-
-    fn wrap_group_message(
-        &self,
-        payload: &EncryptedPayload,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<TransportMessage, PeelerError> {
-        Ok(TransportMessage {
-            id: hash_id(&payload.ciphertext),
-            payload: payload.ciphertext.clone(),
-            timestamp: Timestamp(0),
-            causal_deps: vec![],
-            source: TransportSource("apply-history-bench".into()),
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: vec![],
-            },
-        })
-    }
-}
+const PEELER: MockPeeler = MockPeeler::with_source("apply-history-bench").with_id(hash_id);
 
 /// Counts `ConvergenceRunState { phase: Applied }` audit rows: the engine emits
 /// one only after `apply_openmls_canonicalization_result_with_profile_policy`
@@ -130,19 +69,6 @@ impl ForensicRecorder for AppliedCounter {
     }
 }
 
-fn selfremove_registry() -> FeatureRegistry {
-    let mut r = FeatureRegistry::new();
-    r.register(
-        Feature("self-remove"),
-        CapabilityRequirement {
-            requires: Capability::Proposal(10),
-            level: RequirementLevel::Required,
-            description: "MIP-03",
-        },
-    );
-    r
-}
-
 fn build_client(
     storage: SqliteAccountStorage,
     id: &[u8],
@@ -152,7 +78,7 @@ fn build_client(
         .identity(pad32(id))
         .account_identity_proof_signer(proof_signer(id))
         .feature_registry(selfremove_registry())
-        .peeler(Box::new(MockPeeler));
+        .peeler(Box::new(PEELER));
     if let Some(applied) = applied {
         builder = builder.recorder(Box::new(AppliedCounter(applied)));
     }
@@ -169,15 +95,6 @@ fn app_payload_for(engine: &Engine<SqliteAccountStorage>, i: usize) -> Vec<u8> {
     )
     .encode()
     .expect("test app event encodes")
-}
-
-fn route(msg: TransportMessage, group_id: &GroupId) -> TransportMessage {
-    TransportMessage {
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-        ..msg
-    }
 }
 
 fn db_bytes(path: &Path) -> (u64, u64) {
@@ -283,7 +200,7 @@ fn canonical_apply_cost_with_stored_history() {
                 SendResult::ApplicationMessage { msg, .. } => msg,
                 other => panic!("expected application message, got {other:?}"),
             };
-            let outcome = alice.ingest(route(msg, &group_id)).unwrap();
+            let outcome = alice.ingest(route_group_message(msg, &group_id)).unwrap();
             assert!(
                 matches!(outcome, IngestOutcome::Processed),
                 "history message must apply, got {outcome:?}"
@@ -317,7 +234,9 @@ fn canonical_apply_cost_with_stored_history() {
             bob.confirm_published(pending).unwrap();
             bob.drain_events();
             let target_epoch = bob.epoch(&group_id).unwrap();
-            alice.ingest(route(commit, &group_id)).unwrap();
+            alice
+                .ingest(route_group_message(commit, &group_id))
+                .unwrap();
             while alice.epoch(&group_id).unwrap() != target_epoch {
                 let delay = CgkaEngine::prepare_convergence_cutoff_delay_ms(&mut alice, &group_id)
                     .unwrap()
@@ -357,7 +276,9 @@ fn canonical_apply_cost_with_stored_history() {
             // never the settlement sleeps between them. The host pattern is to
             // sleep for the engine-reported cutoff delay, then advance.
             let t = Instant::now();
-            alice.ingest(route(commit, &group_id)).unwrap();
+            alice
+                .ingest(route_group_message(commit, &group_id))
+                .unwrap();
             let ingest_dt = t.elapsed();
             let mut wait_dt = Duration::ZERO;
             let mut apply_dt = Duration::ZERO;

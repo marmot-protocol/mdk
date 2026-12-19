@@ -17,22 +17,7 @@ fn create_group_with_members(
     for member in members.iter_mut() {
         key_packages.push(member.fresh_key_package().unwrap());
     }
-    let (group_id, create) = creator
-        .create_group(CreateGroupRequest {
-            name: name.into(),
-            description: String::new(),
-            members: key_packages,
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins,
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(creator, &welcomes);
-    creator.confirm_published(pending).unwrap();
+    let (group_id, welcomes) = create_with_welcomes(creator, name, key_packages, initial_admins);
     for welcome in welcomes {
         let recipient = match &welcome.envelope {
             TransportEnvelope::Welcome { recipient } => recipient.clone(),
@@ -94,18 +79,7 @@ fn send_app_at(
     )
     .encode()
     .unwrap();
-    match engine
-        .send(SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            payload,
-            expected_epoch: None,
-            only_to_members: None,
-        })
-        .unwrap()
-    {
-        SendResult::ApplicationMessage { msg, .. } => route(msg, group_id),
-        other => panic!("expected ApplicationMessage, got {other:?}"),
-    }
+    send_encoded_app(engine, group_id, payload)
 }
 
 fn received_retention_map(

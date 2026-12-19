@@ -26,7 +26,6 @@ use cgka_traits::app_components::{
     default_group_components, encode_components_list, encode_encrypted_media_policy_v2,
     encode_nostr_routing_v1,
 };
-use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
 use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, RequirementLevel};
 use cgka_traits::engine::{
     CgkaEngine, CreateGroupRequest, OutboundWelcome, SealedWelcome, SendIntent, SendResult,
@@ -34,15 +33,11 @@ use cgka_traits::engine::{
 use cgka_traits::error::PeelerError;
 use cgka_traits::group::ProtocolProfile;
 use cgka_traits::group_context::GroupContextSnapshot;
-use cgka_traits::ingest::{PeeledContent, PeeledMessage};
 use cgka_traits::message::{MessageState, StoredMessagePayload};
-use cgka_traits::peeler::TransportPeeler;
 use cgka_traits::storage::{
     ConvergencePassStorage, GroupStorage, KeyPackageBundleStorage, MessageStorage, StorageProvider,
 };
-use cgka_traits::transport::{
-    EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage, TransportSource,
-};
+use cgka_traits::transport::{Timestamp, TransportEnvelope, TransportMessage, TransportSource};
 use cgka_traits::types::{GroupId, MemberId, MessageId};
 use cgka_traits::{EventSizeClass, WelcomeSizeCheck};
 use openmls::component::ComponentType;
@@ -61,10 +56,10 @@ use storage_sqlite::{SqlCipherKey, SqliteAccountStorage};
 use tls_codec::{Deserialize as _, Serialize as _};
 
 use crate::support;
-use support::proof_signer;
 use support::raw_inbox::{
     ingest_raw, join_raw, raw_seal, raw_unseal, raw_welcome_message, seal_and_bind,
 };
+use support::{MockPeeler, app_payload_for, hash_id, pad32, proof_signer, selfremove_registry};
 
 /// Build a wire KeyPackage carrying a `BasicCredential` whose identity is the
 /// raw `identity` bytes, bypassing the engine's identity validation. Used to
@@ -427,74 +422,7 @@ fn legacy_last_resort_key_package(identity_seed: &[u8]) -> cgka_traits::engine::
     cgka_traits::engine::KeyPackage::new(mls_msg.tls_serialize_detached().unwrap())
 }
 
-/// Mock peeler: wraps `EncryptedPayload` bytes verbatim into a
-/// `TransportMessage` with a hash-derived id. No real crypto. Peel paths
-/// unwrap the payload back out.
-fn pad32(name: &[u8]) -> Vec<u8> {
-    // Marmot credential identities MUST be a valid 32-byte x-only secp256k1
-    // public key (spec/foundation/identity.md). Derive one deterministically
-    // from the ergonomic label so admin/member tracking stays stable across a
-    // run while the engine accepts the identity.
-    use k256::schnorr::SigningKey;
-    use sha2::{Digest, Sha256};
-    let mut counter = 0u64;
-    loop {
-        let mut material = [0u8; 32];
-        let mut hasher = Sha256::new();
-        hasher.update(b"cgka-engine-test-identity-v1");
-        hasher.update(name);
-        hasher.update(counter.to_be_bytes());
-        material.copy_from_slice(&hasher.finalize());
-        if let Ok(sk) = SigningKey::from_slice(&material) {
-            return sk.verifying_key().to_bytes().to_vec();
-        }
-        counter += 1;
-    }
-}
-
-struct MockPeeler;
-
-fn hash_id(bytes: &[u8]) -> MessageId {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut h = DefaultHasher::new();
-    bytes.hash(&mut h);
-    MessageId::new(h.finish().to_be_bytes().to_vec())
-}
-
-impl TransportPeeler for MockPeeler {
-    fn peel_group_message(
-        &self,
-        msg: &cgka_traits::peeler::PreparedGroupMessage<'_>,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<PeeledMessage, PeelerError> {
-        Ok(PeeledMessage {
-            id: msg.message.id.clone(),
-            group_id: None,
-            sender: None,
-            content: PeeledContent::MlsMessage {
-                bytes: msg.message.payload.clone(),
-            },
-            origin: msg.message.clone(),
-        })
-    }
-    fn wrap_group_message(
-        &self,
-        payload: &EncryptedPayload,
-        ctx: &GroupContextSnapshot,
-    ) -> Result<TransportMessage, PeelerError> {
-        Ok(TransportMessage {
-            id: hash_id(&payload.ciphertext),
-            payload: payload.ciphertext.clone(),
-            timestamp: Timestamp(0),
-            causal_deps: vec![],
-            source: TransportSource("mock".into()),
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: ctx.transport_group_id().unwrap_or_default().to_vec(),
-            },
-        })
-    }
-}
+const PEELER: MockPeeler = MockPeeler::DEFAULT.routed();
 
 fn build_client_with_components(
     identity: &[u8],
@@ -505,22 +433,9 @@ fn build_client_with_components(
         .identity(pad32(identity))
         .account_identity_proof_signer(proof_signer(identity))
         .supported_app_components(components)
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
         .build()
         .expect("build engine")
-}
-
-fn selfremove_registry() -> FeatureRegistry {
-    let mut r = FeatureRegistry::new();
-    r.register(
-        Feature("self-remove"),
-        CapabilityRequirement {
-            requires: Capability::Proposal(10), // MIP-03 SelfRemove
-            level: RequirementLevel::Required,
-            description: "MIP-03",
-        },
-    );
-    r
 }
 
 fn build_client(identity: &[u8], registry: FeatureRegistry) -> Engine<SqliteAccountStorage> {
@@ -529,7 +444,7 @@ fn build_client(identity: &[u8], registry: FeatureRegistry) -> Engine<SqliteAcco
         .identity(pad32(identity))
         .account_identity_proof_signer(proof_signer(identity))
         .feature_registry(registry)
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
         .build()
         .expect("build engine")
 }
@@ -539,7 +454,7 @@ fn build_current_client(identity: &[u8]) -> Engine<SqliteAccountStorage> {
         .identity(pad32(identity))
         .account_identity_proof_signer(proof_signer(identity))
         .protocol_profile(ProtocolProfile::Current)
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
         .build()
         .expect("build current-profile engine")
 }
@@ -553,7 +468,7 @@ fn build_profile_client_on_storage(
         .identity(pad32(identity))
         .account_identity_proof_signer(proof_signer(identity))
         .protocol_profile(profile)
-        .peeler(Box::new(MockPeeler));
+        .peeler(Box::new(PEELER));
     let builder = if profile == ProtocolProfile::Legacy {
         builder.legacy_compatibility_profile()
     } else {
@@ -572,22 +487,9 @@ fn build_client_on_storage(
         .identity(pad32(identity))
         .account_identity_proof_signer(proof_signer(identity))
         .feature_registry(registry)
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
         .build()
         .expect("build engine")
-}
-
-fn app_payload_for(engine: &Engine<SqliteAccountStorage>, payload: impl AsRef<[u8]>) -> Vec<u8> {
-    let content = String::from_utf8(payload.as_ref().to_vec()).expect("test app payload is utf8");
-    MarmotAppEvent::new(
-        hex::encode(engine.self_id().as_slice()),
-        1_700_000_000,
-        MARMOT_APP_EVENT_KIND_CHAT,
-        vec![],
-        content,
-    )
-    .encode()
-    .expect("test app event encodes")
 }
 
 #[test]
@@ -957,7 +859,7 @@ fn current_group_persists_profile_and_rejects_legacy_key_packages() {
         .account_identity_proof_signer(proof_signer(b"alice-current-group"))
         .supported_app_components(current_components.clone())
         .protocol_profile(ProtocolProfile::Current)
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
         .build()
         .unwrap();
     let mut bob = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
@@ -965,7 +867,7 @@ fn current_group_persists_profile_and_rejects_legacy_key_packages() {
         .account_identity_proof_signer(proof_signer(b"bob-current-group"))
         .supported_app_components(current_components)
         .protocol_profile(ProtocolProfile::Current)
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
         .build()
         .unwrap();
     let mut legacy_carol = build_client(b"carol-legacy-group", FeatureRegistry::new());
@@ -1086,7 +988,7 @@ fn current_group_persists_profile_and_rejects_legacy_key_packages() {
         .identity(pad32(b"alice-current-group"))
         .account_identity_proof_signer(proof_signer(b"alice-current-group"))
         .protocol_profile(ProtocolProfile::Current)
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
         .build()
         .unwrap();
     reopened.hydrate_all_stored_groups().unwrap();
@@ -1389,7 +1291,7 @@ fn current_group_initial_retention_is_canonical_for_creator_invitee_and_restart(
         .account_identity_proof_signer(proof_signer(b"alice-founding-retention"))
         .supported_app_components(supported.clone())
         .protocol_profile(ProtocolProfile::Current)
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
         .build()
         .unwrap();
     let mut bob = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
@@ -1397,7 +1299,7 @@ fn current_group_initial_retention_is_canonical_for_creator_invitee_and_restart(
         .account_identity_proof_signer(proof_signer(b"bob-founding-retention"))
         .supported_app_components(supported.clone())
         .protocol_profile(ProtocolProfile::Current)
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
         .build()
         .unwrap();
     let bob_kp = bob.fresh_key_package().unwrap();
@@ -1444,7 +1346,7 @@ fn current_group_initial_retention_is_canonical_for_creator_invitee_and_restart(
         .account_identity_proof_signer(proof_signer(b"alice-founding-retention"))
         .supported_app_components(supported)
         .protocol_profile(ProtocolProfile::Current)
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
         .build()
         .unwrap();
     reopened.hydrate_all_stored_groups().unwrap();
@@ -1468,7 +1370,7 @@ fn current_group_initial_retention_rejects_unsupported_invitee_before_state() {
         .account_identity_proof_signer(proof_signer(b"alice-unsupported-retention"))
         .supported_app_components(supported)
         .protocol_profile(ProtocolProfile::Current)
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
         .build()
         .unwrap();
     let mut bob = build_current_client(b"bob-unsupported-retention");
@@ -1518,7 +1420,7 @@ fn late_founding_welcome_write_failure_restores_state_and_allows_retry() {
                 .account_identity_proof_signer(proof_signer(identity))
                 .supported_app_components(supported.clone())
                 .protocol_profile(profile)
-                .peeler(Box::new(MockPeeler));
+                .peeler(Box::new(PEELER));
             if profile == ProtocolProfile::Legacy {
                 builder.legacy_compatibility_profile().build().unwrap()
             } else {
@@ -1794,7 +1696,7 @@ fn solo_disband_is_durable_convergent_terminal_and_restart_safe() {
         .identity(pad32(identity))
         .account_identity_proof_signer(proof_signer(identity))
         .protocol_profile(ProtocolProfile::Current)
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
         .convergence_clock(Arc::new(clock.clone()))
         .build()
         .expect("build current-profile engine");
@@ -1986,7 +1888,7 @@ fn reinit_terminal_wipe_retains_guard_and_rejects_old_branch_welcome_default() {
         .identity(pad32(b"reinit-wipe-default-alice"))
         .account_identity_proof_signer(proof_signer(b"reinit-wipe-default-alice"))
         .protocol_profile(ProtocolProfile::Current)
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
         .convergence_clock(Arc::new(clock.clone()))
         .build()
         .expect("build alice");
@@ -1994,7 +1896,7 @@ fn reinit_terminal_wipe_retains_guard_and_rejects_old_branch_welcome_default() {
         .identity(pad32(b"reinit-wipe-default-bob"))
         .account_identity_proof_signer(proof_signer(b"reinit-wipe-default-bob"))
         .protocol_profile(ProtocolProfile::Current)
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
         .convergence_clock(Arc::new(clock.clone()))
         .build()
         .expect("build bob");
@@ -2144,7 +2046,7 @@ fn own_sends_survive_the_pass_that_settles_their_senders_disband() {
         .identity(pad32(identity))
         .account_identity_proof_signer(proof_signer(identity))
         .protocol_profile(ProtocolProfile::Current)
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
         .convergence_clock(Arc::new(clock.clone()))
         .build()
         .expect("build current-profile engine");
@@ -2223,7 +2125,7 @@ fn settle_solo_disband(identity: &[u8]) -> (SqliteAccountStorage, cgka_traits::G
         .identity(pad32(identity))
         .account_identity_proof_signer(proof_signer(identity))
         .protocol_profile(ProtocolProfile::Current)
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
         .convergence_clock(Arc::new(clock.clone()))
         .build()
         .expect("build current-profile engine");
@@ -2390,7 +2292,7 @@ fn current_configured_engine_reopens_and_uses_a_legacy_group() {
         .legacy_compatibility_profile()
         .identity(pad32(b"legacy-reopen"))
         .account_identity_proof_signer(proof_signer(b"legacy-reopen"))
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
         .build()
         .unwrap();
     let (group_id, result) = legacy
@@ -2414,7 +2316,7 @@ fn current_configured_engine_reopens_and_uses_a_legacy_group() {
         .identity(pad32(b"legacy-reopen"))
         .account_identity_proof_signer(proof_signer(b"legacy-reopen"))
         .protocol_profile(ProtocolProfile::Current)
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
         .build()
         .unwrap();
     current.hydrate_all_stored_groups().unwrap();
@@ -2936,7 +2838,7 @@ fn engine_builder_defaults_to_current_and_requires_explicit_legacy_fixture_seam(
     let current = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
         .identity(pad32(b"default-current"))
         .account_identity_proof_signer(proof_signer(b"default-current"))
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
         .build()
         .expect("default engine builds");
     assert_eq!(current.new_protocol_profile(), ProtocolProfile::Current);
@@ -2945,7 +2847,7 @@ fn engine_builder_defaults_to_current_and_requires_explicit_legacy_fixture_seam(
         .identity(pad32(b"implicit-legacy"))
         .account_identity_proof_signer(proof_signer(b"implicit-legacy"))
         .protocol_profile(ProtocolProfile::Legacy)
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
         .build();
     let legacy_error = match legacy_result {
         Ok(_) => panic!("ordinary builder must refuse the legacy profile"),
@@ -3101,7 +3003,7 @@ fn missing_welcome_key_package() {
     let mut missing = EngineBuilder::new(storage.clone())
         .identity(pad32(b"bob"))
         .account_identity_proof_signer(proof_signer(b"bob"))
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
         .recorder(Box::new(crate::support::open_test_audit_recorder(
             &path,
             "missing-kp",
@@ -3494,7 +3396,7 @@ fn registry_defaults_are_implicit_for_key_packages_and_group_membership() {
             .account_identity_proof_signer(proof_signer(b"alice"))
             .protocol_profile(profile)
             .feature_registry(registry)
-            .peeler(Box::new(MockPeeler));
+            .peeler(Box::new(PEELER));
         let builder = if profile == ProtocolProfile::Legacy {
             builder.legacy_compatibility_profile()
         } else {
@@ -4027,7 +3929,7 @@ fn join_welcome_rejected_when_client_lacks_required_app_component() {
         .identity(pad32(b"carol"))
         .account_identity_proof_signer(proof_signer(b"carol"))
         .supported_app_components(components)
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
         .build()
         .expect("build capable carol");
     let mut capable_carol = capable_carol;
@@ -4061,7 +3963,7 @@ fn join_welcome_rejected_when_client_lacks_required_app_component() {
         .legacy_compatibility_profile()
         .identity(pad32(b"carol"))
         .account_identity_proof_signer(proof_signer(b"carol"))
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
         .build()
         .expect("build downgraded carol");
     let err = join_raw(&mut downgraded_carol, welcome)
@@ -4187,7 +4089,7 @@ fn audit_log_records_welcome_recipient_expectation() {
         .legacy_compatibility_profile()
         .identity(pad32(b"alice"))
         .account_identity_proof_signer(proof_signer(b"alice"))
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
         .recorder(Box::new(recorder))
         .build()
         .expect("build alice with recorder");
@@ -4296,7 +4198,7 @@ fn audit_log_recipient_expectation_counts_each_account_once() {
         .legacy_compatibility_profile()
         .identity(pad32(b"alice"))
         .account_identity_proof_signer(proof_signer(b"alice"))
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
         .recorder(Box::new(recorder))
         .build()
         .expect("build alice with recorder");
@@ -4407,7 +4309,7 @@ fn one_convergence_pass_preserves_rename_before_disband() {
             .identity(pad32(seed))
             .account_identity_proof_signer(proof_signer(seed))
             .protocol_profile(ProtocolProfile::Current)
-            .peeler(Box::new(MockPeeler))
+            .peeler(Box::new(PEELER))
     };
     let mut alice = build(b"alice-one-pass-disband")
         .convergence_clock(Arc::new(clock.clone()))
@@ -4698,7 +4600,7 @@ fn group_context_exports_the_staged_source_then_confirmation_or_rollback() {
             .identity(pad32(b"context-source-alice"))
             .account_identity_proof_signer(proof_signer(b"context-source-alice"))
             .supported_app_components(components.clone())
-            .peeler(Box::new(MockPeeler))
+            .peeler(Box::new(PEELER))
             .build()
             .unwrap();
         let mut bob = build_client_with_components(b"context-source-bob", components);
@@ -4891,7 +4793,7 @@ fn encrypted_engine_reopen_reuses_identity_proof_in_fresh_key_packages() {
         let mut engine = EngineBuilder::new(storage.clone())
             .identity(pad32(seed))
             .account_identity_proof_signer(signer.clone())
-            .peeler(Box::new(MockPeeler))
+            .peeler(Box::new(PEELER))
             .build()
             .unwrap();
         let proof = proof_from_key_package(&engine.fresh_key_package().unwrap());
@@ -4911,7 +4813,7 @@ fn encrypted_engine_reopen_reuses_identity_proof_in_fresh_key_packages() {
     let mut engine = EngineBuilder::new(storage.clone())
         .identity(pad32(seed))
         .account_identity_proof_signer(signer.clone())
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
         .build()
         .unwrap();
     let fresh = engine.fresh_key_package().unwrap();
@@ -4942,7 +4844,7 @@ fn failed_legacy_founding_preserves_an_existing_live_route() {
             .supported_app_components(supported.clone())
             .protocol_profile(ProtocolProfile::Legacy)
             .legacy_compatibility_profile()
-            .peeler(Box::new(MockPeeler))
+            .peeler(Box::new(PEELER))
             .build()
             .unwrap()
     };
@@ -5286,7 +5188,7 @@ fn invite_and_founding_welcomes_are_deliverable_for_the_window_or_their_key_pack
         .identity(pad32(b"alice-late"))
         .account_identity_proof_signer(proof_signer(b"alice-late"))
         .protocol_profile(ProtocolProfile::Current)
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
         .maintenance_sources(clock.clone(), clock)
         .build()
         .unwrap();

@@ -10,6 +10,7 @@ mod capabilities;
 mod deferred_peel_lifecycle;
 mod distributed_convergence;
 mod epoch_sealed_transport;
+mod fault_storage;
 mod fork_detection;
 mod group_creation;
 mod hydration_quarantine;

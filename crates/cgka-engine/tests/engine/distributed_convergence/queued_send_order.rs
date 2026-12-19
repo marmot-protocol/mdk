@@ -886,7 +886,7 @@ fn assert_requeue_in_same_ms_is_collision_free(use_zero_entropy: bool) {
             .identity(pad32(b"carol"))
             .account_identity_proof_signer(proof_signer(b"carol"))
             .feature_registry(selfremove_registry())
-            .peeler(Box::new(MockPeeler))
+            .peeler(Box::new(MockPeeler::DEFAULT))
             .convergence_clock(Arc::new(clock))
             .maintenance_sources(
                 Arc::new(cgka_engine::SystemWallClock),

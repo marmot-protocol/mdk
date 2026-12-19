@@ -7,10 +7,7 @@
 //!   `WelcomeRoute` isolation, and abandonment deadline / explicit dismissal cleanup.
 
 use std::collections::BTreeSet;
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::Arc;
 
 use cgka_engine::account_identity_proof::account_identity_proof_component;
 use cgka_engine::canonicalization::{ConvergenceStatus, DroppedMessageReason};
@@ -35,7 +32,7 @@ use cgka_traits::app_components::{
 };
 use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, RequirementLevel};
 use cgka_traits::engine::{CgkaEngine as _, CreateGroupRequest, SendIntent, SendResult};
-use cgka_traits::error::{EngineError, PeelerError};
+use cgka_traits::error::EngineError;
 use cgka_traits::group::{
     ProtocolProfile, ReInitTombstone, ReceivedReInitOffer, RedactedSecretBlob,
 };
@@ -44,14 +41,11 @@ use cgka_traits::ingest::{
     ProposalRejectionCategory,
 };
 use cgka_traits::maintenance::{OsEntropy, SystemWallClock, WallClock};
-use cgka_traits::peeler::{PreparedGroupMessage, TransportPeeler};
 use cgka_traits::storage::{
     DeviceGroupWelcomeExpectation, GroupStorage as _, MessageStorage as _, PrivateKeyPackageKind,
     StorageProvider as _,
 };
-use cgka_traits::transport::{
-    EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage, TransportSource,
-};
+use cgka_traits::transport::{Timestamp, TransportEnvelope, TransportMessage, TransportSource};
 use cgka_traits::types::{EpochId, GroupId, MemberId, MessageId};
 use openmls::extensions::{
     AppDataDictionary, AppDataDictionaryExtension, Extension, ExtensionType, Extensions,
@@ -65,96 +59,18 @@ use openmls::prelude::{KeyPackage as MlsKeyPackage, LeafNode, Lifetime, Protocol
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::OpenMlsProvider as _;
 use openmls_traits::storage::StorageProvider as OpenMlsStorageProvider;
-use sha2::{Digest, Sha256};
 use storage_sqlite::SqliteAccountStorage;
 use tls_codec::{Deserialize as _, Serialize as _};
 
 use crate::support;
 use support::raw_inbox::{join_raw, seal_and_bind};
+use support::{FixedClock, MockPeeler, pad32, sha256_id};
 
 const PQ_SUITE: Ciphersuite = Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
 
-fn pad32(name: &[u8]) -> Vec<u8> {
-    use k256::schnorr::SigningKey;
-
-    let mut counter = 0u64;
-    loop {
-        let mut material = [0u8; 32];
-        let mut hasher = Sha256::new();
-        hasher.update(b"cgka-engine-test-identity-v1");
-        hasher.update(name);
-        hasher.update(counter.to_be_bytes());
-        material.copy_from_slice(&hasher.finalize());
-        if let Ok(sk) = SigningKey::from_slice(&material) {
-            return sk.verifying_key().to_bytes().to_vec();
-        }
-        counter += 1;
-    }
-}
-
-fn sha256_id(bytes: &[u8]) -> MessageId {
-    MessageId::new(Sha256::digest(bytes).to_vec())
-}
-
-#[derive(Clone, Default)]
-struct FixedClock(Arc<AtomicU64>);
-
-impl FixedClock {
-    fn at(ts: u64) -> Self {
-        Self(Arc::new(AtomicU64::new(ts)))
-    }
-
-    fn set(&self, ts: u64) {
-        self.0.store(ts, Ordering::SeqCst);
-    }
-}
-
-impl WallClock for FixedClock {
-    fn now(&self) -> Timestamp {
-        Timestamp(self.0.load(Ordering::SeqCst))
-    }
-
-    fn now_ms(&self) -> u64 {
-        self.0.load(Ordering::SeqCst).saturating_mul(1_000)
-    }
-}
-
-struct MockPeeler;
-
-impl TransportPeeler for MockPeeler {
-    fn peel_group_message(
-        &self,
-        msg: &PreparedGroupMessage<'_>,
-        _ctx: &cgka_traits::group_context::GroupContextSnapshot,
-    ) -> Result<PeeledMessage, PeelerError> {
-        Ok(PeeledMessage {
-            id: msg.message.id.clone(),
-            group_id: None,
-            sender: None,
-            content: PeeledContent::MlsMessage {
-                bytes: msg.message.payload.clone(),
-            },
-            origin: msg.message.clone(),
-        })
-    }
-
-    fn wrap_group_message(
-        &self,
-        payload: &EncryptedPayload,
-        ctx: &cgka_traits::group_context::GroupContextSnapshot,
-    ) -> Result<TransportMessage, PeelerError> {
-        Ok(TransportMessage {
-            id: sha256_id(&payload.ciphertext),
-            payload: payload.ciphertext.clone(),
-            timestamp: Timestamp(0),
-            causal_deps: Vec::new(),
-            source: TransportSource("reinit-mock".into()),
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: ctx.transport_group_id().unwrap_or_default().to_vec(),
-            },
-        })
-    }
-}
+const PEELER: MockPeeler = MockPeeler::with_source("reinit-mock")
+    .with_id(sha256_id)
+    .routed();
 
 fn build_client_with_registry(
     seed: &[u8],
@@ -170,7 +86,7 @@ fn build_client_with_registry(
         .feature_registry(registry)
         .supported_app_components(supported_components)
         .maintenance_sources(Arc::new(clock), Arc::new(OsEntropy))
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
         .build()
         .unwrap();
     (engine, storage)
@@ -1128,7 +1044,7 @@ fn admin_reinit_allows_routing_relay_migration_while_rejecting_non_admin() {
             .supported_ciphersuites([DEFAULT_CIPHERSUITE, PQ_SUITE])
             .supported_app_components(non_device_components(true))
             .maintenance_sources(Arc::new(FixedClock::at(now_secs)), Arc::new(OsEntropy))
-            .peeler(Box::new(MockPeeler))
+            .peeler(Box::new(PEELER))
             .build()
             .unwrap();
         (engine, storage)
@@ -1914,7 +1830,7 @@ fn reinit_deferred_cap_no_eviction_and_hydrate_abandonment_sweep() {
             .protocol_profile(ProtocolProfile::Current)
             .supported_app_components(non_device_components(true))
             .maintenance_sources(Arc::new(clk), Arc::new(OsEntropy))
-            .peeler(Box::new(MockPeeler))
+            .peeler(Box::new(PEELER))
             .build()
             .unwrap();
         (engine, storage)

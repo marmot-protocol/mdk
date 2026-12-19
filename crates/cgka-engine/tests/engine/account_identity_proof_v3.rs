@@ -61,24 +61,18 @@ use cgka_traits::app_components::{
 use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, RequirementLevel};
 use cgka_traits::engine::GroupEvent;
 use cgka_traits::engine::{CgkaEngine, CreateGroupRequest, SendIntent, SendResult};
-use cgka_traits::error::{EngineError, PeelerError};
+use cgka_traits::error::EngineError;
 use cgka_traits::group::ProtocolProfile;
-use cgka_traits::group_context::GroupContextSnapshot;
-use cgka_traits::ingest::{
-    IngestOutcome, InputRejectionCategory, PeeledContent, PeeledMessage, ProposalRejectionCategory,
-};
+use cgka_traits::ingest::{IngestOutcome, InputRejectionCategory, ProposalRejectionCategory};
 use cgka_traits::maintenance::SystemWallClock;
 use cgka_traits::maintenance::WallClock;
-use cgka_traits::peeler::TransportPeeler;
 use cgka_traits::storage::GroupStorage;
 use cgka_traits::storage::{
     AccountDeviceSignerStorage, MemberValidationCacheStorage, OutboundIntentStorage,
     StorageProvider,
 };
-use cgka_traits::transport::{
-    EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage, TransportSource,
-};
-use cgka_traits::types::{GroupId, MemberId, MessageId};
+use cgka_traits::transport::{Timestamp, TransportEnvelope, TransportMessage, TransportSource};
+use cgka_traits::types::{GroupId, MemberId};
 use openmls::component::ComponentData;
 use openmls::extensions::{
     AppDataDictionary, AppDataDictionaryExtension, Extension, Extensions,
@@ -104,32 +98,11 @@ use tls_codec::{Deserialize as _, Serialize as _};
 
 use crate::support;
 use support::raw_inbox::{join_raw, seal_and_bind};
-use support::{proof_signer, v3_proof_signer};
+use support::{MockPeeler, pad32, proof_signer, sha256_id, v3_proof_signer};
 
 const TEST_EPOCH_REUSE_BASE: u64 = 1_796_000_000;
 const PQ_SUITE_U16: u16 = 0x0020;
 const OPTIONAL_TEST_COMPONENT: AppComponentId = 0x8004;
-
-fn pad32(name: &[u8]) -> Vec<u8> {
-    use k256::schnorr::SigningKey;
-    let mut counter = 0u64;
-    loop {
-        let mut material = [0u8; 32];
-        let mut hasher = Sha256::new();
-        hasher.update(b"cgka-engine-test-identity-v1");
-        hasher.update(name);
-        hasher.update(counter.to_be_bytes());
-        material.copy_from_slice(&hasher.finalize());
-        if let Ok(sk) = SigningKey::from_slice(&material) {
-            return sk.verifying_key().to_bytes().to_vec();
-        }
-        counter += 1;
-    }
-}
-
-fn sha256_id(bytes: &[u8]) -> MessageId {
-    MessageId::new(Sha256::digest(bytes).to_vec())
-}
 
 #[derive(Clone)]
 struct FixedClock(Arc<AtomicU64>);
@@ -150,43 +123,7 @@ impl WallClock for FixedClock {
     }
 }
 
-struct MockPeeler;
-
-impl TransportPeeler for MockPeeler {
-    fn peel_group_message(
-        &self,
-        prepared: &cgka_traits::peeler::PreparedGroupMessage<'_>,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<PeeledMessage, PeelerError> {
-        let msg = prepared.message;
-        Ok(PeeledMessage {
-            id: msg.id.clone(),
-            group_id: None,
-            sender: None,
-            content: PeeledContent::MlsMessage {
-                bytes: msg.payload.clone(),
-            },
-            origin: msg.clone(),
-        })
-    }
-
-    fn wrap_group_message(
-        &self,
-        payload: &EncryptedPayload,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<TransportMessage, PeelerError> {
-        Ok(TransportMessage {
-            id: sha256_id(&payload.ciphertext),
-            payload: payload.ciphertext.clone(),
-            timestamp: Timestamp(0),
-            causal_deps: vec![],
-            source: TransportSource("mock".into()),
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: vec![],
-            },
-        })
-    }
-}
+const PEELER: MockPeeler = MockPeeler::DEFAULT.with_id(sha256_id);
 
 fn base_registry() -> FeatureRegistry {
     let mut r = FeatureRegistry::new();
@@ -221,21 +158,13 @@ enum ProofMode {
     V3Only,
 }
 
-fn build_engine(
+const PQ_SUITE: Ciphersuite = Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
+
+fn build_with_proof(
+    mut builder: EngineBuilder<SqliteAccountStorage>,
     seed: &[u8],
-    storage: SqliteAccountStorage,
     mode: ProofMode,
-    components: impl IntoIterator<Item = u16>,
-    registry: FeatureRegistry,
-    clock: FixedClock,
 ) -> Engine<SqliteAccountStorage> {
-    let mut builder = EngineBuilder::new(storage)
-        .identity(pad32(seed))
-        .protocol_profile(ProtocolProfile::Current)
-        .feature_registry(registry)
-        .supported_app_components(components)
-        .maintenance_sources(Arc::new(clock), Arc::new(OsEntropy))
-        .peeler(Box::new(MockPeeler));
     match mode {
         ProofMode::V2Only => {
             builder = builder.account_identity_proof_signer(proof_signer(seed));
@@ -254,6 +183,42 @@ fn build_engine(
     builder.build().unwrap()
 }
 
+fn build_pq_client(
+    clock: &FixedClock,
+    comps: &BTreeSet<AppComponentId>,
+    seed: &[u8],
+    storage: SqliteAccountStorage,
+    mode: ProofMode,
+) -> Engine<SqliteAccountStorage> {
+    let builder = EngineBuilder::new(storage)
+        .identity(pad32(seed))
+        .protocol_profile(ProtocolProfile::Current)
+        .supported_ciphersuites([DEFAULT_CIPHERSUITE, PQ_SUITE])
+        .feature_registry(base_registry())
+        .supported_app_components(comps.clone())
+        .maintenance_sources(Arc::new(clock.clone()), Arc::new(OsEntropy))
+        .peeler(Box::new(PEELER));
+    build_with_proof(builder, seed, mode)
+}
+
+fn build_engine(
+    seed: &[u8],
+    storage: SqliteAccountStorage,
+    mode: ProofMode,
+    components: impl IntoIterator<Item = u16>,
+    registry: FeatureRegistry,
+    clock: FixedClock,
+) -> Engine<SqliteAccountStorage> {
+    let builder = EngineBuilder::new(storage)
+        .identity(pad32(seed))
+        .protocol_profile(ProtocolProfile::Current)
+        .feature_registry(registry)
+        .supported_app_components(components)
+        .maintenance_sources(Arc::new(clock), Arc::new(OsEntropy))
+        .peeler(Box::new(PEELER));
+    build_with_proof(builder, seed, mode)
+}
+
 fn build_legacy_engine_with_v3(
     seed: &[u8],
     storage: SqliteAccountStorage,
@@ -268,7 +233,7 @@ fn build_legacy_engine_with_v3(
         .feature_registry(base_registry())
         .supported_app_components(components)
         .maintenance_sources(Arc::new(clock), Arc::new(OsEntropy))
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
         .build()
         .unwrap()
 }
@@ -1125,7 +1090,7 @@ fn enable_v3_respects_convergence_and_queued_send_order() {
         .account_identity_proof_v3_signer(v3_proof_signer(b"conv-order-alice"))
         .maintenance_sources(Arc::new(maint_clock.clone()), Arc::new(OsEntropy))
         .convergence_clock(Arc::new(alice_conv_clock.clone()))
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
         .build()
         .unwrap();
 
@@ -1139,7 +1104,7 @@ fn enable_v3_respects_convergence_and_queued_send_order() {
         .account_identity_proof_signer(proof_signer(b"conv-order-bob"))
         .maintenance_sources(Arc::new(maint_clock.clone()), Arc::new(OsEntropy))
         .convergence_clock(Arc::new(bob_conv_clock.clone()))
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
         .build()
         .unwrap();
 
@@ -1170,7 +1135,7 @@ fn enable_v3_respects_convergence_and_queued_send_order() {
         .account_identity_proof_v3_signer(v3_proof_signer(b"conv-order-bob"))
         .maintenance_sources(Arc::new(maint_clock), Arc::new(OsEntropy))
         .convergence_clock(Arc::new(bob_conv_clock))
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
         .build()
         .unwrap();
     bob.hydrate_all_stored_groups().unwrap();
@@ -2330,7 +2295,7 @@ fn persistence_pq_rotation_and_tree_marker_v3() {
         .account_identity_proof_signer(proof_signer(seed))
         .account_identity_proof_v3_signer(signer_v1)
         .maintenance_sources(Arc::new(clock.clone()), Arc::new(OsEntropy))
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
         .build()
         .unwrap();
     assert_eq!(pq_calls.load(Ordering::Relaxed), 1);
@@ -2362,7 +2327,7 @@ fn persistence_pq_rotation_and_tree_marker_v3() {
         .account_identity_proof_signer(proof_signer(seed))
         .account_identity_proof_v3_signer(signer_v1_again)
         .maintenance_sources(Arc::new(clock.clone()), Arc::new(OsEntropy))
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
         .build()
         .unwrap();
     assert_eq!(pq_calls.load(Ordering::Relaxed), 1);
@@ -2384,7 +2349,7 @@ fn persistence_pq_rotation_and_tree_marker_v3() {
         .account_identity_proof_signer(proof_signer(seed))
         .account_identity_proof_v3_signer(signer_v1_third)
         .maintenance_sources(Arc::new(clock.clone()), Arc::new(OsEntropy))
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
         .build()
         .unwrap();
     assert_eq!(pq_calls.load(Ordering::Relaxed), 1);
@@ -2435,7 +2400,7 @@ fn persistence_pq_rotation_and_tree_marker_v3() {
         .account_identity_proof_signer(proof_signer(seed))
         .account_identity_proof_v3_signer(rotated_signer)
         .maintenance_sources(Arc::new(clock), Arc::new(OsEntropy))
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
         .build()
         .unwrap();
     engine3.hydrate_all_stored_groups().unwrap();
@@ -2739,8 +2704,6 @@ fn reinit_v3_anti_downgrade_checks() {
 fn reinit_v3_end_to_end_pq_upgrade_and_offer_eviction() {
     use cgka_traits::engine::GroupStateChange;
 
-    const PQ_SUITE: Ciphersuite =
-        Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
     let now_secs = SystemWallClock.now().0;
     let clock = FixedClock::at(now_secs);
 
@@ -2750,39 +2713,21 @@ fn reinit_v3_end_to_end_pq_upgrade_and_offer_eviction() {
     comps.insert(NOSTR_ROUTING_COMPONENT_ID);
     comps.insert(GROUP_REINIT_COMPONENT_ID);
 
-    let build_pq_client = |seed: &[u8],
-                           storage: SqliteAccountStorage,
-                           mode: ProofMode|
-     -> Engine<SqliteAccountStorage> {
-        let mut builder = EngineBuilder::new(storage)
-            .identity(pad32(seed))
-            .protocol_profile(ProtocolProfile::Current)
-            .supported_ciphersuites([DEFAULT_CIPHERSUITE, PQ_SUITE])
-            .feature_registry(base_registry())
-            .supported_app_components(comps.clone())
-            .maintenance_sources(Arc::new(clock.clone()), Arc::new(OsEntropy))
-            .peeler(Box::new(MockPeeler));
-        match mode {
-            ProofMode::V2Only => {
-                builder = builder.account_identity_proof_signer(proof_signer(seed));
-            }
-            ProofMode::Dual => {
-                builder = builder
-                    .account_identity_proof_signer(proof_signer(seed))
-                    .account_identity_proof_v3_signer(v3_proof_signer(seed));
-            }
-            ProofMode::V3Only => {
-                builder = builder
-                    .account_identity_proof_v3_signer(v3_proof_signer(seed))
-                    .account_identity_proof_v3_only();
-            }
-        }
-        builder.build().unwrap()
-    };
-
     // Start Alice dual (v2+v3) and Bob v2-only so G_old begins on {0x8009}.
-    let mut alice = build_pq_client(b"pq-reinit-alice", alice_storage.clone(), ProofMode::Dual);
-    let mut bob = build_pq_client(b"pq-reinit-bob", bob_storage.clone(), ProofMode::V2Only);
+    let mut alice = build_pq_client(
+        &clock,
+        &comps,
+        b"pq-reinit-alice",
+        alice_storage.clone(),
+        ProofMode::Dual,
+    );
+    let mut bob = build_pq_client(
+        &clock,
+        &comps,
+        b"pq-reinit-bob",
+        bob_storage.clone(),
+        ProofMode::V2Only,
+    );
 
     let routing = NostrRoutingV1::new([0x41; 32], vec!["wss://relay.reinit".to_owned()]).unwrap();
     let (old_gid, created) = alice
@@ -2813,7 +2758,13 @@ fn reinit_v3_end_to_end_pq_upgrade_and_offer_eviction() {
     // Bob upgrades to Dual (v2+v3) and commits SelfUpdate so his G_old leaf now carries 0x8011,
     // while G_old remains {0x8009}-only.
     drop(bob);
-    let mut bob = build_pq_client(b"pq-reinit-bob", bob_storage.clone(), ProofMode::Dual);
+    let mut bob = build_pq_client(
+        &clock,
+        &comps,
+        b"pq-reinit-bob",
+        bob_storage.clone(),
+        ProofMode::Dual,
+    );
     bob.hydrate_all_stored_groups().unwrap();
     let SendResult::GroupEvolution { msg, pending, .. } = bob
         .send(SendIntent::SelfUpdate {
@@ -3197,7 +3148,13 @@ fn reinit_v3_end_to_end_pq_upgrade_and_offer_eviction() {
     // Also test stale 0x8009-only offer eviction on `0x8011` activation:
     // Alice (Dual) + Carol (V2Only -> restarts Dual -> SelfUpdate -> Bob-less 2-party {0x8009}).
     let carol_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let mut carol = build_pq_client(b"pq-evict-carol", carol_storage.clone(), ProofMode::V2Only);
+    let mut carol = build_pq_client(
+        &clock,
+        &comps,
+        b"pq-evict-carol",
+        carol_storage.clone(),
+        ProofMode::V2Only,
+    );
     let (ev_gid, ev_created) = alice
         .create_group(CreateGroupRequest {
             name: "EvictOnActivate".into(),
@@ -3217,7 +3174,13 @@ fn reinit_v3_end_to_end_pq_upgrade_and_offer_eviction() {
     let wire_ev = seal_and_bind(&mut alice, &ev_welcomes);
     join_raw(&mut carol, wire_ev[0].clone()).unwrap();
     drop(carol);
-    let mut carol = build_pq_client(b"pq-evict-carol", carol_storage.clone(), ProofMode::Dual);
+    let mut carol = build_pq_client(
+        &clock,
+        &comps,
+        b"pq-evict-carol",
+        carol_storage.clone(),
+        ProofMode::Dual,
+    );
     carol.hydrate_all_stored_groups().unwrap();
     let SendResult::GroupEvolution {
         msg: c_upd_msg,
@@ -3363,8 +3326,6 @@ fn reinit_v3_end_to_end_pq_upgrade_and_offer_eviction() {
 
 #[test]
 fn pq_reinit_require_v3_and_keep_v2_transition_and_rejection() {
-    const PQ_SUITE: Ciphersuite =
-        Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
     let now_secs = SystemWallClock.now().0;
     let clock = FixedClock::at(now_secs);
 
@@ -3372,41 +3333,23 @@ fn pq_reinit_require_v3_and_keep_v2_transition_and_rejection() {
     comps.insert(NOSTR_ROUTING_COMPONENT_ID);
     comps.insert(GROUP_REINIT_COMPONENT_ID);
 
-    let build_pq_client = |seed: &[u8],
-                           storage: SqliteAccountStorage,
-                           mode: ProofMode|
-     -> Engine<SqliteAccountStorage> {
-        let mut builder = EngineBuilder::new(storage)
-            .identity(pad32(seed))
-            .protocol_profile(ProtocolProfile::Current)
-            .supported_ciphersuites([DEFAULT_CIPHERSUITE, PQ_SUITE])
-            .feature_registry(base_registry())
-            .supported_app_components(comps.clone())
-            .maintenance_sources(Arc::new(clock.clone()), Arc::new(OsEntropy))
-            .peeler(Box::new(MockPeeler));
-        match mode {
-            ProofMode::V2Only => {
-                builder = builder.account_identity_proof_signer(proof_signer(seed));
-            }
-            ProofMode::Dual => {
-                builder = builder
-                    .account_identity_proof_signer(proof_signer(seed))
-                    .account_identity_proof_v3_signer(v3_proof_signer(seed));
-            }
-            ProofMode::V3Only => {
-                builder = builder
-                    .account_identity_proof_v3_signer(v3_proof_signer(seed))
-                    .account_identity_proof_v3_only();
-            }
-        }
-        builder.build().unwrap()
-    };
-
     let alice_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let bob_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let carol_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let mut alice = build_pq_client(b"pq-keepv2-alice", alice_storage.clone(), ProofMode::Dual);
-    let mut bob = build_pq_client(b"pq-keepv2-bob", bob_storage, ProofMode::Dual);
+    let mut alice = build_pq_client(
+        &clock,
+        &comps,
+        b"pq-keepv2-alice",
+        alice_storage.clone(),
+        ProofMode::Dual,
+    );
+    let mut bob = build_pq_client(
+        &clock,
+        &comps,
+        b"pq-keepv2-bob",
+        bob_storage,
+        ProofMode::Dual,
+    );
 
     // 1. On an already `{0x8011}`-only group, `RequireV3AndKeepV2` MUST refuse to re-add `0x8009`.
     let (v3_gid, v3_created) = alice
@@ -3452,7 +3395,13 @@ fn pq_reinit_require_v3_and_keep_v2_transition_and_rejection() {
 
     // 2. On a `{0x8009}` group where Carol upgrades to Dual before ReInit,
     // `RequireV3AndKeepV2` succeeds and `G_new` requires both `0x8009` and `0x8011`.
-    let mut carol = build_pq_client(b"pq-keepv2-carol", carol_storage.clone(), ProofMode::V2Only);
+    let mut carol = build_pq_client(
+        &clock,
+        &comps,
+        b"pq-keepv2-carol",
+        carol_storage.clone(),
+        ProofMode::V2Only,
+    );
     let (v2_gid, v2_created) = alice
         .create_group(CreateGroupRequest {
             name: "V2 Upgrade Dual ReInit".into(),
@@ -3484,7 +3433,13 @@ fn pq_reinit_require_v3_and_keep_v2_transition_and_rejection() {
     );
 
     drop(carol);
-    let mut carol = build_pq_client(b"pq-keepv2-carol", carol_storage, ProofMode::Dual);
+    let mut carol = build_pq_client(
+        &clock,
+        &comps,
+        b"pq-keepv2-carol",
+        carol_storage,
+        ProofMode::Dual,
+    );
     carol.hydrate_all_stored_groups().unwrap();
     let SendResult::GroupEvolution {
         msg: carol_upd_msg,
@@ -4307,8 +4262,6 @@ fn v3_only_group_rejects_a_key_package_without_v2() {
 /// reject it (mdk#4291).
 #[test]
 fn v3_only_reinit_creator_leaf_survives_welcome_and_reopen() {
-    const PQ_SUITE: Ciphersuite =
-        Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
     let now_secs = SystemWallClock.now().0;
     let clock = FixedClock::at(now_secs);
     let mut comps = default_group_components();
@@ -4322,7 +4275,7 @@ fn v3_only_reinit_creator_leaf_survives_welcome_and_reopen() {
             .feature_registry(base_registry())
             .supported_app_components(comps.clone())
             .maintenance_sources(Arc::new(clock.clone()), Arc::new(OsEntropy))
-            .peeler(Box::new(MockPeeler))
+            .peeler(Box::new(PEELER))
             .account_identity_proof_v3_signer(v3_proof_signer(seed));
         builder = if v3_only {
             builder.account_identity_proof_v3_only()

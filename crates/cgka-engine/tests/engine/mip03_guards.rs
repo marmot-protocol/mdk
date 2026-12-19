@@ -13,25 +13,19 @@
 
 use cgka_engine::canonicalization::DroppedMessageReason;
 use cgka_engine::commit_class::classify_staged_commit;
-use cgka_engine::feature_registry::FeatureRegistry;
 use cgka_engine::provider::{EngineCrypto, EngineOpenMlsProvider, new_crypto};
 use cgka_engine::{DEFAULT_CIPHERSUITE, Engine, EngineBuilder};
 use cgka_traits::app_components::{
     AppComponentData, GROUP_ADMIN_POLICY_COMPONENT_ID, GROUP_PROFILE_COMPONENT_ID,
     encode_component_vectors, encode_quic_varint,
 };
-use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, RequirementLevel};
+use cgka_traits::capabilities::Feature;
 use cgka_traits::engine::{CgkaEngine, CreateGroupRequest, SendIntent, SendResult};
-use cgka_traits::error::PeelerError;
 use cgka_traits::group::ProtocolProfile;
-use cgka_traits::group_context::GroupContextSnapshot;
-use cgka_traits::ingest::{IngestOutcome, PeeledContent, PeeledMessage, ProposalRejectionCategory};
+use cgka_traits::ingest::{IngestOutcome, ProposalRejectionCategory};
 use cgka_traits::message::MessageState;
-use cgka_traits::peeler::TransportPeeler;
 use cgka_traits::storage::{AccountDeviceSignerStorage, MessageStorage, StorageProvider};
-use cgka_traits::transport::{
-    EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage, TransportSource,
-};
+use cgka_traits::transport::{Timestamp, TransportEnvelope, TransportMessage, TransportSource};
 use cgka_traits::types::{GroupId, MemberId, MessageId};
 use openmls::group::MlsGroup;
 use openmls::messages::external_proposals::JoinProposal;
@@ -49,130 +43,17 @@ use storage_sqlite::SqliteAccountStorage;
 use tls_codec::{Deserialize as _, Serialize as _};
 
 use crate::support;
-use support::proof_signer;
 use support::raw_inbox::{join_raw, seal_and_bind};
-
-fn pad32(name: &[u8]) -> Vec<u8> {
-    // Marmot credential identities MUST be a valid 32-byte x-only secp256k1
-    // public key (spec/foundation/identity.md). Derive one deterministically
-    // from the ergonomic label so admin/member tracking stays stable across a
-    // run while the engine accepts the identity.
-    use k256::schnorr::SigningKey;
-    use sha2::{Digest, Sha256};
-    let mut counter = 0u64;
-    loop {
-        let mut material = [0u8; 32];
-        let mut hasher = Sha256::new();
-        hasher.update(b"cgka-engine-test-identity-v1");
-        hasher.update(name);
-        hasher.update(counter.to_be_bytes());
-        material.copy_from_slice(&hasher.finalize());
-        if let Ok(sk) = SigningKey::from_slice(&material) {
-            return sk.verifying_key().to_bytes().to_vec();
-        }
-        counter += 1;
-    }
-}
-
-struct MockPeeler;
-
-fn hash_id(b: &[u8]) -> MessageId {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut h = DefaultHasher::new();
-    b.hash(&mut h);
-    MessageId::new(h.finish().to_be_bytes().to_vec())
-}
+use support::{
+    MockPeeler, build_current_with_storage, build_legacy, build_with_storage, hash_id, pad32,
+    proof_signer, selfremove_registry,
+};
 
 fn canonicalization_message_id(msg: &TransportMessage) -> String {
     // Stored OpenMLS canonicalization keys commit candidates by MLS payload
     // digest, not by the transport envelope id used by the live ingest path.
     use sha2::{Digest, Sha256};
     hex::encode(Sha256::digest(&msg.payload))
-}
-
-impl TransportPeeler for MockPeeler {
-    fn peel_group_message(
-        &self,
-        msg: &cgka_traits::peeler::PreparedGroupMessage<'_>,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<PeeledMessage, PeelerError> {
-        Ok(PeeledMessage {
-            id: msg.message.id.clone(),
-            group_id: None,
-            sender: None,
-            content: PeeledContent::MlsMessage {
-                bytes: msg.message.payload.clone(),
-            },
-            origin: msg.message.clone(),
-        })
-    }
-    fn wrap_group_message(
-        &self,
-        payload: &EncryptedPayload,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<TransportMessage, PeelerError> {
-        Ok(TransportMessage {
-            id: hash_id(&payload.ciphertext),
-            payload: payload.ciphertext.clone(),
-            timestamp: Timestamp(0),
-            causal_deps: vec![],
-            source: TransportSource("mock".into()),
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: vec![],
-            },
-        })
-    }
-}
-
-fn registry() -> FeatureRegistry {
-    let mut r = FeatureRegistry::new();
-    r.register(
-        Feature("self-remove"),
-        CapabilityRequirement {
-            requires: Capability::Proposal(10),
-            level: RequirementLevel::Required,
-            description: "MIP-03",
-        },
-    );
-    r
-}
-
-fn build(id: &[u8]) -> Engine<SqliteAccountStorage> {
-    EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
-        .legacy_compatibility_profile()
-        .identity(pad32(id))
-        .account_identity_proof_signer(proof_signer(id))
-        .feature_registry(registry())
-        .peeler(Box::new(MockPeeler))
-        .build()
-        .unwrap()
-}
-
-fn build_with_storage(id: &[u8]) -> (Engine<SqliteAccountStorage>, SqliteAccountStorage) {
-    let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let engine = EngineBuilder::new(storage.clone())
-        .legacy_compatibility_profile()
-        .identity(pad32(id))
-        .account_identity_proof_signer(proof_signer(id))
-        .feature_registry(registry())
-        .peeler(Box::new(MockPeeler))
-        .build()
-        .unwrap();
-    (engine, storage)
-}
-
-fn build_current_with_storage(id: &[u8]) -> (Engine<SqliteAccountStorage>, SqliteAccountStorage) {
-    let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let engine = EngineBuilder::new(storage.clone())
-        .identity(pad32(id))
-        .account_identity_proof_signer(proof_signer(id))
-        .protocol_profile(ProtocolProfile::Current)
-        .feature_registry(registry())
-        .peeler(Box::new(MockPeeler))
-        .build()
-        .unwrap();
-    (engine, storage)
 }
 
 fn proposal_transport(
@@ -727,8 +608,8 @@ fn inbound_by_reference_update_rejects_account_identity_spoofing() {
     let mut reopened = EngineBuilder::new(carol_storage.clone())
         .identity(pad32(b"carol"))
         .account_identity_proof_signer(proof_signer(b"carol"))
-        .feature_registry(registry())
-        .peeler(Box::new(MockPeeler))
+        .feature_registry(selfremove_registry())
+        .peeler(Box::new(MockPeeler::DEFAULT))
         .build()
         .unwrap();
     reopened
@@ -831,8 +712,8 @@ fn a_non_admin_committing_an_admins_proposal_fails_authorization_on_replay() {
         .identity(pad32(b"carol-committer-check"))
         .account_identity_proof_signer(proof_signer(b"carol-committer-check"))
         .protocol_profile(ProtocolProfile::Current)
-        .feature_registry(registry())
-        .peeler(Box::new(MockPeeler))
+        .feature_registry(selfremove_registry())
+        .peeler(Box::new(MockPeeler::DEFAULT))
         .recorder(Box::new(recorder))
         .build()
         .unwrap();
@@ -1002,8 +883,8 @@ fn standalone_proposal_gate_distinguishes_authorization_encoding_support_and_sig
         .identity(pad32(b"alice-proposal-gate"))
         .account_identity_proof_signer(proof_signer(b"alice-proposal-gate"))
         .protocol_profile(ProtocolProfile::Current)
-        .feature_registry(registry())
-        .peeler(Box::new(MockPeeler))
+        .feature_registry(selfremove_registry())
+        .peeler(Box::new(MockPeeler::DEFAULT))
         .recorder(Box::new(recorder))
         .build()
         .unwrap();
@@ -1104,7 +985,7 @@ fn standalone_proposal_gate_distinguishes_authorization_encoding_support_and_sig
 #[test]
 fn external_join_proposal_is_rejected_before_pending_state() {
     let (mut alice, alice_storage) = build_with_storage(b"alice-external-join");
-    let mut bob = build(b"bob-external-join");
+    let mut bob = build_legacy(b"bob-external-join");
     let bob_kp = bob.fresh_key_package().unwrap();
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
@@ -1152,8 +1033,8 @@ fn stale_standalone_proposal_never_schedules_or_reenters_pending_state() {
         .identity(pad32(b"alice-stale-proposal"))
         .account_identity_proof_signer(proof_signer(b"alice-stale-proposal"))
         .protocol_profile(ProtocolProfile::Current)
-        .feature_registry(registry())
-        .peeler(Box::new(MockPeeler))
+        .feature_registry(selfremove_registry())
+        .peeler(Box::new(MockPeeler::DEFAULT))
         .convergence_clock(std::sync::Arc::new(clock.clone()))
         .build()
         .unwrap();
@@ -1443,8 +1324,8 @@ fn ordinary_commit_allowlist_accepts_self_update_and_requires_admin_for_psk() {
     // This classifier boundary covers pure SelfUpdate and repeated PSK
     // preparation. The real SelfRemove-only shape has its own test below.
     let (mut alice, alice_storage) = build_with_storage(b"alice");
-    let mut bob = build(b"bob");
-    let mut carol = build(b"carol");
+    let mut bob = build_legacy(b"bob");
+    let mut carol = build_legacy(b"carol");
     let bob_kp = bob.fresh_key_package().unwrap();
     let carol_kp = carol.fresh_key_package().unwrap();
 
@@ -1525,13 +1406,13 @@ fn non_admin_commit_allowlist_accepts_self_remove_only_commit() {
         .legacy_compatibility_profile()
         .identity(pad32(b"alice"))
         .account_identity_proof_signer(proof_signer(b"alice"))
-        .feature_registry(registry())
-        .peeler(Box::new(MockPeeler))
+        .feature_registry(selfremove_registry())
+        .peeler(Box::new(MockPeeler::DEFAULT))
         .convergence_clock(std::sync::Arc::new(clock.clone()))
         .build()
         .unwrap();
-    let mut bob = build(b"bob");
-    let mut carol = build(b"carol");
+    let mut bob = build_legacy(b"bob");
+    let mut carol = build_legacy(b"carol");
     let bob_kp = bob.fresh_key_package().unwrap();
     let carol_kp = carol.fresh_key_package().unwrap();
 
@@ -1614,9 +1495,9 @@ fn own_selfremove_echo_is_ignored_without_auto_commit() {
     // A locally sent SelfRemove returning as a transport echo is classified
     // OwnEcho before MLS/proposal policy. This checks that echo filter and no
     // auto-published commit, not auto_committer's we_are_target decision.
-    let mut alice = build(b"alice");
-    let mut bob = build(b"bob");
-    let mut carol = build(b"carol");
+    let mut alice = build_legacy(b"alice");
+    let mut bob = build_legacy(b"bob");
+    let mut carol = build_legacy(b"carol");
     let bob_kp = bob.fresh_key_package().unwrap();
     let carol_kp = carol.fresh_key_package().unwrap();
     let (group_id, create) = alice
@@ -1683,8 +1564,8 @@ fn own_selfremove_echo_is_ignored_without_auto_commit() {
 fn admin_cannot_self_remove_when_only_admin() {
     // Alice creates a group with Bob. Alice is sole admin by creator policy,
     // so her attempt to leave is rejected.
-    let mut alice = build(b"alice");
-    let mut bob = build(b"bob");
+    let mut alice = build_legacy(b"alice");
+    let mut bob = build_legacy(b"bob");
     let bob_kp = bob.fresh_key_package().unwrap();
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
@@ -1722,8 +1603,8 @@ fn sole_admin_emptying_the_admin_policy_is_refused_as_admin_depletion() {
     // §150 has to hold on that route too: the sole admin's demotion leaves
     // the group with no admin at all. The refusal is a policy verdict and must
     // name itself as one, not as a malformed payload.
-    let mut alice = build(b"alice");
-    let mut bob = build(b"bob");
+    let mut alice = build_legacy(b"alice");
+    let mut bob = build_legacy(b"bob");
     let bob_kp = bob.fresh_key_package().unwrap();
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
@@ -1767,9 +1648,9 @@ fn admin_cannot_self_remove_even_when_co_admin_present() {
     // Alice creates a group with bob, bootstrapping bob as a co-admin.
     // The Marmot admin policy now requires admins to leave the admin set
     // before sending a SelfRemove proposal.
-    let mut alice = build(b"alice");
-    let mut bob = build(b"bob");
-    let mut carol = build(b"carol");
+    let mut alice = build_legacy(b"alice");
+    let mut bob = build_legacy(b"bob");
+    let mut carol = build_legacy(b"carol");
     let bob_kp = bob.fresh_key_package().unwrap();
     let carol_kp = carol.fresh_key_package().unwrap();
     let bob_id = bob.self_id();
@@ -1811,7 +1692,7 @@ fn admin_cannot_self_remove_even_when_co_admin_present() {
 fn compact_authority_tracks_self_demotion_only_after_canonical_acceptance() {
     use cgka_traits::GroupLifecycleState;
     let (mut alice, _) = build_with_storage(b"alice");
-    let mut bob = build(b"bob");
+    let mut bob = build_legacy(b"bob");
     let bob_id = bob.self_id();
     let (group_id, created) = alice
         .create_group(CreateGroupRequest {

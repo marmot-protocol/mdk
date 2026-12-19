@@ -30,7 +30,7 @@ use cgka_traits::engine::{CgkaEngine, CreateGroupRequest, SendIntent, SendResult
 use cgka_traits::error::PeelerError;
 use cgka_traits::group::Group;
 use cgka_traits::group_context::GroupContextSnapshot;
-use cgka_traits::ingest::{IngestOutcome, PeeledContent, PeeledMessage};
+use cgka_traits::ingest::{IngestOutcome, PeeledMessage};
 use cgka_traits::maintenance::{
     DurableGroupEvolution, DurableTransportFanout, GroupEvolutionPhase, GroupMaintenanceState,
     KeyPackageLifecycleState, MaintenanceObligation, MaintenancePhase, PeriodicMaintenancePolicy,
@@ -38,22 +38,15 @@ use cgka_traits::maintenance::{
 use cgka_traits::message::{MessageRecord, MessageState, StoredMessagePayload};
 use cgka_traits::peeler::TransportPeeler;
 use cgka_traits::storage::{
-    AccountDeviceHistoryKey, AccountDeviceHistoryKeyStorage, AccountDeviceSignerBinding,
-    AccountDeviceSignerStorage, CapabilityStorage, CommittedMembers, CommittedRoster,
-    CommittedRosterStorage, CommittedRosterWrite, ConvergencePassStorage, ConvergencePolicyStorage,
-    DeviceGroupWelcomeExpectation, DeviceGroupWelcomeStorage, DisbandCandidate,
-    DisbandCandidateStorage, DisbandRequest, DisbandRequestStatus, DisbandRequestStorage,
-    DisbandTombstoneStorage, GroupStateCheckpointRef, GroupStorage, KeyPackageBundleStorage,
-    LeaveRequest, LeaveRequestStorage, MaintenanceStorage, MemberValidationCacheStorage,
-    MessageStorage, OutboundFanoutStorage, OutboundIntentStorage, QueuedOutboundIntent,
-    RosterRevision, StorageError, StorageProvider, StorageResult, StoredKeyPackageBundle,
-    WelcomeStorage,
+    CommittedMembers, CommittedRosterStorage, DisbandCandidate, DisbandCandidateStorage,
+    DisbandRequest, DisbandRequestStatus, DisbandRequestStorage, DisbandTombstoneStorage,
+    GroupStateCheckpointRef, GroupStorage, KeyPackageBundleStorage, LeaveRequest,
+    LeaveRequestStorage, MaintenanceStorage, MessageStorage, OutboundFanoutStorage,
+    OutboundIntentStorage, QueuedOutboundIntent, StorageError, StorageProvider, StorageResult,
+    StoredKeyPackageBundle,
 };
-use cgka_traits::transport::{
-    EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage, TransportSource,
-};
+use cgka_traits::transport::{EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage};
 use cgka_traits::types::{Backend, EpochId, GroupId, MemberId, MessageId};
-use cgka_traits::welcome::PendingWelcome;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use storage_sqlite::SqliteAccountStorage;
@@ -63,42 +56,11 @@ mod change_not_delivered;
 #[path = "publish_lifecycle/late_descriptor.rs"]
 mod late_descriptor;
 
+use crate::fault_storage::{FailNext, SqliteWithFaults, sqlite_methods};
 use crate::support;
 use support::committed_roster::checked_committed_roster;
-use support::proof_signer;
 use support::raw_inbox::{ingest_raw, join_raw, raw_unseal, seal_and_bind};
-
-fn pad32(name: &[u8]) -> Vec<u8> {
-    // Marmot credential identities MUST be a valid 32-byte x-only secp256k1
-    // public key (spec/foundation/identity.md). Derive one deterministically
-    // from the ergonomic label so admin/member tracking stays stable across a
-    // run while the engine accepts the identity.
-    use k256::schnorr::SigningKey;
-    use sha2::{Digest, Sha256};
-    let mut counter = 0u64;
-    loop {
-        let mut material = [0u8; 32];
-        let mut hasher = Sha256::new();
-        hasher.update(b"cgka-engine-test-identity-v1");
-        hasher.update(name);
-        hasher.update(counter.to_be_bytes());
-        material.copy_from_slice(&hasher.finalize());
-        if let Ok(sk) = SigningKey::from_slice(&material) {
-            return sk.verifying_key().to_bytes().to_vec();
-        }
-        counter += 1;
-    }
-}
-
-fn hash_id(bytes: &[u8]) -> MessageId {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut h = DefaultHasher::new();
-    bytes.hash(&mut h);
-    MessageId::new(h.finish().to_be_bytes().to_vec())
-}
-
-struct MockPeeler;
+use support::{MockPeeler, pad32, proof_signer, selfremove_registry};
 
 fn stored_mls_group(
     storage: &SqliteAccountStorage,
@@ -130,7 +92,7 @@ fn current_client(
     EngineBuilder::new(storage)
         .identity(pad32(id))
         .account_identity_proof_signer(proof_signer(id))
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(MockPeeler::DEFAULT))
         .convergence_clock(Arc::new(clock.clone()))
         .build()
         .unwrap()
@@ -942,44 +904,9 @@ struct FailFirstGroupWrapPeeler {
 impl FailFirstGroupWrapPeeler {
     fn new() -> Self {
         Self {
-            inner: MockPeeler,
+            inner: MockPeeler::DEFAULT,
             remaining_failures: AtomicUsize::new(1),
         }
-    }
-}
-
-impl TransportPeeler for MockPeeler {
-    fn peel_group_message(
-        &self,
-        msg: &cgka_traits::peeler::PreparedGroupMessage<'_>,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<PeeledMessage, PeelerError> {
-        Ok(PeeledMessage {
-            id: msg.message.id.clone(),
-            group_id: None,
-            sender: None,
-            content: PeeledContent::MlsMessage {
-                bytes: msg.message.payload.clone(),
-            },
-            origin: msg.message.clone(),
-        })
-    }
-
-    fn wrap_group_message(
-        &self,
-        payload: &EncryptedPayload,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<TransportMessage, PeelerError> {
-        Ok(TransportMessage {
-            id: hash_id(&payload.ciphertext),
-            payload: payload.ciphertext.clone(),
-            timestamp: Timestamp(0),
-            causal_deps: vec![],
-            source: TransportSource("mock".into()),
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: vec![],
-            },
-        })
     }
 }
 
@@ -1020,15 +947,7 @@ impl TransportPeeler for FailFirstGroupWrapPeeler {
 }
 
 fn registry_with_reactions() -> FeatureRegistry {
-    let mut r = FeatureRegistry::new();
-    r.register(
-        Feature("self-remove"),
-        CapabilityRequirement {
-            requires: Capability::Proposal(10),
-            level: RequirementLevel::Required,
-            description: "MIP-03",
-        },
-    );
+    let mut r = selfremove_registry();
     r.register(
         Feature("reactions"),
         CapabilityRequirement {
@@ -1041,7 +960,7 @@ fn registry_with_reactions() -> FeatureRegistry {
 }
 
 fn build(id: &[u8]) -> Engine<SqliteAccountStorage> {
-    build_with_peeler(id, Box::new(MockPeeler))
+    build_with_peeler(id, Box::new(MockPeeler::DEFAULT))
 }
 
 fn build_with_clock(id: &[u8], clock: ManualConvergenceClock) -> Engine<SqliteAccountStorage> {
@@ -1050,7 +969,7 @@ fn build_with_clock(id: &[u8], clock: ManualConvergenceClock) -> Engine<SqliteAc
         .identity(pad32(id))
         .account_identity_proof_signer(proof_signer(id))
         .feature_registry(registry_with_reactions())
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(MockPeeler::DEFAULT))
         .convergence_clock(Arc::new(clock))
         .build()
         .unwrap()
@@ -1076,7 +995,7 @@ fn build_engine_with_storage(
         .identity(pad32(id))
         .account_identity_proof_signer(proof_signer(id))
         .feature_registry(registry_with_reactions())
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(MockPeeler::DEFAULT))
         .build()
         .unwrap()
 }
@@ -1163,17 +1082,15 @@ fn send_gate_filters_stored_rows() {
     let message_rows = Arc::new(AtomicUsize::new(0));
     let mut alice = EngineBuilder::new(FaultStorage {
         inner: storage.clone(),
-        message_rows: message_rows.clone(),
-        fault: ProcessedFault::default(),
-        lifecycle_fault: ProcessedFault::default(),
-        disband_request_fault: ProcessedFault::default(),
-        queued_intent_list_fault: ProcessedFault::default(),
-        confirmation_fault: ConfirmationFault::default(),
+        faults: PublishFaults {
+            message_rows: message_rows.clone(),
+            ..Default::default()
+        },
     })
     .legacy_compatibility_profile()
     .identity(pad32(b"alice"))
     .account_identity_proof_signer(proof_signer(b"alice"))
-    .peeler(Box::new(MockPeeler))
+    .peeler(Box::new(MockPeeler::DEFAULT))
     .build()
     .unwrap();
     let (group_id, created) = alice
@@ -1252,7 +1169,7 @@ fn current_group_creation_persists_automatic_maintenance_enrollment() {
         .identity(pad32(b"current-alice"))
         .account_identity_proof_signer(proof_signer(b"current-alice"))
         .feature_registry(registry_with_reactions())
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(MockPeeler::DEFAULT))
         .build()
         .unwrap();
 
@@ -1319,15 +1236,14 @@ fn self_update_restart_republishes_the_identical_transport_message() {
     assert_eq!(restarted.epoch(&group_id).unwrap(), EpochId(1));
 }
 
-// ── 1. Invite + publish_failed → projected member rolls back ───────────────
-
-#[test]
-fn invite_publish_failed_rolls_back_projected_member_set() {
-    let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let mut alice = build_engine_with_storage(b"alice", storage.clone());
-    let mut bob = build(b"bob");
-    let mut carol = build(b"carol");
-
+fn stage_group_with_bob(
+    alice: &mut Engine<impl StorageProvider + 'static>,
+    bob: &mut Engine<SqliteAccountStorage>,
+) -> (
+    GroupId,
+    cgka_traits::PendingStateRef,
+    Vec<cgka_traits::engine::OutboundWelcome>,
+) {
     let bob_kp = bob.fresh_key_package().unwrap();
     let (gid, create) = alice
         .create_group(CreateGroupRequest {
@@ -1339,10 +1255,22 @@ fn invite_publish_failed_rolls_back_projected_member_set() {
             initial_admins: vec![],
         })
         .unwrap();
-    let pending = match create {
-        SendResult::GroupCreated { pending, .. } => pending,
+    match create {
+        SendResult::GroupCreated { pending, welcomes } => (gid, pending, welcomes),
         _ => unreachable!(),
-    };
+    }
+}
+
+// ── 1. Invite + publish_failed → projected member rolls back ───────────────
+
+#[test]
+fn invite_publish_failed_rolls_back_projected_member_set() {
+    let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let mut alice = build_engine_with_storage(b"alice", storage.clone());
+    let mut bob = build(b"bob");
+    let mut carol = build(b"carol");
+
+    let (gid, pending, _) = stage_group_with_bob(&mut alice, &mut bob);
     // The staged create projects bob into the record; the committed roster
     // holds alice alone until the create's commit merges.
     let solo = checked_committed_roster(&alice, &storage, &gid);
@@ -1545,21 +1473,7 @@ fn invite_wrap_failure_clears_staged_pending_commit_before_retry() {
     let mut bob = build(b"bob");
     let mut carol = build(b"carol");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (gid, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "g".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let pending = match create {
-        SendResult::GroupCreated { pending, .. } => pending,
-        _ => unreachable!(),
-    };
+    let (gid, pending, _) = stage_group_with_bob(&mut alice, &mut bob);
     alice.confirm_published(pending).unwrap();
     assert_eq!(alice.epoch(&gid).unwrap().0, 1);
     assert_eq!(alice.members(&gid).unwrap().len(), 2);
@@ -1624,21 +1538,7 @@ fn confirmed_commits_prune_retained_anchor_snapshots_to_rewind_horizon() {
     let mut alice = build_engine_with_storage(b"alice", storage.clone());
     let mut bob = build(b"bob");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (gid, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "g".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let pending = match create {
-        SendResult::GroupCreated { pending, .. } => pending,
-        _ => unreachable!(),
-    };
+    let (gid, pending, _) = stage_group_with_bob(&mut alice, &mut bob);
     alice.confirm_published(pending).unwrap();
 
     let policy = CanonicalizationPolicy {
@@ -1690,21 +1590,7 @@ fn upgrade_publish_failed_rolls_back_required_capabilities() {
     let mut alice = build(b"alice");
     let mut bob = build(b"bob");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (gid, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "g".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let pending = match create {
-        SendResult::GroupCreated { pending, .. } => pending,
-        _ => unreachable!(),
-    };
+    let (gid, pending, _) = stage_group_with_bob(&mut alice, &mut bob);
     alice.confirm_published(pending).unwrap();
 
     // Reactions is upgradeable (both members support it; not required).
@@ -1756,21 +1642,7 @@ fn create_publish_failed_drops_invitee_and_keeps_solo_alice() {
     let mut alice = build(b"alice");
     let mut bob = build(b"bob");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (gid, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "g".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let pending = match create {
-        SendResult::GroupCreated { pending, .. } => pending,
-        _ => unreachable!(),
-    };
+    let (gid, pending, _) = stage_group_with_bob(&mut alice, &mut bob);
     assert_eq!(alice.members(&gid).unwrap().len(), 2, "projected alice+bob");
 
     alice.publish_failed(pending).unwrap();
@@ -1806,21 +1678,7 @@ fn double_confirm_and_confirm_after_fail_both_error_unknown_pending() {
     let mut alice = build(b"alice");
     let mut bob = build(b"bob");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (gid, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "g".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let pending = match create {
-        SendResult::GroupCreated { pending, .. } => pending,
-        _ => unreachable!(),
-    };
+    let (gid, pending, _) = stage_group_with_bob(&mut alice, &mut bob);
 
     // First confirm: ok.
     alice.confirm_published(pending).unwrap();
@@ -1860,21 +1718,7 @@ fn welcome_wrapped_pre_merge_lands_recipient_at_post_stage_epoch() {
     let mut alice = build(b"alice");
     let mut bob = build(b"bob");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (gid, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "g".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        _ => unreachable!(),
-    };
+    let (gid, pending, welcomes) = stage_group_with_bob(&mut alice, &mut bob);
 
     // Bob joins via the welcome BEFORE alice confirms.
     let welcome = seal_and_bind(&mut alice, &welcomes).remove(0);
@@ -1900,85 +1744,35 @@ fn welcome_wrapped_pre_merge_lands_recipient_at_post_stage_epoch() {
 // lock there advanced the epoch durably yet made a retry fail with
 // `UnknownPending` — a half-applied, unrecoverable confirm.
 
-/// Shared, arm-able fault switch: while armed, the next write that marks a
-/// message `Processed` (`update_message_state`, or the `put_message` the
-/// confirm path uses to stamp own-commit convergence metadata in the same
-/// write) returns `StorageError::Busy` once, then disarms.
-#[derive(Clone, Default)]
-struct ProcessedFault(Arc<AtomicUsize>);
-
 /// Fail anchor persistence or the first membership read after that anchor,
 /// specifically at the newly merged epoch rather than its source snapshot.
 #[derive(Clone, Default)]
 struct ConfirmationFault {
     epoch: Arc<AtomicUsize>,
-    anchor: ProcessedFault,
-    membership: ProcessedFault,
+    anchor: FailNext,
+    membership: FailNext,
     after_anchor: Arc<AtomicUsize>,
-    replay: ProcessedFault,
-    replay_delay: ProcessedFault,
-}
-
-impl ProcessedFault {
-    fn arm(&self, times: usize) {
-        self.0.store(times, Ordering::SeqCst);
-    }
-
-    /// True (consuming one armed count) if this call should fail.
-    fn should_fail(&self) -> bool {
-        self.0
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
-                remaining.checked_sub(1)
-            })
-            .is_ok()
-    }
+    replay: FailNext,
+    replay_delay: FailNext,
 }
 
 /// `SqliteAccountStorage` wrapper that injects a transient `Busy` on the
 /// confirm-path `Processed` write. Every other call delegates unchanged.
-struct FaultStorage {
-    inner: SqliteAccountStorage,
+type FaultStorage = SqliteWithFaults<PublishFaults>;
+
+#[derive(Default)]
+struct PublishFaults {
     message_rows: Arc<AtomicUsize>,
-    fault: ProcessedFault,
-    lifecycle_fault: ProcessedFault,
-    disband_request_fault: ProcessedFault,
-    queued_intent_list_fault: ProcessedFault,
+    processed: FailNext,
+    lifecycle_fault: FailNext,
+    disband_request_fault: FailNext,
+    queued_intent_list_fault: FailNext,
     confirmation_fault: ConfirmationFault,
 }
 
-impl CommittedRosterStorage for FaultStorage {
-    fn committed_roster(&self, group_id: &GroupId) -> StorageResult<Option<CommittedRoster>> {
-        self.inner.committed_roster(group_id)
-    }
-    fn committed_roster_revision(
-        &self,
-        group_id: &GroupId,
-    ) -> StorageResult<Option<RosterRevision>> {
-        self.inner.committed_roster_revision(group_id)
-    }
-    fn put_committed_roster(
-        &self,
-        group_id: &GroupId,
-        members: &CommittedMembers,
-    ) -> StorageResult<CommittedRosterWrite> {
-        self.inner.put_committed_roster(group_id, members)
-    }
-}
-
 impl GroupStorage for FaultStorage {
-    fn invitation_admission(
-        &self,
-        id: &GroupId,
-    ) -> StorageResult<Option<cgka_traits::group::InvitationAdmission>> {
-        self.inner.invitation_admission(id)
-    }
-    fn put_invitation_admission(
-        &self,
-        id: &GroupId,
-        admission: Option<&cgka_traits::group::InvitationAdmission>,
-    ) -> StorageResult<()> {
-        self.inner.put_invitation_admission(id, admission)
-    }
+    sqlite_methods!(GroupStorage);
+
     fn put_group_with_roster(
         &self,
         group: &Group,
@@ -1990,56 +1784,37 @@ impl GroupStorage for FaultStorage {
         self.inner.put_group_keeping_roster(group)
     }
     fn get_group(&self, id: &GroupId) -> StorageResult<Group> {
-        if self.confirmation_fault.after_anchor.load(Ordering::SeqCst) != 0
-            && self.confirmation_fault.membership.should_fail()
+        if self
+            .faults
+            .confirmation_fault
+            .after_anchor
+            .load(Ordering::SeqCst)
+            != 0
+            && self.faults.confirmation_fault.membership.should_fail()
         {
             return Err(StorageError::Busy("injected late membership read".into()));
         }
         self.inner.get_group(id)
     }
-    fn delete_group(&self, id: &GroupId) -> StorageResult<()> {
-        self.inner.delete_group(id)
-    }
-    fn list_groups(&self) -> StorageResult<Vec<GroupId>> {
-        self.inner.list_groups()
-    }
     fn list_group_records(&self) -> StorageResult<Vec<Group>> {
         self.inner.list_group_records()
-    }
-    fn record_group_reinit_lineage(
-        &self,
-        edge: &cgka_traits::group::GroupReInitLineageEdge,
-    ) -> StorageResult<()> {
-        self.inner.record_group_reinit_lineage(edge)
-    }
-    fn reinit_successor(
-        &self,
-        predecessor_group_id: &GroupId,
-    ) -> StorageResult<Option<cgka_traits::group::GroupReInitLineageEdge>> {
-        self.inner.reinit_successor(predecessor_group_id)
-    }
-    fn list_group_reinit_lineage(
-        &self,
-    ) -> StorageResult<Vec<cgka_traits::group::GroupReInitLineageEdge>> {
-        self.inner.list_group_reinit_lineage()
     }
 }
 
 impl MessageStorage for FaultStorage {
+    sqlite_methods!(MessageStorage);
+
     fn put_message(&self, record: &MessageRecord) -> StorageResult<()> {
-        if record.state == MessageState::Processed && self.fault.should_fail() {
+        if record.state == MessageState::Processed && self.faults.processed.should_fail() {
             return Err(StorageError::Busy("injected confirm-path lock".into()));
         }
         self.inner.put_message(record)
-    }
-    fn get_message(&self, id: &MessageId) -> StorageResult<MessageRecord> {
-        self.inner.get_message(id)
     }
     fn delete_message(&self, id: &MessageId) -> StorageResult<()> {
         self.inner.delete_message(id)
     }
     fn update_message_state(&self, id: &MessageId, new_state: MessageState) -> StorageResult<()> {
-        if new_state == MessageState::Processed && self.fault.should_fail() {
+        if new_state == MessageState::Processed && self.faults.processed.should_fail() {
             return Err(StorageError::Busy("injected confirm-path lock".into()));
         }
         self.inner.update_message_state(id, new_state)
@@ -2050,7 +1825,9 @@ impl MessageStorage for FaultStorage {
         at_or_after_epoch: EpochId,
     ) -> StorageResult<Vec<MessageRecord>> {
         let records = self.inner.list_messages(group_id, at_or_after_epoch)?;
-        self.message_rows.fetch_add(records.len(), Ordering::SeqCst);
+        self.faults
+            .message_rows
+            .fetch_add(records.len(), Ordering::SeqCst);
         Ok(records)
     }
     fn has_messages_in_states(
@@ -2074,7 +1851,7 @@ impl MessageStorage for FaultStorage {
                 MessageState::Retryable,
                 MessageState::PeelDeferred,
             ]
-            && self.confirmation_fault.replay.should_fail()
+            && self.faults.confirmation_fault.replay.should_fail()
         {
             return Err(StorageError::Busy(
                 "injected post-confirm replay read".into(),
@@ -2083,14 +1860,16 @@ impl MessageStorage for FaultStorage {
         let records = self
             .inner
             .list_messages_in_states(group_id, states, at_or_after_epoch)?;
-        self.message_rows.fetch_add(records.len(), Ordering::SeqCst);
+        self.faults
+            .message_rows
+            .fetch_add(records.len(), Ordering::SeqCst);
         if states
             == [
                 MessageState::Created,
                 MessageState::Retryable,
                 MessageState::PeelDeferred,
             ]
-            && self.confirmation_fault.replay_delay.should_fail()
+            && self.faults.confirmation_fault.replay_delay.should_fail()
         {
             // Exceed the public background quantum during preparation, before
             // replay gets the first complete row. The retry must still progress.
@@ -2098,45 +1877,7 @@ impl MessageStorage for FaultStorage {
         }
         Ok(records)
     }
-    fn put_pending_application_event(
-        &self,
-        event: &cgka_traits::engine::GroupEvent,
-    ) -> StorageResult<()> {
-        self.inner.put_pending_application_event(event)
-    }
-    fn list_pending_application_events(
-        &self,
-    ) -> StorageResult<Vec<cgka_traits::engine::GroupEvent>> {
-        self.inner.list_pending_application_events()
-    }
-    fn pending_application_authority_batch(
-        &self,
-        after: Option<&MessageId>,
-        limit: usize,
-    ) -> StorageResult<Vec<cgka_traits::app_event::PendingAppMessageAuthority>> {
-        self.inner.pending_application_authority_batch(after, limit)
-    }
 
-    fn delete_pending_application_events(&self, ids: &[MessageId]) -> StorageResult<()> {
-        self.inner.delete_pending_application_events(ids)
-    }
-    fn put_ingress_dedup_marker(&self, id: &MessageId) -> StorageResult<()> {
-        self.inner.put_ingress_dedup_marker(id)
-    }
-    fn has_ingress_dedup_marker(&self, id: &MessageId) -> StorageResult<bool> {
-        self.inner.has_ingress_dedup_marker(id)
-    }
-    fn put_processed_transport_id(
-        &self,
-        group_id: &GroupId,
-        transport_id: &MessageId,
-    ) -> StorageResult<()> {
-        self.inner
-            .put_processed_transport_id(group_id, transport_id)
-    }
-    fn has_processed_transport_id(&self, transport_id: &MessageId) -> StorageResult<bool> {
-        self.inner.has_processed_transport_id(transport_id)
-    }
     fn create_group_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()> {
         self.inner.create_group_snapshot(group_id, name)
     }
@@ -2144,22 +1885,20 @@ impl MessageStorage for FaultStorage {
         let targeted = name
             .strip_prefix("openmls-retained-anchor-")
             .and_then(|epoch| epoch.parse::<usize>().ok())
-            == Some(self.confirmation_fault.epoch.load(Ordering::SeqCst));
-        if targeted && self.confirmation_fault.anchor.should_fail() {
+            == Some(self.faults.confirmation_fault.epoch.load(Ordering::SeqCst));
+        if targeted && self.faults.confirmation_fault.anchor.should_fail() {
             return Err(StorageError::Busy(
                 "injected post-merge anchor write".into(),
             ));
         }
         self.inner.create_group_state_snapshot(group_id, name)?;
         if targeted {
-            self.confirmation_fault
+            self.faults
+                .confirmation_fault
                 .after_anchor
                 .store(1, Ordering::SeqCst);
         }
         Ok(())
-    }
-    fn list_group_snapshots(&self, group_id: &GroupId) -> StorageResult<Vec<String>> {
-        self.inner.list_group_snapshots(group_id)
     }
     fn rollback_group_to_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()> {
         self.inner.rollback_group_to_snapshot(group_id, name)
@@ -2167,39 +1906,11 @@ impl MessageStorage for FaultStorage {
     fn release_group_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()> {
         self.inner.release_group_snapshot(group_id, name)
     }
-    fn create_group_state_checkpoint(
-        &self,
-        group_id: &GroupId,
-        checkpoint: &GroupStateCheckpointRef,
-    ) -> StorageResult<()> {
-        self.inner
-            .create_group_state_checkpoint(group_id, checkpoint)
-    }
-    fn restore_group_state_checkpoint(
-        &self,
-        group_id: &GroupId,
-        checkpoint_id: &str,
-    ) -> StorageResult<()> {
-        self.inner
-            .restore_group_state_checkpoint(group_id, checkpoint_id)
-    }
-    fn list_group_state_checkpoints(
-        &self,
-        group_id: &GroupId,
-    ) -> StorageResult<Vec<GroupStateCheckpointRef>> {
-        self.inner.list_group_state_checkpoints(group_id)
-    }
-    fn release_group_state_checkpoint(
-        &self,
-        group_id: &GroupId,
-        checkpoint_id: &str,
-    ) -> StorageResult<()> {
-        self.inner
-            .release_group_state_checkpoint(group_id, checkpoint_id)
-    }
 }
 
 impl OutboundIntentStorage for FaultStorage {
+    sqlite_methods!(OutboundIntentStorage);
+
     fn put_queued_outbound_intent(&self, record: &QueuedOutboundIntent) -> StorageResult<()> {
         self.inner.put_queued_outbound_intent(record)
     }
@@ -2207,7 +1918,7 @@ impl OutboundIntentStorage for FaultStorage {
         &self,
         group_id: &GroupId,
     ) -> StorageResult<Vec<QueuedOutboundIntent>> {
-        if self.queued_intent_list_fault.should_fail() {
+        if self.faults.queued_intent_list_fault.should_fail() {
             return Err(StorageError::Busy(
                 "injected retained-intent read lock".into(),
             ));
@@ -2223,18 +1934,6 @@ impl OutboundIntentStorage for FaultStorage {
     ) -> StorageResult<()> {
         self.inner.put_own_commit_intent(record)
     }
-    fn own_commit_intent(
-        &self,
-        commit_id: &MessageId,
-    ) -> StorageResult<Option<cgka_traits::storage::OwnCommitIntent>> {
-        self.inner.own_commit_intent(commit_id)
-    }
-    fn list_own_commit_intents(
-        &self,
-        group_id: Option<&GroupId>,
-    ) -> StorageResult<Vec<cgka_traits::storage::OwnCommitIntent>> {
-        self.inner.list_own_commit_intents(group_id)
-    }
     fn delete_own_commit_intent(&self, commit_id: &MessageId) -> StorageResult<()> {
         self.inner.delete_own_commit_intent(commit_id)
     }
@@ -2243,40 +1942,6 @@ impl OutboundIntentStorage for FaultStorage {
         record: &cgka_traits::storage::ChangeNotDelivered,
     ) -> StorageResult<()> {
         self.inner.put_change_not_delivered(record)
-    }
-    fn changes_not_delivered(
-        &self,
-        group_id: &GroupId,
-    ) -> StorageResult<Vec<cgka_traits::storage::ChangeNotDelivered>> {
-        self.inner.changes_not_delivered(group_id)
-    }
-    fn delete_change_not_delivered(
-        &self,
-        group_id: &GroupId,
-        commit_id: &MessageId,
-    ) -> StorageResult<bool> {
-        self.inner.delete_change_not_delivered(group_id, commit_id)
-    }
-}
-
-impl OutboundFanoutStorage for FaultStorage {
-    fn put_outbound_fanout(&self, fanout: &OutboundFanout) -> StorageResult<()> {
-        self.inner.put_outbound_fanout(fanout)
-    }
-    fn outbound_fanout(&self, id: &MessageId) -> StorageResult<Option<OutboundFanout>> {
-        self.inner.outbound_fanout(id)
-    }
-    fn list_outbound_fanouts(&self) -> StorageResult<Vec<OutboundFanout>> {
-        self.inner.list_outbound_fanouts()
-    }
-    fn list_outbound_fanouts_for_group(
-        &self,
-        group_id: &GroupId,
-    ) -> StorageResult<Vec<OutboundFanout>> {
-        self.inner.list_outbound_fanouts_for_group(group_id)
-    }
-    fn delete_outbound_fanout(&self, id: &MessageId) -> StorageResult<()> {
-        self.inner.delete_outbound_fanout(id)
     }
 }
 
@@ -2296,7 +1961,7 @@ impl DisbandRequestStorage for FaultStorage {
     fn put_disband_request(&self, request: &DisbandRequest) -> StorageResult<()> {
         if request.status == DisbandRequestStatus::Pending
             && request.last_prepared_epoch.is_none()
-            && self.disband_request_fault.should_fail()
+            && self.faults.disband_request_fault.should_fail()
         {
             return Err(StorageError::Busy(
                 "injected disband rollback reconciliation lock".into(),
@@ -2313,42 +1978,21 @@ impl DisbandRequestStorage for FaultStorage {
 }
 
 impl DisbandCandidateStorage for FaultStorage {
-    fn put_disband_candidate(&self, candidate: &DisbandCandidate) -> StorageResult<()> {
-        self.inner.put_disband_candidate(candidate)
-    }
-    fn disband_candidate(
-        &self,
-        group_id: &GroupId,
-        commit_id: &MessageId,
-    ) -> StorageResult<Option<DisbandCandidate>> {
-        self.inner.disband_candidate(group_id, commit_id)
-    }
+    sqlite_methods!(DisbandCandidateStorage);
+
     fn list_disband_candidates(&self, group_id: &GroupId) -> StorageResult<Vec<DisbandCandidate>> {
         self.inner.list_disband_candidates(group_id)
-    }
-    fn clear_disband_candidates(&self, group_id: &GroupId) -> StorageResult<()> {
-        self.inner.clear_disband_candidates(group_id)
     }
 }
 
 impl DisbandTombstoneStorage for FaultStorage {
-    fn put_disband_tombstone(
-        &self,
-        group_id: &GroupId,
-        tombstone: &cgka_traits::DisbandTombstone,
-    ) -> StorageResult<()> {
-        self.inner.put_disband_tombstone(group_id, tombstone)
-    }
+    sqlite_methods!(DisbandTombstoneStorage);
+
     fn disband_tombstone(
         &self,
         group_id: &GroupId,
     ) -> StorageResult<Option<cgka_traits::DisbandTombstone>> {
         self.inner.disband_tombstone(group_id)
-    }
-    fn list_disband_tombstones(
-        &self,
-    ) -> StorageResult<Vec<(GroupId, cgka_traits::DisbandTombstone)>> {
-        self.inner.list_disband_tombstones()
     }
 
     fn mark_disband_tombstone_announced(&self, group_id: &GroupId) -> StorageResult<()> {
@@ -2356,131 +2000,11 @@ impl DisbandTombstoneStorage for FaultStorage {
     }
 }
 
-impl WelcomeStorage for FaultStorage {
-    fn put_welcome(&self, welcome: &PendingWelcome) -> StorageResult<()> {
-        self.inner.put_welcome(welcome)
-    }
-    fn take_welcome(&self, id: &MessageId) -> StorageResult<PendingWelcome> {
-        self.inner.take_welcome(id)
-    }
-    fn list_welcomes(&self) -> StorageResult<Vec<PendingWelcome>> {
-        self.inner.list_welcomes()
-    }
-}
-
-impl CapabilityStorage for FaultStorage {
-    fn register_feature(&self, feature: Feature, req: CapabilityRequirement) -> StorageResult<()> {
-        self.inner.register_feature(feature, req)
-    }
-    fn feature_requirement(
-        &self,
-        feature: &Feature,
-    ) -> StorageResult<Option<CapabilityRequirement>> {
-        self.inner.feature_requirement(feature)
-    }
-}
-
-impl ConvergencePolicyStorage for FaultStorage {
-    fn put_convergence_policy(&self, group_id: &GroupId, policy: &[u8]) -> StorageResult<()> {
-        self.inner.put_convergence_policy(group_id, policy)
-    }
-    fn convergence_policy(&self, group_id: &GroupId) -> StorageResult<Option<Vec<u8>>> {
-        self.inner.convergence_policy(group_id)
-    }
-}
-
-impl MemberValidationCacheStorage for FaultStorage {
-    fn put_validated_tree_marker(&self, group_id: &GroupId, marker: &[u8]) -> StorageResult<()> {
-        self.inner.put_validated_tree_marker(group_id, marker)
-    }
-    fn validated_tree_marker(&self, group_id: &GroupId) -> StorageResult<Option<Vec<u8>>> {
-        self.inner.validated_tree_marker(group_id)
-    }
-}
-
-impl AccountDeviceSignerStorage for FaultStorage {
-    fn put_account_device_signer(&self, binding: &AccountDeviceSignerBinding) -> StorageResult<()> {
-        self.inner.put_account_device_signer(binding)
-    }
-    fn account_device_signer(
-        &self,
-        marmot_identity: &MemberId,
-    ) -> StorageResult<Option<AccountDeviceSignerBinding>> {
-        self.inner.account_device_signer(marmot_identity)
-    }
-}
-
-impl AccountDeviceHistoryKeyStorage for FaultStorage {
-    fn put_account_device_history_key_if_absent(
-        &self,
-        key: &AccountDeviceHistoryKey,
-    ) -> StorageResult<AccountDeviceHistoryKey> {
-        self.inner.put_account_device_history_key_if_absent(key)
-    }
-    fn account_device_history_key(
-        &self,
-        marmot_identity: &MemberId,
-        ciphersuite: u16,
-    ) -> StorageResult<Option<AccountDeviceHistoryKey>> {
-        self.inner
-            .account_device_history_key(marmot_identity, ciphersuite)
-    }
-}
-
-impl DeviceGroupWelcomeStorage for FaultStorage {
-    fn put_device_group_welcome_expectation(
-        &self,
-        expectation: &DeviceGroupWelcomeExpectation,
-    ) -> StorageResult<()> {
-        self.inner.put_device_group_welcome_expectation(expectation)
-    }
-    fn device_group_welcome_expectation(
-        &self,
-        group_id: &GroupId,
-    ) -> StorageResult<Option<DeviceGroupWelcomeExpectation>> {
-        self.inner.device_group_welcome_expectation(group_id)
-    }
-    fn device_group_welcome_expectations(
-        &self,
-    ) -> StorageResult<Vec<DeviceGroupWelcomeExpectation>> {
-        self.inner.device_group_welcome_expectations()
-    }
-    fn delete_device_group_welcome_expectation(&self, group_id: &GroupId) -> StorageResult<bool> {
-        self.inner.delete_device_group_welcome_expectation(group_id)
-    }
-}
-
 impl KeyPackageBundleStorage for FaultStorage {
+    sqlite_methods!(KeyPackageBundleStorage);
+
     fn stored_key_package_bundles(&self) -> StorageResult<Vec<StoredKeyPackageBundle>> {
         self.inner.stored_key_package_bundles()
-    }
-
-    fn delete_stored_key_package_bundle(&self, storage_key: &[u8]) -> StorageResult<()> {
-        self.inner.delete_stored_key_package_bundle(storage_key)
-    }
-
-    fn put_welcome_wrap_key(
-        &self,
-        key: &cgka_traits::peeler::LocalWelcomeWrapKey,
-    ) -> StorageResult<()> {
-        self.inner.put_welcome_wrap_key(key)
-    }
-
-    fn welcome_wrap_key(
-        &self,
-        key_package_ref: &[u8],
-    ) -> StorageResult<Option<cgka_traits::peeler::LocalWelcomeWrapKey>> {
-        self.inner.welcome_wrap_key(key_package_ref)
-    }
-
-    fn list_welcome_wrap_keys(
-        &self,
-    ) -> StorageResult<Vec<cgka_traits::peeler::LocalWelcomeWrapKey>> {
-        self.inner.list_welcome_wrap_keys()
-    }
-
-    fn delete_welcome_wrap_key(&self, key_package_ref: &[u8]) -> StorageResult<()> {
-        self.inner.delete_welcome_wrap_key(key_package_ref)
     }
 }
 
@@ -2501,7 +2025,7 @@ impl MaintenanceStorage for FaultStorage {
         ciphersuite: u16,
         state: &KeyPackageLifecycleState,
     ) -> StorageResult<()> {
-        if self.lifecycle_fault.should_fail() {
+        if self.faults.lifecycle_fault.should_fail() {
             return Err(StorageError::Busy(
                 "injected lifecycle-intent write failure".into(),
             ));
@@ -2601,257 +2125,14 @@ impl MaintenanceStorage for FaultStorage {
     }
 }
 
-impl ConvergencePassStorage for FaultStorage {
-    fn convergence_pass(
-        &self,
-        group_id: &GroupId,
-    ) -> StorageResult<Option<cgka_traits::DurableConvergencePass>> {
-        self.inner.convergence_pass(group_id)
-    }
-
-    fn put_convergence_pass(
-        &self,
-        pass: &cgka_traits::DurableConvergencePass,
-    ) -> StorageResult<()> {
-        self.inner.put_convergence_pass(pass)
-    }
-
-    fn list_convergence_passes(&self) -> StorageResult<Vec<cgka_traits::DurableConvergencePass>> {
-        self.inner.list_convergence_passes()
-    }
-
-    fn delete_convergence_pass(&self, group_id: &GroupId) -> StorageResult<()> {
-        self.inner.delete_convergence_pass(group_id)
-    }
-}
-
-impl cgka_traits::storage::DeferredPeelGenerationStorage for FaultStorage {
-    fn deferred_peel_generation(
-        &self,
-        group_id: &GroupId,
-    ) -> StorageResult<Option<cgka_traits::storage::DeferredPeelGeneration>> {
-        self.inner.deferred_peel_generation(group_id)
-    }
-
-    fn put_deferred_peel_generation(
-        &self,
-        generation: &cgka_traits::storage::DeferredPeelGeneration,
-    ) -> StorageResult<()> {
-        self.inner.put_deferred_peel_generation(generation)
-    }
-
-    fn delete_deferred_peel_generation(&self, group_id: &GroupId) -> StorageResult<()> {
-        self.inner.delete_deferred_peel_generation(group_id)
-    }
-}
-
-impl cgka_traits::storage::RatchetTreeCustodyStorage for FaultStorage {
-    fn put_outbound_ratchet_tree_blob(
-        &self,
-        blob: &cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlob,
-    ) -> StorageResult<()> {
-        self.inner.put_outbound_ratchet_tree_blob(blob)
-    }
-    fn get_outbound_ratchet_tree_blob(
-        &self,
-        blob_sha256: &[u8; 32],
-    ) -> StorageResult<Option<cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlob>> {
-        self.inner.get_outbound_ratchet_tree_blob(blob_sha256)
-    }
-    fn find_outbound_ratchet_tree_blob_by_commit(
-        &self,
-        group_id: &GroupId,
-        commit_id: &MessageId,
-    ) -> StorageResult<Option<cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlob>> {
-        self.inner
-            .find_outbound_ratchet_tree_blob_by_commit(group_id, commit_id)
-    }
-    fn list_outbound_ratchet_tree_blobs(
-        &self,
-        group_id: Option<&GroupId>,
-        state: Option<cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlobState>,
-    ) -> StorageResult<Vec<cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlob>> {
-        self.inner.list_outbound_ratchet_tree_blobs(group_id, state)
-    }
-    fn list_outbound_ratchet_tree_blob_metadata(
-        &self,
-        group_id: Option<&GroupId>,
-        state: Option<cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlobState>,
-    ) -> StorageResult<Vec<cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlobMetadata>>
-    {
-        self.inner
-            .list_outbound_ratchet_tree_blob_metadata(group_id, state)
-    }
-    fn record_ratchet_tree_blob_attempted_locators(
-        &self,
-        blob_sha256: &[u8; 32],
-        attempted_locators: &[cgka_traits::ratchet_tree_reference::RatchetTreeLocator],
-    ) -> StorageResult<()> {
-        self.inner
-            .record_ratchet_tree_blob_attempted_locators(blob_sha256, attempted_locators)
-    }
-    fn attach_ratchet_tree_blob_locators(
-        &self,
-        blob_sha256: &[u8; 32],
-        locators: &[cgka_traits::ratchet_tree_reference::RatchetTreeLocator],
-        uploaded_at: u64,
-    ) -> StorageResult<()> {
-        self.inner
-            .attach_ratchet_tree_blob_locators(blob_sha256, locators, uploaded_at)
-    }
-    fn release_ratchet_tree_blob(
-        &self,
-        blob_sha256: &[u8; 32],
-        released_at: u64,
-        available_until: u64,
-    ) -> StorageResult<()> {
-        self.inner
-            .release_ratchet_tree_blob(blob_sha256, released_at, available_until)
-    }
-    fn record_ratchet_tree_blob_verification(
-        &self,
-        blob_sha256: &[u8; 32],
-        verified_at: u64,
-    ) -> StorageResult<()> {
-        self.inner
-            .record_ratchet_tree_blob_verification(blob_sha256, verified_at)
-    }
-    fn schedule_ratchet_tree_blob_retry(
-        &self,
-        blob_sha256: &[u8; 32],
-        repair_attempts: u32,
-        next_retry_at: u64,
-    ) -> StorageResult<()> {
-        self.inner
-            .schedule_ratchet_tree_blob_retry(blob_sha256, repair_attempts, next_retry_at)
-    }
-    fn condemn_ratchet_tree_blob(
-        &self,
-        blob_sha256: &[u8; 32],
-        reason: &str,
-        cancel_active_custody: bool,
-        now: u64,
-    ) -> StorageResult<()> {
-        self.inner
-            .condemn_ratchet_tree_blob(blob_sha256, reason, cancel_active_custody, now)
-    }
-    fn update_ratchet_tree_blob_delete_progress(
-        &self,
-        blob_sha256: &[u8; 32],
-        remaining_locators: &[cgka_traits::ratchet_tree_reference::RatchetTreeLocator],
-        delete_attempts: u32,
-        next_retry_at: Option<u64>,
-    ) -> StorageResult<()> {
-        self.inner.update_ratchet_tree_blob_delete_progress(
-            blob_sha256,
-            remaining_locators,
-            delete_attempts,
-            next_retry_at,
-        )
-    }
-    fn delete_outbound_ratchet_tree_blob(&self, blob_sha256: &[u8; 32]) -> StorageResult<()> {
-        self.inner.delete_outbound_ratchet_tree_blob(blob_sha256)
-    }
-    fn put_ratchet_tree_invite_custody(
-        &self,
-        records: &[cgka_traits::ratchet_tree_reference::RatchetTreeInviteCustodyRecord],
-    ) -> StorageResult<()> {
-        self.inner.put_ratchet_tree_invite_custody(records)
-    }
-    fn get_ratchet_tree_invite_custody(
-        &self,
-        custody_id: &str,
-    ) -> StorageResult<Option<cgka_traits::ratchet_tree_reference::RatchetTreeInviteCustodyRecord>>
-    {
-        self.inner.get_ratchet_tree_invite_custody(custody_id)
-    }
-    fn list_ratchet_tree_invite_custody(
-        &self,
-        group_id: Option<&GroupId>,
-        state: Option<cgka_traits::ratchet_tree_reference::RatchetTreeInviteCustodyState>,
-    ) -> StorageResult<Vec<cgka_traits::ratchet_tree_reference::RatchetTreeInviteCustodyRecord>>
-    {
-        self.inner.list_ratchet_tree_invite_custody(group_id, state)
-    }
-    fn update_ratchet_tree_invite_custody_state(
-        &self,
-        custody_id: &str,
-        state: cgka_traits::ratchet_tree_reference::RatchetTreeInviteCustodyState,
-        observed_at: u64,
-    ) -> StorageResult<()> {
-        self.inner
-            .update_ratchet_tree_invite_custody_state(custody_id, state, observed_at)
-    }
-    fn dismiss_expired_ratchet_tree_invite_custody(
-        &self,
-        custody_id: &str,
-        observed_at: u64,
-    ) -> StorageResult<()> {
-        self.inner
-            .dismiss_expired_ratchet_tree_invite_custody(custody_id, observed_at)
-    }
-    fn condemn_group_ratchet_tree_blobs(
-        &self,
-        group_id: &GroupId,
-        reason: &str,
-        now: u64,
-    ) -> StorageResult<()> {
-        self.inner
-            .condemn_group_ratchet_tree_blobs(group_id, reason, now)
-    }
-}
-
 impl StorageProvider for FaultStorage {
-    type Mls = <SqliteAccountStorage as StorageProvider>::Mls;
-
-    fn mls_storage(&self) -> &Self::Mls {
-        self.inner.mls_storage()
-    }
-
-    fn pending_ref_high_water(&self) -> StorageResult<u64> {
-        self.inner.pending_ref_high_water()
-    }
+    sqlite_methods!(StorageProvider);
 
     fn maintenance_storage(&self) -> Option<&dyn MaintenanceStorage> {
         Some(self)
     }
 
-    fn with_transaction<T, E, F>(&self, f: F) -> Result<T, E>
-    where
-        Self: Sized,
-        E: From<StorageError>,
-        F: FnOnce(&Self) -> Result<T, E>,
-    {
-        // Drive the real SQLite BEGIN/COMMIT on the inner connection, but run
-        // the closure against the wrapper so its (delegating, fault-injecting)
-        // writes join the same transaction and roll back together.
-        self.inner.with_transaction(|_inner| f(self))
-    }
-
-    fn with_group_savepoint<T, E, F>(
-        &self,
-        group_id: &GroupId,
-        fallback_snapshot: &str,
-        f: F,
-    ) -> Result<T, E>
-    where
-        Self: Sized,
-        E: From<StorageError>,
-        F: FnOnce(&Self) -> Result<T, E>,
-    {
-        // Same delegation as `with_transaction`: the real savepoint, with the
-        // wrapper's fault-injecting writes inside it.
-        self.inner
-            .with_group_savepoint(group_id, fallback_snapshot, |_inner| f(self))
-    }
-
-    fn has_atomic_group_savepoints(&self) -> bool {
-        self.inner.has_atomic_group_savepoints()
-    }
-
-    fn backend(&self) -> Backend {
-        self.inner.backend()
-    }
+    sqlite_methods!(transactions);
 }
 
 /// Returns the engine plus a storage handle that shares the same underlying
@@ -2859,24 +2140,22 @@ impl StorageProvider for FaultStorage {
 /// the test can read durable state out-of-band to assert the rollback invariant.
 fn build_fault_engine(
     id: &[u8],
-    fault: ProcessedFault,
+    fault: FailNext,
 ) -> (cgka_engine::Engine<FaultStorage>, SqliteAccountStorage) {
     let inner = SqliteAccountStorage::in_memory_for_test().unwrap();
     let handle = inner.clone();
     let engine = EngineBuilder::new(FaultStorage {
-        message_rows: Arc::default(),
         inner,
-        fault,
-        lifecycle_fault: ProcessedFault::default(),
-        disband_request_fault: ProcessedFault::default(),
-        queued_intent_list_fault: ProcessedFault::default(),
-        confirmation_fault: ConfirmationFault::default(),
+        faults: PublishFaults {
+            processed: fault,
+            ..Default::default()
+        },
     })
     .legacy_compatibility_profile()
     .identity(pad32(id))
     .account_identity_proof_signer(proof_signer(id))
     .feature_registry(registry_with_reactions())
-    .peeler(Box::new(MockPeeler))
+    .peeler(Box::new(MockPeeler::DEFAULT))
     .build()
     .unwrap();
     (engine, handle)
@@ -2886,21 +2165,19 @@ fn build_fault_engine(
 fn disband_publish_failure_reconciliation_is_atomic_and_retryable() {
     let inner = SqliteAccountStorage::in_memory_for_test().unwrap();
     let handle = inner.clone();
-    let disband_request_fault = ProcessedFault::default();
+    let disband_request_fault = FailNext::default();
     let mut alice = EngineBuilder::new(FaultStorage {
-        message_rows: Arc::default(),
         inner,
-        fault: ProcessedFault::default(),
-        lifecycle_fault: ProcessedFault::default(),
-        disband_request_fault: disband_request_fault.clone(),
-        queued_intent_list_fault: ProcessedFault::default(),
-        confirmation_fault: ConfirmationFault::default(),
+        faults: PublishFaults {
+            disband_request_fault: disband_request_fault.clone(),
+            ..Default::default()
+        },
     })
     .identity(pad32(b"alice-disband-rollback"))
     .account_identity_proof_signer(proof_signer(b"alice-disband-rollback"))
     .protocol_profile(cgka_traits::group::ProtocolProfile::Current)
     .feature_registry(registry_with_reactions())
-    .peeler(Box::new(MockPeeler))
+    .peeler(Box::new(MockPeeler::DEFAULT))
     .build()
     .unwrap();
     let (group_id, created) = alice
@@ -3055,20 +2332,18 @@ fn lifecycle_retirement_deletes_an_expired_wire_bundle() {
 fn key_package_bundle_and_lifecycle_intent_roll_back_together() {
     let inner = SqliteAccountStorage::in_memory_for_test().unwrap();
     let handle = inner.clone();
-    let lifecycle_fault = ProcessedFault::default();
+    let lifecycle_fault = FailNext::default();
     let mut engine = EngineBuilder::new(FaultStorage {
-        message_rows: Arc::default(),
         inner,
-        fault: ProcessedFault::default(),
-        lifecycle_fault: lifecycle_fault.clone(),
-        disband_request_fault: ProcessedFault::default(),
-        queued_intent_list_fault: ProcessedFault::default(),
-        confirmation_fault: ConfirmationFault::default(),
+        faults: PublishFaults {
+            lifecycle_fault: lifecycle_fault.clone(),
+            ..Default::default()
+        },
     })
     .identity(pad32(b"alice-maintenance"))
     .account_identity_proof_signer(proof_signer(b"alice-maintenance"))
     .feature_registry(registry_with_reactions())
-    .peeler(Box::new(MockPeeler))
+    .peeler(Box::new(MockPeeler::DEFAULT))
     .build()
     .unwrap();
     let mut state = KeyPackageLifecycleState {
@@ -3160,27 +2435,13 @@ fn key_package_bundle_and_lifecycle_intent_roll_back_together() {
 
 #[test]
 fn confirm_published_recovers_from_transient_lock_on_processed_write() {
-    let fault = ProcessedFault::default();
+    let fault = FailNext::default();
     let (mut alice, storage) = build_fault_engine(b"alice", fault.clone());
     let mut bob = build(b"bob");
     let mut carol = build(b"carol");
 
     // Bootstrap a 2-member group (fault disarmed).
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (gid, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "g".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let pending = match create {
-        SendResult::GroupCreated { pending, .. } => pending,
-        _ => unreachable!(),
-    };
+    let (gid, pending, _) = stage_group_with_bob(&mut alice, &mut bob);
     alice.confirm_published(pending).unwrap();
     assert_eq!(alice.epoch(&gid).unwrap().0, 1);
 
@@ -3284,17 +2545,15 @@ fn confirmation_anchor_and_membership_failures_preserve_author_effects() {
             let fault = ConfirmationFault::default();
             let mut alice = EngineBuilder::new(FaultStorage {
                 inner: storage.clone(),
-                message_rows: Arc::default(),
-                fault: ProcessedFault::default(),
-                lifecycle_fault: ProcessedFault::default(),
-                disband_request_fault: ProcessedFault::default(),
-                queued_intent_list_fault: ProcessedFault::default(),
-                confirmation_fault: fault.clone(),
+                faults: PublishFaults {
+                    confirmation_fault: fault.clone(),
+                    ..Default::default()
+                },
             })
             .identity(pad32(b"confirmation-alice"))
             .account_identity_proof_signer(proof_signer(b"confirmation-alice"))
             .protocol_profile(ProtocolProfile::Current)
-            .peeler(Box::new(MockPeeler))
+            .peeler(Box::new(MockPeeler::DEFAULT))
             .build()
             .unwrap();
             let peer = |seed: &[u8]| {
@@ -3302,7 +2561,7 @@ fn confirmation_anchor_and_membership_failures_preserve_author_effects() {
                     .identity(pad32(seed))
                     .account_identity_proof_signer(proof_signer(seed))
                     .protocol_profile(ProtocolProfile::Current)
-                    .peeler(Box::new(MockPeeler))
+                    .peeler(Box::new(MockPeeler::DEFAULT))
                     .build()
                     .unwrap()
             };
@@ -3501,18 +2760,16 @@ fn confirmed_publish_retries_failed_inbound_replay_through_normal_advance() {
         let clock = ManualConvergenceClock::new(1_000, 10_000);
         let mut alice = EngineBuilder::new(FaultStorage {
             inner: storage.clone(),
-            message_rows: Arc::default(),
-            fault: ProcessedFault::default(),
-            lifecycle_fault: ProcessedFault::default(),
-            disband_request_fault: ProcessedFault::default(),
-            queued_intent_list_fault: ProcessedFault::default(),
-            confirmation_fault: fault.clone(),
+            faults: PublishFaults {
+                confirmation_fault: fault.clone(),
+                ..Default::default()
+            },
         })
         .legacy_compatibility_profile()
         .identity(pad32(b"replay-alice"))
         .account_identity_proof_signer(proof_signer(b"replay-alice"))
         .feature_registry(registry_with_reactions())
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(MockPeeler::DEFAULT))
         .convergence_clock(Arc::new(clock.clone()))
         .build()
         .unwrap();
@@ -3880,18 +3137,16 @@ fn rejoin_retries_failed_replay() {
         let fault = ConfirmationFault::default();
         let mut alice = EngineBuilder::new(FaultStorage {
             inner: storage.clone(),
-            message_rows: Arc::default(),
-            fault: ProcessedFault::default(),
-            lifecycle_fault: ProcessedFault::default(),
-            disband_request_fault: ProcessedFault::default(),
-            queued_intent_list_fault: ProcessedFault::default(),
-            confirmation_fault: fault.clone(),
+            faults: PublishFaults {
+                confirmation_fault: fault.clone(),
+                ..Default::default()
+            },
         })
         .legacy_compatibility_profile()
         .identity(pad32(b"rejoin-alice"))
         .account_identity_proof_signer(proof_signer(b"rejoin-alice"))
         .feature_registry(registry_with_reactions())
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(MockPeeler::DEFAULT))
         .build()
         .unwrap();
         let mut bob = build(b"rejoin-bob");
@@ -4524,21 +3779,19 @@ fn an_unreadable_intent_queue_still_schedules_the_drain() {
     // treated as retained.
     for resolve_by_confirming in [true, false] {
         let inner = SqliteAccountStorage::in_memory_for_test().unwrap();
-        let queued_intent_list_fault = ProcessedFault::default();
+        let queued_intent_list_fault = FailNext::default();
         let mut alice = EngineBuilder::new(FaultStorage {
-            message_rows: Arc::default(),
             inner,
-            fault: ProcessedFault::default(),
-            lifecycle_fault: ProcessedFault::default(),
-            disband_request_fault: ProcessedFault::default(),
-            queued_intent_list_fault: queued_intent_list_fault.clone(),
-            confirmation_fault: ConfirmationFault::default(),
+            faults: PublishFaults {
+                queued_intent_list_fault: queued_intent_list_fault.clone(),
+                ..Default::default()
+            },
         })
         .legacy_compatibility_profile()
         .identity(pad32(b"alice"))
         .account_identity_proof_signer(proof_signer(b"alice"))
         .feature_registry(registry_with_reactions())
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(MockPeeler::DEFAULT))
         .build()
         .unwrap();
         let mut bob = build(b"bob");
@@ -4591,22 +3844,20 @@ fn an_unreadable_intent_queue_still_schedules_the_drain() {
 #[test]
 fn an_unreadable_intent_queue_at_pass_close_still_rearms_and_drains() {
     let inner = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let queued_intent_list_fault = ProcessedFault::default();
+    let queued_intent_list_fault = FailNext::default();
     let clock = ManualConvergenceClock::new(1_000, 10_000);
     let mut alice = EngineBuilder::new(FaultStorage {
-        message_rows: Arc::default(),
         inner,
-        fault: ProcessedFault::default(),
-        lifecycle_fault: ProcessedFault::default(),
-        disband_request_fault: ProcessedFault::default(),
-        queued_intent_list_fault: queued_intent_list_fault.clone(),
-        confirmation_fault: ConfirmationFault::default(),
+        faults: PublishFaults {
+            queued_intent_list_fault: queued_intent_list_fault.clone(),
+            ..Default::default()
+        },
     })
     .legacy_compatibility_profile()
     .identity(pad32(b"alice-pass-close"))
     .account_identity_proof_signer(proof_signer(b"alice-pass-close"))
     .feature_registry(registry_with_reactions())
-    .peeler(Box::new(MockPeeler))
+    .peeler(Box::new(MockPeeler::DEFAULT))
     .convergence_clock(Arc::new(clock.clone()))
     .build()
     .unwrap();
@@ -5000,33 +4251,11 @@ fn a_queued_message_is_in_flight_while_its_drain_or_stored_fanout_holds_it() {
     );
 }
 
-/// A held publication and an unresolved convergence input are mutually
-/// exclusive, and that is what keeps a convergence pass from ever landing on
-/// top of a staged commit.
-///
-/// This is the outbound half: the send preflight settles convergence *before*
-/// it stages anything, so an unresolved input diverts the intent to the
-/// retention queue and the group never leaves `Stable`. `begin_pending` is
-/// never reached, so there is no window in which a pass could select a branch
-/// under a publication this client is still holding.
-#[test]
-fn a_publication_is_never_staged_while_a_convergence_input_is_unresolved() {
-    let clock = ManualConvergenceClock::new(1_000, 10_000);
-    let mut alice = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
-        .legacy_compatibility_profile()
-        .identity(pad32(b"alice"))
-        .account_identity_proof_signer(proof_signer(b"alice"))
-        .feature_registry(registry_with_reactions())
-        .peeler(Box::new(MockPeeler))
-        .convergence_clock(Arc::new(clock))
-        .build()
-        .unwrap();
-    let mut bob = build(b"bob");
-    let group_id = group_with_bob(&mut alice, &mut bob);
-    let stable_epoch = alice.epoch(&group_id).unwrap();
-
-    // Bob commits and Alice buffers it while she is still `Stable`, so it
-    // becomes a live convergence input rather than retained transport bytes.
+fn buffer_bob_self_update(
+    alice: &mut Engine<SqliteAccountStorage>,
+    bob: &mut Engine<SqliteAccountStorage>,
+    group_id: &GroupId,
+) {
     let SendResult::GroupEvolution {
         msg,
         pending: bob_pending,
@@ -5044,6 +4273,28 @@ fn a_publication_is_never_staged_while_a_convergence_input_is_unresolved() {
         alice.ingest(msg).unwrap(),
         IngestOutcome::Buffered { .. }
     ));
+}
+
+/// A held publication and an unresolved convergence input are mutually
+/// exclusive, and that is what keeps a convergence pass from ever landing on
+/// top of a staged commit.
+///
+/// This is the outbound half: the send preflight settles convergence *before*
+/// it stages anything, so an unresolved input diverts the intent to the
+/// retention queue and the group never leaves `Stable`. `begin_pending` is
+/// never reached, so there is no window in which a pass could select a branch
+/// under a publication this client is still holding.
+#[test]
+fn a_publication_is_never_staged_while_a_convergence_input_is_unresolved() {
+    let clock = ManualConvergenceClock::new(1_000, 10_000);
+    let mut alice = build_with_clock(b"alice", clock);
+    let mut bob = build(b"bob");
+    let group_id = group_with_bob(&mut alice, &mut bob);
+    let stable_epoch = alice.epoch(&group_id).unwrap();
+
+    // Bob commits and Alice buffers it while she is still `Stable`, so it
+    // becomes a live convergence input rather than retained transport bytes.
+    buffer_bob_self_update(&mut alice, &mut bob, &group_id);
 
     let sent = alice
         .send(SendIntent::SelfUpdate {
@@ -5096,23 +4347,7 @@ fn an_inbound_commit_under_a_held_publication_is_retained_not_converged() {
             .is_resolving_local_publish()
     );
 
-    let SendResult::GroupEvolution {
-        msg,
-        pending: bob_pending,
-        ..
-    } = bob
-        .send(SendIntent::SelfUpdate {
-            group_id: group_id.clone(),
-        })
-        .unwrap()
-    else {
-        panic!("expected a staged self-update")
-    };
-    bob.confirm_published(bob_pending).unwrap();
-    assert!(matches!(
-        alice.ingest(msg).unwrap(),
-        IngestOutcome::Buffered { .. }
-    ));
+    buffer_bob_self_update(&mut alice, &mut bob, &group_id);
 
     // The ungated public entry point, run at the worst possible moment.
     let result = alice

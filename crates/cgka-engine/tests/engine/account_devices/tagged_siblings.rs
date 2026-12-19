@@ -23,7 +23,7 @@ pub(super) fn chat_device(account: &[u8]) -> Device {
     device_advertising(
         account,
         &[ACCOUNT_DEVICES_COMPONENT_ID, NOSTR_ROUTING_COMPONENT_ID],
-        Box::new(MockPeeler),
+        Box::new(PEELER),
     )
 }
 
@@ -177,7 +177,7 @@ pub(super) fn assert_joins_from(
     assert_eq!(
         sibling
             .engine
-            .join_sibling_welcome(&hash_id(&owed.content), &welcome, None)
+            .join_sibling_welcome(&sha256_id(&owed.content), &welcome, None)
             .unwrap(),
         Settled(IngestOutcome::Processed)
     );

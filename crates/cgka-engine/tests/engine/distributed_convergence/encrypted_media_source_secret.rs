@@ -11,24 +11,7 @@ use cgka_traits::app_event::MARMOT_APP_EVENT_KIND_REACTION;
 fn replayed_media_application_carries_source_secret_past_anchor_horizon() {
     let (mut alice, _alice_storage) = build_client(b"alice");
     let (mut carol, _carol_storage) = build_client(b"carol");
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "media source secret".into(),
-            description: "".into(),
-            members: vec![carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = joined_pair(&mut alice, &mut carol, b"carol", "media source secret");
     let start = carol.epoch(&group_id).unwrap().0;
 
     // One frozen backlog: the commit to E+1, a media application at E+1,
@@ -109,24 +92,7 @@ fn replayed_media_application_carries_source_secret_past_anchor_horizon() {
 fn late_media_application_carries_source_secret_past_anchor_horizon() {
     let (mut alice, _alice_storage) = build_client(b"alice");
     let (mut carol, _carol_storage) = build_client(b"carol");
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "late media".into(),
-            description: "".into(),
-            members: vec![carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = joined_pair(&mut alice, &mut carol, b"carol", "late media");
     let start = carol.epoch(&group_id).unwrap().0;
 
     let mut on_time = vec![self_update(&mut alice, &group_id)];
@@ -234,18 +200,7 @@ fn send_media(
     let payload = MarmotAppEvent::new(author, 1_700_000_000, kind, tags, content)
         .encode()
         .unwrap();
-    match engine
-        .send(SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            payload,
-            expected_epoch: None,
-            only_to_members: None,
-        })
-        .unwrap()
-    {
-        SendResult::ApplicationMessage { msg, .. } => route(msg, group_id),
-        other => panic!("expected ApplicationMessage, got {other:?}"),
-    }
+    send_encoded_app(engine, group_id, payload)
 }
 
 fn received_messages(
