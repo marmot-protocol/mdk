@@ -15,6 +15,18 @@ fn seed(store: &SqliteAccountStorage, id: usize, slots: usize) {
 fn page(store: &SqliteAppStorage) -> AttachmentHistoryPage {
     store.attachment_history_page("aa", 1, None).unwrap()
 }
+fn first_batch(app: &SqliteAppStorage, group: &str) -> AttachmentHistoryPage {
+    app.attachment_history_page(group, 100, None).unwrap()
+}
+
+#[track_caller]
+fn assert_stale(app: &SqliteAppStorage, limit: usize, cursor: Option<&AttachmentHistoryCursor>) {
+    assert!(matches!(
+        app.attachment_history_page("aa", limit, cursor),
+        Err(AttachmentHistoryError::StaleCursor)
+    ));
+}
+
 fn sql(store: &SqliteAccountStorage, text: &str) {
     store.lock().unwrap().execute_batch(text).unwrap();
 }
@@ -96,12 +108,9 @@ fn source_changes_invalidate_pages_but_unrelated_rows_and_reactions_do_not() {
         "UPDATE message_timeline SET media_json='{}' WHERE message_id_hex='000001'",
     ] {
         sql(&store, change);
-        assert!(matches!(
-            app.attachment_history_page("aa", 1, Some(&cursor)),
-            Err(AttachmentHistoryError::StaleCursor)
-        ));
+        assert_stale(&app, 1, Some(&cursor));
     }
-    let remaining = app.attachment_history_page("aa", 100, None).unwrap();
+    let remaining = first_batch(&app, "aa");
     assert_eq!(remaining.entries.len(), 2);
     assert!(
         remaining
@@ -115,13 +124,7 @@ fn source_changes_invalidate_pages_but_unrelated_rows_and_reactions_do_not() {
         "UPDATE message_timeline SET invalidation_status=NULL WHERE message_id_hex='000002'",
     );
     assert_ne!(app.attachment_history_version("aa").unwrap(), before);
-    assert_eq!(
-        app.attachment_history_page("aa", 100, None)
-            .unwrap()
-            .entries
-            .len(),
-        4
-    );
+    assert_eq!(first_batch(&app, "aa").entries.len(), 4);
 }
 
 #[test]
@@ -133,7 +136,7 @@ fn malformed_slots_legacy_epochs_and_pending_sends() {
         &store,
         "UPDATE message_timeline SET source_epoch=NULL,media_json='{\"imeta\":[[\"imeta\"],null,17,\"bad\",{},true,false]}'",
     );
-    let p = app.attachment_history_page("aa", 100, None).unwrap();
+    let p = first_batch(&app, "aa");
     assert_eq!(p.entries.len(), 7);
     assert!(p.entries.iter().all(|e| e.source_epoch.is_none()));
     assert_eq!(p.entries[2].slot, serde_json::json!(17));
@@ -169,13 +172,7 @@ fn blocking_and_invite_visibility_are_revisioned_without_read_time_scans() {
     );
     assert!(page(&app).entries.is_empty());
     sql(&store, "DELETE FROM blocked_pending_invites");
-    assert_eq!(
-        app.attachment_history_page("aa", 100, None)
-            .unwrap()
-            .entries
-            .len(),
-        3
-    );
+    assert_eq!(first_batch(&app, "aa").entries.len(), 3);
     sql(
         &store,
         "INSERT INTO user_blocks VALUES('bob',0,0); UPDATE user_blocks SET public_key='alice'",
@@ -229,10 +226,7 @@ fn account_group_fences_and_atomic_rollback() {
         "DROP TRIGGER fail_attachment_removal; INSERT INTO account_groups(group_id_hex,endpoint,updated_at) VALUES('aa','',0); DELETE FROM account_groups; DELETE FROM message_timeline",
     );
     seed(&store, 1, 3);
-    assert!(matches!(
-        app.attachment_history_page("aa", 1, Some(&cursor)),
-        Err(AttachmentHistoryError::StaleCursor)
-    ));
+    assert_stale(&app, 1, Some(&cursor));
 }
 
 #[test]
@@ -255,10 +249,7 @@ fn page_work_is_bounded_even_with_large_hidden_history() {
     );
     // The original cursor must restart after the mutations; both first page and
     // subsequent seek are bounded despite thousands of hidden, newer slots.
-    assert!(matches!(
-        app.attachment_history_page("aa", 1, Some(&cursor)),
-        Err(AttachmentHistoryError::StaleCursor)
-    ));
+    assert_stale(&app, 1, Some(&cursor));
     let first =
         crate::base::query_work_test_support::measured(&store, "attachment first", 1000, || {
             page(&app)
@@ -277,6 +268,24 @@ fn page_work_is_bounded_even_with_large_hidden_history() {
     );
 }
 
+fn chat_event(id: &str, source: &str, text: &str) -> crate::StoredAppEvent {
+    crate::StoredAppEvent {
+        group_id_hex: "aa".into(),
+        message_id_hex: id.into(),
+        source_message_id_hex: Some(source.into()),
+        source_epoch: Some(7),
+        direction: "received".into(),
+        sender: "alice".into(),
+        plaintext: text.into(),
+        kind: 9,
+        tags: Vec::new(),
+        recorded_at: 10,
+        received_at: 10,
+        origin_commit_id: None,
+        moderation_grant: false,
+    }
+}
+
 #[test]
 fn production_projection_rebuild_invalidation_expiry_and_encrypted_reopen() {
     use cgka_traits::app_event::AppMessageRetentionDecision;
@@ -285,14 +294,6 @@ fn production_projection_rebuild_invalidation_expiry_and_encrypted_reopen() {
     let key = crate::SqlCipherKey::raw([0x4a; 32]);
     let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
     let event = crate::StoredAppEvent {
-        group_id_hex: "aa".into(),
-        message_id_hex: "message".into(),
-        source_message_id_hex: Some("source".into()),
-        source_epoch: Some(7),
-        direction: "received".into(),
-        sender: "alice".into(),
-        plaintext: "body".into(),
-        kind: 9,
         tags: vec![
             vec!["imeta".into(), "url https://example.com/a".into()],
             vec!["imeta".into(), "url https://example.com/b".into()],
@@ -302,10 +303,7 @@ fn production_projection_rebuild_invalidation_expiry_and_encrypted_reopen() {
                 "https://example.com/a".into(),
             ],
         ],
-        recorded_at: 10,
-        received_at: 10,
-        origin_commit_id: None,
-        moderation_grant: false,
+        ..chat_event("message", "source", "body")
     };
     store
         .app_storage()
@@ -352,21 +350,8 @@ fn production_projection_rebuild_invalidation_expiry_and_encrypted_reopen() {
     let rebuilt = page(&store.app_storage());
     assert!(rebuilt.entries[0].emoji_tags.is_empty());
     assert!(rebuilt.version.requires_restart_since(&initial.version));
-    assert_eq!(
-        store
-            .app_storage()
-            .attachment_history_page("aa", 100, None)
-            .unwrap()
-            .entries
-            .len(),
-        2
-    );
-    assert!(matches!(
-        store
-            .app_storage()
-            .attachment_history_page("aa", 1, Some(&cursor)),
-        Err(AttachmentHistoryError::StaleCursor)
-    ));
+    assert_eq!(first_batch(&store.app_storage(), "aa").entries.len(), 2);
+    assert_stale(&store.app_storage(), 1, Some(&cursor));
     store
         .app_storage()
         .invalidate_app_event_by_source("source", "branch_selection_withdrawn")
@@ -386,15 +371,7 @@ fn production_projection_rebuild_invalidation_expiry_and_encrypted_reopen() {
             None,
         )
         .unwrap();
-    assert_eq!(
-        store
-            .app_storage()
-            .attachment_history_page("aa", 100, None)
-            .unwrap()
-            .entries
-            .len(),
-        2
-    );
+    assert_eq!(first_batch(&store.app_storage(), "aa").entries.len(), 2);
     store
         .app_storage()
         .secure_prune_expired_app_events("aa", 20, "self", &|_, _| false)
@@ -455,10 +432,7 @@ fn authenticated_epoch_order_wins_over_wall_clock_and_legacy_rows() {
         &store,
         "UPDATE message_timeline SET source_epoch=9,timeline_at=1 WHERE message_id_hex='000001'; UPDATE message_timeline SET source_epoch=2,timeline_at=9999 WHERE message_id_hex='000002'; UPDATE message_timeline SET source_epoch=NULL,timeline_at=99999 WHERE message_id_hex='000003'",
     );
-    let rows = store
-        .app_storage()
-        .attachment_history_page("aa", 100, None)
-        .unwrap();
+    let rows = first_batch(&store.app_storage(), "aa");
     assert_eq!(
         rows.entries
             .iter()
@@ -491,13 +465,7 @@ fn hidden_attachment_changes_preserve_visible_cursors_and_unblock_still_invalida
     );
     sql(&store, "DELETE FROM user_blocks");
     assert_ne!(page(&app).version, before.version);
-    assert_eq!(
-        app.attachment_history_page("aa", 100, None)
-            .unwrap()
-            .entries
-            .len(),
-        3
-    );
+    assert_eq!(first_batch(&app, "aa").entries.len(), 3);
     // A group whose first and only attachments are hidden still needs a durable
     // version row so unblocking can announce the newly visible source.
     sql(
@@ -507,13 +475,7 @@ fn hidden_attachment_changes_preserve_visible_cursors_and_unblock_still_invalida
     let hidden = app.attachment_history_version("bb").unwrap();
     sql(&store, "DELETE FROM user_blocks");
     assert_ne!(app.attachment_history_version("bb").unwrap(), hidden);
-    assert_eq!(
-        app.attachment_history_page("bb", 100, None)
-            .unwrap()
-            .entries
-            .len(),
-        1
-    );
+    assert_eq!(first_batch(&app, "bb").entries.len(), 1);
 }
 
 #[test]
@@ -529,13 +491,10 @@ fn removing_account_group_projection_preserves_retained_attachment_sources() {
     // Full account-snapshot reconciliation can remove this row without deleting
     // app_events or message_timeline. Retained discovery must follow its source.
     sql(&store, "DELETE FROM account_groups WHERE group_id_hex='aa'");
-    let after = app.attachment_history_page("aa", 100, None).unwrap();
+    let after = first_batch(&app, "aa");
     assert_eq!(after.entries.len(), 3);
     assert_ne!(after.version, before.version);
-    assert!(matches!(
-        app.attachment_history_page("aa", 1, before.next_cursor.as_ref()),
-        Err(AttachmentHistoryError::StaleCursor)
-    ));
+    assert_stale(&app, 1, before.next_cursor.as_ref());
     sql(&store, "INSERT INTO user_blocks VALUES('alice',0,0)");
     assert!(page(&app).entries.is_empty());
     assert_ne!(page(&app).version, after.version);
@@ -697,10 +656,7 @@ fn destructive_changes_still_require_restart_after_safe_additions() {
                 .unwrap()
                 .requires_restart_since(&added)
         );
-        assert!(matches!(
-            app.attachment_history_page("aa", 1, initial.next_cursor.as_ref()),
-            Err(AttachmentHistoryError::StaleCursor)
-        ));
+        assert_stale(&app, 1, initial.next_cursor.as_ref());
     }
 }
 
@@ -720,10 +676,7 @@ fn emoji_tag_changes_invalidate_attachment_history() {
             .unwrap()
             .requires_restart_since(&first.version)
     );
-    assert!(matches!(
-        app.attachment_history_page("aa", 1, first.next_cursor.as_ref()),
-        Err(AttachmentHistoryError::StaleCursor)
-    ));
+    assert_stale(&app, 1, first.next_cursor.as_ref());
 }
 
 /// Discovery projects only source emoji arrays, tolerating malformed unrelated metadata.
@@ -767,21 +720,7 @@ fn reaction_attachment_sources_follow_event_lifecycle_without_timeline_rows() {
         &store,
         "INSERT INTO account_groups(group_id_hex,endpoint,updated_at,pending_confirmation) VALUES('aa','',0,0)",
     );
-    let mut event = crate::StoredAppEvent {
-        group_id_hex: "aa".into(),
-        message_id_hex: "chat".into(),
-        source_message_id_hex: Some("source-chat".into()),
-        source_epoch: Some(7),
-        direction: "received".into(),
-        sender: "alice".into(),
-        plaintext: "hello".into(),
-        kind: 9,
-        tags: Vec::new(),
-        recorded_at: 10,
-        received_at: 10,
-        origin_commit_id: None,
-        moderation_grant: false,
-    };
+    let mut event = chat_event("chat", "source-chat", "hello");
     app.record_app_event(&event).unwrap();
     let root = event.clone();
     event.message_id_hex = "reaction".into();
@@ -1084,10 +1023,7 @@ fn stitched_chat_history_pages_every_hop_newest_hop_first() {
     assert!(version == app.attachment_history_version("bb").unwrap());
     // A page loaded before the stitch is replaced, not continued.
     assert!(version.requires_restart_since(&before.version));
-    assert!(matches!(
-        app.attachment_history_page("aa", 2, before.next_cursor.as_ref()),
-        Err(AttachmentHistoryError::StaleCursor)
-    ));
+    assert_stale(&app, 2, before.next_cursor.as_ref());
     // Another chat's cursor still does not fit this one.
     seed_in(&store, "cc", 200, 3);
     let other = app.attachment_history_page("cc", 1, None).unwrap();

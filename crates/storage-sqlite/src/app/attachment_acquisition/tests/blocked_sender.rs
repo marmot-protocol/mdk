@@ -6,8 +6,7 @@ use super::*;
 
 #[test]
 fn blocking_the_sender_refuses_queued_running_and_explicit_work() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory();
     seed(&store, "running");
     seed(&store, "queued");
     let reference = |message| {
@@ -19,10 +18,7 @@ fn blocking_the_sender_refuses_queued_running_and_explicit_work() {
     };
     let running = reference("running");
     let queued = reference("queued");
-    let job = app
-        .claim_attachment_acquisition(&running, 12, 100)
-        .unwrap()
-        .unwrap();
+    let job = claim(&app, &running, 12, 100);
     assert!(app.begin_attachment_network_attempt(&job, 12).unwrap());
 
     sql(
@@ -38,11 +34,7 @@ fn blocking_the_sender_refuses_queued_running_and_explicit_work() {
             .unwrap()
             .is_none()
     );
-    assert!(
-        app.claim_attachment_acquisition(&queued, 30, 100)
-            .unwrap()
-            .is_none()
-    );
+    assert_no_claim(&app, &queued, 30, 100);
     assert!(matches!(
         app.request_explicit_attachment(GROUP, &selected("queued"), digest(), 30),
         Ok(AttachmentDemand::Unavailable)
