@@ -33,17 +33,7 @@ fn detached_runtime(
     policy: &StaticTransportRouting,
     wall: &Arc<TestWallClock>,
 ) -> WithdrawalRuntime {
-    let mut runtime = AccountDeviceRuntime::new(
-        alice,
-        adapter.clone(),
-        policy.clone(),
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
-        wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
-    );
+    let mut runtime = fanout_runtime(alice, adapter.clone(), policy.clone(), wall.clone());
     runtime.set_detached_welcome_waves(true);
     runtime
 }
@@ -56,14 +46,7 @@ async fn detached_invite(dir: &std::path::Path) -> DetachedInvite {
     let erin = current_session(dir.join("erin.sqlite"), &key, b"erin-detached");
     // A founding create with no members is canonical at once.
     let group_id = alice
-        .create_group(CreateGroupRequest {
-            name: "detached waves".into(),
-            description: String::new(),
-            members: Vec::new(),
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
+        .create_group(group_request("detached waves", vec![]))
         .await
         .unwrap()
         .group_id;
@@ -105,10 +88,7 @@ async fn detached_invite(dir: &std::path::Path) -> DetachedInvite {
         })
         .await
         .unwrap();
-    assert!(matches!(
-        sent.pending.as_slice(),
-        [PendingResolution::Confirmed { .. }]
-    ));
+    assert_one_confirmation(&sent.pending);
     DetachedInvite {
         runtime,
         adapter,
@@ -226,6 +206,20 @@ async fn a_reserved_wave_is_its_welcomes_only_publisher() {
     assert!(runtime.outstanding_welcome_deliveries().unwrap().is_empty());
 }
 
+async fn prepare_founding_wave(runtime: &mut WithdrawalRuntime, erin: &mut AccountDeviceSession) {
+    let created = runtime
+        .prepare_create_group_with_audit_context(
+            group_request("founding wave", vec![erin.fresh_key_package().await.unwrap()]),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    runtime
+        .publish_prepared_session_effects_with_audit_context(created.effects, Default::default())
+        .await
+        .unwrap();
+}
+
 /// W4: a wave its host abandons leaves its Welcomes owed, and maintenance
 /// sends them: an invite's, released once its commit confirmed; a founding
 /// create's; a host's owed Welcome; and the startup retry. Maintenance's
@@ -246,24 +240,7 @@ async fn an_abandoned_wave_leaves_its_welcomes_owed() {
     runtime.abandon_welcome_publish_task(&invited);
     drop(task);
 
-    let created = runtime
-        .prepare_create_group_with_audit_context(
-            CreateGroupRequest {
-                name: "founding wave".into(),
-                description: String::new(),
-                members: vec![erin.fresh_key_package().await.unwrap()],
-                required_features: Vec::new(),
-                app_components: Vec::new(),
-                initial_admins: Vec::new(),
-            },
-            Default::default(),
-        )
-        .await
-        .unwrap();
-    runtime
-        .publish_prepared_session_effects_with_audit_context(created.effects, Default::default())
-        .await
-        .unwrap();
+    prepare_founding_wave(&mut runtime, &mut erin).await;
     let task = the_wave(&mut runtime);
     let founding = task.message_ids().to_vec();
     assert_eq!(founding.len(), 1);
@@ -366,24 +343,7 @@ async fn a_restart_mid_wave_leaves_its_welcomes_owed() {
         ..
     } = detached_invite(dir.path()).await;
     let invited = the_wave(&mut runtime).message_ids().to_vec();
-    let created = runtime
-        .prepare_create_group_with_audit_context(
-            CreateGroupRequest {
-                name: "founding wave".into(),
-                description: String::new(),
-                members: vec![erin.fresh_key_package().await.unwrap()],
-                required_features: Vec::new(),
-                app_components: Vec::new(),
-                initial_admins: Vec::new(),
-            },
-            Default::default(),
-        )
-        .await
-        .unwrap();
-    runtime
-        .publish_prepared_session_effects_with_audit_context(created.effects, Default::default())
-        .await
-        .unwrap();
+    prepare_founding_wave(&mut runtime, &mut erin).await;
     let founding = the_wave(&mut runtime).message_ids().to_vec();
     drop(runtime);
     let every = invited.iter().chain(&founding).cloned().collect::<Vec<_>>();
@@ -608,14 +568,7 @@ async fn inbox_invite(dir: &std::path::Path, inboxes: &[&str]) -> TwoInboxInvite
         current_nostr_welcome_session(dir.join("alice.sqlite"), &key, b"alice-two-inbox");
     let mut carol = current_session(dir.join("carol.sqlite"), &key, b"carol-two-inbox");
     let group_id = alice
-        .create_group(CreateGroupRequest {
-            name: "two inbox relays".into(),
-            description: String::new(),
-            members: Vec::new(),
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
+        .create_group(group_request("two inbox relays", vec![]))
         .await
         .unwrap()
         .group_id;
@@ -646,10 +599,7 @@ async fn inbox_invite(dir: &std::path::Path, inboxes: &[&str]) -> TwoInboxInvite
         })
         .await
         .unwrap();
-    assert!(matches!(
-        sent.pending.as_slice(),
-        [PendingResolution::Confirmed { .. }]
-    ));
+    assert_one_confirmation(&sent.pending);
     TwoInboxInvite {
         runtime,
         adapter,
@@ -739,6 +689,17 @@ async fn a_welcome_reaches_every_inbox_relay_in_its_first_pass() {
     assert_eq!(finished["retained_state"], "completed", "{finished}");
 }
 
+async fn run_until_fast_inbox_accepts(
+    runtime: &mut WithdrawalRuntime,
+) -> (MessageId, marmot_session::CompletedWelcomePublishTask) {
+    let task = the_wave(runtime);
+    let welcome = task.message_ids()[0].clone();
+    let completed = tokio::time::timeout(Duration::from_secs(5), task.run())
+        .await
+        .expect("the wave returns at the fast relay's acceptance");
+    (welcome, completed)
+}
+
 /// A slow inbox relay does not hold back a Welcome's settlement. The wave
 /// returns once the fast relay took the Welcome, and its finish marks the
 /// Welcome delivered while the slow relay is still answering. That relay goes
@@ -755,15 +716,8 @@ async fn a_slow_inbox_relay_answers_after_its_welcome_settled() {
         audit,
         ..
     } = two_inbox_invite(dir.path()).await;
-    let gate = Arc::new(tokio::sync::Semaphore::new(0));
-    *adapter.inner.endpoint_gate.lock().unwrap() =
-        Some((TransportEndpoint(SLOW_INBOX.into()), gate.clone()));
-    let task = the_wave(&mut runtime);
-    let welcome = task.message_ids()[0].clone();
-
-    let mut completed = tokio::time::timeout(Duration::from_secs(5), task.run())
-        .await
-        .expect("the wave returns at the fast relay's acceptance");
+    let gate = gate_relay(&adapter, TransportEndpoint(SLOW_INBOX.into()));
+    let (welcome, mut completed) = run_until_fast_inbox_accepts(&mut runtime).await;
     let remaining = completed
         .take_remaining()
         .expect("the slow relay is still answering");
@@ -841,14 +795,8 @@ async fn a_remaining_pass_cut_short_keeps_the_settled_acceptance() {
         wall,
         ..
     } = two_inbox_invite(dir.path()).await;
-    let gate = Arc::new(tokio::sync::Semaphore::new(0));
-    *adapter.inner.endpoint_gate.lock().unwrap() =
-        Some((TransportEndpoint(SLOW_INBOX.into()), gate.clone()));
-    let task = the_wave(&mut runtime);
-    let welcome = task.message_ids()[0].clone();
-    let mut completed = tokio::time::timeout(Duration::from_secs(5), task.run())
-        .await
-        .expect("the wave returns at the fast relay's acceptance");
+    let _gate = gate_relay(&adapter, TransportEndpoint(SLOW_INBOX.into()));
+    let (welcome, mut completed) = run_until_fast_inbox_accepts(&mut runtime).await;
     let remaining = completed.take_remaining().unwrap();
     runtime.finish_welcome_publish_task(completed).await.unwrap();
 
@@ -898,14 +846,8 @@ async fn a_late_answer_after_a_failed_first_record_records_the_whole_attempt() {
             adapter,
             ..
         } = two_inbox_invite(dir.path()).await;
-        let gate = Arc::new(tokio::sync::Semaphore::new(0));
-        *adapter.inner.endpoint_gate.lock().unwrap() =
-            Some((TransportEndpoint(SLOW_INBOX.into()), gate.clone()));
-        let task = the_wave(&mut runtime);
-        let welcome = task.message_ids()[0].clone();
-        let mut completed = tokio::time::timeout(Duration::from_secs(5), task.run())
-            .await
-            .expect("the wave returns at the fast relay's acceptance");
+        let gate = gate_relay(&adapter, TransportEndpoint(SLOW_INBOX.into()));
+        let (welcome, mut completed) = run_until_fast_inbox_accepts(&mut runtime).await;
         let remaining = completed.take_remaining().unwrap();
         runtime.arm_finish_stage_failure(welcome.clone());
         assert!(
@@ -974,15 +916,9 @@ async fn drop_gone_groups_filters_remaining_passes_before_starting_v5_audit() {
         ..
     } = two_inbox_invite(dir.path()).await;
     let group_id = runtime.session().live_group_ids().unwrap().remove(0);
-    let gate = Arc::new(tokio::sync::Semaphore::new(0));
-    *adapter.inner.endpoint_gate.lock().unwrap() =
-        Some((TransportEndpoint(SLOW_INBOX.into()), gate.clone()));
+    let gate = gate_relay(&adapter, TransportEndpoint(SLOW_INBOX.into()));
 
-    let task = the_wave(&mut runtime);
-    let welcome = task.message_ids()[0].clone();
-    let mut completed = tokio::time::timeout(Duration::from_secs(5), task.run())
-        .await
-        .expect("the wave returns at the fast relay's acceptance");
+    let (welcome, mut completed) = run_until_fast_inbox_accepts(&mut runtime).await;
 
     // Dropping the gone group before `take_remaining` must remove the remaining
     // pass too AND must never have emitted a second `welcome_publish_started`.

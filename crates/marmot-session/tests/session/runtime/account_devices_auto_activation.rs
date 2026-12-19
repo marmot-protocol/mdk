@@ -61,16 +61,13 @@ impl ActivationFixture {
         let wall = Arc::new(TestWallClock::new(ACTIVATION_START));
         let monotonic = Arc::new(TestMonotonicClock::default());
         let adapter = RecordingAdapter::default();
-        let routing = StaticTransportRouting::new(vec![])
-            .required_acks(1)
-            .with_group_route(
-                group_id.clone(),
-                group_id.as_slice().to_vec(),
-                vec![
-                    TransportEndpoint(ACTIVATION_RELAY.into()),
-                    TransportEndpoint(ACTIVATION_DEAD_RELAY.into()),
-                ],
-            );
+        let routing = one_ack_routing(
+            &group_id,
+            vec![
+                TransportEndpoint(ACTIVATION_RELAY.into()),
+                TransportEndpoint(ACTIVATION_DEAD_RELAY.into()),
+            ],
+        );
         let mut runtime = AccountDeviceRuntime::new(
             account_devices_session(&alice_database, &key, b"alice", true),
             adapter.clone(),
@@ -116,10 +113,8 @@ impl ActivationFixture {
     /// Each distinct Commit Alice published, in order.
     fn commits(&self) -> Vec<TransportMessage> {
         let mut commits: Vec<TransportMessage> = Vec::new();
-        for message in self.adapter.publishes().into_iter().map(|p| p.message) {
-            if matches!(message.envelope, TransportEnvelope::GroupMessage { .. })
-                && !commits.iter().any(|commit| commit.id == message.id)
-            {
+        for message in group_publications(&self.adapter) {
+            if !commits.iter().any(|commit| commit.id == message.id) {
                 commits.push(message);
             }
         }
@@ -200,15 +195,7 @@ async fn an_admin_device_activates_account_devices_after_its_delay_once_every_le
 
     // Bob accepts the refresh and the activation.
     for commit in commits {
-        let ingested = fixture.bob.ingest(commit).await.unwrap();
-        assert!(
-            matches!(
-                ingested.outcome,
-                cgka_traits::IngestOutcome::Buffered { .. } | cgka_traits::IngestOutcome::Processed
-            ),
-            "{:?}",
-            ingested.outcome
-        );
+        ingest_device_commit(&mut fixture.bob, commit).await;
     }
     fixture
         .bob_clock
@@ -236,14 +223,12 @@ async fn an_activation_given_up_after_a_long_wait_waits_a_new_delay() {
 
     // The activation reaches no relay: one refuses it and one is unreachable,
     // so it stays pending.
-    fixture.adapter.script_failures(
-        relay.clone(),
-        vec![blocked(&relay)],
-    );
-    fixture.adapter.fail_endpoints_as(
-        vec![TransportEndpoint(ACTIVATION_DEAD_RELAY.into())],
-        TransportEndpointFailureKind::RetryableUnavailable,
-    );
+    fixture
+        .adapter
+        .script_failures(relay.clone(), vec![blocked(&relay)]);
+    fixture
+        .adapter
+        .unavailable(vec![TransportEndpoint(ACTIVATION_DEAD_RELAY.into())]);
     fixture
         .adapter
         .answer_read_backs(relay.clone(), TransportReadBack::NotFound);
@@ -257,11 +242,7 @@ async fn an_activation_given_up_after_a_long_wait_waits_a_new_delay() {
     fixture.recheck_at(sent_at + 60).await;
     fixture.wall.set(sent_at + READ_BACK_BOUND_SECS);
     let resumed = fixture.runtime.resume_outbound_fanouts().await.unwrap();
-    assert!(
-        matches!(resumed.pending.as_slice(), [PendingResolution::RolledBack { .. }]),
-        "{:?}",
-        resumed.pending
-    );
+    assert_one_rollback(&resumed.pending);
     let given_up = fixture.adapter.publishes().len();
     fixture.run_at(sent_at + READ_BACK_BOUND_SECS).await;
     assert_eq!(fixture.adapter.publishes().len(), given_up);

@@ -23,7 +23,11 @@ async fn maintenance_retry_that_lands_settles_the_welcome() {
     wall.set(300_100);
     runtime.run_due_maintenance().await.unwrap();
 
-    assert_eq!(welcome_publishes(&adapter).len(), tried + 1, "the retry ran");
+    assert_eq!(
+        welcome_publishes(&adapter).len(),
+        tried + 1,
+        "the retry ran"
+    );
     assert!(
         runtime.outstanding_welcome_deliveries().unwrap().is_empty(),
         "the retry that met the policy settled the Welcome"
@@ -102,8 +106,14 @@ async fn every_pass_over_a_welcome_records_its_publish_rows() {
         kinds(retry),
         ["welcome_publish_started", "welcome_publish_finished"]
     );
-    assert_eq!(retry[0]["event"]["attempt_id"], retry[1]["event"]["attempt_id"]);
-    assert_ne!(retry[0]["event"]["attempt_id"], first[1]["event"]["attempt_id"]);
+    assert_eq!(
+        retry[0]["event"]["attempt_id"],
+        retry[1]["event"]["attempt_id"]
+    );
+    assert_ne!(
+        retry[0]["event"]["attempt_id"],
+        first[1]["event"]["attempt_id"]
+    );
     assert_eq!(retry[0]["event"]["op_id"], first[0]["event"]["op_id"]);
     assert_eq!(retry[1]["event"]["policy"], "met");
     assert_eq!(retry[1]["event"]["retained_state"], "completed");
@@ -135,7 +145,10 @@ async fn a_retry_after_the_policy_was_met_keeps_the_stored_acceptance() {
         },
         effects,
     ) = invite_carol_through(dir.path(), adapter, vec![first, second.clone()]).await;
-    assert!(effects.welcome_failures.is_empty(), "one relay met the policy");
+    assert!(
+        effects.welcome_failures.is_empty(),
+        "one relay met the policy"
+    );
     let recorded = welcome_rows(dir.path(), &welcome, &group_id).len();
     adapter.error_for_endpoints(vec![second]);
 
@@ -198,7 +211,10 @@ async fn welcome_refused_before_sending_is_not_a_possible_exposure() {
     let adapter = RecordingAdapter::default();
     adapter.fail_endpoints_with_reasons(
         TransportEndpointFailureKind::NotExposed,
-        vec![(inbox.clone(), "relay endpoint refused by the host-safety rule")],
+        vec![(
+            inbox.clone(),
+            "relay endpoint refused by the host-safety rule",
+        )],
     );
     let OwedInviteWelcome {
         mut runtime,
@@ -208,10 +224,7 @@ async fn welcome_refused_before_sending_is_not_a_possible_exposure() {
         welcome,
     } = owed_invite_welcome_through(dir.path(), adapter).await;
     let exposed = |runtime: &WithdrawalRuntime| {
-        runtime
-            .session()
-            .transport_fanout(&welcome.id)
-            .unwrap()
+        welcome_fanout(runtime, &welcome)
             .expect("the Welcome keeps its retry record")
             .possible_exposure
     };
@@ -221,7 +234,11 @@ async fn welcome_refused_before_sending_is_not_a_possible_exposure() {
     let recorded = welcome_rows(dir.path(), &welcome, &group_id).len();
     wall.set(300_100);
     let effects = runtime.run_due_maintenance().await.unwrap();
-    assert_eq!(welcome_publishes(&adapter).len(), tried + 1, "the retry ran");
+    assert_eq!(
+        welcome_publishes(&adapter).len(),
+        tried + 1,
+        "the retry ran"
+    );
     assert!(!exposed(&runtime), "the retry reached no relay either");
     // The retry's audit row names the refusal, not an unknown result.
     let finished = welcome_rows(dir.path(), &welcome, &group_id)
@@ -245,8 +262,15 @@ async fn welcome_refused_before_sending_is_not_a_possible_exposure() {
     adapter.error_for_endpoints(vec![inbox]);
     wall.set(300_200);
     let effects = runtime.run_due_maintenance().await.unwrap();
-    assert_eq!(welcome_publishes(&adapter).len(), tried + 2, "the retry ran");
-    assert!(exposed(&runtime), "an ambiguous failure may have reached it");
+    assert_eq!(
+        welcome_publishes(&adapter).len(),
+        tried + 2,
+        "the retry ran"
+    );
+    assert!(
+        exposed(&runtime),
+        "an ambiguous failure may have reached it"
+    );
     assert_eq!(
         runtime
             .maintenance_run_summary(&effects)
@@ -276,44 +300,21 @@ async fn invite_refused_for_commit_size(host_accepts_first: bool) {
     let mut alice = nostr_welcome_session(dir.path().join("alice.sqlite"), &key, b"alice-refused");
     let mut bob = nostr_welcome_session(dir.path().join("bob.sqlite"), &key, b"bob-refused");
     let mut carol = nostr_welcome_session(dir.path().join("carol.sqlite"), &key, b"carol-refused");
-    let created = alice
-        .create_group(CreateGroupRequest {
-            name: "refused invite".into(),
-            description: String::new(),
-            members: vec![bob.fresh_key_package().await.unwrap()],
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
-        .await
-        .unwrap();
-    let PublishWork::GroupCreated { pending, .. } = &created.effects.publish[0] else {
-        panic!("expected GroupCreated publish work");
-    };
-    alice.confirm_published(*pending).await.unwrap();
-    let group_id = created.group_id;
+    let group_id = confirmed_group(
+        &mut alice,
+        "refused invite",
+        vec![bob.fresh_key_package().await.unwrap()],
+    )
+    .await;
     let group_relay = TransportEndpoint("wss://group.example".into());
-    let policy =
-        StaticTransportRouting::new(vec![TransportEndpoint("wss://alice-inbox.example".into())])
-            .with_group_route(
-                group_id.clone(),
-                group_id.as_slice().to_vec(),
-                vec![group_relay.clone()],
-            )
-            .with_inbox_route(
-                carol.self_id(),
-                vec![TransportEndpoint("wss://carol-inbox.example".into())],
-            );
+    let policy = staged_invite_routing(&group_id, &group_relay).with_inbox_route(
+        carol.self_id(),
+        vec![TransportEndpoint("wss://carol-inbox.example".into())],
+    );
     let adapter = RecordingAdapter::default();
     adapter.refuse_commits_as_too_large(vec![group_relay]);
     let wall = Arc::new(TestWallClock::new(300_000));
-    let mut runtime =
-        AccountDeviceRuntime::new(alice, adapter.clone(), policy, RecordingKeyPackages::default())
-            .with_maintenance_sources(
-                wall.clone(),
-                Arc::new(TestMonotonicClock::default()),
-                Arc::new(TestRandom::new(0)),
-            );
+    let mut runtime = fanout_runtime(alice, adapter.clone(), policy, wall.clone());
     let audit_path = dir.path().join("refused-audit-v5.jsonl");
     runtime
         .audit_recorder()
@@ -321,12 +322,7 @@ async fn invite_refused_for_commit_size(host_accepts_first: bool) {
 
     let invite = SendIntent::Invite {
         group_id: group_id.clone(),
-        key_packages: vec![cgka_traits::engine::KeyPackage {
-            source: Some(cgka_traits::engine::KeyPackageSource {
-                event_id: MessageId::new(vec![0x78; 32]),
-            }),
-            ..carol.fresh_key_package().await.unwrap()
-        }],
+        key_packages: vec![sourced_key_package(&mut carol, 0x78).await],
         initial_admins: Vec::new(),
     };
     let effects = if host_accepts_first {
@@ -369,7 +365,10 @@ async fn invite_refused_for_commit_size(host_accepts_first: bool) {
         "host accepts first: {host_accepts_first}, {rows:?}"
     );
     assert_eq!(rows[1]["event"]["reason"], "commit_too_large");
-    assert_eq!(rows[1]["event"]["oversized_size_class"], "from_64_to_128_kib");
+    assert_eq!(
+        rows[1]["event"]["oversized_size_class"],
+        "from_64_to_128_kib"
+    );
     assert_eq!(rows[0]["event"]["op_id"], rows[1]["event"]["op_id"]);
 }
 
@@ -384,64 +383,38 @@ async fn a_too_large_welcome_is_named_and_its_sibling_invitee_is_withdrawn() {
     let mut bob = nostr_welcome_session(dir.path().join("bob.sqlite"), &key, b"bob-two");
     let mut carol = nostr_welcome_session(dir.path().join("carol.sqlite"), &key, b"carol-two");
     let mut dave = nostr_welcome_session(dir.path().join("dave.sqlite"), &key, b"dave-two");
-    let created = alice
-        .create_group(CreateGroupRequest {
-            name: "two welcome refusal".into(),
-            description: String::new(),
-            members: vec![bob.fresh_key_package().await.unwrap()],
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
-        .await
-        .unwrap();
-    let PublishWork::GroupCreated { pending, .. } = &created.effects.publish[0] else {
-        panic!("expected GroupCreated publish work");
-    };
-    alice.confirm_published(*pending).await.unwrap();
-    let group_id = created.group_id;
+    let group_id = confirmed_group(
+        &mut alice,
+        "two welcome refusal",
+        vec![bob.fresh_key_package().await.unwrap()],
+    )
+    .await;
     let small_inbox = TransportEndpoint("wss://dave-small-inbox.example".into());
-    let policy =
-        StaticTransportRouting::new(vec![TransportEndpoint("wss://alice-inbox.example".into())])
-            .with_group_route(
-                group_id.clone(),
-                group_id.as_slice().to_vec(),
-                vec![TransportEndpoint("wss://group.example".into())],
-            )
-            .with_inbox_route(
-                carol.self_id(),
-                vec![TransportEndpoint("wss://carol-inbox.example".into())],
-            )
-            .with_inbox_route(dave.self_id(), vec![small_inbox.clone()]);
+    let policy = welcome_routing(&group_id)
+        .with_inbox_route(
+            carol.self_id(),
+            vec![TransportEndpoint("wss://carol-inbox.example".into())],
+        )
+        .with_inbox_route(dave.self_id(), vec![small_inbox.clone()]);
     let adapter = RecordingAdapter::default();
     adapter.refuse_welcomes_as_too_large(vec![small_inbox]);
-    let mut runtime =
-        AccountDeviceRuntime::new(alice, adapter.clone(), policy, RecordingKeyPackages::default())
-            .with_maintenance_sources(
-                Arc::new(TestWallClock::new(300_000)),
-                Arc::new(TestMonotonicClock::default()),
-                Arc::new(TestRandom::new(0)),
-            );
+    let mut runtime = fanout_runtime(
+        alice,
+        adapter.clone(),
+        policy,
+        Arc::new(TestWallClock::new(300_000)),
+    );
     let audit_path = dir.path().join("two-welcome-audit-v5.jsonl");
     runtime
         .audit_recorder()
         .swap(v5_audit_recorder(&audit_path));
-    let sourced = |key_package: cgka_traits::engine::KeyPackage, marker: u8| {
-        cgka_traits::engine::KeyPackage {
-            source: Some(cgka_traits::engine::KeyPackageSource {
-                event_id: MessageId::new(vec![marker; 32]),
-            }),
-            ..key_package
-        }
-    };
-
     let refused = runtime
         .confirm_host_change_without_publish_with_audit_context(
             SendIntent::Invite {
                 group_id: group_id.clone(),
                 key_packages: vec![
-                    sourced(carol.fresh_key_package().await.unwrap(), 0x7a),
-                    sourced(dave.fresh_key_package().await.unwrap(), 0x7b),
+                    sourced_key_package(&mut carol, 0x7a).await,
+                    sourced_key_package(&mut dave, 0x7b).await,
                 ],
                 initial_admins: Vec::new(),
             },
@@ -521,15 +494,7 @@ async fn a_saved_acceptance_whose_mark_was_interrupted_settles_the_welcome() {
             ..
         } = owed_invite_welcome(dir.path()).await;
         // The relay's acceptance reached storage; the mark after it did not.
-        let mut fanout = runtime
-            .session()
-            .transport_fanout(&welcome.id)
-            .unwrap()
-            .unwrap();
-        for target in &mut fanout.targets {
-            target.state = cgka_traits::TransportFanoutAttemptState::Accepted;
-        }
-        runtime.session().put_transport_fanout(&fanout).unwrap();
+        save_welcome_acceptance(&runtime, &welcome);
         assert_eq!(runtime.outstanding_welcome_deliveries().unwrap().len(), 1);
         let sent = welcome_publishes(&adapter).len();
 
@@ -563,15 +528,7 @@ async fn a_superseded_welcomes_saved_acceptance_goes_with_its_retention() {
         welcome,
     } = owed_invite_welcome(dir.path()).await;
     let recorded = welcome_rows(dir.path(), &welcome, &group_id).len();
-    let mut fanout = runtime
-        .session()
-        .transport_fanout(&welcome.id)
-        .unwrap()
-        .unwrap();
-    for target in &mut fanout.targets {
-        target.state = cgka_traits::TransportFanoutAttemptState::Accepted;
-    }
-    runtime.session().put_transport_fanout(&fanout).unwrap();
+    save_welcome_acceptance(&runtime, &welcome);
     // What convergence writes when the commit loses terminally, before it
     // retires the Welcome's row.
     use cgka_traits::storage::MessageStorage as _;
@@ -594,13 +551,7 @@ async fn a_superseded_welcomes_saved_acceptance_goes_with_its_retention() {
     wall.set(300_000 + 24 * 60 * 60 + 600);
     runtime.run_due_maintenance().await.unwrap();
 
-    assert!(
-        runtime
-            .session()
-            .transport_fanout(&welcome.id)
-            .unwrap()
-            .is_none()
-    );
+    assert!(welcome_fanout(&runtime, &welcome).is_none());
     assert_eq!(welcome_publishes(&adapter).len(), sent);
     let rows = welcome_rows(dir.path(), &welcome, &group_id);
     assert_eq!(kinds(&rows[recorded..]), ["welcome_withdrawn"]);
@@ -637,7 +588,10 @@ async fn a_pass_whose_bookkeeping_fails_records_the_relays_answers() {
         ["welcome_publish_started", "welcome_publish_finished"]
     );
     let finished = &retry[1]["event"];
-    assert_eq!(finished["results"][0]["status"], "acknowledged", "{finished}");
+    assert_eq!(
+        finished["results"][0]["status"], "acknowledged",
+        "{finished}"
+    );
     assert_eq!(finished["accepted_total_count"], serde_json::Value::Null);
     assert_eq!(finished["policy"], "unknown");
     assert_eq!(finished["retained_state"], "unknown");
@@ -665,18 +619,20 @@ async fn undelivered_welcome_keeps_attempt_count_and_hourly_backoff_past_24h() {
             ..
         },
         _,
-    ) = invite_carol_through(dir.path(), adapter, vec![primary.clone(), secondary.clone()]).await;
+    ) = invite_carol_through(
+        dir.path(),
+        adapter,
+        vec![primary.clone(), secondary.clone()],
+    )
+    .await;
 
     let deliver_until = runtime
         .session()
         .sent_welcome_deliver_until(&welcome.id)
         .unwrap()
         .expect("invite Welcome carries a 7-day delivery deadline");
-    let fanout = runtime
-        .session()
-        .transport_fanout(&welcome.id)
-        .unwrap()
-        .expect("failed Welcome persisted its retry fanout");
+    let fanout =
+        welcome_fanout(&runtime, &welcome).expect("failed Welcome persisted its retry fanout");
     assert_eq!(
         fanout.bounded_until,
         Some(deliver_until),
@@ -690,11 +646,7 @@ async fn undelivered_welcome_keeps_attempt_count_and_hourly_backoff_past_24h() {
         wall.set(now);
         runtime.run_due_maintenance().await.unwrap();
     }
-    let before_24h = runtime
-        .session()
-        .transport_fanout(&welcome.id)
-        .unwrap()
-        .unwrap();
+    let before_24h = welcome_fanout(&runtime, &welcome).unwrap();
     let attempts_before_24h = before_24h.targets[0].attempt_count;
     assert!(attempts_before_24h >= 8);
 
@@ -708,11 +660,8 @@ async fn undelivered_welcome_keeps_attempt_count_and_hourly_backoff_past_24h() {
     now = 300_000 + 24 * 60 * 60 + 3_600;
     wall.set(now);
     runtime.run_due_maintenance().await.unwrap();
-    let after_24h = runtime
-        .session()
-        .transport_fanout(&welcome.id)
-        .unwrap()
-        .expect("unmet Welcome fanout must survive past 24h");
+    let after_24h =
+        welcome_fanout(&runtime, &welcome).expect("unmet Welcome fanout must survive past 24h");
     assert_eq!(after_24h.bounded_until, Some(deliver_until));
     assert_eq!(
         after_24h.targets[0].attempt_count,
@@ -742,10 +691,7 @@ async fn undelivered_welcome_keeps_attempt_count_and_hourly_backoff_past_24h() {
         runtime.outstanding_welcome_deliveries().unwrap().is_empty(),
         "primary inbox acceptance settled the Welcome"
     );
-    let clamped = runtime
-        .session()
-        .transport_fanout(&welcome.id)
-        .unwrap()
+    let clamped = welcome_fanout(&runtime, &welcome)
         .expect("secondary catch-up record stays retained for 24h after policy met");
     assert_eq!(
         clamped.bounded_until,
@@ -759,11 +705,7 @@ async fn undelivered_welcome_keeps_attempt_count_and_hourly_backoff_past_24h() {
     wall.set(met_at + 24 * 60 * 60);
     runtime.run_due_maintenance().await.unwrap();
     assert!(
-        runtime
-            .session()
-            .transport_fanout(&welcome.id)
-            .unwrap()
-            .is_none(),
+        welcome_fanout(&runtime, &welcome).is_none(),
         "dead secondary inbox catch-up must retire after 24h"
     );
     assert_eq!(welcome_publishes(&adapter).len(), publishes_when_met);
@@ -807,7 +749,10 @@ async fn maintenance_welcome_retry_detaches_when_detached_welcome_waves_enabled(
     );
     let task = tasks.into_iter().next().unwrap();
     let completed = task.run().await;
-    runtime.finish_welcome_publish_task(completed).await.unwrap();
+    runtime
+        .finish_welcome_publish_task(completed)
+        .await
+        .unwrap();
 
     assert_eq!(welcome_publishes(&adapter).len(), publishes_before + 1);
     assert!(

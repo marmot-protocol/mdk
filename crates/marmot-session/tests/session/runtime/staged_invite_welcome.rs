@@ -9,6 +9,13 @@ fn staged_welcome_publishes(adapter: &RecordingAdapter) -> Vec<TransportMessage>
         .collect()
 }
 
+#[track_caller]
+fn assert_only_welcome(adapter: &RecordingAdapter, id: &MessageId) {
+    let sent = staged_welcome_publishes(adapter);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(&sent[0].id, id);
+}
+
 type StagedInviteRuntime =
     AccountDeviceRuntime<RecordingAdapter, SharedRouting, RecordingKeyPackages>;
 
@@ -25,6 +32,17 @@ struct RetainedInvite {
     carol_id: MemberId,
     carol_inbox: TransportEndpoint,
     welcome: TransportMessage,
+}
+
+impl RetainedInvite {
+    fn assert_nothing_owed(&self) {
+        assert!(
+            self.runtime
+                .outstanding_welcome_deliveries()
+                .unwrap()
+                .is_empty()
+        );
+    }
 }
 
 const STAGED_INVITE_KEY: &str = "marmot staged invite welcome key";
@@ -48,23 +66,12 @@ async fn retained_invite_failing(
     let mut bob = session(dir.join("bob.sqlite"), &key, b"bob-staged");
     let mut carol = session(dir.join("carol.sqlite"), &key, b"carol-staged");
     let carol_id = carol.self_id();
-    let created = alice
-        .create_group(CreateGroupRequest {
-            name: "staged invite welcome".into(),
-            description: String::new(),
-            members: vec![bob.fresh_key_package().await.unwrap()],
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
-        .await
-        .unwrap();
-    let create_pending = match &created.effects.publish[0] {
-        PublishWork::GroupCreated { pending, .. } => *pending,
-        other => panic!("expected GroupCreated publish work, got {other:?}"),
-    };
-    alice.confirm_published(create_pending).await.unwrap();
-    let group_id = created.group_id;
+    let group_id = confirmed_group(
+        &mut alice,
+        "staged invite welcome",
+        vec![bob.fresh_key_package().await.unwrap()],
+    )
+    .await;
 
     let group_relay = TransportEndpoint("wss://group.example".into());
     let carol_inbox = TransportEndpoint("wss://carol-inbox.example".into());
@@ -74,17 +81,7 @@ async fn retained_invite_failing(
             .with_inbox_route(carol_id.clone(), vec![carol_inbox.clone()]),
     )));
     let wall = Arc::new(TestWallClock::new(300_000));
-    let mut runtime = AccountDeviceRuntime::new(
-        alice,
-        adapter.clone(),
-        policy.clone(),
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
-        wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
-    );
+    let mut runtime = fanout_runtime(alice, adapter.clone(), policy.clone(), wall.clone());
     // A running app's runtime has read the store before it stages an invite.
     runtime.run_due_maintenance().await.unwrap();
 
@@ -232,16 +229,11 @@ fn reopen_staged_invite_runtime(
         STAGED_INVITE_ALICE,
         sealer,
     );
-    AccountDeviceRuntime::new(
+    fanout_runtime(
         AccountDeviceSession::open(configure(config)).unwrap(),
         adapter,
         routing,
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
         wall,
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
     )
 }
 
@@ -285,14 +277,10 @@ async fn retry_founding_after_restart(restart: FoundingRestart) {
         wall.clone(),
     );
     let (group, _) = runtime
-        .create_group(CreateGroupRequest {
-            name: "founding Welcome retry".into(),
-            description: String::new(),
-            members: vec![bob.fresh_key_package().await.unwrap()],
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
+        .create_group(group_request(
+            "founding Welcome retry",
+            vec![bob.fresh_key_package().await.unwrap()],
+        ))
         .await
         .unwrap();
     assert!(staged_welcome_publishes(&adapter).is_empty());
@@ -477,17 +465,13 @@ async fn an_unsealable_founding_welcome_holds_back_no_other() {
         wall.clone(),
     );
     let (group, _) = runtime
-        .create_group(CreateGroupRequest {
-            name: "one unsealable founding Welcome".into(),
-            description: String::new(),
-            members: vec![
+        .create_group(group_request(
+            "one unsealable founding Welcome",
+            vec![
                 bob.fresh_key_package().await.unwrap(),
                 carol.fresh_key_package().await.unwrap(),
             ],
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
+        ))
         .await
         .unwrap();
     assert_eq!(runtime.session().unsealed_owed_welcomes().unwrap().len(), 2);
@@ -538,17 +522,13 @@ async fn ready_welcome_before_parked_signer() {
     let mut bob = current_session(dir.path().join("bob.sqlite"), &key, b"ready-bob");
     let mut carol = current_session(dir.path().join("carol.sqlite"), &key, b"ready-carol");
     let created = alice
-        .create_group(CreateGroupRequest {
-            name: "ready before signer".into(),
-            description: String::new(),
-            members: vec![
+        .create_group(group_request(
+            "ready before signer",
+            vec![
                 bob.fresh_key_package().await.unwrap(),
                 carol.fresh_key_package().await.unwrap(),
             ],
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
+        ))
         .await
         .unwrap();
     let [PublishWork::FoundingGroupCreated { welcomes }] = created.effects.publish.as_slice()
@@ -610,14 +590,7 @@ async fn prepared_send_preserves_a_durably_queued_invite() {
     let mut alice = current_session(dir.path().join("alice.sqlite"), &key, b"queued-alice");
     let mut carol = current_session(dir.path().join("carol.sqlite"), &key, b"queued-carol");
     let created = alice
-        .create_group(CreateGroupRequest {
-            name: "queued prepared invite".into(),
-            description: String::new(),
-            members: Vec::new(),
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
+        .create_group(group_request("queued prepared invite", Vec::new()))
         .await
         .unwrap();
     let group = created.group_id;
@@ -724,9 +697,7 @@ async fn staged_invite_welcome_waits_for_its_commit() {
         )
         .await
         .unwrap();
-    let sent = staged_welcome_publishes(&invite.adapter);
-    assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0].id, welcome.id);
+    assert_only_welcome(&invite.adapter, &welcome.id);
     assert!(runtime.outstanding_welcome_deliveries().unwrap().is_empty());
 }
 
@@ -784,9 +755,7 @@ async fn maintenance_holds_a_stored_fanout_of_a_staged_welcome() {
 
     invite.confirm_commit().await;
     invite.runtime.run_due_maintenance().await.unwrap();
-    let sent = staged_welcome_publishes(&invite.adapter);
-    assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0].id, welcome.id);
+    assert_only_welcome(&invite.adapter, &welcome.id);
 }
 
 /// mdk#2628 3.5a: a Welcome held while its commit was retained goes out on
@@ -802,16 +771,8 @@ async fn staged_invite_welcome_goes_out_once_its_commit_confirms() {
     assert!(staged_welcome_publishes(&invite.adapter).is_empty());
     let delivered = invite.runtime.run_due_maintenance().await.unwrap();
     assert!(delivered.welcome_failures.is_empty());
-    let sent = staged_welcome_publishes(&invite.adapter);
-    assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0].id, welcome_id);
-    assert!(
-        invite
-            .runtime
-            .outstanding_welcome_deliveries()
-            .unwrap()
-            .is_empty()
-    );
+    assert_only_welcome(&invite.adapter, &welcome_id);
+    invite.assert_nothing_owed();
 
     invite.wall.set(400_000);
     invite.runtime.run_due_maintenance().await.unwrap();
@@ -845,13 +806,7 @@ async fn staged_invite_welcome_never_goes_out_when_its_commit_rolls_back() {
     invite.wall.set(400_000);
     invite.runtime.run_due_maintenance().await.unwrap();
     assert!(staged_welcome_publishes(&invite.adapter).is_empty());
-    assert!(
-        invite
-            .runtime
-            .outstanding_welcome_deliveries()
-            .unwrap()
-            .is_empty()
-    );
+    invite.assert_nothing_owed();
 }
 
 /// How a restarted runtime first reads the store for Welcomes.
@@ -893,16 +848,8 @@ async fn staged_invite_welcome_goes_out_after_a_restart(first_read: FirstRead) {
     invite.confirm_commit().await;
     invite.runtime.run_due_maintenance().await.unwrap();
 
-    let sent = staged_welcome_publishes(&invite.adapter);
-    assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0].id, welcome_id);
-    assert!(
-        invite
-            .runtime
-            .outstanding_welcome_deliveries()
-            .unwrap()
-            .is_empty()
-    );
+    assert_only_welcome(&invite.adapter, &welcome_id);
+    invite.assert_nothing_owed();
 }
 
 #[tokio::test]
@@ -945,9 +892,7 @@ async fn staged_invite_welcome_goes_out_once_its_group_is_hydrated() {
     invite.confirm_commit().await;
     invite.runtime.run_due_maintenance().await.unwrap();
 
-    let sent = staged_welcome_publishes(&invite.adapter);
-    assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0].id, welcome_id);
+    assert_only_welcome(&invite.adapter, &welcome_id);
 }
 
 /// A maintenance send that finds no route stores no retry record, so the
@@ -1038,16 +983,8 @@ async fn staged_invite_welcome_without_a_route_waits_for_its_paced_retry() {
 
     invite.wall.set(300_700 + 1_200);
     invite.runtime.run_due_maintenance().await.unwrap();
-    let sent = staged_welcome_publishes(&invite.adapter);
-    assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0].id, welcome_id);
-    assert!(
-        invite
-            .runtime
-            .outstanding_welcome_deliveries()
-            .unwrap()
-            .is_empty()
-    );
+    assert_only_welcome(&invite.adapter, &welcome_id);
+    invite.assert_nothing_owed();
 }
 
 /// mdk#2261: each paced attempt that finds no route owes the host one lookup
@@ -1108,13 +1045,7 @@ async fn a_route_less_welcome_owes_one_lookup_per_paced_attempt() {
     let sent = staged_welcome_publishes(&invite.adapter);
     assert_eq!(sent.len(), 1, "released, it goes out inside the wait");
     assert_eq!(sent[0].id, invite.welcome.id);
-    assert!(
-        invite
-            .runtime
-            .outstanding_welcome_deliveries()
-            .unwrap()
-            .is_empty()
-    );
+    invite.assert_nothing_owed();
     assert!(take(&invite).is_empty());
 }
 
@@ -1215,13 +1146,7 @@ async fn staged_invite_welcome_goes_out_again_after_its_fanout_expires() {
     let sent = staged_welcome_publishes(&invite.adapter);
     assert_eq!(sent.len(), 3);
     assert_eq!(sent[2].id, welcome_id);
-    assert!(
-        invite
-            .runtime
-            .outstanding_welcome_deliveries()
-            .unwrap()
-            .is_empty()
-    );
+    invite.assert_nothing_owed();
 }
 
 /// mdk#2628 3.5a: a host that names an invite's Welcomes by id has the
@@ -1260,13 +1185,7 @@ async fn welcomes_named_by_id_go_out_only_while_owed() {
     let sent = staged_welcome_publishes(&invite.adapter);
     assert_eq!(sent.len(), 1, "a delivered Welcome is not sent again");
     assert_eq!(sent[0].id, ids[0]);
-    assert!(
-        invite
-            .runtime
-            .outstanding_welcome_deliveries()
-            .unwrap()
-            .is_empty()
-    );
+    invite.assert_nothing_owed();
 }
 
 /// A Welcome withdrawn while owed is skipped when a host names it by id.

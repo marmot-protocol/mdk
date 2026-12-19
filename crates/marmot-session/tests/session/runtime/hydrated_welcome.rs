@@ -26,9 +26,8 @@ async fn queued_recovery_origin() {
             .collect::<Vec<_>>();
         assert_eq!(welcomes.len(), 9);
         let queued = welcomes[8].clone();
-        let mut routing = StaticTransportRouting::new(vec![]).with_group_route(
-            group.clone(),
-            group.as_slice().to_vec(),
+        let mut routing = one_ack_routing(
+            &group,
             vec![TransportEndpoint("wss://recovery-group.example".into())],
         );
         for welcome in &welcomes {
@@ -42,17 +41,7 @@ async fn queued_recovery_origin() {
         }
         let adapter = RecordingAdapter::default();
         let wall = Arc::new(TestWallClock::new(unix_now()));
-        let mut runtime = AccountDeviceRuntime::new(
-            session,
-            adapter.clone(),
-            routing,
-            RecordingKeyPackages::default(),
-        )
-        .with_maintenance_sources(
-            wall.clone(),
-            Arc::new(TestMonotonicClock::default()),
-            Arc::new(TestRandom::new(0)),
-        );
+        let mut runtime = fanout_runtime(session, adapter.clone(), routing, wall.clone());
         runtime.set_detached_welcome_waves(true);
         assert_eq!(
             runtime.session().stored_message_state(&origin).unwrap(),
@@ -184,6 +173,15 @@ async fn queued_recovery_origin() {
     }
 }
 
+fn recovery_welcome_owed(runtime: &RecoveryRuntime, id: &MessageId) -> bool {
+    runtime
+        .session()
+        .outstanding_sent_welcomes()
+        .unwrap()
+        .iter()
+        .any(|(_, message)| message.id == *id)
+}
+
 #[tokio::test]
 async fn hydrated_welcome_stays_owned() {
     let (_dir, session, a, b, welcome, _) =
@@ -235,14 +233,7 @@ async fn hydrated_welcome_stays_owned() {
             .iter()
             .any(|request| request.message.id == welcome.id)
     );
-    assert!(
-        runtime
-            .session()
-            .outstanding_sent_welcomes()
-            .unwrap()
-            .iter()
-            .all(|(_, message)| message.id != welcome.id)
-    );
+    assert!(!recovery_welcome_owed(&runtime, &welcome.id));
 }
 
 #[tokio::test]
@@ -254,26 +245,17 @@ async fn lost_recovery_hides_welcome() {
         let (_dir, session, _a, b, welcome, _) = hydrated_recovery_fixture(mode).await;
         let adapter = RecordingAdapter::default();
         let wall = Arc::new(TestWallClock::new(unix_now()));
-        let mut runtime = AccountDeviceRuntime::new(
-            session,
-            adapter.clone(),
-            StaticTransportRouting::new(vec![])
-                .with_inbox_route(
-                    MemberId::new(pad32(b"hydrated-bob")),
-                    vec![TransportEndpoint("wss://recovery-inbox.example".into())],
-                )
-                .with_group_route(
-                    b.clone(),
-                    b.as_slice().to_vec(),
-                    vec![TransportEndpoint("wss://recovery-group.example".into())],
-                ),
-            RecordingKeyPackages::default(),
-        )
-        .with_maintenance_sources(
-            wall.clone(),
-            Arc::new(TestMonotonicClock::default()),
-            Arc::new(TestRandom::new(0)),
-        );
+        let routing = StaticTransportRouting::new(vec![])
+            .with_inbox_route(
+                MemberId::new(pad32(b"hydrated-bob")),
+                vec![TransportEndpoint("wss://recovery-inbox.example".into())],
+            )
+            .with_group_route(
+                b.clone(),
+                b.as_slice().to_vec(),
+                vec![TransportEndpoint("wss://recovery-group.example".into())],
+            );
+        let mut runtime = fanout_runtime(session, adapter.clone(), routing, wall.clone());
         // Both exact stale continuations and state-derived automatic delivery must
         // refuse a Welcome whose confirmed recovery lost while it was still owed.
         runtime
@@ -298,12 +280,7 @@ async fn lost_recovery_hides_welcome() {
             "a losing recovery's owed Welcome must never reach transport after reopen"
         );
         assert!(
-            runtime
-                .session()
-                .outstanding_sent_welcomes()
-                .unwrap()
-                .iter()
-                .all(|(_, owed)| owed.id != welcome.id),
+            !recovery_welcome_owed(&runtime, &welcome.id),
             "a losing recovery's Welcome must not escape through the owed-work index"
         );
         match mode {
@@ -389,14 +366,7 @@ async fn recovery_welcome_reopens() {
         ),
         RecordingKeyPackages::default(),
     );
-    assert!(
-        runtime
-            .session()
-            .outstanding_sent_welcomes()
-            .unwrap()
-            .iter()
-            .any(|(_, owed)| owed.id == welcome.id)
-    );
+    assert!(recovery_welcome_owed(&runtime, &welcome.id));
     // Explicit redelivery bypasses automatic backoff but still requires the
     // native origin guard. Its successful ACK alone settles this Welcome.
     let delivered = runtime.redeliver_welcome(&welcome.id).await.unwrap();
@@ -409,14 +379,7 @@ async fn recovery_welcome_reopens() {
             .count(),
         1
     );
-    assert!(
-        runtime
-            .session()
-            .outstanding_sent_welcomes()
-            .unwrap()
-            .iter()
-            .all(|(_, owed)| owed.id != welcome.id)
-    );
+    assert!(!recovery_welcome_owed(&runtime, &welcome.id));
 }
 
 // The staged recovery uses raw fixture Welcomes, but inbound control must
@@ -590,12 +553,7 @@ async fn recovery_ingest_drains_native() {
                 .any(|outcome| { outcome.mls_confirmed && outcome.fanout_complete })
         );
         assert_eq!(
-            runtime
-                .session()
-                .maintenance_obligation(&obligation)
-                .unwrap()
-                .unwrap()
-                .quiet_since,
+            stored_obligation(&runtime, &obligation).quiet_since,
             Some(Timestamp(now)),
             "the injected storage fault prevented the reset"
         );
@@ -604,12 +562,7 @@ async fn recovery_ingest_drains_native() {
             .unwrap();
         runtime.run_due_maintenance().await.unwrap();
         assert_eq!(
-            runtime
-                .session()
-                .maintenance_obligation(&obligation)
-                .unwrap()
-                .unwrap()
-                .quiet_since,
+            stored_obligation(&runtime, &obligation).quiet_since,
             Some(Timestamp(now + 10)),
             "maintenance must retain and retry the quiet-window reconciliation"
         );
@@ -625,24 +578,14 @@ async fn recovery_ingest_drains_native() {
             "the resumed Commit restarts the obligation's full quiet window"
         );
         assert_eq!(
-            runtime
-                .session()
-                .maintenance_obligation(&obligation)
-                .unwrap()
-                .unwrap()
-                .phase,
+            stored_obligation(&runtime, &obligation).phase,
             cgka_traits::MaintenancePhase::Quiet
         );
         wall.set(now + 71);
         monotonic.set_millis(61_000);
         runtime.run_due_maintenance().await.unwrap();
         assert_eq!(
-            runtime
-                .session()
-                .maintenance_obligation(&obligation)
-                .unwrap()
-                .unwrap()
-                .phase,
+            stored_obligation(&runtime, &obligation).phase,
             cgka_traits::MaintenancePhase::Jitter
         );
     }

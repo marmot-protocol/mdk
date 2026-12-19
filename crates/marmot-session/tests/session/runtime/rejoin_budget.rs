@@ -6,29 +6,16 @@ async fn rejoin_retry_keeps_handshake() {
         let challenge = issue_recovery_challenge(&mut peers).await;
         let recipient = peers.recipient.self_id();
         if challenged {
-            peers
-                .recipient
-                .ingest_delivery(&recovery_inbox_delivery(recipient.clone(), challenge.clone()))
-                .await
-                .unwrap();
+            deliver_recovery(&mut peers.recipient, recipient.clone(), challenge.clone()).await;
         }
         peers.recipient.retry_group_rejoin(&peers.group).unwrap();
-        let accepted = peers
-            .recipient
-            .ingest_delivery(&recovery_inbox_delivery(recipient, challenge))
-            .await
-            .unwrap();
+        let accepted = deliver_recovery(&mut peers.recipient, recipient, challenge).await;
         assert!(
             !accepted.left_object_unpersisted,
             "retry must retain the nonce of the coordinator's live Challenge"
         );
-        peers.recipient.prepare_group_recovery().unwrap();
-        peers
-            .recipient
-            .advance_group_recovery(&[], &mut AccountDeviceEffects::default())
-            .await
-            .unwrap();
-        let grant = peers.bob_adapter.publishes().last().unwrap().message.clone();
+        recovery_turn(&mut peers.recipient).await;
+        let grant = last_recovery_message(&peers.bob_adapter);
         let accepted = peers
             .coordinator
             .ingest_delivery(&recovery_inbox_delivery(peers.coordinator.self_id(), grant))
@@ -85,11 +72,7 @@ async fn recovery_welcome_live_retry() {
     peers.adapter.error_for_endpoints(vec![TransportEndpoint(
         "wss://recovery-inbox.example".into(),
     )]);
-    peers
-        .coordinator
-        .advance_group_recovery(&[], &mut AccountDeviceEffects::default())
-        .await
-        .unwrap();
+    advance_recovery(&mut peers.coordinator).await;
     let welcome = peers
         .coordinator
         .outstanding_welcome_deliveries()
@@ -144,11 +127,7 @@ async fn recovery_welcome_live_retry() {
         "an expired attempt cannot strand an owed recovery Welcome until reopen"
     );
     assert!(attempts.iter().all(|request| request.message == welcome));
-    peers
-        .recipient
-        .ingest_delivery(&recovery_inbox_delivery(recipient, welcome))
-        .await
-        .unwrap();
+    deliver_recovery(&mut peers.recipient, recipient, welcome).await;
     assert!(
         !peers
             .recipient
@@ -156,13 +135,21 @@ async fn recovery_welcome_live_retry() {
             .unwrap()
             .unrecoverable
     );
-    assert_recovery_chat(
-        &mut peers.coordinator,
-        &peers.adapter,
-        &mut peers.recipient,
-        &peers.group,
-    )
-    .await;
+    peers.assert_chat().await;
+}
+
+async fn advance_held_challenge(
+    runtime: &mut RecoveryRuntime,
+    device_group: &GroupId,
+    message: &str,
+) {
+    let held = std::slice::from_ref(device_group);
+    let prepared = runtime.prepare_group_recovery_holding(held).unwrap();
+    assert!(prepared.is_empty(), "{message}");
+    runtime
+        .advance_group_recovery(held, &mut AccountDeviceEffects::default())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -298,20 +285,7 @@ async fn recovery_announced_key() {
         ))
         .await
         .unwrap();
-    let store = SqliteAccountStorage::open_encrypted(
-        peers._dir.path().join("bob.sqlite"),
-        &SqlCipherKey::new("live recovery cancellation key").unwrap(),
-    )
-    .unwrap();
-    let initial_challenge = store
-        .list_group_recoveries()
-        .unwrap()
-        .into_iter()
-        .find(|record| {
-            record.group_id == peers.group
-                && record.role == storage_sqlite::GroupRecoveryRole::Recipient
-        })
-        .unwrap();
+    let (store, initial_challenge) = peers.recipient_recovery();
     assert_eq!(
         initial_challenge.phase,
         storage_sqlite::GroupRecoveryPhase::Challenge
@@ -323,22 +297,12 @@ async fn recovery_announced_key() {
     // `MAX_RECIPIENT_ATTEMPTS` (32) iterations.
     let hold_until = Timestamp(peers.wall.now().0 + 120);
     for _ in 0..40 {
-        let prepared = peers
-            .recipient
-            .prepare_group_recovery_holding(std::slice::from_ref(&device_group))
-            .unwrap();
-        assert!(
-            prepared.is_empty(),
-            "held device group must defer Challenge reservation without burning attempts"
-        );
-        peers
-            .recipient
-            .advance_group_recovery(
-                std::slice::from_ref(&device_group),
-                &mut AccountDeviceEffects::default(),
-            )
-            .await
-            .unwrap();
+        advance_held_challenge(
+            &mut peers.recipient,
+            &device_group,
+            "held device group must defer Challenge reservation without burning attempts",
+        )
+        .await;
     }
     let due = peers
         .recipient
@@ -357,20 +321,7 @@ async fn recovery_announced_key() {
         waiting.pending_replacement.is_none(),
         "a link not made yet must prevent staging"
     );
-    let store = SqliteAccountStorage::open_encrypted(
-        peers._dir.path().join("bob.sqlite"),
-        &SqlCipherKey::new("live recovery cancellation key").unwrap(),
-    )
-    .unwrap();
-    let waiting = store
-        .list_group_recoveries()
-        .unwrap()
-        .into_iter()
-        .find(|record| {
-            record.group_id == peers.group
-                && record.role == storage_sqlite::GroupRecoveryRole::Recipient
-        })
-        .unwrap();
+    let (store, waiting) = peers.recipient_recovery();
     assert_eq!(waiting.phase, storage_sqlite::GroupRecoveryPhase::Challenge);
     assert_eq!(
         waiting.attempts, initial_challenge.attempts,
@@ -397,37 +348,14 @@ async fn recovery_announced_key() {
         "expired held Challenge must wait until the device-group hold ends instead of spinning: {due:?}"
     );
     for _ in 0..5 {
-        let prepared = peers
-            .recipient
-            .prepare_group_recovery_holding(std::slice::from_ref(&device_group))
-            .unwrap();
-        assert!(
-            prepared.is_empty(),
-            "expired held Challenge must stay deferred while the device group is held"
-        );
-        peers
-            .recipient
-            .advance_group_recovery(
-                std::slice::from_ref(&device_group),
-                &mut AccountDeviceEffects::default(),
-            )
-            .await
-            .unwrap();
+        advance_held_challenge(
+            &mut peers.recipient,
+            &device_group,
+            "expired held Challenge must stay deferred while the device group is held",
+        )
+        .await;
     }
-    let store = SqliteAccountStorage::open_encrypted(
-        peers._dir.path().join("bob.sqlite"),
-        &SqlCipherKey::new("live recovery cancellation key").unwrap(),
-    )
-    .unwrap();
-    let still_held = store
-        .list_group_recoveries()
-        .unwrap()
-        .into_iter()
-        .find(|record| {
-            record.group_id == peers.group
-                && record.role == storage_sqlite::GroupRecoveryRole::Recipient
-        })
-        .unwrap();
+    let (store, still_held) = peers.recipient_recovery();
     assert_eq!(
         still_held.phase,
         storage_sqlite::GroupRecoveryPhase::Challenge,
@@ -467,20 +395,7 @@ async fn recovery_announced_key() {
         ),
         "{advanced:?}"
     );
-    let store = SqliteAccountStorage::open_encrypted(
-        peers._dir.path().join("bob.sqlite"),
-        &SqlCipherKey::new("live recovery cancellation key").unwrap(),
-    )
-    .unwrap();
-    let retained = store
-        .list_group_recoveries()
-        .unwrap()
-        .into_iter()
-        .find(|record| {
-            record.group_id == peers.group
-                && record.role == storage_sqlite::GroupRecoveryRole::Recipient
-        })
-        .unwrap();
+    let (store, retained) = peers.recipient_recovery();
     assert_eq!(retained.phase, storage_sqlite::GroupRecoveryPhase::Grant);
     let retry_at = retained.retry_at;
     let artifact = retained.outbound.unwrap();
@@ -516,12 +431,7 @@ async fn recovery_announced_key() {
     );
     peers.bob_adapter.error_for_endpoints(Vec::new());
     peers.wall.set(retry_at);
-    peers.recipient.prepare_group_recovery().unwrap();
-    peers
-        .recipient
-        .advance_group_recovery(&[], &mut AccountDeviceEffects::default())
-        .await
-        .unwrap();
+    recovery_turn(&mut peers.recipient).await;
     assert_eq!(
         peers.bob_adapter.publishes().last().unwrap().message,
         artifact
@@ -534,23 +444,7 @@ async fn rejoin_lower_winning_epoch() {
     let frozen = peers.recipient.session().epoch(&peers.group).unwrap();
     assert!(frozen > EpochId(peers.before.0 + 1));
     exchange_recovery(&mut peers).await;
-    peers
-        .coordinator
-        .advance_group_recovery(&[], &mut AccountDeviceEffects::default())
-        .await
-        .unwrap();
-    let welcome = peers
-        .adapter
-        .publishes()
-        .into_iter()
-        .find(|attempt| is_recovery_welcome(&attempt.message))
-        .unwrap()
-        .message;
-    peers
-        .recipient
-        .ingest_delivery(&recovery_inbox_delivery(peers.recipient.self_id(), welcome))
-        .await
-        .unwrap();
+    peers.deliver_recovery_welcome().await;
     let installed = peers.recipient.group_record(&peers.group).unwrap();
     assert!(!installed.unrecoverable);
     assert!(installed.epoch < frozen);
@@ -558,13 +452,7 @@ async fn rejoin_lower_winning_epoch() {
         installed.epoch,
         peers.coordinator.session().epoch(&peers.group).unwrap()
     );
-    assert_recovery_chat(
-        &mut peers.coordinator,
-        &peers.adapter,
-        &mut peers.recipient,
-        &peers.group,
-    )
-    .await;
+    peers.assert_chat().await;
 }
 
 #[tokio::test]
@@ -599,12 +487,7 @@ async fn rejoin_live_grant_budget() {
         marmot_session::GroupRejoinStatus::Pending { attempts: 32 }
     );
     peers.recipient.retry_group_rejoin(&peers.group).unwrap();
-    peers.recipient.prepare_group_recovery().unwrap();
-    peers
-        .recipient
-        .advance_group_recovery(&[], &mut AccountDeviceEffects::default())
-        .await
-        .unwrap();
+    recovery_turn(&mut peers.recipient).await;
     let retried = recovery_control(
         b"cancel-alice",
         &peers.bob_adapter.publishes().last().unwrap().message,
@@ -615,23 +498,7 @@ async fn rejoin_live_grant_budget() {
         retried, original,
         "retry must retain the live signed grant and selected coordinator"
     );
-    peers
-        .coordinator
-        .advance_group_recovery(&[], &mut AccountDeviceEffects::default())
-        .await
-        .unwrap();
-    let welcome = peers
-        .adapter
-        .publishes()
-        .into_iter()
-        .find(|attempt| is_recovery_welcome(&attempt.message))
-        .unwrap()
-        .message;
-    peers
-        .recipient
-        .ingest_delivery(&recovery_inbox_delivery(peers.recipient.self_id(), welcome))
-        .await
-        .unwrap();
+    peers.deliver_recovery_welcome().await;
     assert!(
         !peers
             .recipient
@@ -648,11 +515,7 @@ async fn rejoin_withdrawn_expiry() {
     let started = peers.wall.now().0;
     exchange_recovery(&mut peers).await;
     peers.wall.set(started + 100);
-    peers
-        .coordinator
-        .advance_group_recovery(&[], &mut AccountDeviceEffects::default())
-        .await
-        .unwrap();
+    advance_recovery(&mut peers.coordinator).await;
     let path = peers._dir.path().join("alice.sqlite");
     let key = SqlCipherKey::new("live recovery cancellation key").unwrap();
     drop(peers.coordinator);
@@ -678,11 +541,7 @@ async fn rejoin_withdrawn_expiry() {
         peers.coordinator.prepare_group_recovery().unwrap(),
         vec![peers.recipient.self_id()]
     );
-    peers
-        .coordinator
-        .advance_group_recovery(&[], &mut AccountDeviceEffects::default())
-        .await
-        .unwrap();
+    advance_recovery(&mut peers.coordinator).await;
     assert!(
         peers
             .coordinator
@@ -698,34 +557,14 @@ async fn rejoin_retry_epoch_poison() {
     let mut peers = recovery_peers(0).await;
     let alice_id = peers.coordinator.self_id();
     let bob_id = peers.recipient.self_id();
-    peers.recipient.prepare_group_recovery().unwrap();
-    peers
-        .recipient
-        .advance_group_recovery(&[], &mut AccountDeviceEffects::default())
-        .await
-        .unwrap();
-    let request = peers
-        .bob_adapter
-        .publishes()
-        .last()
-        .unwrap()
-        .message
-        .clone();
+    recovery_turn(&mut peers.recipient).await;
+    let request = last_recovery_message(&peers.bob_adapter);
     let old_nonce = recovery_control(b"cancel-alice", &request)
         .await
         .message
         .request_id;
-    peers
-        .coordinator
-        .ingest_delivery(&recovery_inbox_delivery(alice_id.clone(), request))
-        .await
-        .unwrap();
-    peers.coordinator.prepare_group_recovery().unwrap();
-    peers
-        .coordinator
-        .advance_group_recovery(&[], &mut AccountDeviceEffects::default())
-        .await
-        .unwrap();
+    deliver_recovery(&mut peers.coordinator, alice_id.clone(), request).await;
+    recovery_turn(&mut peers.coordinator).await;
     let mut poisoned = recovery_control(
         b"cancel-bob",
         &peers.adapter.publishes().last().unwrap().message,
@@ -742,32 +581,15 @@ async fn rejoin_retry_epoch_poison() {
         .seal_group_recovery(&poisoned, &bob_id)
         .await
         .unwrap();
-    let accepted = peers
-        .recipient
-        .ingest_delivery(&recovery_inbox_delivery(bob_id.clone(), wrapped))
-        .await
-        .unwrap();
-    assert!(matches!(
-        accepted.outcome,
-        cgka_traits::IngestOutcome::GroupRecovery { .. }
-    ));
-    assert!(!accepted.left_object_unpersisted);
+    let accepted = deliver_recovery(&mut peers.recipient, bob_id.clone(), wrapped).await;
+    assert_recovery_accepted(accepted);
 
     // Retry while the poisoned grant is live. Preserve its authorization, but
     // do not carry the unverifiable epoch into the next nonce after expiry.
-    peers.recipient.prepare_group_recovery().unwrap();
-    peers
-        .recipient
-        .advance_group_recovery(&[], &mut AccountDeviceEffects::default())
-        .await
-        .unwrap();
+    recovery_turn(&mut peers.recipient).await;
     peers.recipient.retry_group_rejoin(&peers.group).unwrap();
-    let honest = peers.adapter.publishes().last().unwrap().message.clone();
-    let accepted = peers
-        .recipient
-        .ingest_delivery(&recovery_inbox_delivery(bob_id.clone(), honest))
-        .await
-        .unwrap();
+    let honest = last_recovery_message(&peers.adapter);
+    let accepted = deliver_recovery(&mut peers.recipient, bob_id.clone(), honest).await;
     assert!(
         matches!(
             accepted.outcome,
@@ -778,23 +600,13 @@ async fn rejoin_retry_epoch_poison() {
     peers.wall.set(peers.wall.now().0 + 601);
     peers.coordinator.prepare_group_recovery().unwrap();
     exchange_recovery(&mut peers).await;
-    let grant = peers
-        .bob_adapter
-        .publishes()
-        .last()
-        .unwrap()
-        .message
-        .clone();
+    let grant = last_recovery_message(&peers.bob_adapter);
     let authenticated = recovery_control(b"cancel-alice", &grant).await.message;
     assert_ne!(authenticated.request_id, old_nonce);
     assert!(
         matches!(authenticated.body, cgka_traits::GroupRecoveryBody::Grant { source, .. } if source.epoch == peers.before)
     );
-    peers
-        .coordinator
-        .advance_group_recovery(&[], &mut AccountDeviceEffects::default())
-        .await
-        .unwrap();
+    advance_recovery(&mut peers.coordinator).await;
     assert!(
         peers.coordinator.group_record(&peers.group).unwrap().epoch > peers.before,
         "the fresh grant must authorize real replacement Commit progress"
@@ -824,17 +636,8 @@ async fn rejoin_remote_epoch_budget() {
             .seal_group_recovery(&challenge, &bob_id)
             .await
             .unwrap();
-        peers
-            .recipient
-            .ingest_delivery(&recovery_inbox_delivery(bob_id.clone(), wrapped))
-            .await
-            .unwrap();
-        peers.recipient.prepare_group_recovery().unwrap();
-        peers
-            .recipient
-            .advance_group_recovery(&[], &mut AccountDeviceEffects::default())
-            .await
-            .unwrap();
+        deliver_recovery(&mut peers.recipient, bob_id.clone(), wrapped).await;
+        recovery_turn(&mut peers.recipient).await;
         if turn == 16 {
             drop(peers.recipient);
             peers.recipient = eligibility_runtime(
@@ -849,39 +652,17 @@ async fn rejoin_remote_epoch_budget() {
             for _ in 0..2 {
                 peers.wall.set(peers.wall.now().0 + 601);
                 let selected = peers.recipient.prepare_group_recovery().unwrap();
-                peers
-                    .recipient
-                    .advance_group_recovery(&[], &mut AccountDeviceEffects::default())
-                    .await
-                    .unwrap();
+                advance_recovery(&mut peers.recipient).await;
                 if selected == vec![alice_id.clone()] {
-                    let carrier = peers
-                        .bob_adapter
-                        .publishes()
-                        .last()
-                        .unwrap()
-                        .message
-                        .clone();
+                    let carrier = last_recovery_message(&peers.bob_adapter);
                     let request = recovery_control(b"cancel-alice", &carrier).await.message;
                     challenge.request_id = request.request_id;
                     challenge.expires_at = request.expires_at;
-                    peers
-                        .coordinator
-                        .ingest_delivery(&recovery_inbox_delivery(alice_id.clone(), carrier))
-                        .await
-                        .unwrap();
-                    peers.coordinator.prepare_group_recovery().unwrap();
-                    peers
-                        .coordinator
-                        .advance_group_recovery(&[], &mut AccountDeviceEffects::default())
-                        .await
-                        .unwrap();
-                    let honest = peers.adapter.publishes().last().unwrap().message.clone();
-                    let accepted = peers
-                        .recipient
-                        .ingest_delivery(&recovery_inbox_delivery(bob_id.clone(), honest))
-                        .await
-                        .unwrap();
+                    deliver_recovery(&mut peers.coordinator, alice_id.clone(), carrier).await;
+                    recovery_turn(&mut peers.coordinator).await;
+                    let honest = last_recovery_message(&peers.adapter);
+                    let accepted =
+                        deliver_recovery(&mut peers.recipient, bob_id.clone(), honest).await;
                     assert!(
                         matches!(
                             accepted.outcome,
@@ -927,11 +708,7 @@ async fn rejoin_commit_cooldown() {
     let metadata = peers.recipient.key_package_metadata(&key_package).unwrap();
     let device_key_hash = Sha256::digest(&metadata.leaf_signature_key).into();
     peers.wall.set(peers.wall.now().0 + 590);
-    peers
-        .coordinator
-        .advance_group_recovery(&[], &mut AccountDeviceEffects::default())
-        .await
-        .unwrap();
+    advance_recovery(&mut peers.coordinator).await;
     let now = peers.wall.now().0;
     // A hostile but authenticated account can immediately claim its freshly
     // installed signer is unusable; native recovery must not mint another Commit.
@@ -946,11 +723,7 @@ async fn rejoin_commit_cooldown() {
         .seal_group_recovery(&request, &alice_id)
         .await
         .unwrap();
-    let result = peers
-        .coordinator
-        .ingest_delivery(&recovery_inbox_delivery(alice_id.clone(), wrapped))
-        .await
-        .unwrap();
+    let result = deliver_recovery(&mut peers.coordinator, alice_id.clone(), wrapped).await;
     assert!(
         matches!(
             result.outcome,
@@ -975,11 +748,7 @@ async fn rejoin_commit_cooldown() {
         .seal_group_recovery(&request, &alice_id)
         .await
         .unwrap();
-    let retained = peers
-        .coordinator
-        .ingest_delivery(&recovery_inbox_delivery(alice_id.clone(), wrapped))
-        .await
-        .unwrap();
+    let retained = deliver_recovery(&mut peers.coordinator, alice_id.clone(), wrapped).await;
     assert!(
         matches!(
             retained.outcome,
@@ -997,16 +766,8 @@ async fn rejoin_commit_cooldown() {
         .seal_group_recovery(&request, &alice_id)
         .await
         .unwrap();
-    let result = peers
-        .coordinator
-        .ingest_delivery(&recovery_inbox_delivery(alice_id, wrapped))
-        .await
-        .unwrap();
-    assert!(matches!(
-        result.outcome,
-        cgka_traits::IngestOutcome::GroupRecovery { .. }
-    ));
-    assert!(!result.left_object_unpersisted);
+    let result = deliver_recovery(&mut peers.coordinator, alice_id, wrapped).await;
+    assert_recovery_accepted(result);
 }
 
 #[tokio::test]
@@ -1103,9 +864,7 @@ async fn rejoin_two_admin_accounts() {
         Arc::new(TestRandom::new(0)),
     );
     let selected = bob.prepare_group_recovery().unwrap().remove(0);
-    bob.advance_group_recovery(&[], &mut AccountDeviceEffects::default())
-        .await
-        .unwrap();
+    advance_recovery(&mut bob).await;
     let request = recovery_control(
         if selected == alice_id {
             b"two-alice"
@@ -1125,41 +884,21 @@ async fn rejoin_two_admin_accounts() {
             .ingest_delivery(&recovery_inbox_delivery(admin.self_id(), carrier))
             .await
             .unwrap();
-        admin.prepare_group_recovery().unwrap();
-        admin
-            .advance_group_recovery(&[], &mut AccountDeviceEffects::default())
-            .await
-            .unwrap();
+        recovery_turn(admin).await;
     }
     let (chosen, other) = if selected == alice_id {
         (&alice_adapter, &carol_adapter)
     } else {
         (&carol_adapter, &alice_adapter)
     };
-    let rejected = bob
-        .ingest_delivery(&recovery_inbox_delivery(
-            bob_id.clone(),
-            other.publishes().last().unwrap().message.clone(),
-        ))
-        .await
-        .unwrap();
+    let rejected = deliver_recovery(&mut bob, bob_id.clone(), last_recovery_message(other)).await;
     assert!(matches!(
         rejected.outcome,
         cgka_traits::IngestOutcome::GroupRecovery { .. }
     ));
     assert!(rejected.left_object_unpersisted);
-    let accepted = bob
-        .ingest_delivery(&recovery_inbox_delivery(
-            bob_id,
-            chosen.publishes().last().unwrap().message.clone(),
-        ))
-        .await
-        .unwrap();
-    assert!(matches!(
-        accepted.outcome,
-        cgka_traits::IngestOutcome::GroupRecovery { .. }
-    ));
-    assert!(!accepted.left_object_unpersisted);
+    let accepted = deliver_recovery(&mut bob, bob_id, last_recovery_message(chosen)).await;
+    assert_recovery_accepted(accepted);
     let mut tried = std::collections::HashSet::from([selected]);
     for turn in 1..32 {
         wall.set(now + turn * 601);
@@ -1244,24 +983,10 @@ async fn rejoin_removed_budget() {
         peers.wall.set(started + turn * 601);
         let selected = peers.recipient.prepare_group_recovery().unwrap();
         assert_eq!(selected.len(), 1);
-        peers
-            .recipient
-            .advance_group_recovery(&[], &mut AccountDeviceEffects::default())
-            .await
-            .unwrap();
+        advance_recovery(&mut peers.recipient).await;
         if selected[0] == alice_id {
-            let request = peers
-                .bob_adapter
-                .publishes()
-                .last()
-                .unwrap()
-                .message
-                .clone();
-            let refused = peers
-                .coordinator
-                .ingest_delivery(&recovery_inbox_delivery(alice_id.clone(), request))
-                .await
-                .unwrap();
+            let request = last_recovery_message(&peers.bob_adapter);
+            let refused = deliver_recovery(&mut peers.coordinator, alice_id.clone(), request).await;
             assert!(matches!(
                 refused.outcome,
                 cgka_traits::IngestOutcome::GroupRecovery { .. }
@@ -1297,45 +1022,17 @@ async fn rejoin_phase_budget() {
     let now = peers.wall.now().0;
     let alice_id = peers.coordinator.self_id();
     let bob_id = peers.recipient.self_id();
-    peers.recipient.prepare_group_recovery().unwrap();
-    peers
-        .recipient
-        .advance_group_recovery(&[], &mut AccountDeviceEffects::default())
-        .await
-        .unwrap();
-    let request = peers
-        .bob_adapter
-        .publishes()
-        .last()
-        .unwrap()
-        .message
-        .clone();
-    peers
-        .coordinator
-        .ingest_delivery(&recovery_inbox_delivery(alice_id, request))
-        .await
-        .unwrap();
-    peers.coordinator.prepare_group_recovery().unwrap();
-    peers
-        .coordinator
-        .advance_group_recovery(&[], &mut AccountDeviceEffects::default())
-        .await
-        .unwrap();
-    let challenge = peers.adapter.publishes().last().unwrap().message.clone();
-    peers
-        .recipient
-        .ingest_delivery(&recovery_inbox_delivery(bob_id.clone(), challenge.clone()))
-        .await
-        .unwrap();
+    recovery_turn(&mut peers.recipient).await;
+    let request = last_recovery_message(&peers.bob_adapter);
+    deliver_recovery(&mut peers.coordinator, alice_id, request).await;
+    recovery_turn(&mut peers.coordinator).await;
+    let challenge = last_recovery_message(&peers.adapter);
+    deliver_recovery(&mut peers.recipient, bob_id.clone(), challenge.clone()).await;
     // This fixture's first authenticated Challenge is genuinely one epoch
     // newer; it may rearm once, unlike its expired duplicate deliveries.
     for turn in 1..=32 {
         peers.wall.set(now + turn * 601);
-        peers
-            .recipient
-            .ingest_delivery(&recovery_inbox_delivery(bob_id.clone(), challenge.clone()))
-            .await
-            .unwrap();
+        deliver_recovery(&mut peers.recipient, bob_id.clone(), challenge.clone()).await;
         // Reserve without continuation: source replay must not replenish reservations.
         peers.recipient.prepare_group_recovery().unwrap();
     }
@@ -1348,7 +1045,6 @@ async fn rejoin_phase_budget() {
 
 #[tokio::test]
 async fn rejoin_deferred_coordinator() {
-    use cgka_traits::app_components::NOSTR_ROUTING_COMPONENT_ID;
     use cgka_traits::error::EngineError;
 
     let mut peers = recovery_peers(0).await;
@@ -1365,21 +1061,13 @@ async fn rejoin_deferred_coordinator() {
     peers.wall.set(expires_at - 1);
     drop(peers.coordinator);
 
-    let mut components = default_group_components();
-    components.insert(NOSTR_ROUTING_COMPONENT_ID);
     let session = AccountDeviceSession::open(
-        SessionConfig::new(
+        nostr_device_config(
             path,
-            key,
-            pad32(b"cancel-alice"),
-            Box::new(transport_nostr_peeler::NostrMlsPeeler::default()),
+            &key,
+            b"cancel-alice",
             Arc::new(nostr_sealer(b"cancel-alice")),
         )
-        .account_identity_proof_signer(Arc::new(NostrAccountIdentityProofSigner {
-            keys: deterministic_nostr_keys(b"cancel-alice"),
-        }))
-        .protocol_profile(ProtocolProfile::Current)
-        .supported_app_components(components)
         .defer_group_hydration(),
     )
     .unwrap();
@@ -1399,39 +1087,14 @@ async fn rejoin_deferred_coordinator() {
         peers.coordinator.prepare_group_recovery().unwrap(),
         vec![bob_id.clone()]
     );
-    peers
-        .coordinator
-        .advance_group_recovery(&[], &mut AccountDeviceEffects::default())
-        .await
-        .unwrap();
+    advance_recovery(&mut peers.coordinator).await;
 
-    let challenged = peers
-        .recipient
-        .ingest_delivery(&recovery_inbox_delivery(bob_id, challenge))
-        .await
-        .unwrap();
-    assert!(matches!(
-        challenged.outcome,
-        cgka_traits::IngestOutcome::GroupRecovery { .. }
-    ));
-    assert!(!challenged.left_object_unpersisted);
-    peers.recipient.prepare_group_recovery().unwrap();
-    peers
-        .recipient
-        .advance_group_recovery(&[], &mut AccountDeviceEffects::default())
-        .await
-        .unwrap();
-    let grant = peers.bob_adapter.publishes().pop().unwrap().message;
-    let accepted = peers
-        .coordinator
-        .ingest_delivery(&recovery_inbox_delivery(alice_id, grant))
-        .await
-        .unwrap();
-    assert!(matches!(
-        accepted.outcome,
-        cgka_traits::IngestOutcome::GroupRecovery { .. }
-    ));
-    assert!(!accepted.left_object_unpersisted);
+    let challenged = deliver_recovery(&mut peers.recipient, bob_id, challenge).await;
+    assert_recovery_accepted(challenged);
+    recovery_turn(&mut peers.recipient).await;
+    let grant = last_recovery_message(&peers.bob_adapter);
+    let accepted = deliver_recovery(&mut peers.coordinator, alice_id, grant).await;
+    assert_recovery_accepted(accepted);
 }
 
 /// mdk#3265: the run renews a recipient request once it expires, so a request
@@ -1471,8 +1134,8 @@ async fn rejoin_expiry_is_due_before_a_later_retry() {
     // The run at that time renews the request.
     let mut recipient = recipient;
     recipient.prepare_group_recovery().unwrap();
-    let storage = SqliteAccountStorage::open_encrypted(peers._dir.path().join("bob.sqlite"), &key)
-        .unwrap();
+    let storage =
+        SqliteAccountStorage::open_encrypted(peers._dir.path().join("bob.sqlite"), &key).unwrap();
     let renewed = storage.list_group_recoveries().unwrap().remove(0);
     assert!(renewed.expires_at > expires_at + 1, "{renewed:?}");
 }
@@ -1562,8 +1225,7 @@ async fn recovery_batch_skips_expired_and_unroutable_records_without_poisoning_s
 
     let key = SqlCipherKey::new("live recovery cancellation key").unwrap();
 
-    // Case A: an expired sibling Grant in the same prepared batch must not abort Bob's recovery.
-    {
+    for expired in [true, false] {
         let mut peers = recovery_peers(0).await;
         exchange_recovery(&mut peers).await;
         let path = peers._dir.path().join("alice.sqlite");
@@ -1578,77 +1240,42 @@ async fn recovery_batch_skips_expired_and_unroutable_records_without_poisoning_s
         bob_row.retry_at = now;
         storage.put_group_recovery(&bob_row).unwrap();
 
-        let mut expired_sibling = bob_row.clone();
-        expired_sibling.request_id = [0x91; 32];
-        expired_sibling.leaf_index = bob_row.leaf_index.saturating_add(10);
-        expired_sibling.expires_at = now + 5;
-        expired_sibling.message.request_id = expired_sibling.request_id;
-        expired_sibling.message.expires_at = expired_sibling.expires_at;
-        expired_sibling.retry_at = now;
-        expired_sibling.phase = GroupRecoveryPhase::Grant;
-        expired_sibling.outbound = None;
-        storage.put_group_recovery(&expired_sibling).unwrap();
+        let mut sibling = bob_row;
+        sibling.phase = GroupRecoveryPhase::Grant;
+        if expired {
+            // Case A: an expired sibling Grant in the same prepared batch must not abort Bob's recovery.
+            sibling.request_id = [0x91; 32];
+            sibling.leaf_index = sibling.leaf_index.saturating_add(10);
+            sibling.expires_at = now + 5;
+            sibling.message.expires_at = sibling.expires_at;
+            sibling.outbound = None;
+        } else {
+            // Case B: a sibling Grant with an unroutable outbound carrier must not error out Bob's recovery.
+            sibling.request_id = [0x92; 32];
+            sibling.leaf_index = sibling.leaf_index.saturating_add(11);
+            let outbound = sibling
+                .outbound
+                .as_mut()
+                .expect("retained challenge outbound");
+            outbound.id = MessageId::new(vec![0x92; 32]);
+            outbound.envelope = TransportEnvelope::Welcome {
+                recipient: MemberId::new(vec![0xEE; 32]),
+            };
+        }
+        sibling.message.request_id = sibling.request_id;
+        storage.put_group_recovery(&sibling).unwrap();
         drop(storage);
 
         peers.coordinator.prepare_group_recovery().unwrap();
-        // Advance past the sibling's expiry before staging the batch.
-        peers.wall.set(now + 6);
-        let mut effects = AccountDeviceEffects::default();
-        peers
-            .coordinator
-            .advance_group_recovery(&[], &mut effects)
-            .await
-            .unwrap();
+        if expired {
+            // Advance past the sibling's expiry before staging the batch.
+            peers.wall.set(now + 6);
+        }
+        let effects = advance_recovery(&mut peers.coordinator).await;
         assert_eq!(
             effects.fanout.len(),
             1,
-            "expired sibling in batch must be skipped rather than poisoning Bob's recovery"
-        );
-        assert!(peers.coordinator.session().epoch(&peers.group).unwrap() > peers.before);
-    }
-
-    // Case B: a sibling Grant with an unroutable outbound carrier must not error out Bob's recovery.
-    {
-        let mut peers = recovery_peers(0).await;
-        exchange_recovery(&mut peers).await;
-        let path = peers._dir.path().join("alice.sqlite");
-        let now = peers.wall.now().0;
-        let storage = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
-        let mut bob_row = storage
-            .list_group_recoveries()
-            .unwrap()
-            .into_iter()
-            .find(|r| r.role == GroupRecoveryRole::Coordinator)
-            .expect("coordinator grant row");
-        bob_row.retry_at = now;
-        storage.put_group_recovery(&bob_row).unwrap();
-
-        let mut unroutable = bob_row.clone();
-        unroutable.request_id = [0x92; 32];
-        unroutable.message.request_id = unroutable.request_id;
-        unroutable.leaf_index = bob_row.leaf_index.saturating_add(11);
-        unroutable.retry_at = now;
-        unroutable.phase = GroupRecoveryPhase::Grant;
-        let mut unroutable_outbound = bob_row.outbound.clone().expect("retained challenge outbound");
-        unroutable_outbound.id = cgka_traits::MessageId::new(vec![0x92; 32]);
-        unroutable_outbound.envelope = TransportEnvelope::Welcome {
-            recipient: MemberId::new(vec![0xEE; 32]),
-        };
-        unroutable.outbound = Some(unroutable_outbound);
-        storage.put_group_recovery(&unroutable).unwrap();
-        drop(storage);
-
-        peers.coordinator.prepare_group_recovery().unwrap();
-        let mut effects = AccountDeviceEffects::default();
-        peers
-            .coordinator
-            .advance_group_recovery(&[], &mut effects)
-            .await
-            .unwrap();
-        assert_eq!(
-            effects.fanout.len(),
-            1,
-            "unroutable sibling in batch must be skipped rather than failing Bob's recovery"
+            "sibling must not prevent Bob's recovery (expired={expired})"
         );
         assert!(peers.coordinator.session().epoch(&peers.group).unwrap() > peers.before);
     }
@@ -1698,12 +1325,7 @@ async fn recovery_staging_refusal_does_not_arm_commit_cooldown() {
         .await
         .unwrap();
 
-    let mut effects = AccountDeviceEffects::default();
-    peers
-        .coordinator
-        .advance_group_recovery(&[], &mut effects)
-        .await
-        .unwrap();
+    let effects = advance_recovery(&mut peers.coordinator).await;
     assert!(effects.fanout.is_empty());
 
     let storage = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
@@ -1727,10 +1349,7 @@ async fn recovery_staging_refusal_does_not_arm_commit_cooldown() {
     );
     peers.wall.set(now + 10);
     peers.coordinator.resume_outbound_fanouts().await.unwrap();
-    peers
-        .recipient
-        .retry_group_rejoin(&peers.group)
-        .unwrap();
+    peers.recipient.retry_group_rejoin(&peers.group).unwrap();
     let challenge = issue_recovery_challenge(&mut peers).await;
     let alice_id = peers.coordinator.self_id();
     let storage = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
@@ -1753,26 +1372,7 @@ async fn receive_recovery_request_prunes_expired_coordinator_jobs_before_capacit
     };
 
     let mut peers = recovery_peers(0).await;
-    let alice_id = peers.coordinator.self_id();
-    let bob_id = peers.recipient.self_id();
-    let mut selected = peers.recipient.prepare_group_recovery().unwrap();
-    if selected == vec![bob_id] {
-        peers
-            .recipient
-            .advance_group_recovery(&[], &mut AccountDeviceEffects::default())
-            .await
-            .unwrap();
-        peers.wall.set(peers.wall.now().0 + 601);
-        peers.coordinator.prepare_group_recovery().unwrap();
-        selected = peers.recipient.prepare_group_recovery().unwrap();
-    }
-    assert_eq!(selected, vec![alice_id.clone()]);
-    peers
-        .recipient
-        .advance_group_recovery(&[], &mut AccountDeviceEffects::default())
-        .await
-        .unwrap();
-    let request = peers.bob_adapter.publishes().pop().unwrap().message;
+    let (alice_id, request) = issue_recovery_request(&mut peers).await;
 
     // Fill coordinator per-group capacity with expired coordinator jobs before ingesting Request.
     let key = SqlCipherKey::new("live recovery cancellation key").unwrap();
@@ -1814,11 +1414,7 @@ async fn receive_recovery_request_prunes_expired_coordinator_jobs_before_capacit
     }
     drop(storage);
 
-    let received = peers
-        .coordinator
-        .ingest_delivery(&recovery_inbox_delivery(alice_id, request))
-        .await
-        .unwrap();
+    let received = deliver_recovery(&mut peers.coordinator, alice_id, request).await;
     assert!(!received.left_object_unpersisted);
 
     let storage = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();

@@ -29,10 +29,7 @@ async fn a_commit_no_relay_received_rolls_back_once_another_relay_answers() {
     let (fixture, alice) = FloorFixture::new("abandon", &[&refusing, &dead]).await;
     let adapter = RecordingAdapter::default();
     adapter.script_failures(refusing.clone(), vec![blocked(&refusing)]);
-    adapter.fail_endpoints_as(
-        vec![dead.clone()],
-        TransportEndpointFailureKind::RetryableUnavailable,
-    );
+    adapter.unavailable(vec![dead.clone()]);
     adapter.answer_read_backs(refusing.clone(), TransportReadBack::NotFound);
     let mut runtime = fixture.runtime(alice, &adapter);
     let audit_path = fixture.alice_path.with_extension("audit.jsonl");
@@ -56,11 +53,7 @@ async fn a_commit_no_relay_received_rolls_back_once_another_relay_answers() {
     fixture.wall.set(start + READ_BACK_BOUND_SECS);
     let effects = runtime.resume_outbound_fanouts().await.unwrap();
 
-    assert!(
-        matches!(effects.pending.as_slice(), [PendingResolution::RolledBack { .. }]),
-        "{:?}",
-        effects.pending
-    );
+    assert_one_rollback(&effects.pending);
     assert_eq!(
         adapter.read_backs(),
         vec![(commit.clone(), vec![refusing.clone(), dead.clone()])]
@@ -96,10 +89,7 @@ async fn an_offline_device_never_gives_up_an_unsent_commit() {
     let second = TransportEndpoint("wss://abandon-offline-2.example".into());
     let (fixture, alice) = FloorFixture::new("abandon-offline", &[&first, &second]).await;
     let adapter = RecordingAdapter::default();
-    adapter.fail_endpoints_as(
-        vec![first.clone(), second.clone()],
-        TransportEndpointFailureKind::RetryableUnavailable,
-    );
+    adapter.unavailable(vec![first.clone(), second.clone()]);
     let mut runtime = fixture.runtime(alice, &adapter);
     let start = fixture.wall.now().0;
     runtime.send(fixture.rename()).await.unwrap();
@@ -131,10 +121,7 @@ async fn an_interrupted_online_read_waits_out_its_hour() {
     let second = TransportEndpoint("wss://abandon-interrupted-2.example".into());
     let (fixture, alice) = FloorFixture::new("abandon-interrupted", &[&first, &second]).await;
     let adapter = RecordingAdapter::default();
-    adapter.fail_endpoints_as(
-        vec![first.clone(), second.clone()],
-        TransportEndpointFailureKind::RetryableUnavailable,
-    );
+    adapter.unavailable(vec![first.clone(), second.clone()]);
     let mut runtime = fixture.runtime(alice, &adapter);
     let start = fixture.wall.now().0;
     runtime.send(fixture.rename()).await.unwrap();
@@ -166,11 +153,7 @@ async fn an_interrupted_online_read_waits_out_its_hour() {
     fixture.wall.set(start + READ_BACK_BOUND_SECS + HOUR);
     let effects = restarted.resume_outbound_fanouts().await.unwrap();
     assert_eq!(adapter.read_backs().len(), 2);
-    assert!(
-        matches!(effects.pending.as_slice(), [PendingResolution::RolledBack { .. }]),
-        "{:?}",
-        effects.pending
-    );
+    assert_one_rollback(&effects.pending);
 }
 
 /// A queued change whose commit reached no relay is given up after a restart
@@ -185,22 +168,11 @@ async fn a_queued_change_given_up_after_a_restart_is_retired() {
     let adapter = RecordingAdapter::default();
     // The refusing relay takes the queued message and refuses the change.
     adapter.script_commit_failures(refusing.clone(), vec![blocked(&refusing)]);
-    adapter.fail_endpoints_as(
-        vec![dead.clone()],
-        TransportEndpointFailureKind::RetryableUnavailable,
-    );
+    adapter.unavailable(vec![dead.clone()]);
     adapter.answer_read_backs(refusing.clone(), TransportReadBack::NotFound);
     let mut runtime = fixture.runtime(alice, &adapter);
     let start = fixture.wall.now().0;
-    let sender = hex::encode(runtime.session().self_id().as_slice());
-    runtime
-        .queue_app_message_with_audit_context(
-            fixture.group_id.clone(),
-            app_payload_for(&sender, b"queued first"),
-            None,
-            Default::default())
-        .await
-        .unwrap();
+    queue_message(&mut runtime, &fixture, b"queued first").await;
     // A change sent behind a queued send waits in the queue too (mdk#2842).
     let queued = runtime.send(fixture.rename()).await.unwrap();
     let [intent] = queued.queued.as_slice() else {
@@ -216,7 +188,6 @@ async fn a_queued_change_given_up_after_a_restart_is_retired() {
         "the drained change was sent"
     );
     let staged = runtime
-        .session()
         .outbound_fanouts()
         .unwrap()
         .into_iter()
@@ -237,11 +208,7 @@ async fn a_queued_change_given_up_after_a_restart_is_retired() {
     fixture.wall.set(start + READ_BACK_BOUND_SECS);
     let effects = restarted.resume_outbound_fanouts().await.unwrap();
 
-    assert!(
-        matches!(effects.pending.as_slice(), [PendingResolution::RolledBack { .. }]),
-        "{:?}",
-        effects.pending
-    );
+    assert_one_rollback(&effects.pending);
     assert!(
         effects.events.iter().any(|event| matches!(
             event,
@@ -307,10 +274,7 @@ async fn a_refusal_since_the_bound_shows_the_device_online() {
         refusing.clone(),
         vec![unreachable(&refusing), blocked(&refusing)],
     );
-    adapter.fail_endpoints_as(
-        vec![dead.clone()],
-        TransportEndpointFailureKind::RetryableUnavailable,
-    );
+    adapter.unavailable(vec![dead.clone()]);
     let mut runtime = fixture.runtime(alice, &adapter);
     let start = fixture.wall.now().0;
     runtime.send(fixture.rename()).await.unwrap();
@@ -318,11 +282,7 @@ async fn a_refusal_since_the_bound_shows_the_device_online() {
     fixture.wall.set(start + READ_BACK_BOUND_SECS);
     let effects = runtime.resume_outbound_fanouts().await.unwrap();
 
-    assert!(
-        matches!(effects.pending.as_slice(), [PendingResolution::RolledBack { .. }]),
-        "{:?}",
-        effects.pending
-    );
+    assert_one_rollback(&effects.pending);
     assert!(adapter.read_backs().is_empty(), "{:?}", adapter.read_backs());
     assert!(!epoch_is_pending(&runtime, &fixture));
 }
@@ -336,10 +296,7 @@ async fn a_read_that_returns_the_unsent_commit_confirms_it() {
     let (fixture, alice) = FloorFixture::new("abandon-mirrored", &[&mirrored, &dead]).await;
     let adapter = RecordingAdapter::default();
     adapter.script_failures(mirrored.clone(), vec![blocked(&mirrored)]);
-    adapter.fail_endpoints_as(
-        vec![dead.clone()],
-        TransportEndpointFailureKind::RetryableUnavailable,
-    );
+    adapter.unavailable(vec![dead.clone()]);
     adapter.answer_read_backs(mirrored.clone(), TransportReadBack::Found);
     let mut runtime = fixture.runtime(alice, &adapter);
     let start = fixture.wall.now().0;
@@ -348,11 +305,7 @@ async fn a_read_that_returns_the_unsent_commit_confirms_it() {
     fixture.wall.set(start + READ_BACK_BOUND_SECS);
     let effects = runtime.resume_outbound_fanouts().await.unwrap();
 
-    assert!(
-        matches!(effects.pending.as_slice(), [PendingResolution::Confirmed { .. }]),
-        "{:?}",
-        effects.pending
-    );
+    assert_one_confirmation(&effects.pending);
     let (fanout, index) = stored_fanout(&runtime, &mirrored);
     assert_eq!(fanout.mls_state(), FanoutMlsState::Confirmed);
     assert_eq!(
@@ -377,24 +330,12 @@ async fn a_relay_that_answered_rate_limited_keeps_an_unreached_commit_pending() 
     let limited = TransportEndpoint("wss://abandon-rate-limited.example".into());
     let dead = TransportEndpoint("wss://abandon-rate-limited-dead.example".into());
     let (fixture, alice) = FloorFixture::new("abandon-rate-limited", &[&limited, &dead]).await;
-    let invalid = |endpoint: &TransportEndpoint| TransportEndpointFailure {
-        endpoint: endpoint.clone(),
-        reason: "scripted".into(),
-        kind: TransportEndpointFailureKind::TerminalRejected,
-        rejection_category: Some(TransportEndpointRejectionCategory::Invalid),
-        size_class: None,
-        required_pow_difficulty: None,
-        pre_send: false,
-    };
     let adapter = RecordingAdapter::default();
     // The limited relay refuses every later attempt as `invalid:`.
     let mut answers = vec![rate_limited(&limited)];
-    answers.extend(std::iter::repeat_with(|| invalid(&limited)).take(16));
+    answers.extend(std::iter::repeat_with(|| invalid_relay_answer(&limited)).take(16));
     adapter.script_failures(limited.clone(), answers);
-    adapter.fail_endpoints_as(
-        vec![dead.clone()],
-        TransportEndpointFailureKind::RetryableUnavailable,
-    );
+    adapter.unavailable(vec![dead.clone()]);
     adapter.answer_read_backs(limited.clone(), TransportReadBack::NotFound);
     adapter.answer_read_backs(dead.clone(), TransportReadBack::NotFound);
     let mut runtime = fixture.runtime(alice, &adapter);

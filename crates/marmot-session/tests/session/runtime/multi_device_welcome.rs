@@ -341,13 +341,15 @@ async fn rumors_for(
     key_packages
         .iter()
         .map(|key_package| {
-            let [(_, welcome_bytes, welcome)] = named
-                .iter()
-                .filter(|(names, _, _)| names == &publication_id(key_package))
-                .collect::<Vec<_>>()[..]
-            else {
+            let id = publication_id(key_package);
+            let mut matching = named.iter().filter(|(names, _, _)| names == &id);
+            let Some((_, welcome_bytes, welcome)) = matching.next() else {
                 panic!("exactly one rumor names each KeyPackage");
             };
+            assert!(
+                matching.next().is_none(),
+                "exactly one rumor names each KeyPackage"
+            );
             let msg = MlsMessageIn::tls_deserialize_exact(welcome_bytes.as_slice()).unwrap();
             let MlsMessageBodyIn::Welcome(parsed) = msg.extract() else {
                 panic!("expected Welcome");
@@ -678,6 +680,53 @@ async fn each_device_joins_only_through_its_own_rumor_in_either_order() {
     }
 }
 
+async fn join_phone(bob: &mut AccountDeviceSession, phone: &mut Device, name: &str) -> GroupId {
+    let (group_id, welcomes) = create_group(bob, &[&phone.key_package], name).await;
+    let [to_phone] = &rumors_for(&welcomes, b"alice", &[&phone.key_package]).await[..] else {
+        unreachable!()
+    };
+    assert_eq!(
+        phone.ingest(to_phone).await.outcome,
+        cgka_traits::IngestOutcome::Processed
+    );
+    group_id
+}
+
+async fn remove_phone(bob: &mut AccountDeviceSession, phone: &mut Device, group_id: &GroupId) {
+    evolve(
+        bob,
+        SendIntent::RemoveMembers {
+            group_id: group_id.clone(),
+            members: vec![phone.runtime.session().self_id()],
+        },
+    )
+    .await;
+    phone.publish().await;
+}
+
+async fn reinvite_devices(
+    bob: &mut AccountDeviceSession,
+    phone: &Device,
+    laptop: &Device,
+    group_id: &GroupId,
+) -> Vec<TransportMessage> {
+    let welcomes = evolve(
+        bob,
+        SendIntent::Invite {
+            group_id: group_id.clone(),
+            key_packages: vec![phone.key_package.clone(), laptop.key_package.clone()],
+            initial_admins: Vec::new(),
+        },
+    )
+    .await;
+    rumors_for(
+        &welcomes,
+        b"alice",
+        &[&phone.key_package, &laptop.key_package],
+    )
+    .await
+}
+
 #[tokio::test]
 async fn a_sibling_added_later_leaves_the_member_device_as_it_was() {
     let Account {
@@ -687,14 +736,7 @@ async fn a_sibling_added_later_leaves_the_member_device_as_it_was() {
         mut laptop,
         ..
     } = alice_with_two_devices("multi-device later sibling").await;
-    let (group_id, welcomes) = create_group(&mut bob, &[&phone.key_package], "phone first").await;
-    let [to_phone] = &rumors_for(&welcomes, b"alice", &[&phone.key_package]).await[..] else {
-        unreachable!()
-    };
-    assert_eq!(
-        phone.ingest(to_phone).await.outcome,
-        cgka_traits::IngestOutcome::Processed
-    );
+    let group_id = join_phone(&mut bob, &mut phone, "phone first").await;
     let phone_epoch = phone.runtime.session().epoch(&group_id).unwrap();
     let phone_before = phone.lifecycle();
 
@@ -773,43 +815,15 @@ async fn a_siblings_rumor_never_becomes_a_rejoin_offer() {
         mut laptop,
         ..
     } = alice_with_two_devices("multi-device rejoin").await;
-    let (group_id, welcomes) = create_group(&mut bob, &[&phone.key_package], "rejoin").await;
-    let [to_phone] = &rumors_for(&welcomes, b"alice", &[&phone.key_package]).await[..] else {
-        unreachable!()
-    };
-    assert_eq!(
-        phone.ingest(to_phone).await.outcome,
-        cgka_traits::IngestOutcome::Processed
-    );
+    let group_id = join_phone(&mut bob, &mut phone, "rejoin").await;
 
     // Bob removes Alice while the phone is offline, then adds the phone's next
     // KeyPackage and the laptop in one Commit. The phone still holds the
     // group, and the one Welcome opens with its new KeyPackage too.
-    evolve(
-        &mut bob,
-        SendIntent::RemoveMembers {
-            group_id: group_id.clone(),
-            members: vec![phone.runtime.session().self_id()],
-        },
-    )
-    .await;
-    phone.publish().await;
+    remove_phone(&mut bob, &mut phone, &group_id).await;
     let phone_before = phone.lifecycle();
-    let welcomes = evolve(
-        &mut bob,
-        SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![phone.key_package.clone(), laptop.key_package.clone()],
-            initial_admins: Vec::new(),
-        },
-    )
-    .await;
-    let [to_phone, to_laptop] = &rumors_for(
-        &welcomes,
-        b"alice",
-        &[&phone.key_package, &laptop.key_package],
-    )
-    .await[..] else {
+    let [to_phone, to_laptop] = &reinvite_devices(&mut bob, &phone, &laptop, &group_id).await[..]
+    else {
         unreachable!()
     };
 
@@ -819,12 +833,7 @@ async fn a_siblings_rumor_never_becomes_a_rejoin_offer() {
     assert_eq!(phone.lifecycle(), phone_before);
 
     let results = phone.ingest_all(&[to_phone, to_laptop]).await;
-    assert_eq!(
-        outcomes(&results)[0],
-        cgka_traits::IngestOutcome::LocalState {
-            state: cgka_traits::LocalIngestState::RejoinConfirmationRequired,
-        }
-    );
+    assert_eq!(outcomes(&results)[0], rejoin_required());
     assert_eq!(phone.rejoin_offers(&group_id), vec![to_phone.id.clone()]);
 
     let results = laptop.ingest_all(&[to_phone, to_laptop]).await;
@@ -924,38 +933,10 @@ async fn rejoin_before_the_upgrade(
     phone.publish().await;
     let laptop = Device::open(dir.path().join("alice-laptop.sqlite"), key, b"alice").await;
     let mut bob = nostr_device_session(dir.path().join("bob.sqlite"), key, b"bob");
-    let (group_id, welcomes) = create_group(&mut bob, &[&phone.key_package], "upgrade").await;
-    let [to_phone] = &rumors_for(&welcomes, b"alice", &[&phone.key_package]).await[..] else {
-        unreachable!()
-    };
-    assert_eq!(
-        phone.ingest(to_phone).await.outcome,
-        cgka_traits::IngestOutcome::Processed
-    );
-    evolve(
-        &mut bob,
-        SendIntent::RemoveMembers {
-            group_id: group_id.clone(),
-            members: vec![phone.runtime.session().self_id()],
-        },
-    )
-    .await;
-    phone.publish().await;
-    let welcomes = evolve(
-        &mut bob,
-        SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![phone.key_package.clone(), laptop.key_package.clone()],
-            initial_admins: Vec::new(),
-        },
-    )
-    .await;
-    let [to_phone, to_laptop] = &rumors_for(
-        &welcomes,
-        b"alice",
-        &[&phone.key_package, &laptop.key_package],
-    )
-    .await[..] else {
+    let group_id = join_phone(&mut bob, &mut phone, "upgrade").await;
+    remove_phone(&mut bob, &mut phone, &group_id).await;
+    let [to_phone, to_laptop] = &reinvite_devices(&mut bob, &phone, &laptop, &group_id).await[..]
+    else {
         unreachable!()
     };
     // Simulate a pre-PR1 inviter that shipped one shared two-entry Welcome to
@@ -1436,12 +1417,7 @@ mod same_account_welcome {
         use super::tagged_siblings::*;
         let dir = relaxed_storage_dir().unwrap();
         let (mut phone, mut laptop, device_group) = tagged_phone_and_laptop(&dir).await;
-        let wall = Arc::new(TestWallClock::new(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs(),
-        ));
+        let wall = Arc::new(TestWallClock::new(unix_now()));
         phone.runtime = phone.runtime.with_maintenance_sources(
             wall.clone(),
             Arc::new(TestMonotonicClock::default()),
@@ -1627,37 +1603,16 @@ async fn single_recipient_welcomes_fit_under_cached_relay_limits_where_multi_rec
 
     let mut create_invitees = Vec::new();
     let mut invite_invitees = Vec::new();
-    let make_kp = async |label: Vec<u8>, path: std::path::PathBuf, marker: u8| {
-        let mut session = nostr_device_session(path, &key, &label);
+    let make_kp = async |label: String, marker: u8| {
+        let path = dir.path().join(format!("{label}.sqlite"));
+        let mut session = nostr_device_session(path, &key, label.as_bytes());
         let id = session.self_id();
-        let kp = cgka_traits::engine::KeyPackage {
-            source: Some(cgka_traits::engine::KeyPackageSource {
-                event_id: MessageId::new(vec![marker; 32]),
-            }),
-            ..session.fresh_key_package().await.unwrap()
-        };
-        (label, id, kp)
+        let kp = sourced_key_package(&mut session, marker).await;
+        (label.into_bytes(), id, kp)
     };
     for i in 0..INVITEE_COUNT as u8 {
-        let label_a = format!("peer-a-{i}").into_bytes();
-        create_invitees.push(
-            make_kp(
-                label_a,
-                dir.path().join(format!("peer-a-{i}.sqlite")),
-                0x10 + i,
-            )
-            .await,
-        );
-
-        let label_b = format!("peer-b-{i}").into_bytes();
-        invite_invitees.push(
-            make_kp(
-                label_b,
-                dir.path().join(format!("peer-b-{i}.sqlite")),
-                0x20 + i,
-            )
-            .await,
-        );
+        create_invitees.push(make_kp(format!("peer-a-{i}"), 0x10 + i).await);
+        invite_invitees.push(make_kp(format!("peer-b-{i}"), 0x20 + i).await);
     }
 
     // Helper: measure (max single-recipient sealed len, combined multi-recipient sealed len).
@@ -1665,7 +1620,7 @@ async fn single_recipient_welcomes_fit_under_cached_relay_limits_where_multi_rec
         async |probe_sealer: &transport_nostr_peeler::NostrInboxSealer,
                welcomes: &[TransportMessage],
                recipients: &[(Vec<u8>, MemberId, cgka_traits::engine::KeyPackage)]| {
-            let mut single_lens = Vec::with_capacity(welcomes.len());
+            let mut max_single = 0;
             let mut combined_mls: Option<Vec<u8>> = None;
             for w in welcomes {
                 let TransportEnvelope::Welcome { recipient } = &w.envelope else {
@@ -1675,20 +1630,16 @@ async fn single_recipient_welcomes_fit_under_cached_relay_limits_where_multi_rec
                     .iter()
                     .find(|(_, id, _)| id == recipient)
                     .expect("Welcome recipient must match an invitee");
-                let (peeled, _) = nostr_sealer(label)
-                    .unseal_with_provenance(w)
-                    .await
-                    .unwrap();
+                let (peeled, _) = nostr_sealer(label).unseal_with_provenance(w).await.unwrap();
                 let PeeledContent::Welcome { bytes, .. } = peeled.content else {
                     panic!("expected Welcome");
                 };
-                single_lens.push(w.payload.len());
+                max_single = max_single.max(w.payload.len());
                 combined_mls = Some(match combined_mls {
                     None => bytes,
                     Some(acc) => combine_legacy_multi_recipient_welcome(&acc, &bytes),
                 });
             }
-            let max_single = *single_lens.iter().max().unwrap();
             let (_, sample_recipient, sample_kp) = &recipients[0];
             let combined = probe_sealer.sealed_welcome_len(&OutboundWelcome {
                 local_id: MessageId::new(Vec::new()),
@@ -1710,11 +1661,8 @@ async fn single_recipient_welcomes_fit_under_cached_relay_limits_where_multi_rec
         };
 
     // Measure single vs multi-recipient sealed Welcome sizes for both founding create and invite.
-    let mut probe_alice = nostr_device_session(
-        dir.path().join("probe-alice.sqlite"),
-        &key,
-        b"probe-alice",
-    );
+    let mut probe_alice =
+        nostr_device_session(dir.path().join("probe-alice.sqlite"), &key, b"probe-alice");
     let (probe_gid, probe_create_welcomes) = create_group(
         &mut probe_alice,
         &create_invitees
@@ -1766,11 +1714,7 @@ async fn single_recipient_welcomes_fit_under_cached_relay_limits_where_multi_rec
     adapter
         .inner
         .error_for_endpoints(vec![create_inbox.clone(), invite_inbox.clone()]);
-    let alice_session = nostr_device_session(
-        dir.path().join("alice.sqlite"),
-        &key,
-        b"alice-sized",
-    );
+    let alice_session = nostr_device_session(dir.path().join("alice.sqlite"), &key, b"alice-sized");
     let mut runtime = AccountDeviceRuntime::new(
         alice_session,
         adapter.clone(),
@@ -1814,7 +1758,11 @@ async fn single_recipient_welcomes_fit_under_cached_relay_limits_where_multi_rec
         assert!(fanout.exact_message.payload.len() <= create_tight_limit);
     }
     assert_eq!(
-        runtime.session().transport_fanout_schedules().unwrap().len(),
+        runtime
+            .session()
+            .transport_fanout_schedules()
+            .unwrap()
+            .len(),
         INVITEE_COUNT
     );
 
@@ -1854,11 +1802,7 @@ async fn single_recipient_welcomes_fit_under_cached_relay_limits_where_multi_rec
         .await
         .unwrap();
     runtime
-        .publish_welcome_messages_with_audit_context(
-            welcomes,
-            Some(group_id),
-            Default::default(),
-        )
+        .publish_welcome_messages_with_audit_context(welcomes, Some(group_id), Default::default())
         .await
         .unwrap();
     for id in &welcome_ids {
@@ -1871,7 +1815,11 @@ async fn single_recipient_welcomes_fit_under_cached_relay_limits_where_multi_rec
     let all_fanouts = runtime.session().transport_fanouts().unwrap();
     assert_eq!(all_fanouts.len(), 2 * INVITEE_COUNT);
     assert_eq!(
-        runtime.session().transport_fanout_schedules().unwrap().len(),
+        runtime
+            .session()
+            .transport_fanout_schedules()
+            .unwrap()
+            .len(),
         2 * INVITEE_COUNT
     );
     for fanout in all_fanouts.iter().filter(|f| welcome_ids.contains(&f.id)) {
