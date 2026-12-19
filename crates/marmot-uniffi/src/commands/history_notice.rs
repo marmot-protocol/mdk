@@ -15,13 +15,7 @@ impl Marmot {
         &self,
         account_ref: String,
     ) -> Result<Vec<HistoryNoticeFfi>, MarmotKitError> {
-        Ok(self
-            .runtime
-            .history_notices(&account_ref)
-            .await?
-            .into_iter()
-            .map(Into::into)
-            .collect())
+        super::ffi_list(self.runtime.history_notices(&account_ref).await)
     }
 
     /// The account's recovery status: the groups whose history is still

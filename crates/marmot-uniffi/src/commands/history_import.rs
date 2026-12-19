@@ -19,12 +19,6 @@ impl Marmot {
         &self,
         account_ref: String,
     ) -> Result<Vec<ChatHistoryImportFfi>, MarmotKitError> {
-        Ok(self
-            .runtime
-            .chat_history_imports(&account_ref)
-            .await?
-            .into_iter()
-            .map(Into::into)
-            .collect())
+        super::ffi_list(self.runtime.chat_history_imports(&account_ref).await)
     }
 }

@@ -111,23 +111,13 @@ impl Marmot {
     pub fn audit_delivery_status_v5(
         &self,
     ) -> Result<Vec<AuditDeliveryStatusV5Ffi>, MarmotKitError> {
-        Ok(self
-            .runtime
-            .audit_delivery_status()?
-            .into_iter()
-            .map(Into::into)
-            .collect())
+        super::ffi_list(self.runtime.audit_delivery_status())
     }
 
     /// Local JSONL audit log files, including historical v4 files until
     /// retention expires them.
     pub fn audit_log_files(&self) -> Result<Vec<AuditLogFileFfi>, MarmotKitError> {
-        Ok(self
-            .runtime
-            .audit_log_files()?
-            .into_iter()
-            .map(Into::into)
-            .collect())
+        super::ffi_list(self.runtime.audit_log_files())
     }
 
     /// Delete one local JSONL audit log file (e.g. behind a "clear audit log"
@@ -165,15 +155,13 @@ fn invalid_audit_otlp_config() -> MarmotKitError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::test_support as support;
 
     #[tokio::test]
     async fn audit_otlp_configuration_requires_enabled_fields_and_returns_write_only_credentials() {
         let root = tempfile::tempdir().unwrap();
         let app = marmot_app::MarmotApp::with_relay(root.path(), "wss://relay.example");
-        let kit = Marmot {
-            runtime: app.runtime(),
-            app,
-        };
+        let kit = support::kit(app);
         let configured = AuditOtlpConfigV5Ffi {
             enabled: true,
             destination: Some("binding-audit".into()),

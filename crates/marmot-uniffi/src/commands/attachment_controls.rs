@@ -259,19 +259,10 @@ impl Marmot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use marmot_account::AccountHome;
-    use marmot_app::MarmotApp;
+    use crate::commands::test_support as support;
     #[tokio::test]
     async fn attachment_native_policy_roundtrip_idle_receive_close_shutdown() {
-        let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-        let kit = Marmot {
-            runtime: app.runtime(),
-            app,
-        };
+        let (_dir, kit) = support::offline_alice();
         let mut policy = kit
             .attachment_download_policy("alice".into())
             .await
@@ -337,15 +328,7 @@ mod tests {
 
     #[tokio::test]
     async fn automatic_fetch_policy_network_class_and_trusted_senders_roundtrip() {
-        let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-        let kit = Marmot {
-            runtime: app.runtime(),
-            app,
-        };
+        let (_dir, kit) = support::offline_alice();
 
         let defaults = kit.automatic_fetch_policy("alice".into()).await.unwrap();
         assert_eq!(defaults.images, AutoFetchNetworkRuleFfi::Always);

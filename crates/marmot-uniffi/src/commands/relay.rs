@@ -61,13 +61,7 @@ impl Marmot {
         &self,
         account_ref: String,
     ) -> Result<Vec<conversions::RelayLivenessFfi>, MarmotKitError> {
-        Ok(self
-            .runtime
-            .account_relay_liveness(&account_ref)
-            .await?
-            .into_iter()
-            .map(Into::into)
-            .collect())
+        super::ffi_list(self.runtime.account_relay_liveness(&account_ref).await)
     }
 
     /// The account's relay health from its held lists, the relay policy and

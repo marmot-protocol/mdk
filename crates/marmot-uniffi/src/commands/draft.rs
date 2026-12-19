@@ -16,12 +16,7 @@ impl Marmot {
         &self,
         account_ref: String,
     ) -> Result<Vec<MessageDraftSummaryFfi>, MarmotKitError> {
-        Ok(self
-            .runtime
-            .message_drafts(&account_ref)?
-            .into_iter()
-            .map(Into::into)
-            .collect())
+        super::ffi_list(self.runtime.message_drafts(&account_ref))
     }
 
     /// The saved composer draft for an account and MLS group, if one exists.
@@ -79,9 +74,7 @@ fn canonical_group_id_hex(value: &str) -> Result<String, MarmotKitError> {
 
 #[cfg(test)]
 mod tests {
-    use cgka_traits::TransportEndpoint;
-    use marmot_app::{AccountSetupRequest, MarmotApp};
-    use nostr_sdk::local_relay::MockRelay;
+    use crate::commands::test_support as support;
 
     use super::*;
 
@@ -90,51 +83,17 @@ mod tests {
         // This test composes UniFFI, the app runtime, the account worker, MLS
         // group creation, and maintenance enrollment. Debug builds need more
         // than libtest's default 2 MiB stack while polling that chain.
-        let test_thread = std::thread::Builder::new()
-            .name("ffi-draft-runtime-round-trip".to_owned())
-            .stack_size(4 * 1024 * 1024)
-            .spawn(|| {
-                let test_runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap();
-                test_runtime.block_on(draft_round_trip_body());
-            })
-            .unwrap();
-        test_thread.join().unwrap();
+        support::on_large_stack("ffi-draft-runtime-round-trip", draft_round_trip_body);
     }
 
     async fn draft_round_trip_body() {
-        let relay = MockRelay::run().await.expect("start mock relay");
-        let relay_url = relay.url().await.to_string();
-        let root = tempfile::tempdir().expect("tempdir");
-        let app = MarmotApp::with_relays(root.path(), vec![relay_url.clone()]);
-        let runtime = app.runtime();
-        let kit = Marmot { app, runtime };
-        let endpoint = TransportEndpoint(relay_url);
-        let account = kit
-            .runtime
-            .create_identity(AccountSetupRequest {
-                default_relays: vec![endpoint.clone()],
-                bootstrap_relays: vec![endpoint],
-                publish_missing_relay_lists: true,
-                publish_initial_key_package: true,
-                ..AccountSetupRequest::default()
-            })
+        let (_relay, _root, kit, relay_url) = support::mock_kit().await;
+        let account_ref = support::create_identity(&kit, relay_url)
             .await
-            .expect("create identity");
-        let account_ref = account.account.account_id_hex;
-        let group_id_hex = kit
-            .create_group(
-                account_ref.clone(),
-                "Draft test".to_owned(),
-                Vec::new(),
-                None,
-            )
-            .await
-            .expect("create group")
-            .group_id_hex
-            .expect("selected members create a group");
+            .account
+            .account_id_hex;
+        let group_id_hex =
+            support::create_group(&kit, &account_ref, "Draft test", Vec::new()).await;
         let attachment = MessageDraftAttachmentFfi {
             id: "attachment-1".to_owned(),
             file_name: "note.txt".to_owned(),

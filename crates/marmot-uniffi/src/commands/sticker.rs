@@ -17,15 +17,12 @@ impl Marmot {
         search: Option<String>,
         limit: Option<u32>,
     ) -> Result<Vec<StickerPackFfi>, MarmotKitError> {
-        self.app
-            .sticker_packs(
-                &account_ref,
-                installed_only,
-                search.as_deref(),
-                limit.map(|value| value as usize),
-            )
-            .map(|packs| packs.into_iter().map(Into::into).collect())
-            .map_err(Into::into)
+        super::ffi_list(self.app.sticker_packs(
+            &account_ref,
+            installed_only,
+            search.as_deref(),
+            limit.map(|value| value as usize),
+        ))
     }
 
     pub fn sticker_pack(

@@ -184,11 +184,7 @@ impl Marmot {
         &self,
         account_ref: String,
     ) -> Result<Vec<InstalledCustomEmojiFfi>, MarmotKitError> {
-        self.app
-            .installed_custom_emoji(&account_ref)
-            .await
-            .map(|emoji| emoji.into_iter().map(Into::into).collect())
-            .map_err(Into::into)
+        super::ffi_list(self.app.installed_custom_emoji(&account_ref).await)
     }
 
     /// An installed emoji's stored bytes, checked against their SHA-256.
