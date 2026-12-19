@@ -87,22 +87,6 @@ impl CommittedSyncProgress<'_> {
     }
 }
 
-/// How much recovery work a sync may do beyond draining live input.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SyncMode {
-    /// Drain live input only. Runtime catch-ups and automatic passes use this:
-    /// the worker's paced job serves any recovery debt, so a catch-up never
-    /// holds the account worker for a recovery job (mdk#2110).
-    Drain,
-    /// A startup-shaped pass: installs live subscriptions and takes a recovery
-    /// credit only if one is free. The worker's real startup goes through
-    /// `prepare_sync_grant` instead; only tests drive this mode.
-    Startup,
-    /// A directly owned client with no worker to run the paced job: joins the
-    /// comparison, waits for a credit and runs one job in place.
-    Explicit,
-}
-
 /// Account-wide startup budget for the timestamp-independent correctness pass.
 /// Partial progress is durable, so a slow or non-NIP-77 relay cannot hold the
 /// account worker indefinitely and the next sync can resume from a smaller
@@ -1835,7 +1819,7 @@ impl AppClient {
         )
     )]
     pub async fn sync(&mut self) -> Result<SyncSummary, AppError> {
-        match self.sync_inner(None, SyncMode::Explicit).await {
+        match self.sync_inner().await {
             Ok(summary) => Ok(summary),
             Err(failure) => {
                 // Compatibility callers cannot observe a failure summary.
@@ -1854,39 +1838,31 @@ impl AppClient {
         reason = "the public API returns SyncFailure with its partial summary by value"
     )]
     pub async fn sync_with_partial_progress(&mut self) -> Result<SyncSummary, SyncFailure> {
-        self.sync_with_classified_partial_progress()
+        self.sync_inner()
             .await
-            .map_err(SyncFailure::from)
+            .map_err(|failure| self.finish_sync_failure(failure).into())
     }
 
-    pub(crate) async fn sync_with_classified_partial_progress(
-        &mut self,
-    ) -> Result<SyncSummary, ClassifiedSyncFailure> {
-        self.sync_with_stage_telemetry(None, SyncMode::Explicit)
-            .await
+    fn finish_sync_failure(&mut self, mut failure: ClassifiedSyncFailure) -> ClassifiedSyncFailure {
+        failure
+            .partial_summary
+            .merge(self.take_pending_applied_sync_summary());
+        self.drain_epoch_stall_escalations(&mut failure.partial_summary);
+        failure
     }
 
-    pub(crate) async fn sync_with_stage_telemetry(
-        &mut self,
-        telemetry: Option<&PerformanceRecorder>,
-        mode: SyncMode,
-    ) -> Result<SyncSummary, ClassifiedSyncFailure> {
-        match self.sync_inner(telemetry, mode).await {
-            Ok(summary) => Ok(summary),
-            Err(mut failure) => {
-                failure
-                    .partial_summary
-                    .merge(self.take_pending_applied_sync_summary());
-                self.drain_epoch_stall_escalations(&mut failure.partial_summary);
-                Err(failure)
-            }
-        }
-    }
-
+    /// One-shot worker catch-ups leave recovery and outbound fanouts to their
+    /// scheduled jobs. Keep the whole drain on the client across cancellation.
     pub(crate) async fn sync_automatically_with_partial_progress(
         &mut self,
     ) -> Result<SyncSummary, ClassifiedSyncFailure> {
-        self.sync_with_stage_telemetry(None, SyncMode::Drain).await
+        async {
+            self.prepare_live_drain(None, true).await?;
+            let summary = self.sync_sdk_relay_to_completion(None).await?;
+            self.finish_prepared_sync_summary(summary, false).await
+        }
+        .await
+        .map_err(|failure| self.finish_sync_failure(failure))
     }
 
     /// Run one bounded live-queue drain slice for a managed worker catch-up
@@ -1900,28 +1876,13 @@ impl AppClient {
     pub(crate) async fn sync_drain_slice(
         &mut self,
         telemetry: Option<&PerformanceRecorder>,
-        activate_transport: bool,
+        start_frozen_wake: bool,
         first_wait: bool,
         yield_signal: Option<&DrainYieldSignal>,
     ) -> Result<DrainSliceOutput, ClassifiedSyncFailure> {
-        let result: Result<DrainSliceOutput, ClassifiedSyncFailure> = async {
-            let routing_changed = self.refresh_sync_routes().map_err(|error| {
-                ClassifiedSyncFailure::at_stage(
-                    SyncSummary::default(),
-                    error,
-                    SyncFailureStage::StatePersist,
-                )
-            })?;
-            if (activate_transport && self.app.cursor_persistence() == CursorPersistence::Frozen)
-                || self.adapter.account_subscription_attempt().await.is_none()
-            {
-                self.activate_live_transport(telemetry).await?;
-            } else if routing_changed || self.pending_runtime_group_subscription_refresh {
-                let refreshed = self
-                    .refresh_live_group_subscriptions(SyncSummary::default())
-                    .await?;
-                self.pending_applied_sync_summary.merge(refreshed);
-            }
+        async {
+            self.prepare_live_drain(telemetry, start_frozen_wake)
+                .await?;
             let mut drained = self
                 .sync_sdk_relay_bounded(
                     None,
@@ -1931,47 +1892,24 @@ impl AppClient {
                 .await?;
             if drained.completion == DrainCompletion::Yielded {
                 self.drain_epoch_stall_escalations(&mut drained.summary);
-                return Ok(drained);
+            } else {
+                drained.summary = self
+                    .finish_prepared_sync_summary(drained.summary, false)
+                    .await?;
             }
-            let summary = self
-                .finish_prepared_sync_summary_inner(drained.summary, false)
-                .await?;
-            Ok(DrainSliceOutput {
-                summary,
-                completion: drained.completion,
-                had_activity: drained.had_activity,
-            })
+            Ok(drained)
         }
-        .await;
-        match result {
-            Ok(output) => Ok(output),
-            Err(mut failure) => {
-                failure
-                    .partial_summary
-                    .merge(self.take_pending_applied_sync_summary());
-                self.drain_epoch_stall_escalations(&mut failure.partial_summary);
-                Err(failure)
-            }
-        }
+        .await
+        .map_err(|failure| self.finish_sync_failure(failure))
     }
 
-    /// One sync: live interest, the live queue, then (by mode) the recovery
-    /// job.
-    ///
-    /// Only startup, a frozen wake or a client with no activation yet installs
-    /// live subscriptions, and a route change refreshes them; recovery never
-    /// touches them. The live queue drains first, so the job's frozen
-    /// inventory already holds what the live subscriptions delivered and
-    /// nothing is fetched twice. With recovery debt, an explicit caller then
-    /// waits for a process credit, drains once more and runs one job in
-    /// place; startup takes a credit only if one is free. Without debt no
-    /// credit is taken. A drain, such as a runtime catch-up or key-package
-    /// maintenance, only drains: the worker's own job serves its debt.
-    async fn sync_inner(
+    /// A frozen wake needs fresh subscriptions only on its first slice.
+    /// Any slice can lose its activation or need a route refresh.
+    async fn prepare_live_drain(
         &mut self,
         telemetry: Option<&PerformanceRecorder>,
-        mode: SyncMode,
-    ) -> Result<SyncSummary, ClassifiedSyncFailure> {
+        start_frozen_wake: bool,
+    ) -> Result<(), ClassifiedSyncFailure> {
         let routing_changed = self.refresh_sync_routes().map_err(|error| {
             ClassifiedSyncFailure::at_stage(
                 SyncSummary::default(),
@@ -1979,52 +1917,35 @@ impl AppClient {
                 SyncFailureStage::StatePersist,
             )
         })?;
-        let startup = mode == SyncMode::Startup;
-        let explicit = mode == SyncMode::Explicit;
-        if self.app.cursor_persistence() == CursorPersistence::Frozen
-            || startup
+        if (start_frozen_wake && self.app.cursor_persistence() == CursorPersistence::Frozen)
             || self.adapter.account_subscription_attempt().await.is_none()
         {
             self.activate_live_transport(telemetry).await?;
         } else if routing_changed || self.pending_runtime_group_subscription_refresh {
-            let refreshed = self
-                .refresh_live_group_subscriptions(SyncSummary::default())
-                .await?;
-            self.pending_applied_sync_summary.merge(refreshed);
+            self.refresh_live_group_subscriptions().await?;
         }
-        // Network cooldown never withholds already queued input or engine
-        // events. Receiving existing subscriptions is not a new acquisition.
-        if mode == SyncMode::Drain {
-            // One-shot drain callers (such as `run_key_package_catch_up`,
-            // capped by its own 15 s timeout) drain to completion without
-            // awaiting multi-group `resume_outbound_fanouts()` inline, while
-            // managed-worker steady-state catch-up uses `sync_drain_slice()`
-            // for bounded, resumable slices (mdk#2356).
-            let summary = self.sync_sdk_relay_to_completion(None).await?;
-            return self
-                .finish_prepared_sync_summary_inner(summary, false)
-                .await;
-        }
+        Ok(())
+    }
+
+    /// Drain live input before explicit recovery so the runner sees what
+    /// the subscriptions already delivered, even during network cooldown.
+    async fn sync_inner(&mut self) -> Result<SyncSummary, ClassifiedSyncFailure> {
+        self.prepare_live_drain(None, true).await?;
         let mut summary = self.sync_sdk_relay_to_completion(None).await?;
-        let state_persist = |summary: SyncSummary, error| {
-            ClassifiedSyncFailure::at_stage(summary, error, SyncFailureStage::StatePersist)
-        };
-        // A startup or explicit sync, with some relay recovery may contact,
-        // flushes recovery observations. The recovery runner owns the fetch
-        // (mdk#2660 phase 4).
         if self.app.cursor_persistence() == CursorPersistence::Advance
-            && (explicit || startup)
             && self.recovery_endpoints_admitted()
             && let Err(error) = self.refresh_account_recovery().await
         {
-            return Err(state_persist(summary, error));
+            return Err(ClassifiedSyncFailure::at_stage(
+                summary,
+                error,
+                SyncFailureStage::StatePersist,
+            ));
         }
-        // A directly owned client also runs its recovery runner in place for
-        // one pass (mdk#2660).
-        if explicit && self.has_in_place_recovery_runner() {
+        if self.has_in_place_recovery_runner() {
             summary = self.run_in_place_recovery_pass(summary).await?;
         }
-        self.finish_prepared_sync_summary(summary).await
+        self.finish_prepared_sync_summary(summary, true).await
     }
 
     /// The in-place runner's pass after an explicit sync, behind `summary`.
@@ -2053,7 +1974,9 @@ impl AppClient {
                 }
             }
             if self.pending_runtime_group_subscription_refresh {
-                summary = self.refresh_live_group_subscriptions(summary).await?;
+                self.pending_applied_sync_summary.merge(summary);
+                self.refresh_live_group_subscriptions().await?;
+                summary = self.take_pending_applied_sync_summary();
             }
             Ok(summary)
         })
@@ -2061,24 +1984,18 @@ impl AppClient {
 
     /// Bring the live group subscriptions up to the current routes. Nothing
     /// else re-subscribes them once the session is active.
-    async fn refresh_live_group_subscriptions(
-        &mut self,
-        summary: SyncSummary,
-    ) -> Result<SyncSummary, ClassifiedSyncFailure> {
+    async fn refresh_live_group_subscriptions(&mut self) -> Result<(), ClassifiedSyncFailure> {
         self.pending_runtime_group_subscription_refresh = true;
-        self.pending_applied_sync_summary.merge(summary);
-        let refresh = self
-            .retry_pending_runtime_group_subscription_refresh()
-            .await;
-        let summary = self.take_pending_applied_sync_summary();
-        match refresh {
-            Ok(_) => Ok(summary),
-            Err(error) => Err(ClassifiedSyncFailure::at_stage(
-                summary,
-                error,
-                SyncFailureStage::GroupSubscriptionSync,
-            )),
-        }
+        self.retry_pending_runtime_group_subscription_refresh()
+            .await
+            .map(|_| ())
+            .map_err(|error| {
+                ClassifiedSyncFailure::at_stage(
+                    self.take_pending_applied_sync_summary(),
+                    error,
+                    SyncFailureStage::GroupSubscriptionSync,
+                )
+            })
     }
 
     /// Reconcile epoch-bounded prior routes before issuing the first relay
@@ -2161,17 +2078,10 @@ impl AppClient {
         progress: &CommittedSyncProgress<'_>,
     ) -> Result<SyncSummary, ClassifiedSyncFailure> {
         let summary = self.sync_sdk_relay_to_completion(Some(progress)).await?;
-        self.finish_prepared_sync_summary(summary).await
+        self.finish_prepared_sync_summary(summary, true).await
     }
 
-    pub(crate) async fn finish_prepared_sync_summary(
-        &mut self,
-        summary: SyncSummary,
-    ) -> Result<SyncSummary, ClassifiedSyncFailure> {
-        self.finish_prepared_sync_summary_inner(summary, true).await
-    }
-
-    async fn finish_prepared_sync_summary_inner(
+    async fn finish_prepared_sync_summary(
         &mut self,
         mut summary: SyncSummary,
         resume_fanouts: bool,
@@ -10669,7 +10579,7 @@ mod tests {
 
     // Pauses the clock, which needs the current-thread runtime.
     #[tokio::test(flavor = "current_thread")]
-    async fn drain_mode_cancellation_preserves_ingested_summary_on_client() {
+    async fn one_shot_drain_cancellation_preserves_ingested_summary_on_client() {
         let (_dir, app, mut alice, _cursor_before, deliveries, texts) =
             build_two_party_drain_fixture(20).await;
         for delivery in &deliveries {
@@ -10693,8 +10603,8 @@ mod tests {
         .expect("20 deliveries queued");
         tokio::time::pause();
 
-        // Cancel `SyncMode::Drain` (the path `run_key_package_catch_up` wraps in
-        // a 15 s timeout) during the post-delivery quiet wait after more than
+        // Cancel the one-shot drain that `run_key_package_catch_up` wraps in
+        // a 15 s timeout during the post-delivery quiet wait after more than
         // `ORDINARY_DRAIN_MAX_ITEMS` deliveries have been ingested. Every
         // ingested delivery must remain parked on the client for publication.
         let cancelled = tokio::time::timeout(
@@ -10716,7 +10626,7 @@ mod tests {
         for expected in &texts {
             assert!(
                 retained_texts.contains(expected),
-                "cancelling SyncMode::Drain must not drop earlier ingested deliveries: missing {expected}"
+                "cancelling a one-shot drain must not drop earlier ingested deliveries: missing {expected}"
             );
         }
     }
