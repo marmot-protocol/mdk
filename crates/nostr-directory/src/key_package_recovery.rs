@@ -611,9 +611,8 @@ fn recovery_incomplete(account: &str) -> DirectoryError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DirectoryAccount, DirectoryCache, DirectoryConfig, DirectoryState};
+    use crate::{DirectoryAccount, DirectoryCache, DirectoryState};
     use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Tag};
-    use std::time::Duration;
     use storage_sqlite::SqliteSharedStorage;
     use transport_nostr::MarmotRelayPlane;
     use transport_nostr_peeler::NostrTransportEvent;
@@ -656,16 +655,7 @@ mod tests {
         let plane = MarmotRelayPlane::full_history();
         let directory = Directory::new(
             JournalResources(shared.clone()),
-            DirectoryConfig {
-                directory_relays: Vec::new(),
-                default_relays: Vec::new(),
-                discovery_indexers: Vec::new(),
-                max_future_skew: Duration::from_secs(60),
-                open_ranking: None,
-                fallback_seeds: Vec::new(),
-                http_builder: Ok,
-                test_clock: None,
-            },
+            crate::test_support::fixtures::config(),
             plane.clone(),
             DirectoryState::default(),
         );

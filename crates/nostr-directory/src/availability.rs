@@ -9,7 +9,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cgka_engine::key_package::key_package_metadata;
-use cgka_traits::TransportEndpoint;
 use futures::StreamExt;
 use rusqlite::params;
 use storage_sqlite::{
@@ -137,18 +136,22 @@ struct AvailabilityWrite {
 impl AvailabilityWrite {
     fn unknown(checked_at: u64) -> Self {
         Self {
-            state: FollowAvailabilityState::Unknown,
             checked_at,
-            fresh_until: None,
-            key_package_event_id: None,
-            key_package_id: None,
-            key_package_created_at: None,
-            key_package_ciphersuite: None,
-            source: FollowAvailabilitySource::None,
             failed: true,
-            observed_event_ids: HashSet::new(),
-            evidence_revision: 0,
-            alternatives: Vec::new(),
+            ..Self::default()
+        }
+    }
+
+    fn not_found(checked_at: u64, observed_event_ids: HashSet<String>) -> Self {
+        Self {
+            state: FollowAvailabilityState::NotFound,
+            checked_at,
+            fresh_until: Some(
+                checked_at.saturating_add(FOLLOW_AVAILABILITY_NEGATIVE_TTL.as_secs()),
+            ),
+            source: FollowAvailabilitySource::Network,
+            observed_event_ids,
+            ..Self::default()
         }
     }
 }
@@ -443,21 +446,16 @@ impl StoredAvailability {
         };
         let current_publication_allows = publication_allows(&self.current)
             && self.shared.as_ref().is_none_or(publication_allows);
+        let created_at = self
+            .key_package_created_at
+            .and_then(|value| u64::try_from(value).ok());
+        let selected = self.key_package_event_id.as_deref().zip(created_at);
         let replacement_allows = self
             .replacements
             .iter()
             .filter(|replacement| Some(&replacement.key_package_id) == self.key_package_id.as_ref())
             .all(|replacement| {
-                let Some(event_id) = self.key_package_event_id.as_ref() else {
-                    return false;
-                };
-                let Some(created_at) = self
-                    .key_package_created_at
-                    .and_then(|value| u64::try_from(value).ok())
-                else {
-                    return false;
-                };
-                replacement_allows(event_id, created_at, replacement)
+                selected.is_some_and(|(id, at)| replacement_allows(id, at, replacement))
             });
         let barrier_allows_for_selected = self
             .barriers
@@ -466,25 +464,11 @@ impl StoredAvailability {
                 barrier.deleted_event_id.is_some()
                     || Some(&barrier.key_package_id) == self.key_package_id.as_ref()
             })
-            .all(|barrier| {
-                let Some(event_id) = self.key_package_event_id.as_ref() else {
-                    return false;
-                };
-                let Some(created_at) = self
-                    .key_package_created_at
-                    .and_then(|value| u64::try_from(value).ok())
-                else {
-                    return false;
-                };
-                barrier_allows(event_id, created_at, barrier)
-            });
+            .all(|barrier| selected.is_some_and(|(id, at)| barrier_allows(id, at, barrier)));
         let derived_barrier_allows_for_selected = self
             .key_package_id
             .as_deref()
-            .zip(
-                self.key_package_created_at
-                    .and_then(|value| u64::try_from(value).ok()),
-            )
+            .zip(created_at)
             .is_none_or(|(slot, created_at)| {
                 derived_barriers_allow_slot(
                     self.barriers.iter(),
@@ -494,15 +478,9 @@ impl StoredAvailability {
                 )
             });
         let selected_allows = |barrier: &PublicKeyPackageBarrierRecord| {
-            self.key_package_event_id
-                .as_ref()
-                .zip(
-                    self.key_package_created_at
-                        .and_then(|value| u64::try_from(value).ok()),
-                )
-                .is_some_and(|(event_id, created_at)| {
-                    watermark_allows(event_id, created_at, now, future_skew_secs, barrier)
-                })
+            selected.is_some_and(|(event_id, created_at)| {
+                watermark_allows(event_id, created_at, now, future_skew_secs, barrier)
+            })
         };
         let watermark_allows = self.eviction_watermark.as_ref().is_none_or(selected_allows)
             && self.global_eviction.as_ref().is_none_or(selected_allows);
@@ -535,15 +513,13 @@ impl StoredAvailability {
             && shared_before_check
             && replacements_before_check
             && self.evidence_revision == self.shared_evidence_revision.unwrap_or(0);
-        let publication_fresh = self
-            .key_package_created_at
-            .and_then(|value| u64::try_from(value).ok())
-            .is_some_and(|created_at| {
-                created_at.saturating_add(KEY_PACKAGE_FRESHNESS.as_secs()) > now
-            });
+        let publication_fresh = created_at.is_some_and(|created_at| {
+            created_at.saturating_add(KEY_PACKAGE_FRESHNESS.as_secs()) > now
+        });
+        let unexpired = fresh_until.is_some_and(|expiry| expiry > now);
         let state = match self.state.as_deref() {
             Some("ready")
-                if fresh_until.is_some_and(|expiry| expiry > now)
+                if unexpired
                     && publication_fresh
                     && self.key_package_event_id.is_some()
                     && current_publication_allows
@@ -554,12 +530,8 @@ impl StoredAvailability {
             {
                 FollowAvailabilityState::Ready
             }
-            Some("not_found") if negative_is_current => {
-                if fresh_until.is_some_and(|expiry| expiry > now) {
-                    FollowAvailabilityState::NotFound
-                } else {
-                    FollowAvailabilityState::Unknown
-                }
+            Some("not_found") if negative_is_current && unexpired => {
+                FollowAvailabilityState::NotFound
             }
             _ => FollowAvailabilityState::Unknown,
         };
@@ -673,14 +645,18 @@ impl<R: DirectoryResources> Directory<R> {
         )
     }
 
-    pub fn follow_availability_status(
-        &self,
-        account_id_hex: &str,
-    ) -> FollowAvailabilityRefreshStatus {
+    fn availability_refreshes(&self) -> std::sync::MutexGuard<'_, FollowAvailabilityRefreshes> {
         self.state
             .follow_availability_refreshes
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub fn follow_availability_status(
+        &self,
+        account_id_hex: &str,
+    ) -> FollowAvailabilityRefreshStatus {
+        self.availability_refreshes()
             .by_account
             .get(account_id_hex)
             .map(|entry| entry.status.borrow().clone())
@@ -688,11 +664,7 @@ impl<R: DirectoryResources> Directory<R> {
     }
 
     pub fn cancel_follow_availability(&self, account_id_hex: &str, operation_id: u64) -> bool {
-        let operations = self
-            .state
-            .follow_availability_refreshes
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let operations = self.availability_refreshes();
         let Some(entry) = operations.by_account.get(account_id_hex) else {
             return false;
         };
@@ -707,10 +679,7 @@ impl<R: DirectoryResources> Directory<R> {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn reset_availability_cadence(&self, account_id_hex: &str) {
         if let Some(entry) = self
-            .state
-            .follow_availability_refreshes
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .availability_refreshes()
             .by_account
             .get_mut(account_id_hex)
         {
@@ -719,11 +688,7 @@ impl<R: DirectoryResources> Directory<R> {
     }
 
     fn begin_availability_refresh(&self, account_id_hex: &str) -> RefreshAdmission {
-        let mut operations = self
-            .state
-            .follow_availability_refreshes
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let mut operations = self.availability_refreshes();
         if let Some(entry) = operations.by_account.get(account_id_hex) {
             let status = entry.status.borrow().clone();
             if status.phase == FollowAvailabilityRefreshPhase::Running {
@@ -962,22 +927,9 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         account_id_hex: &str,
     ) -> Result<AvailabilityWrite, DirectoryError> {
         let read_started_at = self.directory_freshness().now;
-        let directory = self.clone();
-        let account = account_id_hex.to_owned();
-
-        let mut relay_lists =
-            blocking_directory_task(move || directory.cached_relay_list_status(&account)).await?;
-
-        let mut source_relays = self.relay_plane.retain_safe_discovered_endpoints(
-            relay_lists
-                .nip65
-                .relays
-                .iter()
-                .cloned()
-                .map(TransportEndpoint)
-                .collect(),
-            "follow availability KeyPackage fetch",
-        );
+        let mut relay_lists = self.read_cached_relay_lists(account_id_hex).await?;
+        let context = "follow availability KeyPackage fetch";
+        let mut source_relays = self.safe_discovered_relays(&relay_lists.nip65.relays, context);
         if source_relays.is_empty() {
             relay_lists = self
                 .fetch_relay_list_status_with_cap(
@@ -986,21 +938,11 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                     Some(MAX_FOLLOW_AVAILABILITY_RELAYS_PER_TARGET),
                 )
                 .await?;
-            source_relays = self.relay_plane.retain_safe_discovered_endpoints(
-                relay_lists
-                    .nip65
-                    .relays
-                    .iter()
-                    .cloned()
-                    .map(TransportEndpoint)
-                    .collect(),
-                "follow availability KeyPackage fetch",
-            );
+            source_relays = self.safe_discovered_relays(&relay_lists.nip65.relays, context);
         }
-        let discovery_relays = self.directory_source_relays(&[]);
         let used_safe_nip65 = !source_relays.is_empty();
-        if source_relays.is_empty() {
-            source_relays = discovery_relays.clone();
+        if !used_safe_nip65 {
+            source_relays = self.directory_source_relays(&[]);
         }
         let coverage_truncated =
             used_safe_nip65 && source_relays.len() > MAX_FOLLOW_AVAILABILITY_RELAYS_PER_TARGET;
@@ -1079,51 +1021,17 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                 value.alternatives = alternatives;
                 Ok(value)
             }
-            Ok(selection) if complete_negative && !selection.rejected_future => {
-                let error = selection.into_value_or_missing(account_id_hex);
-                match error {
-                    Err(DirectoryError::MissingKeyPackage { .. }) => Ok(AvailabilityWrite {
-                        state: FollowAvailabilityState::NotFound,
-                        checked_at: read_started_at,
-                        fresh_until: Some(
-                            read_started_at
-                                .saturating_add(FOLLOW_AVAILABILITY_NEGATIVE_TTL.as_secs()),
-                        ),
-                        key_package_event_id: None,
-                        key_package_id: None,
-                        key_package_created_at: None,
-                        key_package_ciphersuite: None,
-                        source: FollowAvailabilitySource::Network,
-                        failed: false,
-                        observed_event_ids: observed_event_ids.clone(),
-                        evidence_revision: 0,
-                        alternatives: Vec::new(),
-                    }),
-                    Err(error) => Err(error),
-                    Ok(_) => unreachable!("empty selection reports a missing KeyPackage"),
-                }
-            }
-            Ok(_) => Ok(AvailabilityWrite::unknown(checked_at)),
+            Ok(selection) if complete_negative && !selection.rejected_future => Ok(
+                AvailabilityWrite::not_found(read_started_at, observed_event_ids),
+            ),
             Err(DirectoryError::MissingKeyPackage {
                 reason: MissingKeyPackageReason::NotFound | MissingKeyPackageReason::ObsoleteOnly,
                 ..
-            }) if complete_negative => Ok(AvailabilityWrite {
-                state: FollowAvailabilityState::NotFound,
-                checked_at: read_started_at,
-                fresh_until: Some(
-                    read_started_at.saturating_add(FOLLOW_AVAILABILITY_NEGATIVE_TTL.as_secs()),
-                ),
-                key_package_event_id: None,
-                key_package_id: None,
-                key_package_created_at: None,
-                key_package_ciphersuite: None,
-                source: FollowAvailabilitySource::Network,
-                failed: false,
+            }) if complete_negative => Ok(AvailabilityWrite::not_found(
+                read_started_at,
                 observed_event_ids,
-                evidence_revision: 0,
-                alternatives: Vec::new(),
-            }),
-            Err(_) => Ok(AvailabilityWrite::unknown(checked_at)),
+            )),
+            _ => Ok(AvailabilityWrite::unknown(checked_at)),
         }
     }
 
@@ -1254,10 +1162,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             key_package_created_at: Some(fetched.created_at),
             key_package_ciphersuite: Some(metadata.ciphersuite),
             source: FollowAvailabilitySource::Network,
-            failed: false,
-            observed_event_ids: HashSet::new(),
-            evidence_revision: 0,
-            alternatives: Vec::new(),
+            ..Default::default()
         })
     }
 }
@@ -1327,16 +1232,12 @@ mod tests {
             key_package_event_id: Some(event_id),
             key_package_id: Some("slot".into()),
             key_package_created_at: Some(900),
-            key_package_ciphersuite: None,
             source: FollowAvailabilitySource::Network,
-            failed: false,
-            observed_event_ids: HashSet::new(),
-            evidence_revision: 0,
-            alternatives: Vec::new(),
+            ..Default::default()
         }
     }
 
-    fn project_with_watermark(kind: PublicKeyPackageBarrierKind) -> FollowAvailabilityState {
+    fn stored_ready(slot: &str, created_at: i64) -> StoredAvailability {
         let event_id = "aa".repeat(32);
         StoredAvailability {
             account_id_hex: account_id(1),
@@ -1344,15 +1245,15 @@ mod tests {
             checked_at: Some(1_000),
             fresh_until: Some(2_000),
             key_package_event_id: Some(event_id.clone()),
-            key_package_id: Some("slot".into()),
-            key_package_created_at: Some(900),
+            key_package_id: Some(slot.into()),
+            key_package_created_at: Some(created_at),
             key_package_ciphersuite: None,
             source: Some(1),
             evidence_revision: 0,
             current: Publication {
                 event_id: Some(event_id.clone()),
-                key_package_id: Some("slot".into()),
-                created_at: Some(900),
+                key_package_id: Some(slot.into()),
+                created_at: Some(created_at),
             },
             shared: None,
             replacements: Vec::new(),
@@ -1360,6 +1261,12 @@ mod tests {
             global_eviction: None,
             shared_evidence_revision: None,
             barriers: Vec::new(),
+            eviction_watermark: None,
+        }
+    }
+
+    fn project_with_watermark(kind: PublicKeyPackageBarrierKind) -> FollowAvailabilityState {
+        StoredAvailability {
             eviction_watermark: Some(PublicKeyPackageBarrierRecord {
                 account_id_hex: account_id(1),
                 key_package_id: "other-slot".into(),
@@ -1369,6 +1276,7 @@ mod tests {
                 observed_at: 1_100,
                 kind,
             }),
+            ..stored_ready("slot", 900)
         }
         .project(1_000, 0)
         .state
@@ -1387,26 +1295,8 @@ mod tests {
     }
 
     fn project_with_global_eviction(created_at: u64, now: u64) -> FollowAvailabilityState {
-        let event_id = "aa".repeat(32);
         StoredAvailability {
-            account_id_hex: account_id(1),
-            state: Some("ready".into()),
-            checked_at: Some(1_000),
             fresh_until: Some((now + 1_000) as i64),
-            key_package_event_id: Some(event_id.clone()),
-            key_package_id: Some("slot".into()),
-            key_package_created_at: Some(created_at as i64),
-            key_package_ciphersuite: None,
-            source: Some(1),
-            evidence_revision: 0,
-            current: Publication {
-                event_id: Some(event_id.clone()),
-                key_package_id: Some("slot".into()),
-                created_at: Some(created_at as i64),
-            },
-            shared: None,
-            replacements: Vec::new(),
-            replacement_evicted_at: Some(1_100),
             global_eviction: Some(PublicKeyPackageBarrierRecord {
                 account_id_hex: String::new(),
                 key_package_id: String::new(),
@@ -1416,17 +1306,16 @@ mod tests {
                 observed_at: 1_100,
                 kind: PublicKeyPackageBarrierKind::Deletion,
             }),
-            shared_evidence_revision: None,
-            barriers: Vec::new(),
             eviction_watermark: Some(PublicKeyPackageBarrierRecord {
                 account_id_hex: account_id(1),
                 key_package_id: "other-slot".into(),
-                event_id_hex: event_id,
+                event_id_hex: "aa".repeat(32),
                 deleted_event_id: None,
                 event_created_at: 900,
                 observed_at: 1_100,
                 kind: PublicKeyPackageBarrierKind::Replacement,
             }),
+            ..stored_ready("slot", created_at as i64)
         }
         .project(now, 0)
         .state
@@ -1500,36 +1389,24 @@ mod tests {
             insert_follow(&cache, &owner, follow, position);
         }
         insert_package(&cache, &ready_id, &event_id, 900);
-        assert!(
-            cache
-                .record_follow_availability(
-                    &owner,
-                    &ready_id,
-                    &ready(1_000, 2_000, event_id.clone())
-                )
-                .unwrap()
-        );
-        assert!(
-            cache
-                .record_follow_availability(
-                    &owner,
-                    &missing_id,
-                    &AvailabilityWrite {
-                        state: FollowAvailabilityState::NotFound,
-                        checked_at: 1_000,
-                        fresh_until: Some(1_500),
-                        key_package_event_id: None,
-                        key_package_id: None,
-                        key_package_created_at: None,
-                        key_package_ciphersuite: None,
-                        source: FollowAvailabilitySource::Network,
-                        failed: false,
-                        observed_event_ids: HashSet::new(),
-                        evidence_revision: 0,
-                        alternatives: Vec::new(),
-                    },
-                )
-                .unwrap()
+        let record = |cache: &DirectoryCache, follow: &str, value| {
+            assert!(
+                cache
+                    .record_follow_availability(&owner, follow, &value)
+                    .unwrap()
+            );
+        };
+        record(&cache, &ready_id, ready(1_000, 2_000, event_id));
+        record(
+            &cache,
+            &missing_id,
+            AvailabilityWrite {
+                state: FollowAvailabilityState::NotFound,
+                checked_at: 1_000,
+                fresh_until: Some(1_500),
+                source: FollowAvailabilitySource::Network,
+                ..Default::default()
+            },
         );
 
         let first = cache
@@ -1567,48 +1444,28 @@ mod tests {
         let expiring_id = account_id(5);
         insert_follow(&cache, &owner, &expiring_id, 3);
         insert_package(&cache, &expiring_id, &"dd".repeat(32), 900);
-        assert!(
+        record(&cache, &expiring_id, ready(1_000, 2_000, "dd".repeat(32)));
+        let state = |now, index: usize| {
             cache
-                .record_follow_availability(
-                    &owner,
-                    &expiring_id,
-                    &ready(1_000, 2_000, "dd".repeat(32)),
-                )
+                .follow_availability_page(&owner, None, 100, now)
                 .unwrap()
-        );
+                .rows[index]
+                .state
+        };
+        assert_eq!(state(1_999, 3), FollowAvailabilityState::Ready);
         assert_eq!(
-            cache
-                .follow_availability_page(&owner, None, 100, 1_999)
-                .unwrap()
-                .rows[3]
-                .state,
-            FollowAvailabilityState::Ready
-        );
-        assert_eq!(
-            cache
-                .follow_availability_page(&owner, None, 100, 2_000)
-                .unwrap()
-                .rows[3]
-                .state,
+            state(2_000, 3),
             FollowAvailabilityState::Unknown,
             "MLS not_after is exclusive"
         );
         assert_eq!(
-            cache
-                .follow_availability_page(&owner, None, 100, 1_500)
-                .unwrap()
-                .rows[1]
-                .state,
+            state(1_500, 1),
             FollowAvailabilityState::Unknown,
             "a completed negative expires"
         );
         insert_package(&cache, &missing_id, &"cc".repeat(32), 1_100);
         assert_eq!(
-            cache
-                .follow_availability_page(&owner, None, 100, 1_200)
-                .unwrap()
-                .rows[1]
-                .state,
+            state(1_200, 1),
             FollowAvailabilityState::Unknown,
             "a newer publication invalidates a negative before its TTL"
         );
@@ -1706,29 +1563,12 @@ mod tests {
         let pq_suite: u16 = 0x0020;
         let primary_hex = hex::encode(primary);
         let secondary_hex = cgka_traits::derive_suite_slot_hex(&primary, pq_suite);
-        let event_id = "aa".repeat(32);
 
         let project = |selected_created_at: i64| {
             StoredAvailability {
-                account_id_hex: account_id(1),
-                state: Some("ready".into()),
-                checked_at: Some(1_000),
-                fresh_until: Some(2_000),
-                key_package_event_id: Some(event_id.clone()),
-                key_package_id: Some(secondary_hex.clone()),
-                key_package_created_at: Some(selected_created_at),
                 key_package_ciphersuite: Some(pq_suite),
-                source: Some(1),
                 evidence_revision: 1,
-                current: Publication {
-                    event_id: Some(event_id.clone()),
-                    key_package_id: Some(secondary_hex.clone()),
-                    created_at: Some(selected_created_at),
-                },
-                shared: None,
-                replacements: Vec::new(),
                 replacement_evicted_at: Some(950),
-                global_eviction: None,
                 shared_evidence_revision: Some(1),
                 barriers: vec![PublicKeyPackageBarrierRecord {
                     account_id_hex: account_id(1),
@@ -1739,7 +1579,7 @@ mod tests {
                     observed_at: 960,
                     kind: PublicKeyPackageBarrierKind::Deletion,
                 }],
-                eviction_watermark: None,
+                ..stored_ready(&secondary_hex, selected_created_at)
             }
             .project(1_000, 0)
             .state
@@ -1843,46 +1683,32 @@ mod tests {
                 follows_created_at: 0,
             })
             .unwrap();
-        shared
-            .put_public_key_package_barrier(&PublicKeyPackageBarrierRecord {
-                account_id_hex: follow.clone(),
-                key_package_id: primary_hex.clone(),
-                event_id_hex: "cc".repeat(32),
-                deleted_event_id: None,
-                event_created_at: kp_created_at - 1,
-                observed_at: kp_created_at,
-                kind: PublicKeyPackageBarrierKind::Deletion,
-            })
-            .unwrap();
+        let project = |event_id: &str, event_created_at, observed_at| {
+            shared
+                .put_public_key_package_barrier(&PublicKeyPackageBarrierRecord {
+                    account_id_hex: follow.clone(),
+                    key_package_id: primary_hex.clone(),
+                    event_id_hex: event_id.repeat(32),
+                    deleted_event_id: None,
+                    event_created_at,
+                    observed_at,
+                    kind: PublicKeyPackageBarrierKind::Deletion,
+                })
+                .unwrap();
 
-        let before = cache
-            .follow_availability_page_with_shared(&owner, None, 100, now, 0, Some(&shared))
-            .unwrap();
-        assert_eq!(before.rows.len(), 1);
+            let page = cache
+                .follow_availability_page_with_shared(&owner, None, 100, now, 0, Some(&shared))
+                .unwrap();
+            assert_eq!(page.rows.len(), 1);
+            page.rows[0].state
+        };
         assert_eq!(
-            before.rows[0].state,
+            project("cc", kp_created_at - 1, kp_created_at),
             FollowAvailabilityState::Ready,
             "primary barrier strictly older than selected publication must allow Ready"
         );
-
-        shared
-            .put_public_key_package_barrier(&PublicKeyPackageBarrierRecord {
-                account_id_hex: follow,
-                key_package_id: primary_hex,
-                event_id_hex: "dd".repeat(32),
-                deleted_event_id: None,
-                event_created_at: kp_created_at + 50,
-                observed_at: kp_created_at + 60,
-                kind: PublicKeyPackageBarrierKind::Deletion,
-            })
-            .unwrap();
-
-        let after = cache
-            .follow_availability_page_with_shared(&owner, None, 100, now, 0, Some(&shared))
-            .unwrap();
-        assert_eq!(after.rows.len(), 1);
         assert_eq!(
-            after.rows[0].state,
+            project("dd", kp_created_at + 50, kp_created_at + 60),
             FollowAvailabilityState::Unknown,
             "upgraded Ready row must fail closed when caches hold another slot and a candidate primary barrier applies"
         );
