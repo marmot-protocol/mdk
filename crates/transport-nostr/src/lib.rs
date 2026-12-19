@@ -3356,24 +3356,7 @@ impl RelayPlaneHealth {
             notification_forwarder_lagged_notifications: forwarder.lagged_notifications,
             notification_forwarder_panics: forwarder.panics,
             notification_forwarder_unexpected_exits: forwarder.unexpected_exits,
-            account_delivery_queue_depth: account_delivery.queue_depth,
-            account_delivery_max_queue_depth: account_delivery.max_queue_depth,
-            account_delivery_dropped: account_delivery.dropped,
-            account_delivery_spilled: account_delivery.spilled,
-            account_delivery_spill_already_seen: account_delivery.spill_already_seen,
-            account_delivery_recovery_attempts: account_delivery.recovery_attempts,
-            account_delivery_recovery_successes: account_delivery.recovery_successes,
-            account_delivery_recovery_failures: account_delivery.recovery_failures,
-            account_delivery_recovery_elapsed_ms: account_delivery.recovery_elapsed_ms,
-            directory_inflight_fetches: directory.inflight_fetches,
-            directory_active_subscriptions: directory.active_subscriptions,
-            directory_auth_required_routes: directory.auth_required_routes,
-            directory_completed_fetches: directory.completed_fetches,
-            directory_coalesced_waiters: directory.coalesced_waiters,
-            directory_failed_fetches: directory.failed_fetches,
-            directory_completed_subscription_syncs: directory.completed_subscription_syncs,
-            directory_subscriptions_created: directory.subscriptions_created,
-            directory_subscriptions_removed: directory.subscriptions_removed,
+            ..Self::from_directory(directory, account_delivery)
         }
     }
 

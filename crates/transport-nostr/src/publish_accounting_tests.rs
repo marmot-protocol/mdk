@@ -229,18 +229,11 @@ async fn account_publish_classifies_against_met_required_acks() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn account_admission_and_unpolled_future_do_not_publish() {
     let fixture = AccountPublishFixture::activate().await;
+    let mut wrong = fixture.request(1);
+    wrong.account_id = MemberId::new(vec![0xB2; 32]);
     let wrong = fixture
         .adapter
-        .publish(TransportPublishRequest {
-            account_id: MemberId::new(vec![0xB2; 32]),
-            message: fixture.message.clone(),
-            target: TransportPublishTarget::Group {
-                group_id: GroupId::new(vec![0xC3; 32]),
-                transport_group_id: fixture.transport_group_id.clone(),
-                endpoints: vec![fixture.endpoint.clone()],
-            },
-            required_acks: 1,
-        })
+        .publish(wrong)
         .await
         .expect_err("wrong account");
     assert!(matches!(wrong, TransportAdapterError::AccountNotActive(_)));
@@ -266,22 +259,13 @@ async fn account_admission_and_unpolled_future_do_not_publish() {
         TransportAdapterError::PublishEndpoints(_)
     ));
 
-    let mut mismatched = fixture.message.clone();
-    mismatched.envelope = TransportEnvelope::GroupMessage {
+    let mut mismatched = fixture.request(1);
+    mismatched.message.envelope = TransportEnvelope::GroupMessage {
         transport_group_id: vec![0xEE; 32],
     };
     let mismatch = fixture
         .adapter
-        .publish(TransportPublishRequest {
-            account_id: fixture.account_id.clone(),
-            message: mismatched,
-            target: TransportPublishTarget::Group {
-                group_id: GroupId::new(vec![0xC3; 32]),
-                transport_group_id: fixture.transport_group_id.clone(),
-                endpoints: vec![fixture.endpoint.clone()],
-            },
-            required_acks: 1,
-        })
+        .publish(mismatched)
         .await
         .expect_err("envelope mismatch");
     assert!(matches!(
@@ -289,21 +273,12 @@ async fn account_admission_and_unpolled_future_do_not_publish() {
         TransportAdapterError::PublishTargetMismatch { .. }
     ));
 
-    let mut malformed = fixture.message.clone();
-    malformed.payload = b"not-json".to_vec();
-    malformed.source = TransportSource(NOSTR_SOURCE.into());
+    let mut malformed = fixture.request(1);
+    malformed.message.payload = b"not-json".to_vec();
+    malformed.message.source = TransportSource(NOSTR_SOURCE.into());
     let malformed = fixture
         .adapter
-        .publish(TransportPublishRequest {
-            account_id: fixture.account_id.clone(),
-            message: malformed,
-            target: TransportPublishTarget::Group {
-                group_id: GroupId::new(vec![0xC3; 32]),
-                transport_group_id: fixture.transport_group_id.clone(),
-                endpoints: vec![fixture.endpoint.clone()],
-            },
-            required_acks: 1,
-        })
+        .publish(malformed)
         .await
         .expect_err("malformed payload");
     assert!(matches!(malformed, TransportAdapterError::Publish(_)));
@@ -481,9 +456,7 @@ async fn successful_fanout_delivers_once_per_route_and_keeps_the_message_id() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn rejected_and_failed_publishes_do_not_invent_local_delivery() {
-    let fixture = AccountPublishFixture::activate().await;
+async fn activate_bob(fixture: &AccountPublishFixture) -> MarmotRelayPlaneAccountAdapter {
     let bob_id = MemberId::new(vec![0xB2; 32]);
     let bob = fixture
         .plane
@@ -501,6 +474,13 @@ async fn rejected_and_failed_publishes_do_not_invent_local_delivery() {
     })
     .await
     .expect("bob activation");
+    bob
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejected_and_failed_publishes_do_not_invent_local_delivery() {
+    let fixture = AccountPublishFixture::activate().await;
+    let bob = activate_bob(&fixture).await;
 
     let rejected = fixture
         .publish(
@@ -562,29 +542,13 @@ async fn rejected_and_failed_publishes_do_not_invent_local_delivery() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn account_and_direct_clones_share_one_counter() {
     let fixture = AccountPublishFixture::activate().await;
-    let bob_id = MemberId::new(vec![0xB2; 32]);
-    let bob = fixture
-        .plane
-        .account_adapter(bob_id.clone(), fixture.client.clone());
-    bob.activate_account(TransportAccountActivation {
-        account_id: bob_id.clone(),
-        inbox_endpoints: vec![fixture.endpoint.clone()],
-        group_subscriptions: vec![TransportGroupSubscription {
-            group_id: GroupId::new(vec![0xC3; 32]),
-            transport_group_id: fixture.transport_group_id.clone(),
-            endpoints: vec![fixture.endpoint.clone()],
-            retained_since: None,
-        }],
-        since: None,
-    })
-    .await
-    .expect("bob activation");
+    let bob = activate_bob(&fixture).await;
     fixture.client.set_script(PublishScript::Accept);
     let direct_a = fixture.plane.inner.transport.adapter.clone();
     let direct_b = direct_a.clone();
     let alice_request = fixture.request(1);
     let mut bob_request = fixture.request(1);
-    bob_request.account_id = bob_id;
+    bob_request.account_id = bob.account_id().clone();
     let direct_request = fixture.request(1);
     let direct_request_b = fixture.request(1);
     let alice = fixture.adapter.clone();

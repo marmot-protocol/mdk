@@ -881,6 +881,23 @@ mod tests {
         }
     }
 
+    fn assert_unsafe(policy: &RelaySafetyPolicy, url: &str) {
+        assert_eq!(
+            policy.classify_endpoint(url.into()).policy,
+            RelayEndpointPolicy::Unsafe
+        );
+        assert!(
+            policy
+                .sanitize_endpoints(endpoints(&[url]), "test")
+                .is_err()
+        );
+        assert!(
+            policy
+                .retain_safe_endpoints(endpoints(&[url]), "test")
+                .is_empty()
+        );
+    }
+
     #[test]
     fn loopback_only_mode_blocks_public_relays_and_gates_loopback_by_allow_loopback() {
         let offline = RelaySafetyPolicy::default().with_loopback_only(true);
@@ -891,20 +908,7 @@ mod tests {
             "ws://127.0.0.1:8080",
             "wss://localhost:8080",
         ] {
-            assert_eq!(
-                offline.classify_endpoint(url.into()).policy,
-                RelayEndpointPolicy::Unsafe
-            );
-            assert!(
-                offline
-                    .sanitize_endpoints(endpoints(&[url]), "test")
-                    .is_err()
-            );
-            assert!(
-                offline
-                    .retain_safe_endpoints(endpoints(&[url]), "test")
-                    .is_empty()
-            );
+            assert_unsafe(&offline, url);
         }
 
         let local_dev = RelaySafetyPolicy::with_allow_loopback(true).with_loopback_only(true);
@@ -929,20 +933,7 @@ mod tests {
             "ws://10.0.0.1:8080",
             "wss://relay.onion",
         ] {
-            assert_eq!(
-                local_dev.classify_endpoint(rejected.into()).policy,
-                RelayEndpointPolicy::Unsafe
-            );
-            assert!(
-                local_dev
-                    .sanitize_endpoints(endpoints(&[rejected]), "test")
-                    .is_err()
-            );
-            assert!(
-                local_dev
-                    .retain_safe_endpoints(endpoints(&[rejected]), "test")
-                    .is_empty()
-            );
+            assert_unsafe(&local_dev, rejected);
         }
         let filtered = local_dev.retain_safe_endpoints(
             endpoints(&["wss://relay.example", "ws://127.0.0.1:8080"]),
@@ -962,20 +953,7 @@ mod tests {
                 "wss://relay.onion",
                 "wss://RELAY.ONION.",
             ] {
-                assert_eq!(
-                    policy.classify_endpoint(url.into()).policy,
-                    RelayEndpointPolicy::Unsafe
-                );
-                assert!(
-                    policy
-                        .sanitize_endpoints(endpoints(&[url]), "test")
-                        .is_err()
-                );
-                assert!(
-                    policy
-                        .retain_safe_endpoints(endpoints(&[url]), "test")
-                        .is_empty()
-                );
+                assert_unsafe(&policy, url);
             }
             assert!(
                 policy

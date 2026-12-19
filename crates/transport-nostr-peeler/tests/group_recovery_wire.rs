@@ -14,8 +14,8 @@ use nostr::prelude::{
 };
 use transport_nostr_peeler::{
     GROUP_RECOVERY_PROTOCOL_TAG, GROUP_RECOVERY_PROTOCOL_VERSION, KIND_MDK_GROUP_RECOVERY_RUMOR,
-    MAX_GROUP_RECOVERY_EVENT_BYTES, MarmotNostrSigner, NostrInboxSealer, NostrTransportEvent,
-    gift_wrap_rumor,
+    MAX_GROUP_RECOVERY_EVENT_BYTES, MarmotNostrSigner, MarmotSignerError, NostrInboxSealer,
+    NostrTransportEvent, SignerFuture, gift_wrap_rumor,
 };
 
 #[derive(Debug)]
@@ -24,73 +24,53 @@ struct OnceSigner {
     consumed: Mutex<HashSet<String>>,
 }
 
-impl transport_nostr_peeler::MarmotNostrSigner for OnceSigner {
-    fn get_public_key(
-        &self,
-    ) -> transport_nostr_peeler::SignerFuture<
-        '_,
-        Result<PublicKey, transport_nostr_peeler::MarmotSignerError>,
-    > {
-        transport_nostr_peeler::MarmotNostrSigner::get_public_key(&self.keys)
+impl MarmotNostrSigner for OnceSigner {
+    fn get_public_key(&self) -> SignerFuture<'_, Result<PublicKey, MarmotSignerError>> {
+        MarmotNostrSigner::get_public_key(&self.keys)
     }
 
     fn sign_event(
         &self,
         unsigned: UnsignedEvent,
-    ) -> transport_nostr_peeler::SignerFuture<
-        '_,
-        Result<Event, transport_nostr_peeler::MarmotSignerError>,
-    > {
-        transport_nostr_peeler::MarmotNostrSigner::sign_event(&self.keys, unsigned)
+    ) -> SignerFuture<'_, Result<Event, MarmotSignerError>> {
+        MarmotNostrSigner::sign_event(&self.keys, unsigned)
     }
 
     fn nip04_encrypt<'a>(
         &'a self,
         public_key: &'a PublicKey,
         content: &'a str,
-    ) -> transport_nostr_peeler::SignerFuture<
-        'a,
-        Result<String, transport_nostr_peeler::MarmotSignerError>,
-    > {
-        transport_nostr_peeler::MarmotNostrSigner::nip04_encrypt(&self.keys, public_key, content)
+    ) -> SignerFuture<'a, Result<String, MarmotSignerError>> {
+        MarmotNostrSigner::nip04_encrypt(&self.keys, public_key, content)
     }
 
     fn nip04_decrypt<'a>(
         &'a self,
         public_key: &'a PublicKey,
         payload: &'a str,
-    ) -> transport_nostr_peeler::SignerFuture<
-        'a,
-        Result<String, transport_nostr_peeler::MarmotSignerError>,
-    > {
-        transport_nostr_peeler::MarmotNostrSigner::nip04_decrypt(&self.keys, public_key, payload)
+    ) -> SignerFuture<'a, Result<String, MarmotSignerError>> {
+        MarmotNostrSigner::nip04_decrypt(&self.keys, public_key, payload)
     }
 
     fn nip44_encrypt<'a>(
         &'a self,
         public_key: &'a PublicKey,
         content: &'a str,
-    ) -> transport_nostr_peeler::SignerFuture<
-        'a,
-        Result<String, transport_nostr_peeler::MarmotSignerError>,
-    > {
-        transport_nostr_peeler::MarmotNostrSigner::nip44_encrypt(&self.keys, public_key, content)
+    ) -> SignerFuture<'a, Result<String, MarmotSignerError>> {
+        MarmotNostrSigner::nip44_encrypt(&self.keys, public_key, content)
     }
 
     fn nip44_decrypt<'a>(
         &'a self,
         public_key: &'a PublicKey,
         payload: &'a str,
-    ) -> transport_nostr_peeler::SignerFuture<
-        'a,
-        Result<String, transport_nostr_peeler::MarmotSignerError>,
-    > {
+    ) -> SignerFuture<'a, Result<String, MarmotSignerError>> {
         // An external signer may issue a one-use decryption grant per layer.
         // Trial classification must not spend the grant before actual admission.
         if !self.consumed.lock().unwrap().insert(payload.to_owned()) {
             return Box::pin(async { Err("decryption grant already consumed".into()) });
         }
-        transport_nostr_peeler::MarmotNostrSigner::nip44_decrypt(&self.keys, public_key, payload)
+        MarmotNostrSigner::nip44_decrypt(&self.keys, public_key, payload)
     }
 }
 
@@ -142,6 +122,13 @@ fn rumor(author: &Keys, receiver: &Keys, content: String, protocol: Vec<Tag>) ->
         .finalize_unsigned(author.public_key())
 }
 
+fn unmarked_carrier(sender: &Keys, receiver: &Keys, inner: UnsignedEvent) -> TransportMessage {
+    let wrapped = GiftWrapBuilder::new(receiver.public_key(), inner)
+        .finalize(sender)
+        .unwrap();
+    transport_message(&wrapped)
+}
+
 // Construct independently signed outer and inner protocol tags to exercise the
 // trust boundary, not just the production wrapper's matching-tag construction.
 fn signed_carrier(sender: &Keys, receiver: &Keys, rumor: UnsignedEvent) -> TransportMessage {
@@ -149,7 +136,11 @@ fn signed_carrier(sender: &Keys, receiver: &Keys, rumor: UnsignedEvent) -> Trans
         .extra_tags([protocol_tag()])
         .finalize(sender)
         .unwrap();
-    NostrTransportEvent::from_nostr_event(&event)
+    transport_message(&event)
+}
+
+fn transport_message(event: &Event) -> TransportMessage {
+    NostrTransportEvent::from_nostr_event(event)
         .unwrap()
         .to_transport_message()
         .unwrap()
@@ -204,13 +195,7 @@ async fn recovery_unmarked_dispatch() {
         String::from_utf8(request().encode().unwrap()).unwrap(),
         vec![protocol_tag()],
     );
-    let wrapped = GiftWrapBuilder::new(receiver.public_key(), inner)
-        .finalize(&sender)
-        .unwrap();
-    let message = NostrTransportEvent::from_nostr_event(&wrapped)
-        .unwrap()
-        .to_transport_message()
-        .unwrap();
+    let message = unmarked_carrier(&sender, &receiver, inner);
     assert_eq!(
         peel_recovery(&to, &message).await.unwrap(),
         AuthenticatedGroupRecovery {
@@ -250,13 +235,7 @@ async fn welcome_stays_ordinary() {
             ])
             .tags(markers)
             .finalize_unsigned(sender.public_key());
-        let wrapped = GiftWrapBuilder::new(receiver.public_key(), inner)
-            .finalize(&sender)
-            .unwrap();
-        let message = NostrTransportEvent::from_nostr_event(&wrapped)
-            .unwrap()
-            .to_transport_message()
-            .unwrap();
+        let message = unmarked_carrier(&sender, &receiver, inner);
         let peeled = to.unseal(&message).await.unwrap();
         assert!(matches!(
             peeled.content,
@@ -279,25 +258,13 @@ async fn unmarked_bad_inner_rejected() {
         vec![Tag::custom(GROUP_RECOVERY_PROTOCOL_TAG, ["1", "extra"])],
     ] {
         let inner = rumor(&sender, &receiver, content.clone(), markers);
-        let wrapped = GiftWrapBuilder::new(receiver.public_key(), inner)
-            .finalize(&sender)
-            .unwrap();
-        let message = NostrTransportEvent::from_nostr_event(&wrapped)
-            .unwrap()
-            .to_transport_message()
-            .unwrap();
+        let message = unmarked_carrier(&sender, &receiver, inner);
         assert!(peel_recovery(&to, &message).await.is_err());
         assert!(to.unseal(&message).await.is_err());
     }
     let mut unsupported = rumor(&sender, &receiver, content, vec![protocol_tag()]);
     unsupported.kind = Kind::TextNote;
-    let wrapped = GiftWrapBuilder::new(receiver.public_key(), unsupported)
-        .finalize(&sender)
-        .unwrap();
-    let message = NostrTransportEvent::from_nostr_event(&wrapped)
-        .unwrap()
-        .to_transport_message()
-        .unwrap();
+    let message = unmarked_carrier(&sender, &receiver, unsupported);
     assert!(peel_recovery(&to, &message).await.is_err());
     assert!(to.unseal(&message).await.is_err());
 }
@@ -332,28 +299,22 @@ async fn recovery_account_roundtrip() {
         // this separate device proof against the persisted MLS public key.
         device_signature: vec![10; 64],
     };
-    for (message, from, to, sender, receiver) in [
-        (
-            request(),
-            &recovering_peeler,
-            &coordinator_peeler,
-            &recovering,
-            &coordinator,
-        ),
-        (
-            challenge,
-            &coordinator_peeler,
-            &recovering_peeler,
-            &coordinator,
-            &recovering,
-        ),
-        (
-            grant,
-            &recovering_peeler,
-            &coordinator_peeler,
-            &recovering,
-            &coordinator,
-        ),
+    let from_recovering = (
+        &recovering_peeler,
+        &coordinator_peeler,
+        &recovering,
+        &coordinator,
+    );
+    let from_coordinator = (
+        &coordinator_peeler,
+        &recovering_peeler,
+        &coordinator,
+        &recovering,
+    );
+    for (message, (from, to, sender, receiver)) in [
+        (request(), from_recovering),
+        (challenge, from_coordinator),
+        (grant, from_recovering),
     ] {
         let wrapped = from
             .seal_group_recovery(&message, &member(receiver))
@@ -535,10 +496,7 @@ async fn recovery_strict_tags() {
             )
             .finalize(&sender)
             .unwrap();
-        let message = NostrTransportEvent::from_nostr_event(&event)
-            .unwrap()
-            .to_transport_message()
-            .unwrap();
+        let message = transport_message(&event);
         assert_eq!(
             peel_recovery(&to, &message).await.unwrap().message,
             request(),
