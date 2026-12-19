@@ -221,12 +221,8 @@ fn pruned_group_outcome(
 
 fn failed_group_outcome(group_id_hex: &str, failure_kind: &str) -> RetentionSweepGroupOutcome {
     RetentionSweepGroupOutcome {
-        group_id_hex: group_id_hex.to_owned(),
-        status: RetentionSweepStatus::Failed,
-        pruned_messages: 0,
-        secrets_deleted: 0,
-        media_ciphertext_sha256: Vec::new(),
         failure_kind: Some(failure_kind.to_owned()),
+        ..empty_group_outcome(group_id_hex, RetentionSweepStatus::Failed)
     }
 }
 
@@ -373,8 +369,7 @@ mod tests {
         assert_eq!(outcomes[3].media_ciphertext_sha256, vec!["dd".repeat(32)]);
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn sweep_prunes_expiring_rows_in_non_chat_list_groups() {
+    fn retention_app() -> (tempfile::TempDir, crate::MarmotApp) {
         use std::sync::Arc;
 
         let dir = tempfile::tempdir().unwrap();
@@ -383,6 +378,23 @@ mod tests {
             .unwrap();
         let app = crate::MarmotApp::with_relay(dir.path(), "wss://retention.example")
             .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
+        (dir, app)
+    }
+
+    fn timeline(app: &crate::MarmotApp, group_id_hex: String) -> crate::TimelinePage {
+        app.timeline_messages_with_query(
+            "alice",
+            crate::TimelineMessageQuery {
+                group_id_hex: Some(group_id_hex),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sweep_prunes_expiring_rows_in_non_chat_list_groups() {
+        let (_dir, app) = retention_app();
         let mut client = app.client("alice").await.unwrap();
         let group_id = client
             .create_group("hidden retention", &[])
@@ -403,15 +415,7 @@ mod tests {
             .into_iter()
             .next()
             .expect("send accepted");
-        let expires_at = app
-            .timeline_messages_with_query(
-                "alice",
-                crate::TimelineMessageQuery {
-                    group_id_hex: Some(group_id_hex.clone()),
-                    ..crate::TimelineMessageQuery::default()
-                },
-            )
-            .unwrap()
+        let expires_at = timeline(&app, group_id_hex.clone())
             .messages
             .into_iter()
             .find(|message| message.message_id_hex == sent_id)
@@ -466,17 +470,10 @@ mod tests {
         assert_eq!(outcome.status, RetentionSweepStatus::Pruned);
         assert!(outcome.pruned_messages >= 1);
         assert!(
-            !app.timeline_messages_with_query(
-                "alice",
-                crate::TimelineMessageQuery {
-                    group_id_hex: Some(group_id_hex),
-                    ..crate::TimelineMessageQuery::default()
-                },
-            )
-            .unwrap()
-            .messages
-            .iter()
-            .any(|message| message.message_id_hex == sent_id),
+            !timeline(&app, group_id_hex)
+                .messages
+                .iter()
+                .any(|message| message.message_id_hex == sent_id),
             "expired row in hidden/non-chat-list group must be pruned"
         );
     }
@@ -487,15 +484,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn sweep_prunes_read_expired_rows_alongside_unread_expired_row() {
         use cgka_traits::app_event::AppMessageRetentionDecision;
-        use std::sync::Arc;
         use storage_sqlite::StoredAppEvent;
 
-        let dir = tempfile::tempdir().unwrap();
-        marmot_account::AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = crate::MarmotApp::with_relay(dir.path(), "wss://retention.example")
-            .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
+        let (_dir, app) = retention_app();
         let mut client = app.client("alice").await.unwrap();
         let group_id = client
             .create_group("partial retention", &[])
@@ -545,27 +536,23 @@ mod tests {
         );
 
         let first = client.sweep_expired_retention(sweep_now_ms).unwrap();
-        let outcome = first
-            .groups
-            .iter()
-            .find(|g| g.group_id_hex == group_id_hex)
-            .expect("group reported");
+        let outcome_for = |report: RetentionSweepReport| {
+            report
+                .groups
+                .into_iter()
+                .find(|g| g.group_id_hex == group_id_hex)
+                .expect("group reported")
+        };
+        let outcome = outcome_for(first);
         assert_eq!(outcome.status, RetentionSweepStatus::Pruned);
         assert_eq!(outcome.pruned_messages, 1);
 
         let timeline_ids = || -> Vec<String> {
-            app.timeline_messages_with_query(
-                "alice",
-                crate::TimelineMessageQuery {
-                    group_id_hex: Some(group_id_hex.clone()),
-                    ..crate::TimelineMessageQuery::default()
-                },
-            )
-            .unwrap()
-            .messages
-            .into_iter()
-            .map(|m| m.message_id_hex)
-            .collect()
+            timeline(&app, group_id_hex.clone())
+                .messages
+                .into_iter()
+                .map(|m| m.message_id_hex)
+                .collect()
         };
         assert_eq!(timeline_ids(), vec!["msg-unread-new"]);
 
@@ -573,11 +560,7 @@ mod tests {
         // repeat sweep defers as unread rather than spinning.
         assert_eq!(client.next_retention_sweep_due(sweep_now_ms).unwrap(), None);
         let second = client.sweep_expired_retention(sweep_now_ms).unwrap();
-        let outcome = second
-            .groups
-            .iter()
-            .find(|g| g.group_id_hex == group_id_hex)
-            .expect("group reported");
+        let outcome = outcome_for(second);
         assert_eq!(outcome.status, RetentionSweepStatus::DeferredUnread);
 
         // Once read, the remaining unread expired row becomes due and prunes.
@@ -588,11 +571,7 @@ mod tests {
             Some(sweep_now_ms)
         );
         let third = client.sweep_expired_retention(sweep_now_ms).unwrap();
-        let outcome = third
-            .groups
-            .iter()
-            .find(|g| g.group_id_hex == group_id_hex)
-            .expect("group reported");
+        let outcome = outcome_for(third);
         assert_eq!(outcome.status, RetentionSweepStatus::Pruned);
         assert_eq!(outcome.pruned_messages, 1);
         assert!(timeline_ids().is_empty());

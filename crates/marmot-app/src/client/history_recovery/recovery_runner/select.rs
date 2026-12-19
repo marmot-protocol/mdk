@@ -139,6 +139,16 @@ pub(super) enum PickMany {
     },
 }
 
+impl PickMany {
+    fn from_units(units: Vec<PickedWork>, next_due: Option<u64>) -> Self {
+        if units.is_empty() {
+            Self::Idle { next_due }
+        } else {
+            Self::Units { units, next_due }
+        }
+    }
+}
+
 /// What the runner keeps in memory between steps. A restart forgets it,
 /// which costs order and at most one extra attempt per best-effort relay,
 /// never debt.
@@ -1048,14 +1058,7 @@ pub(super) fn pick_many(
             fenced: primary_fenced,
         });
     }
-    if picked.is_empty() {
-        PickMany::Idle { next_due }
-    } else {
-        PickMany::Units {
-            units: picked,
-            next_due,
-        }
-    }
+    PickMany::from_units(picked, next_due)
 }
 
 /// Pick up to `max_lanes` due re-checks on distinct relays (excluding
@@ -1139,14 +1142,7 @@ fn pick_rechecks_many(
             fenced: false,
         });
     }
-    if picked.is_empty() {
-        PickMany::Idle { next_due }
-    } else {
-        PickMany::Units {
-            units: picked,
-            next_due,
-        }
-    }
+    PickMany::from_units(picked, next_due)
 }
 
 /// What one debt quantum will fetch, planned in the begin turn. Not `Debug`.
@@ -1571,6 +1567,44 @@ mod tests {
         }
     }
 
+    fn seed_survey(
+        app: &SqliteAppStorage,
+        debt_route: &TransportReconciliationRoute,
+        recheck_route: &TransportReconciliationRoute,
+    ) {
+        for relay in [RELAY_A, RELAY_B] {
+            app.record_recovery_relay_caps(
+                relay,
+                Some(RecoveryRelayCaps {
+                    max_limit: Some(500),
+                    negentropy: true,
+                }),
+                NOW,
+            )
+            .unwrap();
+        }
+        app.widen_recovery_coverage_goals(
+            &[debt_route.clone(), recheck_route.clone()],
+            FLOOR,
+            CopyFloorReason::Clamp,
+        )
+        .unwrap();
+        // `recheck_route` is fully covered on `RELAY_A` so it has zero debt and a due re-check.
+        app.record_recovery_coverage(
+            &[RecoveryCoverageSlice {
+                route: recheck_route,
+                relay: RELAY_A,
+                since_seconds: FLOOR,
+                until_seconds: NOW,
+                proof: RecoveryCoverageProof::LiveBoundary,
+            }],
+            NOW,
+        )
+        .unwrap();
+        app.make_recovery_recheck_due(recheck_route, Some(RELAY_A), None)
+            .unwrap();
+    }
+
     #[test]
     fn background_survey_skips_rechecks_when_eligible_required_debt_exists_and_runs_otherwise() {
         thread_local! {
@@ -1589,44 +1623,7 @@ mod tests {
         let debt_route = group(1);
         let recheck_route = group(2);
 
-        app.record_recovery_relay_caps(
-            RELAY_A,
-            Some(RecoveryRelayCaps {
-                max_limit: Some(500),
-                negentropy: true,
-            }),
-            NOW,
-        )
-        .unwrap();
-        app.record_recovery_relay_caps(
-            RELAY_B,
-            Some(RecoveryRelayCaps {
-                max_limit: Some(500),
-                negentropy: true,
-            }),
-            NOW,
-        )
-        .unwrap();
-        app.widen_recovery_coverage_goals(
-            &[debt_route.clone(), recheck_route.clone()],
-            FLOOR,
-            CopyFloorReason::Clamp,
-        )
-        .unwrap();
-        // `recheck_route` is fully covered on `RELAY_A` so it has zero debt and a due re-check.
-        app.record_recovery_coverage(
-            &[RecoveryCoverageSlice {
-                route: &recheck_route,
-                relay: RELAY_A,
-                since_seconds: FLOOR,
-                until_seconds: NOW,
-                proof: RecoveryCoverageProof::LiveBoundary,
-            }],
-            NOW,
-        )
-        .unwrap();
-        app.make_recovery_recheck_due(&recheck_route, Some(RELAY_A), None)
-            .unwrap();
+        seed_survey(&app, &debt_route, &recheck_route);
 
         let tails = StaticTails;
         let stalled = Stalled::default();
@@ -1836,36 +1833,7 @@ mod tests {
         let debt_route = group(1);
         let recheck_route = group(2);
 
-        for relay in [RELAY_A, RELAY_B] {
-            app.record_recovery_relay_caps(
-                relay,
-                Some(RecoveryRelayCaps {
-                    max_limit: Some(500),
-                    negentropy: true,
-                }),
-                NOW,
-            )
-            .unwrap();
-        }
-        app.widen_recovery_coverage_goals(
-            &[debt_route.clone(), recheck_route.clone()],
-            FLOOR,
-            CopyFloorReason::Clamp,
-        )
-        .unwrap();
-        app.record_recovery_coverage(
-            &[RecoveryCoverageSlice {
-                route: &recheck_route,
-                relay: RELAY_A,
-                since_seconds: FLOOR,
-                until_seconds: NOW,
-                proof: RecoveryCoverageProof::LiveBoundary,
-            }],
-            NOW,
-        )
-        .unwrap();
-        app.make_recovery_recheck_due(&recheck_route, Some(RELAY_A), None)
-            .unwrap();
+        seed_survey(&app, &debt_route, &recheck_route);
 
         let routes = vec![
             runner_route(debt_route.clone(), 1, &[RELAY_B], &[]),
@@ -1883,9 +1851,7 @@ mod tests {
         let mut memory = Memory::default();
         let mut windows = BackgroundWindows::new();
 
-        // First survey finds eligible required debt and skips rechecks.
-        let mut now = NOW;
-        let initial = {
+        let mut run_survey = |memory: &Memory, now| {
             let local_holds = memory.active_local_holds(now);
             let turn = DebtTurn {
                 app: &app,
@@ -1917,6 +1883,10 @@ mod tests {
             )
             .unwrap()
         };
+
+        // First survey finds eligible required debt and skips rechecks.
+        let mut now = NOW;
+        let initial = run_survey(&memory, now);
         assert_eq!(initial.candidates.len(), 1);
         assert!(initial.rechecks.is_empty());
         let debt_candidate = initial.candidates[0].clone();
@@ -1936,36 +1906,7 @@ mod tests {
             let hold_until = memory.local.until(&debt_candidate.key);
             assert!(hold_until > now);
 
-            let local_holds = memory.active_local_holds(now);
-            let turn = DebtTurn {
-                app: &app,
-                routes: &routes,
-                inbox: [0u8; 32],
-                now,
-                tails: &tails,
-                live_counts: &[],
-                live_held_frames: &empty_held,
-                audit: &noop_audit,
-                audits: false,
-                repair_until: None,
-            };
-            let mut admission = Admission::new(&turn);
-            let given_up = admission.given_up_groups().unwrap();
-            let mut uncover_mark = None;
-            let surveyed = survey(
-                &turn,
-                &policy,
-                &stalled,
-                &mut admission,
-                &given_up,
-                Some(BackgroundSurvey {
-                    visit_ends: &visits,
-                    windows: &mut windows,
-                    uncover_mark: &mut uncover_mark,
-                    local_holds: &local_holds,
-                }),
-            )
-            .unwrap();
+            let surveyed = run_survey(&memory, now);
             assert_eq!(
                 surveyed.rechecks.len(),
                 1,
