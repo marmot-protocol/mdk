@@ -19,8 +19,11 @@
 )]
 
 use cgka_engine::feature_registry::FeatureRegistry;
-use cgka_engine::{ConvergenceClock, EngineBuilder};
-use cgka_traits::engine::{CgkaEngine, CreateGroupRequest, GroupEvent, SendIntent, SendResult};
+use cgka_engine::{ConvergenceClock, Engine, EngineBuilder};
+use cgka_traits::engine::{
+    CgkaEngine, CreateGroupRequest, GroupEvent, KeyPackage, OutboundWelcome, SendIntent, SendResult,
+};
+use cgka_traits::engine_state::PendingStateRef;
 use cgka_traits::error::PeelerError;
 use cgka_traits::group_context::GroupContextSnapshot;
 use cgka_traits::ingest::{PeeledContent, PeeledMessage};
@@ -30,7 +33,7 @@ use cgka_traits::storage::{CommittedRosterStorage, GroupStorage, MessageStorage}
 use cgka_traits::transport::{
     EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage, TransportSource,
 };
-use cgka_traits::types::{EpochId, MessageId};
+use cgka_traits::types::{EpochId, GroupId, MessageId};
 use storage_sqlite::{SqlCipherKey, SqliteAccountStorage};
 
 use crate::support;
@@ -104,16 +107,20 @@ impl TransportPeeler for MockPeeler {
     }
 }
 
-fn build_client(
+fn client_builder(
     storage: SqliteAccountStorage,
     identity: &[u8],
-) -> cgka_engine::Engine<SqliteAccountStorage> {
+) -> EngineBuilder<SqliteAccountStorage> {
     EngineBuilder::new(storage)
         .legacy_compatibility_profile()
         .identity(pad32(identity))
         .account_identity_proof_signer(proof_signer(identity))
-        .feature_registry(FeatureRegistry::new())
         .peeler(Box::new(MockPeeler))
+}
+
+fn build_client(storage: SqliteAccountStorage, identity: &[u8]) -> Engine<SqliteAccountStorage> {
+    client_builder(storage, identity)
+        .feature_registry(FeatureRegistry::new())
         .build()
         .expect("build engine")
 }
@@ -134,20 +141,45 @@ fn selfremove_registry() -> FeatureRegistry {
     r
 }
 
-fn build_selfremove_client(
-    storage: SqliteAccountStorage,
-    identity: &[u8],
-    clock: std::sync::Arc<dyn cgka_engine::ConvergenceClock>,
-) -> cgka_engine::Engine<SqliteAccountStorage> {
-    EngineBuilder::new(storage)
-        .legacy_compatibility_profile()
-        .identity(pad32(identity))
-        .account_identity_proof_signer(proof_signer(identity))
-        .feature_registry(selfremove_registry())
-        .convergence_clock(clock)
-        .peeler(Box::new(MockPeeler))
-        .build()
-        .expect("build engine")
+fn stage_group(
+    alice: &mut Engine<SqliteAccountStorage>,
+    name: &str,
+    members: Vec<KeyPackage>,
+) -> (GroupId, PendingStateRef, Vec<OutboundWelcome>) {
+    let (group_id, create) = alice
+        .create_group(CreateGroupRequest {
+            name: name.into(),
+            description: String::new(),
+            members,
+            required_features: vec![],
+            app_components: vec![],
+            initial_admins: vec![],
+        })
+        .unwrap();
+    match create {
+        SendResult::GroupCreated { pending, welcomes } => (group_id, pending, welcomes),
+        other => panic!("expected GroupCreated, got {other:?}"),
+    }
+}
+
+fn stage_invite(
+    alice: &mut Engine<SqliteAccountStorage>,
+    group_id: &GroupId,
+    key_package: KeyPackage,
+) -> (PendingStateRef, Vec<OutboundWelcome>) {
+    match alice
+        .send(SendIntent::Invite {
+            group_id: group_id.clone(),
+            key_packages: vec![key_package],
+            initial_admins: vec![],
+        })
+        .unwrap()
+    {
+        SendResult::GroupEvolution {
+            pending, welcomes, ..
+        } => (pending, welcomes),
+        other => panic!("expected GroupEvolution, got {other:?}"),
+    }
 }
 
 /// Crash after staging an invite (publish-before-apply leaves a persisted
@@ -175,21 +207,8 @@ fn reopen_after_crash_during_publish_recovers_stranded_pending_commit() {
         let mut carol = build_client(carol_store, b"carol-pcr");
 
         let bob_kp = bob.fresh_key_package().unwrap();
-        let (gid, create) = alice
-            .create_group(CreateGroupRequest {
-                name: "pcr".into(),
-                description: "".into(),
-                members: vec![bob_kp],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            })
-            .unwrap();
-        group_id = gid.clone();
-        let pending = match create {
-            SendResult::GroupCreated { pending, .. } => pending,
-            other => panic!("expected GroupCreated, got {other:?}"),
-        };
+        let (gid, pending, _) = stage_group(&mut alice, "pcr", vec![bob_kp]);
+        group_id = gid;
         alice.confirm_published(pending).unwrap();
         assert_eq!(alice.epoch(&group_id).unwrap(), EpochId(1));
         assert_eq!(alice.members(&group_id).unwrap().len(), 2);
@@ -199,23 +218,12 @@ fn reopen_after_crash_during_publish_recovers_stranded_pending_commit() {
         // storage but does NOT merge it; the projection puts carol in the
         // member list immediately.
         let carol_kp = carol.fresh_key_package().unwrap();
-        let invite = alice
-            .send(SendIntent::Invite {
-                group_id: group_id.clone(),
-                key_packages: vec![carol_kp],
-                initial_admins: vec![],
-            })
-            .unwrap();
-        stranded_welcome_id = match invite {
-            SendResult::GroupEvolution { welcomes, .. } => {
-                seal_and_bind(&mut alice, &welcomes)
-                    .into_iter()
-                    .next()
-                    .expect("invite produces a Welcome")
-                    .id
-            }
-            other => panic!("expected GroupEvolution, got {other:?}"),
-        };
+        let (_, welcomes) = stage_invite(&mut alice, &group_id, carol_kp);
+        stranded_welcome_id = seal_and_bind(&mut alice, &welcomes)
+            .into_iter()
+            .next()
+            .expect("invite produces a Welcome")
+            .id;
         assert_eq!(
             alice.members(&group_id).unwrap().len(),
             3,
@@ -324,17 +332,7 @@ fn reopen_after_crash_during_publish_recovers_stranded_pending_commit() {
         b"carol-pcr-2",
     );
     let carol_kp = carol.fresh_key_package().unwrap();
-    let retry = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![carol_kp],
-            initial_admins: vec![],
-        })
-        .expect("post-recovery invite must succeed");
-    let retry_pending = match retry {
-        SendResult::GroupEvolution { pending, .. } => pending,
-        other => panic!("expected GroupEvolution, got {other:?}"),
-    };
+    let (retry_pending, _) = stage_invite(&mut alice, &group_id, carol_kp);
     alice.confirm_published(retry_pending).unwrap();
     assert_eq!(alice.epoch(&group_id).unwrap(), EpochId(2));
     assert_eq!(alice.members(&group_id).unwrap().len(), 3);
@@ -362,6 +360,13 @@ fn reopen_preserves_deferred_selfremove_auto_commit() {
     let key = SqlCipherKey::raw([0x42; 32]);
 
     let clock = cgka_engine::ManualConvergenceClock::new(0, 10_000);
+    let build_selfremove_client = |storage, identity: &[u8]| {
+        client_builder(storage, identity)
+            .feature_registry(selfremove_registry())
+            .convergence_clock(std::sync::Arc::new(clock.clone()))
+            .build()
+            .expect("build engine")
+    };
     let group_id;
     let bob_member_id;
 
@@ -372,41 +377,18 @@ fn reopen_preserves_deferred_selfremove_auto_commit() {
         let alice_store = SqliteAccountStorage::open_encrypted(&alice_path, &key).unwrap();
         let bob_store = SqliteAccountStorage::in_memory_for_test().unwrap();
         let carol_store = SqliteAccountStorage::in_memory_for_test().unwrap();
-        let mut alice = build_selfremove_client(
-            alice_store,
-            b"alice-dsr",
-            std::sync::Arc::new(clock.clone()),
-        );
-        let mut bob =
-            build_selfremove_client(bob_store, b"bob-dsr", std::sync::Arc::new(clock.clone()));
-        let mut carol = build_selfremove_client(
-            carol_store,
-            b"carol-dsr",
-            std::sync::Arc::new(clock.clone()),
-        );
+        let mut alice = build_selfremove_client(alice_store, b"alice-dsr");
+        let mut bob = build_selfremove_client(bob_store, b"bob-dsr");
+        let mut carol = build_selfremove_client(carol_store, b"carol-dsr");
         bob_member_id = bob.self_id();
 
         let bob_kp = bob.fresh_key_package().unwrap();
         let carol_kp = carol.fresh_key_package().unwrap();
-        let (gid, create) = alice
-            .create_group(CreateGroupRequest {
-                name: "dsr".into(),
-                description: "".into(),
-                members: vec![bob_kp, carol_kp],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            })
-            .unwrap();
-        group_id = gid.clone();
-        let (welcome_for_bob, _welcome_for_carol) = match create {
-            SendResult::GroupCreated { pending, welcomes } => {
-                let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-                alice.confirm_published(pending).unwrap();
-                (welcomes.remove(0), welcomes.remove(0))
-            }
-            other => panic!("expected GroupCreated, got {other:?}"),
-        };
+        let (gid, pending, welcomes) = stage_group(&mut alice, "dsr", vec![bob_kp, carol_kp]);
+        group_id = gid;
+        let mut welcomes = seal_and_bind(&mut alice, &welcomes);
+        alice.confirm_published(pending).unwrap();
+        let (welcome_for_bob, _welcome_for_carol) = (welcomes.remove(0), welcomes.remove(0));
         join_raw(&mut bob, welcome_for_bob).unwrap();
         assert_eq!(alice.epoch(&group_id).unwrap(), EpochId(1));
         assert_eq!(alice.members(&group_id).unwrap().len(), 3);
@@ -462,11 +444,7 @@ fn reopen_preserves_deferred_selfremove_auto_commit() {
         "forward-projected leave persisted across the crash"
     );
 
-    let mut alice = build_selfremove_client(
-        reopened_store,
-        b"alice-dsr",
-        std::sync::Arc::new(clock.clone()),
-    );
+    let mut alice = build_selfremove_client(reopened_store, b"alice-dsr");
     alice
         .hydrate_all_stored_groups()
         .expect("hydrate must not error on a deferred selfremove");
