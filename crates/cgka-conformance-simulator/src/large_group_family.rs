@@ -4,16 +4,14 @@
 //! width, traffic balance, formation, and disruption explicit in replay
 //! metadata. Cases are finite and use the ordinary Scenario IR executor.
 
-use crate::{
-    GeneratedScenarioCase, GeneratedSubjectKind, GeneratedWorkloadProfileV1,
-    POST_QUANTUM_CIPHERSUITE, QuiescencePolicy, ScenarioMessageSelectorV2,
-    ScenarioOutboundSelection, ScenarioSpec, ScenarioStep, ScenarioTransportClass,
-    SubjectOutboundOutcome, TraceExpectation,
+use crate::family::{
+    deliver_and_tick, drain_outbound, invite, labelled_confirmations, pq_group_expectation,
+    pressure_setup, remove_member, send_app,
 };
-use cgka_engine::DEFAULT_CIPHERSUITE;
-use cgka_traits::app_components::{
-    ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID, GROUP_REINIT_COMPONENT_ID,
-    NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
+use crate::{
+    GeneratedScenarioCase, GeneratedSubjectKind, GeneratedWorkloadProfileV1, QuiescencePolicy,
+    ScenarioMessageSelectorV2, ScenarioSpec, ScenarioStep, ScenarioTransportClass,
+    TraceExpectation,
 };
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
@@ -193,7 +191,7 @@ struct BuiltCase {
     expected: Vec<TraceExpectation>,
     final_admins: Vec<String>,
     active_committers: Vec<String>,
-    authored_applications: Vec<(String, String)>,
+    application_message_count: usize,
     retained_joiners: BTreeSet<String>,
 }
 
@@ -245,17 +243,11 @@ fn generate_large_group_pressure_case_inner(
     let clients = large_clients(size.members);
     let initial_admins = choose_admins(&clients, requested_admin_count, &mut rng);
 
-    let mut built = build_case(
-        arm,
-        case_index,
-        clients,
-        initial_admins.clone(),
-        pq,
-        &mut rng,
-    );
+    let initial_admin_count = initial_admins.len();
+    let mut built = build_case(arm, case_index, clients, initial_admins, pq, &mut rng);
     add_terminal_oracle(&mut built);
 
-    let application_message_count = built.authored_applications.len();
+    let application_message_count = built.application_message_count;
     let workload_commit_count = built
         .scenario
         .steps
@@ -297,7 +289,7 @@ fn generate_large_group_pressure_case_inner(
             size_tier: size.tier.into(),
             member_count: size.members,
             admin_regime: admin_regime.name().into(),
-            initial_admin_count: initial_admins.len(),
+            initial_admin_count,
             final_admin_count: built.final_admins.len(),
             committer_mode: committer_mode.into(),
             active_committer_count: built.active_committers.len(),
@@ -321,20 +313,28 @@ fn build_case(
     pq: bool,
     rng: &mut StdRng,
 ) -> BuiltCase {
-    let mut expected = Vec::new();
     let mut retained_joiners = BTreeSet::new();
     let mut final_admins = initial_admins.clone();
-    let mut steps = match arm {
-        WorkloadArm::IncrementalGrowth => incremental_setup(
-            case_index,
-            &clients,
-            &initial_admins,
-            pq,
-            &mut expected,
-            &mut retained_joiners,
-        ),
-        _ => bulk_setup(case_index, &clients, &initial_admins, pq, &mut expected),
+    let founding = match arm {
+        WorkloadArm::IncrementalGrowth => &clients[..4.min(clients.len())],
+        _ => &clients[..],
     };
+    let mut steps = pressure_setup(
+        format!("large-group-{case_index}"),
+        &clients,
+        founding,
+        &initial_admins,
+        pq,
+    );
+    if matches!(arm, WorkloadArm::IncrementalGrowth) {
+        grow_group(
+            &mut steps,
+            &clients,
+            founding.len(),
+            &initial_admins,
+            &mut retained_joiners,
+        );
+    }
     steps.push(ScenarioStep::ClearEvents {
         clients: clients.clone(),
     });
@@ -343,81 +343,52 @@ fn build_case(
     let mut active_committers = vec!["alice".into()];
     let mut authored_applications = Vec::new();
     let final_profile_name = format!("large group settled {case_index}");
-
+    let mut send_batch =
+        |steps: &mut Vec<ScenarioStep>, count: usize, label: &str, rng: &mut StdRng| {
+            let mut senders = clients.iter().collect::<Vec<_>>();
+            senders.shuffle(rng);
+            for (index, sender) in senders.iter().copied().cycle().take(count).enumerate() {
+                let payload = format!("large-group:{case_index}:{label}:{index}:{sender}");
+                steps.push(send_app(sender, payload.clone()));
+                authored_applications.push((sender.as_str(), payload));
+            }
+            settle(steps, &clients);
+        };
+    let finish_profile = |steps: &mut Vec<ScenarioStep>, actor: &str| {
+        sequential_profile_commit(steps, actor, final_profile_name.clone(), "final-profile");
+    };
     match arm {
         WorkloadArm::BulkApplicationFanout => {
             sequential_profile_commit(
                 &mut steps,
-                &mut expected,
                 "alice",
                 format!("large group warmup {case_index}"),
                 "warmup-profile",
             );
-            send_application_batch(
-                &mut steps,
-                &clients,
-                clients.len(),
-                case_index,
-                "app-heavy",
-                rng,
-                &mut authored_applications,
-            );
-            settle(&mut steps, &clients);
-            sequential_profile_commit(
-                &mut steps,
-                &mut expected,
-                "alice",
-                final_profile_name.clone(),
-                "final-profile",
-            );
+            send_batch(&mut steps, clients.len(), "app-heavy", rng);
+            finish_profile(&mut steps, "alice");
         }
         WorkloadArm::IncrementalGrowth => {
-            send_application_batch(
-                &mut steps,
-                &clients,
-                clients.len().div_ceil(4),
-                case_index,
-                "growth",
-                rng,
-                &mut authored_applications,
-            );
-            settle(&mut steps, &clients);
-            sequential_profile_commit(
-                &mut steps,
-                &mut expected,
-                "alice",
-                final_profile_name.clone(),
-                "final-profile",
-            );
+            send_batch(&mut steps, clients.len().div_ceil(4), "growth", rng);
+            finish_profile(&mut steps, "alice");
         }
         WorkloadArm::SparseAdminSequential => {
             let actor = initial_admins[0].clone();
             for round in 0..3 {
                 sequential_profile_commit(
                     &mut steps,
-                    &mut expected,
                     &actor,
                     format!("large group sequential {case_index} round {round}"),
                     &format!("sequential-profile-{round}"),
                 );
-                send_application_batch(
+                send_batch(
                     &mut steps,
-                    &clients,
                     clients.len().div_ceil(12),
-                    case_index,
                     &format!("sequential-{round}"),
                     rng,
-                    &mut authored_applications,
                 );
-                settle(&mut steps, &clients);
             }
-            sequential_profile_commit(
-                &mut steps,
-                &mut expected,
-                &actor,
-                final_profile_name.clone(),
-                "final-profile",
-            );
+            finish_profile(&mut steps, &actor);
             if let Some(non_admin) = clients
                 .iter()
                 .find(|client| !initial_admins.contains(client))
@@ -433,7 +404,6 @@ fn build_case(
             active_committers = choose_committers(&initial_admins, 16, rng);
             competing_profile_wave(
                 &mut steps,
-                &mut expected,
                 &active_committers,
                 case_index,
                 "commit-heavy",
@@ -441,41 +411,16 @@ fn build_case(
                 rng,
                 &clients,
             );
-            send_application_batch(
-                &mut steps,
-                &clients,
-                clients.len().div_ceil(10),
-                case_index,
-                "commit-heavy",
-                rng,
-                &mut authored_applications,
-            );
-            settle(&mut steps, &clients);
-            sequential_profile_commit(
-                &mut steps,
-                &mut expected,
-                "alice",
-                final_profile_name.clone(),
-                "final-profile",
-            );
+            send_batch(&mut steps, clients.len().div_ceil(10), "commit-heavy", rng);
+            finish_profile(&mut steps, "alice");
         }
         WorkloadArm::MixedInterleaved => {
             active_committers = choose_committers(&initial_admins, 8, rng);
             let total = clients.len().div_ceil(2);
             let first = total.div_ceil(3);
-            send_application_batch(
-                &mut steps,
-                &clients,
-                first,
-                case_index,
-                "mixed-before",
-                rng,
-                &mut authored_applications,
-            );
-            settle(&mut steps, &clients);
+            send_batch(&mut steps, first, "mixed-before", rng);
             competing_profile_wave(
                 &mut steps,
-                &mut expected,
                 &active_committers,
                 case_index,
                 "mixed-wave",
@@ -483,23 +428,8 @@ fn build_case(
                 rng,
                 &clients,
             );
-            send_application_batch(
-                &mut steps,
-                &clients,
-                total - first,
-                case_index,
-                "mixed-after",
-                rng,
-                &mut authored_applications,
-            );
-            settle(&mut steps, &clients);
-            sequential_profile_commit(
-                &mut steps,
-                &mut expected,
-                "alice",
-                final_profile_name.clone(),
-                "final-profile",
-            );
+            send_batch(&mut steps, total - first, "mixed-after", rng);
+            finish_profile(&mut steps, "alice");
         }
         WorkloadArm::AdminHandoffChurnRestart => {
             let victim = clients.last().expect("large group has a victim").clone();
@@ -524,17 +454,9 @@ fn build_case(
                     .position(|client| client == admin)
                     .unwrap_or(usize::MAX)
             });
+            admin_policy_commit(&mut steps, "alice", interim, "handoff-stage", &clients);
             admin_policy_commit(
                 &mut steps,
-                &mut expected,
-                "alice",
-                interim,
-                "handoff-stage",
-                &clients,
-            );
-            admin_policy_commit(
-                &mut steps,
-                &mut expected,
                 "alice",
                 final_admins.clone(),
                 "handoff-final",
@@ -542,12 +464,11 @@ fn build_case(
             );
             active_committers = vec![successor.clone()];
 
-            steps.push(ScenarioStep::RemoveMembers {
-                remover: successor.clone(),
-                members: vec![victim.clone()],
-                pending: "remove-victim".into(),
-            });
-            push_confirmed(&mut steps, &mut expected, &successor, "remove-victim");
+            steps.push(remove_member(&successor, &victim, "remove-victim"));
+            steps.push(ScenarioStep::accept_publication(
+                &successor,
+                "remove-victim",
+            ));
             steps.push(ScenarioStep::RestartClient {
                 client: successor.clone(),
             });
@@ -555,34 +476,12 @@ fn build_case(
             // fresh Welcome arrives. Otherwise it still holds a live pre-
             // removal OpenMLS state and cannot perform the clean rejoin path.
             settle(&mut steps, &clients);
-            steps.push(ScenarioStep::InviteMembers {
-                inviter: successor.clone(),
-                invitees: vec![victim.clone()],
-                pending: "readd-victim".into(),
-            });
-            push_confirmed(&mut steps, &mut expected, &successor, "readd-victim");
-            steps.push(ScenarioStep::DeliverAll);
-            steps.push(ScenarioStep::Tick {
-                clients: clients.clone(),
-            });
-            retained_joiners.insert(victim.clone());
-            sequential_profile_commit(
-                &mut steps,
-                &mut expected,
-                &successor,
-                final_profile_name.clone(),
-                "final-profile",
-            );
-            send_application_batch(
-                &mut steps,
-                &clients,
-                clients.len().div_ceil(4),
-                case_index,
-                "post-readd",
-                rng,
-                &mut authored_applications,
-            );
-            settle(&mut steps, &clients);
+            steps.push(invite(&successor, [victim.as_str()], "readd-victim"));
+            steps.push(ScenarioStep::accept_publication(&successor, "readd-victim"));
+            deliver_and_tick(&mut steps, &clients);
+            retained_joiners.insert(victim);
+            finish_profile(&mut steps, &successor);
+            send_batch(&mut steps, clients.len().div_ceil(4), "post-readd", rng);
             steps.push(ScenarioStep::ExpectUpdateAdminPolicyError {
                 client: "alice".into(),
                 admins: final_admins.clone(),
@@ -631,12 +530,10 @@ fn build_case(
             policy: QuiescencePolicy::default(),
         });
     } else {
-        steps.push(ScenarioStep::DeliverAll);
-        steps.push(ScenarioStep::Tick {
-            clients: clients.clone(),
-        });
+        deliver_and_tick(&mut steps, &clients);
     }
 
+    let mut expected = labelled_confirmations(&steps).collect::<Vec<_>>();
     expected.push(TraceExpectation::ClientsConverged {
         clients: clients.clone(),
         epoch: None,
@@ -656,23 +553,13 @@ fn build_case(
             description: String::new(),
         });
         if pq {
-            expected.push(TraceExpectation::GroupCiphersuite {
-                client: client.clone(),
-                ciphersuite: u16::from(POST_QUANTUM_CIPHERSUITE),
-                is_post_quantum: Some(true),
-                required_app_components: vec![ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID],
-                leaf_advertised_app_components: vec![
-                    GROUP_REINIT_COMPONENT_ID,
-                    ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
-                    NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
-                ],
-            });
+            expected.push(pq_group_expectation(client));
         }
     }
     for client in &probe_clients {
         let payloads = authored_applications
             .iter()
-            .filter(|(sender, _)| sender != client)
+            .filter(|(sender, _)| *sender != client.as_str())
             .map(|(_, payload)| payload.clone())
             .chain(
                 probe_clients
@@ -688,13 +575,13 @@ fn build_case(
             payloads,
         });
     }
-    reindex_pending_expectations(&steps, &mut expected);
 
     let family_prefix = if pq {
         PQ_LARGE_GROUP_PRESSURE_FAMILY
     } else {
         LARGE_GROUP_PRESSURE_FAMILY
     };
+    let application_message_count = authored_applications.len();
     BuiltCase {
         scenario: ScenarioSpec {
             name: format!("{family_prefix}/case-{case_index}/{}", arm.name()),
@@ -706,113 +593,25 @@ fn build_case(
         expected,
         final_admins,
         active_committers,
-        authored_applications,
+        application_message_count,
         retained_joiners,
     }
 }
 
-fn push_pq_capability_steps(steps: &mut Vec<ScenarioStep>, clients: &[String]) {
-    let supported = vec![
-        u16::from(DEFAULT_CIPHERSUITE),
-        u16::from(POST_QUANTUM_CIPHERSUITE),
-    ];
-    for client in clients {
-        steps.push(ScenarioStep::ConfigureClientCapabilities {
-            client: client.clone(),
-            ciphersuite: Some(u16::from(POST_QUANTUM_CIPHERSUITE)),
-            supported_ciphersuites: Some(supported.clone()),
-            reinit_supported: Some(true),
-            welcome_wrap_key_supported: Some(true),
-            account_identity_proof_v3_supported: Some(true),
-        });
-    }
-}
-
-fn bulk_setup(
-    case_index: u64,
+fn grow_group(
+    steps: &mut Vec<ScenarioStep>,
     clients: &[String],
-    initial_admins: &[String],
-    pq: bool,
-    expected: &mut Vec<TraceExpectation>,
-) -> Vec<ScenarioStep> {
-    let mut steps = Vec::new();
-    if pq {
-        push_pq_capability_steps(&mut steps, clients);
-    }
-    steps.push(ScenarioStep::CreateGroup {
-        creator: "alice".into(),
-        name: format!("large-group-{case_index}"),
-        invitees: clients[1..].to_vec(),
-        required_features: vec![],
-        initial_admins: Some(initial_admins.to_vec()),
-        pending: "create".into(),
-    });
-    if pq {
-        steps.push(ScenarioStep::AcknowledgeOutbound {
-            client: "alice".into(),
-            publication: None,
-            selection: ScenarioOutboundSelection::Welcome,
-            outcome: SubjectOutboundOutcome::Accepted,
-        });
-    } else {
-        push_confirmed(&mut steps, expected, "alice", "create");
-    }
-    steps.push(ScenarioStep::DeliverAll);
-    steps.push(ScenarioStep::Tick {
-        clients: clients[1..].to_vec(),
-    });
-    steps
-}
-
-fn incremental_setup(
-    case_index: u64,
-    clients: &[String],
+    founding_count: usize,
     final_admins: &[String],
-    pq: bool,
-    expected: &mut Vec<TraceExpectation>,
     retained_joiners: &mut BTreeSet<String>,
-) -> Vec<ScenarioStep> {
-    let founding_count = 4.min(clients.len());
-    let founding = &clients[..founding_count];
-    let founding_admins = final_admins
-        .iter()
-        .filter(|admin| founding.contains(admin))
-        .cloned()
-        .collect::<Vec<_>>();
-    let mut steps = Vec::new();
-    if pq {
-        push_pq_capability_steps(&mut steps, clients);
-    }
-    steps.push(ScenarioStep::CreateGroup {
-        creator: "alice".into(),
-        name: format!("large-group-{case_index}"),
-        invitees: founding[1..].to_vec(),
-        required_features: vec![],
-        initial_admins: Some(founding_admins),
-        pending: "create".into(),
-    });
-    if pq {
-        steps.push(ScenarioStep::AcknowledgeOutbound {
-            client: "alice".into(),
-            publication: None,
-            selection: ScenarioOutboundSelection::Welcome,
-            outcome: SubjectOutboundOutcome::Accepted,
-        });
-    } else {
-        push_confirmed(&mut steps, expected, "alice", "create");
-    }
-    steps.push(ScenarioStep::DeliverAll);
-    steps.push(ScenarioStep::Tick {
-        clients: founding[1..].to_vec(),
-    });
-
+) {
     let batch_size = match clients.len() {
         0..=20 => 4,
         21..=50 => 8,
         51..=100 => 16,
         _ => 32,
     };
-    let mut joined = founding.to_vec();
+    let mut joined = founding_count;
     for (batch_index, batch) in clients[founding_count..].chunks(batch_size).enumerate() {
         let pending = format!("growth-batch-{batch_index}");
         steps.push(ScenarioStep::InviteMembers {
@@ -820,28 +619,22 @@ fn incremental_setup(
             invitees: batch.to_vec(),
             pending: pending.clone(),
         });
-        push_confirmed(&mut steps, expected, "alice", &pending);
-        steps.push(ScenarioStep::DeliverAll);
-        joined.extend_from_slice(batch);
-        steps.push(ScenarioStep::Tick {
-            clients: joined.clone(),
-        });
+        steps.push(ScenarioStep::accept_publication("alice", &pending));
+        joined += batch.len();
+        deliver_and_tick(steps, &clients[..joined]);
         retained_joiners.extend(batch.iter().cloned());
     }
     admin_policy_commit(
-        &mut steps,
-        expected,
+        steps,
         "alice",
         final_admins.to_vec(),
         "growth-final-admins",
         clients,
     );
-    steps
 }
 
 fn sequential_profile_commit(
     steps: &mut Vec<ScenarioStep>,
-    expected: &mut Vec<TraceExpectation>,
     client: &str,
     name: String,
     pending: &str,
@@ -852,7 +645,7 @@ fn sequential_profile_commit(
         description: None,
         pending: pending.into(),
     });
-    push_confirmed(steps, expected, client, pending);
+    steps.push(ScenarioStep::accept_publication(client, pending));
     steps.push(ScenarioStep::AwaitQuiescence {
         policy: QuiescencePolicy::default(),
     });
@@ -860,7 +653,6 @@ fn sequential_profile_commit(
 
 fn admin_policy_commit(
     steps: &mut Vec<ScenarioStep>,
-    expected: &mut Vec<TraceExpectation>,
     client: &str,
     admins: Vec<String>,
     pending: &str,
@@ -871,17 +663,12 @@ fn admin_policy_commit(
         admins,
         pending: pending.into(),
     });
-    push_confirmed(steps, expected, client, pending);
+    steps.push(ScenarioStep::accept_publication(client, pending));
     settle(steps, settle_clients);
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the scenario builders and each wave parameter are separate inputs"
-)]
 fn competing_profile_wave(
     steps: &mut Vec<ScenarioStep>,
-    expected: &mut Vec<TraceExpectation>,
     committers: &[String],
     case_index: u64,
     label: &str,
@@ -900,7 +687,7 @@ fn competing_profile_wave(
         publications.push(pending);
     }
     for (committer, pending) in committers.iter().zip(&publications) {
-        push_confirmed(steps, expected, committer, pending);
+        steps.push(ScenarioStep::accept_publication(committer, pending));
     }
 
     let mut selectors = publications
@@ -923,106 +710,16 @@ fn competing_profile_wave(
     settle(steps, clients);
 }
 
-fn send_application_batch(
-    steps: &mut Vec<ScenarioStep>,
-    clients: &[String],
-    count: usize,
-    case_index: u64,
-    label: &str,
-    rng: &mut StdRng,
-    authored: &mut Vec<(String, String)>,
-) {
-    let mut senders = clients.to_vec();
-    senders.shuffle(rng);
-    for message_index in 0..count {
-        let sender = senders[message_index % senders.len()].clone();
-        let payload = format!("large-group:{case_index}:{label}:{message_index}:{sender}");
-        steps.push(ScenarioStep::SendAppMessage {
-            sender: sender.clone(),
-            payload: payload.clone(),
-        });
-        authored.push((sender, payload));
-    }
-}
-
 fn settle(steps: &mut Vec<ScenarioStep>, clients: &[String]) {
-    steps.push(ScenarioStep::DeliverAll);
-    steps.push(ScenarioStep::Tick {
-        clients: clients.to_vec(),
-    });
+    deliver_and_tick(steps, clients);
     steps.push(ScenarioStep::AwaitQuiescence {
         policy: QuiescencePolicy::default(),
     });
 }
 
-fn push_confirmed(
-    steps: &mut Vec<ScenarioStep>,
-    expected: &mut Vec<TraceExpectation>,
-    client: &str,
-    pending: &str,
-) {
-    expected.push(TraceExpectation::PendingResolution {
-        step_index: steps.len(),
-        client: client.into(),
-        pending: pending.into(),
-        resolution: "confirmed".into(),
-    });
-    steps.push(ScenarioStep::AcknowledgeOutbound {
-        client: client.into(),
-        publication: Some(pending.into()),
-        selection: ScenarioOutboundSelection::All,
-        outcome: SubjectOutboundOutcome::Accepted,
-    });
-}
-
-fn reindex_pending_expectations(steps: &[ScenarioStep], expected: &mut [TraceExpectation]) {
-    for expectation in expected {
-        let TraceExpectation::PendingResolution {
-            step_index,
-            client,
-            pending,
-            ..
-        } = expectation
-        else {
-            continue;
-        };
-        *step_index = steps
-            .iter()
-            .position(|step| {
-                matches!(
-                    step,
-                    ScenarioStep::AcknowledgeOutbound {
-                        client: step_client,
-                        publication: Some(publication),
-                        ..
-                    } if step_client == client && publication == pending
-                )
-            })
-            .expect("every pending-resolution expectation names an acknowledgement");
-    }
-}
-
 fn add_terminal_oracle(built: &mut BuiltCase) {
-    let clients = built.scenario.clients.clone();
-    built.scenario.steps.push(ScenarioStep::DeliverAll);
-    built.scenario.steps.push(ScenarioStep::Tick {
-        clients: clients.clone(),
-    });
-    for client in &clients {
-        built
-            .scenario
-            .steps
-            .push(ScenarioStep::AcknowledgeOutbound {
-                client: client.clone(),
-                publication: None,
-                selection: ScenarioOutboundSelection::All,
-                outcome: SubjectOutboundOutcome::Accepted,
-            });
-    }
-    built.scenario.steps.push(ScenarioStep::DeliverAll);
-    built.scenario.steps.push(ScenarioStep::Tick {
-        clients: clients.clone(),
-    });
+    let clients = &built.scenario.clients;
+    drain_outbound(&mut built.scenario.steps, clients);
     built.scenario.steps.push(ScenarioStep::ObserveExact {
         clients: clients.clone(),
     });

@@ -202,246 +202,150 @@ pub fn cross_route_seeded_recovery_scenario(seed: u64, case_index: u64) -> Scena
     scenario
 }
 
+fn sync_and_tick(clients: &[String], sync: ScenarioRelaySyncModeV2) -> [ScenarioStep; 2] {
+    [
+        ScenarioStep::SyncRelayHistory {
+            clients: clients.to_vec(),
+            sync,
+        },
+        ScenarioStep::Tick {
+            clients: clients.to_vec(),
+        },
+    ]
+}
+
+fn accepted(client: &str, publication: &str) -> ScenarioStep {
+    ScenarioStep::AcknowledgeOutbound {
+        client: client.into(),
+        publication: Some(publication.into()),
+        selection: Default::default(),
+        outcome: SubjectOutboundOutcome::Accepted,
+    }
+}
+
+fn rename(client: &str, name: &str, pending: &str) -> [ScenarioStep; 2] {
+    [
+        in_group(ScenarioStep::UpdateGroupData {
+            client: client.into(),
+            name: name.into(),
+            pending: pending.into(),
+        }),
+        accepted(client, pending),
+    ]
+}
+
+fn root_visibility(publication: &str, recipient: &str, visible: bool) -> ScenarioStep {
+    ScenarioStep::SetRelayEventVisibility {
+        relay: "relay:shared".into(),
+        selector: ScenarioMessageSelectorV2 {
+            publication: Some(publication.into()),
+            ..Default::default()
+        },
+        clients: vec![recipient.into(), "observer".into()],
+        visible,
+    }
+}
+
 fn build_cross_route_with_schedule(
     strict_engine_tail: bool,
     restart_permutation: Option<CrossRouteRestartPermutationV1>,
     schedule_seed: Option<u64>,
 ) -> ScenarioSpec {
-    let clients = vec![
-        "zeta".into(),
-        "alpha".into(),
-        "yankee".into(),
-        "observer".into(),
-    ];
+    use ScenarioRelaySyncModeV2::{FullHistory, Incremental};
+
+    let clients = Vec::from(["zeta", "alpha", "yankee", "observer"].map(String::from));
+    let offline = |client: &str| ScenarioStep::SetClientOffline {
+        client: client.into(),
+    };
+    let reconnect = |client: &str| ScenarioStep::ReconnectClient {
+        client: client.into(),
+    };
+    let observe = || {
+        in_group(ScenarioStep::Observe {
+            clients: clients.clone(),
+        })
+    };
     let mut steps = vec![
         in_group(ScenarioStep::CreateGroup {
             creator: "zeta".into(),
             name: "cross-route".into(),
-            invitees: vec!["alpha".into(), "yankee".into(), "observer".into()],
+            invitees: clients[1..].to_vec(),
             required_features: Vec::new(),
             initial_admins: Some(vec!["zeta".into()]),
             pending: "create".into(),
         }),
-        ScenarioStep::AcknowledgeOutbound {
+        accepted("zeta", "create"),
+    ];
+    steps.extend(sync_and_tick(&clients[1..], FullHistory));
+    for (pending, admins) in [
+        ("promote-alpha", &clients[..2]),
+        ("promote-yankee", &clients[..3]),
+    ] {
+        steps.push(in_group(ScenarioStep::UpdateAdminPolicy {
             client: "zeta".into(),
-            publication: Some("create".into()),
-            selection: Default::default(),
-            outcome: SubjectOutboundOutcome::Accepted,
-        },
-        ScenarioStep::SyncRelayHistory {
-            clients: vec!["alpha".into(), "yankee".into(), "observer".into()],
-            sync: ScenarioRelaySyncModeV2::FullHistory,
-        },
-        ScenarioStep::Tick {
-            clients: vec!["alpha".into(), "yankee".into(), "observer".into()],
-        },
-        in_group(ScenarioStep::UpdateAdminPolicy {
-            client: "zeta".into(),
-            admins: vec!["zeta".into(), "alpha".into()],
-            pending: "promote-alpha".into(),
-        }),
-        ScenarioStep::AcknowledgeOutbound {
-            client: "zeta".into(),
-            publication: Some("promote-alpha".into()),
-            selection: Default::default(),
-            outcome: SubjectOutboundOutcome::Accepted,
-        },
-        ScenarioStep::SyncRelayHistory {
-            clients: clients.clone(),
-            sync: ScenarioRelaySyncModeV2::FullHistory,
-        },
-        ScenarioStep::Tick {
-            clients: clients.clone(),
-        },
-        in_group(ScenarioStep::UpdateAdminPolicy {
-            client: "zeta".into(),
-            admins: vec!["zeta".into(), "alpha".into(), "yankee".into()],
-            pending: "promote-yankee".into(),
-        }),
-        ScenarioStep::AcknowledgeOutbound {
-            client: "zeta".into(),
-            publication: Some("promote-yankee".into()),
-            selection: Default::default(),
-            outcome: SubjectOutboundOutcome::Accepted,
-        },
-        ScenarioStep::SyncRelayHistory {
-            clients: clients.clone(),
-            sync: ScenarioRelaySyncModeV2::FullHistory,
-        },
-        ScenarioStep::Tick {
-            clients: clients.clone(),
-        },
+            admins: admins.to_vec(),
+            pending: pending.into(),
+        }));
+        steps.push(accepted("zeta", pending));
+        steps.extend(sync_and_tick(&clients, FullHistory));
+    }
+    steps.extend([
         in_group(ScenarioStep::ClearEvents {
             clients: clients.clone(),
         }),
-        in_group(ScenarioStep::Observe {
-            clients: clients.clone(),
-        }),
-        ScenarioStep::SetClientOffline {
-            client: "alpha".into(),
-        },
-        ScenarioStep::SetClientOffline {
-            client: "observer".into(),
-        },
-        in_group(ScenarioStep::UpdateGroupData {
-            client: "zeta".into(),
-            name: "zeta-root".into(),
-            pending: "zeta-root".into(),
-        }),
-        ScenarioStep::AcknowledgeOutbound {
-            client: "zeta".into(),
-            publication: Some("zeta-root".into()),
-            selection: Default::default(),
-            outcome: SubjectOutboundOutcome::Accepted,
-        },
-        ScenarioStep::SyncRelayHistory {
-            clients: vec!["yankee".into()],
-            sync: ScenarioRelaySyncModeV2::Incremental,
-        },
-        ScenarioStep::Tick {
-            clients: vec!["yankee".into()],
-        },
+        observe(),
+        offline("alpha"),
+        offline("observer"),
+    ]);
+    steps.extend(rename("zeta", "zeta-root", "zeta-root"));
+    steps.extend(sync_and_tick(&["yankee".into()], Incremental));
+    if !strict_engine_tail {
+        // EOSE only completes a relay drain; the app can still be settling the
+        // root commit. Establish the witness's epoch before sending or partitioning.
+        steps.push(ScenarioStep::Assert {
+            assertion: crate::ScenarioAssertionV2::Eventually {
+                predicate: crate::ScenarioPredicateV2::ClientState {
+                    client: "yankee".into(),
+                    epoch: Some(4),
+                    member_count: Some(4),
+                },
+                max_iterations: 100,
+            },
+        });
+    }
+    steps.extend([
         in_group(ScenarioStep::SendAppMessage {
             sender: "yankee".into(),
             payload: "zeta-branch-witness".into(),
         }),
-        ScenarioStep::SetClientOffline {
-            client: "zeta".into(),
-        },
-        ScenarioStep::SetClientOffline {
-            client: "yankee".into(),
-        },
-        ScenarioStep::SetRelayEventVisibility {
-            relay: "relay:shared".into(),
-            selector: ScenarioMessageSelectorV2 {
-                publication: Some("zeta-root".into()),
-                ..Default::default()
-            },
-            clients: vec!["alpha".into(), "observer".into()],
-            visible: false,
-        },
-        ScenarioStep::ReconnectClient {
-            client: "alpha".into(),
-        },
-        in_group(ScenarioStep::UpdateGroupData {
-            client: "alpha".into(),
-            name: "alpha-root".into(),
-            pending: "alpha-root".into(),
-        }),
-        ScenarioStep::AcknowledgeOutbound {
-            client: "alpha".into(),
-            publication: Some("alpha-root".into()),
-            selection: Default::default(),
-            outcome: SubjectOutboundOutcome::Accepted,
-        },
-        ScenarioStep::ReconnectClient {
-            client: "zeta".into(),
-        },
-        ScenarioStep::SyncRelayHistory {
-            clients: vec!["zeta".into()],
-            sync: ScenarioRelaySyncModeV2::Incremental,
-        },
-        ScenarioStep::Tick {
-            clients: vec!["zeta".into()],
-        },
-        ScenarioStep::SetClientOffline {
-            client: "alpha".into(),
-        },
-        ScenarioStep::SetClientOffline {
-            client: "zeta".into(),
-        },
-        ScenarioStep::SetRelayEventVisibility {
-            relay: "relay:shared".into(),
-            selector: ScenarioMessageSelectorV2 {
-                publication: Some("alpha-root".into()),
-                ..Default::default()
-            },
-            clients: vec!["yankee".into(), "observer".into()],
-            visible: false,
-        },
-        in_group(ScenarioStep::Observe {
-            clients: clients.clone(),
-        }),
-        ScenarioStep::ReconnectClient {
-            client: "yankee".into(),
-        },
-        in_group(ScenarioStep::UpdateGroupData {
-            client: "yankee".into(),
-            name: "zeta-branch-depth-two".into(),
-            pending: "zeta-child".into(),
-        }),
-        ScenarioStep::AcknowledgeOutbound {
-            client: "yankee".into(),
-            publication: Some("zeta-child".into()),
-            selection: Default::default(),
-            outcome: SubjectOutboundOutcome::Accepted,
-        },
+        offline("zeta"),
+        offline("yankee"),
+        root_visibility("zeta-root", "alpha", false),
+        reconnect("alpha"),
+    ]);
+    steps.extend(rename("alpha", "alpha-root", "alpha-root"));
+    steps.push(reconnect("zeta"));
+    steps.extend(sync_and_tick(&["zeta".into()], Incremental));
+    steps.extend([
+        offline("alpha"),
+        offline("zeta"),
+        root_visibility("alpha-root", "yankee", false),
+        observe(),
+        reconnect("yankee"),
+    ]);
+    steps.extend(rename("yankee", "zeta-branch-depth-two", "zeta-child"));
+    steps.extend([
         ScenarioStep::RestartClient {
             client: "zeta".into(),
         },
-        ScenarioStep::ReconnectClient {
-            client: "zeta".into(),
-        },
-        ScenarioStep::SetRelayEventVisibility {
-            relay: "relay:shared".into(),
-            selector: ScenarioMessageSelectorV2 {
-                publication: Some("zeta-root".into()),
-                ..Default::default()
-            },
-            clients: vec!["alpha".into(), "observer".into()],
-            visible: true,
-        },
-        ScenarioStep::SetRelayEventVisibility {
-            relay: "relay:shared".into(),
-            selector: ScenarioMessageSelectorV2 {
-                publication: Some("alpha-root".into()),
-                ..Default::default()
-            },
-            clients: vec!["yankee".into(), "observer".into()],
-            visible: true,
-        },
-        ScenarioStep::ReconnectClient {
-            client: "alpha".into(),
-        },
-        ScenarioStep::ReconnectClient {
-            client: "observer".into(),
-        },
-        ScenarioStep::SyncRelayHistory {
-            clients: clients.clone(),
-            sync: ScenarioRelaySyncModeV2::FullHistory,
-        },
-        ScenarioStep::Tick {
-            clients: clients.clone(),
-        },
-        ScenarioStep::SyncRelayHistory {
-            clients: clients.clone(),
-            sync: ScenarioRelaySyncModeV2::FullHistory,
-        },
-        ScenarioStep::Tick {
-            clients: clients.clone(),
-        },
-    ];
-    if !strict_engine_tail {
-        // EOSE only completes a relay drain; the app can still be settling the
-        // root commit. Establish the witness's epoch before sending or partitioning.
-        let witness = steps.iter().position(|step| matches!(step,
-            ScenarioStep::InGroup { action, .. } if matches!(action.as_ref(),
-                ScenarioStep::SendAppMessage { payload, .. } if payload == "zeta-branch-witness"
-            )
-        )).expect("cross-route witness action");
-        steps.insert(
-            witness,
-            ScenarioStep::Assert {
-                assertion: crate::ScenarioAssertionV2::Eventually {
-                    predicate: crate::ScenarioPredicateV2::ClientState {
-                        client: "yankee".into(),
-                        epoch: Some(4),
-                        member_count: Some(4),
-                    },
-                    max_iterations: 100,
-                },
-            },
-        );
+        reconnect("zeta"),
+        root_visibility("zeta-root", "alpha", true),
+        root_visibility("alpha-root", "yankee", true),
+        reconnect("alpha"),
+        reconnect("observer"),
+    ]);
+    for _ in 0..2 {
+        steps.extend(sync_and_tick(&clients, FullHistory));
     }
     if let Some(permutation) = restart_permutation {
         insert_restart_permutation(&mut steps, permutation, &clients);
@@ -480,13 +384,7 @@ fn build_cross_route_with_schedule(
             {
                 let width = rng.gen_range(1..=clients.len());
                 for clients in clients.chunks(width) {
-                    waves.push(ScenarioStep::SyncRelayHistory {
-                        clients: clients.to_vec(),
-                        sync: sync.clone(),
-                    });
-                    waves.push(ScenarioStep::Tick {
-                        clients: clients.to_vec(),
-                    });
+                    waves.extend(sync_and_tick(clients, sync.clone()));
                 }
             } else {
                 waves.push(step);
@@ -495,13 +393,14 @@ fn build_cross_route_with_schedule(
         steps = waves;
     }
     bind_relay_visibility_action_ids(&mut steps);
+    let quiescence = || ScenarioStep::AwaitQuiescence {
+        policy: crate::QuiescencePolicy {
+            max_iterations: 200,
+            ..Default::default()
+        },
+    };
     if strict_engine_tail {
-        steps.push(ScenarioStep::AwaitQuiescence {
-            policy: crate::QuiescencePolicy {
-                max_iterations: 200,
-                ..Default::default()
-            },
-        });
+        steps.push(quiescence());
     }
     for client in &clients {
         steps.push(in_group(ScenarioStep::SendAppMessage {
@@ -509,46 +408,23 @@ fn build_cross_route_with_schedule(
             payload: format!("probe-from-{client}"),
         }));
     }
-    steps.extend([
-        ScenarioStep::SyncRelayHistory {
-            clients: clients.clone(),
-            sync: ScenarioRelaySyncModeV2::FullHistory,
-        },
-        ScenarioStep::Tick {
-            clients: clients.clone(),
-        },
-        ScenarioStep::SyncRelayHistory {
-            clients: clients.clone(),
-            sync: ScenarioRelaySyncModeV2::FullHistory,
-        },
-        ScenarioStep::Tick {
-            clients: clients.clone(),
-        },
-    ]);
-    if strict_engine_tail {
-        steps.push(ScenarioStep::AwaitQuiescence {
-            policy: crate::QuiescencePolicy {
-                max_iterations: 200,
-                ..Default::default()
-            },
-        });
+    for _ in 0..2 {
+        steps.extend(sync_and_tick(&clients, FullHistory));
     }
-    steps.push(in_group(ScenarioStep::Observe {
-        clients: clients.clone(),
-    }));
+    if strict_engine_tail {
+        steps.push(quiescence());
+    }
+    steps.push(observe());
     if !strict_engine_tail {
         // Two identical terminal observations form the public stable-checkpoint
         // contract used by the process and distributed adapters.
-        steps.push(in_group(ScenarioStep::Observe {
-            clients: clients.clone(),
-        }));
+        steps.push(observe());
         if restart_permutation.is_some() {
             steps.push(in_group(ScenarioStep::ObserveAdminPolicy {
                 clients: clients.clone(),
             }));
         }
-    }
-    if strict_engine_tail {
+    } else {
         steps.extend([
             in_group(ScenarioStep::ProbeBidirectionalDecryptability {
                 clients: clients.clone(),

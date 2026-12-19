@@ -58,29 +58,29 @@ enum JourneyActionKind {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum JourneyAction {
-    Invite { invitee: String },
-    Remove { member: String },
-    Send { sender: String },
-    UpdateProfile { actor: String },
-    UpdateAdminPolicy { target: String },
-    SelfUpdate { client: String },
+    Invite(String),
+    Remove(String),
+    Send(String),
+    UpdateProfile(String),
+    UpdateAdminPolicy(String),
+    SelfUpdate(String),
     SetOffline,
     Reconnect,
-    Restart { client: String },
+    Restart(String),
 }
 
 impl JourneyAction {
     fn kind(&self) -> JourneyActionKind {
         match self {
-            Self::Invite { .. } => JourneyActionKind::Invite,
-            Self::Remove { .. } => JourneyActionKind::Remove,
-            Self::Send { .. } => JourneyActionKind::Send,
-            Self::UpdateProfile { .. } => JourneyActionKind::UpdateProfile,
-            Self::UpdateAdminPolicy { .. } => JourneyActionKind::UpdateAdminPolicy,
-            Self::SelfUpdate { .. } => JourneyActionKind::SelfUpdate,
+            Self::Invite(_) => JourneyActionKind::Invite,
+            Self::Remove(_) => JourneyActionKind::Remove,
+            Self::Send(_) => JourneyActionKind::Send,
+            Self::UpdateProfile(_) => JourneyActionKind::UpdateProfile,
+            Self::UpdateAdminPolicy(_) => JourneyActionKind::UpdateAdminPolicy,
+            Self::SelfUpdate(_) => JourneyActionKind::SelfUpdate,
             Self::SetOffline => JourneyActionKind::SetOffline,
             Self::Reconnect => JourneyActionKind::Reconnect,
-            Self::Restart { .. } => JourneyActionKind::Restart,
+            Self::Restart(_) => JourneyActionKind::Restart,
         }
     }
 }
@@ -176,9 +176,7 @@ impl JourneyModel {
         model.steps.push(ScenarioStep::Tick {
             clients: model.members.iter().cloned().collect(),
         });
-        model.steps.push(ScenarioStep::ClearEvents {
-            clients: clients.clone(),
-        });
+        model.steps.push(ScenarioStep::ClearEvents { clients });
         model
     }
 
@@ -186,12 +184,7 @@ impl JourneyModel {
         let mut actions = Vec::new();
 
         if self.profile == JourneyProfile::Membership && self.online.contains("alice") {
-            actions.extend(
-                self.non_members
-                    .iter()
-                    .cloned()
-                    .map(|invitee| JourneyAction::Invite { invitee }),
-            );
+            actions.extend(self.non_members.iter().cloned().map(JourneyAction::Invite));
         }
         // Keep the two founders active and pending-free for the scoped
         // Membership terminal oracle, and retain a non-founder victim so the
@@ -205,19 +198,19 @@ impl JourneyModel {
                         && !self.admins.contains(*member)
                 })
                 .cloned()
-                .map(|member| JourneyAction::Remove { member }),
+                .map(JourneyAction::Remove),
         );
         actions.extend(
             self.members
                 .intersection(&self.online)
                 .cloned()
-                .map(|sender| JourneyAction::Send { sender }),
+                .map(JourneyAction::Send),
         );
         actions.extend(
             self.admins
                 .intersection(&self.online)
                 .cloned()
-                .map(|actor| JourneyAction::UpdateProfile { actor }),
+                .map(JourneyAction::UpdateProfile),
         );
         if self.online.contains("alice") {
             actions.extend(
@@ -225,7 +218,7 @@ impl JourneyModel {
                     .iter()
                     .filter(|member| member.as_str() != "alice")
                     .cloned()
-                    .map(|target| JourneyAction::UpdateAdminPolicy { target }),
+                    .map(JourneyAction::UpdateAdminPolicy),
             );
         }
         actions.extend(
@@ -233,7 +226,7 @@ impl JourneyModel {
                 .intersection(&self.online)
                 .filter(|client| !self.self_updated_clients.contains(*client))
                 .cloned()
-                .map(|client| JourneyAction::SelfUpdate { client }),
+                .map(JourneyAction::SelfUpdate),
         );
         if self.profile == JourneyProfile::OfflineRetainedHistory {
             if self.online.contains(&self.offline_client) {
@@ -246,37 +239,35 @@ impl JourneyModel {
             self.members
                 .intersection(&self.online)
                 .cloned()
-                .map(|client| JourneyAction::Restart { client }),
+                .map(JourneyAction::Restart),
         );
         actions
     }
 
     fn choose_kind(&self, rng: &mut StdRng, kind: JourneyActionKind) -> JourneyAction {
-        let choices = self
-            .legal_actions()
-            .into_iter()
-            .filter(|action| action.kind() == kind)
-            .collect::<Vec<_>>();
+        let mut choices = self.legal_actions();
+        choices.retain(|action| action.kind() == kind);
         assert!(
             !choices.is_empty(),
             "no legal {kind:?} action in generated case {}",
             self.case_index
         );
-        choices[rng.gen_range(0..choices.len())].clone()
+        choices.swap_remove(rng.gen_range(0..choices.len()))
     }
 
     fn choose_non_restart(&self, rng: &mut StdRng) -> JourneyAction {
-        let choices = self
-            .legal_actions()
-            .into_iter()
-            .filter(|action| action.kind() != JourneyActionKind::Restart)
-            .collect::<Vec<_>>();
-        choices[rng.gen_range(0..choices.len())].clone()
+        let mut choices = self.legal_actions();
+        choices.retain(|action| action.kind() != JourneyActionKind::Restart);
+        choices.swap_remove(rng.gen_range(0..choices.len()))
+    }
+
+    fn apply_random(&mut self, rng: &mut StdRng, kind: JourneyActionKind) {
+        self.apply(self.choose_kind(rng, kind));
     }
 
     fn apply(&mut self, action: JourneyAction) {
         match action {
-            JourneyAction::Invite { invitee } => {
+            JourneyAction::Invite(invitee) => {
                 debug_assert!(self.non_members.contains(&invitee));
                 let pending = self.next_publication("invite");
                 self.steps.push(ScenarioStep::InviteMembers {
@@ -286,10 +277,10 @@ impl JourneyModel {
                 });
                 self.members.insert(invitee.clone());
                 self.non_members.remove(&invitee);
-                self.online.insert(invitee.clone());
+                self.online.insert(invitee);
                 self.confirmed_mutation("alice", &pending);
             }
-            JourneyAction::Remove { member } => {
+            JourneyAction::Remove(member) => {
                 debug_assert!(self.members.contains(&member));
                 debug_assert!(!self.admins.contains(&member));
                 let pending = self.next_publication("remove");
@@ -299,11 +290,11 @@ impl JourneyModel {
                     pending: pending.clone(),
                 });
                 self.members.remove(&member);
-                self.non_members.insert(member.clone());
                 self.self_updated_clients.remove(&member);
+                self.non_members.insert(member);
                 self.confirmed_mutation("alice", &pending);
             }
-            JourneyAction::Send { sender } => {
+            JourneyAction::Send(sender) => {
                 debug_assert!(self.members.contains(&sender));
                 debug_assert!(self.online.contains(&sender));
                 let payload = format!(
@@ -333,31 +324,15 @@ impl JourneyModel {
                     }
                 }
             }
-            JourneyAction::UpdateProfile { actor } => {
+            JourneyAction::UpdateProfile(actor) => {
                 debug_assert!(self.admins.contains(&actor));
                 debug_assert!(self.online.contains(&actor));
                 let sequence = self.profile_sequence;
                 self.profile_sequence = self.profile_sequence.saturating_add(1);
-                let (name, description) = match sequence % 3 {
-                    0 => (
-                        Some(format!("chat-journey-{}-name-{sequence}", self.case_index)),
-                        None,
-                    ),
-                    1 => (
-                        None,
-                        Some(format!(
-                            "chat journey {} description {sequence}",
-                            self.case_index
-                        )),
-                    ),
-                    _ => (
-                        Some(format!("chat-journey-{}-name-{sequence}", self.case_index)),
-                        Some(format!(
-                            "chat journey {} description {sequence}",
-                            self.case_index
-                        )),
-                    ),
-                };
+                let name = (sequence % 3 != 1)
+                    .then(|| format!("chat-journey-{}-name-{sequence}", self.case_index));
+                let description = (!sequence.is_multiple_of(3))
+                    .then(|| format!("chat journey {} description {sequence}", self.case_index));
                 let pending = self.next_publication("profile");
                 self.steps.push(ScenarioStep::UpdateGroupProfile {
                     client: actor.clone(),
@@ -373,23 +348,21 @@ impl JourneyModel {
                 }
                 self.confirmed_mutation(&actor, &pending);
             }
-            JourneyAction::UpdateAdminPolicy { target } => {
+            JourneyAction::UpdateAdminPolicy(target) => {
                 debug_assert!(self.members.contains(&target));
-                let mut admins = self.admins.clone();
-                if !admins.remove(&target) {
-                    admins.insert(target);
+                if !self.admins.remove(&target) {
+                    self.admins.insert(target);
                 }
-                admins.insert("alice".into());
+                self.admins.insert("alice".into());
                 let pending = self.next_publication("admins");
                 self.steps.push(ScenarioStep::UpdateAdminPolicy {
                     client: "alice".into(),
-                    admins: admins.iter().cloned().collect(),
+                    admins: self.admins.iter().cloned().collect(),
                     pending: pending.clone(),
                 });
-                self.admins = admins;
                 self.confirmed_mutation("alice", &pending);
             }
-            JourneyAction::SelfUpdate { client } => {
+            JourneyAction::SelfUpdate(client) => {
                 debug_assert!(self.members.contains(&client));
                 debug_assert!(self.online.contains(&client));
                 let pending = self.next_publication("self-update");
@@ -408,7 +381,7 @@ impl JourneyModel {
                 self.online.remove(&self.offline_client);
             }
             JourneyAction::Reconnect => self.reconnect_offline_client(),
-            JourneyAction::Restart { client } => {
+            JourneyAction::Restart(client) => {
                 debug_assert!(self.public_app || self.members.contains(&client));
                 debug_assert!(self.online.contains(&client));
                 self.steps.push(ScenarioStep::RestartClient {
@@ -437,12 +410,8 @@ impl JourneyModel {
 
     fn confirm_publication(&mut self, client: &str, pending: &str) {
         let step_index = self.steps.len();
-        self.steps.push(ScenarioStep::AcknowledgeOutbound {
-            client: client.into(),
-            publication: Some(pending.into()),
-            selection: ScenarioOutboundSelection::All,
-            outcome: SubjectOutboundOutcome::Accepted,
-        });
+        self.steps
+            .push(ScenarioStep::accept_publication(client, pending));
         self.expected.push(TraceExpectation::PendingResolution {
             step_index,
             client: client.into(),
@@ -473,10 +442,7 @@ impl JourneyModel {
             client: self.offline_client.clone(),
         });
         self.online.insert(self.offline_client.clone());
-        self.steps.push(ScenarioStep::SyncRelayHistory {
-            clients: vec![self.offline_client.clone()],
-            sync: ScenarioRelaySyncModeV2::FullHistory,
-        });
+        self.steps.push(full_history(&self.offline_client));
         self.steps.push(ScenarioStep::Tick {
             clients: vec![self.offline_client.clone()],
         });
@@ -527,9 +493,8 @@ impl JourneyModel {
                 member_count: active.len(),
                 received_payloads: Some(
                     self.received_payloads
-                        .get(client)
-                        .expect("all clients have a delivery ledger")
-                        .clone(),
+                        .remove(client)
+                        .expect("all clients have a delivery ledger"),
                 ),
                 added_members: None,
                 removed_members: None,
@@ -673,7 +638,21 @@ impl JourneyModel {
         self.public_state_checkpoint();
     }
 
-    fn finish_public(mut self, family: &str, seed: u64) -> GeneratedScenarioCase {
+    fn exercise_members_and_restart(&mut self, rng: &mut StdRng) {
+        for sender in self.members.iter().cloned().collect::<Vec<_>>() {
+            self.apply(JourneyAction::Send(sender));
+        }
+        self.apply_random(rng, JourneyActionKind::Restart);
+        self.apply(JourneyAction::Send("alice".into()));
+    }
+
+    fn deliver_and_check_public_state(&mut self) {
+        self.deliver_to_online();
+        self.public_state_checkpoint();
+        self.public_payload_checkpoint();
+    }
+
+    fn finish_public(mut self, family: &str, seed: u64, version: &str) -> GeneratedScenarioCase {
         self.public_state_checkpoint();
         self.public_payload_checkpoint();
         let active = self.members.iter().cloned().collect::<Vec<_>>();
@@ -709,7 +688,7 @@ impl JourneyModel {
         }
         GeneratedScenarioCase {
             family_name: family.into(),
-            generator_version: PUBLIC_APP_JOURNEY_GENERATOR_VERSION.into(),
+            generator_version: version.into(),
             seed,
             case_index: self.case_index,
             workload_profile: None,
@@ -717,8 +696,8 @@ impl JourneyModel {
             scenario: ScenarioSpec {
                 name: format!("{family}/case-{}", self.case_index),
                 spec_version: "3".into(),
-                clients: self.clients.clone(),
                 topology: single_relay_topology_for(&self.clients),
+                clients: self.clients,
                 steps: self.steps,
             },
             expected_outcomes: self.expected,
@@ -737,88 +716,53 @@ pub fn generate_public_app_journey_case(
     let mut rng = StdRng::seed_from_u64(seed ^ 0x4150_505f_4a4f_5552 ^ case_index.rotate_left(23));
     let mut model = JourneyModel::new_public(case_index);
     let victim = CLIENTS[1 + rng.gen_range(0..3)].to_owned();
-    model.apply(JourneyAction::Send {
-        sender: victim.clone(),
-    });
+    model.apply(JourneyAction::Send(victim.clone()));
     match family {
         PUBLIC_APP_SEND_LEAVE_FAMILY => {
             if case_index.is_multiple_of(2) {
-                model.apply(JourneyAction::Restart {
-                    client: victim.clone(),
-                });
+                model.apply(JourneyAction::Restart(victim.clone()));
             }
             model.public_leave(&victim);
-            model.apply(JourneyAction::UpdateProfile {
-                actor: "alice".into(),
-            });
+            model.apply(JourneyAction::UpdateProfile("alice".into()));
         }
         PUBLIC_APP_MEMBERSHIP_REENTRY_FAMILY => {
             for _ in 0..1 + case_index % 2 {
-                model.apply(JourneyAction::Remove {
-                    member: victim.clone(),
-                });
-                model.apply(JourneyAction::Send {
-                    sender: "alice".into(),
-                });
+                model.apply(JourneyAction::Remove(victim.clone()));
+                model.apply(JourneyAction::Send("alice".into()));
                 if (case_index / 2).is_multiple_of(2) {
-                    model.apply(JourneyAction::Restart {
-                        client: victim.clone(),
-                    });
+                    model.apply(JourneyAction::Restart(victim.clone()));
                 }
-                model.apply(JourneyAction::Invite {
-                    invitee: victim.clone(),
-                });
-                model.apply(JourneyAction::Send {
-                    sender: victim.clone(),
-                });
+                model.apply(JourneyAction::Invite(victim.clone()));
+                model.apply(JourneyAction::Send(victim.clone()));
             }
-            model.apply(JourneyAction::UpdateProfile {
-                actor: "alice".into(),
-            });
+            model.apply(JourneyAction::UpdateProfile("alice".into()));
         }
         PUBLIC_APP_OFFLINE_RECOVERY_FAMILY => {
             for _ in 0..1 + case_index / 3 % 2 {
                 model.apply(JourneyAction::SetOffline);
                 for index in 0..[4, 8, 12][case_index as usize % 3] {
                     if index % 4 == 2 {
-                        model.apply(JourneyAction::UpdateProfile {
-                            actor: "alice".into(),
-                        });
+                        model.apply(JourneyAction::UpdateProfile("alice".into()));
                     }
-                    let action = model.choose_kind(&mut rng, JourneyActionKind::Send);
-                    model.apply(action);
+                    model.apply_random(&mut rng, JourneyActionKind::Send);
                 }
                 model.apply(JourneyAction::Reconnect);
-                model.apply(JourneyAction::Send {
-                    sender: "bob".into(),
-                });
+                model.apply(JourneyAction::Send("bob".into()));
             }
         }
         PUBLIC_APP_ADMIN_HANDOFF_FAMILY => {
             for _ in 0..1 + case_index % 2 {
-                model.apply(JourneyAction::UpdateAdminPolicy {
-                    target: victim.clone(),
-                });
+                model.apply(JourneyAction::UpdateAdminPolicy(victim.clone()));
                 // The delegated member must exercise the permission, including
                 // after reopen, before the founder revokes it.
                 if (case_index / 2).is_multiple_of(2) {
-                    model.apply(JourneyAction::Restart {
-                        client: victim.clone(),
-                    });
+                    model.apply(JourneyAction::Restart(victim.clone()));
                 }
-                model.apply(JourneyAction::UpdateProfile {
-                    actor: victim.clone(),
-                });
-                model.apply(JourneyAction::Send {
-                    sender: victim.clone(),
-                });
-                model.apply(JourneyAction::UpdateAdminPolicy {
-                    target: victim.clone(),
-                });
+                model.apply(JourneyAction::UpdateProfile(victim.clone()));
+                model.apply(JourneyAction::Send(victim.clone()));
+                model.apply(JourneyAction::UpdateAdminPolicy(victim.clone()));
                 if !(case_index / 2).is_multiple_of(2) {
-                    model.apply(JourneyAction::Restart {
-                        client: victim.clone(),
-                    });
+                    model.apply(JourneyAction::Restart(victim.clone()));
                 }
                 let refusal_step = model.steps.len();
                 let mut forbidden_admins = model.admins.clone();
@@ -837,9 +781,7 @@ pub fn generate_public_app_journey_case(
                     error: "not_group_admin".into(),
                 });
                 model.public_state_checkpoint();
-                model.apply(JourneyAction::Send {
-                    sender: victim.clone(),
-                });
+                model.apply(JourneyAction::Send(victim.clone()));
             }
             // Preserve the delegated profile in the terminal oracle. A later
             // founder edit would hide a missing delegated profile projection.
@@ -848,15 +790,8 @@ pub fn generate_public_app_journey_case(
     }
     // Every current member must actually send and receive after the transition,
     // and a recipient's complete history must survive an orderly reopen.
-    for sender in model.members.iter().cloned().collect::<Vec<_>>() {
-        model.apply(JourneyAction::Send { sender });
-    }
-    let restart = model.choose_kind(&mut rng, JourneyActionKind::Restart);
-    model.apply(restart);
-    model.apply(JourneyAction::Send {
-        sender: "alice".into(),
-    });
-    model.finish_public(family, seed)
+    model.exercise_members_and_restart(&mut rng);
+    model.finish_public(family, seed, PUBLIC_APP_JOURNEY_GENERATOR_VERSION)
 }
 
 /// Public companions for the serialized admin-churn and latecomer motifs.
@@ -878,13 +813,11 @@ pub fn generate_public_app_pressure_case(
         }
         _ => panic!("unregistered public pressure family: {family}"),
     };
-    model.apply(JourneyAction::Send {
-        sender: "alice".into(),
-    });
+    model.apply(JourneyAction::Send("alice".into()));
     match family {
         PUBLIC_APP_ADMIN_CHURN_FAMILY => {
             let delegate = CLIENTS[1 + rng.gen_range(0..3)].to_owned();
-            model.apply(JourneyAction::UpdateAdminPolicy { target: delegate });
+            model.apply(JourneyAction::UpdateAdminPolicy(delegate));
             let rounds = [4, 8, 16][case_index as usize % 3];
             for round in 0..rounds {
                 let kind = if round % 2 == 0 {
@@ -892,13 +825,10 @@ pub fn generate_public_app_pressure_case(
                 } else {
                     JourneyActionKind::UpdateAdminPolicy
                 };
-                let action = model.choose_kind(&mut rng, kind);
-                model.apply(action);
-                let send = model.choose_kind(&mut rng, JourneyActionKind::Send);
-                model.apply(send);
+                model.apply_random(&mut rng, kind);
+                model.apply_random(&mut rng, JourneyActionKind::Send);
                 if round + 1 == rounds / 2 {
-                    let restart = model.choose_kind(&mut rng, JourneyActionKind::Restart);
-                    model.apply(restart);
+                    model.apply_random(&mut rng, JourneyActionKind::Restart);
                 }
             }
         }
@@ -907,18 +837,13 @@ pub fn generate_public_app_pressure_case(
             // asking a fresh Welcome to establish the current public state.
             let commits = [4, 12, 36][case_index as usize % 3];
             for index in 0..commits {
-                model.apply(JourneyAction::UpdateProfile {
-                    actor: "alice".into(),
-                });
+                model.apply(JourneyAction::UpdateProfile("alice".into()));
                 if index % 4 == 3 {
-                    let send = model.choose_kind(&mut rng, JourneyActionKind::Send);
-                    model.apply(send);
+                    model.apply_random(&mut rng, JourneyActionKind::Send);
                 }
             }
             if (case_index / 3).is_multiple_of(2) {
-                model.apply(JourneyAction::Restart {
-                    client: "alice".into(),
-                });
+                model.apply(JourneyAction::Restart("alice".into()));
             }
             let joiners = if rng.gen_bool(0.5) {
                 ["carol", "david"]
@@ -926,35 +851,18 @@ pub fn generate_public_app_pressure_case(
                 ["david", "carol"]
             };
             for invitee in joiners {
-                model.apply(JourneyAction::Invite {
-                    invitee: invitee.into(),
-                });
-                model.apply(JourneyAction::UpdateProfile {
-                    actor: "alice".into(),
-                });
+                model.apply(JourneyAction::Invite(invitee.into()));
+                model.apply(JourneyAction::UpdateProfile("alice".into()));
                 if !(case_index / 3).is_multiple_of(2) {
-                    model.apply(JourneyAction::Restart {
-                        client: invitee.into(),
-                    });
+                    model.apply(JourneyAction::Restart(invitee.into()));
                 }
-                model.apply(JourneyAction::Send {
-                    sender: invitee.into(),
-                });
+                model.apply(JourneyAction::Send(invitee.into()));
             }
         }
         _ => unreachable!(),
     }
-    for sender in model.members.iter().cloned().collect::<Vec<_>>() {
-        model.apply(JourneyAction::Send { sender });
-    }
-    let restart = model.choose_kind(&mut rng, JourneyActionKind::Restart);
-    model.apply(restart);
-    model.apply(JourneyAction::Send {
-        sender: "alice".into(),
-    });
-    let mut case = model.finish_public(family, seed);
-    case.generator_version = PUBLIC_APP_PRESSURE_GENERATOR_VERSION.into();
-    case
+    model.exercise_members_and_restart(&mut rng);
+    model.finish_public(family, seed, PUBLIC_APP_PRESSURE_GENERATOR_VERSION)
 }
 
 /// Intermediate retained-history pressure, with a reopen after the first
@@ -963,9 +871,7 @@ pub fn generate_public_app_pressure_case(
 pub fn generate_public_app_backlog_case(seed: u64, case_index: u64) -> GeneratedScenarioCase {
     let mut rng = StdRng::seed_from_u64(seed ^ 0x4241_434b_4c4f_4753 ^ case_index.rotate_left(23));
     let mut model = JourneyModel::new_public(case_index);
-    model.apply(JourneyAction::Send {
-        sender: "bob".into(),
-    });
+    model.apply(JourneyAction::Send("bob".into()));
     model.apply(JourneyAction::SetOffline);
     // Public sends already publish to the live relay. Batch projection checks
     // at commit/recovery boundaries instead of doing a round trip per payload
@@ -974,18 +880,14 @@ pub fn generate_public_app_backlog_case(seed: u64, case_index: u64) -> Generated
     let messages = [64, 128, 256][case_index as usize % 3];
     for index in 0..messages {
         if index % 16 == 8 {
-            let action = model.choose_kind(&mut rng, JourneyActionKind::UpdateProfile);
-            model.apply(action);
+            model.apply_random(&mut rng, JourneyActionKind::UpdateProfile);
         }
         if index % 32 == 16 {
             // Keep the offline recipient a non-admin throughout. Online
             // delegates exercise their authority in subsequent profile edits.
-            model.apply(JourneyAction::UpdateAdminPolicy {
-                target: "carol".into(),
-            });
+            model.apply(JourneyAction::UpdateAdminPolicy("carol".into()));
         }
-        let action = model.choose_kind(&mut rng, JourneyActionKind::Send);
-        model.apply(action);
+        model.apply_random(&mut rng, JourneyActionKind::Send);
     }
     model.batch_public_sends = false;
     if (case_index / 3).is_multiple_of(2) {
@@ -997,37 +899,21 @@ pub fn generate_public_app_backlog_case(seed: u64, case_index: u64) -> Generated
             ScenarioStep::ReconnectClient {
                 client: "bob".into(),
             },
-            ScenarioStep::SyncRelayHistory {
-                clients: vec!["bob".into()],
-                sync: ScenarioRelaySyncModeV2::FullHistory,
-            },
+            full_history("bob"),
             ScenarioStep::RestartClient {
                 client: "bob".into(),
             },
-            ScenarioStep::SyncRelayHistory {
-                clients: vec!["bob".into()],
-                sync: ScenarioRelaySyncModeV2::FullHistory,
-            },
+            full_history("bob"),
         ]);
         model.online.insert("bob".into());
-        model.deliver_to_online();
-        model.public_state_checkpoint();
-        model.public_payload_checkpoint();
+        model.deliver_and_check_public_state();
     }
     for sender in CLIENTS {
-        model.apply(JourneyAction::Send {
-            sender: sender.into(),
-        });
+        model.apply(JourneyAction::Send(sender.into()));
     }
-    model.apply(JourneyAction::Restart {
-        client: "bob".into(),
-    });
-    model.apply(JourneyAction::Send {
-        sender: "bob".into(),
-    });
-    let mut case = model.finish_public(PUBLIC_APP_BACKLOG_RECOVERY_FAMILY, seed);
-    case.generator_version = "2".into();
-    case
+    model.apply(JourneyAction::Restart("bob".into()));
+    model.apply(JourneyAction::Send("bob".into()));
+    model.finish_public(PUBLIC_APP_BACKLOG_RECOVERY_FAMILY, seed, "2")
 }
 
 /// Six explicit scale/formation arms: bulk and staged formation at 10, 20 and 50.
@@ -1069,7 +955,7 @@ pub fn generate_public_app_large_group_case(seed: u64, case_index: u64) -> Gener
             .cloned()
             .collect();
         model.public_state_checkpoint();
-        let joiners = peers[3..].to_vec();
+        let joiners = &peers[3..];
         let batch_size = rng.gen_range(3..=5);
         for batch in joiners.chunks(batch_size) {
             let pending = model.next_publication("growth");
@@ -1090,7 +976,7 @@ pub fn generate_public_app_large_group_case(seed: u64, case_index: u64) -> Gener
     let mut senders = clients.clone();
     senders.shuffle(&mut rng);
     for sender in senders {
-        model.apply(JourneyAction::Send { sender });
+        model.apply(JourneyAction::Send(sender));
     }
     model.deliver_to_online();
     model.public_payload_checkpoint();
@@ -1100,24 +986,17 @@ pub fn generate_public_app_large_group_case(seed: u64, case_index: u64) -> Gener
         });
         model.online.remove(client);
     }
-    model.apply(JourneyAction::UpdateAdminPolicy {
-        target: admin.clone(),
-    });
-    model.apply(JourneyAction::UpdateProfile { actor: admin });
-    model.apply(JourneyAction::Remove {
-        member: victim.clone(),
-    });
+    model.apply(JourneyAction::UpdateAdminPolicy(admin.clone()));
+    model.apply(JourneyAction::UpdateProfile(admin));
+    model.apply(JourneyAction::Remove(victim.clone()));
     for _ in 0..rng.gen_range(3..=8) {
-        let action = model.choose_kind(&mut rng, JourneyActionKind::Send);
-        model.apply(action);
+        model.apply_random(&mut rng, JourneyActionKind::Send);
     }
     // Acceptance can queue an application send. Establish delivery while the
     // victim is still excluded before assigning that history to the old epoch.
     model.deliver_to_online();
     model.public_payload_checkpoint();
-    model.apply(JourneyAction::Invite {
-        invitee: victim.clone(),
-    });
+    model.apply(JourneyAction::Invite(victim.clone()));
     for client in &cohort {
         model.steps.push(ScenarioStep::ReconnectClient {
             client: client.clone(),
@@ -1128,24 +1007,17 @@ pub fn generate_public_app_large_group_case(seed: u64, case_index: u64) -> Gener
         clients: cohort.clone(),
         sync: ScenarioRelaySyncModeV2::FullHistory,
     });
-    model.deliver_to_online();
-    model.public_state_checkpoint();
-    model.public_payload_checkpoint();
-    model.apply(JourneyAction::Restart {
-        client: cohort[0].clone(),
-    });
-    model.apply(JourneyAction::Restart {
-        client: victim.clone(),
-    });
+    model.deliver_and_check_public_state();
+    model.apply(JourneyAction::Restart(cohort[0].clone()));
+    model.apply(JourneyAction::Restart(victim.clone()));
     for sender in ["alice".to_owned(), cohort[0].clone(), victim] {
-        model.apply(JourneyAction::Send { sender });
+        model.apply(JourneyAction::Send(sender));
     }
     model.deliver_to_online();
     let admin_count = model.admins.len();
     let applications = model.payload_sequence as usize;
     let commits = model.epoch.saturating_sub(1) as usize;
-    let mut case = model.finish_public(PUBLIC_APP_LARGE_GROUP_FAMILY, seed);
-    case.generator_version = "2".into();
+    let mut case = model.finish_public(PUBLIC_APP_LARGE_GROUP_FAMILY, seed, "2");
     case.workload_profile = Some(crate::GeneratedWorkloadProfileV1 {
         name: format!("{population}-{}", if staged { "staged" } else { "bulk" }),
         version: "1".into(),
@@ -1193,9 +1065,7 @@ pub fn generate_public_app_stateful_recovery_case(
     );
     model.public_app = true;
     model.public_state_checkpoint();
-    model.apply(JourneyAction::Send {
-        sender: offline_client,
-    });
+    model.apply(JourneyAction::Send(offline_client));
 
     // Required motifs are shuffled, not merely their actors. Additional motifs
     // and a second outage interval change the schedule itself across seeds.
@@ -1209,37 +1079,27 @@ pub fn generate_public_app_stateful_recovery_case(
         match motif {
             0 => public_recovery_burst(&mut model, &mut rng, 4..=32),
             1 => {
-                let action = model.choose_kind(&mut rng, JourneyActionKind::UpdateProfile);
-                model.apply(action);
+                model.apply_random(&mut rng, JourneyActionKind::UpdateProfile);
             }
             2 => {
                 let target = public_online_peer(&model, &mut rng);
-                model.apply(JourneyAction::UpdateAdminPolicy { target });
+                model.apply(JourneyAction::UpdateAdminPolicy(target));
             }
             3 => {
                 let target = public_online_peer(&model, &mut rng);
                 if model.admins.contains(&target) {
-                    model.apply(JourneyAction::UpdateAdminPolicy {
-                        target: target.clone(),
-                    });
+                    model.apply(JourneyAction::UpdateAdminPolicy(target.clone()));
                 }
-                model.apply(JourneyAction::Remove {
-                    member: target.clone(),
-                });
+                model.apply(JourneyAction::Remove(target.clone()));
                 public_recovery_burst(&mut model, &mut rng, 1..=4);
                 if rng.gen_bool(0.5) {
-                    model.apply(JourneyAction::Restart {
-                        client: target.clone(),
-                    });
+                    model.apply(JourneyAction::Restart(target.clone()));
                 }
-                model.apply(JourneyAction::Invite {
-                    invitee: target.clone(),
-                });
-                model.apply(JourneyAction::Send { sender: target });
+                model.apply(JourneyAction::Invite(target.clone()));
+                model.apply(JourneyAction::Send(target));
             }
             4 => {
-                let restart = model.choose_kind(&mut rng, JourneyActionKind::Restart);
-                model.apply(restart);
+                model.apply_random(&mut rng, JourneyActionKind::Restart);
             }
             5 => {
                 // No tick between the accepted burst and the socket cut.
@@ -1248,16 +1108,12 @@ pub fn generate_public_app_stateful_recovery_case(
                     relay: "relay:default".into(),
                     outage_ms: rng.gen_range(50..=500),
                 });
-                model.deliver_to_online();
-                model.public_state_checkpoint();
-                model.public_payload_checkpoint();
+                model.deliver_and_check_public_state();
             }
             6 => {
                 let peer = public_online_peer(&model, &mut rng);
                 if !model.admins.contains(&peer) {
-                    model.apply(JourneyAction::UpdateAdminPolicy {
-                        target: peer.clone(),
-                    });
+                    model.apply(JourneyAction::UpdateAdminPolicy(peer.clone()));
                 }
                 let mut authors = ["alice".to_owned(), peer];
                 authors.shuffle(&mut rng);
@@ -1292,23 +1148,17 @@ pub fn generate_public_app_stateful_recovery_case(
     if rng.gen_bool(0.5) {
         model.apply(JourneyAction::SetOffline);
         public_recovery_burst(&mut model, &mut rng, 8..=48);
-        let action = model.choose_kind(&mut rng, JourneyActionKind::UpdateProfile);
-        model.apply(action);
+        model.apply_random(&mut rng, JourneyActionKind::UpdateProfile);
         public_varied_recovery(&mut model, &mut rng);
     }
     let mut senders = model.members.iter().cloned().collect::<Vec<_>>();
     senders.shuffle(&mut rng);
     for sender in senders {
-        model.apply(JourneyAction::Send { sender });
+        model.apply(JourneyAction::Send(sender));
     }
-    let restart = model.choose_kind(&mut rng, JourneyActionKind::Restart);
-    model.apply(restart);
-    model.apply(JourneyAction::Send {
-        sender: "alice".into(),
-    });
-    let mut case = model.finish_public(PUBLIC_APP_STATEFUL_RECOVERY_FAMILY, seed);
-    case.generator_version = "2".into();
-    case
+    model.apply_random(&mut rng, JourneyActionKind::Restart);
+    model.apply(JourneyAction::Send("alice".into()));
+    model.finish_public(PUBLIC_APP_STATEFUL_RECOVERY_FAMILY, seed, "2")
 }
 
 fn public_online_peer(model: &JourneyModel, rng: &mut StdRng) -> String {
@@ -1329,8 +1179,7 @@ fn public_recovery_burst(
 ) {
     model.batch_public_sends = true;
     for _ in 0..rng.gen_range(bounds) {
-        let action = model.choose_kind(rng, JourneyActionKind::Send);
-        model.apply(action);
+        model.apply_random(rng, JourneyActionKind::Send);
     }
     model.batch_public_sends = false;
 }
@@ -1344,10 +1193,7 @@ fn public_varied_recovery(model: &mut JourneyModel, rng: &mut StdRng) {
                 client: client.clone(),
             });
             if boundary == 1 {
-                model.steps.push(ScenarioStep::SyncRelayHistory {
-                    clients: vec![client.clone()],
-                    sync: ScenarioRelaySyncModeV2::FullHistory,
-                });
+                model.steps.push(full_history(&client));
                 model.steps.push(ScenarioStep::RestartClient {
                     client: client.clone(),
                 });
@@ -1359,14 +1205,9 @@ fn public_varied_recovery(model: &mut JourneyModel, rng: &mut StdRng) {
                 // PredatesLocalCopy or BeyondAppRetention.
                 public_recovery_burst(model, rng, 2..=8);
             }
-            model.online.insert(client.clone());
-            model.steps.push(ScenarioStep::SyncRelayHistory {
-                clients: vec![client],
-                sync: ScenarioRelaySyncModeV2::FullHistory,
-            });
-            model.deliver_to_online();
-            model.public_state_checkpoint();
-            model.public_payload_checkpoint();
+            model.steps.push(full_history(&client));
+            model.online.insert(client);
+            model.deliver_and_check_public_state();
         }
     }
 }
@@ -1394,17 +1235,13 @@ pub fn generate_stateful_chat_journey_case(seed: u64, case_index: u64) -> Genera
     // would create a false no-pending guarantee for pre-admission history: a
     // later membership change, or offline traffic for a founding member.
     if profile == JourneyProfile::Membership {
-        let action = model.choose_kind(&mut rng, JourneyActionKind::Invite);
-        model.apply(action);
+        model.apply_random(&mut rng, JourneyActionKind::Invite);
     }
-    let action = model.choose_kind(&mut rng, JourneyActionKind::UpdateProfile);
-    model.apply(action);
+    model.apply_random(&mut rng, JourneyActionKind::UpdateProfile);
     if profile == JourneyProfile::OfflineRetainedHistory {
-        let action = model.choose_kind(&mut rng, JourneyActionKind::SetOffline);
-        model.apply(action);
+        model.apply_random(&mut rng, JourneyActionKind::SetOffline);
     }
-    let action = model.choose_kind(&mut rng, JourneyActionKind::Send);
-    model.apply(action);
+    model.apply_random(&mut rng, JourneyActionKind::Send);
 
     // Rotate a guaranteed secondary lifecycle dimension across adjacent cases.
     let required_kind = match (case_index / 2) % 4 {
@@ -1416,7 +1253,7 @@ pub fn generate_stateful_chat_journey_case(seed: u64, case_index: u64) -> Genera
     if required_kind != JourneyActionKind::Restart {
         let action = model.choose_kind(&mut rng, required_kind);
         let removed_member = match &action {
-            JourneyAction::Remove { member } if profile == JourneyProfile::Membership => {
+            JourneyAction::Remove(member) if profile == JourneyProfile::Membership => {
                 Some(member.clone())
             }
             _ => None,
@@ -1426,7 +1263,7 @@ pub fn generate_stateful_chat_journey_case(seed: u64, case_index: u64) -> Genera
         // the remove -> fresh re-invite interaction. Removed identities remain
         // legal invite candidates for later random actions as well.
         if let Some(invitee) = removed_member {
-            model.apply(JourneyAction::Invite { invitee });
+            model.apply(JourneyAction::Invite(invitee));
         }
     }
 
@@ -1440,11 +1277,17 @@ pub fn generate_stateful_chat_journey_case(seed: u64, case_index: u64) -> Genera
     // family. Mutation-after-reopen and crash races belong to the dedicated
     // convergence-chaos family.
     if required_kind == JourneyActionKind::Restart {
-        let action = model.choose_kind(&mut rng, required_kind);
-        model.apply(action);
+        model.apply_random(&mut rng, required_kind);
     }
 
     model.finish(seed)
+}
+
+fn full_history(client: &str) -> ScenarioStep {
+    ScenarioStep::SyncRelayHistory {
+        clients: vec![client.into()],
+        sync: ScenarioRelaySyncModeV2::FullHistory,
+    }
 }
 
 fn accept_all_outbound(client: &str) -> ScenarioStep {
@@ -1529,9 +1372,7 @@ pub fn generate_public_app_invite_profile_case(
     let mut founders = ["alice".to_owned(), "bob".to_owned(), "carol".to_owned()];
     founders.shuffle(&mut rng);
     for _ in 0..rng.gen_range(1..=3) {
-        model.apply(JourneyAction::Send {
-            sender: founders[rng.gen_range(0..3)].clone(),
-        });
+        model.apply(JourneyAction::Send(founders[rng.gen_range(0..3)].clone()));
     }
     // Vary which observer sees the race live and when it reopens. Actors stay
     // online; the invitee must receive the losing Welcome to exercise recovery.
@@ -1543,9 +1384,7 @@ pub fn generate_public_app_invite_profile_case(
         model.online.remove(&founders[2]);
     }
     if rng.gen_bool(0.5) {
-        model.apply(JourneyAction::Restart {
-            client: founders[0].clone(),
-        });
+        model.apply(JourneyAction::Restart(founders[0].clone()));
     }
     model.group_name = format!("invite-profile-{case_index}");
     model.steps.push(ScenarioStep::RaceInviteProfile {
@@ -1572,12 +1411,10 @@ pub fn generate_public_app_invite_profile_case(
     model.deliver_to_online();
     model.public_state_checkpoint();
     for sender in ["david".to_owned(), founders[0].clone()] {
-        model.apply(JourneyAction::Send { sender });
+        model.apply(JourneyAction::Send(sender));
     }
     model.compact_public_payload_checks = true;
-    let mut case = model.finish_public("public-app-invite-profile-recovery/v1", seed);
-    case.generator_version = "2".into();
-    case
+    model.finish_public("public-app-invite-profile-recovery/v1", seed, "2")
 }
 
 /// Same app participants and encrypted databases across every activity cycle.
@@ -1601,9 +1438,7 @@ pub fn generate_public_app_activity_case(
         model.apply(JourneyAction::SetOffline);
         let late = if pressure {
             let index = model.steps.len();
-            model.apply(JourneyAction::Send {
-                sender: "alice".into(),
-            });
+            model.apply(JourneyAction::Send("alice".into()));
             let payload = model.received_payloads[&model.offline_client]
                 .last()
                 .unwrap()
@@ -1648,19 +1483,13 @@ pub fn generate_public_app_activity_case(
                     &mut rng,
                     if pressure { 16..=24 } else { 2..=4 },
                 ),
-                1 => model.apply(JourneyAction::UpdateProfile {
-                    actor: "alice".into(),
-                }),
+                1 => model.apply(JourneyAction::UpdateProfile("alice".into())),
                 2 => {
                     let victim = public_online_peer(&model, &mut rng);
-                    model.apply(JourneyAction::Remove {
-                        member: victim.clone(),
-                    });
+                    model.apply(JourneyAction::Remove(victim.clone()));
                     // Establish exclusion traffic before the fresh invitation.
-                    model.apply(JourneyAction::Send {
-                        sender: "alice".into(),
-                    });
-                    model.apply(JourneyAction::Invite { invitee: victim });
+                    model.apply(JourneyAction::Send("alice".into()));
+                    model.apply(JourneyAction::Invite(victim));
                 }
                 _ => unreachable!(),
             }
@@ -1680,13 +1509,8 @@ pub fn generate_public_app_activity_case(
         });
         public_recovery_burst(&mut model, &mut rng, 2..=4);
         model.online.insert(returning.clone());
-        model.steps.push(ScenarioStep::SyncRelayHistory {
-            clients: vec![returning.clone()],
-            sync: ScenarioRelaySyncModeV2::FullHistory,
-        });
-        model.deliver_to_online();
-        model.public_state_checkpoint();
-        model.public_payload_checkpoint();
+        model.steps.push(full_history(&returning));
+        model.deliver_and_check_public_state();
         if let Some((selector, payload)) = late {
             model.eventually(crate::ScenarioPredicateV2::PayloadCount {
                 client: returning.clone(),
@@ -1704,35 +1528,21 @@ pub fn generate_public_app_activity_case(
                 .get_mut(&returning)
                 .unwrap()
                 .push(payload);
-            model.steps.push(ScenarioStep::SyncRelayHistory {
-                clients: vec![returning.clone()],
-                sync: ScenarioRelaySyncModeV2::FullHistory,
-            });
-            model.apply(JourneyAction::Send {
-                sender: "alice".into(),
-            });
+            model.steps.push(full_history(&returning));
+            model.apply(JourneyAction::Send("alice".into()));
             model.public_payload_checkpoint();
             // Re-request retained history after delivery to exercise deduplication.
-            model.steps.push(ScenarioStep::SyncRelayHistory {
-                clients: vec![returning.clone()],
-                sync: ScenarioRelaySyncModeV2::FullHistory,
-            });
+            model.steps.push(full_history(&returning));
             model.public_payload_checkpoint();
         }
         // Deliberate restarts only on alternating cycles; alice stays running.
         if cycle % 2 == 1 {
-            model.apply(JourneyAction::Restart {
-                client: returning.clone(),
-            });
+            model.apply(JourneyAction::Restart(returning.clone()));
         }
-        model.apply(JourneyAction::Send { sender: returning });
-        model.apply(JourneyAction::Send {
-            sender: "alice".into(),
-        });
+        model.apply(JourneyAction::Send(returning));
+        model.apply(JourneyAction::Send("alice".into()));
     }
-    let mut case = model.finish_public(family, seed);
-    case.generator_version = if pressure { "4" } else { "2" }.into();
-    case
+    model.finish_public(family, seed, if pressure { "4" } else { "2" })
 }
 
 #[cfg(test)]
@@ -1743,14 +1553,10 @@ mod checkpoint_tests {
     fn public_send_checks_only_new_payload_but_restart_checks_full_history() {
         let mut model = JourneyModel::new_public(0);
         for _ in 0..2 {
-            model.apply(JourneyAction::Send {
-                sender: "alice".into(),
-            });
+            model.apply(JourneyAction::Send("alice".into()));
         }
         model.steps.clear();
-        model.apply(JourneyAction::Send {
-            sender: "alice".into(),
-        });
+        model.apply(JourneyAction::Send("alice".into()));
         let payloads = model.received_payloads["alice"].clone();
         let assertions = model
             .steps
@@ -1766,9 +1572,7 @@ mod checkpoint_tests {
             } if payload == &payloads[2]));
         }
         model.steps.clear();
-        model.apply(JourneyAction::Restart {
-            client: "bob".into(),
-        });
+        model.apply(JourneyAction::Restart("bob".into()));
         let checks = model
             .steps
             .iter()

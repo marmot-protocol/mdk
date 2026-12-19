@@ -13,7 +13,7 @@ use cgka_traits::{GroupId, TransportEndpoint};
 use marmot_account::AccountHome;
 use marmot_app::{
     AccountSetupRequest, AppCreateGroupOptions, AppError, AppMessageQuery, MarmotApp,
-    MarmotAppRuntime, MemberResolutionPolicy, SendSummary,
+    MarmotAppRuntime, MemberResolutionPolicy,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -808,7 +808,7 @@ impl NodeServer {
                 accounts_by_participant,
             } => {
                 state.accounts_by_participant = accounts_by_participant;
-                Ok(ack("configure_peers", 0, None))
+                Ok(ack("configure_peers", 0, Vec::new()))
             }
             NodeCommandV1::SelectGroup {
                 group,
@@ -817,7 +817,7 @@ impl NodeServer {
                 let group_id = parse_group_id(&group_id_hex)?;
                 state.groups.insert(group.clone(), group_id);
                 state.active_group = Some(group);
-                Ok(ack("select_group", 0, None))
+                Ok(ack("select_group", 0, Vec::new()))
             }
             NodeCommandV1::CreateGroup {
                 action_id,
@@ -877,7 +877,7 @@ impl NodeServer {
                     .await
                     .and_then(crate::app_runtime::require_member_operation)
                     .map_err(app_node_error)?;
-                Ok(ack_from_summary(action_id, summary, None))
+                Ok(ack(action_id, summary.published, summary.message_ids))
             }
             NodeCommandV1::RemoveMembers {
                 action_id,
@@ -889,7 +889,7 @@ impl NodeServer {
                     .remove_members(&state.account_id, &group_id, &member_accounts)
                     .await
                     .map_err(app_node_error)?;
-                Ok(ack_from_summary(action_id, summary, None))
+                Ok(ack(action_id, summary.published, summary.message_ids))
             }
             NodeCommandV1::UpdateGroupData { action_id, name } => {
                 let group_id = active_group(state)?;
@@ -898,7 +898,7 @@ impl NodeServer {
                     .update_group_profile(&state.account_id, &group_id, Some(name), None)
                     .await
                     .map_err(app_node_error)?;
-                Ok(ack_from_summary(action_id, summary, None))
+                Ok(ack(action_id, summary.published, summary.message_ids))
             }
             NodeCommandV1::UpdateGroupProfile {
                 action_id,
@@ -911,7 +911,7 @@ impl NodeServer {
                     .update_group_profile(&state.account_id, &group_id, name, description)
                     .await
                     .map_err(app_node_error)?;
-                Ok(ack_from_summary(action_id, summary, None))
+                Ok(ack(action_id, summary.published, summary.message_ids))
             }
             NodeCommandV1::UpdateAdminPolicy {
                 action_id,
@@ -919,7 +919,7 @@ impl NodeServer {
             } => {
                 let group_id = active_group(state)?;
                 let message_ids = set_admins(state, &group_id, &admin_accounts).await?;
-                Ok(ack_with_message_ids(action_id, message_ids, None))
+                Ok(ack(action_id, message_ids.len(), message_ids))
             }
             NodeCommandV1::SelfUpdate { action_id } => {
                 let group_id = active_group(state)?;
@@ -928,7 +928,7 @@ impl NodeServer {
                     .schedule_manual_self_update(&state.account_id, &group_id)
                     .await
                     .map_err(app_node_error)?;
-                Ok(ack(action_id, 0, None))
+                Ok(ack(action_id, 0, Vec::new()))
             }
             NodeCommandV1::SendApplication { action_id, payload } => {
                 let group_id = active_group(state)?;
@@ -941,7 +941,7 @@ impl NodeServer {
                 // id here, not the outer transport event id recorded by the
                 // relay. Preserve the publication count without pretending
                 // that the two identity domains are interchangeable.
-                Ok(ack(action_id, summary.published, None))
+                Ok(ack(action_id, summary.published, Vec::new()))
             }
             NodeCommandV1::Leave { action_id } => {
                 let group_id = active_group(state)?;
@@ -950,7 +950,7 @@ impl NodeServer {
                     .leave_group(&state.account_id, &group_id)
                     .await
                     .map_err(app_node_error)?;
-                Ok(ack_from_summary(action_id, summary, None))
+                Ok(ack(action_id, summary.published, summary.message_ids))
             }
             NodeCommandV1::CatchUp {
                 action_id,
@@ -977,7 +977,7 @@ impl NodeServer {
                         if state.active_group.is_some() {
                             accept_active_invite(state).await?;
                         }
-                        Ok(ack(action_id, 0, None))
+                        Ok(ack(action_id, 0, Vec::new()))
                     }
                     Err(error) => {
                         state.retry_timer_armed = is_retryable_app_error(&error);
@@ -997,7 +997,7 @@ impl NodeServer {
                 state.runtime_events_observed = 0;
                 state.previous_checkpoint = None;
                 state.stable_checkpoint_observations = 0;
-                Ok(ack(action_id, 0, None))
+                Ok(ack(action_id, 0, Vec::new()))
             }
             NodeCommandV1::PauseMaintenance { action_id } => {
                 state
@@ -1005,7 +1005,7 @@ impl NodeServer {
                     .pause_maintenance(&state.account_id)
                     .await
                     .map_err(app_node_error)?;
-                Ok(ack(action_id, 0, None))
+                Ok(ack(action_id, 0, Vec::new()))
             }
             NodeCommandV1::ResumeMaintenance { action_id } => {
                 state
@@ -1013,7 +1013,7 @@ impl NodeServer {
                     .resume_maintenance(&state.account_id)
                     .await
                     .map_err(app_node_error)?;
-                Ok(ack(action_id, 0, None))
+                Ok(ack(action_id, 0, Vec::new()))
             }
             NodeCommandV1::RunDueMaintenance { action_id } => {
                 state
@@ -1021,7 +1021,7 @@ impl NodeServer {
                     .run_due_maintenance(&state.account_id)
                     .await
                     .map_err(app_node_error)?;
-                Ok(ack(action_id, 0, None))
+                Ok(ack(action_id, 0, Vec::new()))
             }
             NodeCommandV1::StartDeviceLink { action_id } => {
                 let snapshot = state
@@ -1101,7 +1101,7 @@ impl NodeServer {
                     .remove_linked_device(&state.account_id, slot_id_hex)
                     .await
                     .map_err(app_node_error)?;
-                Ok(ack(action_id, 0, None))
+                Ok(ack(action_id, 0, Vec::new()))
             }
             NodeCommandV1::DeviceSecurityStatus { action_id } => {
                 let status = state
@@ -1546,41 +1546,13 @@ fn projection_checkpoint(
 fn ack(
     action_id: impl Into<String>,
     published: usize,
-    group_id_hex: Option<String>,
+    message_ids: Vec<String>,
 ) -> NodeResponseBodyV1 {
     NodeResponseBodyV1::Ack {
         action_id: action_id.into(),
         published,
-        message_ids: Vec::new(),
-        group_id_hex,
-        welcome_count: None,
-    }
-}
-
-fn ack_from_summary(
-    action_id: impl Into<String>,
-    summary: SendSummary,
-    group_id_hex: Option<String>,
-) -> NodeResponseBodyV1 {
-    NodeResponseBodyV1::Ack {
-        action_id: action_id.into(),
-        published: summary.published,
-        message_ids: summary.message_ids,
-        group_id_hex,
-        welcome_count: None,
-    }
-}
-
-fn ack_with_message_ids(
-    action_id: impl Into<String>,
-    message_ids: Vec<String>,
-    group_id_hex: Option<String>,
-) -> NodeResponseBodyV1 {
-    NodeResponseBodyV1::Ack {
-        action_id: action_id.into(),
-        published: message_ids.len(),
         message_ids,
-        group_id_hex,
+        group_id_hex: None,
         welcome_count: None,
     }
 }

@@ -253,10 +253,11 @@ impl ScenarioInputTracker {
     }
 
     pub(crate) fn record_delivered_logical(&mut self, logical_id: &str) {
-        let Some(scenario_id) = self.scenario_by_logical_id.get(logical_id).cloned() else {
-            return;
-        };
-        let Some(entry) = self.entries.get_mut(&scenario_id) else {
+        let Some(entry) = self
+            .scenario_by_logical_id
+            .get(logical_id)
+            .and_then(|id| self.entries.get_mut(id))
+        else {
             return;
         };
         entry.delivered += 1;
@@ -316,50 +317,36 @@ impl ScenarioInputTracker {
         let Some(entry) = self.entries.get_mut(scenario_id) else {
             return;
         };
-        match state {
+        use ScenarioInputDisposition as Disposition;
+        let disposition = match state {
             MessageState::Processed => {
-                if !is_terminal(&entry.disposition)
-                    && (kind != ScenarioInputKind::Application
-                        || entry.disposition != ScenarioInputDisposition::Delivered)
-                {
-                    entry.disposition = ScenarioInputDisposition::Accepted;
+                if !is_terminal(&entry.disposition) {
+                    entry.disposition = Disposition::Accepted;
                 }
                 entry.pending = false;
+                return;
             }
-            MessageState::Created | MessageState::Retryable | MessageState::PeelDeferred => {
-                if !is_terminal(&entry.disposition) {
-                    entry.disposition = ScenarioInputDisposition::Pending;
-                    entry.pending = true;
-                }
-            }
-            MessageState::ConvergenceDeferred => {
-                if !is_terminal(&entry.disposition) {
-                    entry.disposition = ScenarioInputDisposition::Deferred;
-                    entry.pending = false;
-                }
-            }
-            MessageState::Sent => {
-                if kind == ScenarioInputKind::Application {
-                    entry.disposition = ScenarioInputDisposition::Accepted;
-                    entry.pending = false;
-                }
-            }
-            MessageState::Failed => {
-                if !is_terminal(&entry.disposition) {
-                    entry.disposition = ScenarioInputDisposition::Rejected;
-                    entry.pending = false;
-                }
-            }
+            MessageState::Sent if kind == ScenarioInputKind::Application => Disposition::Accepted,
+            MessageState::Sent => return,
             MessageState::EpochInvalidated => {
                 if !matches!(
                     entry.disposition,
-                    ScenarioInputDisposition::Expired | ScenarioInputDisposition::RolledBack
+                    Disposition::Expired | Disposition::RolledBack
                 ) {
-                    entry.disposition = ScenarioInputDisposition::Invalidated;
+                    entry.disposition = Disposition::Invalidated;
                 }
                 entry.pending = false;
+                return;
             }
-        }
+            _ if is_terminal(&entry.disposition) => return,
+            MessageState::Created | MessageState::Retryable | MessageState::PeelDeferred => {
+                Disposition::Pending
+            }
+            MessageState::ConvergenceDeferred => Disposition::Deferred,
+            MessageState::Failed => Disposition::Rejected,
+        };
+        entry.pending = disposition == Disposition::Pending;
+        entry.disposition = disposition;
     }
 
     /// Reconcile a previously retained opaque transport object whose durable
@@ -583,25 +570,17 @@ mod tests {
                     epoch: EpochId(1),
                 }),
             );
-            assert_eq!(
+            let disposition = |tracker: &ScenarioInputTracker| {
                 tracker
                     .snapshot()
                     .into_iter()
                     .find(|entry| entry.scenario_id == metadata.scenario_id)
                     .unwrap()
-                    .disposition,
-                ScenarioInputDisposition::Pending
-            );
+                    .disposition
+            };
+            assert_eq!(disposition(&tracker), ScenarioInputDisposition::Pending);
             tracker.record_storage_state(&metadata.scenario_id, kind, MessageState::Processed);
-            assert_eq!(
-                tracker
-                    .snapshot()
-                    .into_iter()
-                    .find(|entry| entry.scenario_id == metadata.scenario_id)
-                    .unwrap()
-                    .disposition,
-                ScenarioInputDisposition::Accepted
-            );
+            assert_eq!(disposition(&tracker), ScenarioInputDisposition::Accepted);
         }
     }
 

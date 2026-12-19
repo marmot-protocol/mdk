@@ -94,6 +94,19 @@ struct Inner {
     exposed_recipient_counts: HashMap<MessageId, usize>,
 }
 
+impl Inner {
+    fn discard(&mut self, remove: impl Fn(&InFlight) -> bool) -> usize {
+        let mut discarded = 0;
+        for messages in std::iter::once(&mut self.queue).chain(self.delayed.values_mut()) {
+            let before = messages.len();
+            messages.retain(|message| !remove(message));
+            discarded += before - messages.len();
+        }
+        self.delayed.retain(|_, messages| !messages.is_empty());
+        discarded
+    }
+}
+
 impl TransportBus {
     pub fn ordered() -> Self {
         Self::with_policy(DeliveryPolicy::Ordered {
@@ -235,34 +248,13 @@ impl TransportBus {
         let mut inner = self.inner.lock().unwrap();
         let delivered = message_ids
             .iter()
-            .map(|message_id| {
-                inner
-                    .exposed_recipient_counts
-                    .get(message_id)
-                    .copied()
-                    .unwrap_or_default()
-            })
+            .filter_map(|id| inner.exposed_recipient_counts.get(id))
             .sum();
         if delivered > 0 {
             return Err(delivered);
         }
 
-        let queued_before = inner.queue.len();
-        inner.queue.retain(|in_flight| {
-            in_flight.sender != sender || !message_ids.contains(&in_flight.msg.id)
-        });
-        let mut retracted = queued_before - inner.queue.len();
-
-        for delayed in inner.delayed.values_mut() {
-            let delayed_before = delayed.len();
-            delayed.retain(|in_flight| {
-                in_flight.sender != sender || !message_ids.contains(&in_flight.msg.id)
-            });
-            retracted += delayed_before - delayed.len();
-        }
-        inner.delayed.retain(|_, messages| !messages.is_empty());
-
-        Ok(retracted)
+        Ok(inner.discard(|item| item.sender == sender && message_ids.contains(&item.msg.id)))
     }
 
     pub(crate) fn register_scenario_input(
@@ -321,43 +313,25 @@ impl TransportBus {
     /// honoring the policy + partition.
     pub fn step(&self, n: usize) {
         let mut inner = self.inner.lock().unwrap();
-        let policy = inner.policy.clone();
-        let partition = inner.partition_allowed.clone();
-
-        // Pick the next batch in policy order.
-        let mut batch = take_batch(&mut inner.queue, &policy, n);
-
-        // Snapshot the client list to avoid borrow conflicts during the loop.
-        let clients: Vec<(ClientId, MemberId)> =
-            inner.clients.iter().map(|(k, v)| (*k, v.clone())).collect();
-        let broadcast_welcomes = matches!(
+        let Inner {
+            clients,
+            queue,
             policy,
-            DeliveryPolicy::Ordered {
-                broadcast_welcomes: true
-            }
-        );
-
-        for InFlight { sender, msg } in batch.drain(..) {
-            for (cid, ident) in &clients {
-                if *cid == sender {
-                    continue;
-                }
-                if let Some(ref allow) = partition
-                    && !allow.contains(cid)
+            partition_allowed,
+            mailboxes,
+            exposed_recipient_counts,
+            ..
+        } = &mut *inner;
+        for item in take_batch(queue, policy, n) {
+            for (&client, identity) in clients.iter() {
+                if partition_allowed
+                    .as_ref()
+                    .is_none_or(|allow| allow.contains(&client))
+                    && targets_client(policy, identity, client, &item)
                 {
-                    continue;
-                }
-                let deliver = match &msg.envelope {
-                    TransportEnvelope::Welcome { recipient } => {
-                        broadcast_welcomes || recipient == ident
-                    }
-                    TransportEnvelope::GroupMessage { .. } => true,
-                };
-                if deliver {
-                    inner.mailboxes.get_mut(cid).unwrap().push(msg.clone());
-                    *inner
-                        .exposed_recipient_counts
-                        .entry(msg.id.clone())
+                    mailboxes.get_mut(&client).unwrap().push(item.msg.clone());
+                    *exposed_recipient_counts
+                        .entry(item.msg.id.clone())
                         .or_default() += 1;
                 }
             }
@@ -410,8 +384,9 @@ impl TransportBus {
     pub fn inject(&self, client: ClientId, msg: TransportMessage) {
         let mut inner = self.inner.lock().unwrap();
         if let Some(mb) = inner.mailboxes.get_mut(&client) {
-            mb.push(msg.clone());
-            *inner.exposed_recipient_counts.entry(msg.id).or_default() += 1;
+            let id = msg.id.clone();
+            mb.push(msg);
+            *inner.exposed_recipient_counts.entry(id).or_default() += 1;
         }
     }
 
@@ -423,19 +398,10 @@ impl TransportBus {
     /// Remove packet-bus copies after a higher-level retained transport adapter
     /// has durably captured the same accepted engine emissions.
     pub(crate) fn discard_queued_messages(&self, message_ids: &[MessageId]) -> usize {
-        let mut inner = self.inner.lock().unwrap();
-        let queued_before = inner.queue.len();
-        inner
-            .queue
-            .retain(|in_flight| !message_ids.contains(&in_flight.msg.id));
-        let mut discarded = queued_before - inner.queue.len();
-        for delayed in inner.delayed.values_mut() {
-            let delayed_before = delayed.len();
-            delayed.retain(|in_flight| !message_ids.contains(&in_flight.msg.id));
-            discarded += delayed_before - delayed.len();
-        }
-        inner.delayed.retain(|_, messages| !messages.is_empty());
-        discarded
+        self.inner
+            .lock()
+            .unwrap()
+            .discard(|item| message_ids.contains(&item.msg.id))
     }
 
     pub(crate) fn pending_work_snapshot(&self, client: ClientId) -> BusPendingWorkSnapshot {
@@ -634,15 +600,8 @@ fn targets_client(
 fn take_batch(queue: &mut Vec<InFlight>, policy: &DeliveryPolicy, n: usize) -> Vec<InFlight> {
     let n = n.min(queue.len());
     match policy {
-        DeliveryPolicy::Ordered { .. } => {
-            let drained: Vec<_> = queue.drain(..n).collect();
-            drained
-        }
-        DeliveryPolicy::Reverse => {
-            let len = queue.len();
-            let drained: Vec<_> = queue.drain(len - n..).rev().collect();
-            drained
-        }
+        DeliveryPolicy::Ordered { .. } => queue.drain(..n).collect(),
+        DeliveryPolicy::Reverse => queue.drain(queue.len() - n..).rev().collect(),
         DeliveryPolicy::SeededRandom { seed } => {
             // Lightweight deterministic shuffle without pulling rand. The
             // hash is specified here so other-language harnesses can match

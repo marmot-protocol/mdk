@@ -147,6 +147,13 @@ pub(crate) struct RelayActionExpectation<'a> {
     pub timeout: Duration,
 }
 
+#[derive(PartialEq, Eq)]
+enum PublicationMatch {
+    Count,
+    ExactIdentities,
+    AtLeast,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct RelayControl {
     publication_log: Arc<Mutex<Vec<Event>>>,
@@ -251,7 +258,9 @@ impl RelayControl {
         self.record_action_events(action_events, action_id, before, include_welcomes)
             .await?;
         let mut seen = BTreeSet::new();
-        let events = action_events.entry(action_id.to_owned()).or_default();
+        let events = action_events
+            .get_mut(action_id)
+            .expect("just recorded action");
         events.retain(|event| {
             event_ids.contains(&event.event.id.to_hex()) && seen.insert(event.event.id)
         });
@@ -265,8 +274,15 @@ impl RelayControl {
         before: usize,
         expectation: RelayActionExpectation<'_>,
     ) -> Result<(), RelayControlError> {
-        self.wait_for_action_events_inner(action_events, action_id, before, expectation, false)
-            .await
+        self.wait_for_action_events_inner(
+            action_events,
+            action_id,
+            before,
+            expectation,
+            PublicationMatch::Count,
+        )
+        .await
+        .map(|_| ())
     }
 
     /// Correlate an action with a complete set of public transport identities.
@@ -279,8 +295,15 @@ impl RelayControl {
         before: usize,
         expectation: RelayActionExpectation<'_>,
     ) -> Result<(), RelayControlError> {
-        self.wait_for_action_events_inner(action_events, action_id, before, expectation, true)
-            .await
+        self.wait_for_action_events_inner(
+            action_events,
+            action_id,
+            before,
+            expectation,
+            PublicationMatch::ExactIdentities,
+        )
+        .await
+        .map(|_| ())
     }
 
     async fn wait_for_action_events_inner(
@@ -289,8 +312,8 @@ impl RelayControl {
         action_id: &str,
         before: usize,
         expectation: RelayActionExpectation<'_>,
-        exact_identity: bool,
-    ) -> Result<(), RelayControlError> {
+        mode: PublicationMatch,
+    ) -> Result<usize, RelayControlError> {
         let RelayActionExpectation {
             include_welcomes,
             expected_publications,
@@ -304,7 +327,9 @@ impl RelayControl {
             });
         }
         let expected_event_ids = expected_event_ids.iter().cloned().collect::<BTreeSet<_>>();
-        if exact_identity && expected_event_ids.len() != expected_publications {
+        if mode == PublicationMatch::ExactIdentities
+            && expected_event_ids.len() != expected_publications
+        {
             return Err(RelayControlError {
                 code: "relay_action_publication_identity_count_mismatch",
                 message: "exact action correlation requires every publication identity",
@@ -312,40 +337,39 @@ impl RelayControl {
         }
         let deadline = Instant::now() + timeout;
         loop {
-            self.record_action_events(action_events, action_id, before, include_welcomes)
-                .await?;
-            if exact_identity {
-                let mut seen = BTreeSet::new();
-                if let Some(events) = action_events.get_mut(action_id) {
-                    events.retain(|event| {
-                        expected_event_ids.contains(&event.event.id.to_hex())
-                            && seen.insert(event.event.id)
-                    });
-                }
-            }
-            let recorded = action_events.get(action_id).map_or(0, Vec::len);
-            let observed_event_ids = action_events
-                .get(action_id)
-                .into_iter()
-                .flatten()
+            let recorded = if mode == PublicationMatch::ExactIdentities {
+                self.record_action_publication_ids(
+                    action_events,
+                    action_id,
+                    before,
+                    include_welcomes,
+                    &expected_event_ids,
+                )
+                .await?
+            } else {
+                self.record_action_events(action_events, action_id, before, include_welcomes)
+                    .await?
+            };
+            let observed_event_ids = action_events[action_id]
+                .iter()
                 .map(|event| event.event.id.to_hex())
                 .collect::<BTreeSet<_>>();
-            if expected_event_ids.len() == expected_publications
-                && observed_event_ids
-                    .iter()
-                    .any(|event_id| !expected_event_ids.contains(event_id))
+            if mode == PublicationMatch::Count
+                && expected_event_ids.len() == expected_publications
+                && !observed_event_ids.is_subset(&expected_event_ids)
             {
                 return Err(RelayControlError {
                     code: "relay_action_publication_identity_mismatch",
                     message: "a retained relay event admitted after the action cursor was not published by that action",
                 });
             }
-            if recorded == expected_publications
+            if recorded >= expected_publications
+                && (mode == PublicationMatch::AtLeast || recorded == expected_publications)
                 && expected_event_ids.is_subset(&observed_event_ids)
             {
-                return Ok(());
+                return Ok(recorded);
             }
-            if recorded > expected_publications {
+            if mode != PublicationMatch::AtLeast && recorded > expected_publications {
                 return Err(RelayControlError {
                     code: "relay_action_publication_count_mismatch",
                     message: "the process action published more retained relay events than expected",
@@ -374,43 +398,14 @@ impl RelayControl {
         before: usize,
         expectation: RelayActionExpectation<'_>,
     ) -> Result<usize, RelayControlError> {
-        let RelayActionExpectation {
-            include_welcomes,
-            expected_publications,
-            expected_event_ids,
-            timeout,
-        } = expectation;
-        if expected_event_ids.len() > expected_publications {
-            return Err(RelayControlError {
-                code: "relay_action_publication_identity_count_mismatch",
-                message: "the action's expected relay event ids do not match its publication count",
-            });
-        }
-        let expected_event_ids = expected_event_ids.iter().cloned().collect::<BTreeSet<_>>();
-        let deadline = Instant::now() + timeout;
-        loop {
-            let recorded = self
-                .record_action_events(action_events, action_id, before, include_welcomes)
-                .await?;
-            let observed_event_ids = action_events
-                .get(action_id)
-                .into_iter()
-                .flatten()
-                .map(|event| event.event.id.to_hex())
-                .collect::<BTreeSet<_>>();
-            if recorded >= expected_publications
-                && expected_event_ids.is_subset(&observed_event_ids)
-            {
-                return Ok(recorded);
-            }
-            if Instant::now() >= deadline {
-                return Err(RelayControlError {
-                    code: "relay_action_publication_timeout",
-                    message: "the action's expected retained relay publications were not admitted before the deadline",
-                });
-            }
-            sleep(Duration::from_millis(10)).await;
-        }
+        self.wait_for_action_events_inner(
+            action_events,
+            action_id,
+            before,
+            expectation,
+            PublicationMatch::AtLeast,
+        )
+        .await
     }
 
     pub async fn set_action_event_visibility(
@@ -462,6 +457,16 @@ mod tests {
 
     use super::*;
 
+    fn group_event(keys: &Keys, content: &str) -> Event {
+        EventBuilder::new(Kind::MlsGroupMessage, content)
+            .finalize(keys)
+            .unwrap()
+    }
+
+    async fn assert_admitted(database: &RecordingRelayDatabase, event: &Event) {
+        assert!(database.save_event(event).await.unwrap().is_success());
+    }
+
     #[tokio::test]
     async fn harness_relay_admits_sustained_writes_on_one_connection() {
         let relay = harness_relay_builder().build();
@@ -503,8 +508,8 @@ mod tests {
             .finalize(&keys)
             .unwrap();
 
-        assert!(database.save_event(&first).await.unwrap().is_success());
-        assert!(database.save_event(&second).await.unwrap().is_success());
+        assert_admitted(&database, &first).await;
+        assert_admitted(&database, &second).await;
         assert!(!database.save_event(&first).await.unwrap().is_success());
 
         let recorded = control.publication_log.lock().await;
@@ -550,19 +555,11 @@ mod tests {
         let control = RelayControl::new();
         let database = Arc::new(control.recording_database());
         let keys = Keys::generate();
-        let group_message = EventBuilder::new(Kind::MlsGroupMessage, "commit")
-            .finalize(&keys)
-            .unwrap();
+        let group_message = group_event(&keys, "commit");
         let welcome = EventBuilder::new(Kind::GiftWrap, "welcome")
             .finalize(&keys)
             .unwrap();
-        assert!(
-            database
-                .save_event(&group_message)
-                .await
-                .unwrap()
-                .is_success()
-        );
+        assert_admitted(&database, &group_message).await;
 
         let mut action_events = RelayActionEvents::new();
         assert_eq!(
@@ -576,13 +573,7 @@ mod tests {
         let delayed_welcome = welcome.clone();
         let delayed_admission = tokio::spawn(async move {
             sleep(Duration::from_millis(25)).await;
-            assert!(
-                delayed_database
-                    .save_event(&delayed_welcome)
-                    .await
-                    .unwrap()
-                    .is_success()
-            );
+            assert_admitted(&delayed_database, &delayed_welcome).await;
         });
         control
             .wait_for_action_events(
@@ -629,12 +620,8 @@ mod tests {
         let control = RelayControl::new();
         let database = control.recording_database();
         let keys = Keys::generate();
-        let maintenance = EventBuilder::new(Kind::MlsGroupMessage, "queued maintenance")
-            .finalize(&keys)
-            .unwrap();
-        let current = EventBuilder::new(Kind::MlsGroupMessage, "current action")
-            .finalize(&keys)
-            .unwrap();
+        let maintenance = group_event(&keys, "queued maintenance");
+        let current = group_event(&keys, "current action");
         database.save_event(&maintenance).await.unwrap();
         let expected_ids = [current.id.to_hex()];
         let expectation = || RelayActionExpectation {
@@ -702,19 +689,9 @@ mod tests {
         let control = RelayControl::new();
         let database = control.recording_database();
         let keys = Keys::generate();
-        let delayed_prior = EventBuilder::new(Kind::MlsGroupMessage, "prior action")
-            .finalize(&keys)
-            .unwrap();
-        let current = EventBuilder::new(Kind::MlsGroupMessage, "current action")
-            .finalize(&keys)
-            .unwrap();
-        assert!(
-            database
-                .save_event(&delayed_prior)
-                .await
-                .unwrap()
-                .is_success()
-        );
+        let delayed_prior = group_event(&keys, "prior action");
+        let current = group_event(&keys, "current action");
+        assert_admitted(&database, &delayed_prior).await;
 
         let error = control
             .wait_for_action_events(
@@ -739,17 +716,13 @@ mod tests {
         let control = RelayControl::new();
         let database = control.recording_database();
         let keys = Keys::generate();
-        let accepted = EventBuilder::new(Kind::MlsGroupMessage, "accepted commit")
-            .finalize(&keys)
-            .unwrap();
-        let recovery = EventBuilder::new(Kind::MlsGroupMessage, "convergence recovery")
-            .finalize(&keys)
-            .unwrap();
+        let accepted = group_event(&keys, "accepted commit");
+        let recovery = group_event(&keys, "convergence recovery");
         let welcome = EventBuilder::new(Kind::GiftWrap, "early welcome")
             .finalize(&keys)
             .unwrap();
         for event in [&recovery, &welcome] {
-            assert!(database.save_event(event).await.unwrap().is_success());
+            assert_admitted(&database, event).await;
         }
         let accepted_ids = [accepted.id.to_hex()];
         let expectation = || RelayActionExpectation {
@@ -770,7 +743,7 @@ mod tests {
 
         // Once it does, the additional admissions are counted, not rejected,
         // where the exact waiter would report a count mismatch.
-        assert!(database.save_event(&accepted).await.unwrap().is_success());
+        assert_admitted(&database, &accepted).await;
         let admitted = control
             .wait_for_at_least_action_events(&mut action_events, "race", 0, expectation())
             .await

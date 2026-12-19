@@ -302,6 +302,7 @@ fn validate_step(
     clients: &BTreeSet<&String>,
     topology: &crate::ScenarioTopologyV2,
 ) -> Result<(), ScenarioRunError> {
+    let invalid = |message: &str| compile_error(Some(step_index), message.into());
     match step {
         ScenarioStep::InGroup { .. } => unreachable!("group wrapper is lowered before validation"),
         ScenarioStep::OmitMessage { selector } | ScenarioStep::DuplicateMessage { selector } => {
@@ -316,10 +317,7 @@ fn validate_step(
         }
         ScenarioStep::ReorderMessages { order } => {
             if order.is_empty() {
-                return Err(compile_error(
-                    Some(step_index),
-                    "semantic reorder requires at least one selector".into(),
-                ));
+                return Err(invalid("semantic reorder requires at least one selector"));
             }
             for selector in order {
                 validate_semantic_selector(step_index, selector)?;
@@ -353,13 +351,37 @@ fn validate_step(
             }
         }
         ScenarioStep::InviteMembers {
-            inviter, invitees, ..
+            inviter: client,
+            invitees: peers,
+            ..
         }
         | ScenarioStep::ExpectInviteMembersError {
-            inviter, invitees, ..
+            inviter: client,
+            invitees: peers,
+            ..
+        }
+        | ScenarioStep::ExchangeReinitOffers {
+            requester: client,
+            peers,
+            ..
+        }
+        | ScenarioStep::CompleteReinit {
+            initiator: client,
+            peers,
+            ..
+        }
+        | ScenarioStep::UpdateAdminPolicy {
+            client,
+            admins: peers,
+            ..
+        }
+        | ScenarioStep::ExpectUpdateAdminPolicyError {
+            client,
+            admins: peers,
+            ..
         } => {
-            validate_client(step_index, inviter, clients, step.kind())?;
-            validate_clients(step_index, invitees, clients, step.kind())?;
+            validate_client(step_index, client, clients, step.kind())?;
+            validate_clients(step_index, peers, clients, step.kind())?;
         }
         ScenarioStep::RemoveMembers {
             remover, members, ..
@@ -373,9 +395,8 @@ fn validate_step(
             validate_client(step_index, client, clients, step.kind())?;
             validate_clients(step_index, devices, clients, step.kind())?;
             if devices.is_empty() {
-                return Err(compile_error(
-                    Some(step_index),
-                    "remove_own_account_devices must name at least one device".into(),
+                return Err(invalid(
+                    "remove_own_account_devices must name at least one device",
                 ));
             }
         }
@@ -387,13 +408,15 @@ fn validate_step(
         } => {
             validate_client(step_index, client, clients, step.kind())?;
             if name.is_none() && description.is_none() {
-                return Err(compile_error(
-                    Some(step_index),
-                    "group profile update must change a name or description".into(),
+                return Err(invalid(
+                    "group profile update must change a name or description",
                 ));
             }
         }
-        ScenarioStep::SelfUpdate { client, .. }
+        ScenarioStep::PrepareReinitCommit {
+            initiator: client, ..
+        }
+        | ScenarioStep::SelfUpdate { client, .. }
         | ScenarioStep::UpdateGroupData { client, .. }
         | ScenarioStep::ExpectTickError { client, .. }
         | ScenarioStep::Leave { client }
@@ -405,26 +428,6 @@ fn validate_step(
         | ScenarioStep::SetClientOffline { client }
         | ScenarioStep::ReconnectClient { client } => {
             validate_client(step_index, client, clients, step.kind())?;
-        }
-        ScenarioStep::ExchangeReinitOffers {
-            requester, peers, ..
-        } => {
-            validate_client(step_index, requester, clients, step.kind())?;
-            validate_clients(step_index, peers, clients, step.kind())?;
-        }
-        ScenarioStep::PrepareReinitCommit { initiator, .. } => {
-            validate_client(step_index, initiator, clients, step.kind())?;
-        }
-        ScenarioStep::CompleteReinit {
-            initiator, peers, ..
-        } => {
-            validate_client(step_index, initiator, clients, step.kind())?;
-            validate_clients(step_index, peers, clients, step.kind())?;
-        }
-        ScenarioStep::UpdateAdminPolicy { client, admins, .. }
-        | ScenarioStep::ExpectUpdateAdminPolicyError { client, admins, .. } => {
-            validate_client(step_index, client, clients, step.kind())?;
-            validate_clients(step_index, admins, clients, step.kind())?;
         }
         ScenarioStep::AcknowledgeOutbound { client, .. } => {
             validate_client(step_index, client, clients, "outbound acknowledgement")?;
@@ -450,10 +453,7 @@ fn validate_step(
         ScenarioStep::InterruptRelay { relay, outage_ms } => {
             validate_relay(step_index, relay, topology)?;
             if *outage_ms == 0 || *outage_ms > 30_000 {
-                return Err(compile_error(
-                    Some(step_index),
-                    "relay outage must be 1..=30000 ms".into(),
-                ));
+                return Err(invalid("relay outage must be 1..=30000 ms"));
             }
         }
         ScenarioStep::RaceInviteProfile {
@@ -469,15 +469,14 @@ fn validate_step(
                 || actors.contains(invitee)
                 || name.is_empty()
             {
-                return Err(compile_error(Some(step_index), "invite/profile race requires two distinct actors, a separate invitee and a name".into()));
+                return Err(invalid(
+                    "invite/profile race requires two distinct actors, a separate invitee and a name",
+                ));
             }
         }
         ScenarioStep::RaceGroupProfiles { updates } => {
             if !(2..=8).contains(&updates.len()) {
-                return Err(compile_error(
-                    Some(step_index),
-                    "profile race requires 2..=8 callers".into(),
-                ));
+                return Err(invalid("profile race requires 2..=8 callers"));
             }
             let mut seen = BTreeSet::new();
             for update in updates {
@@ -485,9 +484,8 @@ fn validate_step(
                 if !seen.insert(&update.client)
                     || (update.name.is_none() && update.description.is_none())
                 {
-                    return Err(compile_error(
-                        Some(step_index),
-                        "profile race requires distinct clients and nonempty edits".into(),
+                    return Err(invalid(
+                        "profile race requires distinct clients and nonempty edits",
                     ));
                 }
             }
@@ -499,10 +497,7 @@ fn validate_step(
         } => {
             validate_relay(step_index, relay, topology)?;
             if *duplicate_copies == 0 {
-                return Err(compile_error(
-                    Some(step_index),
-                    "relay duplicate_copies must be non-zero".into(),
-                ));
+                return Err(invalid("relay duplicate_copies must be non-zero"));
             }
         }
         ScenarioStep::SetRelayEventVisibility {
@@ -513,19 +508,13 @@ fn validate_step(
         } => {
             validate_relay(step_index, relay, topology)?;
             if !selector.is_semantic() {
-                return Err(compile_error(
-                    Some(step_index),
-                    "relay visibility selector must be semantic".into(),
-                ));
+                return Err(invalid("relay visibility selector must be semantic"));
             }
             validate_nonempty_clients(step_index, visibility_clients, clients, "relay visibility")?;
         }
         ScenarioStep::ReconcileRelayHistories { relays } => {
             if relays.len() < 2 {
-                return Err(compile_error(
-                    Some(step_index),
-                    "relay reconciliation requires at least two relays".into(),
-                ));
+                return Err(invalid("relay reconciliation requires at least two relays"));
             }
             let mut seen = BTreeSet::new();
             for relay in relays {
@@ -550,10 +539,7 @@ fn validate_step(
         }
         ScenarioStep::InjectStorageFault { fault } => {
             if fault.operations == 0 {
-                return Err(compile_error(
-                    Some(step_index),
-                    "storage fault operations must be non-zero".into(),
-                ));
+                return Err(invalid("storage fault operations must be non-zero"));
             }
             validate_storage_target(step_index, &fault.target, topology)?;
         }
@@ -746,21 +732,7 @@ fn validate_predicate(
         | crate::ScenarioPredicateV2::PublicGroupState { clients, .. }
         | crate::ScenarioPredicateV2::NoPendingWork { clients } => clients.as_slice(),
     };
-    if labels.is_empty() {
-        return Err(compile_error(
-            Some(step_index),
-            "assertion predicate requires at least one client".into(),
-        ));
-    }
-    for client in labels {
-        if !clients.contains(client) {
-            return Err(compile_error(
-                Some(step_index),
-                format!("assertion predicate references unknown client {client}"),
-            ));
-        }
-    }
-    Ok(())
+    validate_nonempty_clients(step_index, labels, clients, "assertion predicate")
 }
 
 fn validate_storage_target(
@@ -904,31 +876,18 @@ mod tests {
     #[test]
     fn every_client_bearing_step_rejects_unknown_labels_before_execution() {
         let unknown = "bob".to_owned();
+        let create = |creator, invitees, initial_admins| ScenarioStep::CreateGroup {
+            creator,
+            name: "group".into(),
+            invitees,
+            required_features: vec![],
+            initial_admins,
+            pending: "create".into(),
+        };
         let steps = vec![
-            ScenarioStep::CreateGroup {
-                creator: unknown.clone(),
-                name: "group".into(),
-                invitees: vec![],
-                required_features: vec![],
-                initial_admins: None,
-                pending: "create".into(),
-            },
-            ScenarioStep::CreateGroup {
-                creator: "alice".into(),
-                name: "group".into(),
-                invitees: vec![unknown.clone()],
-                required_features: vec![],
-                initial_admins: None,
-                pending: "create".into(),
-            },
-            ScenarioStep::CreateGroup {
-                creator: "alice".into(),
-                name: "group".into(),
-                invitees: vec![],
-                required_features: vec![],
-                initial_admins: Some(vec![unknown.clone()]),
-                pending: "create".into(),
-            },
+            create(unknown.clone(), vec![], None),
+            create("alice".into(), vec![unknown.clone()], None),
+            create("alice".into(), vec![], Some(vec![unknown.clone()])),
             ScenarioStep::InviteMembers {
                 inviter: unknown.clone(),
                 invitees: vec![],
