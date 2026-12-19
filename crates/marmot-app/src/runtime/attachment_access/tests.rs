@@ -5,13 +5,16 @@
 
 use super::*;
 use crate::runtime::attachment_controls::TransferWaitForTest;
+use crate::{AttachmentControl, AttachmentTransferState};
 use crate::{AttachmentMigrationState, MarmotApp};
 use marmot_account::AccountHome;
 use sha2::{Digest, Sha256};
+use std::time::Duration;
 use storage_sqlite::{SqliteAccountStorage, SqliteAppStorage};
 use storage_sqlite::{StoredAccountGroup, StoredAccountState, StoredAppEvent};
+use tokio::time::Instant;
 const GROUP: &str = "abababababababababababababababab";
-fn group(pending: bool) -> StoredAccountGroup {
+fn group() -> StoredAccountGroup {
     StoredAccountGroup {
         group_id_hex: GROUP.into(),
         endpoint: String::new(),
@@ -24,7 +27,7 @@ fn group(pending: bool) -> StoredAccountGroup {
         image_media_type: None,
         admin_keys_hex: String::new(),
         archived: false,
-        pending_confirmation: pending,
+        pending_confirmation: false,
         member_count: None,
         direct_member_ids_hex: None,
         presentation_member_ids_hex: None,
@@ -49,6 +52,35 @@ fn group(pending: bool) -> StoredAccountGroup {
             ),
         }],
     }
+}
+
+fn alice() -> (tempfile::TempDir, MarmotApp, SqliteAccountStorage) {
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
+    let store = app.account_storage("alice").unwrap();
+    (dir, app, store)
+}
+
+fn group_id() -> GroupId {
+    GroupId::new(vec![0xab; 16])
+}
+
+async fn local_asset(
+    runtime: &MarmotAppRuntime,
+    slot: AttachmentLocalTarget,
+) -> Option<AttachmentLocalAsset> {
+    runtime
+        .attachment_local_assets("alice", &group_id(), vec![slot])
+        .await
+        .unwrap()
+        .remove(0)
+}
+
+async fn storage_usage(runtime: &MarmotAppRuntime) -> crate::AttachmentStorageUsage {
+    runtime.attachment_storage_usage("alice").await.unwrap()
 }
 
 fn target() -> AttachmentLocalTarget {
@@ -125,7 +157,7 @@ fn seed_downloading_tagged(
         .save_account_projection_state(
             &StoredAccountState {
                 label: "alice".into(),
-                groups: vec![group(false)],
+                groups: vec![group()],
                 ..Default::default()
             },
             100,
@@ -179,7 +211,7 @@ async fn attachment_local_access_is_bounded_offline_and_survives_reopen() {
     let body = vec![42; MAX_ATTACHMENT_LOCAL_READ_BYTES + 17];
     seed(&store.app_storage(), &body);
     let runtime = app.runtime();
-    let group = GroupId::new(vec![0xab; 16]);
+    let group = group_id();
     let mut stale = target();
     stale.source_message_id_hex = "dd".repeat(32);
     let mut capital = target();
@@ -233,12 +265,7 @@ async fn attachment_local_access_is_bounded_offline_and_survives_reopen() {
     drop(store);
     let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
     let runtime = app.runtime();
-    let reopened = runtime
-        .attachment_local_assets("alice", &group, vec![target()])
-        .await
-        .unwrap()
-        .remove(0)
-        .unwrap();
+    let reopened = local_asset(&runtime, target()).await.unwrap();
     assert_eq!(reopened.reference, reference);
     assert_eq!(
         runtime
@@ -268,13 +295,7 @@ async fn attachment_local_access_is_bounded_offline_and_survives_reopen() {
     store
         .remove_local_attachment(GROUP, &target().message_id_hex, 0)
         .unwrap();
-    assert!(
-        runtime
-            .attachment_local_assets("alice", &group, vec![target()])
-            .await
-            .unwrap()[0]
-            .is_none()
-    );
+    assert!(local_asset(&runtime, target()).await.is_none());
     assert!(
         runtime
             .read_attachment_asset("alice", reference, 0, 1)
@@ -287,21 +308,11 @@ async fn attachment_local_access_is_bounded_offline_and_survives_reopen() {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn attachment_local_access_rejects_unbounded_inputs_without_starting_workers() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-    let store = app.account_storage("alice").unwrap();
+    let (_dir, app, store) = alice();
     seed(&store.app_storage(), b"");
     let runtime = app.runtime();
-    let group = GroupId::new(vec![0xab; 16]);
-    let asset = runtime
-        .attachment_local_assets("alice", &group, vec![target()])
-        .await
-        .unwrap()
-        .remove(0)
-        .unwrap();
+    let group = group_id();
+    let asset = local_asset(&runtime, target()).await.unwrap();
     assert_eq!(asset.byte_count, 0);
     assert!(
         runtime
@@ -362,29 +373,17 @@ async fn attachment_local_access_rejects_unbounded_inputs_without_starting_worke
             .unwrap()
             .is_none()
     );
-    assert!(
-        runtime
-            .attachment_local_assets("alice", &group, vec![target()])
-            .await
-            .unwrap()[0]
-            .is_none()
-    );
+    assert!(local_asset(&runtime, target()).await.is_none());
     assert!(runtime.accounts.workers.lock().await.is_empty());
     runtime.shutdown_and_close().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn attachment_progress_stream_observes_removal_without_network_or_erasing_ready_on_cancel() {
-    use crate::{AttachmentControl, AttachmentTransferState};
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-    let store = app.account_storage("alice").unwrap();
+    let (_dir, app, store) = alice();
     seed(&store.app_storage(), b"retained");
     let runtime = app.runtime();
-    let group = GroupId::new(vec![0xab; 16]);
+    let group = group_id();
     let stream = runtime
         .subscribe_attachment_transfers("alice", &group, vec![target()])
         .await
@@ -404,13 +403,7 @@ async fn attachment_progress_stream_observes_removal_without_network_or_erasing_
             .await
             .unwrap()
     );
-    let update = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap()
-        .remove(0)
-        .unwrap();
+    let (update, _) = next_row(&stream).await;
     assert_eq!(update.state, AttachmentTransferState::Removed);
     assert!(
         runtime
@@ -469,12 +462,7 @@ fn handoff_entries(app: &MarmotApp) -> usize {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn handoff_copies_either_layout_into_a_private_file_until_release() {
     for file_backed in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-        let store = app.account_storage("alice").unwrap();
+        let (_dir, app, store) = alice();
         let body = (0..MAX_ATTACHMENT_LOCAL_READ_BYTES + 4097)
             .map(|i| (i % 251) as u8)
             .collect::<Vec<_>>();
@@ -484,7 +472,7 @@ async fn handoff_copies_either_layout_into_a_private_file_until_release() {
             seed(&store.app_storage(), &body);
         }
         let runtime = app.runtime();
-        let group = GroupId::new(vec![0xab; 16]);
+        let group = group_id();
         let control = std::sync::Arc::new(crate::MediaFileTransferControl::default());
         let handoff = runtime
             .open_attachment_handoff("alice", &group, target(), control.clone())
@@ -563,12 +551,7 @@ async fn a_package_sent_as_a_photo_is_reported_and_copied_as_a_package() {
         b"",
     );
     for file_backed in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-        let store = app.account_storage("alice").unwrap();
+        let (_dir, app, store) = alice();
         let job = seed_downloading_tagged(
             &store.app_storage(),
             target(),
@@ -584,7 +567,7 @@ async fn a_package_sent_as_a_photo_is_reported_and_copied_as_a_package() {
                 .unwrap();
         }
         let runtime = app.runtime();
-        let group = GroupId::new(vec![0xab; 16]);
+        let group = group_id();
         let expected = |verification: &crate::AttachmentVerification| {
             assert_eq!(
                 verification.kind,
@@ -602,12 +585,7 @@ async fn a_package_sent_as_a_photo_is_reported_and_copied_as_a_package() {
             );
             assert_eq!(verification.file_name, "cat.apk");
         };
-        let asset = runtime
-            .attachment_local_assets("alice", &group, vec![target()])
-            .await
-            .unwrap()
-            .remove(0)
-            .expect("held locally");
+        let asset = local_asset(&runtime, target()).await.expect("held locally");
         assert_eq!(asset.byte_count, body.len() as u64);
         expected(&asset.verification);
         let handoff = runtime
@@ -631,15 +609,10 @@ async fn a_package_sent_as_a_photo_is_reported_and_copied_as_a_package() {
 /// leave nothing behind, and a closed runtime refuses new handoffs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn handoff_refusals_leave_nothing() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-    let store = app.account_storage("alice").unwrap();
+    let (_dir, app, store) = alice();
     seed(&store.app_storage(), &[7; 4096]);
     let runtime = app.runtime();
-    let group = GroupId::new(vec![0xab; 16]);
+    let group = group_id();
     let mut absent = target();
     absent.source_message_id_hex = "dd".repeat(32);
     assert!(
@@ -684,17 +657,25 @@ async fn handoff_refusals_leave_nothing() {
     assert_eq!(handoff_entries(&app), 0);
 }
 
+async fn wait_for_discard(
+    app: &MarmotApp,
+    handoffs: &std::path::Path,
+    seconds: u64,
+) -> Result<(), tokio::time::error::Elapsed> {
+    tokio::time::timeout(Duration::from_secs(seconds), async {
+        while handoff_entries(app) != 0 || crate::media::handoff::live_leases_under(handoffs) != 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+}
+
 /// Abandoning an opening call mid-copy, without cancelling its control (a
 /// host coroutine cancelled), leaves neither a copy nor a live lease once
 /// the copy task finishes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_abandoned_handoff_leaves_no_copy() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-    let store = app.account_storage("alice").unwrap();
+    let (_dir, app, store) = alice();
     let body = vec![9u8; 64 * 1024 * 1024];
     seed_file_backed(&app, &store, &body);
     let runtime = app.runtime();
@@ -703,13 +684,13 @@ async fn an_abandoned_handoff_leaves_no_copy() {
         let (runtime, control) = (runtime.clone(), control.clone());
         tokio::spawn(async move {
             runtime
-                .open_attachment_handoff("alice", &GroupId::new(vec![0xab; 16]), target(), control)
+                .open_attachment_handoff("alice", &group_id(), target(), control)
                 .await
         })
     };
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(10), async {
         while control.processed_bytes() == 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
     })
     .await
@@ -721,14 +702,9 @@ async fn an_abandoned_handoff_leaves_no_copy() {
         "abandoned while copying"
     );
     let handoffs = crate::media::handoff::handoff_directory(&app, "alice");
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        while handoff_entries(&app) != 0 || crate::media::handoff::live_leases_under(&handoffs) != 0
-        {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the abandoned copy and its lease are discarded");
+    wait_for_discard(&app, &handoffs, 30)
+        .await
+        .expect("the abandoned copy and its lease are discarded");
     runtime.shutdown_and_close().await.unwrap();
 }
 
@@ -737,16 +713,11 @@ async fn an_abandoned_handoff_leaves_no_copy() {
 /// dropped, with its lease.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_finished_but_uncollected_handoff_is_discarded() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-    let store = app.account_storage("alice").unwrap();
+    let (_dir, app, store) = alice();
     let body = vec![5u8; 4096];
     seed(&store.app_storage(), &body);
     let runtime = app.runtime();
-    let group = GroupId::new(vec![0xab; 16]);
+    let group = group_id();
     let control = std::sync::Arc::new(crate::MediaFileTransferControl::default());
     let mut opening =
         Box::pin(runtime.open_attachment_handoff("alice", &group, target(), control.clone()));
@@ -759,28 +730,23 @@ async fn a_finished_but_uncollected_handoff_is_discarded() {
     }
     let handoffs = crate::media::handoff::handoff_directory(&app, "alice");
     // The copy completes on the blocking pool while nobody polls the call.
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(10), async {
         while control.processed_bytes() < body.len() as u64 {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
     .unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(
         handoff_entries(&app),
         1,
         "the finished copy waits to be collected"
     );
     drop(opening);
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while handoff_entries(&app) != 0 || crate::media::handoff::live_leases_under(&handoffs) != 0
-        {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the uncollected copy and its lease are discarded");
+    wait_for_discard(&app, &handoffs, 10)
+        .await
+        .expect("the uncollected copy and its lease are discarded");
     runtime.shutdown_and_close().await.unwrap();
 }
 
@@ -789,12 +755,7 @@ async fn a_finished_but_uncollected_handoff_is_discarded() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_symlinked_handoff_directory_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-    let store = app.account_storage("alice").unwrap();
+    let (dir, app, store) = alice();
     seed(&store.app_storage(), &[3; 2048]);
     let elsewhere = dir.path().join("elsewhere");
     std::fs::create_dir_all(&elsewhere).unwrap();
@@ -806,12 +767,7 @@ async fn a_symlinked_handoff_directory_is_refused() {
     let runtime = app.runtime();
     assert!(
         runtime
-            .open_attachment_handoff(
-                "alice",
-                &GroupId::new(vec![0xab; 16]),
-                target(),
-                Default::default()
-            )
+            .open_attachment_handoff("alice", &group_id(), target(), Default::default())
             .await
             .is_err()
     );
@@ -828,12 +784,7 @@ async fn a_symlinked_handoff_directory_is_refused() {
 /// directory, and leaves no lease.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_handoff_never_recreates_a_removed_account_directory() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-    let store = app.account_storage("alice").unwrap();
+    let (dir, app, store) = alice();
     seed(&store.app_storage(), &[4; 2048]);
     let source = crate::media::handoff::HandoffSource::find(&store, GROUP, &target(), false)
         .unwrap()
@@ -861,12 +812,7 @@ async fn a_handoff_never_recreates_a_removed_account_directory() {
 /// writes into the new account's directory or hands out a lease.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_handoff_on_an_evicted_handle_writes_nothing() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-    let old = app.account_storage("alice").unwrap();
+    let (_dir, app, old) = alice();
     seed(&old.app_storage(), &[6; 2048]);
     let source = crate::media::handoff::HandoffSource::find(&old, GROUP, &target(), false)
         .unwrap()
@@ -917,12 +863,7 @@ fn media_files_on_disk(app: &MarmotApp) -> usize {
 /// targets of the same lookup are still returned, in order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unreadable_body_is_unavailable_without_failing_the_batch() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-    let store = app.account_storage("alice").unwrap();
+    let (_dir, app, store) = alice();
     seed_at(&store.app_storage(), legacy_slot(0x41), &[6u8; 150_000]);
     seed_at(&store.app_storage(), legacy_slot(0x42), &[7u8; 160_000]);
     assert!(migrate_legacy(&app, &store, u64::MAX / 2));
@@ -948,7 +889,7 @@ async fn an_unreadable_body_is_unavailable_without_failing_the_batch() {
     let assets = runtime
         .attachment_local_assets(
             "alice",
-            &GroupId::new(vec![0xab; 16]),
+            &group_id(),
             vec![legacy_slot(0x41), legacy_slot(0x42)],
         )
         .await
@@ -962,18 +903,13 @@ async fn an_unreadable_body_is_unavailable_without_failing_the_batch() {
 /// frees the file at once, without waiting for the sweep.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn manage_storage_reports_and_frees_a_chat_at_once() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-    let store = app.account_storage("alice").unwrap();
+    let (_dir, app, store) = alice();
     let body = vec![8u8; 96 * 1024];
     seed_file_backed(&app, &store, &body);
     let runtime = app.runtime();
-    let group = GroupId::new(vec![0xab; 16]);
+    let group = group_id();
 
-    let usage = runtime.attachment_storage_usage("alice").await.unwrap();
+    let usage = storage_usage(&runtime).await;
     assert_eq!(usage.media_bytes, body.len() as u64);
     assert_eq!(usage.attachment_count, 1);
     let chats = runtime
@@ -1009,46 +945,22 @@ async fn manage_storage_reports_and_frees_a_chat_at_once() {
         0,
         "freed before the call returns"
     );
-    assert_eq!(
-        runtime
-            .attachment_storage_usage("alice")
-            .await
-            .unwrap()
-            .attachment_count,
-        0
-    );
-    assert!(
-        runtime
-            .attachment_local_assets("alice", &group, vec![target()])
-            .await
-            .unwrap()[0]
-            .is_none()
-    );
+    assert_eq!(storage_usage(&runtime).await.attachment_count, 0);
+    assert!(local_asset(&runtime, target()).await.is_none());
     runtime.shutdown_and_close().await.unwrap();
 }
 
 /// The single explicit Remove also unlinks a released file at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explicit_remove_unlinks_a_released_file_at_once() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-    let store = app.account_storage("alice").unwrap();
+    let (_dir, app, store) = alice();
     seed_file_backed(&app, &store, &[9u8; 4096]);
     let runtime = app.runtime();
-    let group = GroupId::new(vec![0xab; 16]);
-    let asset = runtime
-        .attachment_local_assets("alice", &group, vec![target()])
-        .await
-        .unwrap()
-        .remove(0)
-        .unwrap();
+    let asset = local_asset(&runtime, target()).await.unwrap();
     assert_eq!(media_files_on_disk(&app), 1);
     assert!(
         runtime
-            .control_attachment("alice", asset.reference, crate::AttachmentControl::Remove)
+            .control_attachment("alice", asset.reference, AttachmentControl::Remove)
             .await
             .unwrap()
     );
@@ -1060,21 +972,10 @@ async fn explicit_remove_unlinks_a_released_file_at_once() {
 /// fails before anything is removed: the attachment and its file stay.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_remove_that_cannot_open_the_store_removes_nothing() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-    let old = app.account_storage("alice").unwrap();
+    let (_dir, app, old) = alice();
     seed_file_backed(&app, &old, &[9u8; 4096]);
     let runtime = app.runtime();
-    let group = GroupId::new(vec![0xab; 16]);
-    let asset = runtime
-        .attachment_local_assets("alice", &group, vec![target()])
-        .await
-        .unwrap()
-        .remove(0)
-        .unwrap();
+    let asset = local_asset(&runtime, target()).await.unwrap();
     app.drop_account_caches("alice");
     let refused =
         crate::runtime::attachment_controls::remove_now(&app, "alice", &old, &asset.reference)
@@ -1085,11 +986,7 @@ async fn a_remove_that_cannot_open_the_store_removes_nothing() {
     ));
     assert_eq!(media_files_on_disk(&app), 1, "the file stays");
     assert!(
-        runtime
-            .attachment_local_assets("alice", &group, vec![target()])
-            .await
-            .unwrap()[0]
-            .is_some(),
+        local_asset(&runtime, target()).await.is_some(),
         "the attachment is still retained"
     );
     runtime.shutdown_and_close().await.unwrap();
@@ -1099,17 +996,12 @@ async fn a_remove_that_cannot_open_the_store_removes_nothing() {
 /// database bodies too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn removal_by_age_covers_legacy_bodies() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-    let store = app.account_storage("alice").unwrap();
+    let (_dir, app, store) = alice();
     let body = vec![5u8; 3000];
     // The fixture message was received at 10.
     seed(&store.app_storage(), &body);
     let runtime = app.runtime();
-    let usage = runtime.attachment_storage_usage("alice").await.unwrap();
+    let usage = storage_usage(&runtime).await;
     assert_eq!(
         (usage.legacy_bytes, usage.attachment_count),
         (body.len() as u64, 1)
@@ -1129,7 +1021,7 @@ async fn removal_by_age_covers_legacy_bodies() {
             .unwrap(),
         1
     );
-    let usage = runtime.attachment_storage_usage("alice").await.unwrap();
+    let usage = storage_usage(&runtime).await;
     assert_eq!((usage.legacy_bytes, usage.attachment_count), (0, 0));
     runtime.shutdown_and_close().await.unwrap();
 }
@@ -1139,12 +1031,7 @@ async fn removal_by_age_covers_legacy_bodies() {
 /// cleaned by the setting. Forever removes nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn keep_media_cleans_past_the_window_at_once() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-    let store = app.account_storage("alice").unwrap();
+    let (dir, app, store) = alice();
     // The fixture message was received at 10, long before any window.
     seed_file_backed(&app, &store, &[6u8; 8192]);
     let runtime = app.runtime();
@@ -1153,7 +1040,7 @@ async fn keep_media_cleans_past_the_window_at_once() {
         .await
         .unwrap();
     assert!(baseline.reset_required);
-    let group = GroupId::new(vec![0xab; 16]);
+    let group = group_id();
     assert_eq!(
         runtime.attachment_keep_media("alice").await.unwrap(),
         crate::AttachmentKeepMedia::Forever
@@ -1189,10 +1076,7 @@ async fn keep_media_cleans_past_the_window_at_once() {
         .unwrap()
         .remove(0)
         .unwrap();
-    assert_eq!(
-        status.state,
-        crate::AttachmentTransferState::CleanedBySetting
-    );
+    assert_eq!(status.state, AttachmentTransferState::CleanedBySetting);
     let removals = runtime
         .attachment_removals("alice", Some(baseline.next_cursor.clone()), 64)
         .await
@@ -1273,12 +1157,7 @@ fn migrate_legacy(app: &MarmotApp, store: &SqliteAccountStorage, free: u64) -> b
 
 /// The whole retained body at `target`, read the way a host does.
 async fn read_whole(runtime: &MarmotAppRuntime, target: AttachmentLocalTarget) -> Option<Vec<u8>> {
-    let group = GroupId::new(vec![0xab; 16]);
-    let asset = runtime
-        .attachment_local_assets("alice", &group, vec![target])
-        .await
-        .unwrap()
-        .remove(0)?;
+    let asset = local_asset(runtime, target).await?;
     let mut body = Vec::new();
     loop {
         let window = runtime
@@ -1301,23 +1180,14 @@ async fn read_whole(runtime: &MarmotAppRuntime, target: AttachmentLocalTarget) -
 /// follows the move from running to complete.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn legacy_bodies_move_into_the_media_store_and_usage_reports_completion() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-    let store = app.account_storage("alice").unwrap();
+    let (_dir, app, store) = alice();
     let small = vec![1u8; 3000];
     let large = vec![2u8; 200_000];
     seed_at(&store.app_storage(), legacy_slot(0x11), &small);
     seed_at(&store.app_storage(), legacy_slot(0x12), &large);
     let runtime = app.runtime();
     assert_eq!(
-        runtime
-            .attachment_storage_usage("alice")
-            .await
-            .unwrap()
-            .migration,
+        storage_usage(&runtime).await.migration,
         AttachmentMigrationState::Running {
             remaining_bytes: 203_000
         }
@@ -1327,7 +1197,7 @@ async fn legacy_bodies_move_into_the_media_store_and_usage_reports_completion() 
         migrate_legacy(&app, &store, u64::MAX / 2),
         "completion is news"
     );
-    let usage = runtime.attachment_storage_usage("alice").await.unwrap();
+    let usage = storage_usage(&runtime).await;
     assert_eq!(usage.migration, AttachmentMigrationState::Complete);
     assert_eq!((usage.legacy_bytes, usage.media_bytes), (0, 203_000));
     assert_eq!(media_files_on_disk(&app), 2);
@@ -1349,21 +1219,12 @@ async fn legacy_bodies_move_into_the_media_store_and_usage_reports_completion() 
 /// An account that never had legacy bodies has nothing to move.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_account_without_legacy_bodies_needs_no_migration() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-    let store = app.account_storage("alice").unwrap();
+    let (_dir, app, store) = alice();
     seed_file_backed(&app, &store, &[3u8; 4096]);
     assert!(!migrate_legacy(&app, &store, u64::MAX / 2));
     let runtime = app.runtime();
     assert_eq!(
-        runtime
-            .attachment_storage_usage("alice")
-            .await
-            .unwrap()
-            .migration,
+        storage_usage(&runtime).await.migration,
         AttachmentMigrationState::NotNeeded
     );
     runtime.shutdown_and_close().await.unwrap();
@@ -1374,12 +1235,7 @@ async fn an_account_without_legacy_bodies_needs_no_migration() {
 /// body that does not fit lets it finish; nothing is dropped to make room.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tight_disk_pauses_the_move_until_the_user_prunes() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-    let store = app.account_storage("alice").unwrap();
+    let (_dir, app, store) = alice();
     let small = vec![4u8; 2000];
     let large = vec![5u8; 100_000];
     seed_at(&store.app_storage(), legacy_slot(0x21), &small);
@@ -1391,11 +1247,7 @@ async fn a_tight_disk_pauses_the_move_until_the_user_prunes() {
     let free = 1024 + media_store::DiskPolicy::migration_need(100_000) - 10;
     assert!(migrate_legacy(&app, &store, free), "the pause is news");
     assert_eq!(
-        runtime
-            .attachment_storage_usage("alice")
-            .await
-            .unwrap()
-            .migration,
+        storage_usage(&runtime).await.migration,
         AttachmentMigrationState::Paused { needed_bytes: 10 }
     );
     assert!(!migrate_legacy(&app, &store, free), "still paused");
@@ -1410,21 +1262,15 @@ async fn a_tight_disk_pauses_the_move_until_the_user_prunes() {
         "the body that did not fit stays readable from the database"
     );
 
-    let group = GroupId::new(vec![0xab; 16]);
-    let asset = runtime
-        .attachment_local_assets("alice", &group, vec![legacy_slot(0x22)])
-        .await
-        .unwrap()
-        .remove(0)
-        .unwrap();
+    let asset = local_asset(&runtime, legacy_slot(0x22)).await.unwrap();
     assert!(
         runtime
-            .control_attachment("alice", asset.reference, crate::AttachmentControl::Remove)
+            .control_attachment("alice", asset.reference, AttachmentControl::Remove)
             .await
             .unwrap()
     );
     assert!(migrate_legacy(&app, &store, free), "resumed and finished");
-    let usage = runtime.attachment_storage_usage("alice").await.unwrap();
+    let usage = storage_usage(&runtime).await;
     assert_eq!(usage.migration, AttachmentMigrationState::Complete);
     assert_eq!(usage.legacy_bytes, 0);
     runtime.shutdown_and_close().await.unwrap();
@@ -1434,12 +1280,7 @@ async fn a_tight_disk_pauses_the_move_until_the_user_prunes() {
 /// unavailable with download-again allowed, and the move continues.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_corrupt_legacy_body_is_dropped_and_the_move_continues() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-    let store = app.account_storage("alice").unwrap();
+    let (_dir, app, store) = alice();
     let damaged = vec![6u8; 150_000];
     let intact = vec![7u8; 160_000];
     seed_at(&store.app_storage(), legacy_slot(0x31), &damaged);
@@ -1479,7 +1320,7 @@ async fn a_corrupt_legacy_body_is_dropped_and_the_move_continues() {
         intact
     );
     assert_eq!(read_whole(&runtime, legacy_slot(0x31)).await, None);
-    let group = GroupId::new(vec![0xab; 16]);
+    let group = group_id();
     let status = runtime
         .attachment_transfer_snapshot("alice", &group, vec![legacy_slot(0x31)])
         .await
@@ -1490,44 +1331,40 @@ async fn a_corrupt_legacy_body_is_dropped_and_the_move_continues() {
         status.state,
         storage_sqlite::AttachmentTransferState::PreviouslyAcquiredUnavailable
     );
-    assert_eq!(
-        runtime
-            .attachment_storage_usage("alice")
-            .await
-            .unwrap()
-            .legacy_bytes,
-        0
-    );
+    assert_eq!(storage_usage(&runtime).await.legacy_bytes, 0);
     runtime.shutdown_and_close().await.unwrap();
+}
+
+fn publish_legacy_copy(
+    app: &MarmotApp,
+    store: &SqliteAccountStorage,
+    app_storage: &SqliteAppStorage,
+) -> media_store::PublishOutcome {
+    let media = app.account_media_store("alice", store).unwrap();
+    let legacy = app_storage.legacy_attachment_bodies(8).unwrap().remove(0);
+    media
+        .publish(
+            &app_storage.legacy_attachment_publication(&legacy),
+            media_store::Category::Retained,
+            &mut app_storage.legacy_attachment_reader(&legacy),
+            legacy.byte_len(),
+            legacy.digest().unwrap(),
+            crate::unix_now_seconds(),
+            &|| false,
+        )
+        .unwrap()
 }
 
 /// A move interrupted after its publish, before the rows were dropped, is
 /// finished by the next batch without writing a second file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_interrupted_move_is_finished_without_a_second_copy() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-    let store = app.account_storage("alice").unwrap();
+    let (_dir, app, store) = alice();
     let body = vec![8u8; 70_000];
     seed_at(&store.app_storage(), legacy_slot(0x41), &body);
-    let media = app.account_media_store("alice", &store).unwrap();
     let app_storage = store.app_storage();
-    let legacy = app_storage.legacy_attachment_bodies(8).unwrap().remove(0);
     assert!(matches!(
-        media
-            .publish(
-                &app_storage.legacy_attachment_publication(&legacy),
-                media_store::Category::Retained,
-                &mut app_storage.legacy_attachment_reader(&legacy),
-                legacy.byte_len(),
-                legacy.digest().unwrap(),
-                crate::unix_now_seconds(),
-                &|| false,
-            )
-            .unwrap(),
+        publish_legacy_copy(&app, &store, &app_storage),
         media_store::PublishOutcome::Published(_)
     ));
 
@@ -1560,28 +1397,11 @@ fn damage_media_files(app: &MarmotApp) {
 /// written from them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_interrupted_move_with_a_damaged_file_moves_again_from_the_rows() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-    let store = app.account_storage("alice").unwrap();
+    let (_dir, app, store) = alice();
     let body = vec![9u8; 150_000];
     seed_at(&store.app_storage(), legacy_slot(0x51), &body);
-    let media = app.account_media_store("alice", &store).unwrap();
     let app_storage = store.app_storage();
-    let legacy = app_storage.legacy_attachment_bodies(8).unwrap().remove(0);
-    media
-        .publish(
-            &app_storage.legacy_attachment_publication(&legacy),
-            media_store::Category::Retained,
-            &mut app_storage.legacy_attachment_reader(&legacy),
-            legacy.byte_len(),
-            legacy.digest().unwrap(),
-            crate::unix_now_seconds(),
-            &|| false,
-        )
-        .unwrap();
+    publish_legacy_copy(&app, &store, &app_storage);
     damage_media_files(&app);
 
     assert!(migrate_legacy(&app, &store, u64::MAX / 2));
@@ -1596,12 +1416,7 @@ async fn an_interrupted_move_with_a_damaged_file_moves_again_from_the_rows() {
 /// file from them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_damaged_stored_twin_does_not_replace_the_database_copy() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-    let store = app.account_storage("alice").unwrap();
+    let (_dir, app, store) = alice();
     let body = vec![10u8; 150_000];
     seed_file_backed(&app, &store, &body);
     seed_at(&store.app_storage(), legacy_slot(0x52), &body);
@@ -1648,12 +1463,7 @@ fn compact_if_due(app: &MarmotApp, store: &SqliteAccountStorage) -> (bool, bool)
 /// keeps every attachment readable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn moved_legacy_bodies_are_compacted_out_of_the_database() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-    let store = app.account_storage("alice").unwrap();
+    let (_dir, app, store) = alice();
     // An account created before new databases started incremental.
     store.app_storage().make_non_incremental_for_test().unwrap();
     let body = vec![11u8; 6_000_000];
@@ -1673,7 +1483,7 @@ async fn moved_legacy_bodies_are_compacted_out_of_the_database() {
     assert!(after.file_bytes() + 6_000_000 <= before.file_bytes());
     assert_eq!(compact_if_due(&app, &store), (false, false), "only once");
     let runtime = app.runtime();
-    let usage = runtime.attachment_storage_usage("alice").await.unwrap();
+    let usage = storage_usage(&runtime).await;
     assert_eq!(usage.migration, AttachmentMigrationState::Complete);
     assert_eq!(usage.database_free_bytes, 0);
     assert_eq!(read_whole(&runtime, legacy_slot(0x61)).await.unwrap(), body);
@@ -1685,12 +1495,7 @@ async fn moved_legacy_bodies_are_compacted_out_of_the_database() {
 /// holds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn usage_reports_compacting_from_its_snapshot() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-    let store = app.account_storage("alice").unwrap();
+    let (_dir, app, store) = alice();
     seed_at(&store.app_storage(), legacy_slot(0x62), &[1u8; 2000]);
     let snapshot = store
         .app_storage()
@@ -1708,7 +1513,7 @@ async fn usage_reports_compacting_from_its_snapshot() {
     held_rx.recv().unwrap();
     let runtime = app.runtime();
     let usage = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
+        Duration::from_secs(10),
         runtime.attachment_storage_usage("alice"),
     )
     .await
@@ -1723,11 +1528,7 @@ async fn usage_reports_compacting_from_its_snapshot() {
         .unwrap()
         .compacting = None;
     assert!(matches!(
-        runtime
-            .attachment_storage_usage("alice")
-            .await
-            .unwrap()
-            .migration,
+        storage_usage(&runtime).await.migration,
         AttachmentMigrationState::Running { .. }
     ));
     runtime.shutdown_and_close().await.unwrap();
@@ -1737,12 +1538,7 @@ async fn usage_reports_compacting_from_its_snapshot() {
 /// before the call returns.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bulk_removal_reclaims_pages_once_the_database_is_incremental() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-    let store = app.account_storage("alice").unwrap();
+    let (_dir, app, store) = alice();
     store.app_storage().compact_database().unwrap();
     seed_at(
         &store.app_storage(),
@@ -1766,12 +1562,7 @@ async fn bulk_removal_reclaims_pages_once_the_database_is_incremental() {
 /// lock, which the media store's close takes before the databases close.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn closing_storage_cuts_short_a_compaction_with_a_sweep_behind_it() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-    let store = app.account_storage("alice").unwrap();
+    let (_dir, app, store) = alice();
     seed_file_backed(&app, &store, &[4u8; 4096]);
     let media = app.account_media_store("alice", &store).unwrap();
 
@@ -1784,14 +1575,14 @@ async fn closing_storage_cuts_short_a_compaction_with_a_sweep_behind_it() {
         compacting.compact_database_pausing_for_test(&|| {
             let _ = paused_tx.send(());
             while !probe.is_closing_for_test() {
-                std::thread::sleep(std::time::Duration::from_millis(5));
+                std::thread::sleep(Duration::from_millis(5));
             }
         })
     });
     paused_rx.recv().unwrap();
     let sweep = std::thread::spawn(move || media.sweep(256));
     // Let the sweep take its lock and block on the held connection.
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    std::thread::sleep(Duration::from_millis(200));
 
     let closing_app = app.clone();
     let (closed_tx, closed_rx) = std::sync::mpsc::channel();
@@ -1799,7 +1590,7 @@ async fn closing_storage_cuts_short_a_compaction_with_a_sweep_behind_it() {
         let _ = closed_tx.send(closing_app.close_storage());
     });
     let closed = closed_rx
-        .recv_timeout(std::time::Duration::from_secs(20))
+        .recv_timeout(Duration::from_secs(20))
         .expect("close_storage finished without waiting out the compaction");
     assert!(closed.is_ok());
     assert!(compaction.join().unwrap().is_err(), "the copy stopped");
@@ -1811,12 +1602,7 @@ async fn closing_storage_cuts_short_a_compaction_with_a_sweep_behind_it() {
 /// database, while later passes leave a WAL with nothing owed alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_first_maintenance_pass_settles_a_leftover_wal() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-    let store = app.account_storage("alice").unwrap();
+    let (_dir, app, store) = alice();
     assert!(store.app_storage().compact_database().unwrap());
     // Leave frames in the WAL, as a crash after a blocked truncate would.
     seed_at(&store.app_storage(), legacy_slot(0x71), &[5u8; 20_000]);
@@ -1855,18 +1641,7 @@ async fn the_first_maintenance_pass_settles_a_leftover_wal() {
     runtime.shutdown_and_close().await.unwrap();
 }
 
-/// Opens a runtime over one claimed transfer and returns its subscription after the
-/// initial Downloading frame.
-async fn downloading_subscription(
-    dir: &tempfile::TempDir,
-    bytes: &[u8],
-) -> (
-    crate::MarmotAppRuntime,
-    SqliteAppStorage,
-    storage_sqlite::AttachmentAcquisition,
-    std::sync::Arc<crate::RuntimeAttachmentTransferSubscription>,
-) {
-    use crate::AttachmentTransferState;
+fn download_store(dir: &tempfile::TempDir) -> (MarmotApp, SqliteAppStorage) {
     AccountHome::open(dir.path())
         .create_account("alice")
         .unwrap();
@@ -1885,9 +1660,24 @@ async fn downloading_subscription(
             crate::unix_now_seconds(),
         )
         .unwrap();
+    (app, store)
+}
+
+/// Opens a runtime over one claimed transfer and returns its subscription after the
+/// initial Downloading frame.
+async fn downloading_subscription(
+    dir: &tempfile::TempDir,
+    bytes: &[u8],
+) -> (
+    crate::MarmotAppRuntime,
+    SqliteAppStorage,
+    storage_sqlite::AttachmentAcquisition,
+    std::sync::Arc<crate::RuntimeAttachmentTransferSubscription>,
+) {
+    let (app, store) = download_store(dir);
     let job = seed_downloading(&store, bytes);
     let runtime = app.runtime();
-    let group = GroupId::new(vec![0xab; 16]);
+    let group = group_id();
     let stream = runtime
         .subscribe_attachment_transfers("alice", &group, vec![target()])
         .await
@@ -1947,15 +1737,15 @@ fn report_ready(
 /// instant it arrived.
 async fn next_row(
     stream: &crate::RuntimeAttachmentTransferSubscription,
-) -> (crate::AttachmentTransferStatus, tokio::time::Instant) {
-    let row = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+) -> (crate::AttachmentTransferStatus, Instant) {
+    let row = tokio::time::timeout(Duration::from_secs(2), stream.next())
         .await
         .unwrap()
         .unwrap()
         .unwrap()
         .remove(0)
         .unwrap();
-    (row, tokio::time::Instant::now())
+    (row, Instant::now())
 }
 
 /// Returns once the pending `next()` behind `waits` waits for `wait`, failing
@@ -1965,7 +1755,7 @@ async fn reaches(
     wait: TransferWaitForTest,
 ) {
     let reached = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
+        Duration::from_secs(2),
         waits.wait_for(|now| *now == Some(wait)),
     )
     .await;
@@ -1981,7 +1771,7 @@ async fn reaches(
 async fn pending_next(
     stream: &std::sync::Arc<crate::RuntimeAttachmentTransferSubscription>,
     wait: TransferWaitForTest,
-) -> tokio::task::JoinHandle<(crate::AttachmentTransferStatus, tokio::time::Instant)> {
+) -> tokio::task::JoinHandle<(crate::AttachmentTransferStatus, Instant)> {
     let mut waits = stream.waits_for_test();
     let pending = tokio::spawn({
         let stream = stream.clone();
@@ -1991,28 +1781,10 @@ async fn pending_next(
     pending
 }
 
-// These timing tests run on a paused clock: the clock stays put while a
-// database read runs on the blocking pool, so instants measure only the
-// subscription's own waits and runner load cannot move them.
-
-/// The documented spacing of progress-only frames: at most four per second.
-/// Spelled out rather than imported, so changing the constant fails the tests.
-const FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
-
-/// The spacing of reads that transfer notifications trigger, spelled out for
-/// the same reason.
-const READ_FLOOR: std::time::Duration = std::time::Duration::from_millis(25);
-
-/// mdk#2157: a transfer that becomes Ready while `next()` waits for a wake is
-/// delivered after the read floor, not up to 250 ms later.
-#[tokio::test(start_paused = true)]
-async fn attachment_transfer_state_change_skips_the_progress_window() {
-    use crate::AttachmentTransferState;
-    let dir = tempfile::tempdir().unwrap();
-    let (runtime, store, job, stream) = downloading_subscription(&dir, b"prompt").await;
-    let pending = pending_next(&stream, TransferWaitForTest::Wake).await;
-    report_ready(&runtime, &store, &job, b"prompt");
-    let reported = tokio::time::Instant::now();
+async fn assert_ready_promptly(
+    pending: tokio::task::JoinHandle<(crate::AttachmentTransferStatus, Instant)>,
+) {
+    let reported = Instant::now();
     let (ready, arrived) = pending.await.unwrap();
     assert_eq!(ready.state, AttachmentTransferState::Ready);
     assert!(
@@ -2020,6 +1792,29 @@ async fn attachment_transfer_state_change_skips_the_progress_window() {
         "Ready arrived {:?} after its report",
         arrived - reported
     );
+}
+
+// These timing tests run on a paused clock: the clock stays put while a
+// database read runs on the blocking pool, so instants measure only the
+// subscription's own waits and runner load cannot move them.
+
+/// The documented spacing of progress-only frames: at most four per second.
+/// Spelled out rather than imported, so changing the constant fails the tests.
+const FRAME_INTERVAL: Duration = Duration::from_millis(250);
+
+/// The spacing of reads that transfer notifications trigger, spelled out for
+/// the same reason.
+const READ_FLOOR: Duration = Duration::from_millis(25);
+
+/// mdk#2157: a transfer that becomes Ready while `next()` waits for a wake is
+/// delivered after the read floor, not up to 250 ms later.
+#[tokio::test(start_paused = true)]
+async fn attachment_transfer_state_change_skips_the_progress_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let (runtime, store, job, stream) = downloading_subscription(&dir, b"prompt").await;
+    let pending = pending_next(&stream, TransferWaitForTest::Wake).await;
+    report_ready(&runtime, &store, &job, b"prompt");
+    assert_ready_promptly(pending).await;
     stream.close();
     runtime.shutdown_and_close().await.unwrap();
 }
@@ -2035,21 +1830,21 @@ async fn attachment_progress_only_frames_stay_coalesced() {
         tokio::spawn(async move {
             for step in 1..=60u64 {
                 report_progress(&runtime, &store, &job, step * 1024);
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
     };
-    let started = tokio::time::Instant::now();
+    let started = Instant::now();
     let mut arrivals = vec![started];
     while let Ok(frame) = tokio::time::timeout(
-        std::time::Duration::from_millis(1_300).saturating_sub(started.elapsed()),
+        Duration::from_millis(1_300).saturating_sub(started.elapsed()),
         stream.next(),
     )
     .await
     {
         let row = frame.unwrap().unwrap().remove(0).unwrap();
-        assert_eq!(row.state, crate::AttachmentTransferState::Downloading);
-        arrivals.push(tokio::time::Instant::now());
+        assert_eq!(row.state, AttachmentTransferState::Downloading);
+        arrivals.push(Instant::now());
     }
     writer.await.unwrap();
     assert!(
@@ -2067,7 +1862,6 @@ async fn attachment_progress_only_frames_stay_coalesced() {
 /// delivered after the read floor, and no stale progress frame follows it.
 #[tokio::test(start_paused = true)]
 async fn attachment_terminal_frame_is_not_held_behind_progress() {
-    use crate::AttachmentTransferState;
     let dir = tempfile::tempdir().unwrap();
     let (runtime, store, job, stream) = downloading_subscription(&dir, b"terminal").await;
     let mut waits = stream.waits_for_test();
@@ -2077,16 +1871,9 @@ async fn attachment_terminal_frame_is_not_held_behind_progress() {
     // after the previous one.
     reaches(&mut waits, TransferWaitForTest::Read(FRAME_INTERVAL)).await;
     report_ready(&runtime, &store, &job, b"terminal");
-    let reported = tokio::time::Instant::now();
-    let (next, arrived) = pending.await.unwrap();
-    assert_eq!(next.state, AttachmentTransferState::Ready);
+    assert_ready_promptly(pending).await;
     assert!(
-        arrived <= reported + READ_FLOOR,
-        "Ready arrived {:?} after its report",
-        arrived - reported
-    );
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(400), stream.next())
+        tokio::time::timeout(Duration::from_millis(400), stream.next())
             .await
             .is_err(),
         "a frame followed the terminal one"
@@ -2099,7 +1886,6 @@ async fn attachment_terminal_frame_is_not_held_behind_progress() {
 /// is read after the read floor rather than at the end of that spacing.
 #[tokio::test(start_paused = true)]
 async fn attachment_state_change_is_not_held_behind_presentation_churn() {
-    use crate::AttachmentTransferState;
     let dir = tempfile::tempdir().unwrap();
     let (runtime, store, job, stream) = downloading_subscription(&dir, b"churn").await;
     let mut waits = stream.waits_for_test();
@@ -2122,14 +1908,7 @@ async fn attachment_state_change_is_not_held_behind_presentation_churn() {
     // The pending call took the presentation wake and waits out its spacing.
     reaches(&mut waits, TransferWaitForTest::Read(FRAME_INTERVAL)).await;
     report_ready(&runtime, &store, &job, b"churn");
-    let reported = tokio::time::Instant::now();
-    let (next, arrived) = pending.await.unwrap();
-    assert_eq!(next.state, AttachmentTransferState::Ready);
-    assert!(
-        arrived <= reported + READ_FLOOR,
-        "Ready arrived {:?} after its report",
-        arrived - reported
-    );
+    assert_ready_promptly(pending).await;
     stream.close();
     runtime.shutdown_and_close().await.unwrap();
 }
@@ -2139,14 +1918,13 @@ async fn attachment_state_change_is_not_held_behind_presentation_churn() {
 /// another, so short timeouts under contention never stack reads.
 #[tokio::test(start_paused = true)]
 async fn attachment_reads_survive_cancelled_next_without_stacking() {
-    use crate::AttachmentTransferState;
     let dir = tempfile::tempdir().unwrap();
     let (runtime, store, job, stream) = downloading_subscription(&dir, b"stacked").await;
     let gate = stream.gate_reads_for_test();
     report_ready(&runtime, &store, &job, b"stacked");
     for _ in 0..6 {
         assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(20), stream.next())
+            tokio::time::timeout(Duration::from_millis(20), stream.next())
                 .await
                 .is_err(),
             "a held read delivered a frame"
@@ -2169,26 +1947,22 @@ async fn attachment_reads_survive_cancelled_next_without_stacking() {
 /// report rather than at the next wake.
 #[tokio::test(start_paused = true)]
 async fn attachment_resumed_read_never_swallows_a_later_state_change() {
-    use crate::AttachmentTransferState;
     let dir = tempfile::tempdir().unwrap();
     let (runtime, store, job, stream) = downloading_subscription(&dir, b"resumed").await;
-    let opened = tokio::time::Instant::now();
+    let opened = Instant::now();
     let gate = stream.gate_read_results_for_test();
     report_progress(&runtime, &store, &job, 1024);
     // The call snapshots that progress when the window ends, then its caller
     // gives up while the result is held.
     assert!(
-        tokio::time::timeout(
-            FRAME_INTERVAL + std::time::Duration::from_millis(50),
-            stream.next()
-        )
-        .await
-        .is_err(),
+        tokio::time::timeout(FRAME_INTERVAL + Duration::from_millis(50), stream.next())
+            .await
+            .is_err(),
         "a held read delivered a frame"
     );
     assert_eq!(*gate.starts.lock().unwrap(), [opened + FRAME_INTERVAL]);
     report_ready(&runtime, &store, &job, b"resumed");
-    let reported = tokio::time::Instant::now();
+    let reported = Instant::now();
     gate.open.send_replace(true);
     let (stale, arrived) = next_row(&stream).await;
     assert_eq!(stale.state, AttachmentTransferState::Downloading);
@@ -2208,12 +1982,12 @@ async fn attachment_resumed_read_never_swallows_a_later_state_change() {
 async fn attachment_progress_survives_a_cancelled_next() {
     let dir = tempfile::tempdir().unwrap();
     let (runtime, store, job, stream) = downloading_subscription(&dir, b"cancel").await;
-    let opened = tokio::time::Instant::now();
+    let opened = Instant::now();
     let gate = stream.gate_reads_for_test();
     gate.open.send_replace(true);
     report_progress(&runtime, &store, &job, 1024);
     assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(50), stream.next())
+        tokio::time::timeout(Duration::from_millis(50), stream.next())
             .await
             .is_err(),
         "progress skipped the window"
@@ -2247,20 +2021,20 @@ async fn attachment_reads_keep_the_floor_under_a_notification_stream() {
             for step in 1..=120u64 {
                 report_progress(&runtime, &store, &job, step * 64);
                 report_state_change_elsewhere(&runtime);
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
     };
-    let started = tokio::time::Instant::now();
+    let started = Instant::now();
     let mut arrivals = Vec::new();
     while let Ok(frame) = tokio::time::timeout(
-        std::time::Duration::from_millis(700).saturating_sub(started.elapsed()),
+        Duration::from_millis(700).saturating_sub(started.elapsed()),
         stream.next(),
     )
     .await
     {
         frame.unwrap().unwrap();
-        arrivals.push(tokio::time::Instant::now());
+        arrivals.push(Instant::now());
     }
     writer.await.unwrap();
     assert_eq!(
@@ -2289,12 +2063,12 @@ async fn attachment_reads_keep_the_floor_under_a_notification_stream() {
 async fn attachment_progress_near_the_window_end_keeps_the_read_floor() {
     let dir = tempfile::tempdir().unwrap();
     let (runtime, store, job, stream) = downloading_subscription(&dir, b"edge").await;
-    let opened = tokio::time::Instant::now();
+    let opened = Instant::now();
     let gate = stream.gate_reads_for_test();
     gate.open.send_replace(true);
     let pending = pending_next(&stream, TransferWaitForTest::Wake).await;
     // 15 ms before the window ends, inside the one-second idle fallback.
-    tokio::time::sleep(FRAME_INTERVAL - std::time::Duration::from_millis(15)).await;
+    tokio::time::sleep(FRAME_INTERVAL - Duration::from_millis(15)).await;
     report_progress(&runtime, &store, &job, 1024);
     report_state_change_elsewhere(&runtime);
     let (row, arrived) = pending.await.unwrap();
@@ -2303,7 +2077,7 @@ async fn attachment_progress_near_the_window_end_keeps_the_read_floor() {
     assert_eq!(starts.len(), 2, "reads: {starts:?}");
     assert_eq!(
         starts[0],
-        opened + FRAME_INTERVAL - std::time::Duration::from_millis(15)
+        opened + FRAME_INTERVAL - Duration::from_millis(15)
     );
     assert_eq!(starts[1], starts[0] + READ_FLOOR);
     assert_eq!(arrived, starts[1]);
@@ -2325,24 +2099,7 @@ async fn downloading_subscriptions(
     Vec<storage_sqlite::AttachmentAcquisition>,
     std::sync::Arc<crate::RuntimeAttachmentTransferSubscription>,
 ) {
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay_and_config(
-        dir.path(),
-        "wss://relay.example",
-        crate::MarmotAppConfig::white_noise(),
-    );
-    let store = app.account_storage("alice").unwrap().app_storage();
-    store
-        .set_automatic_fetch_policy(
-            &storage_sqlite::AutomaticFetchPolicy {
-                files: storage_sqlite::AutoFetchNetworkRule::Always,
-                ..Default::default()
-            },
-            crate::unix_now_seconds(),
-        )
-        .unwrap();
+    let (app, store) = download_store(dir);
     let slots = (0..count)
         .map(|n| legacy_slot(0x40 + n as u8))
         .collect::<Vec<_>>();
@@ -2355,7 +2112,7 @@ async fn downloading_subscriptions(
         .collect();
     let runtime = app.runtime();
     let stream = runtime
-        .subscribe_attachment_transfers("alice", &GroupId::new(vec![0xab; 16]), slots)
+        .subscribe_attachment_transfers("alice", &group_id(), slots)
         .await
         .unwrap();
     let first = stream.next().await.unwrap().unwrap();
@@ -2363,7 +2120,7 @@ async fn downloading_subscriptions(
     assert!(
         first
             .iter()
-            .all(|row| row.as_ref().unwrap().state == crate::AttachmentTransferState::Downloading)
+            .all(|row| row.as_ref().unwrap().state == AttachmentTransferState::Downloading)
     );
     (runtime, store, jobs, stream)
 }
@@ -2383,7 +2140,7 @@ fn spawn_progress_writers(
         .map(|(k, job)| {
             let (runtime, store, job) = (runtime.clone(), store.clone(), job.clone());
             tokio::spawn(async move {
-                let offset = std::time::Duration::from_millis(10 + 60 * k as u64);
+                let offset = Duration::from_millis(10 + 60 * k as u64);
                 tokio::time::sleep(offset).await;
                 for step in 1..=reports {
                     report_progress(&runtime, &store, &job, step * 1024);
@@ -2398,8 +2155,8 @@ fn spawn_progress_writers(
 /// it arrived.
 async fn next_frame(
     stream: &crate::RuntimeAttachmentTransferSubscription,
-) -> (Vec<crate::AttachmentTransferStatus>, tokio::time::Instant) {
-    let rows = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+) -> (Vec<crate::AttachmentTransferStatus>, Instant) {
+    let rows = tokio::time::timeout(Duration::from_secs(2), stream.next())
         .await
         .unwrap()
         .unwrap()
@@ -2407,7 +2164,7 @@ async fn next_frame(
         .into_iter()
         .map(Option::unwrap)
         .collect();
-    (rows, tokio::time::Instant::now())
+    (rows, Instant::now())
 }
 
 /// mdk#2157, after #2311: four downloads reporting progress four times a
@@ -2419,25 +2176,21 @@ async fn next_frame(
 async fn attachment_progress_from_concurrent_downloads_reads_at_the_frame_spacing() {
     let dir = tempfile::tempdir().unwrap();
     let (runtime, store, jobs, stream) = downloading_subscriptions(&dir, DOWNLOADS).await;
-    let opened = tokio::time::Instant::now();
+    let opened = Instant::now();
     let gate = stream.gate_reads_for_test();
     gate.open.send_replace(true);
     // Eight reports each: the last lands 1,940 ms in.
     let writers = spawn_progress_writers(&runtime, &store, &jobs, 8);
     let mut arrivals = Vec::new();
-    while let Ok(frame) = tokio::time::timeout_at(
-        opened + std::time::Duration::from_millis(2_200),
-        stream.next(),
-    )
-    .await
+    while let Ok(frame) =
+        tokio::time::timeout_at(opened + Duration::from_millis(2_200), stream.next()).await
     {
         let rows = frame.unwrap().unwrap();
         assert!(
             rows.iter()
-                .all(|row| row.as_ref().unwrap().state
-                    == crate::AttachmentTransferState::Downloading)
+                .all(|row| row.as_ref().unwrap().state == AttachmentTransferState::Downloading)
         );
-        arrivals.push(tokio::time::Instant::now());
+        arrivals.push(Instant::now());
     }
     for writer in writers {
         writer.await.unwrap();
@@ -2461,10 +2214,9 @@ async fn attachment_progress_from_concurrent_downloads_reads_at_the_frame_spacin
 /// window from that read.
 #[tokio::test(start_paused = true)]
 async fn attachment_state_change_under_concurrent_progress_is_read_at_once() {
-    use crate::{AttachmentControl, AttachmentTransferState};
     let dir = tempfile::tempdir().unwrap();
     let (runtime, store, jobs, stream) = downloading_subscriptions(&dir, DOWNLOADS + 1).await;
-    let opened = tokio::time::Instant::now();
+    let opened = Instant::now();
     let gate = stream.gate_reads_for_test();
     gate.open.send_replace(true);
     let (writing, quiet) = jobs.split_at(DOWNLOADS);
@@ -2475,8 +2227,8 @@ async fn attachment_state_change_under_concurrent_progress_is_read_at_once() {
         assert_eq!(arrived, opened + FRAME_INTERVAL * n);
     }
     // 40 ms after the fourth frame, between two progress reports.
-    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-    let reported = tokio::time::Instant::now();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let reported = Instant::now();
     assert!(
         runtime
             .control_attachment(

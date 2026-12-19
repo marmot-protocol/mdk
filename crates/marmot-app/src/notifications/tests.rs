@@ -35,20 +35,11 @@ fn trigger_relays_prefer_record_hints_over_10050_fallback() {
 #[test]
 fn trigger_relays_fall_back_to_10050_when_no_hint() {
     // Hint absent -> the server account's published kind-10050 inbox relays.
-    let selected = select_notification_trigger_relays(
-        &[],
-        &[
-            "wss://inbox-a.example".to_owned(),
-            "wss://inbox-b.example".to_owned(),
-        ],
-    );
-    assert_eq!(
-        selected,
-        vec![
-            "wss://inbox-a.example".to_owned(),
-            "wss://inbox-b.example".to_owned(),
-        ]
-    );
+    let inbox = [
+        "wss://inbox-a.example".to_owned(),
+        "wss://inbox-b.example".to_owned(),
+    ];
+    assert_eq!(select_notification_trigger_relays(&[], &inbox), inbox);
 }
 
 #[test]
@@ -81,34 +72,29 @@ fn token_records_by_server_keeps_hintless_records_for_10050_fallback() {
     // publisher can fall back to the server's kind-10050 inbox relays. Only
     // the local account's own tokens are dropped here.
     let server = "aa".repeat(32);
-    let group_id_hex = "ee".repeat(32);
+    let token =
+        |member: &str, leaf_index, platform, relay_hint, encrypted_token| GroupPushTokenRecord {
+            group_id_hex: "ee".repeat(32),
+            member_id_hex: member.repeat(32),
+            leaf_index,
+            platform,
+            token_fingerprint: format!("fp{leaf_index}"),
+            server_pubkey_hex: server.clone(),
+            relay_hint,
+            encrypted_token,
+            owner_ts: 0,
+            owner_sig: String::new(),
+            updated_at_ms: 0,
+        };
     let tokens = vec![
-        GroupPushTokenRecord {
-            group_id_hex: group_id_hex.clone(),
-            member_id_hex: "bb".repeat(32),
-            leaf_index: 1,
-            platform: PushPlatform::Apns,
-            token_fingerprint: "fp1".to_owned(),
-            server_pubkey_hex: server.clone(),
-            relay_hint: None,
-            encrypted_token: vec![1, 2, 3],
-            owner_ts: 0,
-            owner_sig: String::new(),
-            updated_at_ms: 0,
-        },
-        GroupPushTokenRecord {
-            group_id_hex,
-            member_id_hex: "cc".repeat(32),
-            leaf_index: 2,
-            platform: PushPlatform::Fcm,
-            token_fingerprint: "fp2".to_owned(),
-            server_pubkey_hex: server.clone(),
-            relay_hint: Some("wss://hint.example".to_owned()),
-            encrypted_token: vec![4, 5, 6],
-            owner_ts: 0,
-            owner_sig: String::new(),
-            updated_at_ms: 0,
-        },
+        token("bb", 1, PushPlatform::Apns, None, vec![1, 2, 3]),
+        token(
+            "cc",
+            2,
+            PushPlatform::Fcm,
+            Some("wss://hint.example".to_owned()),
+            vec![4, 5, 6],
+        ),
     ];
     let grouped = token_records_by_server(tokens, "dd".repeat(32).as_str());
     let records = grouped.get(&server).expect("server group present");
@@ -314,34 +300,23 @@ fn group_debug_info_counts_each_sibling_leaf_and_old_leaves_as_stale() {
     assert_eq!(info.local_registration.local_leaf_index, Some(4));
 }
 
-#[test]
-fn apns_token_encryption_uses_platform_byte_0x01() {
+fn assert_token_round_trip(platform: PushPlatform, raw: &[u8], expected_byte: u8) {
     let secret = server_secret();
-    let blob = encrypted_push_token(
-        PushPlatform::Apns,
-        &[0xAA, 0xBB, 0xCC],
-        &server_pubkey_hex(&secret),
-    )
-    .unwrap();
+    let blob = encrypted_push_token(platform, raw, &server_pubkey_hex(&secret)).unwrap();
     assert_eq!(blob.len(), PUSH_ENCRYPTED_TOKEN_LEN);
     let (platform, token) = decrypt_push_token_for_test(&blob, &secret).unwrap();
-    assert_eq!(platform.platform_byte(), 0x01);
-    assert_eq!(token, vec![0xAA, 0xBB, 0xCC]);
+    assert_eq!(platform.platform_byte(), expected_byte);
+    assert_eq!(token, raw);
+}
+
+#[test]
+fn apns_token_encryption_uses_platform_byte_0x01() {
+    assert_token_round_trip(PushPlatform::Apns, &[0xAA, 0xBB, 0xCC], 0x01);
 }
 
 #[test]
 fn fcm_token_encryption_uses_platform_byte_0x02() {
-    let secret = server_secret();
-    let blob = encrypted_push_token(
-        PushPlatform::Fcm,
-        b"opaque-fcm-token",
-        &server_pubkey_hex(&secret),
-    )
-    .unwrap();
-    assert_eq!(blob.len(), PUSH_ENCRYPTED_TOKEN_LEN);
-    let (platform, token) = decrypt_push_token_for_test(&blob, &secret).unwrap();
-    assert_eq!(platform.platform_byte(), 0x02);
-    assert_eq!(token, b"opaque-fcm-token");
+    assert_token_round_trip(PushPlatform::Fcm, b"opaque-fcm-token", 0x02);
 }
 
 #[test]
@@ -457,7 +432,11 @@ async fn local_token_gossip_normalizes_relay_hint_before_signing_and_storage() {
         Some("wss://relay.example")
     );
     assert_eq!(
-        record.owner_proof_event().unwrap().kind,
+        record
+            .owner_proof()
+            .event(PUSH_OWNER_PROOF_EVENT_KIND)
+            .unwrap()
+            .kind,
         Kind::Custom(PUSH_OWNER_PROOF_EVENT_KIND)
     );
     assert!(record.verify_owner_sig(ProtocolProfile::Current));
@@ -585,49 +564,34 @@ async fn kind_446_rumor_v1_and_v2_timestamps_are_fuzzed_within_nip59_window() {
     let secret = server_secret();
     let server_pubkey_hex = server_pubkey_hex(&secret);
     let server_keys = Keys::new(nostr::prelude::SecretKey::from(secret));
-    let v1_token = vec![7_u8; PUSH_ENCRYPTED_TOKEN_LEN];
-    let v2_token = vec![9_u8; push_v2::PUSH_ENCRYPTED_TOKEN_V2_LEN];
+    let v1_tokens = [vec![7_u8; PUSH_ENCRYPTED_TOKEN_LEN]];
+    let v2_tokens = [vec![9_u8; PUSH_ENCRYPTED_TOKEN_V2_LEN]];
 
     let before = Timestamp::now().as_secs();
     let mut v1_timestamps = Vec::with_capacity(8);
     let mut v2_direct_timestamps = Vec::with_capacity(8);
     let mut v2_wrapped_timestamps = Vec::with_capacity(8);
 
+    let wrapped_timestamp = |wrap: NostrTransportEvent| {
+        let event = wrap.to_verified_nostr_event().unwrap();
+        UnwrappedGift::from_gift_wrap(&server_keys, &event)
+            .unwrap()
+            .rumor
+            .created_at
+            .as_secs()
+    };
     for _ in 0..8 {
-        let wrap_v1 =
-            build_notification_gift_wrap(&server_pubkey_hex, std::slice::from_ref(&v1_token))
-                .await
-                .unwrap();
-        let UnwrappedGift {
-            rumor: v1_rumor, ..
-        } = UnwrappedGift::from_gift_wrap(
-            &server_keys,
-            &wrap_v1.to_verified_nostr_event().unwrap(),
-        )
-        .unwrap();
-        v1_timestamps.push(v1_rumor.created_at.as_secs());
-
-        let v2_rumor_direct = push_v2::build_notification_rumor_v2(
-            Keys::generate().public_key(),
-            std::slice::from_ref(&v2_token),
-        )
-        .unwrap();
-        v2_direct_timestamps.push(v2_rumor_direct.created_at.as_secs());
-
-        let wrap_v2 = push_v2::build_notification_gift_wrap_v2(
-            &server_pubkey_hex,
-            std::slice::from_ref(&v2_token),
-        )
-        .await
-        .unwrap();
-        let UnwrappedGift {
-            rumor: v2_rumor, ..
-        } = UnwrappedGift::from_gift_wrap(
-            &server_keys,
-            &wrap_v2.to_verified_nostr_event().unwrap(),
-        )
-        .unwrap();
-        v2_wrapped_timestamps.push(v2_rumor.created_at.as_secs());
+        let wrap_v1 = build_notification_gift_wrap(&server_pubkey_hex, &v1_tokens)
+            .await
+            .unwrap();
+        v1_timestamps.push(wrapped_timestamp(wrap_v1));
+        let direct =
+            build_notification_rumor_v2(Keys::generate().public_key(), &v2_tokens).unwrap();
+        v2_direct_timestamps.push(direct.created_at.as_secs());
+        let wrap_v2 = build_notification_gift_wrap_v2(&server_pubkey_hex, &v2_tokens)
+            .await
+            .unwrap();
+        v2_wrapped_timestamps.push(wrapped_timestamp(wrap_v2));
     }
     let after = Timestamp::now().as_secs();
     let min_allowed = before.saturating_sub(172_800);
@@ -647,9 +611,8 @@ async fn kind_446_rumor_v1_and_v2_timestamps_are_fuzzed_within_nip59_window() {
             timestamps.iter().any(|&ts| ts < before.saturating_sub(60)),
             "{label} rumor timestamps were not fuzzed into the past: {timestamps:?}"
         );
-        let distinct: HashSet<u64> = timestamps.iter().copied().collect();
         assert!(
-            distinct.len() > 1,
+            timestamps.iter().any(|&ts| ts != timestamps[0]),
             "{label} rumor timestamps must be randomized across triggers: {timestamps:?}"
         );
     }
@@ -718,34 +681,33 @@ fn valid_push_removal_json() -> serde_json::Value {
     entry
 }
 
+fn gossip_array(field: &str, entries: impl Serialize) -> String {
+    serde_json::json!({"v": PUSH_VERSION, (field): entries}).to_string()
+}
+
+fn parse_tokens(group: &str, content: &str) -> Vec<GroupPushTokenRecord> {
+    match parse_push_gossip(MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST, group, content).unwrap() {
+        PushGossipAction::Upsert(records) => records,
+        other => panic!("expected upsert action, got {other:?}"),
+    }
+}
+
+fn parse_removals(group: &str, content: &str) -> Vec<PushTokenRemovalRecord> {
+    match parse_push_gossip(MARMOT_APP_EVENT_KIND_PUSH_TOKEN_REMOVAL, group, content).unwrap() {
+        PushGossipAction::Remove(removals) => removals,
+        other => panic!("expected removal action, got {other:?}"),
+    }
+}
+
 #[test]
 fn push_gossip_array_boundaries_accept_0_1_31_and_32_entries() {
     let group_id_hex = "ef".repeat(32);
     for len in [0, 1, 31, PUSH_MAX_GOSSIP_ENTRIES] {
-        let add = serde_json::json!({
-            "v": PUSH_VERSION,
-            "tokens": vec![valid_push_entry_json(); len],
-        })
-        .to_string();
-        let remove = serde_json::json!({
-            "v": PUSH_VERSION,
-            "removals": vec![valid_push_removal_json(); len],
-        })
-        .to_string();
+        let add = gossip_array("tokens", vec![valid_push_entry_json(); len]);
+        let remove = gossip_array("removals", vec![valid_push_removal_json(); len]);
 
-        assert!(
-            parse_push_gossip(MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST, &group_id_hex, &add).is_ok(),
-            "add length {len} must be accepted"
-        );
-        assert!(
-            parse_push_gossip(
-                MARMOT_APP_EVENT_KIND_PUSH_TOKEN_REMOVAL,
-                &group_id_hex,
-                &remove,
-            )
-            .is_ok(),
-            "removal length {len} must be accepted"
-        );
+        parse_tokens(&group_id_hex, &add);
+        parse_removals(&group_id_hex, &remove);
     }
 }
 
@@ -789,16 +751,7 @@ fn oversized_arrays_do_zero_signature_verifications_and_yield_zero_records() {
 
     let single = serde_json::json!({"v": PUSH_VERSION, "tokens": [add_entry.clone()]}).to_string();
     reset_owner_signature_verification_count();
-    let verified = verify_push_gossip(
-        parse_push_gossip(
-            MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST,
-            &group_id_hex,
-            &single,
-        )
-        .unwrap(),
-        &group_id_hex,
-        std::slice::from_ref(&owner_id),
-    );
+    let verified = verified_tokens(&group_id_hex, &single, std::slice::from_ref(&owner_id));
     assert!(matches!(verified, PushGossipAction::Upsert(records) if records.len() == 1));
     assert_eq!(
         owner_signature_verification_count(),
@@ -809,19 +762,11 @@ fn oversized_arrays_do_zero_signature_verifications_and_yield_zero_records() {
     for (kind, content) in [
         (
             MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST,
-            serde_json::json!({
-                "v": PUSH_VERSION,
-                "tokens": vec![add_entry; 33],
-            })
-            .to_string(),
+            gossip_array("tokens", vec![add_entry; 33]),
         ),
         (
             MARMOT_APP_EVENT_KIND_PUSH_TOKEN_REMOVAL,
-            serde_json::json!({
-                "v": PUSH_VERSION,
-                "removals": vec![removal_entry; 33],
-            })
-            .to_string(),
+            gossip_array("removals", vec![removal_entry; 33]),
         ),
     ] {
         reset_owner_signature_verification_count();
@@ -848,126 +793,46 @@ fn malformed_push_gossip_entries_do_not_poison_valid_siblings() {
 
     let mut second_add = valid_push_entry_json();
     second_add["leaf_index"] = serde_json::json!(2);
-    let add = serde_json::json!({
-        "v": PUSH_VERSION,
-        "tokens": [valid_push_entry_json(), malformed.clone(), second_add],
-    })
-    .to_string();
-    match parse_push_gossip(MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST, &group_id_hex, &add)
-        .expect("the bounded array itself is structurally valid")
-    {
-        PushGossipAction::Upsert(records) => {
-            assert_eq!(
-                records
-                    .iter()
-                    .map(|record| record.leaf_index)
-                    .collect::<Vec<_>>(),
-                vec![1, 2]
-            );
-        }
-        other => panic!("expected upsert action, got {other:?}"),
-    }
+    let add = gossip_array(
+        "tokens",
+        [valid_push_entry_json(), malformed.clone(), second_add],
+    );
+    let records = parse_tokens(&group_id_hex, &add);
+    assert!(records.iter().map(|record| record.leaf_index).eq([1, 2]));
 
     let mut second_removal = valid_push_removal_json();
     second_removal["leaf_index"] = serde_json::json!(2);
-    let remove = serde_json::json!({
-        "v": PUSH_VERSION,
-        "removals": [valid_push_removal_json(), malformed, second_removal],
-    })
-    .to_string();
-    match parse_push_gossip(
-        MARMOT_APP_EVENT_KIND_PUSH_TOKEN_REMOVAL,
-        &group_id_hex,
-        &remove,
-    )
-    .expect("the bounded array itself is structurally valid")
-    {
-        PushGossipAction::Remove(removals) => {
-            assert_eq!(
-                removals
-                    .iter()
-                    .map(|removal| removal.leaf_index)
-                    .collect::<Vec<_>>(),
-                vec![1, 2]
-            );
-        }
-        other => panic!("expected removal action, got {other:?}"),
-    }
+    let remove = gossip_array(
+        "removals",
+        [valid_push_removal_json(), malformed, second_removal],
+    );
+    let removals = parse_removals(&group_id_hex, &remove);
+    assert!(removals.iter().map(|removal| removal.leaf_index).eq([1, 2]));
 }
 
 #[test]
 fn identical_push_gossip_entries_are_deduplicated_before_verification() {
     let group_id_hex = "ef".repeat(32);
-    let add = serde_json::json!({
-        "v": PUSH_VERSION,
-        "tokens": vec![valid_push_entry_json(); PUSH_MAX_GOSSIP_ENTRIES],
-    })
-    .to_string();
-    let remove = serde_json::json!({
-        "v": PUSH_VERSION,
-        "removals": vec![valid_push_removal_json(); PUSH_MAX_GOSSIP_ENTRIES],
-    })
-    .to_string();
+    let add = gossip_array(
+        "tokens",
+        vec![valid_push_entry_json(); PUSH_MAX_GOSSIP_ENTRIES],
+    );
+    let remove = gossip_array(
+        "removals",
+        vec![valid_push_removal_json(); PUSH_MAX_GOSSIP_ENTRIES],
+    );
 
-    match parse_push_gossip(MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST, &group_id_hex, &add)
-        .expect("32 entries are within the message bound")
-    {
-        PushGossipAction::Upsert(records) => assert_eq!(records.len(), 1),
-        other => panic!("expected upsert action, got {other:?}"),
-    }
-    match parse_push_gossip(
-        MARMOT_APP_EVENT_KIND_PUSH_TOKEN_REMOVAL,
-        &group_id_hex,
-        &remove,
-    )
-    .expect("32 removals are within the message bound")
-    {
-        PushGossipAction::Remove(removals) => assert_eq!(removals.len(), 1),
-        other => panic!("expected removal action, got {other:?}"),
-    }
+    assert_eq!(parse_tokens(&group_id_hex, &add).len(), 1);
+    assert_eq!(parse_removals(&group_id_hex, &remove).len(), 1);
 }
 
-#[test]
-fn normalized_relay_hint_duplicates_are_deduplicated_before_verification_and_apply() {
-    let owner = Keys::generate();
-    let owner_id = owner.public_key().to_hex();
-    let group_id = cgka_traits::GroupId::new(vec![0xEF; 16]);
-    let group_id_hex = hex::encode(group_id.as_slice());
-    let server = "cd".repeat(32);
-    let mut record = signed_token_record(&owner, &group_id_hex, 1, &server, 100);
-    record.relay_hint = None;
-    record.sign_owner(&owner).unwrap();
+fn verified_tokens(group: &str, payload: &str, members: &[String]) -> PushGossipAction {
+    let action = parse_push_gossip(MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST, group, payload).unwrap();
+    verify_push_gossip(action, group, members)
+}
 
-    let omitted_hint = serde_json::to_value(PushTokenGossipEntry::from_record(&record)).unwrap();
-    let mut blank_hint = omitted_hint.clone();
-    blank_hint["relay_hint"] = serde_json::json!(" \t");
-    let payload = serde_json::json!({
-        "v": PUSH_VERSION,
-        "tokens": [omitted_hint, blank_hint],
-    })
-    .to_string();
-
-    let dir = tempfile::tempdir().unwrap();
-    marmot_account::AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-    let message = ReceivedMessage {
-        authority: None,
-        message_id_hex: "11".repeat(32),
-        source_message_id_hex: "22".repeat(32),
-        sender: owner_id.clone(),
-        sender_display_name: None,
-        group_id,
-        source_epoch: 1,
-        retention: None,
-        plaintext: payload,
-        kind: MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST,
-        tags: vec![vec!["v".to_owned(), PUSH_VERSION.to_owned()]],
-        recorded_at: 1,
-        received_at: 1,
-    };
-
+fn ingest_tokens(app: &MarmotApp, owner: &Keys, group: &GroupId, payload: String) {
+    let message = push_gossip_message(owner, group, MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST, payload);
     reset_owner_signature_verification_count();
     app.ingest_push_gossip_message(
         "alice",
@@ -979,6 +844,26 @@ fn normalized_relay_hint_duplicates_are_deduplicated_before_verification_and_app
         ProtocolProfile::Current,
     )
     .unwrap();
+}
+
+#[test]
+fn normalized_relay_hint_duplicates_are_deduplicated_before_verification_and_apply() {
+    let owner = Keys::generate();
+    let group_id = cgka_traits::GroupId::new(vec![0xEF; 16]);
+    let group_id_hex = hex::encode(group_id.as_slice());
+    let server = "cd".repeat(32);
+    let mut record = signed_token_record(&owner, &group_id_hex, 1, &server, 100);
+    record.relay_hint = None;
+    record.sign_owner(&owner).unwrap();
+
+    let omitted_hint = serde_json::to_value(PushTokenGossipEntry::from_record(&record)).unwrap();
+    let mut blank_hint = omitted_hint.clone();
+    blank_hint["relay_hint"] = serde_json::json!(" \t");
+    let payload = gossip_array("tokens", [omitted_hint, blank_hint]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let app = push_gossip_test_app(&dir);
+    ingest_tokens(&app, &owner, &group_id, payload);
 
     assert_eq!(
         owner_signature_verification_count(),
@@ -999,23 +884,10 @@ fn surrounding_relay_hint_whitespace_is_deduplicated_before_verification() {
     let canonical = serde_json::to_value(PushTokenGossipEntry::from_record(&record)).unwrap();
     let mut padded = canonical.clone();
     padded["relay_hint"] = serde_json::json!(" \twss://relay.example\n");
-    let payload = serde_json::json!({
-        "v": PUSH_VERSION,
-        "tokens": [canonical, padded],
-    })
-    .to_string();
+    let payload = gossip_array("tokens", [canonical, padded]);
 
     reset_owner_signature_verification_count();
-    let action = verify_push_gossip(
-        parse_push_gossip(
-            MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST,
-            &group_id_hex,
-            &payload,
-        )
-        .unwrap(),
-        &group_id_hex,
-        std::slice::from_ref(&owner_id),
-    );
+    let action = verified_tokens(&group_id_hex, &payload, &[owner_id]);
 
     assert_eq!(
         owner_signature_verification_count(),
@@ -1088,7 +960,7 @@ fn stored_tombstones_relay_as_owner_verified_removals() {
     let server = "cd".repeat(32);
     let current = signed_removal_record(&owner, &group_id_hex, 1, &server, 100);
     let mut raw_legacy = signed_removal_record(&owner, &group_id_hex, 2, &server, 100);
-    sign_removal_record_raw_legacy(&mut raw_legacy, &group_id_hex, &owner);
+    raw_legacy.owner_sig = sign_raw(raw_legacy.owner_proof(&group_id_hex), &owner);
     let leaves = [1, 2, 3].map(|leaf_index| cgka_traits::engine::GroupMemberLeaf {
         member: cgka_traits::MemberId::new(owner.public_key().to_bytes().to_vec()),
         leaf_index,
@@ -1096,18 +968,17 @@ fn stored_tombstones_relay_as_owner_verified_removals() {
 
     let dir = tempfile::tempdir().unwrap();
     let app = push_gossip_test_app(&dir);
-    app.ingest_push_gossip_message(
-        "alice",
-        &push_gossip_message(
+    let ingest = |removals: &[&PushTokenRemovalRecord], profile| {
+        let message = push_gossip_message(
             &owner,
             &group_id,
             MARMOT_APP_EVENT_KIND_PUSH_TOKEN_REMOVAL,
-            removal_payload(&[&current, &raw_legacy]),
-        ),
-        &leaves,
-        ProtocolProfile::Legacy,
-    )
-    .unwrap();
+            removal_payload(removals),
+        );
+        app.ingest_push_gossip_message("alice", &message, &leaves, profile)
+            .unwrap();
+    };
+    ingest(&[&current, &raw_legacy], ProtocolProfile::Legacy);
     let earlier = signed_removal_record(&owner, &group_id_hex, 3, &server, 100);
     let mut local_only =
         crate::conversions::account_push_token_tombstone_from_removal(&group_id_hex, &earlier, 1)
@@ -1130,18 +1001,7 @@ fn stored_tombstones_relay_as_owner_verified_removals() {
     assert_eq!(stored[2].record_digest, local_only.record_digest);
 
     // A member relaying the same removal later makes it relayable here too.
-    app.ingest_push_gossip_message(
-        "alice",
-        &push_gossip_message(
-            &owner,
-            &group_id,
-            MARMOT_APP_EVENT_KIND_PUSH_TOKEN_REMOVAL,
-            removal_payload(&[&earlier]),
-        ),
-        &leaves,
-        ProtocolProfile::Current,
-    )
-    .unwrap();
+    ingest(&[&earlier], ProtocolProfile::Current);
     let stored = app
         .group_push_token_tombstones("alice", &group_id_hex)
         .unwrap();
@@ -1314,19 +1174,14 @@ fn push_gossip_lists_relay_stored_entries_unchanged() {
     else {
         panic!("a token list upserts");
     };
-    let signed = |record: &GroupPushTokenRecord| {
-        (
-            record.leaf_index,
-            record.relay_hint.clone(),
-            record.encrypted_token.clone(),
-            record.owner_ts,
-            record.owner_sig.clone(),
-        )
-    };
-    assert_eq!(
-        upserts.iter().map(signed).collect::<Vec<_>>(),
-        records.iter().map(signed).collect::<Vec<_>>()
-    );
+    assert_eq!(upserts.len(), records.len());
+    for (upsert, record) in upserts.iter().zip(&records) {
+        assert_eq!(upsert.leaf_index, record.leaf_index);
+        assert_eq!(upsert.relay_hint, record.relay_hint);
+        assert_eq!(upsert.encrypted_token, record.encrypted_token);
+        assert_eq!(upsert.owner_ts, record.owner_ts);
+        assert_eq!(upsert.owner_sig, record.owner_sig);
+    }
     assert_eq!(
         verified(
             MARMOT_APP_EVENT_KIND_PUSH_TOKEN_REMOVAL,
@@ -1389,6 +1244,20 @@ fn push_gossip_lists_split_worst_case_entries_by_size_and_count() {
             .collect::<Vec<_>>();
         let lists = push_gossip_lists(&tokens, &[], &sender, group_id_len).unwrap();
         assert_eq!(lists.oversized_entries, 0);
+        let published = |content| {
+            let intent = crate::messages::AppMessageIntent::PushTokenList {
+                version: PushGossipVersion::V1,
+                content,
+            };
+            list_published_len(intent, &sender, group_id_len)
+        };
+        let payload = |tokens| {
+            serde_json::to_string(&PushTokenGossipPayload {
+                v: PUSH_VERSION.to_owned(),
+                tokens,
+            })
+            .unwrap()
+        };
         let parsed = lists
             .token_lists
             .iter()
@@ -1398,27 +1267,14 @@ fn push_gossip_lists_split_worst_case_entries_by_size_and_count() {
                     .tokens
             })
             .collect::<Vec<_>>();
-        assert_eq!(
-            parsed
-                .iter()
-                .flatten()
-                .map(|entry| entry.server_pubkey_hex.clone())
-                .collect::<Vec<_>>(),
-            tokens
-                .iter()
-                .map(|stored| stored.record.server_pubkey_hex.clone())
-                .collect::<Vec<_>>(),
-            "every entry is sent once, in storage order"
-        );
+        let sent = parsed
+            .iter()
+            .flatten()
+            .map(|entry| &entry.server_pubkey_hex);
+        let held = tokens.iter().map(|stored| &stored.record.server_pubkey_hex);
+        assert!(sent.eq(held), "every entry is sent once, in storage order");
         for (index, content) in lists.token_lists.iter().enumerate() {
-            let len = list_published_len(
-                crate::messages::AppMessageIntent::PushTokenList {
-                    version: PushGossipVersion::V1,
-                    content: content.clone(),
-                },
-                &sender,
-                group_id_len,
-            );
+            let len = published(content.clone());
             assert!(
                 len <= lists::PUSH_GOSSIP_EVENT_MAX_BYTES,
                 "list {index} is {len} bytes"
@@ -1427,20 +1283,8 @@ fn push_gossip_lists_split_worst_case_entries_by_size_and_count() {
             if let Some(next) = parsed.get(index + 1).and_then(|next| next.first()) {
                 let mut grown = parsed[index].clone();
                 grown.push(next.clone());
-                let grown = serde_json::to_string(&PushTokenGossipPayload {
-                    v: PUSH_VERSION.to_owned(),
-                    tokens: grown,
-                })
-                .unwrap();
                 assert!(
-                    list_published_len(
-                        crate::messages::AppMessageIntent::PushTokenList {
-                            version: PushGossipVersion::V1,
-                            content: grown,
-                        },
-                        &sender,
-                        group_id_len
-                    ) > lists::PUSH_GOSSIP_EVENT_MAX_BYTES,
+                    published(payload(grown)) > lists::PUSH_GOSSIP_EVENT_MAX_BYTES,
                     "list {index} could not take the next entry"
                 );
             }
@@ -1450,19 +1294,7 @@ fn push_gossip_lists_split_worst_case_entries_by_size_and_count() {
         let alone = |hint_len| {
             let entry =
                 PushTokenGossipEntry::from_record(&widest_token(&group_id_hex, 0, hint_len).record);
-            let content = serde_json::to_string(&PushTokenGossipPayload {
-                v: PUSH_VERSION.to_owned(),
-                tokens: vec![entry],
-            })
-            .unwrap();
-            list_published_len(
-                crate::messages::AppMessageIntent::PushTokenList {
-                    version: PushGossipVersion::V1,
-                    content,
-                },
-                &sender,
-                group_id_len,
-            )
+            published(payload(vec![entry]))
         };
         let (mut low, mut high) = (0_usize, 65_536);
         while low < high {
@@ -1775,7 +1607,6 @@ fn inbound_announce_applies_its_tokens_and_ignores_have() {
 #[test]
 fn mixed_entry_permutations_apply_the_same_valid_winner() {
     let owner = Keys::generate();
-    let owner_id = owner.public_key().to_hex();
     let group_id = cgka_traits::GroupId::new(vec![0xEF; 16]);
     let group_id_hex = hex::encode(group_id.as_slice());
     let server = "cd".repeat(32);
@@ -1784,58 +1615,15 @@ fn mixed_entry_permutations_apply_the_same_valid_winner() {
     let older_entry = serde_json::to_value(PushTokenGossipEntry::from_record(&older)).unwrap();
     let newer_entry = serde_json::to_value(PushTokenGossipEntry::from_record(&newer)).unwrap();
     let malformed = serde_json::json!({"platform": "bogus"});
-    let payloads = [
-        serde_json::json!({
-            "v": PUSH_VERSION,
-            "tokens": [
-                older_entry.clone(),
-                malformed.clone(),
-                newer_entry.clone(),
-                older_entry.clone(),
-            ],
-        })
-        .to_string(),
-        serde_json::json!({
-            "v": PUSH_VERSION,
-            "tokens": [newer_entry, older_entry.clone(), malformed, older_entry],
-        })
-        .to_string(),
-    ];
-
     let mut winner_digests = Vec::new();
-    for payload in payloads {
+    for entries in [
+        [&older_entry, &malformed, &newer_entry, &older_entry],
+        [&newer_entry, &older_entry, &malformed, &older_entry],
+    ] {
+        let payload = gossip_array("tokens", entries);
         let dir = tempfile::tempdir().unwrap();
-        marmot_account::AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-        let message = ReceivedMessage {
-            authority: None,
-            message_id_hex: "11".repeat(32),
-            source_message_id_hex: "22".repeat(32),
-            sender: owner_id.clone(),
-            sender_display_name: None,
-            group_id: group_id.clone(),
-            source_epoch: 1,
-            retention: None,
-            plaintext: payload,
-            kind: MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST,
-            tags: vec![vec!["v".to_owned(), PUSH_VERSION.to_owned()]],
-            recorded_at: 1,
-            received_at: 1,
-        };
-
-        reset_owner_signature_verification_count();
-        app.ingest_push_gossip_message(
-            "alice",
-            &message,
-            &[cgka_traits::engine::GroupMemberLeaf {
-                member: cgka_traits::MemberId::new(owner.public_key().to_bytes().to_vec()),
-                leaf_index: 1,
-            }],
-            ProtocolProfile::Current,
-        )
-        .unwrap();
+        let app = push_gossip_test_app(&dir);
+        ingest_tokens(&app, &owner, &group_id, payload);
         assert_eq!(
             owner_signature_verification_count(),
             2,
@@ -1906,35 +1694,31 @@ fn timeline_target(kind: u64, plaintext: &str) -> TimelineMessageTarget {
 }
 
 fn received_reaction(emoji: &str, target_message_id: &str) -> ReceivedMessage {
-    ReceivedMessage {
-        authority: None,
-        message_id_hex: "ff".repeat(32),
-        source_message_id_hex: "ff".repeat(32),
-        sender: "bb".repeat(32),
-        sender_display_name: None,
-        group_id: cgka_traits::GroupId::new(vec![0xEE; 32]),
-        source_epoch: 1,
-        retention: None,
-        plaintext: emoji.to_owned(),
-        kind: MARMOT_APP_EVENT_KIND_REACTION,
-        tags: vec![vec![EVENT_REF_TAG.to_owned(), target_message_id.to_owned()]],
-        recorded_at: 0,
-        received_at: 0,
-    }
+    let tags = vec![vec![EVENT_REF_TAG.to_owned(), target_message_id.to_owned()]];
+    received_message("ff", MARMOT_APP_EVENT_KIND_REACTION, emoji, tags)
 }
 
 fn received_chat(plaintext: &str, tags: Vec<Vec<String>>) -> ReceivedMessage {
+    received_message("ee", MARMOT_APP_EVENT_KIND_CHAT, plaintext, tags)
+}
+
+fn received_message(
+    id: &str,
+    kind: u64,
+    plaintext: &str,
+    tags: Vec<Vec<String>>,
+) -> ReceivedMessage {
     ReceivedMessage {
         authority: None,
-        message_id_hex: "ee".repeat(32),
-        source_message_id_hex: "ee".repeat(32),
+        message_id_hex: id.repeat(32),
+        source_message_id_hex: id.repeat(32),
         sender: "bb".repeat(32),
         sender_display_name: None,
         group_id: cgka_traits::GroupId::new(vec![0xEE; 32]),
         source_epoch: 1,
         retention: None,
         plaintext: plaintext.to_owned(),
-        kind: cgka_traits::app_event::MARMOT_APP_EVENT_KIND_CHAT,
+        kind,
         tags,
         recorded_at: 0,
         received_at: 0,
@@ -2057,13 +1841,27 @@ fn mention_notification_suppresses_self_mentions() {
 }
 
 /// A muted live event emits only the receiver's typed chat mention; unmute restores ordinary traffic.
+fn alice_app(dir: &tempfile::TempDir) -> (MarmotApp, String) {
+    let home = marmot_account::AccountHome::open(dir.path());
+    let account = home.create_account("alice").unwrap();
+    (
+        MarmotApp::with_relay(dir.path(), "wss://relay.example"),
+        account.account_id_hex,
+    )
+}
+
+fn received_event(receiver: &str, message: ReceivedMessage) -> MarmotAppEvent {
+    MarmotAppEvent::MessageReceived(RuntimeMessageReceived {
+        account_id_hex: receiver.to_owned(),
+        account_label: "alice".to_owned(),
+        message,
+    })
+}
+
 #[test]
 fn muted_chat_live_event_resolver_emits_only_direct_mentions() {
     let dir = tempfile::tempdir().unwrap();
-    let home = marmot_account::AccountHome::open(dir.path());
-    let account = home.create_account("alice").unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-    let receiver = account.account_id_hex;
+    let (app, receiver) = alice_app(&dir);
     let other = nostr::prelude::Keys::generate().public_key().to_hex();
     let sender = "bb".repeat(32);
     let group = "ee".repeat(32);
@@ -2088,11 +1886,7 @@ fn muted_chat_live_event_resolver_emits_only_direct_mentions() {
     cases.push(("self mention", self_mention, false));
 
     for (name, message, expected) in cases {
-        let event = MarmotAppEvent::MessageReceived(RuntimeMessageReceived {
-            account_id_hex: receiver.clone(),
-            account_label: "alice".to_owned(),
-            message,
-        });
+        let event = received_event(&receiver, message);
         let update = notification_update_from_event_cached(&app, &mut resolver, &event).unwrap();
         assert_eq!(update.is_some(), expected, "{name}");
         if let Some(update) = update {
@@ -2101,11 +1895,7 @@ fn muted_chat_live_event_resolver_emits_only_direct_mentions() {
     }
 
     app.clear_chat_muted("alice", &group).unwrap();
-    let event = MarmotAppEvent::MessageReceived(RuntimeMessageReceived {
-        account_id_hex: receiver,
-        account_label: "alice".to_owned(),
-        message: received_chat("ordinary after unmute", vec![]),
-    });
+    let event = received_event(&receiver, received_chat("ordinary after unmute", vec![]));
     assert!(
         notification_update_from_event_cached(&app, &mut resolver, &event)
             .unwrap()
@@ -2120,10 +1910,7 @@ fn muted_chat_live_event_resolver_emits_only_direct_mentions() {
 #[test]
 fn thread_messages_notify_and_mention_like_chat() {
     let dir = tempfile::tempdir().unwrap();
-    let home = marmot_account::AccountHome::open(dir.path());
-    let account = home.create_account("alice").unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-    let receiver = account.account_id_hex;
+    let (app, receiver) = alice_app(&dir);
     let sender = "bb".repeat(32);
     let group = "ee".repeat(32);
     let mut resolver = NotificationResolver::default();
@@ -2185,11 +1972,7 @@ fn thread_messages_notify_and_mention_like_chat() {
             Some(false),
         ),
     ] {
-        let event = MarmotAppEvent::MessageReceived(RuntimeMessageReceived {
-            account_id_hex: receiver.clone(),
-            account_label: "alice".to_owned(),
-            message,
-        });
+        let event = received_event(&receiver, message);
         assert_eq!(
             notification_event_notifies(&event),
             expected.is_some(),
@@ -2214,16 +1997,14 @@ fn thread_messages_notify_and_mention_like_chat() {
 #[test]
 fn group_invite_notification_is_not_a_mention() {
     let dir = tempfile::tempdir().unwrap();
-    let home = marmot_account::AccountHome::open(dir.path());
-    let account = home.create_account("alice").unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
+    let (app, receiver) = alice_app(&dir);
     let group_id = cgka_traits::GroupId::new(vec![0xEE; 32]);
 
     let update = notification_update_from_group_join(
         &app,
         &mut NotificationResolver::default(),
         "alice",
-        &account.account_id_hex,
+        &receiver,
         &group_id,
     )
     .unwrap()
@@ -2248,11 +2029,7 @@ fn notification_dm_projection() {
     let group_id = message.group_id.clone();
     let group_id_hex = hex::encode(group_id.as_slice());
     let events = [
-        MarmotAppEvent::MessageReceived(RuntimeMessageReceived {
-            account_id_hex: local.clone(),
-            account_label: "alice".to_owned(),
-            message,
-        }),
+        received_event(local, message),
         MarmotAppEvent::GroupJoined {
             account_id_hex: local.clone(),
             account_label: "alice".to_owned(),
@@ -2343,31 +2120,21 @@ fn resolver_sender_display_name_fallback_is_per_message_not_cached() {
         },
     );
 
-    let mut first = received_chat("hi", vec![]);
-    first.sender = sender.clone();
-    first.sender_display_name = Some("Name From First".to_owned());
-    let user_first = notification_user_from_message(&app, &mut resolver, &first).unwrap();
-    assert_eq!(user_first.display_name.as_deref(), Some("Name From First"));
-
-    let mut second = received_chat("yo", vec![]);
-    second.sender = sender.clone();
-    second.sender_display_name = Some("Name From Second".to_owned());
-    let user_second = notification_user_from_message(&app, &mut resolver, &second).unwrap();
-    // Gets its OWN fallback, not the first message's.
-    assert_eq!(
-        user_second.display_name.as_deref(),
-        Some("Name From Second")
-    );
+    // Each message gets its OWN fallback, not the first message's.
+    for (text, name) in [("hi", "Name From First"), ("yo", "Name From Second")] {
+        let mut message = received_chat(text, vec![]);
+        message.sender = sender.clone();
+        message.sender_display_name = Some(name.to_owned());
+        let user = notification_user_from_message(&app, &mut resolver, &message).unwrap();
+        assert_eq!(user.display_name.as_deref(), Some(name));
+    }
     // The cached user is untouched (still no display name).
     assert_eq!(resolver.users[&sender].display_name, None);
 }
 
 #[test]
 fn reaction_message_carries_emoji_and_resolved_target_preview() {
-    let target = timeline_target(
-        cgka_traits::app_event::MARMOT_APP_EVENT_KIND_CHAT,
-        "the original message",
-    );
+    let target = timeline_target(MARMOT_APP_EVENT_KIND_CHAT, "the original message");
     let reaction = received_reaction("  👍  ", &"aa".repeat(32));
 
     let (emoji, preview) = reaction_notification_fields(&reaction, Some(&target));
@@ -2383,10 +2150,7 @@ fn reaction_to_deleted_target_yields_emoji_but_no_preview() {
     // is kept (deleted = true, plaintext cleared) so authorship still verifies
     // and the author is notified, but the preview is suppressed — the original
     // text must never reach a lock-screen notification.
-    let mut target = timeline_target(
-        cgka_traits::app_event::MARMOT_APP_EVENT_KIND_CHAT,
-        "the original message",
-    );
+    let mut target = timeline_target(MARMOT_APP_EVENT_KIND_CHAT, "the original message");
     target.deleted = true;
     let reaction = received_reaction("👍", &"aa".repeat(32));
 
@@ -2400,10 +2164,7 @@ fn reaction_to_deleted_target_yields_emoji_but_no_preview() {
 fn reaction_to_invalidated_target_yields_emoji_but_no_preview() {
     // The reacted-to message was convergence-invalidated (losing branch) but
     // kept as a tombstone. Notify with the emoji, never leak its preview.
-    let mut target = timeline_target(
-        cgka_traits::app_event::MARMOT_APP_EVENT_KIND_CHAT,
-        "the original message",
-    );
+    let mut target = timeline_target(MARMOT_APP_EVENT_KIND_CHAT, "the original message");
     target.invalidated = true;
     let reaction = received_reaction("❤️", &"aa".repeat(32));
 
@@ -2427,10 +2188,7 @@ fn reaction_with_unresolvable_target_yields_emoji_but_no_preview() {
 
 #[test]
 fn reaction_with_blank_content_yields_no_emoji() {
-    let target = timeline_target(
-        cgka_traits::app_event::MARMOT_APP_EVENT_KIND_CHAT,
-        "original",
-    );
+    let target = timeline_target(MARMOT_APP_EVENT_KIND_CHAT, "original");
     let reaction = received_reaction("   ", &"aa".repeat(32));
     let (emoji, preview) = reaction_notification_fields(&reaction, Some(&target));
     assert_eq!(emoji, None);
@@ -2442,10 +2200,7 @@ fn reaction_with_blank_content_yields_no_emoji() {
 fn normal_message_yields_no_reaction_fields() {
     let mut message = received_reaction("ignored", &"aa".repeat(32));
     message.kind = cgka_traits::app_event::MARMOT_APP_EVENT_KIND_CHAT;
-    let target = timeline_target(
-        cgka_traits::app_event::MARMOT_APP_EVENT_KIND_CHAT,
-        "original",
-    );
+    let target = timeline_target(MARMOT_APP_EVENT_KIND_CHAT, "original");
     let (emoji, preview) = reaction_notification_fields(&message, Some(&target));
     assert_eq!(emoji, None);
     assert_eq!(preview, None);
@@ -2624,6 +2379,56 @@ impl AgentNotifications {
         self.group_id_hex = group_id_hex.to_owned();
     }
 
+    fn item(
+        &mut self,
+        id: &str,
+        item_type: &str,
+        state: &str,
+        content: &str,
+        at: u64,
+    ) -> Option<NotificationUpdate> {
+        self.receive(
+            id,
+            MARMOT_APP_EVENT_KIND_AGENT_ITEM,
+            agent_item_tags(item_type, state, 1),
+            content,
+            at,
+        )
+    }
+
+    fn edit(
+        &mut self,
+        id: &str,
+        target: &str,
+        tags: Vec<Vec<String>>,
+        content: &str,
+        at: u64,
+    ) -> Option<NotificationUpdate> {
+        self.receive(
+            &id.repeat(32),
+            MARMOT_APP_EVENT_KIND_EDIT,
+            edit_of(target, tags),
+            content,
+            at,
+        )
+    }
+
+    fn approval_edit(
+        &mut self,
+        id: &str,
+        target: &str,
+        version: u64,
+        at: u64,
+    ) -> Option<NotificationUpdate> {
+        self.edit(
+            id,
+            target,
+            agent_item_tags("approval", "waiting", version),
+            "Allow?",
+            at,
+        )
+    }
+
     /// Store an event as ingress does, then hand its `MessageReceived` to
     /// notification resolution.
     fn receive(
@@ -2685,8 +2490,6 @@ fn edit_of(target: &str, tags: Vec<Vec<String>>) -> Vec<Vec<String>> {
 
 #[test]
 fn an_agent_item_alerts_only_while_a_person_is_needed_or_when_its_turn_failed() {
-    use cgka_traits::app_event::MARMOT_APP_EVENT_KIND_AGENT_ITEM;
-
     let mut chat = AgentNotifications::new();
     let mut index = 0u8;
     for item_type in ["approval", "question", "turn", "tool", "plan", "notice"] {
@@ -2700,13 +2503,7 @@ fn an_agent_item_alerts_only_while_a_person_is_needed_or_when_its_turn_failed() 
         ] {
             index += 1;
             let id = format!("{index:02x}").repeat(32);
-            let update = chat.receive(
-                &id,
-                MARMOT_APP_EVENT_KIND_AGENT_ITEM,
-                agent_item_tags(item_type, state, 1),
-                "Allow `ls`?",
-                10,
-            );
+            let update = chat.item(&id, item_type, state, "Allow `ls`?", 10);
             let alerts = matches!(
                 (item_type, state),
                 ("approval" | "question", "waiting") | ("turn", "failed")
@@ -2725,26 +2522,15 @@ fn an_agent_item_alerts_only_while_a_person_is_needed_or_when_its_turn_failed() 
 
 #[test]
 fn an_agent_item_edit_alerts_only_as_the_items_latest_version() {
-    use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_AGENT_ITEM, MARMOT_APP_EVENT_KIND_EDIT};
-
     let mut chat = AgentNotifications::new();
     let item = "a1".repeat(32);
-    assert!(
-        chat.receive(
-            &item,
-            MARMOT_APP_EVENT_KIND_AGENT_ITEM,
-            agent_item_tags("turn", "running", 1),
-            "Working",
-            10,
-        )
-        .is_none()
-    );
+    assert!(chat.item(&item, "turn", "running", "Working", 10).is_none());
     // The turn ends failed: that edit alerts, under the item's own key.
     let failed = chat
-        .receive(
-            &"a2".repeat(32),
-            MARMOT_APP_EVENT_KIND_EDIT,
-            edit_of(&item, agent_item_tags("turn", "failed", 3)),
+        .edit(
+            "a2",
+            &item,
+            agent_item_tags("turn", "failed", 3),
             "Failed",
             11,
         )
@@ -2760,12 +2546,12 @@ fn an_agent_item_edit_alerts_only_as_the_items_latest_version() {
     assert_eq!(failed.preview_text.as_deref(), Some("Failed"));
     // An older version that alerts too, arriving late, is not the item's state.
     assert!(
-        chat.receive(
-            &"a3".repeat(32),
-            MARMOT_APP_EVENT_KIND_EDIT,
-            edit_of(&item, agent_item_tags("turn", "failed", 2)),
+        chat.edit(
+            "a3",
+            &item,
+            agent_item_tags("turn", "failed", 2),
             "Failed earlier",
-            12,
+            12
         )
         .is_none()
     );
@@ -2773,12 +2559,12 @@ fn an_agent_item_edit_alerts_only_as_the_items_latest_version() {
     // does not alert again under the agent's item.
     let agent = std::mem::replace(&mut chat.agent, "cc".repeat(32));
     assert!(
-        chat.receive(
-            &"a4".repeat(32),
-            MARMOT_APP_EVENT_KIND_EDIT,
-            edit_of(&item, agent_item_tags("turn", "failed", 3)),
+        chat.edit(
+            "a4",
+            &item,
+            agent_item_tags("turn", "failed", 3),
             "Failed again",
-            13,
+            13
         )
         .is_none()
     );
@@ -2791,29 +2577,15 @@ fn an_agent_item_edit_alerts_only_as_the_items_latest_version() {
 /// the subscription shows it once.
 #[test]
 fn an_agent_item_whose_edit_came_first_alerts_from_the_edit() {
-    use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_AGENT_ITEM, MARMOT_APP_EVENT_KIND_EDIT};
-
     let mut chat = AgentNotifications::new();
     let item = "b1".repeat(32);
     let held = chat
-        .receive(
-            &"b2".repeat(32),
-            MARMOT_APP_EVENT_KIND_EDIT,
-            edit_of(&item, agent_item_tags("approval", "waiting", 2)),
-            "Allow?",
-            11,
-        )
+        .approval_edit("b2", &item, 2, 11)
         .expect("the held version is waiting for a person");
     assert_eq!(held.message_id_hex.as_deref(), Some(item.as_str()));
     assert_eq!(held.preview_text.as_deref(), Some("Allow?"));
     let update = chat
-        .receive(
-            &item,
-            MARMOT_APP_EVENT_KIND_AGENT_ITEM,
-            agent_item_tags("approval", "running", 1),
-            "Preparing",
-            10,
-        )
+        .item(&item, "approval", "running", "Preparing", 10)
         .expect("the item's latest version is waiting for a person");
     assert_eq!(update.preview_text.as_deref(), Some("Allow?"));
     assert_eq!(update.delivery_key, held.delivery_key);
@@ -2825,42 +2597,21 @@ fn an_agent_item_whose_edit_came_first_alerts_from_the_edit() {
 /// delivered: an item version's delivery names the row's author.
 #[test]
 fn an_edit_by_another_member_never_takes_the_agents_alert() {
-    use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_AGENT_ITEM, MARMOT_APP_EVENT_KIND_EDIT};
-
     let mut chat = AgentNotifications::new();
     let agent = chat.agent.clone();
     let item = "b1".repeat(32);
     chat.agent = "cc".repeat(32);
     let forged = chat
-        .receive(
-            &"b2".repeat(32),
-            MARMOT_APP_EVENT_KIND_EDIT,
-            edit_of(&item, agent_item_tags("approval", "waiting", 2)),
-            "Allow?",
-            5,
-        )
+        .approval_edit("b2", &item, 2, 5)
         .expect("the row is the other member's waiting approval");
     assert_eq!(forged.sender.account_id_hex, chat.agent);
     chat.agent = agent;
     assert!(
-        chat.receive(
-            &"b3".repeat(32),
-            MARMOT_APP_EVENT_KIND_EDIT,
-            edit_of(&item, agent_item_tags("approval", "waiting", 2)),
-            "Allow?",
-            11,
-        )
-        .is_none(),
+        chat.approval_edit("b3", &item, 2, 11).is_none(),
         "the agent's edit is no version of another member's row"
     );
     let genuine = chat
-        .receive(
-            &item,
-            MARMOT_APP_EVENT_KIND_AGENT_ITEM,
-            agent_item_tags("approval", "running", 1),
-            "Preparing",
-            10,
-        )
+        .item(&item, "approval", "running", "Preparing", 10)
         .expect("the agent's item is waiting for a person");
     assert_eq!(genuine.sender.account_id_hex, chat.agent);
     assert_ne!(genuine.delivery_key, forged.delivery_key);
@@ -2870,28 +2621,14 @@ fn an_edit_by_another_member_never_takes_the_agents_alert() {
 /// from an edit in one chat never replaces another chat's alert for that id.
 #[test]
 fn an_item_alert_in_one_chat_never_replaces_another_chats() {
-    use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_AGENT_ITEM, MARMOT_APP_EVENT_KIND_EDIT};
-
     let mut chat = AgentNotifications::new();
     let item = "b1".repeat(32);
     let first = chat
-        .receive(
-            &item,
-            MARMOT_APP_EVENT_KIND_AGENT_ITEM,
-            agent_item_tags("approval", "waiting", 1),
-            "Allow?",
-            10,
-        )
+        .item(&item, "approval", "waiting", "Allow?", 10)
         .expect("the agent's item is waiting for a person");
     chat.move_to_chat(&"dd".repeat(32));
     let other = chat
-        .receive(
-            &"b2".repeat(32),
-            MARMOT_APP_EVENT_KIND_EDIT,
-            edit_of(&item, agent_item_tags("approval", "waiting", 1)),
-            "Allow?",
-            11,
-        )
+        .approval_edit("b2", &item, 1, 11)
         .expect("the other chat's item is waiting for a person");
     assert_eq!(other.message_id_hex, first.message_id_hex);
     assert_ne!(other.notification_key, first.notification_key);
@@ -2900,10 +2637,7 @@ fn an_item_alert_in_one_chat_never_replaces_another_chats() {
 
 #[test]
 fn an_answer_a_control_or_a_remark_never_notifies_and_an_item_respects_mute() {
-    use cgka_traits::app_event::{
-        MARMOT_APP_EVENT_KIND_AGENT_ITEM, MARMOT_APP_EVENT_KIND_AGENT_REQUEST,
-        MARMOT_APP_EVENT_KIND_CHAT,
-    };
+    use cgka_traits::app_event::MARMOT_APP_EVENT_KIND_AGENT_REQUEST;
 
     let mut chat = AgentNotifications::new();
     let account = chat.account_id_hex.clone();
@@ -2949,14 +2683,8 @@ fn an_answer_a_control_or_a_remark_never_notifies_and_an_item_respects_mute() {
         .set_chat_muted(chat.account_label, &chat.group_id_hex, None)
         .unwrap();
     assert!(
-        chat.receive(
-            &"c4".repeat(32),
-            MARMOT_APP_EVENT_KIND_AGENT_ITEM,
-            agent_item_tags("approval", "waiting", 1),
-            "Allow?",
-            13,
-        )
-        .is_none(),
+        chat.item(&"c4".repeat(32), "approval", "waiting", "Allow?", 13)
+            .is_none(),
         "a muted chat stays quiet"
     );
 }
@@ -3043,47 +2771,36 @@ fn signed_removal_record(
     record
 }
 
-fn sign_token_record_with_event_kind(record: &mut GroupPushTokenRecord, keys: &Keys, kind: u16) {
-    let proof_event = record.owner_proof_event_with_kind(kind).unwrap();
-    let signed = nostr::prelude::SignEvent::sign_event(keys, proof_event.clone()).unwrap();
-    record.owner_sig = push_owner_sig_from_signed_event(&proof_event, signed).unwrap();
+fn sign_proof(proof: PushOwnerProof<'_>, keys: &Keys, kind: u16) -> String {
+    let event = proof.event(kind).unwrap();
+    let signed = nostr::prelude::SignEvent::sign_event(keys, event.clone()).unwrap();
+    push_owner_sig_from_signed_event(&event, signed).unwrap()
 }
 
-fn sign_removal_record_with_event_kind(
-    record: &mut PushTokenRemovalRecord,
-    group_id_hex: &str,
-    keys: &Keys,
-    kind: u16,
-) {
-    let proof_event = record
-        .owner_proof_event_with_kind(group_id_hex, kind)
-        .unwrap();
-    let signed = nostr::prelude::SignEvent::sign_event(keys, proof_event.clone()).unwrap();
-    record.owner_sig = push_owner_sig_from_signed_event(&proof_event, signed).unwrap();
-}
-
-fn sign_token_record_raw_legacy(record: &mut GroupPushTokenRecord, keys: &Keys) {
-    let message = record.signing_digest().unwrap();
+fn sign_raw(proof: PushOwnerProof<'_>, keys: &Keys) -> String {
+    let message = proof.signing_digest().unwrap();
     let keypair = Keypair::from_secret_key(&Secp256k1::new(), keys.secret_key());
-    record.owner_sig = hex::encode(
+    hex::encode(
         Secp256k1::new()
             .sign_schnorr_no_aux_rand(&message, &keypair)
             .to_byte_array(),
-    );
+    )
 }
 
-fn sign_removal_record_raw_legacy(
-    record: &mut PushTokenRemovalRecord,
-    group_id_hex: &str,
-    keys: &Keys,
-) {
-    let message = record.signing_digest(group_id_hex).unwrap();
-    let keypair = Keypair::from_secret_key(&Secp256k1::new(), keys.secret_key());
-    record.owner_sig = hex::encode(
-        Secp256k1::new()
-            .sign_schnorr_no_aux_rand(&message, &keypair)
-            .to_byte_array(),
-    );
+fn assert_profiles(group: &str, member: &str, action: PushGossipAction, counts: [usize; 2]) {
+    let members = [member.to_owned()];
+    for (profile, expected) in [ProtocolProfile::Current, ProtocolProfile::Legacy]
+        .into_iter()
+        .zip(counts)
+    {
+        let verified = verify_push_gossip_for_profile(action.clone(), group, &members, profile);
+        let count = match (&action, verified) {
+            (PushGossipAction::Upsert(_), PushGossipAction::Upsert(records)) => records.len(),
+            (PushGossipAction::Remove(_), PushGossipAction::Remove(records)) => records.len(),
+            _ => panic!("verification changed the action for {profile:?}"),
+        };
+        assert_eq!(count, expected, "{profile:?}");
+    }
 }
 
 #[test]
@@ -3094,67 +2811,30 @@ fn current_and_legacy_profiles_enforce_the_owner_proof_matrix() {
     let member = keys.public_key().to_hex();
 
     let current = signed_token_record(&keys, &group, 1, &server, 100);
-    for profile in [ProtocolProfile::Current, ProtocolProfile::Legacy] {
-        let verified = verify_push_gossip_for_profile(
-            PushGossipAction::Upsert(vec![current.clone()]),
+    let check = |record, counts| {
+        assert_profiles(
             &group,
-            std::slice::from_ref(&member),
-            profile,
-        );
-        assert!(
-            matches!(verified, PushGossipAction::Upsert(records) if records.len() == 1),
-            "kind-451 proof must be accepted for {profile:?}"
-        );
-    }
-
+            &member,
+            PushGossipAction::Upsert(vec![record]),
+            counts,
+        )
+    };
+    check(current.clone(), [1, 1]);
     let mut transitional = current.clone();
-    sign_token_record_with_event_kind(&mut transitional, &keys, LEGACY_PUSH_OWNER_PROOF_EVENT_KIND);
-    let current_result = verify_push_gossip_for_profile(
-        PushGossipAction::Upsert(vec![transitional.clone()]),
-        &group,
-        std::slice::from_ref(&member),
-        ProtocolProfile::Current,
+    transitional.owner_sig = sign_proof(
+        transitional.owner_proof(),
+        &keys,
+        LEGACY_PUSH_OWNER_PROOF_EVENT_KIND,
     );
-    assert!(matches!(current_result, PushGossipAction::Upsert(records) if records.is_empty()));
-    let legacy_result = verify_push_gossip_for_profile(
-        PushGossipAction::Upsert(vec![transitional]),
-        &group,
-        std::slice::from_ref(&member),
-        ProtocolProfile::Legacy,
-    );
-    assert!(matches!(legacy_result, PushGossipAction::Upsert(records) if records.len() == 1));
+    check(transitional, [0, 1]);
 
     let mut wrong_registry_kind = current.clone();
-    sign_token_record_with_event_kind(&mut wrong_registry_kind, &keys, 452);
-    for profile in [ProtocolProfile::Current, ProtocolProfile::Legacy] {
-        let result = verify_push_gossip_for_profile(
-            PushGossipAction::Upsert(vec![wrong_registry_kind.clone()]),
-            &group,
-            std::slice::from_ref(&member),
-            profile,
-        );
-        assert!(
-            matches!(result, PushGossipAction::Upsert(records) if records.is_empty()),
-            "kind-452 proof must be rejected for {profile:?}"
-        );
-    }
+    wrong_registry_kind.owner_sig = sign_proof(wrong_registry_kind.owner_proof(), &keys, 452);
+    check(wrong_registry_kind, [0, 0]);
 
     let mut raw = current;
-    sign_token_record_raw_legacy(&mut raw, &keys);
-    let current_result = verify_push_gossip_for_profile(
-        PushGossipAction::Upsert(vec![raw.clone()]),
-        &group,
-        std::slice::from_ref(&member),
-        ProtocolProfile::Current,
-    );
-    assert!(matches!(current_result, PushGossipAction::Upsert(records) if records.is_empty()));
-    let legacy_result = verify_push_gossip_for_profile(
-        PushGossipAction::Upsert(vec![raw]),
-        &group,
-        std::slice::from_ref(&member),
-        ProtocolProfile::Legacy,
-    );
-    assert!(matches!(legacy_result, PushGossipAction::Upsert(records) if records.len() == 1));
+    raw.owner_sig = sign_raw(raw.owner_proof(), &keys);
+    check(raw, [0, 1]);
 }
 
 #[test]
@@ -3165,44 +2845,25 @@ fn removal_owner_proofs_follow_the_same_profile_matrix() {
     let member = keys.public_key().to_hex();
     let current = signed_removal_record(&keys, &group, 1, &server, 100);
 
+    let check = |record| {
+        assert_profiles(
+            &group,
+            &member,
+            PushGossipAction::Remove(vec![record]),
+            [0, 1],
+        )
+    };
     let mut transitional = current.clone();
-    sign_removal_record_with_event_kind(
-        &mut transitional,
-        &group,
+    transitional.owner_sig = sign_proof(
+        transitional.owner_proof(&group),
         &keys,
         LEGACY_PUSH_OWNER_PROOF_EVENT_KIND,
     );
-    let current_result = verify_push_gossip_for_profile(
-        PushGossipAction::Remove(vec![transitional.clone()]),
-        &group,
-        std::slice::from_ref(&member),
-        ProtocolProfile::Current,
-    );
-    assert!(matches!(current_result, PushGossipAction::Remove(records) if records.is_empty()));
-    let legacy_result = verify_push_gossip_for_profile(
-        PushGossipAction::Remove(vec![transitional]),
-        &group,
-        std::slice::from_ref(&member),
-        ProtocolProfile::Legacy,
-    );
-    assert!(matches!(legacy_result, PushGossipAction::Remove(records) if records.len() == 1));
+    check(transitional);
 
     let mut raw = current;
-    sign_removal_record_raw_legacy(&mut raw, &group, &keys);
-    let current_result = verify_push_gossip_for_profile(
-        PushGossipAction::Remove(vec![raw.clone()]),
-        &group,
-        std::slice::from_ref(&member),
-        ProtocolProfile::Current,
-    );
-    assert!(matches!(current_result, PushGossipAction::Remove(records) if records.is_empty()));
-    let legacy_result = verify_push_gossip_for_profile(
-        PushGossipAction::Remove(vec![raw]),
-        &group,
-        std::slice::from_ref(&member),
-        ProtocolProfile::Legacy,
-    );
-    assert!(matches!(legacy_result, PushGossipAction::Remove(records) if records.len() == 1));
+    raw.owner_sig = sign_raw(raw.owner_proof(&group), &keys);
+    check(raw);
 }
 
 #[test]
@@ -3225,7 +2886,10 @@ fn removal_kind_451_vector_matches_the_adopted_spec() {
                 .to_owned(),
     };
 
-    let event = record.owner_proof_event(&group_id_hex).unwrap();
+    let event = record
+        .owner_proof(&group_id_hex)
+        .event(PUSH_OWNER_PROOF_EVENT_KIND)
+        .unwrap();
     assert_eq!(event.kind, Kind::Custom(PUSH_OWNER_PROOF_EVENT_KIND));
     assert_eq!(
         event.id.expect("owner-proof event id is computed").to_hex(),
@@ -3266,6 +2930,11 @@ fn future_or_negative_owner_timestamps_are_rejected_before_signature_work() {
     assert_eq!(owner_signature_verification_count(), 0);
 }
 
+fn assert_dropped(record: GroupPushTokenRecord, group: &str, members: &[String]) {
+    let action = verify_push_gossip(PushGossipAction::Upsert(vec![record]), group, members);
+    assert_eq!(action, PushGossipAction::Upsert(vec![]));
+}
+
 #[test]
 fn verify_keeps_owner_signed_self_update() {
     let keys = Keys::generate();
@@ -3288,12 +2957,11 @@ fn verify_drops_forged_record_for_other_member() {
     let group = "ee".repeat(32);
     let mut record = signed_token_record(&attacker, &group, 1, &"dd".repeat(32), 100);
     record.member_id_hex = victim.public_key().to_hex();
-    let action = verify_push_gossip(
-        PushGossipAction::Upsert(vec![record]),
+    assert_dropped(
+        record,
         &group,
         &[victim.public_key().to_hex(), attacker.public_key().to_hex()],
     );
-    assert_eq!(action, PushGossipAction::Upsert(vec![]));
 }
 
 #[test]
@@ -3301,12 +2969,7 @@ fn verify_drops_validly_signed_record_for_non_member() {
     let keys = Keys::generate();
     let group = "ee".repeat(32);
     let record = signed_token_record(&keys, &group, 1, &"dd".repeat(32), 100);
-    let action = verify_push_gossip(
-        PushGossipAction::Upsert(vec![record]),
-        &group,
-        &["bb".repeat(32)],
-    );
-    assert_eq!(action, PushGossipAction::Upsert(vec![]));
+    assert_dropped(record, &group, &["bb".repeat(32)]);
 }
 
 #[test]
@@ -3318,12 +2981,7 @@ fn verify_drops_record_signed_for_a_different_group() {
     let group_y = "22".repeat(32);
     let mut record = signed_token_record(&keys, &group_x, 1, &"dd".repeat(32), 100);
     record.group_id_hex = group_y.clone();
-    let action = verify_push_gossip(
-        PushGossipAction::Upsert(vec![record]),
-        &group_y,
-        &[keys.public_key().to_hex()],
-    );
-    assert_eq!(action, PushGossipAction::Upsert(vec![]));
+    assert_dropped(record, &group_y, &[keys.public_key().to_hex()]);
 }
 
 #[test]
@@ -3334,12 +2992,7 @@ fn verify_drops_record_with_repointed_server() {
     let group = "ee".repeat(32);
     let mut record = signed_token_record(&keys, &group, 1, &"dd".repeat(32), 100);
     record.server_pubkey_hex = "cc".repeat(32);
-    let action = verify_push_gossip(
-        PushGossipAction::Upsert(vec![record]),
-        &group,
-        &[keys.public_key().to_hex()],
-    );
-    assert_eq!(action, PushGossipAction::Upsert(vec![]));
+    assert_dropped(record, &group, &[keys.public_key().to_hex()]);
 }
 
 #[test]
@@ -3438,11 +3091,7 @@ fn seed_group_state_resolver(
         app.set_chat_muted(account_label, group_id_hex, None)
             .unwrap();
     }
-    let mut users = vec![account.account_id_hex.as_str()];
-    if let Some(actor_id_hex) = actor_id_hex {
-        users.push(actor_id_hex);
-    }
-    for account_id in users {
+    for account_id in std::iter::once(account.account_id_hex.as_str()).chain(actor_id_hex) {
         resolver.users.insert(
             account_id.to_owned(),
             NotificationUser {
@@ -3460,96 +3109,65 @@ fn group_state_classifier_notifies_only_local_self_affecting_changes() {
     let actor = "bb".repeat(32);
     let other = "cc".repeat(32);
 
-    assert!(matches!(
-        classify_local_group_state_notification(
-            &local,
-            Some(&actor),
-            cgka_traits::app_event::GROUP_SYSTEM_TYPE_MEMBER_REMOVED,
-            Some(&local),
-        ),
-        Some(NotificationTrigger::RemovedFromGroup)
-    ));
-    assert!(matches!(
-        classify_local_group_state_notification(
-            &local,
-            Some(&actor),
-            cgka_traits::app_event::GROUP_SYSTEM_TYPE_ADMIN_ADDED,
-            Some(&local),
-        ),
-        Some(NotificationTrigger::MadeAdmin)
-    ));
-    assert!(matches!(
-        classify_local_group_state_notification(
-            &local,
-            Some(&actor),
-            cgka_traits::app_event::GROUP_SYSTEM_TYPE_ADMIN_REMOVED,
-            Some(&local),
-        ),
-        Some(NotificationTrigger::RemovedAsAdmin)
-    ));
+    use NotificationTrigger::{MadeAdmin, RemovedAsAdmin, RemovedFromGroup};
+    use cgka_traits::app_event::{GROUP_SYSTEM_TYPE_GROUP_RENAMED, GROUP_SYSTEM_TYPE_MEMBER_LEFT};
 
+    let classify = |actor, kind, subject| {
+        classify_local_group_state_notification(&local, actor, kind, subject)
+    };
+    let me = Some(local.as_str());
+    let by_actor = Some(actor.as_str());
+    for (kind, trigger) in [
+        (GROUP_SYSTEM_TYPE_MEMBER_REMOVED, RemovedFromGroup),
+        (GROUP_SYSTEM_TYPE_ADMIN_ADDED, MadeAdmin),
+        (GROUP_SYSTEM_TYPE_ADMIN_REMOVED, RemovedAsAdmin),
+    ] {
+        assert_eq!(classify(by_actor, kind, me), Some(trigger), "{kind}");
+    }
     assert_eq!(
-        classify_local_group_state_notification(
-            &local,
-            Some(&actor),
-            cgka_traits::app_event::GROUP_SYSTEM_TYPE_MEMBER_LEFT,
-            Some(&local),
-        ),
+        classify(by_actor, GROUP_SYSTEM_TYPE_MEMBER_LEFT, me),
         None,
         "voluntary leave must not notify"
     );
     assert_eq!(
-        classify_local_group_state_notification(
-            &local,
-            Some(&local),
-            cgka_traits::app_event::GROUP_SYSTEM_TYPE_ADMIN_REMOVED,
-            Some(&local),
-        ),
+        classify(me, GROUP_SYSTEM_TYPE_ADMIN_REMOVED, me),
         None,
         "self-demotion must not notify"
     );
     assert_eq!(
-        classify_local_group_state_notification(
-            &local,
-            Some(&actor),
-            cgka_traits::app_event::GROUP_SYSTEM_TYPE_MEMBER_REMOVED,
-            Some(&other),
+        classify(
+            by_actor,
+            GROUP_SYSTEM_TYPE_MEMBER_REMOVED,
+            Some(other.as_str())
         ),
         None,
         "unrelated subjects must not notify"
     );
-    assert!(matches!(
-        classify_local_group_state_notification(
-            &local,
-            None,
-            cgka_traits::app_event::GROUP_SYSTEM_TYPE_ADMIN_REMOVED,
-            Some(&local),
-        ),
-        Some(NotificationTrigger::RemovedAsAdmin),
-    ));
     assert_eq!(
-        classify_local_group_state_notification(
-            &local,
-            Some(&actor),
-            cgka_traits::app_event::GROUP_SYSTEM_TYPE_GROUP_RENAMED,
-            None,
-        ),
+        classify(None, GROUP_SYSTEM_TYPE_ADMIN_REMOVED, me),
+        Some(RemovedAsAdmin)
+    );
+    assert_eq!(
+        classify(by_actor, GROUP_SYSTEM_TYPE_GROUP_RENAMED, None),
         None
     );
+}
+
+fn group_state_app(dir: &tempfile::TempDir) -> (MarmotApp, String, String, GroupId) {
+    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
+    let local = app
+        .account_home()
+        .create_account("alice")
+        .unwrap()
+        .account_id_hex;
+    (app, local, "bb".repeat(32), GroupId::new(vec![0xEE; 16]))
 }
 
 #[test]
 fn group_state_live_classification_respects_settings_and_mute() {
     let dir = tempfile::tempdir().unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
+    let (app, local, actor, group_id) = group_state_app(&dir);
     let account_label = "alice";
-    let local = app
-        .account_home()
-        .create_account(account_label)
-        .unwrap()
-        .account_id_hex;
-    let actor = "bb".repeat(32);
-    let group_id = cgka_traits::GroupId::new(vec![0xEE; 16]);
     let group_id_hex = hex::encode(group_id.as_slice());
     let event = MarmotAppEvent::GroupEvent(crate::RuntimeGroupEvent {
         account_id_hex: local.clone(),
@@ -3606,15 +3224,8 @@ fn group_state_live_classification_respects_settings_and_mute() {
 #[test]
 fn group_state_live_and_recovery_share_a_deterministic_key() {
     let dir = tempfile::tempdir().unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
+    let (app, local, actor, group_id) = group_state_app(&dir);
     let account_label = "alice";
-    let local = app
-        .account_home()
-        .create_account(account_label)
-        .unwrap()
-        .account_id_hex;
-    let actor = "bb".repeat(32);
-    let group_id = cgka_traits::GroupId::new(vec![0xEE; 16]);
     let group_id_hex = hex::encode(group_id.as_slice());
     let change = cgka_traits::engine::GroupStateChange::AdminAdded {
         member: member_id_from_hex(&local),
@@ -3708,36 +3319,21 @@ fn group_state_wake_targets_only_matching_non_self_effects() {
     let bob = "bb".repeat(32);
     let carol = "cc".repeat(32);
     let group_id = cgka_traits::GroupId::new(vec![0xEE; 16]);
-    let events = vec![
-        group_state_event(
-            group_id.clone(),
-            Some(&local),
-            cgka_traits::engine::GroupStateChange::MemberRemoved {
-                member: member_id_from_hex(&bob),
-            },
-        ),
-        group_state_event(
-            group_id.clone(),
-            Some(&local),
-            cgka_traits::engine::GroupStateChange::MemberLeft {
-                member: member_id_from_hex(&local),
-            },
-        ),
-        group_state_event(
-            group_id.clone(),
-            Some(&local),
-            cgka_traits::engine::GroupStateChange::AdminRemoved {
-                member: member_id_from_hex(&local),
-            },
-        ),
-        group_state_event(
-            group_id,
-            Some(&local),
-            cgka_traits::engine::GroupStateChange::AdminAdded {
-                member: member_id_from_hex(&carol),
-            },
-        ),
-    ];
+    let events = [
+        GroupStateChange::MemberRemoved {
+            member: member_id_from_hex(&bob),
+        },
+        GroupStateChange::MemberLeft {
+            member: member_id_from_hex(&local),
+        },
+        GroupStateChange::AdminRemoved {
+            member: member_id_from_hex(&local),
+        },
+        GroupStateChange::AdminAdded {
+            member: member_id_from_hex(&carol),
+        },
+    ]
+    .map(|change| group_state_event(group_id.clone(), Some(&local), change));
     let targets = wake_member_ids_from_group_events(&local, &events);
     assert!(targets.contains(&bob));
     assert!(targets.contains(&carol));
@@ -3748,35 +3344,20 @@ fn group_state_wake_targets_only_matching_non_self_effects() {
 fn group_state_wake_uses_only_snapshotted_target_tokens() {
     let bob = "bb".repeat(32);
     let carol = "cc".repeat(32);
-    let group_id_hex = "ee".repeat(16);
-    let tokens = vec![
-        GroupPushTokenRecord {
-            group_id_hex: group_id_hex.clone(),
-            member_id_hex: bob.clone(),
-            leaf_index: 1,
-            platform: PushPlatform::Fcm,
-            token_fingerprint: "fp-bob".to_owned(),
-            server_pubkey_hex: "aa".repeat(32),
-            relay_hint: Some("wss://hint.example".to_owned()),
-            encrypted_token: vec![1; PUSH_ENCRYPTED_TOKEN_LEN],
-            owner_ts: 0,
-            owner_sig: String::new(),
-            updated_at_ms: 0,
-        },
-        GroupPushTokenRecord {
-            group_id_hex,
-            member_id_hex: carol,
-            leaf_index: 2,
-            platform: PushPlatform::Fcm,
-            token_fingerprint: "fp-carol".to_owned(),
-            server_pubkey_hex: "aa".repeat(32),
-            relay_hint: Some("wss://hint.example".to_owned()),
-            encrypted_token: vec![2; PUSH_ENCRYPTED_TOKEN_LEN],
-            owner_ts: 0,
-            owner_sig: String::new(),
-            updated_at_ms: 0,
-        },
-    ];
+    let token = |member_id_hex, leaf_index, fingerprint: &str| GroupPushTokenRecord {
+        group_id_hex: "ee".repeat(16),
+        member_id_hex,
+        leaf_index,
+        platform: PushPlatform::Fcm,
+        token_fingerprint: fingerprint.to_owned(),
+        server_pubkey_hex: "aa".repeat(32),
+        relay_hint: Some("wss://hint.example".to_owned()),
+        encrypted_token: vec![leaf_index as u8; PUSH_ENCRYPTED_TOKEN_LEN],
+        owner_ts: 0,
+        owner_sig: String::new(),
+        updated_at_ms: 0,
+    };
+    let tokens = vec![token(bob.clone(), 1, "fp-bob"), token(carol, 2, "fp-carol")];
     let filtered = tokens_for_member_ids(tokens, [bob.as_str()]);
     assert_eq!(filtered.len(), 1);
     assert_eq!(filtered[0].member_id_hex, bob);
@@ -3785,11 +3366,8 @@ fn group_state_wake_uses_only_snapshotted_target_tokens() {
 #[test]
 fn recover_notification_updates_rebuilds_fresh_kind_1210_rows() {
     let dir = tempfile::tempdir().unwrap();
-    let home = marmot_account::AccountHome::open(dir.path());
-    let account = home.create_account("alice").unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
+    let (app, local) = alice_app(&dir);
     app.notification_settings("alice").unwrap();
-    let local = account.account_id_hex.clone();
     let actor = "bb".repeat(32);
     let group_id = cgka_traits::GroupId::new(vec![0xEE; 16]);
     let change = cgka_traits::engine::GroupStateChange::MemberRemoved {
@@ -3890,11 +3468,7 @@ fn system_reaction_preview_decodes_only_supported_nonempty_text() {
 #[test]
 fn system_reaction_notifications_use_stored_actor_and_respect_origin_withdrawal() {
     let dir = tempfile::tempdir().unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-    let account = app.account_home().create_account("alice").unwrap();
-    let local = account.account_id_hex;
-    let peer = "bb".repeat(32);
-    let group = cgka_traits::GroupId::new(vec![0xEE; 16]);
+    let (app, local, peer, group) = group_state_app(&dir);
     let group_hex = hex::encode(group.as_slice());
     let mut resolver = NotificationResolver::default();
     seed_group_state_resolver(&app, &mut resolver, "alice", &group_hex, Some(&peer), false);
@@ -3966,22 +3540,12 @@ fn system_reaction_notifications_use_stored_actor_and_respect_origin_withdrawal(
 
 #[test]
 fn a_reaction_to_an_agent_item_previews_it_only_while_it_is_readable() {
-    use cgka_traits::app_event::{
-        MARMOT_APP_EVENT_KIND_AGENT_ITEM, MARMOT_APP_EVENT_KIND_REACTION,
-    };
-
     let mut chat = AgentNotifications::new();
     // Items this account's own agent sent, in the new shape and the old one.
     let reactor = std::mem::replace(&mut chat.agent, chat.account_id_hex.clone());
     let readable = "d1".repeat(32);
     let old = "d2".repeat(32);
-    chat.receive(
-        &readable,
-        MARMOT_APP_EVENT_KIND_AGENT_ITEM,
-        agent_item_tags("tool", "done", 1),
-        "Ran `ls`",
-        10,
-    );
+    chat.item(&readable, "tool", "done", "Ran `ls`", 10);
     chat.receive(
         &old,
         MARMOT_APP_EVENT_KIND_AGENT_ITEM,
@@ -4010,24 +3574,16 @@ fn a_reaction_to_an_agent_item_previews_it_only_while_it_is_readable() {
 
 #[test]
 fn lag_recovery_announces_an_agent_item_at_the_version_live_delivery_does() {
-    use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_AGENT_ITEM, MARMOT_APP_EVENT_KIND_EDIT};
-
     let mut chat = AgentNotifications::new();
     let item = "e1".repeat(32);
     let first = chat
-        .receive(
-            &item,
-            MARMOT_APP_EVENT_KIND_AGENT_ITEM,
-            agent_item_tags("question", "waiting", 1),
-            "Which branch?",
-            10,
-        )
+        .item(&item, "question", "waiting", "Which branch?", 10)
         .expect("a waiting question alerts");
     let second = chat
-        .receive(
-            &"e2".repeat(32),
-            MARMOT_APP_EVENT_KIND_EDIT,
-            edit_of(&item, agent_item_tags("question", "waiting", 2)),
+        .edit(
+            "e2",
+            &item,
+            agent_item_tags("question", "waiting", 2),
             "Which branch, main or dev?",
             11,
         )
@@ -4092,14 +3648,18 @@ const PUSH_V2_VECTOR_ZERO_KEM_PK_HEX: &str = concat!(
     "5757ecb5c26d56d2bf1df7efdda55999541708b6b1677a9cb0028566e7ba376d",
 );
 
-fn derive_test_xwing_keypair(seed_byte: u8) -> (Vec<u8>, Vec<u8>) {
-    let hpke = Hpke::<HpkeRustCrypto>::try_new(
+fn test_hpke() -> Hpke<HpkeRustCrypto> {
+    Hpke::<HpkeRustCrypto>::try_new(
         Mode::Base,
         KemAlgorithm::XWingDraft06,
         KdfAlgorithm::HkdfSha384,
         AeadAlgorithm::ChaCha20Poly1305,
     )
-    .unwrap();
+    .unwrap()
+}
+
+fn derive_test_xwing_keypair(seed_byte: u8) -> (Vec<u8>, Vec<u8>) {
+    let hpke = test_hpke();
     let ikm = [seed_byte; 32];
     let (sk, pk) = hpke.derive_key_pair(&ikm).unwrap().into_keys();
     (sk.as_slice().to_vec(), pk.as_slice().to_vec())
@@ -4205,14 +3765,12 @@ fn push_v2_encrypted_token_round_trip_and_fail_closed_matrix() {
 
     let other_server = "11".repeat(32);
     assert!(decrypt_push_token_v2(&valid_blob, &other_server, &sk, &pk).is_err());
-    assert!(matches!(
-        decrypt_push_token_v2(&valid_blob, &server_pk_hex, &[], &pk),
-        Err(AppError::InvalidPushServer(_))
-    ));
-    assert!(matches!(
-        decrypt_push_token_v2(&valid_blob, &server_pk_hex, &[0_u8; 5], &pk),
-        Err(AppError::InvalidPushServer(_))
-    ));
+    for bad_key in [&[][..], &[0_u8; 5][..]] {
+        assert!(matches!(
+            decrypt_push_token_v2(&valid_blob, &server_pk_hex, bad_key, &pk),
+            Err(AppError::InvalidPushServer(_))
+        ));
+    }
 
     let mut tampered_enc = valid_blob.clone();
     tampered_enc[15] ^= 0x01;
@@ -4232,13 +3790,7 @@ fn push_v2_encrypted_token_round_trip_and_fail_closed_matrix() {
         let mut bad_pt = [0_u8; PUSH_TOKEN_PLAINTEXT_LEN];
         bad_pt[0] = bad_platform;
         bad_pt[1..3].copy_from_slice(&bad_len.to_be_bytes());
-        let mut hpke = Hpke::<HpkeRustCrypto>::try_new(
-            Mode::Base,
-            KemAlgorithm::XWingDraft06,
-            KdfAlgorithm::HkdfSha384,
-            AeadAlgorithm::ChaCha20Poly1305,
-        )
-        .unwrap();
+        let mut hpke = test_hpke();
         let (enc, ct) = hpke
             .seal(
                 &HpkeRsPublicKey::new(pk.clone()),
@@ -4290,6 +3842,23 @@ fn valid_push_v2_removal_json() -> serde_json::Value {
     v
 }
 
+fn v2_tokens(group: &str, kind: u64, content: &str) -> Vec<GroupPushTokenRecordV2> {
+    let PushGossipActionV2::Upsert(records) = parse_push_gossip_v2(kind, group, content).unwrap()
+    else {
+        panic!("expected Upsert from kind {kind}");
+    };
+    records
+}
+
+fn v2_removals(group: &str, content: &str) -> Vec<PushTokenRemovalRecordV2> {
+    let PushGossipActionV2::Remove(records) =
+        parse_push_gossip_v2(MARMOT_APP_EVENT_KIND_PUSH_TOKEN_REMOVAL, group, content).unwrap()
+    else {
+        panic!("expected Remove");
+    };
+    records
+}
+
 #[test]
 fn push_v2_gossip_kinds_447_448_449_strict_validation_and_non_secp256k1_member_id() {
     // Confirm the member_id fixture is rejected by secp256k1 x-only parsing yet accepted by push v2.
@@ -4303,14 +3872,11 @@ fn push_v2_gossip_kinds_447_448_449_strict_validation_and_non_secp256k1_member_i
         "extra_root": "ignored",
     })
     .to_string();
-    let PushGossipActionV2::Upsert(records) = parse_push_gossip_v2(
-        MARMOT_APP_EVENT_KIND_PUSH_TOKEN_UPDATE,
+    let records = v2_tokens(
         group_id_hex,
+        MARMOT_APP_EVENT_KIND_PUSH_TOKEN_UPDATE,
         &add_json,
-    )
-    .unwrap() else {
-        panic!("expected Upsert");
-    };
+    );
     assert_eq!(records.len(), 1);
     let rec = &records[0];
     assert_eq!(rec.member_id_hex, "ff".repeat(32));
@@ -4325,14 +3891,11 @@ fn push_v2_gossip_kinds_447_448_449_strict_validation_and_non_secp256k1_member_i
         tokens: vec![rec.to_entry()],
     })
     .unwrap();
-    let PushGossipActionV2::Upsert(list_records) = parse_push_gossip_v2(
-        MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST,
+    let list_records = v2_tokens(
         group_id_hex,
+        MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST,
         &list_json,
-    )
-    .unwrap() else {
-        panic!("expected Upsert from kind 448");
-    };
+    );
     assert_eq!(list_records, records);
 
     // Kind 449 removal round-trip.
@@ -4341,67 +3904,32 @@ fn push_v2_gossip_kinds_447_448_449_strict_validation_and_non_secp256k1_member_i
         "removals": [valid_push_v2_removal_json()],
     })
     .to_string();
-    let PushGossipActionV2::Remove(removals) = parse_push_gossip_v2(
-        MARMOT_APP_EVENT_KIND_PUSH_TOKEN_REMOVAL,
-        group_id_hex,
-        &rem_json,
-    )
-    .unwrap() else {
-        panic!("expected Remove");
-    };
+    let removals = v2_removals(group_id_hex, &rem_json);
     assert_eq!(removals.len(), 1);
     assert_eq!(removals[0].member_id_hex, "ff".repeat(32));
 
     // Missing tokens/removals read as empty.
-    assert_eq!(
-        parse_push_gossip_v2(
-            MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST,
-            group_id_hex,
-            r#"{"v":"marmot-push-v2"}"#,
-        )
-        .unwrap(),
-        PushGossipActionV2::Upsert(vec![])
-    );
-    assert_eq!(
-        parse_push_gossip_v2(
-            MARMOT_APP_EVENT_KIND_PUSH_TOKEN_REMOVAL,
-            group_id_hex,
-            r#"{"v":"marmot-push-v2"}"#,
-        )
-        .unwrap(),
-        PushGossipActionV2::Remove(vec![])
-    );
+    let missing = r#"{"v":"marmot-push-v2"}"#;
+    assert!(v2_tokens(group_id_hex, MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST, missing).is_empty());
+    assert!(v2_removals(group_id_hex, missing).is_empty());
 
     // Wrong version and non-array / > 32 array rejected pre-parse.
-    assert!(
-        parse_push_gossip_v2(
-            MARMOT_APP_EVENT_KIND_PUSH_TOKEN_UPDATE,
-            group_id_hex,
-            &serde_json::json!({"v": PUSH_VERSION, "tokens": []}).to_string(),
-        )
-        .is_err()
+    let reject =
+        |kind, body: &str| assert!(parse_push_gossip_v2(kind, group_id_hex, body).is_err());
+    reject(
+        MARMOT_APP_EVENT_KIND_PUSH_TOKEN_UPDATE,
+        &serde_json::json!({"v": PUSH_VERSION, "tokens": []}).to_string(),
     );
-    assert!(
-        parse_push_gossip_v2(
-            MARMOT_APP_EVENT_KIND_PUSH_TOKEN_UPDATE,
-            group_id_hex,
-            r#"{"v":"marmot-push-v2","tokens":"not-an-array"}"#,
-        )
-        .is_err()
+    reject(
+        MARMOT_APP_EVENT_KIND_PUSH_TOKEN_UPDATE,
+        r#"{"v":"marmot-push-v2","tokens":"not-an-array"}"#,
     );
     let oversized_tokens = serde_json::json!({
         "v": PUSH_VERSION_V2,
         "tokens": vec![valid_push_v2_entry_json(); PUSH_MAX_GOSSIP_ENTRIES + 1],
     })
     .to_string();
-    assert!(
-        parse_push_gossip_v2(
-            MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST,
-            group_id_hex,
-            &oversized_tokens
-        )
-        .is_err()
-    );
+    reject(MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST, &oversized_tokens);
 
     // Whitespace-only relay_hint becomes None and deduplicates against omitted relay_hint.
     let mut no_hint = valid_push_v2_entry_json();
@@ -4413,136 +3941,82 @@ fn push_v2_gossip_kinds_447_448_449_strict_validation_and_non_secp256k1_member_i
         "tokens": [no_hint, ws_hint],
     })
     .to_string();
-    let PushGossipActionV2::Upsert(deduped) = parse_push_gossip_v2(
-        MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST,
+    let deduped = v2_tokens(
         group_id_hex,
+        MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST,
         &dedup_json,
-    )
-    .unwrap() else {
-        panic!("expected Upsert");
-    };
+    );
     assert_eq!(deduped.len(), 1);
     assert_eq!(deduped[0].relay_hint, None);
 
     // Every malformed field drops ONLY the offending entry without poisoning valid siblings.
-    let bad_tokens: Vec<serde_json::Value> = vec![
-        {
-            let mut e = valid_push_v2_entry_json();
-            e["member_id_hex"] = serde_json::json!("FF".repeat(32));
-            e
-        },
-        {
-            let mut e = valid_push_v2_entry_json();
-            e["leaf_instance_id_hex"] = serde_json::json!("00".repeat(32));
-            e
-        },
-        {
-            let mut e = valid_push_v2_entry_json();
-            e["leaf_instance_id_hex"] = serde_json::json!("AA".repeat(32));
-            e
-        },
-        {
-            let mut e = valid_push_v2_entry_json();
-            e["platform"] = serde_json::json!("APNS");
-            e
-        },
-        {
-            let mut e = valid_push_v2_entry_json();
-            e["token_fingerprint"] = serde_json::json!("sha256:0123456789ABCDEF01234567");
-            e
-        },
-        {
-            let mut e = valid_push_v2_entry_json();
-            e["server_pubkey_hex"] = serde_json::json!("AA".repeat(31));
-            e
-        },
-        {
-            let mut e = valid_push_v2_entry_json();
-            e["relay_hint"] = serde_json::json!("a".repeat(PUSH_RECORD_V2_MAX_RELAY_HINT_LEN + 1));
-            e
-        },
-        {
-            let mut e = valid_push_v2_entry_json();
-            e["relay_hint"] = serde_json::json!(" ".repeat(PUSH_RECORD_V2_MAX_RELAY_HINT_LEN + 1));
-            e
-        },
-        {
-            let mut e = valid_push_v2_entry_json();
-            // Wrong length (v1 1084 bytes)
-            e["encrypted_token"] = serde_json::json!(BASE64_STANDARD.encode([0x64_u8; 1084]));
-            e
-        },
-        {
-            let mut e = valid_push_v2_entry_json();
-            // 2170 bytes with wrong kem_id (0x0001 != 0x647a)
-            let mut bad_kem = vec![0_u8; PUSH_ENCRYPTED_TOKEN_V2_LEN];
-            bad_kem[0..2].copy_from_slice(&0x0001_u16.to_be_bytes());
-            e["encrypted_token"] = serde_json::json!(BASE64_STANDARD.encode(bad_kem));
-            e
-        },
-        {
-            let mut e = valid_push_v2_entry_json();
-            // Unpadded base64 even with extra chars stripped
-            e["encrypted_token"] =
-                serde_json::json!(valid_v2_encrypted_token_b64().trim_end_matches('='));
-            e
-        },
-        {
-            let mut e = valid_push_v2_entry_json();
-            e["owner_ts"] = serde_json::json!(-1);
-            e
-        },
-        {
-            let mut e = valid_push_v2_entry_json();
-            e["owner_ts"] = serde_json::json!(PUSH_RECORD_V2_MAX_OWNER_TS + 1);
-            e
-        },
-        {
-            let mut e = valid_push_v2_entry_json();
-            e["owner_sig"] = serde_json::json!("");
-            e
-        },
-        {
-            let mut e = valid_push_v2_entry_json();
-            e["owner_sig"] =
-                serde_json::json!(BASE64_STANDARD.encode([0x5a_u8; 64]).trim_end_matches('='));
-            e
-        },
-        {
-            let mut e = valid_push_v2_entry_json();
-            e["owner_sig"] =
-                serde_json::json!(
-                    BASE64_STANDARD.encode(vec![0x11_u8; PUSH_RECORD_V2_MAX_SIG_LEN + 1])
-                );
-            e
-        },
-    ];
+    use serde_json::json;
+    // 2170 bytes with wrong kem_id (0x0001 != 0x647a)
+    let mut bad_kem = vec![0_u8; PUSH_ENCRYPTED_TOKEN_V2_LEN];
+    bad_kem[0..2].copy_from_slice(&0x0001_u16.to_be_bytes());
     let mut mixed = vec![valid_push_v2_entry_json()];
-    mixed.extend(bad_tokens);
+    for (field, invalid) in [
+        ("member_id_hex", json!("FF".repeat(32))),
+        ("leaf_instance_id_hex", json!("00".repeat(32))),
+        ("leaf_instance_id_hex", json!("AA".repeat(32))),
+        ("platform", json!("APNS")),
+        (
+            "token_fingerprint",
+            json!("sha256:0123456789ABCDEF01234567"),
+        ),
+        ("server_pubkey_hex", json!("AA".repeat(31))),
+        (
+            "relay_hint",
+            json!("a".repeat(PUSH_RECORD_V2_MAX_RELAY_HINT_LEN + 1)),
+        ),
+        (
+            "relay_hint",
+            json!(" ".repeat(PUSH_RECORD_V2_MAX_RELAY_HINT_LEN + 1)),
+        ),
+        // Wrong length (v1 1084 bytes)
+        (
+            "encrypted_token",
+            json!(BASE64_STANDARD.encode([0x64_u8; 1084])),
+        ),
+        ("encrypted_token", json!(BASE64_STANDARD.encode(bad_kem))),
+        // Unpadded base64 even with extra chars stripped
+        (
+            "encrypted_token",
+            json!(valid_v2_encrypted_token_b64().trim_end_matches('=')),
+        ),
+        ("owner_ts", json!(-1)),
+        ("owner_ts", json!(PUSH_RECORD_V2_MAX_OWNER_TS + 1)),
+        ("owner_sig", json!("")),
+        (
+            "owner_sig",
+            json!(BASE64_STANDARD.encode([0x5a_u8; 64]).trim_end_matches('=')),
+        ),
+        (
+            "owner_sig",
+            json!(BASE64_STANDARD.encode(vec![0x11_u8; PUSH_RECORD_V2_MAX_SIG_LEN + 1])),
+        ),
+    ] {
+        let mut entry = valid_push_v2_entry_json();
+        entry[field] = invalid;
+        mixed.push(entry);
+    }
     let mixed_json = serde_json::json!({
         "v": PUSH_VERSION_V2,
         "tokens": mixed,
     })
     .to_string();
-    let PushGossipActionV2::Upsert(survived) = parse_push_gossip_v2(
-        MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST,
+    let survived = v2_tokens(
         group_id_hex,
+        MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST,
         &mixed_json,
-    )
-    .unwrap() else {
-        panic!("expected Upsert");
-    };
+    );
     assert_eq!(survived.len(), 1);
 
     // Reject positional array envelopes, positional array entries, and 130-level deep bad entries
     // while keeping valid object siblings intact.
-    assert!(
-        parse_push_gossip_v2(
-            MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST,
-            group_id_hex,
-            r#"["marmot-push-v2",[]]"#,
-        )
-        .is_err()
+    reject(
+        MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST,
+        r#"["marmot-push-v2",[]]"#,
     );
     assert!(
         serde_json::from_str::<PushTokenGossipEntryV2>(
@@ -4595,26 +4069,16 @@ fn push_v2_gossip_kinds_447_448_449_strict_validation_and_non_secp256k1_member_i
     let mixed_raw = format!(
         "{{\"v\":\"{PUSH_VERSION_V2}\",\"extra_top\":{deep_array},\"tokens\":[{pos_tok_arr},{deep_array},{deep_bad_entry_obj},{deep_unknown_valid_entry}]}}"
     );
-    let PushGossipActionV2::Upsert(isolated) = parse_push_gossip_v2(
-        MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST,
+    let isolated = v2_tokens(
         group_id_hex,
+        MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST,
         &mixed_raw,
-    )
-    .unwrap() else {
-        panic!("expected Upsert");
-    };
+    );
     assert_eq!(isolated.len(), 1);
     let mixed_rem_raw = format!(
         "{{\"v\":\"{PUSH_VERSION_V2}\",\"removals\":[{pos_rem_arr},{deep_array},{valid_rem_str}]}}"
     );
-    let PushGossipActionV2::Remove(isolated_rem) = parse_push_gossip_v2(
-        MARMOT_APP_EVENT_KIND_PUSH_TOKEN_REMOVAL,
-        group_id_hex,
-        &mixed_rem_raw,
-    )
-    .unwrap() else {
-        panic!("expected Remove");
-    };
+    let isolated_rem = v2_removals(group_id_hex, &mixed_rem_raw);
     assert_eq!(isolated_rem.len(), 1);
 
     // Debug output on wire entries and decoded records redacts encrypted_token payloads.
@@ -4773,69 +4237,34 @@ async fn push_v2_kind_446_trigger_codec_padding_batching_and_server_decrypt() {
 
     // Structural kind 446 trigger rejections BEFORE any HPKE work.
     let valid_b64 = build_notification_rumor_content_v2(&tokens_17[..1]).unwrap();
-    let v_tag = vec![vec!["v".to_owned(), PUSH_VERSION_V2.to_owned()]];
-    assert!(parse_notification_trigger_parts_v2(445, &v_tag, &valid_b64).is_err());
-    assert!(parse_notification_trigger_parts_v2(446, &[], &valid_b64).is_err());
-    assert!(
-        parse_notification_trigger_parts_v2(
-            446,
-            &[
-                vec!["v".to_owned(), PUSH_VERSION_V2.to_owned()],
-                vec!["v".to_owned(), PUSH_VERSION_V2.to_owned()],
-            ],
-            &valid_b64,
-        )
-        .is_err()
+    let version = vec!["v".to_owned(), PUSH_VERSION_V2.to_owned()];
+    let v_tag = std::slice::from_ref(&version);
+    let reject = |kind, tags: &[Vec<String>]| {
+        assert!(parse_notification_trigger_parts_v2(kind, tags, &valid_b64).is_err());
+    };
+    reject(445, v_tag);
+    reject(446, &[]);
+    reject(446, &[version.clone(), version.clone()]);
+    reject(446, &[vec!["v".to_owned(), PUSH_VERSION.to_owned()]]);
+    reject(
+        446,
+        &[
+            version.clone(),
+            vec!["encoding".to_owned(), "base64".to_owned()],
+        ],
     );
-    assert!(
-        parse_notification_trigger_parts_v2(
-            446,
-            &[vec!["v".to_owned(), PUSH_VERSION.to_owned()]],
-            &valid_b64,
-        )
-        .is_err()
-    );
-    assert!(
-        parse_notification_trigger_parts_v2(
-            446,
-            &[
-                vec!["v".to_owned(), PUSH_VERSION_V2.to_owned()],
-                vec!["encoding".to_owned(), "base64".to_owned()],
-            ],
-            &valid_b64,
-        )
-        .is_err()
-    );
-    assert!(parse_notification_trigger_parts_v2(446, &v_tag, "not!base64!").is_err());
-    assert!(parse_notification_trigger_parts_v2(446, &v_tag, "").is_err());
-    assert!(
-        parse_notification_trigger_parts_v2(446, &v_tag, &BASE64_STANDARD.encode([0_u8; 2169]))
-            .is_err()
-    );
-    let max_32: Vec<Vec<u8>> = std::iter::repeat_n(tokens_17[0].clone(), 32).collect();
-    assert_eq!(
-        parse_notification_trigger_parts_v2(
-            446,
-            &v_tag,
-            &build_notification_rumor_content_v2(&max_32).unwrap(),
-        )
-        .unwrap()
-        .len(),
-        32
-    );
+
+    let parse = |content: &str| parse_notification_trigger_parts_v2(446, v_tag, content);
+    assert!(parse("not!base64!").is_err());
+    assert!(parse("").is_err());
+    assert!(parse(&BASE64_STANDARD.encode([0_u8; 2169])).is_err());
+    let max_32 = vec![tokens_17[0].clone(); 32];
+    let full = build_notification_rumor_content_v2(&max_32).unwrap();
+    assert_eq!(parse(&full).unwrap().len(), 32);
     let over_33 = vec![0xaa_u8; 33 * PUSH_ENCRYPTED_TOKEN_V2_LEN];
-    assert!(
-        parse_notification_trigger_parts_v2(446, &v_tag, &BASE64_STANDARD.encode(over_33)).is_err()
-    );
+    assert!(parse(&BASE64_STANDARD.encode(over_33)).is_err());
     assert_eq!(PUSH_V2_MAX_NOTIFICATION_TRIGGER_B64_LEN, 92_588);
-    assert!(
-        parse_notification_trigger_parts_v2(
-            446,
-            &v_tag,
-            &"A".repeat(PUSH_V2_MAX_NOTIFICATION_TRIGGER_B64_LEN + 1),
-        )
-        .is_err()
-    );
+    assert!(parse(&"A".repeat(PUSH_V2_MAX_NOTIFICATION_TRIGGER_B64_LEN + 1)).is_err());
 
     // Server per-chunk decrypt: handles rotated/grace keypair + skips wrong kem_id,
     // unknown server_key_id, tampered chunk, and random padding independently.
@@ -5037,14 +4466,11 @@ fn push_v2_end_to_end_engine_sign_wire_round_trip_and_verify() {
         tokens: vec![rec_v2.to_entry()],
     })
     .unwrap();
-    let PushGossipActionV2::Upsert(parsed) = parse_push_gossip_v2(
-        MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST,
+    let parsed = v2_tokens(
         &group_id_hex,
+        MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST,
         &wire_json,
-    )
-    .unwrap() else {
-        panic!("expected Upsert");
-    };
+    );
     assert_eq!(parsed.len(), 1);
     let parsed_rec = &parsed[0];
     let verified = alice
@@ -5110,14 +4536,7 @@ fn push_v2_end_to_end_engine_sign_wire_round_trip_and_verify() {
         removals: vec![rem_v2.to_entry()],
     })
     .unwrap();
-    let PushGossipActionV2::Remove(parsed_rems) = parse_push_gossip_v2(
-        MARMOT_APP_EVENT_KIND_PUSH_TOKEN_REMOVAL,
-        &group_id_hex,
-        &rem_json,
-    )
-    .unwrap() else {
-        panic!("expected Remove");
-    };
+    let parsed_rems = v2_removals(&group_id_hex, &rem_json);
     assert_eq!(parsed_rems.len(), 1);
     assert_eq!(
         parsed_rems[0]

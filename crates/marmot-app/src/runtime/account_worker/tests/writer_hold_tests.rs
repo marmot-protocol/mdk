@@ -231,6 +231,48 @@ pub(super) async fn alice_with_groups<const N: usize>(
     }
 }
 
+async fn check_invite_hold(
+    runtime: &crate::MarmotAppRuntime,
+    telemetry: &PerformanceRecorder,
+    group: &GroupId,
+    held: HostCall,
+    release: impl FnOnce(),
+    hold: &str,
+) {
+    assert_eq!(
+        sample(telemetry, RuntimeOp::WorkerUnitInviteOrCreate).in_flight,
+        1
+    );
+    let mutations = sample(telemetry, RuntimeOp::MutationQueueBehindInviteOrCreate);
+    let reads = sample(telemetry, RuntimeOp::ReadQueueBehindInviteOrCreate);
+    let waiting = vec![
+        send(runtime, group),
+        publish_key_package(runtime),
+        exporter_secret(runtime, group),
+    ];
+    until(
+        "each command queues behind the held invite or create",
+        || {
+            sample(telemetry, RuntimeOp::MutationQueueBehindInviteOrCreate).in_flight
+                == mutations.in_flight + 2
+                && sample(telemetry, RuntimeOp::ReadQueueBehindInviteOrCreate).in_flight
+                    == reads.in_flight + 1
+        },
+    )
+    .await;
+
+    none_answered(&waiting, hold);
+    release();
+    all_answered(vec![held]).await;
+    all_answered(waiting).await;
+    mutations_taken_up(
+        telemetry,
+        RuntimeOp::MutationQueueBehindInviteOrCreate,
+        &mutations,
+        2,
+    );
+}
+
 /// Hold 1, flipped by step 3 PR 4: a send waiting on its relays keeps the
 /// worker inside the send. A send to another group, a change to that
 /// group, a KeyPackage publish and a delivery all wait until the relays
@@ -333,35 +375,15 @@ async fn a_held_key_package_resolution_holds_every_command() {
         sample(&telemetry, RuntimeOp::KeyPackageResolution).in_flight,
         1
     );
-    assert_eq!(
-        sample(&telemetry, RuntimeOp::WorkerUnitInviteOrCreate).in_flight,
-        1
-    );
-    let mutations = sample(&telemetry, RuntimeOp::MutationQueueBehindInviteOrCreate);
-    let reads = sample(&telemetry, RuntimeOp::ReadQueueBehindInviteOrCreate);
-    let waiting = vec![
-        send(&runtime, &group),
-        publish_key_package(&runtime),
-        exporter_secret(&runtime, &group),
-    ];
-    until("each command queues behind the held lookup", || {
-        sample(&telemetry, RuntimeOp::MutationQueueBehindInviteOrCreate).in_flight
-            == mutations.in_flight + 2
-            && sample(&telemetry, RuntimeOp::ReadQueueBehindInviteOrCreate).in_flight
-                == reads.in_flight + 1
-    })
-    .await;
-    none_answered(&waiting, "a held KeyPackage lookup");
-
-    release.notify_one();
-    all_answered(vec![creating]).await;
-    all_answered(waiting).await;
-    mutations_taken_up(
+    check_invite_hold(
+        &runtime,
         &telemetry,
-        RuntimeOp::MutationQueueBehindInviteOrCreate,
-        &mutations,
-        2,
-    );
+        &group,
+        creating,
+        || release.notify_one(),
+        "a held KeyPackage lookup",
+    )
+    .await;
     runtime.shutdown_and_close().await.unwrap();
 }
 
@@ -535,35 +557,15 @@ async fn a_held_relay_document_in_an_invites_size_check_holds_every_command() {
         || document.requested() && sample(&telemetry, RuntimeOp::RelayLimitLookup).in_flight == 1,
     )
     .await;
-    assert_eq!(
-        sample(&telemetry, RuntimeOp::WorkerUnitInviteOrCreate).in_flight,
-        1
-    );
-    let mutations = sample(&telemetry, RuntimeOp::MutationQueueBehindInviteOrCreate);
-    let reads = sample(&telemetry, RuntimeOp::ReadQueueBehindInviteOrCreate);
-    let waiting = vec![
-        send(&runtime, &other),
-        publish_key_package(&runtime),
-        exporter_secret(&runtime, &other),
-    ];
-    until("each command queues behind the held document", || {
-        sample(&telemetry, RuntimeOp::MutationQueueBehindInviteOrCreate).in_flight
-            == mutations.in_flight + 2
-            && sample(&telemetry, RuntimeOp::ReadQueueBehindInviteOrCreate).in_flight
-                == reads.in_flight + 1
-    })
-    .await;
-    none_answered(&waiting, "a held relay document");
-
-    document.release();
-    all_answered(vec![inviting]).await;
-    all_answered(waiting).await;
-    mutations_taken_up(
+    check_invite_hold(
+        &runtime,
         &telemetry,
-        RuntimeOp::MutationQueueBehindInviteOrCreate,
-        &mutations,
-        2,
-    );
+        &other,
+        inviting,
+        || document.release(),
+        "a held relay document",
+    )
+    .await;
     runtime.shutdown_and_close().await.unwrap();
 }
 

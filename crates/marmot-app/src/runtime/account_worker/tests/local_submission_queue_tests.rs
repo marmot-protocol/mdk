@@ -14,6 +14,17 @@ fn queue_snapshot(runtime: &crate::MarmotAppRuntime) -> crate::RuntimePerformanc
         .unwrap()
 }
 
+async fn solo_group(app: &MarmotApp, label: &str, name: &str) -> GroupId {
+    app.client(label)
+        .await
+        .unwrap()
+        .create_group(name, &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members")
+}
+
 struct HeldDatabase {
     release: Option<std::sync::mpsc::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -38,24 +49,8 @@ async fn blocked_account_admission_does_not_delay_sibling_send_or_resurrect_dele
     let bob = home.create_account("healthy").unwrap();
     let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
         .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-    let alice_group = app
-        .client(&alice.label)
-        .await
-        .unwrap()
-        .create_group("blocked group", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    let bob_group = app
-        .client(&bob.label)
-        .await
-        .unwrap()
-        .create_group("healthy group", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let alice_group = solo_group(&app, &alice.label, "blocked group").await;
+    let bob_group = solo_group(&app, &bob.label, "healthy group").await;
     let runtime = crate::MarmotAppRuntime::new(app.clone());
     runtime.reconcile_accounts().await.unwrap();
     for account in [&alice, &bob] {
@@ -173,15 +168,7 @@ async fn failed_permanent_removal_preserves_live_row_timing_then_committed_remov
     let account = home.create_account("remove-held-send").unwrap();
     let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
         .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-    let group = app
-        .client(&account.label)
-        .await
-        .unwrap()
-        .create_group("retained send", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group = solo_group(&app, &account.label, "retained send").await;
     let runtime = crate::MarmotAppRuntime::new(app.clone());
     let hold = Arc::new(tokio::sync::Barrier::new(2));
     runtime
@@ -265,13 +252,7 @@ async fn preactivation_durable_send_stays_local_and_survives_terminal_close() {
     let normal = crate::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true);
     let group = {
         let fixture = MarmotApp::with_relay_and_config(dir.path(), url.clone(), normal.clone());
-        let mut client = fixture.client(&account.label).await.unwrap();
-        client
-            .create_group("only unhydrated group", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members")
+        solo_group(&fixture, &account.label, "only unhydrated group").await
     };
     let held = Arc::new(ScriptedPushRelayClient::default());
     held.block_next_subscribe();

@@ -108,6 +108,28 @@ pub(super) fn baseline_taken(app: &MarmotApp) -> bool {
         .is_some()
 }
 
+async fn park_account_reads(
+    runtime: &crate::MarmotAppRuntime,
+    group: &GroupId,
+) -> (HostCheck, WorkerLane, Vec<HostCall>) {
+    let check = host_check(runtime, group).await;
+    let lane = runtime.accounts().worker_lane("alice").await.unwrap();
+    let parked = (0..sign_in_reads::PARKED_LIMIT + lane.commands.max_capacity() + 4)
+        .map(|_| account_read(runtime))
+        .collect::<Vec<_>>();
+    until("the host channel fills at the bound", || {
+        lane.commands.account_capacity() == 0
+    })
+    .await;
+
+    (check, lane, parked)
+}
+
+async fn settle_quietly(reads: &mut SignInReads, client: &mut AppClient) {
+    let read = reads.next().await;
+    assert!(matches!(reads.settle(client, read).await, Settled::Quiet));
+}
+
 /// S1 and S5: a host check during the scheduled read joins it and keeps its
 /// place. While it waits, an account command waits behind it, a send to a
 /// group answers and a delivery is ingested. One read answers the check,
@@ -175,15 +197,7 @@ async fn parked_commands_are_bounded_and_the_worker_still_retries() {
         .unwrap()
         .operation
         .expect("eligible fixture members");
-    let check = host_check(&runtime, &group).await;
-    let lane = runtime.accounts().worker_lane("alice").await.unwrap();
-    let parked = (0..sign_in_reads::PARKED_LIMIT + lane.commands.max_capacity() + 4)
-        .map(|_| account_read(&runtime))
-        .collect::<Vec<_>>();
-    until("the host channel fills at the bound", || {
-        lane.commands.account_capacity() == 0
-    })
-    .await;
+    let (check, lane, parked) = park_account_reads(&runtime, &group).await;
 
     relay.refuse_group_subscribes(false);
     until("the worker's own retry runs at the bound", || {
@@ -228,11 +242,7 @@ async fn a_scheduled_read_returning_while_maintenance_is_paused_records_nothing(
     assert!(reads.adopt(&mut client).is_none());
     assert!(reads.is_running(), "a due check starts a read");
     client.pause_maintenance();
-    let read = reads.next().await;
-    assert!(matches!(
-        reads.settle(&mut client, read).await,
-        Settled::Quiet
-    ));
+    settle_quietly(&mut reads, &mut client).await;
     assert!(!reads.is_running());
     assert!(!baseline_taken(&app));
 
@@ -240,11 +250,7 @@ async fn a_scheduled_read_returning_while_maintenance_is_paused_records_nothing(
     client.drive_sign_ins().await;
     assert!(reads.adopt(&mut client).is_none());
     assert!(reads.is_running(), "the check is still due");
-    let read = reads.next().await;
-    assert!(matches!(
-        reads.settle(&mut client, read).await,
-        Settled::Quiet
-    ));
+    settle_quietly(&mut reads, &mut client).await;
     assert!(baseline_taken(&app));
 }
 
@@ -409,11 +415,7 @@ async fn a_nudge_during_a_read_brings_the_next_check_forward() {
     client.drive_sign_ins().await;
     assert!(reads.adopt(&mut client).is_none());
     release.notify_one();
-    let read = reads.next().await;
-    assert!(matches!(
-        reads.settle(&mut client, read).await,
-        Settled::Quiet
-    ));
+    settle_quietly(&mut reads, &mut client).await;
     assert!(baseline_taken(&app));
 
     // A pass a minute on from that check runs the next one.
@@ -440,17 +442,9 @@ async fn group_commands_proceed_when_parked_limit_is_reached_during_sign_in_chec
         release,
         ..
     } = held_scheduled_read(&dir).await;
-    let check = host_check(&runtime, &group).await;
-    let lane = runtime.accounts().worker_lane("alice").await.unwrap();
-    let parked = (0..sign_in_reads::PARKED_LIMIT + lane.commands.max_capacity() + 4)
-        .map(|_| account_read(&runtime))
-        .collect::<Vec<_>>();
     // Wait until the worker has parked PARKED_LIMIT account commands and the
     // account channel has filled behind them.
-    until("the account channel fills at PARKED_LIMIT", || {
-        lane.commands.account_capacity() == 0
-    })
-    .await;
+    let (check, _lane, parked) = park_account_reads(&runtime, &group).await;
 
     // A group-scoped command must still succeed promptly even while account
     // admissions are paused at PARKED_LIMIT.

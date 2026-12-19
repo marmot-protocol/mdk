@@ -25,6 +25,31 @@ fn validate_count(count: usize) -> Result<(), AppError> {
     Ok(())
 }
 impl MarmotAppRuntime {
+    async fn avatar_task<T: Send + 'static>(
+        &self,
+        account_ref: &str,
+        task: impl FnOnce(crate::MarmotApp, marmot_account::AccountSummary) -> Result<T, AppError>
+        + Send
+        + 'static,
+    ) -> Result<T, AppError> {
+        self.shared.lifecycle().ensure_running()?;
+        let account = self.accounts.resolve(account_ref)?;
+        let app = self.accounts.app.clone();
+        let mut stopping = self.shared.lifecycle().subscribe_shutdown();
+        let work = blocking_app_task(move || {
+            if app.account_home().account(&account.label)?.account_id_hex != account.account_id_hex
+            {
+                return Err(marmot_account::AccountHomeError::AccountIdMismatch.into());
+            }
+            task(app, account)
+        });
+        tokio::select! {
+            biased;
+            _ = wait_for_runtime_shutdown(&mut stopping) => Err(AppError::RuntimeStopping),
+            result = work => result,
+        }
+    }
+
     /// Request only targets visible in the host viewport. Locators come directly
     /// from screen metadata; hosts do not choose sources or resolve profiles.
     pub async fn request_avatar_assets(
@@ -33,16 +58,8 @@ impl MarmotAppRuntime {
         targets: Vec<AvatarAssetTarget>,
     ) -> Result<Vec<AvatarAssetPresentation>, AppError> {
         validate_count(targets.len())?;
-        self.shared.lifecycle().ensure_running()?;
-        let account = self.accounts.resolve(account_ref)?;
-        let app = self.accounts.app.clone();
         let permissions = self.shared.attachment_permissions.clone();
-        let mut stopping = self.shared.lifecycle().subscribe_shutdown();
-        let work = blocking_app_task(move || {
-            if app.account_home().account(&account.label)?.account_id_hex != account.account_id_hex
-            {
-                return Err(marmot_account::AccountHomeError::AccountIdMismatch.into());
-            }
+        self.avatar_task(account_ref, move |app, account| {
             let storage = app.account_storage(&account.label)?.app_storage();
             let store_identity = storage.attachment_store_identity()?;
             let fetch_policy = storage.automatic_fetch_policy()?;
@@ -120,12 +137,8 @@ impl MarmotAppRuntime {
                 let _ = app.inner.presentation_signals.avatars.send(account.label);
             }
             result
-        });
-        tokio::select! {
-            biased;
-            _ = wait_for_runtime_shutdown(&mut stopping) => Err(AppError::RuntimeStopping),
-            result = work => result,
-        }
+        })
+        .await
     }
 
     /// Read at most 16 references and 16 MiB of encoded bytes, in input order.
@@ -143,15 +156,7 @@ impl MarmotAppRuntime {
                 "invalid avatar byte budget".into(),
             ));
         }
-        self.shared.lifecycle().ensure_running()?;
-        let account = self.accounts.resolve(account_ref)?;
-        let app = self.accounts.app.clone();
-        let mut stopping = self.shared.lifecycle().subscribe_shutdown();
-        let work = blocking_app_task(move || {
-            if app.account_home().account(&account.label)?.account_id_hex != account.account_id_hex
-            {
-                return Err(marmot_account::AccountHomeError::AccountIdMismatch.into());
-            }
+        self.avatar_task(account_ref, move |app, account| {
             let storage = app.account_storage(&account.label)?;
             let mut remaining = max_bytes;
             let mut reads = Vec::with_capacity(references.len());
@@ -198,36 +203,20 @@ impl MarmotAppRuntime {
                 let _ = app.inner.presentation_signals.avatars.send(account.label);
             }
             outcome
-        });
-        tokio::select! {
-            biased;
-            _ = wait_for_runtime_shutdown(&mut stopping) => Err(AppError::RuntimeStopping),
-            result = work => result,
-        }
+        })
+        .await
     }
 
     /// Explicit local removal clears bytes and background demand. A later visible
     /// request may acquire them again; maintenance alone does not refill the cache.
     pub async fn clear_avatar_cache(&self, account_ref: &str) -> Result<(), AppError> {
-        self.shared.lifecycle().ensure_running()?;
-        let account = self.accounts.resolve(account_ref)?;
-        let app = self.accounts.app.clone();
-        let mut stopping = self.shared.lifecycle().subscribe_shutdown();
-        let work = blocking_app_task(move || {
-            if app.account_home().account(&account.label)?.account_id_hex != account.account_id_hex
-            {
-                return Err(marmot_account::AccountHomeError::AccountIdMismatch.into());
-            }
+        self.avatar_task(account_ref, move |app, account| {
             app.account_storage(&account.label)?
                 .app_storage()
                 .clear_avatar_cache()?;
             let _ = app.inner.presentation_signals.avatars.send(account.label);
             Ok(())
-        });
-        tokio::select! {
-            biased;
-            _ = wait_for_runtime_shutdown(&mut stopping) => Err(AppError::RuntimeStopping),
-            result = work => result,
-        }
+        })
+        .await
     }
 }

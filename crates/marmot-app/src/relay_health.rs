@@ -356,25 +356,20 @@ pub(crate) fn account_relay_health(
     };
     let inbox = rows
         .iter()
-        .filter(|row| row.roles.contains(&RelayRole::Inbox))
-        .collect::<Vec<_>>();
-    let urls = |state: fn(RelayHealthState) -> bool| {
-        inbox
-            .iter()
-            .filter(|row| state(row.state))
-            .map(|row| row.url.clone())
-            .collect::<Vec<_>>()
-    };
+        .filter(|row| row.roles.contains(&RelayRole::Inbox));
+    let mut usable = Vec::new();
+    let mut refused = Vec::new();
+    let mut failing = Vec::new();
     // Usable: allowed and not failing. Unchecked and suspected relays count,
     // so only a refusal a check established can take an entry out.
-    let usable = urls(|state| {
-        !matches!(
-            state,
-            RelayHealthState::NotAllowed | RelayHealthState::Failing
-        )
-    });
-    let refused = urls(|state| state == RelayHealthState::NotAllowed);
-    let failing = urls(|state| state == RelayHealthState::Failing);
+    for row in inbox.clone() {
+        match row.state {
+            RelayHealthState::NotAllowed => refused.push(row.url.clone()),
+            RelayHealthState::Failing => failing.push(row.url.clone()),
+            _ => usable.push(row.url.clone()),
+        }
+    }
+    let falls_back_to_defaults = usable.is_empty() && failing.is_empty();
     let mut warnings = Vec::new();
     if inbox_list == RelayListPresence::Published {
         let mut warn = |kind: RelayWarningKind, relays: Vec<String>| {
@@ -385,12 +380,12 @@ pub(crate) fn account_relay_health(
                 actions: kind.actions(),
             });
         };
-        if inbox.is_empty() {
+        if falls_back_to_defaults && refused.is_empty() {
             warn(RelayWarningKind::InboxListEmpty, Vec::new());
         } else if usable.is_empty() {
             warn(
                 RelayWarningKind::NoAllowedInboxRelay,
-                inbox.iter().map(|row| row.url.clone()).collect(),
+                inbox.map(|row| row.url.clone()).collect(),
             );
         } else {
             if !refused.is_empty() {
@@ -407,9 +402,7 @@ pub(crate) fn account_relay_health(
     warnings.sort_by_key(|warning| std::cmp::Reverse(warning.severity));
     AccountRelayHealth {
         inbox_list,
-        falls_back_to_defaults: inbox
-            .iter()
-            .all(|row| row.state == RelayHealthState::NotAllowed),
+        falls_back_to_defaults,
         highest_severity: warnings.first().map(|warning| warning.severity),
         rows,
         warnings,
@@ -522,6 +515,19 @@ mod tests {
         )
     }
 
+    type ExpectedWarning = (RelayWarningKind, RelayWarningSeverity, Vec<String>);
+
+    fn assert_warnings(case: &str, health: &AccountRelayHealth, expected: &[ExpectedWarning]) {
+        assert_eq!(health.warnings.len(), expected.len(), "{case}");
+        for (warning, (kind, severity, relays)) in health.warnings.iter().zip(expected) {
+            assert_eq!(
+                (warning.kind, warning.severity, &warning.relays),
+                (*kind, *severity, relays),
+                "{case}"
+            );
+        }
+    }
+
     /// Each inbox setup raises exactly the warnings its condition names, and
     /// an inbox list MDK does not hold raises none: a wrong Critical on a
     /// healthy account that has not loaded its list yet is the worst answer.
@@ -537,7 +543,7 @@ mod tests {
             Option<Vec<String>>,
             RelayListPresence,
             bool,
-            &'a [(RelayWarningKind, RelayWarningSeverity, Vec<String>)],
+            &'a [ExpectedWarning],
         );
         let cases: [Case; 8] = [
             ("not loaded", None, RelayListPresence::Unknown, true, &[]),
@@ -604,12 +610,7 @@ mod tests {
         ];
         for (case, inbox, presence, on_defaults, expected) in cases {
             let health = health(&lists(case, inbox));
-            let warnings = health
-                .warnings
-                .iter()
-                .map(|warning| (warning.kind, warning.severity, warning.relays.clone()))
-                .collect::<Vec<_>>();
-            assert_eq!(warnings, expected, "{case}");
+            assert_warnings(case, &health, expected);
             assert_eq!(health.inbox_list, presence, "{case}");
             assert_eq!(health.falls_back_to_defaults, on_defaults, "{case}");
             assert_eq!(
@@ -624,6 +625,9 @@ mod tests {
     /// refused relay says why, whichever list names it.
     #[test]
     fn rows_join_roles_and_carry_the_policy_fault() {
+        use RelayHealthFault::{Retired, Unsafe};
+        use RelayHealthState::{NotAllowed, Unchecked};
+        use RelayRole::{Inbox, Read, Write};
         let mut lists = lists("rows", Some(vec!["wss://a.example/".into(), retired()]));
         lists.nip65.read_relays = vec!["wss://A.example".into(), "ws://plain.example".into()];
         let health = health(&lists);
@@ -636,30 +640,10 @@ mod tests {
         assert_eq!(
             rows,
             vec![
-                (
-                    "ws://plain.example",
-                    vec![RelayRole::Read],
-                    RelayHealthState::NotAllowed,
-                    Some(RelayHealthFault::Unsafe)
-                ),
-                (
-                    "wss://a.example",
-                    vec![RelayRole::Inbox, RelayRole::Read],
-                    RelayHealthState::Unchecked,
-                    None
-                ),
-                (
-                    retired.as_str(),
-                    vec![RelayRole::Inbox],
-                    RelayHealthState::NotAllowed,
-                    Some(RelayHealthFault::Retired)
-                ),
-                (
-                    "wss://write.example",
-                    vec![RelayRole::Write],
-                    RelayHealthState::Unchecked,
-                    None
-                ),
+                ("ws://plain.example", vec![Read], NotAllowed, Some(Unsafe)),
+                ("wss://a.example", vec![Inbox, Read], Unchecked, None),
+                (retired.as_str(), vec![Inbox], NotAllowed, Some(Retired)),
+                ("wss://write.example", vec![Write], Unchecked, None),
             ]
         );
     }
@@ -708,6 +692,7 @@ mod tests {
             ("g-closed-port", Err(Unreachable)),
             ("h-silent", Err(TimedOut)),
         ];
+        let suspected = |fault| Some((Suspected, Some(fault)));
         let owned = |relay: &str| relay.to_owned();
         for (local_key, refused) in [(true, Failing), (false, Suspected)] {
             assert_eq!(
@@ -724,21 +709,15 @@ mod tests {
                     (owned("e2-auth-rate-limited"), None),
                     (
                         owned("e3-auth-unread"),
-                        Some((Suspected, Some(F::AuthenticationRequired)))
+                        suspected(F::AuthenticationRequired)
                     ),
                     (
                         owned("e4-auth-signing"),
-                        Some((Suspected, Some(F::AuthenticationRequired)))
+                        suspected(F::AuthenticationRequired)
                     ),
-                    (
-                        owned("f-unexplained"),
-                        Some((Suspected, Some(F::Unexplained)))
-                    ),
-                    (
-                        owned("g-closed-port"),
-                        Some((Suspected, Some(F::Unreachable)))
-                    ),
-                    (owned("h-silent"), Some((Suspected, Some(F::TimedOut)))),
+                    (owned("f-unexplained"), suspected(F::Unexplained)),
+                    (owned("g-closed-port"), suspected(F::Unreachable)),
+                    (owned("h-silent"), suspected(F::TimedOut)),
                 ],
                 "local key: {local_key}"
             );
@@ -746,10 +725,7 @@ mod tests {
         // A rate limit is an answer: the relay is there.
         assert_eq!(
             run(&[("a", Err(RateLimited)), ("b", Err(Unreachable))], true),
-            vec![
-                (owned("a"), None),
-                (owned("b"), Some((Suspected, Some(F::Unreachable))))
-            ]
+            vec![(owned("a"), None), (owned("b"), suspected(F::Unreachable))]
         );
         // Local queue backpressure says nothing of the relay AND does not count
         // as an answer that would blame an unreachable peer on an offline device.
@@ -802,30 +778,25 @@ mod tests {
                 .collect(),
             checking: Default::default(),
         };
-        type Case<'a> = (
-            &'a str,
-            Vec<String>,
-            CheckSnapshot,
-            Vec<(RelayWarningKind, RelayWarningSeverity, Vec<String>)>,
-        );
+        let one_failing = || {
+            vec![
+                (InboxRelayFailing, Warning, vec![a.clone()]),
+                (SingleInboxRelay, Notice, vec![b.clone()]),
+            ]
+        };
+        type Case<'a> = (&'a str, Vec<String>, CheckSnapshot, Vec<ExpectedWarning>);
         let cases: [Case; 6] = [
             (
                 "one failing beside a healthy",
                 vec![a.clone(), b.clone()],
                 checks(&[(&a, Failing), (&b, Healthy)]),
-                vec![
-                    (InboxRelayFailing, Warning, vec![a.clone()]),
-                    (SingleInboxRelay, Notice, vec![b.clone()]),
-                ],
+                one_failing(),
             ),
             (
                 "one failing beside an unchecked",
                 vec![a.clone(), b.clone()],
                 checks(&[(&a, Failing)]),
-                vec![
-                    (InboxRelayFailing, Warning, vec![a.clone()]),
-                    (SingleInboxRelay, Notice, vec![b.clone()]),
-                ],
+                one_failing(),
             ),
             (
                 "every entry failing",
@@ -857,12 +828,7 @@ mod tests {
         ];
         for (case, inbox, checks, expected) in cases {
             let health = checked_health(&lists(case, Some(inbox)), &checks);
-            let warnings = health
-                .warnings
-                .iter()
-                .map(|warning| (warning.kind, warning.severity, warning.relays.clone()))
-                .collect::<Vec<_>>();
-            assert_eq!(warnings, expected, "{case}");
+            assert_warnings(case, &health, &expected);
             assert!(!health.falls_back_to_defaults, "{case}");
         }
     }
@@ -872,11 +838,12 @@ mod tests {
     /// in progress, so a check that confirms every state announces nothing.
     #[test]
     fn check_results_reach_inbox_rows_and_confirmations_announce_nothing() {
+        use RelayHealthState::{Healthy, NotAllowed, Unchecked};
         let a = "wss://a.example".to_owned();
         let mut lists = lists("rows", Some(vec![a.clone(), retired()]));
         lists.nip65.read_relays = vec!["wss://read.example".into()];
         let record = |checked_at_unix| CheckRecord {
-            state: RelayHealthState::Healthy,
+            state: Healthy,
             fault: None,
             checked_at_unix,
         };
@@ -896,18 +863,10 @@ mod tests {
         assert_eq!(
             rows,
             vec![
-                (a.clone(), RelayHealthState::Healthy, Some(5)),
-                (
-                    "wss://read.example".into(),
-                    RelayHealthState::Unchecked,
-                    None
-                ),
-                (retired(), RelayHealthState::NotAllowed, None),
-                (
-                    "wss://write.example".into(),
-                    RelayHealthState::Unchecked,
-                    None
-                ),
+                (a.clone(), Healthy, Some(5)),
+                ("wss://read.example".into(), Unchecked, None),
+                (retired(), NotAllowed, None),
+                ("wss://write.example".into(), Unchecked, None),
             ]
         );
         let again = checked_health(&lists, &snapshot(6, &[&a, "wss://read.example"]));

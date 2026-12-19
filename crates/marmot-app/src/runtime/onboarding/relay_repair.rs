@@ -537,11 +537,7 @@ impl AccountSetup<'_> {
         let (account_id, attempt) = self.records().peek_onboarding_attempt(account_ref)?;
         let transaction = self.app().onboarding_transaction(&account_id);
         let _transaction = transaction.lock().await;
-        let mut c = self
-            .records()
-            .onboarding_checkpoint(account_ref)?
-            .ok_or_else(onboarding_error)?;
-        self.require_captured_attempt(&c, attempt)?;
+        let mut c = self.captured_checkpoint(account_ref, attempt)?;
         let RelayRepairPreview {
             repair,
             read_relays,
@@ -554,13 +550,9 @@ impl AccountSetup<'_> {
         // A typed preview replaces any earlier append-only editor proposal.
         c.append_relays = false;
         c.manual_relay_edit = false;
-        c.snapshot.proposal = Some(OnboardingRepairProposal {
+        c.stage_proposal(OnboardingRepairProposal {
             step,
-            revision: c
-                .snapshot
-                .revision
-                .checked_add(1)
-                .ok_or_else(onboarding_error)?,
+            revision: c.next_revision()?,
             previous_event_id: repair.original_event_id.clone(),
             read_relays,
             write_relays,
@@ -570,14 +562,6 @@ impl AccountSetup<'_> {
             inconclusive,
             unusable_routes: if manual { BTreeMap::new() } else { unusable },
         });
-        c.snapshot.steps[step.index()].actions = if manual {
-            vec![OnboardingAction::EditRelays, OnboardingAction::CancelRepair]
-        } else {
-            vec![
-                OnboardingAction::ApproveRepair,
-                OnboardingAction::CancelRepair,
-            ]
-        };
         self.save_onboarding(&mut c)?;
         Ok(c.snapshot)
     }

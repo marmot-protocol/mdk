@@ -1,24 +1,22 @@
-#![expect(
-    dead_code,
-    reason = "the old projection store is kept only for migration reads, which use part of it"
-)]
-
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use cgka_traits::app_components::{
     AGENT_TEXT_STREAM_QUIC_COMPONENT, AGENT_TEXT_STREAM_QUIC_COMPONENT_ID,
 };
-use rusqlite::{Connection, Transaction, params, types::Type};
+#[cfg(test)]
+use rusqlite::Transaction;
+use rusqlite::{Connection, params, types::Type};
 use storage_sqlite::{SqlCipherHardening, SqlCipherKey, open_hardened_sqlcipher};
 
-use crate::notifications::StoredPushRegistration;
+use crate::notifications::{StoredPushRegistration, unix_now_seconds};
 use crate::{
     AccountState, AppError, AppGroupAdminPolicyComponent, AppGroupImageInput,
     AppGroupMessageRetentionComponent, AppGroupNostrRoutingComponent, AppGroupOpaqueComponent,
-    AppGroupRecord, AppMessageProjection, AppMessageQuery, AppMessageRecord, GroupPushTokenRecord,
+    AppGroupRecord, AppMessageQuery, AppMessageRecord, GroupPushTokenRecord,
     NOSTR_ROUTING_COMPONENT_ID, NotificationSettings, PushPlatform, PushRegistration,
 };
+#[cfg(test)]
+use crate::{AppMessageProjection, notifications::unix_now_ms};
 
 pub(crate) struct LegacyAccountProjectionDb {
     conn: Connection,
@@ -136,65 +134,31 @@ impl LegacyAccountProjectionDb {
                 PRIMARY KEY (group_id_hex, member_id_hex, platform, server_pubkey_hex)
             );",
         )?;
-        ensure_column(&conn, "groups", "profile_name", "TEXT NOT NULL DEFAULT ''")?;
-        ensure_column(
-            &conn,
-            "groups",
-            "profile_description",
-            "TEXT NOT NULL DEFAULT ''",
-        )?;
-        ensure_column(
-            &conn,
-            "groups",
-            "image_hash_hex",
-            "TEXT NOT NULL DEFAULT ''",
-        )?;
-        ensure_column(&conn, "groups", "image_key_hex", "TEXT NOT NULL DEFAULT ''")?;
-        ensure_column(
-            &conn,
-            "groups",
-            "image_nonce_hex",
-            "TEXT NOT NULL DEFAULT ''",
-        )?;
-        ensure_column(
-            &conn,
-            "groups",
-            "image_upload_key_hex",
-            "TEXT NOT NULL DEFAULT ''",
-        )?;
-        ensure_column(&conn, "groups", "image_media_type", "TEXT")?;
-        ensure_column(
-            &conn,
-            "groups",
-            "admin_keys_hex",
-            "TEXT NOT NULL DEFAULT ''",
-        )?;
-        ensure_column(&conn, "groups", "archived", "INTEGER NOT NULL DEFAULT 0")?;
-        ensure_column(
-            &conn,
-            "groups",
-            "pending_confirmation",
-            "INTEGER NOT NULL DEFAULT 0",
-        )?;
-        ensure_column(&conn, "groups", "welcomer_account_id_hex", "TEXT")?;
-        ensure_column(&conn, "groups", "via_welcome_message_id_hex", "TEXT")?;
-        ensure_column(&conn, "messages", "message_id_hex", "TEXT")?;
-        ensure_column(
-            &conn,
-            "messages",
-            "direction",
-            "TEXT NOT NULL DEFAULT 'received'",
-        )?;
-        ensure_column(&conn, "messages", "recorded_at", "INTEGER")?;
-        ensure_column(&conn, "messages", "kind", "INTEGER NOT NULL DEFAULT 9")?;
-        ensure_column(&conn, "messages", "tags_json", "TEXT")?;
-        ensure_column(&conn, "messages", "source_epoch", "INTEGER")?;
-        ensure_column(
-            &conn,
-            "account_state",
-            "last_transport_timestamp",
-            "INTEGER",
-        )?;
+        const EMPTY_TEXT: &str = "TEXT NOT NULL DEFAULT ''";
+        const ZERO: &str = "INTEGER NOT NULL DEFAULT 0";
+        for (table, column, definition) in [
+            ("groups", "profile_name", EMPTY_TEXT),
+            ("groups", "profile_description", EMPTY_TEXT),
+            ("groups", "image_hash_hex", EMPTY_TEXT),
+            ("groups", "image_key_hex", EMPTY_TEXT),
+            ("groups", "image_nonce_hex", EMPTY_TEXT),
+            ("groups", "image_upload_key_hex", EMPTY_TEXT),
+            ("groups", "image_media_type", "TEXT"),
+            ("groups", "admin_keys_hex", EMPTY_TEXT),
+            ("groups", "archived", ZERO),
+            ("groups", "pending_confirmation", ZERO),
+            ("groups", "welcomer_account_id_hex", "TEXT"),
+            ("groups", "via_welcome_message_id_hex", "TEXT"),
+            ("messages", "message_id_hex", "TEXT"),
+            ("messages", "direction", "TEXT NOT NULL DEFAULT 'received'"),
+            ("messages", "recorded_at", "INTEGER"),
+            ("messages", "kind", "INTEGER NOT NULL DEFAULT 9"),
+            ("messages", "tags_json", "TEXT"),
+            ("messages", "source_epoch", "INTEGER"),
+            ("account_state", "last_transport_timestamp", "INTEGER"),
+        ] {
+            ensure_column(&conn, table, column, definition)?;
+        }
         Ok(Self { conn })
     }
 
@@ -230,10 +194,7 @@ impl LegacyAccountProjectionDb {
             .query_map(params![limit_to_i64(crate::MAX_SEEN_EVENT_IDS)], |row| {
                 row.get::<_, String>(0)
             })?;
-        let mut seen_events = Vec::new();
-        for row in seen_rows {
-            seen_events.push(row?);
-        }
+        let seen_events = seen_rows.collect::<rusqlite::Result<Vec<_>>>()?;
 
         let mut group_statement = self.conn.prepare(
             "SELECT group_id_hex, endpoint, profile_name, profile_description,
@@ -316,6 +277,7 @@ impl LegacyAccountProjectionDb {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn save_state(&mut self, state: &AccountState) -> Result<(), AppError> {
         let now = unix_now_seconds() as i64;
         let tx = self.conn.transaction()?;
@@ -407,12 +369,8 @@ impl LegacyAccountProjectionDb {
                     &group.image.image_upload_key_hex,
                     &group.image.media_type,
                     admin_keys_hex,
-                    if group.archived { 1_i64 } else { 0_i64 },
-                    if group.pending_confirmation {
-                        1_i64
-                    } else {
-                        0_i64
-                    },
+                    i64::from(group.archived),
+                    i64::from(group.pending_confirmation),
                     &group.welcomer_account_id_hex,
                     &group.via_welcome_message_id_hex,
                     now
@@ -423,82 +381,39 @@ impl LegacyAccountProjectionDb {
                 .unknown_components
                 .iter()
                 .find(|component| component.component_id == AGENT_TEXT_STREAM_QUIC_COMPONENT_ID);
-            if let Some(agent_text_stream) = agent_text_stream {
-                tx.execute(
-                    "DELETE FROM group_app_components
-                     WHERE group_id_hex = ?1
-                       AND component_id NOT IN (?2, ?3, ?4, ?5, ?6)",
-                    params![
-                        &group.group_id_hex,
-                        i64::from(group.profile.component_id),
-                        i64::from(group.image.component_id),
-                        i64::from(group.admin_policy.component_id),
-                        i64::from(group.nostr_routing.component_id),
-                        i64::from(agent_text_stream.component_id),
-                    ],
-                )?;
-            } else {
-                tx.execute(
-                    "DELETE FROM group_app_components
-                     WHERE group_id_hex = ?1
-                       AND component_id NOT IN (?2, ?3, ?4, ?5)",
-                    params![
-                        &group.group_id_hex,
-                        i64::from(group.profile.component_id),
-                        i64::from(group.image.component_id),
-                        i64::from(group.admin_policy.component_id),
-                        i64::from(group.nostr_routing.component_id),
-                    ],
-                )?;
-            }
-
-            upsert_group_component(
-                &tx,
-                &group.group_id_hex,
-                group.profile.component_id,
-                &group.profile.component,
-                &group.profile.data_hex,
-                now,
-            )?;
-            upsert_group_component(
-                &tx,
-                &group.group_id_hex,
-                group.image.component_id,
-                &group.image.component,
-                &group.image.data_hex,
-                now,
-            )?;
-            upsert_group_component(
-                &tx,
-                &group.group_id_hex,
-                group.admin_policy.component_id,
-                &group.admin_policy.component,
-                &group.admin_policy.data_hex,
-                now,
-            )?;
-            upsert_group_component(
-                &tx,
-                &group.group_id_hex,
-                group.nostr_routing.component_id,
-                &group.nostr_routing.component,
-                &group.nostr_routing.data_hex,
-                now,
-            )?;
-            if let Some(agent_text_stream) = agent_text_stream {
-                upsert_group_component(
-                    &tx,
+            tx.execute(
+                "DELETE FROM group_app_components
+                 WHERE group_id_hex = ?1
+                   AND component_id NOT IN (?2, ?3, ?4, ?5, COALESCE(?6, ?5))",
+                params![
                     &group.group_id_hex,
-                    agent_text_stream.component_id,
-                    &agent_text_stream.component,
-                    &agent_text_stream.data_hex,
-                    now,
-                )?;
+                    group.profile.component_id,
+                    group.image.component_id,
+                    group.admin_policy.component_id,
+                    group.nostr_routing.component_id,
+                    agent_text_stream.map(|component| component.component_id),
+                ],
+            )?;
+            let upsert = |id, name: &str, data: &str| {
+                upsert_group_component(&tx, &group.group_id_hex, id, name, data, now)
+            };
+            let profile = &group.profile;
+            let image = &group.image;
+            let policy = &group.admin_policy;
+            let routing = &group.nostr_routing;
+            upsert(profile.component_id, &profile.component, &profile.data_hex)?;
+            upsert(image.component_id, &image.component, &image.data_hex)?;
+            upsert(policy.component_id, &policy.component, &policy.data_hex)?;
+            upsert(routing.component_id, &routing.component, &routing.data_hex)?;
+            if let Some(stream) = agent_text_stream {
+                upsert(stream.component_id, &stream.component, &stream.data_hex)?;
             }
         }
         tx.commit()?;
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn record_message(&self, message: &AppMessageProjection) -> Result<(), AppError> {
         let now = unix_now_seconds() as i64;
         let recorded_at = message
@@ -609,45 +524,18 @@ impl LegacyAccountProjectionDb {
             (None, Some(limit)) => statement.query_map(params![limit_to_i64(limit)], map_row)?,
             (None, None) => statement.query_map([], map_row)?,
         };
-        let mut messages = Vec::new();
-        for row in rows {
-            messages.push(row?);
-        }
-        Ok(messages)
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    pub(crate) fn message_count(&self) -> Result<usize, AppError> {
-        let count = self
-            .conn
-            .query_row("SELECT count(*) FROM messages", [], |row| {
-                row.get::<_, i64>(0)
-            })?;
-        Ok(count.try_into().unwrap_or_default())
-    }
-
+    #[cfg(test)]
     pub(crate) fn notification_settings(
         &self,
         account_label: &str,
         account_id_hex: &str,
     ) -> Result<NotificationSettings, AppError> {
         self.ensure_notification_settings(account_label, account_id_hex)?;
-        self.conn
-            .query_row(
-                "SELECT account_label, account_id_hex, local_notifications_enabled,
-                        native_push_enabled
-                 FROM notification_settings
-                 WHERE account_label = ?1",
-                params![account_label],
-                |row| {
-                    Ok(NotificationSettings {
-                        account_ref: row.get(0)?,
-                        account_id_hex: row.get(1)?,
-                        local_notifications_enabled: row.get::<_, i64>(2)? != 0,
-                        native_push_enabled: row.get::<_, i64>(3)? != 0,
-                    })
-                },
-            )
-            .map_err(Into::into)
+        self.existing_notification_settings(account_label)?
+            .ok_or_else(|| rusqlite::Error::QueryReturnedNoRows.into())
     }
 
     pub(crate) fn existing_notification_settings(
@@ -672,6 +560,7 @@ impl LegacyAccountProjectionDb {
         }))
     }
 
+    #[cfg(test)]
     pub(crate) fn set_local_notifications_enabled(
         &self,
         account_label: &str,
@@ -683,11 +572,12 @@ impl LegacyAccountProjectionDb {
             "UPDATE notification_settings
              SET local_notifications_enabled = ?2, updated_at_ms = ?3
              WHERE account_label = ?1",
-            params![account_label, bool_i64(enabled), unix_now_ms()],
+            params![account_label, i64::from(enabled), unix_now_ms()],
         )?;
         self.notification_settings(account_label, account_id_hex)
     }
 
+    #[cfg(test)]
     pub(crate) fn set_native_push_enabled(
         &self,
         account_label: &str,
@@ -699,11 +589,12 @@ impl LegacyAccountProjectionDb {
             "UPDATE notification_settings
              SET native_push_enabled = ?2, updated_at_ms = ?3
              WHERE account_label = ?1",
-            params![account_label, bool_i64(enabled), unix_now_ms()],
+            params![account_label, i64::from(enabled), unix_now_ms()],
         )?;
         self.notification_settings(account_label, account_id_hex)
     }
 
+    #[cfg(test)]
     fn ensure_notification_settings(
         &self,
         account_label: &str,
@@ -740,6 +631,7 @@ impl LegacyAccountProjectionDb {
         Ok(Some(stored_push_registration_from_row(row)?))
     }
 
+    #[cfg(test)]
     pub(crate) fn upsert_push_registration(
         &self,
         registration: PushRegistration,
@@ -777,7 +669,7 @@ impl LegacyAccountProjectionDb {
             params![
                 &registration.account_ref,
                 &registration.account_id_hex,
-                platform_i64(registration.platform),
+                i64::from(registration.platform.platform_byte()),
                 &registration.token_fingerprint,
                 token_bytes,
                 &registration.server_pubkey_hex,
@@ -791,32 +683,7 @@ impl LegacyAccountProjectionDb {
             .ok_or_else(|| AppError::InvalidPushToken("push registration was not stored".into()))
     }
 
-    pub(crate) fn mark_push_registration_shared(
-        &self,
-        account_label: &str,
-        shared_at_ms: i64,
-    ) -> Result<(), AppError> {
-        self.conn.execute(
-            "UPDATE push_registration
-             SET last_shared_at_ms = ?2, updated_at_ms = ?2
-             WHERE account_label = ?1",
-            params![account_label, shared_at_ms],
-        )?;
-        Ok(())
-    }
-
-    pub(crate) fn clear_push_registration(
-        &self,
-        account_label: &str,
-    ) -> Result<Option<StoredPushRegistration>, AppError> {
-        let existing = self.push_registration(account_label)?;
-        self.conn.execute(
-            "DELETE FROM push_registration WHERE account_label = ?1",
-            params![account_label],
-        )?;
-        Ok(existing)
-    }
-
+    #[cfg(test)]
     pub(crate) fn upsert_group_push_token(
         &self,
         token: &GroupPushTokenRecord,
@@ -837,8 +704,8 @@ impl LegacyAccountProjectionDb {
             params![
                 &token.group_id_hex,
                 &token.member_id_hex,
-                u32_i64(token.leaf_index),
-                platform_i64(token.platform),
+                i64::from(token.leaf_index),
+                i64::from(token.platform.platform_byte()),
                 &token.token_fingerprint,
                 &token.server_pubkey_hex,
                 &token.relay_hint,
@@ -847,26 +714,6 @@ impl LegacyAccountProjectionDb {
             ],
         )?;
         Ok(())
-    }
-
-    pub(crate) fn group_push_tokens(
-        &self,
-        group_id_hex: &str,
-    ) -> Result<Vec<GroupPushTokenRecord>, AppError> {
-        let mut statement = self.conn.prepare(
-            "SELECT group_id_hex, member_id_hex, leaf_index, platform,
-                    token_fingerprint, server_pubkey_hex, relay_hint,
-                    encrypted_token, updated_at_ms
-             FROM group_push_tokens
-             WHERE group_id_hex = ?1
-             ORDER BY member_id_hex, platform, server_pubkey_hex",
-        )?;
-        let rows = statement.query_map(params![group_id_hex], group_push_token_from_row)?;
-        let mut tokens = Vec::new();
-        for row in rows {
-            tokens.push(row?);
-        }
-        Ok(tokens)
     }
 
     pub(crate) fn all_group_push_tokens(&self) -> Result<Vec<GroupPushTokenRecord>, AppError> {
@@ -878,52 +725,10 @@ impl LegacyAccountProjectionDb {
              ORDER BY group_id_hex, member_id_hex, platform, server_pubkey_hex",
         )?;
         let rows = statement.query_map([], group_push_token_from_row)?;
-        let mut tokens = Vec::new();
-        for row in rows {
-            tokens.push(row?);
-        }
-        Ok(tokens)
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    pub(crate) fn remove_group_push_token(
-        &self,
-        group_id_hex: &str,
-        member_id_hex: &str,
-        platform: PushPlatform,
-        token_fingerprint: &str,
-        server_pubkey_hex: &str,
-    ) -> Result<(), AppError> {
-        self.conn.execute(
-            "DELETE FROM group_push_tokens
-             WHERE group_id_hex = ?1
-               AND member_id_hex = ?2
-               AND platform = ?3
-               AND token_fingerprint = ?4
-               AND server_pubkey_hex = ?5",
-            params![
-                group_id_hex,
-                member_id_hex,
-                platform_i64(platform),
-                token_fingerprint,
-                server_pubkey_hex,
-            ],
-        )?;
-        Ok(())
-    }
-
-    pub(crate) fn remove_group_push_tokens_for_member(
-        &self,
-        group_id_hex: &str,
-        member_id_hex: &str,
-    ) -> Result<(), AppError> {
-        self.conn.execute(
-            "DELETE FROM group_push_tokens
-             WHERE group_id_hex = ?1 AND member_id_hex = ?2",
-            params![group_id_hex, member_id_hex],
-        )?;
-        Ok(())
-    }
-
+    #[cfg(test)]
     pub(crate) fn prune_group_messages_before(
         &self,
         group_id_hex: &str,
@@ -942,6 +747,7 @@ impl LegacyAccountProjectionDb {
     }
 }
 
+#[cfg(test)]
 fn upsert_group_component(
     tx: &Transaction<'_>,
     group_id_hex: &str,
@@ -972,36 +778,8 @@ fn upsert_group_component(
     Ok(())
 }
 
-fn unix_now_seconds() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
 fn limit_to_i64(limit: usize) -> i64 {
     i64::try_from(limit).unwrap_or(i64::MAX)
-}
-
-fn unix_now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .try_into()
-        .unwrap_or(i64::MAX)
-}
-
-fn bool_i64(value: bool) -> i64 {
-    if value { 1 } else { 0 }
-}
-
-fn u32_i64(value: u32) -> i64 {
-    i64::from(value)
-}
-
-fn platform_i64(platform: PushPlatform) -> i64 {
-    i64::from(platform.platform_byte())
 }
 
 fn platform_from_i64(value: i64) -> Result<PushPlatform, rusqlite::Error> {
@@ -1060,14 +838,11 @@ fn group_push_token_from_row(
 fn parse_admin_keys_hex(value: &str) -> Vec<[u8; 32]> {
     value
         .split(',')
-        .filter_map(|key| {
-            let bytes = hex::decode(key).ok()?;
-            let array: [u8; 32] = bytes.try_into().ok()?;
-            Some(array)
-        })
+        .filter_map(|key| hex::decode(key).ok()?.try_into().ok())
         .collect()
 }
 
+#[cfg(test)]
 fn serialize_tags(tags: &[Vec<String>]) -> Result<Option<String>, AppError> {
     if tags.is_empty() {
         return Ok(None);

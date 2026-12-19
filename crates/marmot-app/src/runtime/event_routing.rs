@@ -106,10 +106,31 @@ pub(crate) fn runtime_group_event_route(event: &MarmotAppEvent) -> Option<(&str,
             group_id,
             ..
         } => Some((account_id_hex, group_id)),
-        MarmotAppEvent::GroupEvent(group_event) => match &group_event.event {
-            GroupEvent::MessageReceived { .. } | GroupEvent::AppMessageInvalidated { .. } => None,
-            event => Some((&group_event.account_id_hex, group_id_from_event(event))),
-        },
+        MarmotAppEvent::GroupEvent(group_event) => {
+            let group_id = match &group_event.event {
+                GroupEvent::MessageReceived { .. } | GroupEvent::AppMessageInvalidated { .. } => {
+                    return None;
+                }
+                GroupEvent::LocalGroupCopyTerminated { group_id, .. }
+                | GroupEvent::LocalGroupCopyRestored { group_id }
+                | GroupEvent::QueuedIntentRefused { group_id, .. }
+                | GroupEvent::GroupChangeNotDelivered { group_id, .. }
+                | GroupEvent::GroupMemberLeavesRemoved { group_id, .. }
+                | GroupEvent::GroupCreated { group_id }
+                | GroupEvent::GroupJoined { group_id, .. }
+                | GroupEvent::TransportObjectResourceRefused { group_id, .. }
+                | GroupEvent::GroupStateChanged { group_id, .. }
+                | GroupEvent::EpochChanged { group_id, .. }
+                | GroupEvent::CommitRolledBack { group_id, .. }
+                | GroupEvent::GroupStateInvalidated { group_id, .. }
+                | GroupEvent::GroupStateRevalidated { group_id, .. }
+                | GroupEvent::GroupUnrecoverable { group_id, .. }
+                | GroupEvent::PendingCommitRecovered { group_id, .. }
+                | GroupEvent::GroupHydrationQuarantined { group_id, .. }
+                | GroupEvent::GroupHydrationRecovered { group_id, .. } => group_id,
+            };
+            Some((&group_event.account_id_hex, group_id))
+        }
         MarmotAppEvent::ProjectionUpdated(_)
         | MarmotAppEvent::MessageReceived(_)
         | MarmotAppEvent::WelcomeDeliveryPending { .. }
@@ -134,42 +155,7 @@ pub(crate) fn runtime_group_event_route(event: &MarmotAppEvent) -> Option<(&str,
 }
 
 pub(crate) fn chat_list_event_route(event: &MarmotAppEvent) -> Option<(&str, &GroupId)> {
-    match event {
-        MarmotAppEvent::GroupJoined {
-            account_id_hex,
-            group_id,
-            ..
-        }
-        | MarmotAppEvent::GroupStateUpdated {
-            account_id_hex,
-            group_id,
-            ..
-        } => Some((account_id_hex, group_id)),
-        MarmotAppEvent::GroupEvent(group_event) => match &group_event.event {
-            GroupEvent::MessageReceived { .. } | GroupEvent::AppMessageInvalidated { .. } => None,
-            event => Some((&group_event.account_id_hex, group_id_from_event(event))),
-        },
-        MarmotAppEvent::ProjectionUpdated(_)
-        | MarmotAppEvent::MessageReceived(_)
-        | MarmotAppEvent::WelcomeDeliveryPending { .. }
-        | MarmotAppEvent::InviteDeliveryChanged { .. }
-        | MarmotAppEvent::EpochStallEscalated { .. }
-        | MarmotAppEvent::GroupChangeSuperseded { .. }
-        | MarmotAppEvent::HistoryNoticesChanged { .. }
-        | MarmotAppEvent::RecoveryStatusChanged { .. }
-        | MarmotAppEvent::LinkedDevicesChanged { .. }
-        | MarmotAppEvent::KeyPackageRefreshOverdueChanged { .. }
-        | MarmotAppEvent::RelayHealthChanged { .. }
-        | MarmotAppEvent::UnrecognizedSignInsChanged { .. }
-        | MarmotAppEvent::CompromiseWarningChanged { .. }
-        | MarmotAppEvent::PeerPqKeyAlertsChanged { .. }
-        | MarmotAppEvent::PendingExternalTreeInvitesChanged { .. }
-        | MarmotAppEvent::DeviceLinkChanged { .. }
-        | MarmotAppEvent::DeviceLinkActivityChanged { .. }
-        | MarmotAppEvent::ChatHistoryImportsChanged { .. }
-        | MarmotAppEvent::DeviceUnlinked { .. }
-        | MarmotAppEvent::AccountError(_) => None,
-    }
+    runtime_group_event_route(event)
 }
 
 pub(crate) fn chat_list_trigger_from_event(event: &MarmotAppEvent) -> ChatListUpdateTrigger {
@@ -222,29 +208,5 @@ pub(crate) fn chat_list_trigger_from_event(event: &MarmotAppEvent) -> ChatListUp
         | MarmotAppEvent::ChatHistoryImportsChanged { .. }
         | MarmotAppEvent::DeviceUnlinked { .. }
         | MarmotAppEvent::AccountError(_) => ChatListUpdateTrigger::SnapshotRefresh,
-    }
-}
-
-fn group_id_from_event(event: &GroupEvent) -> &GroupId {
-    match event {
-        GroupEvent::LocalGroupCopyTerminated { group_id, .. }
-        | GroupEvent::LocalGroupCopyRestored { group_id }
-        | GroupEvent::QueuedIntentRefused { group_id, .. }
-        | GroupEvent::GroupChangeNotDelivered { group_id, .. }
-        | GroupEvent::GroupMemberLeavesRemoved { group_id, .. }
-        | GroupEvent::GroupCreated { group_id }
-        | GroupEvent::GroupJoined { group_id, .. }
-        | GroupEvent::TransportObjectResourceRefused { group_id, .. }
-        | GroupEvent::MessageReceived { group_id, .. }
-        | GroupEvent::AppMessageInvalidated { group_id, .. }
-        | GroupEvent::GroupStateChanged { group_id, .. }
-        | GroupEvent::EpochChanged { group_id, .. }
-        | GroupEvent::CommitRolledBack { group_id, .. }
-        | GroupEvent::GroupStateInvalidated { group_id, .. }
-        | GroupEvent::GroupStateRevalidated { group_id, .. }
-        | GroupEvent::GroupUnrecoverable { group_id, .. }
-        | GroupEvent::PendingCommitRecovered { group_id, .. }
-        | GroupEvent::GroupHydrationQuarantined { group_id, .. }
-        | GroupEvent::GroupHydrationRecovered { group_id, .. } => group_id,
     }
 }

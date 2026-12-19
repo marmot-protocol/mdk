@@ -96,6 +96,11 @@ fn validate_policy(policy: &AttachmentDownloadPolicy) -> Result<(), AppError> {
         .map_err(|_| AppError::InvalidEncryptedMedia("invalid attachment download policy".into()))
 }
 
+enum ExplicitRequest {
+    Promote,
+    DownloadAgain,
+}
+
 impl MarmotAppRuntime {
     /// Read 1..=256 historical body removals for one account without starting
     /// a worker or network activity. Persist the next cursor only after applying
@@ -184,14 +189,38 @@ impl MarmotAppRuntime {
         &self,
         account_ref: &str,
         group: &GroupId,
+        target: AttachmentLocalTarget,
+    ) -> Result<Option<AttachmentAssetRef>, AppError> {
+        self.request_attachment(account_ref, group, target, ExplicitRequest::Promote)
+            .await
+    }
+    /// Explicitly request the exact current source, clearing removal/cancellation.
+    /// This persists demand; it does not wait for a worker or network readiness.
+    pub async fn download_attachment_again(
+        &self,
+        account_ref: &str,
+        group: &GroupId,
+        target: AttachmentLocalTarget,
+    ) -> Result<Option<AttachmentAssetRef>, AppError> {
+        self.request_attachment(account_ref, group, target, ExplicitRequest::DownloadAgain)
+            .await
+    }
+
+    async fn request_attachment(
+        &self,
+        account_ref: &str,
+        group: &GroupId,
         mut target: AttachmentLocalTarget,
+        request: ExplicitRequest,
     ) -> Result<Option<AttachmentAssetRef>, AppError> {
         super::attachment_access::validate_targets(std::slice::from_mut(&mut target))?;
         let group = hex::encode(group.as_slice());
         let result = self
             .attachment_read(account_ref, move |s, loopback| {
                 let now = crate::unix_now_seconds();
-                let Some(entry) = s.app_storage().attachment_control_entry(
+
+                let storage = s.app_storage();
+                let Some(entry) = storage.attachment_control_entry(
                     &group,
                     &target.message_id_hex,
                     &target.source_message_id_hex,
@@ -210,54 +239,16 @@ impl MarmotAppRuntime {
                     })?;
                 let parsed = crate::parse_media_attachment(&tag, Some(epoch), loopback)?;
                 let digest = crate::media::media_hash_from_reference(&parsed)?;
-                match s
-                    .app_storage()
-                    .request_explicit_attachment(&group, &entry, digest, now)?
-                {
-                    storage_sqlite::AttachmentDemand::Requested(reference) => Ok(Some(reference)),
-                    _ => Ok(None),
-                }
-            })
-            .await?;
-        self.wake_attachment_work();
-        Ok(result)
-    }
-    /// Explicitly request the exact current source, clearing removal/cancellation.
-    /// This persists demand; it does not wait for a worker or network readiness.
-    pub async fn download_attachment_again(
-        &self,
-        account_ref: &str,
-        group: &GroupId,
-        mut target: AttachmentLocalTarget,
-    ) -> Result<Option<AttachmentAssetRef>, AppError> {
-        super::attachment_access::validate_targets(std::slice::from_mut(&mut target))?;
-        let group = hex::encode(group.as_slice());
-        let result = self
-            .attachment_read(account_ref, move |s, loopback| {
-                let now = crate::unix_now_seconds();
-                let Some(entry) = s.app_storage().attachment_control_entry(
-                    &group,
-                    &target.message_id_hex,
-                    &target.source_message_id_hex,
-                    target.attachment_index,
-                    now,
-                )?
-                else {
-                    return Ok(None);
+
+                let demand = match request {
+                    ExplicitRequest::Promote => {
+                        storage.request_explicit_attachment(&group, &entry, digest, now)?
+                    }
+                    ExplicitRequest::DownloadAgain => {
+                        storage.request_attachment_download_again(&group, &entry, digest, now)?
+                    }
                 };
-                let Some(epoch) = entry.source_epoch else {
-                    return Ok(None);
-                };
-                let tag: Vec<String> =
-                    serde_json::from_value(entry.slot.clone()).map_err(|_| {
-                        AppError::InvalidEncryptedMedia("invalid attachment slot".into())
-                    })?;
-                let reference = crate::parse_media_attachment(&tag, Some(epoch), loopback)?;
-                let digest = crate::media::media_hash_from_reference(&reference)?;
-                match s
-                    .app_storage()
-                    .request_attachment_download_again(&group, &entry, digest, now)?
-                {
+                match demand {
                     storage_sqlite::AttachmentDemand::Requested(reference) => Ok(Some(reference)),
                     _ => Ok(None),
                 }
@@ -571,35 +562,14 @@ impl RuntimeAttachmentTransferSubscription {
         if *closed.borrow() || self.runtime.shared.lifecycle().ensure_running().is_err() {
             return Ok(None);
         }
-        if state.initial {
+        loop {
             // A handle may sit unused across deletion or account reconstruction.
             // Revalidate before exposing its first metadata frame too.
-            let storage_sqlite::AttachmentTransferFrame {
-                store_epoch: identity,
-                rows,
-                next_expiry,
-                ..
-            } = self.read_frame(&mut state.reading).await?;
-            if identity != self.identity
-                || *closed.borrow()
-                || self.runtime.shared.lifecycle().ensure_running().is_err()
-            {
-                self.close();
-                return Ok(None);
-            }
-            state.rows = rows;
-            state.next_expiry = next_expiry;
-            state.initial = false;
-            state.last = tokio::time::Instant::now();
-            state.read = state.last;
-            return Ok(Some(state.rows.clone()));
-        }
-        loop {
             // A read a cancelled call left in flight is collected before this
             // call waits for anything: its snapshot may predate notifications
             // that arrived since, and consuming them first would leave a state
             // change behind stale rows until another wake.
-            if state.reading.is_none() {
+            if !state.initial && state.reading.is_none() {
                 let mut at = match state.owed {
                     Some(at) => at,
                     None => {
@@ -688,11 +658,13 @@ impl RuntimeAttachmentTransferSubscription {
             state.read = tokio::time::Instant::now();
             state.owed = None;
             state.next_expiry = next_expiry;
-            if rows == state.rows {
+            if !state.initial && rows == state.rows {
                 continue;
             }
             let deadline = state.last + TRANSFER_FRAME_INTERVAL;
-            if changes_transfer_state(&state.rows, &rows) || state.read >= deadline {
+            if state.initial || changes_transfer_state(&state.rows, &rows) || state.read >= deadline
+            {
+                state.initial = false;
                 state.last = state.read;
                 state.rows = rows.clone();
                 return Ok(Some(rows));

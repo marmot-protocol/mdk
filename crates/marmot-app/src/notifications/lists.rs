@@ -4,16 +4,16 @@
 //! (push-notifications spec: "List response", "Removal", "Request, update,
 //! and announce (kind 447)", "Event size").
 
-use std::collections::HashSet;
+use base64::Engine as _;
 
 use serde::Serialize;
 
 use super::{
-    GroupPushTokenRecord, PUSH_MAX_GOSSIP_ENTRIES, PUSH_MAX_HAVE_ENTRIES, PUSH_VERSION,
-    PushGossipVersion, PushPlatform, PushTokenAnnouncePayload, PushTokenGossipEntry,
-    PushTokenGossipPayload, PushTokenRemovalEntry, PushTokenRemovalPayload, StoredGroupPushToken,
-    StoredGroupPushTokenV2, StoredPushTokenTombstone, StoredPushTokenTombstoneV2,
-    push_have_element, push_v2,
+    BASE64_STANDARD, GroupPushTokenRecord, PUSH_MAX_GOSSIP_ENTRIES, PUSH_MAX_HAVE_ENTRIES,
+    PUSH_VERSION, PushGossipVersion, PushHave, PushPlatform, PushTokenAnnouncePayload,
+    PushTokenGossipEntry, PushTokenGossipPayload, PushTokenRemovalEntry, PushTokenRemovalPayload,
+    StoredGroupPushToken, StoredGroupPushTokenV2, StoredPushTokenTombstone,
+    StoredPushTokenTombstoneV2, push_have_prefix, push_v2,
 };
 use crate::AppError;
 use crate::messages::{AppMessageIntent, build_inner_event, encode_inner_event};
@@ -55,21 +55,20 @@ pub(crate) fn push_gossip_lists(
     group_id_len: usize,
 ) -> Result<PushGossipLists, AppError> {
     let mut lists = PushGossipLists::default();
-    let mut records = Vec::with_capacity(tokens.len());
-    for stored in tokens {
-        if stored.record_digest.is_some() {
-            records.push(PushTokenGossipEntry::from_record(&stored.record));
-        } else {
+    let records = tokens.iter().filter_map(|stored| {
+        if stored.record_digest.is_none() {
             lists.unverified_records += 1;
+            return None;
         }
-    }
-    let mut removals = Vec::with_capacity(tombstones.len());
-    for tombstone in tombstones {
-        match &tombstone.removal {
-            Some(removal) => removals.push(PushTokenRemovalEntry::from_record(removal)),
-            None => lists.unsigned_tombstones += 1,
-        }
-    }
+        Some(PushTokenGossipEntry::from_record(&stored.record))
+    });
+    let removals = tombstones.iter().filter_map(|tombstone| {
+        let Some(removal) = &tombstone.removal else {
+            lists.unsigned_tombstones += 1;
+            return None;
+        };
+        Some(PushTokenRemovalEntry::from_record(removal))
+    });
     let lister = Lister {
         sender_hex,
         // Push v1 runs only in classical groups: post-quantum groups are
@@ -115,14 +114,8 @@ pub(crate) fn push_gossip_lists_v2(
     group_id_len: usize,
 ) -> Result<PushGossipLists, AppError> {
     let mut lists = PushGossipLists::default();
-    let records: Vec<push_v2::PushTokenGossipEntryV2> = tokens
-        .iter()
-        .map(|stored| stored.record.to_entry())
-        .collect();
-    let removals: Vec<push_v2::PushTokenRemovalEntryV2> = tombstones
-        .iter()
-        .map(|tombstone| tombstone.removal.to_entry())
-        .collect();
+    let records = tokens.iter().map(|stored| stored.record.to_entry());
+    let removals = tombstones.iter().map(|stored| stored.removal.to_entry());
     let lister = Lister {
         sender_hex,
         ciphersuite,
@@ -169,6 +162,27 @@ pub(crate) struct PushAnnounce {
     pub unknown_digests: usize,
 }
 
+#[derive(Default)]
+struct AnnouncedDigests {
+    seen: PushHave,
+    elements: Vec<String>,
+    unknown: usize,
+}
+
+impl AnnouncedDigests {
+    fn add(&mut self, digest: Option<&str>) {
+        match digest.and_then(push_have_prefix) {
+            Some(prefix)
+                if self.seen.insert(prefix) && self.elements.len() < PUSH_MAX_HAVE_ENTRIES =>
+            {
+                self.elements.push(BASE64_STANDARD.encode(prefix));
+            }
+            Some(_) => {}
+            None => self.unknown += 1,
+        }
+    }
+}
+
 /// The announce `sender_hex` sends in a group whose MLS group id is
 /// `group_id_len` bytes. `tokens` carries `own`, this device's current
 /// records there. `have` names `own`, then the records in `held` and the
@@ -196,9 +210,9 @@ pub(crate) fn push_announce(
                     && record.server_pubkey_hex == server_pubkey_hex
             })
         };
-    let mut digests = Vec::with_capacity(own.len() + held.len() + tombstones.len());
+    let mut digests = AnnouncedDigests::default();
     for record in own {
-        digests.push(Some(record.record_digest()?));
+        digests.add(Some(&record.record_digest()?));
     }
     for stored in held {
         let record = &stored.record;
@@ -208,7 +222,7 @@ pub(crate) fn push_announce(
             record.platform,
             &record.server_pubkey_hex,
         ) {
-            digests.push(stored.record_digest.clone());
+            digests.add(stored.record_digest.as_deref());
         }
     }
     for tombstone in tombstones {
@@ -220,17 +234,7 @@ pub(crate) fn push_announce(
                 &removal.server_pubkey_hex,
             )
         }) {
-            digests.push(Some(tombstone.record_digest.clone()));
-        }
-    }
-    let mut unknown_digests = 0;
-    let mut seen = HashSet::new();
-    let mut elements = Vec::with_capacity(digests.len());
-    for digest in digests {
-        match digest.as_deref().and_then(push_have_element) {
-            Some(element) if seen.insert(element.clone()) => elements.push(element),
-            Some(_) => {}
-            None => unknown_digests += 1,
+            digests.add(Some(&tombstone.record_digest));
         }
     }
 
@@ -250,7 +254,7 @@ pub(crate) fn push_announce(
         tokens: own.iter().map(PushTokenGossipEntry::from_record).collect(),
         have,
     };
-    build_announce_payload(&lister, elements, unknown_digests, &intent, &payload)
+    build_announce_payload(&lister, digests, &intent, &payload)
 }
 
 /// Build a `marmot-push-v2` kind 447 announce carrying this device's own
@@ -281,23 +285,9 @@ pub(crate) fn push_announce_v2(
                 && record.server_pubkey_hex == server_pubkey_hex
         })
     };
-    let mut elements = Vec::with_capacity(own.len() + held.len() + tombstones.len());
-    let mut seen = HashSet::new();
-    let mut unknown_digests = 0_usize;
-    let mut push_digest_hex = |digest_hex: &str| match hex::decode(digest_hex)
-        .ok()
-        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-    {
-        Some(digest) => {
-            let element = push_v2::push_v2_have_element(&digest);
-            if seen.insert(element.clone()) {
-                elements.push(element);
-            }
-        }
-        None => unknown_digests += 1,
-    };
+    let mut digests = AnnouncedDigests::default();
     for stored in own {
-        push_digest_hex(&stored.record_digest);
+        digests.add(Some(&stored.record_digest));
     }
     for stored in held {
         let record = &stored.record;
@@ -309,7 +299,7 @@ pub(crate) fn push_announce_v2(
             record.platform,
             &record.server_pubkey_hex,
         ) {
-            push_digest_hex(&stored.record_digest);
+            digests.add(Some(&stored.record_digest));
         }
     }
     for tombstone in tombstones {
@@ -322,7 +312,7 @@ pub(crate) fn push_announce_v2(
             removal.platform,
             &removal.server_pubkey_hex,
         ) {
-            push_digest_hex(&tombstone.record_digest);
+            digests.add(Some(&tombstone.record_digest));
         }
     }
 
@@ -340,16 +330,20 @@ pub(crate) fn push_announce_v2(
         tokens: own.iter().map(|stored| stored.record.to_entry()).collect(),
         have,
     };
-    build_announce_payload(&lister, elements, unknown_digests, &intent, &payload)
+    build_announce_payload(&lister, digests, &intent, &payload)
 }
 
 fn build_announce_payload<P: Serialize>(
     lister: &Lister<'_>,
-    mut elements: Vec<String>,
-    unknown_digests: usize,
+    digests: AnnouncedDigests,
     intent: &impl Fn(String) -> AppMessageIntent,
     payload: &impl Fn(Vec<String>) -> P,
 ) -> Result<PushAnnounce, AppError> {
+    let AnnouncedDigests {
+        mut elements,
+        unknown: unknown_digests,
+        seen,
+    } = digests;
     let max_inner = lister.max_inner_len();
     // As in `Lister::split`, each element adds its escaped length and a
     // separating comma.
@@ -358,13 +352,13 @@ fn build_announce_payload<P: Serialize>(
     let mut listed = 0;
     for element in &elements {
         let cost = usize::from(listed > 0) + escaped_len(&serde_json::to_string(element)?)?;
-        if listed == PUSH_MAX_HAVE_ENTRIES || len + cost > max_inner {
+        if len + cost > max_inner {
             break;
         }
         len += cost;
         listed += 1;
     }
-    let unlisted = elements.len() - listed;
+    let unlisted = seen.len() - listed;
     elements.truncate(listed);
     let content = serde_json::to_string(&payload(elements))?;
     if lister.inner_len(intent, content.clone())? > max_inner {
@@ -398,7 +392,7 @@ impl Lister<'_> {
     /// is returned.
     fn split<E, P>(
         &self,
-        entries: Vec<E>,
+        entries: impl Iterator<Item = E>,
         payload: impl Fn(Vec<E>) -> P,
         intent: impl Fn(String) -> AppMessageIntent,
         oversized: &mut usize,
@@ -407,7 +401,8 @@ impl Lister<'_> {
         E: Serialize,
         P: Serialize,
     {
-        if entries.is_empty() {
+        let mut entries = entries.peekable();
+        if entries.peek().is_none() {
             return Ok(Vec::new());
         }
         let fixed = self.inner_len(&intent, String::new())?

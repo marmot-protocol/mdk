@@ -49,34 +49,22 @@ impl MarmotRootRuntimeLease {
         fs_private::create_dir_all_private(root)?;
 
         #[cfg(unix)]
-        {
-            match prepared_root.try_acquire_private_exclusive_file_lease(std::ffi::OsStr::new(
-                MARMOT_ROOT_RUNTIME_LOCK_FILE,
-            )) {
-                Ok(lease) => Ok(Self { _lease: lease }),
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    Err(AppError::RuntimeBusy)
-                }
-                Err(error) => Err(AppError::Io(io::Error::new(
-                    error.kind(),
-                    format!("acquire Marmot root runtime lease: {error}"),
-                ))),
-            }
-        }
-
+        let lease = prepared_root.try_acquire_private_exclusive_file_lease(std::ffi::OsStr::new(
+            MARMOT_ROOT_RUNTIME_LOCK_FILE,
+        ));
         #[cfg(windows)]
-        {
-            let path = root.join(MARMOT_ROOT_RUNTIME_LOCK_FILE);
-            match fs_private::try_acquire_private_exclusive_file_lease(&path) {
-                Ok(lease) => Ok(Self { _lease: lease }),
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    Err(AppError::RuntimeBusy)
-                }
-                Err(error) => Err(AppError::Io(io::Error::new(
-                    error.kind(),
-                    format!("acquire Marmot root runtime lease: {error}"),
-                ))),
-            }
+        let lease = fs_private::try_acquire_private_exclusive_file_lease(
+            &root.join(MARMOT_ROOT_RUNTIME_LOCK_FILE),
+        );
+
+        #[cfg(any(unix, windows))]
+        match lease {
+            Ok(lease) => Ok(Self { _lease: lease }),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Err(AppError::RuntimeBusy),
+            Err(error) => Err(AppError::Io(io::Error::new(
+                error.kind(),
+                format!("acquire Marmot root runtime lease: {error}"),
+            ))),
         }
 
         #[cfg(not(any(unix, windows)))]
@@ -224,6 +212,17 @@ mod tests {
             remove_calls: AtomicUsize,
         }
 
+        impl TrackingSecretStore {
+            fn secret(&self, account: &AccountSummary) -> AccountHomeResult<String> {
+                self.keys
+                    .lock()
+                    .unwrap()
+                    .get(&account.account_id_hex)
+                    .cloned()
+                    .ok_or_else(|| AccountHomeError::SecretNotFound(account.account_id_hex.clone()))
+            }
+        }
+
         impl AccountSecretStore for TrackingSecretStore {
             fn has_secret_for_label(&self, _label: &str) -> AccountHomeResult<bool> {
                 Ok(false)
@@ -249,15 +248,7 @@ mod tests {
                 &self,
                 account: &AccountSummary,
             ) -> AccountHomeResult<nostr::prelude::Keys> {
-                let secret = self
-                    .keys
-                    .lock()
-                    .unwrap()
-                    .get(&account.account_id_hex)
-                    .ok_or_else(|| {
-                        AccountHomeError::SecretNotFound(account.account_id_hex.clone())
-                    })?
-                    .clone();
+                let secret = self.secret(account)?;
                 nostr::prelude::Keys::parse(&secret).map_err(|_| AccountHomeError::InvalidSecretKey)
             }
 
@@ -277,15 +268,7 @@ mod tests {
                 &self,
                 account: &AccountSummary,
             ) -> AccountHomeResult<zeroize::Zeroizing<[u8; 32]>> {
-                let secret = self
-                    .keys
-                    .lock()
-                    .unwrap()
-                    .get(&account.account_id_hex)
-                    .ok_or_else(|| {
-                        AccountHomeError::SecretNotFound(account.account_id_hex.clone())
-                    })?
-                    .clone();
+                let secret = self.secret(account)?;
                 let mut raw = zeroize::Zeroizing::new([0_u8; 32]);
                 hex::decode_to_slice(secret.trim(), &mut *raw)
                     .map_err(|_| AccountHomeError::InvalidSecretKey)?;
@@ -323,53 +306,37 @@ mod tests {
         assert_eq!(std::fs::read_dir(&cleanups_dir).unwrap().count(), 1);
 
         let owner = MarmotRootRuntimeLease::try_acquire(root.path()).unwrap();
-        let busy = MarmotApp::try_with_relays_and_account_home_and_config(
-            root.path(),
-            Vec::new(),
-            AccountHome::open_with_secret_store(root.path(), store.clone()),
-            MarmotAppConfig::white_noise(),
-        );
-        assert!(matches!(busy, Err(AppError::RuntimeBusy)));
-        assert_eq!(store.remove_calls.load(Ordering::SeqCst), 0);
-        assert!(
+        let try_open = |path: &Path| {
+            MarmotApp::try_with_relays_and_account_home_and_config(
+                path,
+                Vec::new(),
+                AccountHome::open_with_secret_store(root.path(), store.clone()),
+                MarmotAppConfig::white_noise(),
+            )
+        };
+        let has_secret = || {
             store
                 .has_secret_for_account_id(&account.account_id_hex)
                 .unwrap()
-        );
+        };
+        let busy = try_open(root.path());
+        assert!(matches!(busy, Err(AppError::RuntimeBusy)));
+        assert_eq!(store.remove_calls.load(Ordering::SeqCst), 0);
+        assert!(has_secret());
         assert_eq!(std::fs::read_dir(&cleanups_dir).unwrap().count(), 1);
         drop(owner);
 
         // A mismatched unleased AccountHome must never be reconciled when a
         // different root is leased.
         let other_root = tempfile::tempdir().unwrap();
-        let _other_app = MarmotApp::try_with_relays_and_account_home_and_config(
-            other_root.path(),
-            Vec::new(),
-            AccountHome::open_with_secret_store(root.path(), store.clone()),
-            MarmotAppConfig::white_noise(),
-        )
-        .unwrap();
+        let other_app = try_open(other_root.path()).unwrap();
         assert_eq!(store.remove_calls.load(Ordering::SeqCst), 0);
-        assert!(
-            store
-                .has_secret_for_account_id(&account.account_id_hex)
-                .unwrap()
-        );
-        drop(_other_app);
+        assert!(has_secret());
+        drop(other_app);
 
-        let app = MarmotApp::try_with_relays_and_account_home_and_config(
-            root.path(),
-            Vec::new(),
-            AccountHome::open_with_secret_store(root.path(), store.clone()),
-            MarmotAppConfig::white_noise(),
-        )
-        .unwrap();
+        let app = try_open(root.path()).unwrap();
         assert_eq!(store.remove_calls.load(Ordering::SeqCst), 1);
-        assert!(
-            !store
-                .has_secret_for_account_id(&account.account_id_hex)
-                .unwrap()
-        );
+        assert!(!has_secret());
         assert_eq!(std::fs::read_dir(&cleanups_dir).unwrap().count(), 0);
         drop(app);
     }

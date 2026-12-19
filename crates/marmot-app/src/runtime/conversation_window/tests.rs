@@ -153,6 +153,17 @@ impl Fixture {
         self.add_sender(i, &"bb".repeat(32));
     }
     fn add_sender(&self, i: usize, sender: &str) {
+        self.record(i, sender, 9, format!("message {i}"), vec![], 100);
+    }
+    fn record(
+        &self,
+        i: usize,
+        sender: &str,
+        kind: u64,
+        plaintext: String,
+        tags: Vec<Vec<String>>,
+        base: u64,
+    ) {
         self.store
             .app_storage()
             .record_app_event(&StoredAppEvent {
@@ -162,11 +173,11 @@ impl Fixture {
                 source_epoch: Some(1),
                 direction: "received".into(),
                 sender: sender.to_owned(),
-                plaintext: format!("message {i}"),
-                kind: 9,
-                tags: vec![],
-                recorded_at: 100 + i as u64,
-                received_at: 100 + i as u64,
+                plaintext,
+                kind,
+                tags,
+                recorded_at: base + i as u64,
+                received_at: base + i as u64,
                 origin_commit_id: None,
                 moderation_grant: false,
             })
@@ -233,9 +244,101 @@ impl Fixture {
         }
         subscription
     }
+    async fn open_local(
+        &self,
+        target: ConversationOpenTarget,
+        limit: usize,
+    ) -> RuntimeConversationWindowSubscription {
+        self.runtime
+            .open_conversation_window(
+                "alice",
+                &self.group,
+                ConversationOpenQuery { target, limit },
+            )
+            .await
+            .unwrap()
+    }
+    async fn stop_worker(&self) {
+        let worker = self
+            .runtime
+            .accounts
+            .workers
+            .lock()
+            .await
+            .remove(&self.account)
+            .unwrap();
+        worker.shutdown().await;
+    }
+    async fn commands(&self) -> crate::runtime::WorkerCommands {
+        self.runtime.accounts.workers.lock().await[&self.account]
+            .commands
+            .clone()
+    }
+    fn store_epoch(&self) -> Vec<u8> {
+        self.store
+            .app_storage()
+            .chat_presentation_version()
+            .unwrap()
+            .store_epoch
+    }
+    async fn request_checkpoint(
+        &self,
+        worker: &crate::runtime::WorkerCommands,
+        query: ConversationWindowQuery,
+        store_epoch: Vec<u8>,
+    ) -> oneshot::Receiver<Result<CapturedConversation, ConversationWindowError>> {
+        let (respond, response) = ReadReply::unobserved();
+        worker
+            .send(AccountWorkerCommand::CaptureConversation {
+                queued: None,
+                group_id: self.group.clone(),
+                query: Box::new(query),
+                store_epoch,
+                observer: None,
+                respond,
+            })
+            .await
+            .unwrap();
+        response
+    }
+    fn reader(
+        &self,
+        worker: crate::runtime::WorkerCommands,
+        store_epoch: Vec<u8>,
+        send_capture: Arc<SendCapture>,
+    ) -> Reader {
+        Reader {
+            telemetry: self.runtime.shared.observer.performance().clone(),
+            authority_ready: None,
+            send_ready: None,
+            app: self.app.clone(),
+            label: "alice".into(),
+            account_id: self.account.clone(),
+            group: self.group.clone(),
+            store_epoch,
+            worker: watch::channel(Some(Ok(worker.into()))).1,
+            send_capture,
+        }
+    }
     async fn close(self) {
         self.runtime.shutdown_and_close().await.unwrap();
     }
+}
+fn latest_query(limit: usize) -> ConversationWindowQuery {
+    ConversationWindowQuery {
+        opening: ConversationOpenQuery {
+            target: ConversationOpenTarget::Latest,
+            limit,
+        },
+        before_anchor: None,
+    }
+}
+async fn assert_quiet(sub: &mut RuntimeConversationWindowSubscription, millis: u64) {
+    assert!(
+        timeout(Duration::from_millis(millis), sub.recv())
+            .await
+            .is_err()
+    );
 }
 fn id(i: usize) -> String {
     format!("{i:064x}")
@@ -289,18 +392,7 @@ async fn open_combines_first_unread_draft_identity_and_permissions_without_marki
         .mark_timeline_message_read(&f.account, &f.group_hex(), &id(3), &|_, _| false)
         .unwrap();
     f.draft("unsent");
-    let mut sub = f
-        .runtime
-        .open_conversation_window(
-            "alice",
-            &f.group,
-            ConversationOpenQuery {
-                target: ConversationOpenTarget::Automatic,
-                limit: 5,
-            },
-        )
-        .await
-        .unwrap();
+    let mut sub = f.open_local(ConversationOpenTarget::Automatic, 5).await;
     assert!(matches!(
         sub.snapshot.anchor,
         ConversationOpenAnchorOutcome::FirstUnread { .. }
@@ -686,11 +778,7 @@ async fn lag_recovers_newer_draft_and_missing_explicit_target_does_not_close_han
             .await,
         Err(ConversationWindowError::Query(_))
     ));
-    assert!(
-        timeout(Duration::from_millis(20), sub.recv())
-            .await
-            .is_err()
-    );
+    assert_quiet(&mut sub, 20).await;
     f.store
         .app_storage()
         .save_message_draft(&f.group_hex(), "newest", None, &[])
@@ -811,11 +899,7 @@ async fn draft_acceptance_cannot_erase_newer_edit_and_unrelated_signals_do_not_r
     // An unchanged account-wide invalidation may read once but must not create a redraw loop.
     let before = f.captures.load(Ordering::SeqCst);
     f.signal();
-    assert!(
-        timeout(Duration::from_millis(100), sub.recv())
-            .await
-            .is_err()
-    );
+    assert_quiet(&mut sub, 100).await;
     assert_eq!(f.captures.load(Ordering::SeqCst), before + 1);
     f.close().await;
 }
@@ -823,15 +907,7 @@ async fn draft_acceptance_cannot_erase_newer_edit_and_unrelated_signals_do_not_r
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn production_worker_opens_and_shutdown_closes_window() {
     let f = Fixture::new(8).await;
-    let worker = f
-        .runtime
-        .accounts
-        .workers
-        .lock()
-        .await
-        .remove(&f.account)
-        .unwrap();
-    worker.shutdown().await; // releases the real AppClient before ordinary worker startup
+    f.stop_worker().await;
     let mut sub = f.open(ConversationOpenTarget::Latest, 5).await;
     assert_eq!(ids(&sub.snapshot).last(), Some(&id(7)));
     assert!(sub.snapshot.presentation.header.capabilities.can_send);
@@ -960,11 +1036,7 @@ async fn latest_follows_arrivals_but_history_paging_retains_the_viewport() {
     // Matching labels must not accidentally cross account or group boundaries.
     f.projection_event("alice", &f.group_hex());
     f.projection_event(&f.account, &hex::encode([99; 16]));
-    assert!(
-        timeout(Duration::from_millis(100), sub.recv())
-            .await
-            .is_err()
-    );
+    assert_quiet(&mut sub, 100).await;
     assert_eq!(f.captures.load(Ordering::SeqCst), captures);
     // This is the production projection event bus, with no presentation/draft wakeup.
     f.projection_event(&f.account, &f.group_hex());
@@ -1127,16 +1199,7 @@ async fn production_reconnect_backoff_keeps_conversation_captures_retryable() {
         .unwrap();
     worker.shutdown().await;
     let sub = f.open(ConversationOpenTarget::Latest, 3).await;
-    let commands = f
-        .runtime
-        .accounts
-        .workers
-        .lock()
-        .await
-        .get(&f.account)
-        .unwrap()
-        .commands
-        .clone();
+    let commands = f.commands().await;
     tokio::time::pause();
     f.runtime
         .shared_services()
@@ -1161,12 +1224,7 @@ async fn production_reconnect_backoff_keeps_conversation_captures_retryable() {
                 queued: None,
                 group_id: f.group.clone(),
                 query: Box::default(),
-                store_epoch: f
-                    .store
-                    .app_storage()
-                    .chat_presentation_version()
-                    .unwrap()
-                    .store_epoch,
+                store_epoch: f.store_epoch(),
                 observer: None,
                 respond,
             })
@@ -1208,28 +1266,19 @@ async fn conversation_viewer_reaction_updates_after_add_and_remove() {
     use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_DELETE, MARMOT_APP_EVENT_KIND_REACTION};
     let f = Fixture::new(1).await;
     let record = |number: usize, sender: &str, kind: u64, target: String| {
-        f.store
-            .app_storage()
-            .record_app_event(&StoredAppEvent {
-                group_id_hex: f.group_hex(),
-                message_id_hex: id(number),
-                source_message_id_hex: Some(id(number + 10000)),
-                source_epoch: Some(1),
-                direction: "received".into(),
-                sender: sender.into(),
-                plaintext: if kind == MARMOT_APP_EVENT_KIND_REACTION {
-                    "👍".into()
-                } else {
-                    String::new()
-                },
-                kind,
-                tags: vec![vec!["e".into(), target]],
-                recorded_at: number as u64 + 200,
-                received_at: number as u64 + 200,
-                origin_commit_id: None,
-                moderation_grant: false,
-            })
-            .unwrap();
+        let plaintext = if kind == MARMOT_APP_EVENT_KIND_REACTION {
+            "👍".into()
+        } else {
+            String::new()
+        };
+        f.record(
+            number,
+            sender,
+            kind,
+            plaintext,
+            vec![vec!["e".into(), target]],
+            200,
+        );
     };
     let peer = id(1);
     record(20, &peer, MARMOT_APP_EVENT_KIND_REACTION, id(0));
@@ -1279,24 +1328,7 @@ async fn conversation_mentions_viewer_survives_paging_edits_and_live_updates() {
         .unwrap();
 
     let record = |number: usize, kind: u64, plaintext: String, tags: Vec<Vec<String>>| {
-        f.store
-            .app_storage()
-            .record_app_event(&StoredAppEvent {
-                group_id_hex: f.group_hex(),
-                message_id_hex: id(number),
-                source_message_id_hex: Some(id(number + 10000)),
-                source_epoch: Some(1),
-                direction: "received".into(),
-                sender: peer.clone(),
-                plaintext,
-                kind,
-                tags,
-                recorded_at: number as u64 + 500,
-                received_at: number as u64 + 500,
-                origin_commit_id: None,
-                moderation_grant: false,
-            })
-            .unwrap();
+        f.record(number, &peer, kind, plaintext, tags, 500);
     };
 
     // Row 10 (older): protocol-tag-only mention with viewer past MAX_CONVERSATION_MENTIONS.
@@ -1370,6 +1402,13 @@ async fn conversation_mentions_viewer_survives_paging_edits_and_live_updates() {
         seen_sequence = next(&mut sub).await.revision.sequence;
     }
 
+    let refresh = || {
+        f.store
+            .app_storage()
+            .refresh_chat_list_row(&viewer, &f.group_hex(), &classifier)
+            .unwrap();
+        f.projection_event(&viewer, &f.group_hex());
+    };
     // Live edit on row 12 removing inline text preserves original mention classification.
     record(
         13,
@@ -1377,11 +1416,7 @@ async fn conversation_mentions_viewer_survives_paging_edits_and_live_updates() {
         "edited without handle".into(),
         vec![vec!["e".into(), id(12)]],
     );
-    f.store
-        .app_storage()
-        .refresh_chat_list_row(&viewer, &f.group_hex(), &classifier)
-        .unwrap();
-    f.projection_event(&viewer, &f.group_hex());
+    refresh();
     let edited = next(&mut sub).await;
     assert!(edited.revision.sequence > latest.revision.sequence);
     let edited_12 = edited
@@ -1400,11 +1435,7 @@ async fn conversation_mentions_viewer_survives_paging_edits_and_live_updates() {
         "live tag-only".into(),
         vec![vec!["p".into(), viewer.clone()]],
     );
-    f.store
-        .app_storage()
-        .refresh_chat_list_row(&viewer, &f.group_hex(), &classifier)
-        .unwrap();
-    f.projection_event(&viewer, &f.group_hex());
+    refresh();
     let arrived = next(&mut sub).await;
     assert_eq!(arrived.read_state.unread_mention_count, 3);
     let arrived_14 = arrived
@@ -1422,11 +1453,7 @@ async fn conversation_mentions_viewer_survives_paging_edits_and_live_updates() {
         String::new(),
         vec![vec!["e".into(), id(14)]],
     );
-    f.store
-        .app_storage()
-        .refresh_chat_list_row(&viewer, &f.group_hex(), &classifier)
-        .unwrap();
-    f.projection_event(&viewer, &f.group_hex());
+    refresh();
     let deleted = next(&mut sub).await;
     assert_eq!(deleted.read_state.unread_mention_count, 2);
     let deleted_14 = deleted
@@ -1536,16 +1563,7 @@ async fn cold_capture_does_not_force_group_hydration() {
         client.runtime.session().unhydrated_group_ids(),
         vec![f.group.clone()]
     );
-    let result = capture_conversation(
-        &mut client,
-        &f.group,
-        Default::default(),
-        &f.store
-            .app_storage()
-            .chat_presentation_version()
-            .unwrap()
-            .store_epoch,
-    );
+    let result = capture_conversation(&mut client, &f.group, Default::default(), &f.store_epoch());
     assert!(matches!(result, Err(ConversationWindowError::NotReady)));
     assert_eq!(
         client.runtime.session().unhydrated_group_ids(),
@@ -1568,20 +1586,10 @@ async fn send_checkpoints_are_query_scoped_coherent_and_released_on_close() {
         .unwrap();
     worker.shutdown().await;
     let mut client = f.app.client("alice").await.unwrap();
-    let query = ConversationWindowQuery {
-        opening: ConversationOpenQuery {
-            target: ConversationOpenTarget::Latest,
-            limit: 5,
-        },
-        before_anchor: None,
-    };
+    let query = latest_query(5);
     let observer = Arc::new(SendCapture::new(
         f.group.clone(),
-        f.store
-            .app_storage()
-            .chat_presentation_version()
-            .unwrap()
-            .store_epoch,
+        f.store_epoch(),
         query.clone(),
     ));
     client.register_conversation_capture(Some(Arc::downgrade(&observer)));
@@ -1639,11 +1647,7 @@ async fn send_checkpoints_are_query_scoped_coherent_and_released_on_close() {
         .unwrap();
     let other = Arc::new(SendCapture::new(
         other_group.clone(),
-        f.store
-            .app_storage()
-            .chat_presentation_version()
-            .unwrap()
-            .store_epoch,
+        f.store_epoch(),
         query.clone(),
     ));
     client.register_conversation_capture(Some(Arc::downgrade(&other)));
@@ -1721,18 +1725,8 @@ async fn an_open_window_hints_its_groups_recovery_routes() {
 
     let capture = Arc::new(SendCapture::new(
         f.group.clone(),
-        f.store
-            .app_storage()
-            .chat_presentation_version()
-            .unwrap()
-            .store_epoch,
-        ConversationWindowQuery {
-            opening: ConversationOpenQuery {
-                target: ConversationOpenTarget::Latest,
-                limit: 5,
-            },
-            before_anchor: None,
-        },
+        f.store_epoch(),
+        latest_query(5),
     ));
     client.register_conversation_capture(Some(Arc::downgrade(&capture)));
     assert!(hinted(&client));
@@ -1746,34 +1740,12 @@ async fn an_open_window_hints_its_groups_recovery_routes() {
 async fn checkpoint_older_than_drained_draft_invalidation_is_followed_by_a_fresh_read() {
     let f = Fixture::new(5).await;
     let initial = f.open(ConversationOpenTarget::Latest, 5).await.snapshot;
-    let worker = f.runtime.accounts.workers.lock().await[&f.account]
-        .commands
-        .clone();
-    let query = ConversationWindowQuery {
-        opening: ConversationOpenQuery {
-            target: ConversationOpenTarget::Latest,
-            limit: 5,
-        },
-        before_anchor: None,
-    };
-    let epoch = f
-        .store
-        .app_storage()
-        .chat_presentation_version()
-        .unwrap()
-        .store_epoch;
-    let (respond, response) = ReadReply::unobserved();
-    worker
-        .send(AccountWorkerCommand::CaptureConversation {
-            queued: None,
-            group_id: f.group.clone(),
-            query: Box::new(query.clone()),
-            store_epoch: epoch.clone(),
-            observer: None,
-            respond,
-        })
-        .await
-        .unwrap();
+    let worker = f.commands().await;
+    let query = latest_query(5);
+    let epoch = f.store_epoch();
+    let response = f
+        .request_checkpoint(&worker, query.clone(), epoch.clone())
+        .await;
     let checkpoint = response.await.unwrap().unwrap();
     let capture = Arc::new(SendCapture::new(
         f.group.clone(),
@@ -1781,26 +1753,8 @@ async fn checkpoint_older_than_drained_draft_invalidation_is_followed_by_a_fresh
         query.clone(),
     ));
     capture.state.lock().unwrap().pending = Some(checkpoint);
-    let reader = Reader {
-        telemetry: f.runtime.shared.observer.performance().clone(),
-        authority_ready: None,
-        send_ready: None,
-        app: f.app.clone(),
-        label: "alice".into(),
-        account_id: f.account.clone(),
-        group: f.group.clone(),
-        store_epoch: epoch,
-        worker: watch::channel(Some(Ok(worker.into()))).1,
-        send_capture: capture,
-    };
-    let sources = Sources {
-        avatars: f.app.inner.presentation_signals.avatars.subscribe(),
-        events: f.runtime.events.subscribe(),
-        profiles: f.app.inner.presentation_signals.profile_updates.subscribe(),
-        presentation: f.app.inner.presentation_signals.updates.subscribe(),
-        drafts: f.app.inner.presentation_signals.drafts.subscribe(),
-        stopping: f.runtime.shared.lifecycle().subscribe_shutdown(),
-    };
+    let reader = f.reader(worker, epoch, capture);
+    let sources = Sources::subscribe(&f.runtime);
     let resets = f.app.inner.presentation_signals.account_resets.subscribe();
     // Deliberately enqueue this between the checkpoint and run's first drain.
     // No subsequent invalidation or send completion will rescue a stale read.
@@ -1857,11 +1811,7 @@ async fn busy_live_window_keeps_complete_snapshot_until_coherent_membership_upda
     );
     // A delayed live capture must not publish either downgraded permissions
     // or fresh membership combined with the old live authority.
-    assert!(
-        timeout(Duration::from_millis(100), sub.recv())
-            .await
-            .is_err()
-    );
+    assert_quiet(&mut sub, 100).await;
     f.mode.store(0, Ordering::SeqCst);
     f.release.notify_one();
     let updated = timeout(Duration::from_millis(500), read)
@@ -1887,11 +1837,7 @@ async fn busy_live_window_does_not_disable_composer() {
     let mut sub = f.open(ConversationOpenTarget::Latest, 5).await;
     f.mode.store(1, Ordering::SeqCst);
     f.draft("changed while sync is busy");
-    assert!(
-        timeout(Duration::from_millis(150), sub.recv())
-            .await
-            .is_err()
-    );
+    assert_quiet(&mut sub, 150).await;
     assert!(sub.snapshot.presentation.header.capabilities.can_send);
     f.mode.store(2, Ordering::SeqCst);
     assert!(
@@ -1927,25 +1873,10 @@ async fn transient_worker_acquisition_failure_retries_without_closing_local_wind
     f.runtime
         .accounts
         .set_account_tearing_down(&f.account, true);
-    let mut sub = f
-        .runtime
-        .open_conversation_window(
-            "alice",
-            &f.group,
-            ConversationOpenQuery {
-                target: ConversationOpenTarget::Latest,
-                limit: 5,
-            },
-        )
-        .await
-        .unwrap();
+    let mut sub = f.open_local(ConversationOpenTarget::Latest, 5).await;
     // Reconcile deliberately cannot start this account yet. That temporary
     // missing-worker result must not become a terminal stream error.
-    assert!(
-        timeout(Duration::from_millis(150), sub.recv())
-            .await
-            .is_err()
-    );
+    assert_quiet(&mut sub, 150).await;
     f.draft("still usable locally");
     let local = next(&mut sub).await;
     assert!(local.presentation.header.epoch.is_none());
@@ -2000,18 +1931,7 @@ async fn closing_window_cannot_abandon_reconcile_worker_teardown() {
             tasks: Default::default(),
         },
     );
-    let mut sub = f
-        .runtime
-        .open_conversation_window(
-            "alice",
-            &f.group,
-            ConversationOpenQuery {
-                target: ConversationOpenTarget::Latest,
-                limit: 5,
-            },
-        )
-        .await
-        .unwrap();
+    let mut sub = f.open_local(ConversationOpenTarget::Latest, 5).await;
     timeout(Duration::from_secs(5), entered.notified())
         .await
         .unwrap();
@@ -2049,16 +1969,7 @@ async fn closing_window_cannot_abandon_reconcile_worker_teardown() {
 async fn live_window_waits_for_queue_capacity_without_a_display_retry_delay() {
     let f = Fixture::new(8).await;
     let sub = f.open(ConversationOpenTarget::Latest, 5).await;
-    let sender = f
-        .runtime
-        .accounts
-        .workers
-        .lock()
-        .await
-        .get(&f.account)
-        .unwrap()
-        .commands
-        .clone();
+    let sender = f.commands().await;
     let permits = sender.reserve_many(8).await.unwrap();
     let handle = sub.window_handle();
     let revision = sub.snapshot.revision.clone();
@@ -2261,35 +2172,13 @@ fn return_to_latest_reuses_checkpoint_when_background_presentation_is_cancelled(
         .block_on(async {
             let f = Fixture::new(5).await;
             let initial = f.open(ConversationOpenTarget::Latest, 5).await.snapshot;
-            let worker = f.runtime.accounts.workers.lock().await[&f.account]
-                .commands
-                .clone();
-            let query = ConversationWindowQuery {
-                opening: ConversationOpenQuery {
-                    target: ConversationOpenTarget::Latest,
-                    limit: 5,
-                },
-                before_anchor: None,
-            };
-            let epoch = f
-                .store
-                .app_storage()
-                .chat_presentation_version()
-                .unwrap()
-                .store_epoch;
+            let worker = f.commands().await;
+            let query = latest_query(5);
+            let epoch = f.store_epoch();
             f.draft("checkpoint composer");
-            let (respond, response) = ReadReply::unobserved();
-            worker
-                .send(AccountWorkerCommand::CaptureConversation {
-                    queued: None,
-                    group_id: f.group.clone(),
-                    query: Box::new(query.clone()),
-                    store_epoch: epoch.clone(),
-                    observer: None,
-                    respond,
-                })
-                .await
-                .unwrap();
+            let response = f
+                .request_checkpoint(&worker, query.clone(), epoch.clone())
+                .await;
             let capture = Arc::new(SendCapture::new(
                 f.group.clone(),
                 epoch.clone(),
@@ -2300,26 +2189,8 @@ fn return_to_latest_reuses_checkpoint_when_background_presentation_is_cancelled(
             // Any fallback worker read stays blocked, like relay publication.
             f.mode.store(5, Ordering::SeqCst);
             let telemetry = f.runtime.shared.observer.performance().clone();
-            let reader = Reader {
-                telemetry: telemetry.clone(),
-                authority_ready: None,
-                send_ready: None,
-                app: f.app.clone(),
-                label: "alice".into(),
-                account_id: f.account.clone(),
-                group: f.group.clone(),
-                store_epoch: epoch,
-                worker: watch::channel(Some(Ok(worker.into()))).1,
-                send_capture: capture.clone(),
-            };
-            let sources = Sources {
-                avatars: f.app.inner.presentation_signals.avatars.subscribe(),
-                events: f.runtime.events.subscribe(),
-                profiles: f.app.inner.presentation_signals.profile_updates.subscribe(),
-                presentation: f.app.inner.presentation_signals.updates.subscribe(),
-                drafts: f.app.inner.presentation_signals.drafts.subscribe(),
-                stopping: f.runtime.shared.lifecycle().subscribe_shutdown(),
-            };
+            let reader = f.reader(worker, epoch, capture.clone());
+            let sources = Sources::subscribe(&f.runtime);
             let resets = f.app.inner.presentation_signals.account_resets.subscribe();
             let (commands, command_rx) = mpsc::channel(8);
             let (updates, changes) = watch::channel(Ok(initial.clone()));
@@ -2419,12 +2290,7 @@ async fn send_checkpoint_capture_cost() {
         .unwrap();
     worker.shutdown().await;
     let mut client = f.app.client("alice").await.unwrap();
-    let epoch = f
-        .store
-        .app_storage()
-        .chat_presentation_version()
-        .unwrap()
-        .store_epoch;
+    let epoch = f.store_epoch();
     for (label, target) in [
         ("tail", ConversationOpenTarget::Latest),
         ("history", ConversationOpenTarget::Message(id(50))),
@@ -2483,25 +2349,23 @@ async fn publication_checkpoint_refreshes_epoch_and_dirty_rows_without_reviving_
         .await;
     let mut client = f.app.client("alice").await.unwrap();
     let query = ConversationWindowQuery::default();
-    let store_epoch = f
-        .store
-        .app_storage()
-        .chat_presentation_version()
-        .unwrap()
-        .store_epoch;
+    let store_epoch = f.store_epoch();
     let observer = Arc::new(SendCapture::new(
         f.group.clone(),
         store_epoch.clone(),
         query.clone(),
     ));
     let observers = vec![Arc::downgrade(&observer)];
-    publish_conversation_captures_from_session(
-        &observers,
-        client.runtime.group_authority_view(),
-        &f.app,
-        "alice",
-        &f.group,
-    );
+    let publish = |client: &AppClient| {
+        publish_conversation_captures_from_session(
+            &observers,
+            client.runtime.group_authority_view(),
+            &f.app,
+            "alice",
+            &f.group,
+        );
+    };
+    publish(&client);
     let old_epoch = observer.take().unwrap().authority.unwrap().facts.epoch;
     client
         .update_group_profile(&f.group, Some("new epoch"), None)
@@ -2525,13 +2389,7 @@ async fn publication_checkpoint_refreshes_epoch_and_dirty_rows_without_reviving_
             .conversation_account_snapshot(&f.group_hex(), query.clone()),
         Err(ConversationOpenError::ReadStateNotReady)
     ));
-    publish_conversation_captures_from_session(
-        &observers,
-        client.runtime.group_authority_view(),
-        &f.app,
-        "alice",
-        &f.group,
-    );
+    publish(&client);
     let captured = observer
         .take()
         .expect("dirty projection is repaired at the live boundary");
@@ -2548,13 +2406,7 @@ async fn publication_checkpoint_refreshes_epoch_and_dirty_rows_without_reviving_
     f.app
         .set_group_self_membership("alice", &f.group_hex(), crate::SelfMembership::Removed)
         .unwrap();
-    publish_conversation_captures_from_session(
-        &observers,
-        client.runtime.group_authority_view(),
-        &f.app,
-        "alice",
-        &f.group,
-    );
+    publish(&client);
     assert_eq!(
         observer
             .take()
@@ -2596,13 +2448,7 @@ async fn publication_checkpoint_refreshes_epoch_and_dirty_rows_without_reviving_
         ))
     ));
     f.add(3);
-    publish_conversation_captures_from_session(
-        &observers,
-        cold.runtime.group_authority_view(),
-        &f.app,
-        "alice",
-        &f.group,
-    );
+    publish(&cold);
     assert!(
         observer.take().is_none(),
         "cold authority cannot reuse the preceding live capture"
@@ -2625,35 +2471,13 @@ async fn publication_checkpoint_refreshes_epoch_and_dirty_rows_without_reviving_
 async fn assert_hot_checkpoints_do_not_postpone_refresh(prior_not_ready: bool) {
     let f = Fixture::new(5).await;
     let initial = f.open(ConversationOpenTarget::Latest, 50).await.snapshot;
-    let worker = f.runtime.accounts.workers.lock().await[&f.account]
-        .commands
-        .clone();
-    let query = ConversationWindowQuery {
-        opening: ConversationOpenQuery {
-            target: ConversationOpenTarget::Latest,
-            limit: 50,
-        },
-        before_anchor: None,
-    };
-    let epoch = f
-        .store
-        .app_storage()
-        .chat_presentation_version()
-        .unwrap()
-        .store_epoch;
+    let worker = f.commands().await;
+    let query = latest_query(50);
+    let epoch = f.store_epoch();
     f.add(99);
-    let (respond, response) = ReadReply::unobserved();
-    worker
-        .send(AccountWorkerCommand::CaptureConversation {
-            queued: None,
-            group_id: f.group.clone(),
-            query: Box::new(query.clone()),
-            store_epoch: epoch.clone(),
-            observer: None,
-            respond,
-        })
-        .await
-        .unwrap();
+    let response = f
+        .request_checkpoint(&worker, query.clone(), epoch.clone())
+        .await;
     let checkpoint = response.await.unwrap().unwrap();
     assert!(checkpoint.authority.is_some());
     assert!(
@@ -2690,26 +2514,8 @@ async fn assert_hot_checkpoints_do_not_postpone_refresh(prior_not_ready: bool) {
     };
     let before_not_ready = not_ready_count();
     f.mode.store(1, Ordering::SeqCst);
-    let reader = Reader {
-        telemetry: telemetry.clone(),
-        authority_ready: None,
-        send_ready: None,
-        app: f.app.clone(),
-        label: "alice".into(),
-        account_id: f.account.clone(),
-        group: f.group.clone(),
-        store_epoch: epoch,
-        worker: watch::channel(Some(Ok(worker.into()))).1,
-        send_capture: capture.clone(),
-    };
-    let sources = Sources {
-        avatars: f.app.inner.presentation_signals.avatars.subscribe(),
-        events: f.runtime.events.subscribe(),
-        profiles: f.app.inner.presentation_signals.profile_updates.subscribe(),
-        presentation: f.app.inner.presentation_signals.updates.subscribe(),
-        drafts: f.app.inner.presentation_signals.drafts.subscribe(),
-        stopping: f.runtime.shared.lifecycle().subscribe_shutdown(),
-    };
+    let reader = f.reader(worker, epoch, capture.clone());
+    let sources = Sources::subscribe(&f.runtime);
     let resets = f.app.inner.presentation_signals.account_resets.subscribe();
     let (commands, command_rx) = mpsc::channel(8);
     let (updates, mut changes) = watch::channel(Ok(initial.clone()));

@@ -10,8 +10,10 @@
 //! Each test holds a create's founding gift wrap on the relays, as hold 4's
 //! flip does, and the worker answers commands while it is held.
 
+use super::writer_hold_tests::until;
 use super::writer_hold_tests::{Alice, SETTLE, alice_with_groups};
 use super::*;
+use crate::MarmotAppRuntime;
 use tokio::sync::Notify;
 
 /// Alice's create with bob, whose founding Welcome waits on the relays.
@@ -34,24 +36,50 @@ async fn alice_and_bob(dir: &tempfile::TempDir) -> (Alice<0>, marmot_account::Ac
     (alice, bob)
 }
 
+async fn invite_to_new_chat(
+    runtime: &MarmotAppRuntime,
+    name: &str,
+    member: &marmot_account::AccountSummary,
+) -> GroupId {
+    runtime
+        .create_group(
+            "alice",
+            name,
+            std::slice::from_ref(&member.account_id_hex),
+            None,
+        )
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members")
+}
+
+async fn drain_waves(runtime: &MarmotAppRuntime) {
+    timeout(SETTLE, drain(runtime).await)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+async fn enable_audit(runtime: &MarmotAppRuntime) {
+    runtime
+        .set_audit_log_settings(crate::AuditLogSettings { enabled: true })
+        .await
+        .unwrap();
+}
+
+fn shutdown(runtime: &MarmotAppRuntime) -> tokio::task::JoinHandle<()> {
+    let runtime = runtime.clone();
+    tokio::spawn(async move { runtime.shutdown().await })
+}
+
 /// Alice creates a group with bob, and its founding Welcome waits on the
 /// relays.
 async fn hold_founding_wave(alice: &Alice<0>, bob: &marmot_account::AccountSummary) -> GroupId {
     alice
         .relay
         .block_next_publish_of_kind(transport_nostr_peeler::KIND_NIP59_GIFT_WRAP);
-    let group = alice
-        .runtime
-        .create_group(
-            "alice",
-            "held wave",
-            std::slice::from_ref(&bob.account_id_hex),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group = invite_to_new_chat(&alice.runtime, "held wave", bob).await;
     timeout(SETTLE, alice.relay.wait_for_blocked_publish())
         .await
         .expect("the founding Welcome reaches its relays");
@@ -60,7 +88,7 @@ async fn hold_founding_wave(alice: &Alice<0>, bob: &marmot_account::AccountSumma
 
 /// Send a `Drain` to alice's worker, answered once every wave it started
 /// before has settled.
-pub(super) async fn drain(runtime: &crate::MarmotAppRuntime) -> oneshot::Receiver<()> {
+pub(super) async fn drain(runtime: &MarmotAppRuntime) -> oneshot::Receiver<()> {
     let lane = runtime.accounts().worker_lane("alice").await.unwrap();
     let (respond, drained) = oneshot::channel();
     lane.commands
@@ -133,7 +161,7 @@ pub(in crate::runtime::account_worker) async fn held_after_notice_drain(account_
 /// Send a pending-deliveries read to alice's worker, answered once every
 /// wave it started before has settled (W8).
 pub(super) async fn read_pending(
-    runtime: &crate::MarmotAppRuntime,
+    runtime: &MarmotAppRuntime,
 ) -> oneshot::Receiver<Result<Vec<crate::PendingWelcomeDelivery>, AppError>> {
     let lane = runtime.accounts().worker_lane("alice").await.unwrap();
     let (respond, listed) = ReadReply::unobserved();
@@ -148,7 +176,7 @@ pub(super) async fn read_pending(
 /// back as a local copy that the worker ingests after the `Drain` answers;
 /// stopping first keeps terminal close from landing inside that ingest,
 /// whose failure the read-state oracle would then meet with closed storage.
-pub(super) async fn close(runtime: &crate::MarmotAppRuntime) {
+pub(super) async fn close(runtime: &MarmotAppRuntime) {
     runtime.shutdown().await;
     runtime.shutdown_and_close().await.unwrap();
 }
@@ -232,35 +260,26 @@ fn published_gift_wraps(relay: &ScriptedPushRelayClient) -> Vec<String> {
 async fn restart(
     dir: &tempfile::TempDir,
     relay: &Arc<ScriptedPushRelayClient>,
-) -> crate::MarmotAppRuntime {
+) -> MarmotAppRuntime {
     let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
         .with_test_relay_client(relay.clone());
-    let runtime = crate::MarmotAppRuntime::new(app);
+    let runtime = MarmotAppRuntime::new(app);
     runtime.reconcile_accounts().await.unwrap();
     crate::worker_fences::worker_startup_finished(&runtime, "alice")
         .await
         .unwrap();
-    timeout(SETTLE, drain(&runtime).await)
-        .await
-        .unwrap()
-        .unwrap();
+    drain_waves(&runtime).await;
     runtime
 }
 
 /// Wait until `runtime` has begun shutting down.
-async fn until_stopping(runtime: &crate::MarmotAppRuntime) {
-    timeout(SETTLE, async {
-        while !runtime.is_stopping() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("shutdown begins");
+async fn until_stopping(runtime: &MarmotAppRuntime) {
+    until("shutdown begins", || runtime.is_stopping()).await;
 }
 
 /// The undelivered Welcomes of `group` the host is shown.
 async fn pending_of(
-    runtime: &crate::MarmotAppRuntime,
+    runtime: &MarmotAppRuntime,
     group: &GroupId,
 ) -> Vec<crate::PendingWelcomeDelivery> {
     runtime
@@ -272,6 +291,61 @@ async fn pending_of(
         .collect()
 }
 
+async fn settle_deleted_chat(
+    runtime: &MarmotAppRuntime,
+    relay: &ScriptedPushRelayClient,
+    group: &GroupId,
+    mut events: broadcast::Receiver<MarmotAppEvent>,
+) {
+    let drained = drain(runtime).await;
+    relay.release_publish();
+    timeout(SETTLE, drained).await.unwrap().unwrap();
+    while let Ok(event) = events.try_recv() {
+        assert!(
+            !matches!(
+                &event,
+                MarmotAppEvent::WelcomeDeliveryPending { group_id, .. } if group_id == group
+            ),
+            "a deleted chat's settle emits no pending delivery"
+        );
+    }
+    // The engine still owes the Welcome, as it did while the wave ran: a
+    // read then would have listed it the same way.
+    assert_eq!(pending_of(runtime, group).await.len(), 1);
+}
+
+async fn stop_after_settle(runtime: &MarmotAppRuntime, account_id: &str, resume: &Notify) {
+    let worker = runtime
+        .accounts()
+        .workers
+        .lock()
+        .await
+        .remove(account_id)
+        .expect("alice's worker");
+    worker.shutdown.send(()).unwrap();
+    resume.notify_one();
+    timeout(SETTLE, worker.handle)
+        .await
+        .expect("the worker stops")
+        .unwrap();
+}
+
+async fn sign_out(runtime: &MarmotAppRuntime, reason: &str) {
+    timeout(
+        SETTLE,
+        runtime.sign_out(
+            "alice",
+            crate::SignOutOptions {
+                delete_key_packages: false,
+            },
+        ),
+    )
+    .await
+    .expect(reason)
+    .unwrap();
+    runtime.shutdown_and_close().await.unwrap();
+}
+
 /// W5: a wave whose chat the host deletes while it runs changes nothing of
 /// the group when it settles. Its Welcome fails, which would leave a pending
 /// delivery and its event for a chat the host no longer shows. The pass
@@ -281,11 +355,7 @@ async fn pending_of(
 async fn a_wave_settling_after_its_chat_is_deleted_leaves_it_alone() {
     let dir = tempfile::tempdir().unwrap();
     let (alice, bob) = alice_and_bob(&dir).await;
-    alice
-        .runtime
-        .set_audit_log_settings(crate::AuditLogSettings { enabled: true })
-        .await
-        .unwrap();
+    enable_audit(&alice.runtime).await;
     let group = hold_founding_wave(&alice, &bob).await;
     let Alice {
         app,
@@ -295,23 +365,9 @@ async fn a_wave_settling_after_its_chat_is_deleted_leaves_it_alone() {
     } = alice;
     relay.fail_publishes_of_kind(transport_nostr_peeler::KIND_NIP59_GIFT_WRAP);
     assert!(runtime.delete_group_local("alice", &group).await.unwrap());
-    let mut events = runtime.subscribe();
+    let events = runtime.subscribe();
 
-    let drained = drain(&runtime).await;
-    relay.release_publish();
-    timeout(SETTLE, drained).await.unwrap().unwrap();
-    while let Ok(event) = events.try_recv() {
-        assert!(
-            !matches!(
-                &event,
-                MarmotAppEvent::WelcomeDeliveryPending { group_id, .. } if group_id == &group
-            ),
-            "a deleted chat's settle emits no pending delivery"
-        );
-    }
-    // The engine still owes the Welcome, as it did while the wave ran: a
-    // read then would have listed it the same way.
-    assert_eq!(pending_of(&runtime, &group).await.len(), 1);
+    settle_deleted_chat(&runtime, &relay, &group, events).await;
     close(&runtime).await;
     let passes = crate::tests::v5_audit_rows(&app, "alice")
         .into_iter()
@@ -346,31 +402,18 @@ async fn a_wave_settling_after_its_chat_is_deleted_leaves_it_alone() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_startup_retry_settling_after_its_chat_is_deleted_leaves_it_alone() {
     let dir = tempfile::tempdir().unwrap();
-    let bob = AccountHome::open(dir.path()).create_account("bob").unwrap();
-    let Alice {
-        app,
-        relay,
-        runtime,
-        ..
-    } = alice_with_groups(&dir, []).await;
-    crate::tests::remember_test_member_inbox(&app, &bob.account_id_hex, "wss://relay.example");
-    runtime.publish_key_package("bob").await.unwrap();
+    let (
+        Alice {
+            app: _app,
+            relay,
+            runtime,
+            ..
+        },
+        bob,
+    ) = alice_and_bob(&dir).await;
     relay.fail_publishes_of_kind(transport_nostr_peeler::KIND_NIP59_GIFT_WRAP);
-    let group = runtime
-        .create_group(
-            "alice",
-            "retried",
-            std::slice::from_ref(&bob.account_id_hex),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    timeout(SETTLE, drain(&runtime).await)
-        .await
-        .unwrap()
-        .unwrap();
+    let group = invite_to_new_chat(&runtime, "retried", &bob).await;
+    drain_waves(&runtime).await;
     assert!(
         !pending_of(&runtime, &group).await.is_empty(),
         "the first Welcome failed"
@@ -381,27 +424,15 @@ async fn a_startup_retry_settling_after_its_chat_is_deleted_leaves_it_alone() {
     relay.block_next_publish_of_kind(transport_nostr_peeler::KIND_NIP59_GIFT_WRAP);
     let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
         .with_test_relay_client(relay.clone());
-    let runtime = crate::MarmotAppRuntime::new(app);
-    let mut events = runtime.subscribe();
+    let runtime = MarmotAppRuntime::new(app);
+    let events = runtime.subscribe();
     runtime.reconcile_accounts().await.unwrap();
     timeout(SETTLE, relay.wait_for_blocked_publish())
         .await
         .expect("the startup retry reaches the relays");
     assert!(runtime.delete_group_local("alice", &group).await.unwrap());
 
-    let drained = drain(&runtime).await;
-    relay.release_publish();
-    timeout(SETTLE, drained).await.unwrap().unwrap();
-    while let Ok(event) = events.try_recv() {
-        assert!(
-            !matches!(
-                &event,
-                MarmotAppEvent::WelcomeDeliveryPending { group_id, .. } if group_id == &group
-            ),
-            "a deleted chat's settle emits no pending delivery"
-        );
-    }
-    assert_eq!(pending_of(&runtime, &group).await.len(), 1);
+    settle_deleted_chat(&runtime, &relay, &group, events).await;
     close(&runtime).await;
 }
 
@@ -422,34 +453,16 @@ async fn a_welcome_settles_at_its_first_relay_and_records_the_slower_one() {
         runtime,
         ..
     } = alice_with_groups(&dir, []).await;
-    let mut relay_lists = crate::AccountRelayListStatus::empty();
-    relay_lists.inbox.created_at = 1;
-    relay_lists.inbox.relays = vec![
-        "wss://relay.example".to_owned(),
-        "wss://slow.example".to_owned(),
-    ];
-    relay_lists.refresh();
-    app.directory()
-        .remember_directory_relay_lists(&bob.account_id_hex, &relay_lists)
-        .unwrap();
+    remember_inboxes(
+        &app,
+        &bob.account_id_hex,
+        &["wss://relay.example", "wss://slow.example"],
+    );
     runtime.publish_key_package("bob").await.unwrap();
-    runtime
-        .set_audit_log_settings(crate::AuditLogSettings { enabled: true })
-        .await
-        .unwrap();
+    enable_audit(&runtime).await;
     let (held, release) =
         relay.hold_next_publish_of_kind(transport_nostr_peeler::KIND_NIP59_GIFT_WRAP);
-    let group = runtime
-        .create_group(
-            "alice",
-            "two inbox relays",
-            std::slice::from_ref(&bob.account_id_hex),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group = invite_to_new_chat(&runtime, "two inbox relays", &bob).await;
     timeout(SETTLE, held.notified())
         .await
         .expect("one inbox relay holds the Welcome");
@@ -511,27 +524,12 @@ async fn a_held_remaining_wave(dir: &tempfile::TempDir) -> Alice<0> {
         &["wss://bob-first.example", "wss://index.example"],
     );
     alice.runtime.publish_key_package("bob").await.unwrap();
-    alice
-        .runtime
-        .set_audit_log_settings(crate::AuditLogSettings { enabled: true })
-        .await
-        .unwrap();
+    enable_audit(&alice.runtime).await;
     alice
         .relay
         .block_indexer_publish
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    let group = alice
-        .runtime
-        .create_group(
-            "alice",
-            "held remaining wave",
-            std::slice::from_ref(&bob.account_id_hex),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group = invite_to_new_chat(&alice.runtime, "held remaining wave", &bob).await;
     let listed = timeout(SETTLE, read_pending(&alice.runtime).await)
         .await
         .expect("the read does not wait for the held relay")
@@ -543,13 +541,10 @@ async fn a_held_remaining_wave(dir: &tempfile::TempDir) -> Alice<0> {
             .all(|pending| pending.group_id_hex != hex::encode(group.as_slice())),
         "the first relay's acceptance settled the Welcome"
     );
-    timeout(SETTLE, async {
-        while remaining_pass_rows(&alice.app, "welcome_publish_started").is_empty() {
-            tokio::task::yield_now().await;
-        }
+    until("the remaining wave starts", || {
+        !remaining_pass_rows(&alice.app, "welcome_publish_started").is_empty()
     })
-    .await
-    .expect("the remaining wave starts");
+    .await;
     alice
 }
 
@@ -613,19 +608,7 @@ async fn sign_out_cancels_a_held_remaining_wave_and_records_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let Alice { app, runtime, .. } = a_held_remaining_wave(&dir).await;
 
-    timeout(
-        SETTLE,
-        runtime.sign_out(
-            "alice",
-            crate::SignOutOptions {
-                delete_key_packages: false,
-            },
-        ),
-    )
-    .await
-    .expect("sign-out ends the remaining wave")
-    .unwrap();
-    runtime.shutdown_and_close().await.unwrap();
+    sign_out(&runtime, "sign-out ends the remaining wave").await;
 
     assert_the_cancelled_remaining_wave_recorded_nothing(&app, 1);
 }
@@ -671,69 +654,31 @@ async fn a_stop_settles_a_first_wave_that_already_returned() {
     remember_inboxes(&app, &carol.account_id_hex, &["wss://carol-only.example"]);
     runtime.publish_key_package("bob").await.unwrap();
     runtime.publish_key_package("carol").await.unwrap();
-    runtime
-        .set_audit_log_settings(crate::AuditLogSettings { enabled: true })
-        .await
-        .unwrap();
+    enable_audit(&runtime).await;
     relay
         .block_indexer_publish
         .store(true, std::sync::atomic::Ordering::SeqCst);
     // Bob's first relay holds his Welcome, so his wave has not returned yet.
     let (held, release) =
         relay.hold_next_publish_of_kind(transport_nostr_peeler::KIND_NIP59_GIFT_WRAP);
-    runtime
-        .create_group(
-            "alice",
-            "bob's chat",
-            std::slice::from_ref(&bob.account_id_hex),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    invite_to_new_chat(&runtime, "bob's chat", &bob).await;
     timeout(SETTLE, held.notified())
         .await
         .expect("bob's first relay holds his Welcome");
     // The worker holds still once it settled carol's wave, so bob's wave
     // returns while nothing settles it.
     let (settled, resume) = hold_after_settle(&account.account_id_hex);
-    runtime
-        .create_group(
-            "alice",
-            "carol's chat",
-            std::slice::from_ref(&carol.account_id_hex),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    invite_to_new_chat(&runtime, "carol's chat", &carol).await;
     timeout(SETTLE, settled.notified())
         .await
         .expect("the worker settles carol's wave");
     release.notify_one();
     // The returning wave starts the remaining pass over bob's held relay.
-    timeout(SETTLE, async {
-        while remaining_pass_rows(&app, "welcome_publish_started").is_empty() {
-            tokio::task::yield_now().await;
-        }
+    until("bob's wave returns", || {
+        !remaining_pass_rows(&app, "welcome_publish_started").is_empty()
     })
-    .await
-    .expect("bob's wave returns");
-    let worker = runtime
-        .accounts()
-        .workers
-        .lock()
-        .await
-        .remove(&account.account_id_hex)
-        .expect("alice's worker");
-    worker.shutdown.send(()).unwrap();
-    resume.notify_one();
-    timeout(SETTLE, worker.handle)
-        .await
-        .expect("the worker stops")
-        .unwrap();
+    .await;
+    stop_after_settle(&runtime, &account.account_id_hex, &resume).await;
 
     assert_the_cancelled_remaining_wave_recorded_nothing(&app, 2);
     runtime.shutdown_and_close().await.unwrap();
@@ -760,26 +705,13 @@ async fn a_stop_settles_a_remaining_wave_that_already_returned() {
         &["wss://bob-first.example", "wss://bob-second.example"],
     );
     runtime.publish_key_package("bob").await.unwrap();
-    runtime
-        .set_audit_log_settings(crate::AuditLogSettings { enabled: true })
-        .await
-        .unwrap();
+    enable_audit(&runtime).await;
     let (held, release) =
         relay.hold_next_publish_of_kind(transport_nostr_peeler::KIND_NIP59_GIFT_WRAP);
     // The worker holds still once it settled the first wave, before it takes
     // the remaining wave up.
     let (settled, resume) = hold_after_settle(&account.account_id_hex);
-    runtime
-        .create_group(
-            "alice",
-            "returned remaining wave",
-            std::slice::from_ref(&bob.account_id_hex),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    invite_to_new_chat(&runtime, "returned remaining wave", &bob).await;
     timeout(SETTLE, held.notified())
         .await
         .expect("bob's first relay holds his Welcome");
@@ -797,19 +729,7 @@ async fn a_stop_settles_a_remaining_wave_that_already_returned() {
         2,
         "both relays took the Welcome"
     );
-    let worker = runtime
-        .accounts()
-        .workers
-        .lock()
-        .await
-        .remove(&account.account_id_hex)
-        .expect("alice's worker");
-    worker.shutdown.send(()).unwrap();
-    resume.notify_one();
-    timeout(SETTLE, worker.handle)
-        .await
-        .expect("the worker stops")
-        .unwrap();
+    stop_after_settle(&runtime, &account.account_id_hex, &resume).await;
 
     let finished = remaining_pass_rows(&app, "welcome_publish_finished");
     let [remaining] = finished.as_slice() else {
@@ -845,17 +765,7 @@ async fn a_later_wave_does_not_extend_a_pending_deliveries_read() {
     let mut listed = read_pending(&runtime).await;
     let (later_entered, later_release) =
         relay.hold_next_publish_of_kind(transport_nostr_peeler::KIND_NIP59_GIFT_WRAP);
-    runtime
-        .create_group(
-            "alice",
-            "later wave",
-            std::slice::from_ref(&carol.account_id_hex),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    invite_to_new_chat(&runtime, "later wave", &carol).await;
     timeout(SETTLE, later_entered.notified())
         .await
         .expect("the later wave reaches its relays");
@@ -883,10 +793,7 @@ async fn a_later_wave_does_not_extend_a_pending_deliveries_read() {
     );
 
     later_release.notify_one();
-    timeout(SETTLE, drain(&runtime).await)
-        .await
-        .unwrap()
-        .unwrap();
+    drain_waves(&runtime).await;
     close(&runtime).await;
 }
 
@@ -951,17 +858,11 @@ async fn a_client_replacement_abandons_a_held_wave_and_its_welcome_is_sent_once(
     })
     .await
     .expect("the next client takes commands");
-    timeout(SETTLE, drain(&runtime).await)
-        .await
-        .unwrap()
-        .unwrap();
+    drain_waves(&runtime).await;
     assert_eq!(gift_wraps_published(&relay), 1, "maintenance sends it");
     // A publish the abandoned wave left parked would reach the relays now.
     relay.release_publish();
-    timeout(SETTLE, drain(&runtime).await)
-        .await
-        .unwrap()
-        .unwrap();
+    drain_waves(&runtime).await;
     assert_eq!(gift_wraps_published(&relay), 1);
     close(&runtime).await;
 }
@@ -975,11 +876,7 @@ async fn a_client_replacement_abandons_a_held_wave_and_its_welcome_is_sent_once(
 async fn shutdown_settles_a_wave_that_ends_within_the_bound() {
     let dir = tempfile::tempdir().unwrap();
     let (alice, bob) = alice_and_bob(&dir).await;
-    alice
-        .runtime
-        .set_audit_log_settings(crate::AuditLogSettings { enabled: true })
-        .await
-        .unwrap();
+    enable_audit(&alice.runtime).await;
     let group = hold_founding_wave(&alice, &bob).await;
     let Alice {
         app,
@@ -991,10 +888,7 @@ async fn shutdown_settles_a_wave_that_ends_within_the_bound() {
     // The worker takes commands in order: once this one answers, it has
     // taken the read, which waits for the held wave.
     runtime.publish_key_package("alice").await.unwrap();
-    let stopping = tokio::spawn({
-        let runtime = runtime.clone();
-        async move { runtime.shutdown().await }
-    });
+    let stopping = shutdown(&runtime);
     until_stopping(&runtime).await;
 
     relay.release_publish();
@@ -1054,21 +948,8 @@ async fn a_shutdown_begun_from_the_create_answer_waits_for_its_wave() {
     let (Alice { relay, runtime, .. }, bob) = alice_and_bob(&dir).await;
     let teardown = runtime.stall_shutdown_for_test(crate::runtime::ShutdownTestPhase::RelayPlane);
     relay.block_next_publish_of_kind(transport_nostr_peeler::KIND_NIP59_GIFT_WRAP);
-    runtime
-        .create_group(
-            "alice",
-            "answered wave",
-            std::slice::from_ref(&bob.account_id_hex),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    let stopping = tokio::spawn({
-        let runtime = runtime.clone();
-        async move { runtime.shutdown().await }
-    });
+    invite_to_new_chat(&runtime, "answered wave", &bob).await;
+    let stopping = shutdown(&runtime);
 
     timeout(SETTLE, relay.wait_for_blocked_publish())
         .await
@@ -1154,13 +1035,10 @@ async fn a_welcome_published_after_the_close_is_sent_once_more_at_the_next_start
         let runtime = runtime.clone();
         async move { runtime.shutdown_and_close().await }
     });
-    timeout(SETTLE, async {
-        while !runtime.storage_is_closed() {
-            tokio::task::yield_now().await;
-        }
+    until("storage closes while the wave is held", || {
+        runtime.storage_is_closed()
     })
-    .await
-    .expect("storage closes while the wave is held");
+    .await;
 
     relay.release_publish();
     timeout(SETTLE, closing).await.unwrap().unwrap().unwrap();
@@ -1174,10 +1052,7 @@ async fn a_welcome_published_after_the_close_is_sent_once_more_at_the_next_start
     let sent = published_gift_wraps(&relay);
     assert_eq!(sent.len(), 2, "the next start sends it once more");
     assert_eq!(sent[0], sent[1], "as the same event");
-    timeout(SETTLE, drain(&runtime).await)
-        .await
-        .unwrap()
-        .unwrap();
+    drain_waves(&runtime).await;
     assert_eq!(gift_wraps_published(&relay), 2, "and only once");
     close(&runtime).await;
 }
@@ -1206,17 +1081,8 @@ async fn a_read_whose_wave_settles_as_shutdown_begins_is_answered() {
         .await
         .expect("the worker settles the released wave");
 
-    let stopping = tokio::spawn({
-        let runtime = runtime.clone();
-        async move { runtime.shutdown().await }
-    });
-    timeout(SETTLE, async {
-        while !runtime.is_stopping() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("shutdown begins");
+    let stopping = shutdown(&runtime);
+    until_stopping(&runtime).await;
     resume.notify_one();
     assert!(
         matches!(
@@ -1236,19 +1102,7 @@ async fn a_read_whose_wave_settles_as_shutdown_begins_is_answered() {
 async fn sign_out_ends_a_held_wave() {
     let dir = tempfile::tempdir().unwrap();
     let (Alice { runtime, .. }, _) = held_founding_wave(&dir).await;
-    timeout(
-        SETTLE,
-        runtime.sign_out(
-            "alice",
-            crate::SignOutOptions {
-                delete_key_packages: false,
-            },
-        ),
-    )
-    .await
-    .expect("sign-out ends the held wave")
-    .unwrap();
-    runtime.shutdown_and_close().await.unwrap();
+    sign_out(&runtime, "sign-out ends the held wave").await;
 }
 
 /// L2, unlink: a held wave doesn't hold the device's removal.
@@ -1274,21 +1128,8 @@ async fn invite_deliveries_answer_from_durable_records_and_announce_changes() {
     let Alice { relay, runtime, .. } = alice;
     relay.fail_publishes_of_kind(transport_nostr_peeler::KIND_NIP59_GIFT_WRAP);
     let mut events = runtime.subscribe();
-    let group = runtime
-        .create_group(
-            "alice",
-            "invite delivery",
-            std::slice::from_ref(&bob.account_id_hex),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    timeout(SETTLE, drain(&runtime).await)
-        .await
-        .unwrap()
-        .unwrap();
+    let group = invite_to_new_chat(&runtime, "invite delivery", &bob).await;
+    drain_waves(&runtime).await;
 
     let invites = runtime
         .invite_deliveries("alice", Some(&group))
@@ -1368,21 +1209,8 @@ async fn an_invite_from_before_the_upgrade_is_delivered_but_not_listed() {
         ..
     } = alice;
     relay.fail_publishes_of_kind(transport_nostr_peeler::KIND_NIP59_GIFT_WRAP);
-    let group = runtime
-        .create_group(
-            "alice",
-            "from before",
-            std::slice::from_ref(&bob.account_id_hex),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    timeout(SETTLE, drain(&runtime).await)
-        .await
-        .unwrap()
-        .unwrap();
+    let group = invite_to_new_chat(&runtime, "from before", &bob).await;
+    drain_waves(&runtime).await;
     close(&runtime).await;
     // As a database from before the ledger: the owed Welcome has no record.
     alices_database(&app)
@@ -1406,10 +1234,7 @@ async fn an_invite_from_before_the_upgrade_is_delivered_but_not_listed() {
         .redeliver_welcome("alice", &pending[0].message_id_hex)
         .await
         .unwrap();
-    timeout(SETTLE, drain(&runtime).await)
-        .await
-        .unwrap()
-        .unwrap();
+    drain_waves(&runtime).await;
     assert!(pending_of(&runtime, &group).await.is_empty(), "delivered");
     assert!(
         runtime
@@ -1435,10 +1260,7 @@ async fn an_invite_from_before_the_upgrade_is_delivered_but_not_listed() {
         .invite_members("alice", &group, std::slice::from_ref(&bob.account_id_hex))
         .await
         .unwrap();
-    timeout(SETTLE, drain(&runtime).await)
-        .await
-        .unwrap()
-        .unwrap();
+    drain_waves(&runtime).await;
     let invites = runtime
         .invite_deliveries("alice", Some(&group))
         .await
@@ -1464,38 +1286,25 @@ async fn an_invite_from_before_the_upgrade_is_delivered_but_not_listed() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_expiry_recorded_at_startup_is_announced_with_no_wave() {
     let dir = tempfile::tempdir().unwrap();
-    let bob = AccountHome::open(dir.path()).create_account("bob").unwrap();
-    let Alice {
-        app,
-        account,
-        relay,
-        runtime,
-        ..
-    } = alice_with_groups(&dir, []).await;
-    crate::tests::remember_test_member_inbox(&app, &bob.account_id_hex, "wss://relay.example");
-    runtime.publish_key_package("bob").await.unwrap();
+    let (
+        Alice {
+            app: _app,
+            account,
+            relay,
+            runtime,
+            ..
+        },
+        bob,
+    ) = alice_and_bob(&dir).await;
     relay.fail_publishes_of_kind(transport_nostr_peeler::KIND_NIP59_GIFT_WRAP);
-    let group = runtime
-        .create_group(
-            "alice",
-            "expired while closed",
-            std::slice::from_ref(&bob.account_id_hex),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    timeout(SETTLE, drain(&runtime).await)
-        .await
-        .unwrap()
-        .unwrap();
+    let group = invite_to_new_chat(&runtime, "expired while closed", &bob).await;
+    drain_waves(&runtime).await;
     close(&runtime).await;
     pass_welcome_deadlines(&dir);
 
     let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
         .with_test_relay_client(relay.clone());
-    let runtime = crate::MarmotAppRuntime::new(app);
+    let runtime = MarmotAppRuntime::new(app);
     let mut events = runtime.subscribe();
     let sent_before = gift_wraps_published(&relay);
     let (entered, release) = hold_after_notice_drain(&account.account_id_hex);
@@ -1536,32 +1345,19 @@ async fn an_expiry_recorded_at_startup_is_announced_with_no_wave() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_redeliverys_notice_is_announced_before_the_workers_next_turn() {
     let dir = tempfile::tempdir().unwrap();
-    let bob = AccountHome::open(dir.path()).create_account("bob").unwrap();
-    let Alice {
-        app,
-        account,
-        relay,
-        runtime,
-        ..
-    } = alice_with_groups(&dir, []).await;
-    crate::tests::remember_test_member_inbox(&app, &bob.account_id_hex, "wss://relay.example");
-    runtime.publish_key_package("bob").await.unwrap();
+    let (
+        Alice {
+            app: _app,
+            account,
+            relay,
+            runtime,
+            ..
+        },
+        bob,
+    ) = alice_and_bob(&dir).await;
     relay.fail_publishes_of_kind(transport_nostr_peeler::KIND_NIP59_GIFT_WRAP);
-    let group = runtime
-        .create_group(
-            "alice",
-            "redelivered",
-            std::slice::from_ref(&bob.account_id_hex),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    timeout(SETTLE, drain(&runtime).await)
-        .await
-        .unwrap()
-        .unwrap();
+    let group = invite_to_new_chat(&runtime, "redelivered", &bob).await;
+    drain_waves(&runtime).await;
     let pending = pending_of(&runtime, &group).await;
     let message_id_hex = pending[0].message_id_hex.clone();
     let mut events = runtime.subscribe();
@@ -1588,15 +1384,15 @@ async fn a_redeliverys_notice_is_announced_before_the_workers_next_turn() {
     close(&runtime).await;
 }
 
-/// End-to-end worker test: when a group has two relays and quorum is met on
-/// the fast relay while the second relay is still in flight, `send_message`
-/// returns immediately and the account worker finishes the secondary relay on
-/// its detached tail without cancelling/retrying it, then retires the fanout.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn app_worker_completes_quorum_secondary_relay_in_background() {
-    use cgka_traits::storage::OutboundFanoutStorage;
-
-    let dir = tempfile::tempdir().unwrap();
+async fn two_relay_chat(
+    dir: &tempfile::TempDir,
+    name: &str,
+) -> (
+    Arc<ScriptedPushRelayClient>,
+    MarmotApp,
+    MarmotAppRuntime,
+    GroupId,
+) {
     AccountHome::open(dir.path())
         .create_account("alice")
         .unwrap();
@@ -1609,21 +1405,32 @@ async fn app_worker_completes_quorum_secondary_relay_in_background() {
         ],
     )
     .with_test_relay_client(relay.clone());
-    let runtime = crate::MarmotAppRuntime::new(app.clone());
+    let runtime = MarmotAppRuntime::new(app.clone());
     runtime.reconcile_accounts().await.unwrap();
     crate::worker_fences::worker_startup_finished(&runtime, "alice")
         .await
         .unwrap();
     let group = runtime
-        .create_group("alice", "two-relay", &[], None)
+        .create_group("alice", name, &[], None)
         .await
         .unwrap()
         .operation
         .expect("solo group created");
-    timeout(SETTLE, drain(&runtime).await)
-        .await
-        .unwrap()
-        .unwrap();
+
+    drain_waves(&runtime).await;
+    (relay, app, runtime, group)
+}
+
+/// End-to-end worker test: when a group has two relays and quorum is met on
+/// the fast relay while the second relay is still in flight, `send_message`
+/// returns immediately and the account worker finishes the secondary relay on
+/// its detached tail without cancelling/retrying it, then retires the fanout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn app_worker_completes_quorum_secondary_relay_in_background() {
+    use cgka_traits::storage::OutboundFanoutStorage;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (relay, app, runtime, group) = two_relay_chat(&dir, "two-relay").await;
 
     let before_attempts = relay.attempted_event_ids().len();
     // Hold one of the two kind-445 relay publishes while the other ACKs at once.
@@ -1680,33 +1487,7 @@ async fn a_shutdown_begun_from_send_answer_waits_for_detached_fanout_tail() {
     use cgka_traits::storage::OutboundFanoutStorage;
 
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relays(
-        dir.path(),
-        vec![
-            "wss://relay-fast.example".to_owned(),
-            "wss://relay-slow.example".to_owned(),
-        ],
-    )
-    .with_test_relay_client(relay.clone());
-    let runtime = crate::MarmotAppRuntime::new(app.clone());
-    runtime.reconcile_accounts().await.unwrap();
-    crate::worker_fences::worker_startup_finished(&runtime, "alice")
-        .await
-        .unwrap();
-    let group = runtime
-        .create_group("alice", "shutdown-tail", &[], None)
-        .await
-        .unwrap()
-        .operation
-        .expect("solo group created");
-    timeout(SETTLE, drain(&runtime).await)
-        .await
-        .unwrap()
-        .unwrap();
+    let (relay, app, runtime, group) = two_relay_chat(&dir, "shutdown-tail").await;
 
     let workers =
         runtime.stall_shutdown_for_test(crate::runtime::ShutdownTestPhase::AccountWorkers);
@@ -1717,10 +1498,7 @@ async fn a_shutdown_begun_from_send_answer_waits_for_detached_fanout_tail() {
         .send_message("alice", &group, b"hello before immediate shutdown".to_vec())
         .await
         .expect("send_message returns as soon as fast relay meets quorum");
-    let stopping = tokio::spawn({
-        let runtime = runtime.clone();
-        async move { runtime.shutdown().await }
-    });
+    let stopping = shutdown(&runtime);
 
     timeout(SETTLE, entered.notified())
         .await
@@ -1769,21 +1547,8 @@ async fn maintenance_welcome_retry_runs_detached_without_blocking_worker() {
     let (alice, bob) = alice_and_bob(&dir).await;
     let Alice { relay, runtime, .. } = alice;
     relay.fail_publishes_of_kind(transport_nostr_peeler::KIND_NIP59_GIFT_WRAP);
-    let group = runtime
-        .create_group(
-            "alice",
-            "maintenance detached welcome",
-            std::slice::from_ref(&bob.account_id_hex),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    timeout(SETTLE, drain(&runtime).await)
-        .await
-        .unwrap()
-        .unwrap();
+    let group = invite_to_new_chat(&runtime, "maintenance detached welcome", &bob).await;
+    drain_waves(&runtime).await;
     assert_eq!(pending_of(&runtime, &group).await.len(), 1);
 
     // Age the stored Welcome attempt past its backoff so maintenance retries it.

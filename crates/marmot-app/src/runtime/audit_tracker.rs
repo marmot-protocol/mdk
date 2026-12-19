@@ -353,12 +353,11 @@ async fn post_v5_audit_tracker_update(
     // A pass drains bounded batches so a quiet account with several sealed
     // segments is not stranded waiting for another activity trigger.
     const MAX_BATCHES_PER_ACCOUNT_PASS: usize = 256;
-    for account in app.account_home().accounts()? {
+    'accounts: for account in app.account_home().accounts()? {
         if automatic && audit_delivery_paused(app, &account.label, sender) {
             summary.blocked_accounts += 1;
             continue;
         }
-        let mut reached_limit = true;
         for _ in 0..MAX_BATCHES_PER_ACCOUNT_PASS {
             let report = match attempt_audit_otlp_once(
                 app,
@@ -379,14 +378,12 @@ async fn post_v5_audit_tracker_update(
                     log_v5_delivery_failure(automatic, classify_attempt_error(&error), None);
                     summary.blocked_accounts += 1;
                     schedule.failed();
-                    reached_limit = false;
-                    break;
+                    continue 'accounts;
                 }
             };
             if report.paused {
                 summary.blocked_accounts += 1;
-                reached_limit = false;
-                break;
+                continue 'accounts;
             }
             if let Some((kind, http_status)) = report.failure {
                 log_v5_delivery_failure(automatic, kind, http_status);
@@ -405,8 +402,7 @@ async fn post_v5_audit_tracker_update(
                 | AuditOtlpAttemptOutcome::Local(DeliveryStep::Gap) => {}
                 AuditOtlpAttemptOutcome::Local(DeliveryStep::Idle) => {
                     summary.idle_accounts += 1;
-                    reached_limit = false;
-                    break;
+                    continue 'accounts;
                 }
                 AuditOtlpAttemptOutcome::Sent {
                     receiver: AuditOtlpSendResult::Blocked { .. },
@@ -418,26 +414,17 @@ async fn post_v5_audit_tracker_update(
                 }
                 | AuditOtlpAttemptOutcome::Local(DeliveryStep::Blocked) => {
                     summary.blocked_accounts += 1;
-                    reached_limit = false;
-                    break;
+                    continue 'accounts;
                 }
                 AuditOtlpAttemptOutcome::Cancelled => {
                     summary.pending_accounts += 1;
-                    reached_limit = false;
-                    break;
+                    continue 'accounts;
                 }
-                _ => {
-                    summary.pending_accounts += 1;
-                    schedule.failed();
-                    reached_limit = false;
-                    break;
-                }
+                _ => break,
             }
         }
-        if reached_limit {
-            summary.pending_accounts += 1;
-            schedule.failed();
-        }
+        summary.pending_accounts += 1;
+        schedule.failed();
     }
     Ok(summary)
 }

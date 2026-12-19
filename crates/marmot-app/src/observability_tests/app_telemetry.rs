@@ -22,56 +22,43 @@ fn classified(stage: SyncFailureStage, error: AppError) -> SyncFailureClassifica
 
 #[test]
 fn sync_failure_classification_is_typed_bounded_and_propagates() {
+    let case = |stage, error, class| {
+        (
+            classified(stage, error),
+            SyncFailureClassification::new(stage, class),
+        )
+    };
     let cases = [
-        (
-            classified(
-                SyncFailureStage::AccountWorker,
-                AppError::AccountWorkerResponseTimedOut,
-            ),
-            SyncFailureClassification::new(
-                SyncFailureStage::AccountWorker,
-                SyncErrorClass::Timeout,
-            ),
+        case(
+            SyncFailureStage::AccountWorker,
+            AppError::AccountWorkerResponseTimedOut,
+            SyncErrorClass::Timeout,
         ),
-        (
-            classified(
-                SyncFailureStage::RelayReceive,
-                AppError::Transport(TransportAdapterError::Closed),
-            ),
-            SyncFailureClassification::new(
-                SyncFailureStage::RelayReceive,
-                SyncErrorClass::TransportClosed,
-            ),
+        case(
+            SyncFailureStage::RelayReceive,
+            AppError::Transport(TransportAdapterError::Closed),
+            SyncErrorClass::TransportClosed,
         ),
-        (
-            classified(
-                SyncFailureStage::GroupSubscriptionSync,
-                AppError::Transport(TransportAdapterError::Subscription(
-                    "raw relay detail must not become an attribute".into(),
-                )),
-            ),
-            SyncFailureClassification::new(
-                SyncFailureStage::GroupSubscriptionSync,
-                SyncErrorClass::Unknown,
-            ),
+        case(
+            SyncFailureStage::GroupSubscriptionSync,
+            AppError::Transport(TransportAdapterError::Subscription(
+                "raw relay detail must not become an attribute".into(),
+            )),
+            SyncErrorClass::Unknown,
         ),
-        (
-            classified(
-                SyncFailureStage::CgkaIngest,
-                AppError::Account(marmot_session::AccountError::Engine(
-                    EngineError::InvalidWelcome,
-                )),
-            ),
-            SyncFailureClassification::new(SyncFailureStage::CgkaIngest, SyncErrorClass::Protocol),
+        case(
+            SyncFailureStage::CgkaIngest,
+            AppError::Account(marmot_session::AccountError::Engine(
+                EngineError::InvalidWelcome,
+            )),
+            SyncErrorClass::Protocol,
         ),
-        (
-            classified(
-                SyncFailureStage::StatePersist,
-                AppError::Storage(StorageError::Backend(
-                    "/private/account.sqlite secret detail".into(),
-                )),
-            ),
-            SyncFailureClassification::new(SyncFailureStage::StatePersist, SyncErrorClass::Storage),
+        case(
+            SyncFailureStage::StatePersist,
+            AppError::Storage(StorageError::Backend(
+                "/private/account.sqlite secret detail".into(),
+            )),
+            SyncErrorClass::Storage,
         ),
         (
             classified(
@@ -93,31 +80,22 @@ fn sync_failure_classification_is_typed_bounded_and_propagates() {
     assert_eq!(propagated.sync_error_class(), child.error_class);
 
     let telemetry = PerformanceRecorder::default();
-    telemetry.record_classified_result(
-        AppPerformanceOperation::AccountSync,
-        Duration::from_millis(1),
-        Some(child),
-    );
-    telemetry.record_classified_result(
-        AppPerformanceOperation::AccountCatchUp,
-        Duration::from_millis(2),
-        Some(child),
-    );
+    for (operation, ms) in [
+        (AppPerformanceOperation::AccountSync, 1),
+        (AppPerformanceOperation::AccountCatchUp, 2),
+    ] {
+        telemetry.record_classified_result(operation, Duration::from_millis(ms), Some(child));
+    }
     let snapshot = telemetry.snapshot();
-    assert_eq!(snapshot.account_sync.attempts, 1);
-    assert_eq!(snapshot.account_sync.successes, 0);
-    assert_eq!(snapshot.account_sync.failures, 1);
-    assert_eq!(snapshot.account_catch_up.attempts, 1);
-    assert_eq!(snapshot.account_catch_up.successes, 0);
-    assert_eq!(snapshot.account_catch_up.failures, 1);
-    assert_eq!(
-        snapshot.account_sync.failure_classifications[0].classification,
-        child
-    );
-    assert_eq!(
-        snapshot.account_catch_up.failure_classifications[0].classification,
-        child
-    );
+    let outcomes = [&snapshot.account_sync, &snapshot.account_catch_up];
+    for outcome in outcomes {
+        assert_eq!(outcome.attempts, 1);
+        assert_eq!(outcome.successes, 0);
+        assert_eq!(outcome.failures, 1);
+    }
+    for outcome in outcomes {
+        assert_eq!(outcome.failure_classifications[0].classification, child);
+    }
 
     let serialized = serde_json::to_string(&snapshot).unwrap();
     assert!(!serialized.contains("attacker-controlled"));
