@@ -4,6 +4,7 @@
 //! slot, never counts them as unread, and never moves its read position. No
 //! device group gives or takes history.
 
+use super::devices::create_chat;
 use super::*;
 use crate::history_bundle::{
     BundledEvent, ChatPosition, HISTORY_BUNDLE_MAX_PLAINTEXT, HistoryBundle, ReInitLink,
@@ -42,28 +43,46 @@ fn text(content: &str) -> AppMessageIntent {
         content: content.to_owned(),
     }
 }
+pub(super) fn has_message(
+    storage: &storage_sqlite::SqliteAppStorage,
+    chat: &str,
+    id: &str,
+) -> bool {
+    storage.timeline_message(chat, id).unwrap().is_some()
+}
+
+pub(super) fn alice_and_bob() -> impl std::future::Future<
+    Output = (
+        tempfile::TempDir,
+        Arc<ScriptedPushRelayClient>,
+        MarmotApp,
+        String,
+        AppClient,
+        AppClient,
+    ),
+> {
+    boxed(|| async {
+        let dir = tempfile::tempdir().unwrap();
+        let home = AccountHome::open(dir.path());
+        home.create_account("alice").unwrap();
+        let bob_id = home.create_account("bob").unwrap().account_id_hex;
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let app = device_group_app_at(&dir, relay.clone());
+        remember_test_member_inbox(&app, &bob_id, "wss://relay.example");
+        let mut bob = app.client("bob").await.unwrap();
+        bob.publish_key_package().await.unwrap();
+        let alice = app.client("alice").await.unwrap();
+        (dir, relay, app, bob_id, bob, alice)
+    })
+}
 
 /// Bob joins Alice's chat after it has history. Alice's bundle gives him what
 /// he missed, except the message she deleted and the reaction to it, and
 /// leaves the message he received live as it was.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_member_who_joined_later_imports_the_history_it_missed() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = AccountHome::open(dir.path());
-    home.create_account("alice").unwrap();
-    let bob_account = home.create_account("bob").unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = device_group_app_at(&dir, relay.clone());
-    remember_test_member_inbox(&app, &bob_account.account_id_hex, "wss://relay.example");
-    let mut bob = app.client("bob").await.unwrap();
-    bob.publish_key_package().await.unwrap();
-    let mut alice = app.client("alice").await.unwrap();
-    let chat = alice
-        .create_group("book club", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_dir, relay, app, bob_id, mut bob, mut alice) = alice_and_bob().await;
+    let chat = create_chat(&mut alice, "book club", &[]).await;
     let chat_hex = hex::encode(chat.as_slice());
 
     let first = send(&mut alice, &chat, text("first")).await;
@@ -83,7 +102,7 @@ async fn a_member_who_joined_later_imports_the_history_it_missed() {
     )
     .await;
     alice
-        .invite_members(&chat, &[&bob_account.account_id_hex])
+        .invite_members(&chat, &[&bob_id])
         .await
         .unwrap()
         .operation
@@ -97,15 +116,10 @@ async fn a_member_who_joined_later_imports_the_history_it_missed() {
     bob.sync().await.unwrap();
     let storage = app.account_storage("bob").unwrap();
     let storage = storage.app_storage();
-    assert!(
-        storage
-            .timeline_message(&chat_hex, &first)
-            .unwrap()
-            .is_none()
-    );
+    assert!(!has_message(&storage, &chat_hex, &first));
     let unread = |storage: &storage_sqlite::SqliteAppStorage| {
         storage
-            .refresh_chat_list_row(&bob_account.account_id_hex, &chat_hex, &|_, _| false)
+            .refresh_chat_list_row(&bob_id, &chat_hex, &|_, _| false)
             .unwrap()
             .unwrap()
             .unread_count
@@ -130,12 +144,7 @@ async fn a_member_who_joined_later_imports_the_history_it_missed() {
         Some(PHONE_SLOT)
     );
     // The deletion travels; the message it deleted and the reaction do not.
-    assert!(
-        storage
-            .timeline_message(&chat_hex, &gone)
-            .unwrap()
-            .is_none()
-    );
+    assert!(!has_message(&storage, &chat_hex, &gone));
     assert_eq!(
         storage
             .app_event_import_source(&chat_hex, &deletion)
@@ -185,7 +194,7 @@ async fn a_member_who_joined_later_imports_the_history_it_missed() {
     bob.take_chat_history_imports_changed();
     const TABLET_SLOT: [u8; 32] = [0x22; 32];
     let orphan = MarmotAppEvent::new(
-        bob_account.account_id_hex.clone(),
+        bob_id.clone(),
         3,
         MARMOT_APP_EVENT_KIND_REACTION,
         vec![vec![EVENT_REF_TAG.to_owned(), "99".repeat(32)]],
@@ -232,14 +241,14 @@ async fn a_member_who_joined_later_imports_the_history_it_missed() {
     // is refused whole. An event whose id does not match its content is
     // dropped alone.
     let honest = MarmotAppEvent::new(
-        bob_account.account_id_hex.clone(),
+        bob_id.clone(),
         1,
         MARMOT_APP_EVENT_KIND_CHAT,
         Vec::new(),
         "honest",
     );
     let mut forged = MarmotAppEvent::new(
-        bob_account.account_id_hex.clone(),
+        bob_id.clone(),
         2,
         MARMOT_APP_EVENT_KIND_CHAT,
         Vec::new(),
@@ -247,7 +256,7 @@ async fn a_member_who_joined_later_imports_the_history_it_missed() {
     );
     forged.content = "rewritten".to_owned();
     let device_group_control = MarmotAppEvent::new(
-        bob_account.account_id_hex.clone(),
+        bob_id.clone(),
         3,
         crate::small_state::KIND_SMALL_STATE_UPDATE,
         Vec::new(),
@@ -258,7 +267,7 @@ async fn a_member_who_joined_later_imports_the_history_it_missed() {
         format!("v {}", crate::media::EncryptedMediaVersion::V1.as_str()),
     ];
     let rejected_comment = MarmotAppEvent::new(
-        bob_account.account_id_hex.clone(),
+        bob_id.clone(),
         2,
         1111,
         vec![vec!["k".into(), "1".into()], malformed_media.clone()],
@@ -271,7 +280,7 @@ async fn a_member_who_joined_later_imports_the_history_it_missed() {
     ]
     .map(|(kind, marker)| {
         MarmotAppEvent::new(
-            bob_account.account_id_hex.clone(),
+            bob_id.clone(),
             2,
             kind,
             vec![marker, malformed_media.clone()],
@@ -310,23 +319,10 @@ async fn a_member_who_joined_later_imports_the_history_it_missed() {
     bob.dev_import_history_bundle(&chat, &PHONE_SLOT, &sealed(&bundle))
         .unwrap()
         .expect("the honest event is new");
+    assert!(has_message(&storage, &chat_hex, &honest.id));
+    assert!(!has_message(&storage, &chat_hex, &forged.id));
     assert!(
-        storage
-            .timeline_message(&chat_hex, &honest.id)
-            .unwrap()
-            .is_some()
-    );
-    assert!(
-        storage
-            .timeline_message(&chat_hex, &forged.id)
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        storage
-            .timeline_message(&chat_hex, &device_group_control.id)
-            .unwrap()
-            .is_none(),
+        !has_message(&storage, &chat_hex, &device_group_control.id),
         "history never projects a device-group control as a chat event"
     );
     assert_eq!(
@@ -336,10 +332,7 @@ async fn a_member_who_joined_later_imports_the_history_it_missed() {
         None
     );
     assert!(
-        storage
-            .timeline_message(&chat_hex, &rejected_comment.id)
-            .unwrap()
-            .is_none(),
+        !has_message(&storage, &chat_hex, &rejected_comment.id),
         "comments obey the live path's message-fatal legacy media validation"
     );
     for event in custom_events {
@@ -358,22 +351,8 @@ async fn a_member_who_joined_later_imports_the_history_it_missed() {
 /// no attachment semantics, and later exports preserve the imported keys.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_imported_photo_comes_with_its_attachment_key() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = AccountHome::open(dir.path());
-    home.create_account("alice").unwrap();
-    let bob_account = home.create_account("bob").unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = device_group_app_at(&dir, relay.clone());
-    remember_test_member_inbox(&app, &bob_account.account_id_hex, "wss://relay.example");
-    let mut bob = app.client("bob").await.unwrap();
-    bob.publish_key_package().await.unwrap();
-    let mut alice = app.client("alice").await.unwrap();
-    let chat = alice
-        .create_group("photos", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_dir, relay, app, bob_id, mut bob, mut alice) = alice_and_bob().await;
+    let chat = create_chat(&mut alice, "photos", &[]).await;
     let chat_hex = hex::encode(chat.as_slice());
 
     let blossom = super::history_delivery::local_blossom();
@@ -468,7 +447,7 @@ async fn an_imported_photo_comes_with_its_attachment_key() {
     .await;
 
     alice
-        .invite_members(&chat, &[&bob_account.account_id_hex])
+        .invite_members(&chat, &[&bob_id])
         .await
         .unwrap()
         .operation
@@ -588,16 +567,18 @@ async fn an_imported_photo_comes_with_its_attachment_key() {
             .is_empty(),
         "unmarked kind 1111 does not acquire attachment semantics"
     );
-    let prepared_comment = bob
-        .prepare_background_attachment_download_for_message(
+    let prepare = |bob: &AppClient, id: &str| {
+        bob.prepare_background_attachment_download_for_message(
             &chat,
-            Some(&comment),
+            Some(id),
             source.clone(),
             1024,
             true,
         )
         .unwrap()
-        .expect("the imported comment key permits acquisition");
+    };
+    let prepared_comment =
+        prepare(&bob, &comment).expect("the imported comment key permits acquisition");
     assert!(prepared_comment.opens_with_imported_key());
     assert_eq!(
         storage
@@ -615,32 +596,13 @@ async fn an_imported_photo_comes_with_its_attachment_key() {
         plaintext.as_slice(),
         "the sibling decrypts comment image bytes without the source epoch"
     );
-    let prepared = bob
-        .prepare_background_attachment_download_for_message(
-            &chat,
-            Some(&photo),
-            source.clone(),
-            1024,
-            true,
-        )
-        .unwrap()
-        .expect("the imported key opens the photo");
+    let prepared = prepare(&bob, &photo).expect("the imported key opens the photo");
     assert!(prepared.opens_with_imported_key());
 
     // The key belongs to the imported photo. A message Bob received himself
     // that names the same file waits for its epoch's secret instead.
     let received = "ee".repeat(32);
-    assert!(
-        bob.prepare_background_attachment_download_for_message(
-            &chat,
-            Some(&received),
-            source.clone(),
-            1024,
-            true,
-        )
-        .unwrap()
-        .is_none()
-    );
+    assert!(prepare(&bob, &received).is_none());
     assert!(
         bob.cache_attachment_source_epoch_secret(&chat, &received, &source)
             .is_err()
@@ -654,16 +616,7 @@ async fn an_imported_photo_comes_with_its_attachment_key() {
             &secret,
         )
         .unwrap();
-    let prepared = bob
-        .prepare_background_attachment_download_for_message(
-            &chat,
-            Some(&photo),
-            source.clone(),
-            1024,
-            true,
-        )
-        .unwrap()
-        .unwrap();
+    let prepared = prepare(&bob, &photo).unwrap();
     assert!(!prepared.opens_with_imported_key());
 
     let passed_on = bob
@@ -752,12 +705,7 @@ async fn a_device_group_never_gives_or_takes_history() {
     // Nor does a chat take the device group's history as a `ReInit`
     // predecessor's, even where its MLS group context names it: the bundle
     // is refused, not retried.
-    let chat = phone
-        .create_group("team", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let chat = create_chat(&mut phone, "team", &[]).await;
     crate::tests::reinit_continuity::record_reinit_origin(&phone, &chat, &device_group, 1);
     let lineage = [ReInitLink {
         predecessor: hex::encode(device_group.as_slice()),
@@ -789,12 +737,7 @@ async fn a_predecessor_bundle_that_mls_or_a_held_link_contradicts_writes_nothing
         .unwrap();
     let app = device_group_app_at(&dir, Arc::new(ScriptedPushRelayClient::default()));
     let mut alice = app.client("alice").await.unwrap();
-    let chat = alice
-        .create_group("upgraded", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let chat = create_chat(&mut alice, "upgraded", &[]).await;
     let chat_hex = hex::encode(chat.as_slice());
     let (old, older, stray) = ("a1".repeat(16), "b2".repeat(16), "c3".repeat(16));
     crate::tests::reinit_continuity::record_reinit_origin(
@@ -876,12 +819,7 @@ async fn a_predecessor_bundle_that_mls_or_a_held_link_contradicts_writes_nothing
         .dev_import_history_bundle(&chat, &PHONE_SLOT, &bundle)
         .unwrap()
         .expect("the history is new");
-    assert!(
-        storage
-            .timeline_message(&older, &older_id)
-            .unwrap()
-            .is_some()
-    );
+    assert!(has_message(&storage, &older, &older_id));
     assert_eq!(
         storage.reinit_lineage_chain_hex(&chat_hex).unwrap(),
         vec![older.clone(), old.clone(), chat_hex.clone()]
@@ -902,12 +840,7 @@ async fn a_predecessor_bundle_that_mls_or_a_held_link_contradicts_writes_nothing
 
     // A group this device is in never takes rows through a link it does
     // not hold itself.
-    let other = alice
-        .create_group("other", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let other = create_chat(&mut alice, "other", &[]).await;
     let other_hex = hex::encode(other.as_slice());
     let (bundle, other_id) = bundle_of(
         &other_hex,
@@ -917,12 +850,7 @@ async fn a_predecessor_bundle_that_mls_or_a_held_link_contradicts_writes_nothing
         refusal(alice.dev_import_history_bundle(&chat, &PHONE_SLOT, &bundle)),
         "history_bundle_lineage"
     );
-    assert!(
-        storage
-            .timeline_message(&other_hex, &other_id)
-            .unwrap()
-            .is_none()
-    );
+    assert!(!has_message(&storage, &other_hex, &other_id));
     assert_eq!(
         storage.reinit_lineage_chain_hex(&chat_hex).unwrap(),
         vec![older.clone(), old.clone(), chat_hex.clone()]

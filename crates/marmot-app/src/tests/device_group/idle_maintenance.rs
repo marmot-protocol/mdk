@@ -107,6 +107,13 @@ async fn an_unlinked_account_runs_no_idle_maintenance() {
     );
 }
 
+fn close_devices(devices: Devices) -> ([tempfile::TempDir; 2], Arc<ScriptedPushRelayClient>) {
+    drop((devices.phone, devices.laptop));
+    devices.phone_app.close_storage().unwrap();
+    devices.laptop_app.close_storage().unwrap();
+    (devices._dirs, devices.relay)
+}
+
 /// A linked account whose device group is settled runs no maintenance for
 /// ten idle minutes but the device group's 10-minute component recheck: its
 /// heartbeat went out at link time and is next due in an hour, and its
@@ -124,19 +131,7 @@ fn a_settled_linked_account_runs_no_idle_maintenance() {
         .unwrap();
     let (dirs, relay) = setup.block_on(async {
         let (devices, _) = boxed(settled_linked_devices).await;
-        let Devices {
-            _dirs,
-            relay,
-            phone_app,
-            laptop_app,
-            phone,
-            laptop,
-            ..
-        } = devices;
-        drop((phone, laptop));
-        phone_app.close_storage().unwrap();
-        laptop_app.close_storage().unwrap();
-        (_dirs, relay)
+        close_devices(devices)
     });
     drop(setup);
     let idle = tokio::runtime::Builder::new_current_thread()
@@ -164,18 +159,7 @@ fn a_settled_linked_account_runs_no_idle_maintenance() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_linked_accounts_heartbeat_goes_out_when_it_is_due() {
     let (devices, group) = boxed(settled_linked_devices).await;
-    let Devices {
-        _dirs,
-        relay,
-        phone_app,
-        laptop_app,
-        phone,
-        laptop,
-        ..
-    } = devices;
-    drop((phone, laptop));
-    phone_app.close_storage().unwrap();
-    laptop_app.close_storage().unwrap();
+    let (_dirs, relay) = close_devices(devices);
     // Reopen with immediate maintenance timing so this test verifies exact-second
     // worker wakeup without waiting up to 15 minutes for random heartbeat jitter.
     let phone_app = device_group_app_with(

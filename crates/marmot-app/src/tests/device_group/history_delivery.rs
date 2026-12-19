@@ -12,6 +12,8 @@ use std::collections::HashMap;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use super::devices::{alice_id, create_chat, published_count};
+use super::history::has_message;
 use super::*;
 use crate::history_delivery::{
     INLINE_BUNDLE_MAX_PLAINTEXT, KIND_HISTORY_DELIVERY, MAX_INLINE_BUNDLES,
@@ -302,8 +304,12 @@ pub(super) fn storage(app: &MarmotApp) -> SqliteAppStorage {
     app.account_storage("alice").unwrap().app_storage()
 }
 
-fn published_count(relay: &ScriptedPushRelayClient) -> usize {
-    relay.published_events.lock().unwrap().len()
+fn unsent(storage: &SqliteAppStorage) -> Vec<storage_sqlite::OwedHistoryDelivery> {
+    storage.unsent_history_deliveries().unwrap()
+}
+
+fn parked_chats(storage: &SqliteAppStorage) -> Vec<String> {
+    storage.parked_history_delivery_chats().unwrap()
 }
 
 pub(in crate::tests) fn send_text<'a>(
@@ -426,7 +432,7 @@ fn phone_named(devices: &Devices, label: &str) -> HistoryImportSource {
 /// `chat`; the laptop joins. A post-quantum chat takes the laptop's
 /// KeyPackage at its derived suite slot, as the app's own sibling Adds do.
 pub(super) async fn add_laptop(devices: &mut Devices, chat: &GroupId) {
-    let mut cursor = published_count(&devices.relay);
+    let cursor = published_count(&devices.relay);
     let suite = devices.phone.runtime.group_ciphersuite_id(chat).unwrap();
     // The laptop publishes as a host does, so its announcement moves the
     // device group on; the phone invites the KeyPackage at the chat's suite.
@@ -446,24 +452,48 @@ pub(super) async fn add_laptop(devices: &mut Devices, chat: &GroupId) {
         );
         key_package
     };
-    let effects = devices
-        .phone
-        .runtime
-        .send(SendIntent::Invite {
-            group_id: chat.clone(),
-            key_packages: vec![key_package],
-            initial_admins: vec![],
-        })
-        .await
-        .unwrap();
-    devices
-        .phone
-        .observe_drained_session_events(&effects)
-        .await
-        .unwrap();
-    deliver_new(&mut devices.laptop, &devices.relay, &mut cursor).await;
-    devices.laptop.sync().await.unwrap();
-    devices.laptop.accept_group_invite(chat).unwrap();
+    invite_laptop(devices, chat, key_package, cursor).await;
+}
+
+pub(super) fn invite_laptop<'a>(
+    devices: &'a mut Devices,
+    chat: &'a GroupId,
+    key_package: cgka_traits::KeyPackage,
+    mut cursor: usize,
+) -> impl std::future::Future<Output = ()> + 'a {
+    boxed(move || async move {
+        let effects = devices
+            .phone
+            .runtime
+            .send(SendIntent::Invite {
+                group_id: chat.clone(),
+                key_packages: vec![key_package],
+                initial_admins: vec![],
+            })
+            .await
+            .unwrap();
+        devices
+            .phone
+            .observe_drained_session_events(&effects)
+            .await
+            .unwrap();
+        deliver_new(&mut devices.laptop, &devices.relay, &mut cursor).await;
+        devices.laptop.sync().await.unwrap();
+        devices.laptop.accept_group_invite(chat).unwrap();
+    })
+}
+
+fn send_before_welcome<'a>(
+    devices: &'a mut Devices,
+    chat: &'a GroupId,
+) -> impl std::future::Future<Output = ()> + 'a {
+    boxed(move || async move {
+        devices
+            .phone
+            .dev_record_sibling_add(chat, &slot_of(&devices.laptop))
+            .unwrap();
+        devices.phone.drive_history_deliveries().await;
+    })
 }
 
 /// Tagging devices whose laptop asks for history, and a chat the phone has
@@ -480,13 +510,7 @@ async fn history_devices() -> (Devices, GroupId, GroupId, String) {
         entry.settings.bring_history = true;
     })
     .await;
-    let chat = devices
-        .phone
-        .create_group("team", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let chat = create_chat(&mut devices.phone, "team", &[]).await;
     let first = send_text(&mut devices.phone, &chat, "before the laptop").await;
     (devices, group, chat, first)
 }
@@ -560,13 +584,7 @@ async fn owed_history_waits_only_for_a_differing_local_history_toggle() {
             })
             .await;
         }
-        let chat = devices
-            .phone
-            .create_group("owed", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let chat = create_chat(&mut devices.phone, "owed", &[]).await;
         send_text(&mut devices.phone, &chat, "owed history").await;
         add_laptop(&mut devices, &chat).await;
         lose_phone_edit(&mut devices, &group, desired).await;
@@ -589,12 +607,7 @@ async fn owed_history_waits_only_for_a_differing_local_history_toggle() {
         let before = deliveries();
         devices.phone.drive_history_deliveries().await;
         let Some(desired) = desired else {
-            assert!(
-                phone_storage
-                    .unsent_history_deliveries()
-                    .unwrap()
-                    .is_empty()
-            );
+            assert!(unsent(&phone_storage).is_empty());
             assert_eq!(
                 deliveries(),
                 before + 1,
@@ -603,7 +616,7 @@ async fn owed_history_waits_only_for_a_differing_local_history_toggle() {
             continue;
         };
         assert_eq!(
-            phone_storage.unsent_history_deliveries().unwrap().len(),
+            unsent(&phone_storage).len(),
             1,
             "pending toggle preserves existing debt in either direction"
         );
@@ -619,12 +632,7 @@ async fn owed_history_waits_only_for_a_differing_local_history_toggle() {
                 .bring_history,
             desired
         );
-        assert!(
-            phone_storage
-                .unsent_history_deliveries()
-                .unwrap()
-                .is_empty()
-        );
+        assert!(unsent(&phone_storage).is_empty());
         assert_eq!(
             deliveries(),
             before + usize::from(desired),
@@ -642,13 +650,7 @@ async fn owed_history_waits_only_for_a_differing_local_history_toggle() {
 async fn the_device_that_adds_a_sibling_to_a_chat_sends_it_the_history() {
     let (mut devices, group) = tagging_devices().await;
     let phone_storage = storage(&devices.phone_app);
-    let quiet = devices
-        .phone
-        .create_group("quiet", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let quiet = create_chat(&mut devices.phone, "quiet", &[]).await;
     send_text(&mut devices.phone, &quiet, "never sent").await;
     add_laptop(&mut devices, &quiet).await;
     let adds = devices
@@ -666,24 +668,13 @@ async fn the_device_that_adds_a_sibling_to_a_chat_sends_it_the_history() {
         before,
         "the laptop's entry asks for no history"
     );
-    assert!(
-        phone_storage
-            .unsent_history_deliveries()
-            .unwrap()
-            .is_empty()
-    );
+    assert!(unsent(&phone_storage).is_empty());
 
     edit_laptop_entry(&mut devices, &group, |entry| {
         entry.settings.bring_history = true;
     })
     .await;
-    let chat = devices
-        .phone
-        .create_group("team", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let chat = create_chat(&mut devices.phone, "team", &[]).await;
     let chat_hex = hex::encode(chat.as_slice());
     let first = send_text(&mut devices.phone, &chat, "before the laptop").await;
     add_laptop(&mut devices, &chat).await;
@@ -696,12 +687,7 @@ async fn the_device_that_adds_a_sibling_to_a_chat_sends_it_the_history() {
         devices.laptop.rotate_key_package().await.unwrap();
     }
     let laptop_storage = storage(&devices.laptop_app);
-    assert!(
-        laptop_storage
-            .timeline_message(&chat_hex, &first)
-            .unwrap()
-            .is_none()
-    );
+    assert!(!has_message(&laptop_storage, &chat_hex, &first));
     // The laptop's announced KeyPackage moved the device group on, and the phone
     // sends before it takes that commit: the laptop reads who sent the
     // delivery at the delivery's epoch, not its own later one.
@@ -712,12 +698,7 @@ async fn the_device_that_adds_a_sibling_to_a_chat_sends_it_the_history() {
     let before = published_count(&devices.relay);
     devices.phone.drive_history_deliveries().await;
     assert_eq!(published_count(&devices.relay), before + 1, "one delivery");
-    assert!(
-        phone_storage
-            .unsent_history_deliveries()
-            .unwrap()
-            .is_empty()
-    );
+    assert!(unsent(&phone_storage).is_empty());
     assert!(
         devices
             .phone_app
@@ -792,13 +773,7 @@ pub(in crate::tests) fn conversation(app: &MarmotApp, chat_hex: &str) -> Vec<Str
 async fn a_sibling_added_after_a_reinit_gets_the_replaced_groups_history_in_the_same_chat() {
     use crate::tests::reinit_continuity::{record_and_stitch_reinit, record_reinit_origin};
     let (mut devices, _group, old, before) = history_devices().await;
-    let new = devices
-        .phone
-        .create_group("team, upgraded", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let new = create_chat(&mut devices.phone, "team, upgraded", &[]).await;
     let after = send_text(&mut devices.phone, &new, "after the upgrade").await;
     record_and_stitch_reinit(&mut devices.phone, &old, &new, 0x0021);
     let old_epoch = storage(&devices.phone_app)
@@ -882,12 +857,7 @@ async fn a_history_delivery_whose_import_write_fails_is_kept_on_retry() {
         },
     };
     let failed = devices.laptop.ingest_received_delivery(delivery).await;
-    assert!(
-        laptop_storage
-            .timeline_message(&chat_hex, &first)
-            .unwrap()
-            .is_none()
-    );
+    assert!(!has_message(&laptop_storage, &chat_hex, &first));
     assert_eq!(
         laptop_storage
             .app_event_import_source(&chat_hex, &first)
@@ -954,38 +924,19 @@ async fn a_delivery_read_before_the_chat_waits_until_the_sibling_joins() {
     let (mut devices, _group, chat, first) = history_devices().await;
     let chat_hex = hex::encode(chat.as_slice());
     // The delivery overtakes the Welcome.
-    devices
-        .phone
-        .dev_record_sibling_add(&chat, &slot_of(&devices.laptop))
-        .unwrap();
-    devices.phone.drive_history_deliveries().await;
+    send_before_welcome(&mut devices, &chat).await;
     deliver_all(&mut devices.laptop, &devices.relay).await;
     let laptop_storage = storage(&devices.laptop_app);
     assert_eq!(
-        laptop_storage.parked_history_delivery_chats().unwrap(),
+        parked_chats(&laptop_storage),
         std::slice::from_ref(&chat_hex)
     );
 
     add_laptop(&mut devices, &chat).await;
-    assert!(
-        laptop_storage
-            .timeline_message(&chat_hex, &first)
-            .unwrap()
-            .is_none()
-    );
+    assert!(!has_message(&laptop_storage, &chat_hex, &first));
     devices.laptop.drive_history_deliveries().await;
-    assert!(
-        laptop_storage
-            .timeline_message(&chat_hex, &first)
-            .unwrap()
-            .is_some()
-    );
-    assert!(
-        laptop_storage
-            .parked_history_delivery_chats()
-            .unwrap()
-            .is_empty()
-    );
+    assert!(has_message(&laptop_storage, &chat_hex, &first));
+    assert!(parked_chats(&laptop_storage).is_empty());
 }
 
 /// A held chat's delivery that expires unimported leaves the list, and hosts
@@ -993,11 +944,7 @@ async fn a_delivery_read_before_the_chat_waits_until_the_sibling_joins() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_expired_delivery_leaves_the_list_and_says_so() {
     let (mut devices, _group, chat, _first) = history_devices().await;
-    devices
-        .phone
-        .dev_record_sibling_add(&chat, &slot_of(&devices.laptop))
-        .unwrap();
-    devices.phone.drive_history_deliveries().await;
+    send_before_welcome(&mut devices, &chat).await;
     deliver_all(&mut devices.laptop, &devices.relay).await;
     add_laptop(&mut devices, &chat).await;
     device_group_seam(&mut devices.laptop);
@@ -1042,26 +989,11 @@ async fn a_delivery_the_receiver_cannot_open_is_refused() {
     })
     .await;
     devices.phone.drive_history_deliveries().await;
-    assert!(
-        storage(&devices.phone_app)
-            .unsent_history_deliveries()
-            .unwrap()
-            .is_empty()
-    );
+    assert!(unsent(&storage(&devices.phone_app)).is_empty());
     deliver_all(&mut devices.laptop, &devices.relay).await;
     let laptop_storage = storage(&devices.laptop_app);
-    assert!(
-        laptop_storage
-            .timeline_message(&chat_hex, &first)
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        laptop_storage
-            .parked_history_delivery_chats()
-            .unwrap()
-            .is_empty()
-    );
+    assert!(!has_message(&laptop_storage, &chat_hex, &first));
+    assert!(parked_chats(&laptop_storage).is_empty());
 }
 
 /// A history whose delivery reached no relay stays owed and goes at the
@@ -1077,14 +1009,9 @@ async fn a_history_stays_owed_until_it_reaches_a_relay_and_again_once_withdrawn_
 
     devices.relay.reject_next_publish();
     devices.phone.drive_history_deliveries().await;
-    assert_eq!(phone_storage.unsent_history_deliveries().unwrap().len(), 1);
+    assert_eq!(unsent(&phone_storage).len(), 1);
     devices.phone.drive_history_deliveries().await;
-    assert!(
-        phone_storage
-            .unsent_history_deliveries()
-            .unwrap()
-            .is_empty()
-    );
+    assert!(unsent(&phone_storage).is_empty());
 
     let (_, _, message_id, _) = phone_storage
         .device_group_messages()
@@ -1103,14 +1030,9 @@ async fn a_history_stays_owed_until_it_reaches_a_relay_and_again_once_withdrawn_
             decrypted_payload_ref: None,
         })
         .unwrap();
-    assert_eq!(phone_storage.unsent_history_deliveries().unwrap().len(), 1);
+    assert_eq!(unsent(&phone_storage).len(), 1);
     devices.phone.drive_history_deliveries().await;
-    assert!(
-        phone_storage
-            .unsent_history_deliveries()
-            .unwrap()
-            .is_empty()
-    );
+    assert!(unsent(&phone_storage).is_empty());
 
     let (_, app_event_id, message_id, _) = phone_storage
         .device_group_messages()
@@ -1128,23 +1050,13 @@ async fn a_history_stays_owed_until_it_reaches_a_relay_and_again_once_withdrawn_
         ..Default::default()
     };
     let _ = devices.phone.observe_drained_session_events(&failed).await;
-    assert_eq!(phone_storage.unsent_history_deliveries().unwrap().len(), 1);
+    assert_eq!(unsent(&phone_storage).len(), 1);
     devices.phone.drive_history_deliveries().await;
-    assert!(
-        phone_storage
-            .unsent_history_deliveries()
-            .unwrap()
-            .is_empty()
-    );
+    assert!(unsent(&phone_storage).is_empty());
 
     deliver_all(&mut devices.laptop, &devices.relay).await;
     let laptop_storage = storage(&devices.laptop_app);
-    assert!(
-        laptop_storage
-            .timeline_message(&chat_hex, &first)
-            .unwrap()
-            .is_some()
-    );
+    assert!(has_message(&laptop_storage, &chat_hex, &first));
     assert_eq!(
         laptop_storage
             .history_export_page(&chat_hex, None, crate::unix_now_seconds(), 64)
@@ -1181,20 +1093,9 @@ async fn a_history_too_long_to_send_inline_goes_through_blossom() {
             let before = published_count(&devices.relay);
             devices.phone.drive_history_deliveries().await;
             assert_eq!(published_count(&devices.relay), before + MAX_INLINE_BUNDLES);
-            assert!(
-                phone_storage
-                    .unsent_history_deliveries()
-                    .unwrap()
-                    .is_empty()
-            );
+            assert!(unsent(&phone_storage).is_empty());
 
-            let longer = devices
-                .phone
-                .create_group("longer", &[])
-                .await
-                .unwrap()
-                .operation
-                .expect("eligible fixture members");
+            let longer = create_chat(&mut devices.phone, "longer", &[]).await;
             let longer_hex = hex::encode(longer.as_slice());
             devices
                 .phone
@@ -1240,7 +1141,7 @@ async fn a_history_too_long_to_send_inline_goes_through_blossom() {
                 "the upload completion settles independently of its held new carrier"
             );
             assert_eq!(published_count(&devices.relay), before_completion);
-            assert_eq!(phone_storage.unsent_history_deliveries().unwrap().len(), 1);
+            assert_eq!(unsent(&phone_storage).len(), 1);
             // Choosing the current true value cancels this lost disable before replay.
             devices
                 .phone
@@ -1259,12 +1160,7 @@ async fn a_history_too_long_to_send_inline_goes_through_blossom() {
                 2,
                 "one bundle per attempt; the held upload had no carrier"
             );
-            let account_pubkey = devices
-                .phone_app
-                .account_home()
-                .account("alice")
-                .unwrap()
-                .account_id_hex;
+            let account_pubkey = alice_id(&devices.phone_app);
             let uploaders = blossom.uploaders.lock().unwrap().clone();
             assert_eq!(
                 uploaders.len(),
@@ -1282,35 +1178,20 @@ async fn a_history_too_long_to_send_inline_goes_through_blossom() {
                 "each history bundle upload must use a fresh ephemeral Blossom key"
             );
             assert_eq!(published_count(&devices.relay), before_carrier + 1);
-            assert!(
-                phone_storage
-                    .unsent_history_deliveries()
-                    .unwrap()
-                    .is_empty()
-            );
+            assert!(unsent(&phone_storage).is_empty());
 
             deliver_all(&mut devices.laptop, &devices.relay).await;
             let laptop_storage = storage(&devices.laptop_app);
             assert_eq!(
-                laptop_storage.parked_history_delivery_chats().unwrap(),
+                parked_chats(&laptop_storage),
                 std::slice::from_ref(&longer_hex),
                 "a Blossom delivery parks until its blob is fetched"
             );
             devices.laptop.drive_history_blobs().await;
             for id in &sent {
-                assert!(
-                    laptop_storage
-                        .timeline_message(&longer_hex, id)
-                        .unwrap()
-                        .is_some()
-                );
+                assert!(has_message(&laptop_storage, &longer_hex, id));
             }
-            assert!(
-                laptop_storage
-                    .parked_history_delivery_chats()
-                    .unwrap()
-                    .is_empty()
-            );
+            assert!(parked_chats(&laptop_storage).is_empty());
         })
     }
 
@@ -1329,13 +1210,7 @@ async fn the_runtime_fetches_a_blossom_history_and_shows_it_at_once() {
     let phone = phone_named(&devices, "Phone");
     let blossom = local_blossom();
     let long = "x".repeat(15_000);
-    let longer = devices
-        .phone
-        .create_group("longer", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let longer = create_chat(&mut devices.phone, "longer", &[]).await;
     let longer_hex = hex::encode(longer.as_slice());
     use_blossom(
         &mut devices.phone,
@@ -1353,7 +1228,7 @@ async fn the_runtime_fetches_a_blossom_history_and_shows_it_at_once() {
     deliver_all(&mut devices.laptop, &devices.relay).await;
     let laptop_storage = storage(&devices.laptop_app);
     assert_eq!(
-        laptop_storage.parked_history_delivery_chats().unwrap(),
+        parked_chats(&laptop_storage),
         std::slice::from_ref(&longer_hex)
     );
 
@@ -1364,20 +1239,12 @@ async fn the_runtime_fetches_a_blossom_history_and_shows_it_at_once() {
         ..
     } = devices;
     drop(laptop);
-    let account_id_hex = laptop_app
-        .account_home()
-        .account("alice")
-        .unwrap()
-        .account_id_hex;
+    let account_id_hex = alice_id(&laptop_app);
     let runtime = MarmotAppRuntime::new(laptop_app.clone());
     let mut events = runtime.subscribe();
     runtime.reconcile_accounts().await.unwrap();
     tokio::time::timeout(Duration::from_secs(30), async {
-        while !laptop_storage
-            .parked_history_delivery_chats()
-            .unwrap()
-            .is_empty()
-        {
+        while !parked_chats(&laptop_storage).is_empty() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
@@ -1431,6 +1298,19 @@ async fn the_runtime_fetches_a_blossom_history_and_shows_it_at_once() {
     runtime.shutdown().await;
 }
 
+fn send_oversized_history<'a>(
+    phone: &'a mut AppClient,
+    chat: &'a GroupId,
+    url: &'a str,
+) -> impl std::future::Future<Output = ()> + 'a {
+    boxed(move || async move {
+        use_blossom(phone, chat, BLOSSOM_LOCATOR_KIND_V1, url).await;
+        // An event too large for an inline bundle sends the history through
+        // Blossom.
+        send_text(phone, chat, &"y".repeat(INLINE_BUNDLE_MAX_PLAINTEXT)).await;
+    })
+}
+
 /// An upload the server refuses leaves the history owed until its wait ends,
 /// then it goes. A blob the server no longer holds, or serves altered, keeps
 /// the delivery parked until its wait ends; the laptop imports it once the
@@ -1441,21 +1321,7 @@ async fn a_failed_blossom_upload_or_fetch_tries_again_later() {
     let chat_hex = hex::encode(chat.as_slice());
     let phone_storage = storage(&devices.phone_app);
     let blossom = local_blossom();
-    use_blossom(
-        &mut devices.phone,
-        &chat,
-        BLOSSOM_LOCATOR_KIND_V1,
-        &blossom.url,
-    )
-    .await;
-    // An event too large for an inline bundle sends the history through
-    // Blossom.
-    send_text(
-        &mut devices.phone,
-        &chat,
-        &"y".repeat(INLINE_BUNDLE_MAX_PLAINTEXT),
-    )
-    .await;
+    send_oversized_history(&mut devices.phone, &chat, &blossom.url).await;
     add_laptop(&mut devices, &chat).await;
     devices.phone.drive_history_deliveries().await;
 
@@ -1463,7 +1329,7 @@ async fn a_failed_blossom_upload_or_fetch_tries_again_later() {
     let before = published_count(&devices.relay);
     devices.phone.drive_history_blobs().await;
     assert_eq!(published_count(&devices.relay), before);
-    let owed = phone_storage.unsent_history_deliveries().unwrap().remove(0);
+    let owed = unsent(&phone_storage).remove(0);
     assert_eq!(owed.blossom_attempts, 1);
     assert!(owed.blossom_due_at.unwrap() > crate::unix_now_seconds());
     blossom.refuse_uploads.store(false, Ordering::SeqCst);
@@ -1494,30 +1360,15 @@ async fn a_failed_blossom_upload_or_fetch_tries_again_later() {
         .unwrap();
     devices.laptop.drive_history_blobs().await;
     assert_eq!(fetch_attempts(), 3, "other bytes than its hash names");
-    assert!(
-        laptop_storage
-            .timeline_message(&chat_hex, &first)
-            .unwrap()
-            .is_none()
-    );
+    assert!(!has_message(&laptop_storage, &chat_hex, &first));
 
     blossom.blobs.lock().unwrap().insert(hash, blob);
     laptop_storage
         .defer_parked_history_fetch(&parked.app_event_id, 0)
         .unwrap();
     devices.laptop.drive_history_blobs().await;
-    assert!(
-        laptop_storage
-            .timeline_message(&chat_hex, &first)
-            .unwrap()
-            .is_some()
-    );
-    assert!(
-        laptop_storage
-            .parked_history_delivery_chats()
-            .unwrap()
-            .is_empty()
-    );
+    assert!(has_message(&laptop_storage, &chat_hex, &first));
+    assert!(parked_chats(&laptop_storage).is_empty());
 }
 
 /// A Blossom delivery the laptop reads before it holds the chat waits for
@@ -1528,25 +1379,9 @@ async fn a_blossom_delivery_read_before_the_chat_is_fetched_once_the_sibling_joi
     let (mut devices, _group, chat, first) = history_devices().await;
     let chat_hex = hex::encode(chat.as_slice());
     let blossom = local_blossom();
-    use_blossom(
-        &mut devices.phone,
-        &chat,
-        BLOSSOM_LOCATOR_KIND_V1,
-        &blossom.url,
-    )
-    .await;
-    send_text(
-        &mut devices.phone,
-        &chat,
-        &"y".repeat(INLINE_BUNDLE_MAX_PLAINTEXT),
-    )
-    .await;
+    send_oversized_history(&mut devices.phone, &chat, &blossom.url).await;
     // The delivery overtakes the Welcome.
-    devices
-        .phone
-        .dev_record_sibling_add(&chat, &slot_of(&devices.laptop))
-        .unwrap();
-    devices.phone.drive_history_deliveries().await;
+    send_before_welcome(&mut devices, &chat).await;
     devices.phone.drive_history_blobs().await;
     deliver_all(&mut devices.laptop, &devices.relay).await;
     let laptop_storage = storage(&devices.laptop_app);
@@ -1574,18 +1409,8 @@ async fn a_blossom_delivery_read_before_the_chat_is_fetched_once_the_sibling_joi
         history_state(&devices.laptop, &chat)[..],
         [ChatHistoryImportState::Imported { .. }]
     ));
-    assert!(
-        laptop_storage
-            .timeline_message(&chat_hex, &first)
-            .unwrap()
-            .is_some()
-    );
-    assert!(
-        laptop_storage
-            .parked_history_delivery_chats()
-            .unwrap()
-            .is_empty()
-    );
+    assert!(has_message(&laptop_storage, &chat_hex, &first));
+    assert!(parked_chats(&laptop_storage).is_empty());
 }
 
 /// Uploaded blobs whose deliveries reach no relay leave the history owed,
@@ -1596,19 +1421,7 @@ async fn a_blossom_history_whose_delivery_reaches_no_relay_is_sent_again() {
     let (mut devices, _group, chat, _first) = history_devices().await;
     let phone_storage = storage(&devices.phone_app);
     let blossom = local_blossom();
-    use_blossom(
-        &mut devices.phone,
-        &chat,
-        BLOSSOM_LOCATOR_KIND_V1,
-        &blossom.url,
-    )
-    .await;
-    send_text(
-        &mut devices.phone,
-        &chat,
-        &"y".repeat(INLINE_BUNDLE_MAX_PLAINTEXT),
-    )
-    .await;
+    send_oversized_history(&mut devices.phone, &chat, &blossom.url).await;
     add_laptop(&mut devices, &chat).await;
     devices.phone.drive_history_deliveries().await;
 
@@ -1617,7 +1430,7 @@ async fn a_blossom_history_whose_delivery_reaches_no_relay_is_sent_again() {
     devices.phone.drive_history_blobs().await;
     assert_eq!(blossom.blobs.lock().unwrap().len(), 1);
     assert_eq!(published_count(&devices.relay), before);
-    let owed = phone_storage.unsent_history_deliveries().unwrap().remove(0);
+    let owed = unsent(&phone_storage).remove(0);
     assert_eq!(owed.blossom_attempts, 1);
     assert!(owed.blossom_due_at.unwrap() > crate::unix_now_seconds());
 
@@ -1627,12 +1440,7 @@ async fn a_blossom_history_whose_delivery_reaches_no_relay_is_sent_again() {
     devices.phone.drive_history_blobs().await;
     assert_eq!(blossom.blobs.lock().unwrap().len(), 2, "a fresh upload");
     assert_eq!(published_count(&devices.relay), before + 1);
-    assert!(
-        phone_storage
-            .unsent_history_deliveries()
-            .unwrap()
-            .is_empty()
-    );
+    assert!(unsent(&phone_storage).is_empty());
 }
 
 /// A chat made where no media server is configured carries no media policy,
@@ -1640,20 +1448,11 @@ async fn a_blossom_history_whose_delivery_reaches_no_relay_is_sent_again() {
 /// never holds up another chat's history behind it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_long_history_of_a_text_only_chat_is_forgotten() {
-    let (devices, _group, chat, _first) = history_devices().await;
-    let Devices {
-        _dirs,
-        relay,
-        phone_app,
-        laptop_app,
-        phone,
-        laptop,
-        link,
-    } = devices;
-    drop(phone);
-    drop(phone_app);
-    let phone_app = MarmotApp::with_relay_and_config(
-        _dirs[0].path(),
+    let (mut devices, _group, chat, _first) = history_devices().await;
+    drop(devices.phone);
+    drop(devices.phone_app);
+    devices.phone_app = MarmotApp::with_relay_and_config(
+        devices._dirs[0].path(),
         "wss://relay.example",
         MarmotAppConfig::default()
             .with_dev_settlement_quiescence_ms(0)
@@ -1661,24 +1460,9 @@ async fn a_long_history_of_a_text_only_chat_is_forgotten() {
             .with_device_groups(true)
             .with_allow_loopback_blob_endpoints(true),
     )
-    .with_test_relay_client(relay.clone());
-    let phone = phone_app.client("alice").await.unwrap();
-    let mut devices = Devices {
-        _dirs,
-        relay,
-        phone_app,
-        laptop_app,
-        phone,
-        laptop,
-        link,
-    };
-    let text_only = devices
-        .phone
-        .create_group("text only", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    .with_test_relay_client(devices.relay.clone());
+    devices.phone = devices.phone_app.client("alice").await.unwrap();
+    let text_only = create_chat(&mut devices.phone, "text only", &[]).await;
     let text_only_hex = hex::encode(text_only.as_slice());
     let blossom = local_blossom();
     use_blossom(
@@ -1700,7 +1484,7 @@ async fn a_long_history_of_a_text_only_chat_is_forgotten() {
     let before = published_count(&devices.relay);
     devices.phone.drive_history_deliveries().await;
     let phone_storage = storage(&devices.phone_app);
-    let owed = phone_storage.unsent_history_deliveries().unwrap();
+    let owed = unsent(&phone_storage);
     assert_eq!(owed.len(), 2, "both owed through Blossom");
     // The text-only history comes up first.
     let first = owed
@@ -1713,12 +1497,7 @@ async fn a_long_history_of_a_text_only_chat_is_forgotten() {
     devices.phone.drive_history_blobs().await;
     assert_eq!(blossom.blobs.lock().unwrap().len(), 1);
     assert_eq!(published_count(&devices.relay), before + 1);
-    assert!(
-        phone_storage
-            .unsent_history_deliveries()
-            .unwrap()
-            .is_empty()
-    );
+    assert!(unsent(&phone_storage).is_empty());
 }
 
 /// A history too long for inline delivery, of a chat with no usable Blossom
@@ -1727,13 +1506,7 @@ async fn a_long_history_of_a_text_only_chat_is_forgotten() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_long_history_of_a_chat_with_no_blossom_endpoint_is_forgotten() {
     let (mut devices, _group, chat, _first) = history_devices().await;
-    let undialable = devices
-        .phone
-        .create_group("undialable", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let undialable = create_chat(&mut devices.phone, "undialable", &[]).await;
     for (chat, locator_kind, server) in [
         (chat, "other-v1", "https://store.example/"),
         (undialable, BLOSSOM_LOCATOR_KIND_V1, "http://store.example/"),
@@ -1751,10 +1524,7 @@ async fn a_long_history_of_a_chat_with_no_blossom_endpoint_is_forgotten() {
         devices.phone.drive_history_blobs().await;
         assert_eq!(published_count(&devices.relay), before);
         assert!(
-            storage(&devices.phone_app)
-                .unsent_history_deliveries()
-                .unwrap()
-                .is_empty(),
+            unsent(&storage(&devices.phone_app)).is_empty(),
             "a chat with no transport-eligible server must not keep unsendable history owed"
         );
     }
@@ -1787,12 +1557,7 @@ async fn a_blossom_delivery_of_the_device_group_is_refused_unfetched() {
             .unwrap()
     );
     deliver_all(&mut devices.laptop, &devices.relay).await;
-    assert!(
-        storage(&devices.laptop_app)
-            .parked_history_delivery_chats()
-            .unwrap()
-            .is_empty()
-    );
+    assert!(parked_chats(&storage(&devices.laptop_app)).is_empty());
 }
 
 /// A history longer than the cap sends its newest bundles: the walk starts
@@ -1846,18 +1611,13 @@ async fn a_storage_failure_while_sending_leaves_the_history_owed() {
     let before = published_count(&devices.relay);
     devices.phone.drive_history_deliveries().await;
     assert_eq!(published_count(&devices.relay), before);
-    assert_eq!(phone_storage.unsent_history_deliveries().unwrap().len(), 1);
+    assert_eq!(unsent(&phone_storage).len(), 1);
     phone_storage
         .execute_batch_for_test("ALTER TABLE message_timeline_hidden RENAME TO message_timeline")
         .unwrap();
     devices.phone.drive_history_deliveries().await;
     assert_eq!(published_count(&devices.relay), before + 1);
-    assert!(
-        phone_storage
-            .unsent_history_deliveries()
-            .unwrap()
-            .is_empty()
-    );
+    assert!(unsent(&phone_storage).is_empty());
 }
 
 /// An add this device recorded a week ago, before it stopped for longer than
@@ -1874,12 +1634,7 @@ async fn a_sibling_add_a_week_old_is_forgotten_unsent() {
     devices.phone.drive_history_deliveries().await;
     assert_eq!(published_count(&devices.relay), before);
     assert!(account.sibling_adds().unwrap().is_empty());
-    assert!(
-        storage(&devices.phone_app)
-            .unsent_history_deliveries()
-            .unwrap()
-            .is_empty()
-    );
+    assert!(unsent(&storage(&devices.phone_app)).is_empty());
 }
 
 /// An add recorded for the device group itself, which the engine skips, owes
@@ -1894,12 +1649,36 @@ async fn an_add_to_the_device_group_owes_no_history() {
     let before = published_count(&devices.relay);
     devices.phone.drive_history_deliveries().await;
     assert_eq!(published_count(&devices.relay), before);
-    assert!(
-        storage(&devices.phone_app)
-            .unsent_history_deliveries()
-            .unwrap()
-            .is_empty()
-    );
+    assert!(unsent(&storage(&devices.phone_app)).is_empty());
+}
+
+fn sealed_phone_history(
+    devices: &Devices,
+    chat: &GroupId,
+) -> crate::history_bundle::SealedHistoryBundle {
+    let bundle = devices
+        .phone
+        .export_chat_history(chat, None, INLINE_BUNDLE_MAX_PLAINTEXT)
+        .unwrap()
+        .unwrap();
+    crate::history_bundle::seal_history_bundle(&bundle.bundle).unwrap()
+}
+
+fn import_phone_history(
+    devices: &mut Devices,
+    chat: &GroupId,
+) -> Option<crate::AppProjectionUpdate> {
+    let sealed = sealed_phone_history(devices, chat);
+    devices
+        .laptop
+        .import_history_bundle(
+            chat,
+            &slot_of(&devices.phone),
+            &sealed.key,
+            &sealed.ciphertext_sha256,
+            &sealed.ciphertext,
+        )
+        .unwrap()
 }
 
 /// Exercise the existing native paired fixture's read failure and actual
@@ -1930,22 +1709,7 @@ async fn import_while_roster_read_fails(devices: &mut Devices, group: &GroupId, 
     ));
 
     let during_failure = send_text(&mut devices.phone, chat, "import during roster failure").await;
-    let bundle = devices
-        .phone
-        .export_chat_history(chat, None, INLINE_BUNDLE_MAX_PLAINTEXT)
-        .unwrap()
-        .unwrap();
-    let sealed = crate::history_bundle::seal_history_bundle(&bundle.bundle).unwrap();
-    let imported = devices
-        .laptop
-        .import_history_bundle(
-            chat,
-            &slot_of(&devices.phone),
-            &sealed.key,
-            &sealed.ciphertext_sha256,
-            &sealed.ciphertext,
-        )
-        .unwrap()
+    let imported = import_phone_history(devices, chat)
         .expect("the real chat's new history imports despite the unreadable roster");
     assert_eq!(
         imported
@@ -1966,23 +1730,8 @@ async fn import_while_roster_read_fails(devices: &mut Devices, group: &GroupId, 
     // No worker seam or new roster event intervenes: the import itself must
     // retry the failed roster read before returning its new timeline rows.
     let after_recovery = send_text(&mut devices.phone, chat, "import after roster recovery").await;
-    let bundle = devices
-        .phone
-        .export_chat_history(chat, None, INLINE_BUNDLE_MAX_PLAINTEXT)
-        .unwrap()
-        .unwrap();
-    let sealed = crate::history_bundle::seal_history_bundle(&bundle.bundle).unwrap();
-    let imported = devices
-        .laptop
-        .import_history_bundle(
-            chat,
-            &slot_of(&devices.phone),
-            &sealed.key,
-            &sealed.ciphertext_sha256,
-            &sealed.ciphertext,
-        )
-        .unwrap()
-        .expect("new history imports after the roster recovers");
+    let imported =
+        import_phone_history(devices, chat).expect("new history imports after the roster recovers");
     assert_eq!(
         imported
             .timeline_messages
@@ -1999,12 +1748,7 @@ async fn import_while_roster_read_fails(devices: &mut Devices, group: &GroupId, 
 /// device-group receiver. The parked delivery makes the latest answer
 /// Receiving, independently of the names on already-imported timeline rows.
 async fn park_history_from_phone(devices: &mut Devices, group: &GroupId, chat: &GroupId) {
-    let bundle = devices
-        .phone
-        .export_chat_history(chat, None, INLINE_BUNDLE_MAX_PLAINTEXT)
-        .unwrap()
-        .unwrap();
-    let sealed = crate::history_bundle::seal_history_bundle(&bundle.bundle).unwrap();
+    let sealed = sealed_phone_history(devices, chat);
     let blossom = local_blossom();
     blossom.blobs.lock().unwrap().insert(
         hex::encode(sealed.ciphertext_sha256),
@@ -2235,12 +1979,7 @@ async fn imported_history() -> (Devices, GroupId) {
 fn pruning_imported_history_is_announced() {
     crate::tests::run_composed_app_runtime_test("prune-imported-history", || async {
         let (mut devices, chat) = imported_history().await;
-        let account_id_hex = devices
-            .laptop_app
-            .account_home()
-            .account("alice")
-            .unwrap()
-            .account_id_hex;
+        let account_id_hex = alice_id(&devices.laptop_app);
         let pruned = storage(&devices.laptop_app)
             .prune_app_events_before(
                 &hex::encode(chat.as_slice()),
@@ -2359,24 +2098,8 @@ async fn a_blossom_history_reads_receiving_then_retrying_then_imported() {
     let chat_hex = hex::encode(chat.as_slice());
     name_phone(&mut devices, &group, "Phone").await;
     let blossom = local_blossom();
-    use_blossom(
-        &mut devices.phone,
-        &chat,
-        BLOSSOM_LOCATOR_KIND_V1,
-        &blossom.url,
-    )
-    .await;
-    send_text(
-        &mut devices.phone,
-        &chat,
-        &"y".repeat(INLINE_BUNDLE_MAX_PLAINTEXT),
-    )
-    .await;
-    devices
-        .phone
-        .dev_record_sibling_add(&chat, &slot_of(&devices.laptop))
-        .unwrap();
-    devices.phone.drive_history_deliveries().await;
+    send_oversized_history(&mut devices.phone, &chat, &blossom.url).await;
+    send_before_welcome(&mut devices, &chat).await;
     devices.phone.drive_history_blobs().await;
     // The server loses the blob, so the first fetch fails.
     let (hash, blob) = blossom.blobs.lock().unwrap().drain().next().unwrap();
@@ -2426,12 +2149,7 @@ async fn a_blossom_history_reads_receiving_then_retrying_then_imported() {
         device_group_seam(&mut devices.laptop),
         "the import is announced"
     );
-    assert!(
-        laptop_storage
-            .timeline_message(&chat_hex, &first)
-            .unwrap()
-            .is_some()
-    );
+    assert!(has_message(&laptop_storage, &chat_hex, &first));
     assert!(matches!(
         &history_state(&devices.laptop, &chat)[..],
         [ChatHistoryImportState::Imported { from, .. }] if *from == phone_named(&devices, "Phone")
@@ -2496,13 +2214,7 @@ async fn pq_device_group_uses_mlkem768_history_keys_and_delivers_22_kib_inline_o
             .await;
 
             // 1. Inline PQ history delivery up to the 22 KiB ceiling.
-            let inline_chat = devices
-                .phone
-                .create_group("pq-inline-history", &[])
-                .await
-                .unwrap()
-                .operation
-                .expect("eligible fixture members");
+            let inline_chat = create_chat(&mut devices.phone, "pq-inline-history", &[]).await;
             let inline_msg = send_text(&mut devices.phone, &inline_chat, &"m".repeat(20_000)).await;
             add_laptop(&mut devices, &inline_chat).await;
             let before_inline = published_count(&devices.relay);
@@ -2549,13 +2261,7 @@ async fn pq_device_group_uses_mlkem768_history_keys_and_delivers_22_kib_inline_o
             // 2. A message fitting classical 23,552 B inline budget but exceeding PQ 22,528 B
             // (22 KiB) inline budget must dynamically fall back to Blossom without losing history.
             let blossom = local_blossom();
-            let blossom_chat = devices
-                .phone
-                .create_group("pq-blossom-history", &[])
-                .await
-                .unwrap()
-                .operation
-                .expect("eligible fixture members");
+            let blossom_chat = create_chat(&mut devices.phone, "pq-blossom-history", &[]).await;
             use_blossom(
                 &mut devices.phone,
                 &blossom_chat,

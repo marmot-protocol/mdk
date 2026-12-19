@@ -5,21 +5,14 @@
 //! A device removed while signing out is not unlinked: it finishes signing
 //! out instead.
 
-use super::removal::{chat_with_both, pending_removals, published_count};
+use super::devices::{alice_id, create_chat, published_count, status_of};
+use super::removal::{chat_with_both, leaf_claims, pending_removals};
 use super::*;
 use crate::client::sign_out::{SiblingSignOut, SignOutAdminKeep, SignOutLeave};
 use crate::messages::AppMessageIntent;
 use crate::notifications::PushPlatform;
 use crate::tests::canonical_membership::deliver_events;
 use marmot_session::DeviceRosterEdit;
-
-fn account_id_hex(app: &MarmotApp) -> String {
-    app.account_home().account("alice").unwrap().account_id_hex
-}
-
-fn status_of(client: &AppClient, group: &GroupId, device: &AppClient) -> DeviceStatusV1 {
-    roster(client, group).devices[&slot_of(device)].status
-}
 
 fn startup_retries_suppressed(runtime: &MarmotAppRuntime) -> u64 {
     runtime
@@ -83,7 +76,7 @@ async fn a_device_signs_out_through_its_sibling() {
     } = devices;
     let laptop_slot = slot_of(&laptop);
     let mut phone_cursor = published_count(&relay);
-    let _laptop_signing_out = laptop_app.begin_signing_out(&account_id_hex(&laptop_app));
+    let _laptop_signing_out = laptop_app.begin_signing_out(&alice_id(&laptop_app));
 
     assert_eq!(
         laptop.sign_out_through_siblings_step().await.unwrap(),
@@ -118,11 +111,7 @@ async fn a_device_signs_out_through_its_sibling() {
     assert_eq!(record.reason, RejectedSlotReasonV1::Removed);
     assert!(record.rejected_at >= before, "dated when the phone decided");
     assert!(
-        phone
-            .runtime
-            .own_account_leaf_claims(&chat, &after)
-            .unwrap()
-            .is_empty(),
+        leaf_claims(&phone, &chat, &after).is_empty(),
         "the phone took the laptop out of the chat"
     );
 }
@@ -137,7 +126,7 @@ async fn a_chat_with_no_sibling_in_it_is_left_by_the_device() {
     assert!(devices.laptop.group_requires_account_devices(&own).unwrap());
     let _laptop_signing_out = devices
         .laptop_app
-        .begin_signing_out(&account_id_hex(&devices.laptop_app));
+        .begin_signing_out(&alice_id(&devices.laptop_app));
 
     devices
         .laptop
@@ -172,7 +161,7 @@ async fn a_device_whose_only_sibling_is_leaving_signs_out_on_its_own() {
             ..
         } = devices;
         let mut laptop_cursor = published_count(&relay);
-        let _phone_signing_out = phone_app.begin_signing_out(&account_id_hex(&phone_app));
+        let _phone_signing_out = phone_app.begin_signing_out(&alice_id(&phone_app));
         phone.sign_out_through_siblings_step().await.unwrap();
         assert!(matches!(
             phone.sign_out_through_siblings_step().await.unwrap(),
@@ -199,7 +188,7 @@ async fn a_device_whose_only_sibling_is_leaving_signs_out_on_its_own() {
             assert_eq!(status_of(&laptop, &group, &phone), DeviceStatusV1::Moved);
         }
 
-        let _laptop_signing_out = laptop_app.begin_signing_out(&account_id_hex(&laptop_app));
+        let _laptop_signing_out = laptop_app.begin_signing_out(&alice_id(&laptop_app));
         let published = published_count(&relay);
         assert_eq!(
             laptop.sign_out_through_siblings_step().await.unwrap(),
@@ -228,7 +217,7 @@ async fn a_device_without_a_made_link_signs_out_on_its_own() {
     let mut devices = phone_and_laptop().await;
     let _phone_signing_out = devices
         .phone_app
-        .begin_signing_out(&account_id_hex(&devices.phone_app));
+        .begin_signing_out(&alice_id(&devices.phone_app));
     assert_eq!(
         devices
             .phone
@@ -246,7 +235,7 @@ async fn a_device_without_a_made_link_signs_out_on_its_own() {
     );
     let _laptop_signing_out = devices
         .laptop_app
-        .begin_signing_out(&account_id_hex(&devices.laptop_app));
+        .begin_signing_out(&alice_id(&devices.laptop_app));
     let published = published_count(&devices.relay);
     assert_eq!(
         devices
@@ -294,7 +283,7 @@ async fn a_device_removed_while_signing_out_is_not_unlinked() {
         .await
         .unwrap();
     let mut laptop_cursor = published_count(&relay);
-    let account_id_hex = account_id_hex(&laptop_app);
+    let account_id_hex = alice_id(&laptop_app);
     let laptop_signing_out = laptop_app.begin_signing_out(&account_id_hex);
 
     phone
@@ -412,7 +401,7 @@ async fn a_held_sign_out_owes_no_device_group_maintenance() {
         ..
     } = devices;
     let mut laptop_cursor = published_count(&relay);
-    let account_id_hex = account_id_hex(&laptop_app);
+    let account_id_hex = alice_id(&laptop_app);
     let _laptop_signing_out = laptop_app.begin_signing_out(&account_id_hex);
     phone
         .remove_linked_device(&hex::encode(slot_of(&laptop)))
@@ -504,7 +493,7 @@ async fn sign_out_and_wipe_leaves_a_shared_chat_to_the_sibling() {
     assert!(!outcome.siblings_not_reached);
     assert_eq!(outcome.key_packages_deleted, 1);
     assert!(outcome.local_cleanup.completed);
-    assert!(!laptop_app.signing_out(&account_id_hex(&phone_app)));
+    assert!(!laptop_app.signing_out(&alice_id(&phone_app)));
     runtime.shutdown().await;
 
     deliver_new(&mut phone, &relay, &mut phone_cursor).await;
@@ -514,13 +503,7 @@ async fn sign_out_and_wipe_leaves_a_shared_chat_to_the_sibling() {
         DeviceStatusV1::Leaving
     );
     decide_after_delay(&mut phone, &phone_app, laptop_slot).await;
-    assert!(
-        phone
-            .runtime
-            .own_account_leaf_claims(&chat, &roster(&phone, &group))
-            .unwrap()
-            .is_empty()
-    );
+    assert!(leaf_claims(&phone, &chat, &roster(&phone, &group)).is_empty());
 }
 
 /// The laptop's `leaving` commit cannot go out, so it is not confirmed in
@@ -731,20 +714,8 @@ async fn sign_out_and_wipe_finishes_when_removed_mid_wait() {
     let (mut devices, group) = linked_devices().await;
     // Keep this chat older than private stock: founding Adds include siblings
     // regardless of the old-chat setting. Gap filling must leave it alone too.
-    let with_bob = devices
-        .laptop
-        .create_group("existing chat", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    let co_admin = devices
-        .laptop
-        .create_group("co-admin chat", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let with_bob = create_chat(&mut devices.laptop, "existing chat", &[]).await;
+    let co_admin = create_chat(&mut devices.laptop, "co-admin chat", &[]).await;
     let phone_slot = slot_of(&devices.phone);
     assert!(matches!(
         devices
@@ -837,7 +808,7 @@ async fn sign_out_and_wipe_finishes_when_removed_mid_wait() {
             .all(|member| !phone_keys.contains(&member.credential)),
         "bob's chat has no phone leaf before the wipe"
     );
-    let account_id_hex = account_id_hex(&laptop_app);
+    let account_id_hex = alice_id(&laptop_app);
 
     relay.block_next_publish();
     let mut wipe = Box::pin(runtime.sign_out_and_wipe("alice"));
@@ -852,11 +823,7 @@ async fn sign_out_and_wipe_finishes_when_removed_mid_wait() {
     phone.sync().await.unwrap();
     decide_after_delay(&mut phone, &phone_app, laptop_slot).await;
     assert!(
-        phone
-            .runtime
-            .own_account_leaf_claims(&chat, &roster(&phone, &group))
-            .unwrap()
-            .is_empty(),
+        leaf_claims(&phone, &chat, &roster(&phone, &group)).is_empty(),
         "the phone takes the laptop out of the chat too"
     );
     // Separate apps share no live relay: route the removal in.
@@ -932,7 +899,7 @@ async fn a_cancelled_sign_out_leaves_the_account_not_signing_out() {
     runtime.reconcile_accounts().await.unwrap();
     runtime.catch_up_accounts().await.unwrap();
     relay.fail_publishes_of_kind(445);
-    let account_id_hex = account_id_hex(&laptop_app);
+    let account_id_hex = alice_id(&laptop_app);
 
     let mut wipe = Box::pin(runtime.sign_out_and_wipe("alice"));
     tokio::select! {

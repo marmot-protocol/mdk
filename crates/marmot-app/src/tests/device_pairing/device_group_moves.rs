@@ -4,6 +4,38 @@
 use super::*;
 use crate::tests::device_group::history_delivery::{local_blossom, send_text, use_blossom};
 
+fn drive_moves(device: &mut Device) -> impl std::future::Future<Output = ()> {
+    boxed(move || async move {
+        device
+            .client
+            .drive_device_group_moves(unix_now_seconds())
+            .await
+            .unwrap();
+    })
+}
+
+fn stored_move(
+    store: &storage_sqlite::SqliteAccountStorage,
+    target: &GroupId,
+) -> storage_sqlite::DeviceGroupMoveRecord {
+    store
+        .app_storage()
+        .device_group_move(target)
+        .unwrap()
+        .unwrap()
+}
+
+fn assert_old_leaf_active(device: &Device, group: &GroupId) {
+    assert!(
+        device
+            .client
+            .runtime
+            .canonical_group_membership(group)
+            .unwrap()
+            .local_leaf_active
+    );
+}
+
 #[test]
 fn a_move_keeps_old_trust_until_made_and_retries_its_atomic_cut_after_reopen() {
     run_composed_app_runtime_test("device-group-move", || async {
@@ -85,10 +117,7 @@ fn a_move_keeps_old_trust_until_made_and_retries_its_atomic_cut_after_reopen() {
         .await;
         assert_ne!(old, target);
         use cgka_traits::app_components::{RejectedSlotReasonV1, RejectedSlotV1};
-        let collision_slot = hex::decode(destination_sibling.slot_hex())
-            .unwrap()
-            .try_into()
-            .unwrap();
+        let collision_slot = destination_sibling.slot();
         let imported_slot = [91; 32];
         let destination_rejected_slot = [92; 32];
         let expired_slot = [93; 32];
@@ -187,11 +216,8 @@ fn a_move_keeps_old_trust_until_made_and_retries_its_atomic_cut_after_reopen() {
             destination.roster(&target).rejected_slots[&destination_rejected_slot],
             destination_rejection
         );
-        let slot: [u8; 32] = hex::decode(moving.slot_hex()).unwrap().try_into().unwrap();
-        let original_slot: [u8; 32] = hex::decode(original.slot_hex())
-            .unwrap()
-            .try_into()
-            .unwrap();
+        let slot: [u8; 32] = moving.slot();
+        let original_slot: [u8; 32] = original.slot();
         let old_entry = moving.roster(&old).devices[&slot].clone();
         moving.client.sibling_key_package_upkeep(&[]).await;
         let issued = moving.client.runtime.issued_private_key_packages().unwrap();
@@ -262,7 +288,7 @@ fn a_move_keeps_old_trust_until_made_and_retries_its_atomic_cut_after_reopen() {
             "the real HTTP fetch reached the now-empty server"
         );
         let received_chat_hex = hex::encode(received_chat.as_slice());
-        let moving_storage = moving.app.account_storage("alice").unwrap().app_storage();
+        let moving_storage = moving.storage();
         assert!(historical.iter().all(|id| {
             moving_storage
                 .timeline_message(&received_chat_hex, id)
@@ -289,17 +315,10 @@ fn a_move_keeps_old_trust_until_made_and_retries_its_atomic_cut_after_reopen() {
         // Use the same actual App ingress as step, without driving pairing:
         // the validated Welcome must record Joined while old trust remains.
         deliver_new(&mut moving.client, &relay, &mut moving.cursor).await;
-        let store = moving.app.account_storage("alice").unwrap();
-        let joined = store
-            .app_storage()
-            .device_group_move(&target)
-            .unwrap()
-            .unwrap();
+        let store = moving.account_storage();
+        let joined = stored_move(&store, &target);
         assert_eq!(joined.phase, storage_sqlite::DeviceGroupMovePhase::Joined);
-        assert_eq!(
-            moving.client.trusted_device_group().unwrap(),
-            Some(old.clone())
-        );
+        assert_eq!(moving.trusted_group(), Some(old.clone()));
         assert_eq!(
             moving.trust(&target),
             Some(DeviceGroupTrust::AwaitingWelcome)
@@ -312,7 +331,7 @@ fn a_move_keeps_old_trust_until_made_and_retries_its_atomic_cut_after_reopen() {
             reset,
             Err(AppError::DeviceGroupRefused("device_group_busy"))
         ));
-        assert!(moving.client.trusted_device_group().unwrap() == Some(old.clone()));
+        assert!(moving.trusted_group() == Some(old.clone()));
         assert_eq!(
             store.app_storage().device_group_move(&target).unwrap(),
             Some(joined.clone())
@@ -355,10 +374,7 @@ fn a_move_keeps_old_trust_until_made_and_retries_its_atomic_cut_after_reopen() {
             DeviceLinkPromptState::Preparing,
             "a reopened Joined mover must not answer a pairing request"
         );
-        assert_eq!(
-            moving.client.trusted_device_group().unwrap(),
-            Some(old.clone())
-        );
+        assert_eq!(moving.trusted_group(), Some(old.clone()));
         let error = moving
             .client
             .drive_device_group_moves(unix_now_seconds())
@@ -368,22 +384,12 @@ fn a_move_keeps_old_trust_until_made_and_retries_its_atomic_cut_after_reopen() {
             matches!(error.as_engine_error(), Some(cgka_traits::EngineError::Storage(cgka_traits::storage::StorageError::Backend(message))) if message.contains("app move Made checkpoint failed")),
             "{error:?}"
         );
-        assert_eq!(
-            moving.client.trusted_device_group().unwrap(),
-            Some(old.clone())
-        );
+        assert_eq!(moving.trusted_group(), Some(old.clone()));
         assert_eq!(
             moving.trust(&target),
             Some(DeviceGroupTrust::AwaitingWelcome)
         );
-        assert_eq!(
-            store
-                .app_storage()
-                .device_group_move(&target)
-                .unwrap()
-                .unwrap(),
-            joined
-        );
+        assert_eq!(stored_move(&store, &target), joined);
         assert_eq!(
             moving.client.runtime.issued_private_key_packages().unwrap(),
             issued,
@@ -400,15 +406,9 @@ fn a_move_keeps_old_trust_until_made_and_retries_its_atomic_cut_after_reopen() {
             .unwrap();
         drop(fault);
         moving = reopen(moving).await;
-        assert_eq!(
-            moving.client.trusted_device_group().unwrap(),
-            Some(old.clone())
-        );
+        assert_eq!(moving.trusted_group(), Some(old.clone()));
         let made = moving.op(DeviceLinkOp::Read).await;
-        assert_eq!(
-            moving.client.trusted_device_group().unwrap(),
-            Some(target.clone())
-        );
+        assert_eq!(moving.trusted_group(), Some(target.clone()));
         assert_eq!(
             made.moves.last().unwrap().state,
             crate::DeviceGroupMoveState::Made
@@ -483,19 +483,9 @@ fn a_move_keeps_old_trust_until_made_and_retries_its_atomic_cut_after_reopen() {
                 moving.client.trusted_device_roster(),
                 Err(AppError::DeviceGroupRefused("roster_unavailable"))
             ));
-            assert_eq!(
-                moving.client.trusted_device_group().unwrap(),
-                Some(target.clone())
-            );
+            assert_eq!(moving.trusted_group(), Some(target.clone()));
             assert!(moving.client.runtime.ensure_group_hydrated(&old).unwrap());
-            assert!(
-                moving
-                    .client
-                    .runtime
-                    .canonical_group_membership(&old)
-                    .unwrap()
-                    .local_leaf_active
-            );
+            assert_old_leaf_active(&moving, &old);
             assert!(
                 moving
                     .client
@@ -561,14 +551,7 @@ fn a_move_keeps_old_trust_until_made_and_retries_its_atomic_cut_after_reopen() {
                     == cgka_traits::app_components::DeviceTagClaim::Device(slot)),
             "the still-member mover no longer tags against the old roster"
         );
-        assert!(
-            moving
-                .client
-                .runtime
-                .canonical_group_membership(&old)
-                .unwrap()
-                .local_leaf_active
-        );
+        assert_old_leaf_active(&moving, &old);
         original.client.drive_device_removals().await;
         assert!(!original.roster(&old).devices.contains_key(&slot));
         deliver_new(&mut moving.client, &relay, &mut moving.cursor).await;
@@ -589,18 +572,10 @@ fn a_move_keeps_old_trust_until_made_and_retries_its_atomic_cut_after_reopen() {
         }
         assert!(store.is_group_forgotten(&old).unwrap());
         assert_eq!(
-            store
-                .app_storage()
-                .device_group_move(&target)
-                .unwrap()
-                .unwrap()
-                .phase,
+            stored_move(&store, &target).phase,
             storage_sqlite::DeviceGroupMovePhase::Finished
         );
-        assert_eq!(
-            moving.client.trusted_device_group().unwrap(),
-            Some(target.clone())
-        );
+        assert_eq!(moving.trusted_group(), Some(target.clone()));
         assert!(!original.roster(&old).devices.contains_key(&slot));
         assert!(!original.roster(&old).rejected_slots.contains_key(&slot));
         let target_roster = moving.roster(&target);
@@ -622,22 +597,12 @@ fn a_move_keeps_old_trust_until_made_and_retries_its_atomic_cut_after_reopen() {
         // The next pass finds the carried records in place and settles them,
         // with no second import.
         let epoch = moving.client.runtime.group_record(&target).unwrap().epoch;
-        moving
-            .client
-            .drive_device_group_moves(unix_now_seconds())
-            .await
-            .unwrap();
+        drive_moves(&mut moving).await;
         assert_eq!(
             moving.client.runtime.group_record(&target).unwrap().epoch,
             epoch
         );
-        let carried = store
-            .app_storage()
-            .device_group_move(&target)
-            .unwrap()
-            .unwrap()
-            .rejected_slots
-            .unwrap();
+        let carried = stored_move(&store, &target).rejected_slots.unwrap();
         for slot in [imported_slot, removed_slot] {
             assert_eq!(
                 carried
@@ -742,20 +707,12 @@ fn a_destination_undo_after_made_unlinks_the_moved_device() {
         let (relay, [mut original, mut moving, mut destination]) = alice_devices::<3>().await;
         let old = link(&relay, &mut original, &mut moving, "Moving").await;
         published_key_package(&mut moving.client, &relay).await;
-        let slot = choose_link(&relay, &mut destination, &mut moving).await;
-        moving.op(DeviceLinkOp::ConfirmMatch).await;
-        moving.step(&relay).await;
-        destination.step(&relay).await;
-        let target = destination.client.trusted_device_group().unwrap().unwrap();
+        let (target, slot) = found_before_welcome(&relay, &mut destination, &mut moving).await;
         assert_ne!(target, old);
         deliver_new(&mut moving.client, &relay, &mut moving.cursor).await;
-        moving
-            .client
-            .drive_device_group_moves(unix_now_seconds())
-            .await
-            .unwrap();
+        drive_moves(&mut moving).await;
         assert_eq!(
-            moving.client.trusted_device_group().unwrap(),
+            moving.trusted_group(),
             Some(target.clone()),
             "the move is made on the mover's first destination commit"
         );
@@ -763,27 +720,9 @@ fn a_destination_undo_after_made_unlinks_the_moved_device() {
         // The destination reads none of that, commits once more and undoes
         // the link at its deadline: its deeper branch supersedes the mover's
         // first commit, and the roster it leaves has no entry for the slot.
-        let effects = destination
-            .client
-            .runtime
-            .send(SendIntent::SelfUpdate {
-                group_id: target.clone(),
-            })
-            .await
-            .unwrap();
-        destination
-            .client
-            .observe_drained_session_events(&effects)
-            .await
-            .unwrap();
-        destination
-            .client
-            .drive_device_pairing_at(unix_now_seconds() + LINK_DEADLINE_SECS + 1)
-            .await;
-        assert_eq!(
-            link_record(&destination, &target, &slot).outcome,
-            DeviceLinkOutcome::Failed
-        );
+        destination.self_update(&target).await;
+        destination.expire_link().await;
+        assert_link_failed(&destination, &target, &slot);
         crate::tests::device_group::converge_device_group(
             &mut moving.client,
             &relay,
@@ -810,34 +749,20 @@ fn a_failed_move_forgets_only_the_destination_without_restoring_old_trust() {
     run_composed_app_runtime_test("device-group-move-failure", || async {
         let (relay, [mut original, mut moving, mut destination]) = alice_devices::<3>().await;
         let old = link(&relay, &mut original, &mut moving, "Moving").await;
-        let store = moving.app.account_storage("alice").unwrap();
+        let store = moving.account_storage();
         let original_provenance = store
             .app_storage()
             .device_group(&hex::encode(old.as_slice()))
             .unwrap()
             .unwrap();
         published_key_package(&mut moving.client, &relay).await;
-        let slot = choose_link(&relay, &mut destination, &mut moving).await;
-        moving.op(DeviceLinkOp::ConfirmMatch).await;
-        moving.step(&relay).await;
-        destination.step(&relay).await;
-        let target = destination.client.trusted_device_group().unwrap().unwrap();
+        let (target, slot) = found_before_welcome(&relay, &mut destination, &mut moving).await;
         assert_ne!(target, old);
-        destination
-            .client
-            .drive_device_pairing_at(unix_now_seconds() + LINK_DEADLINE_SECS + 1)
-            .await;
+        destination.expire_link().await;
         destination.step(&relay).await;
-        assert_eq!(
-            link_record(&destination, &target, &slot).outcome,
-            DeviceLinkOutcome::Failed
-        );
+        assert_link_failed(&destination, &target, &slot);
         deliver_new(&mut moving.client, &relay, &mut moving.cursor).await;
-        let joined = store
-            .app_storage()
-            .device_group_move(&target)
-            .unwrap()
-            .unwrap();
+        let joined = stored_move(&store, &target);
         assert_eq!(
             joined.phase,
             storage_sqlite::DeviceGroupMovePhase::Joined,
@@ -859,31 +784,19 @@ fn a_failed_move_forgets_only_the_destination_without_restoring_old_trust() {
             "real native forget committed before the later phase-end fault"
         );
         assert_eq!(
-            store
-                .app_storage()
-                .device_group_move(&target)
-                .unwrap()
-                .unwrap()
-                .phase,
+            stored_move(&store, &target).phase,
             storage_sqlite::DeviceGroupMovePhase::Joined
         );
         fault.execute_batch("DROP TRIGGER fail_move_end").unwrap();
         drop(fault);
         moving = reopen(moving).await;
-        moving
-            .client
-            .drive_device_group_moves(unix_now_seconds())
-            .await
-            .unwrap();
+        drive_moves(&mut moving).await;
         let view = moving.op(DeviceLinkOp::Read).await;
         assert_eq!(
             view.moves.last().unwrap().state,
             crate::DeviceGroupMoveState::Failed
         );
-        assert_eq!(
-            moving.client.trusted_device_group().unwrap(),
-            Some(old.clone())
-        );
+        assert_eq!(moving.trusted_group(), Some(old.clone()));
         assert_eq!(
             store
                 .app_storage()
@@ -893,20 +806,10 @@ fn a_failed_move_forgets_only_the_destination_without_restoring_old_trust() {
         );
         assert!(store.is_group_forgotten(&target).unwrap());
         assert!(!store.is_group_forgotten(&old).unwrap());
-        assert!(
-            moving
-                .client
-                .runtime
-                .canonical_group_membership(&old)
-                .unwrap()
-                .local_leaf_active
-        );
+        assert_old_leaf_active(&moving, &old);
         assert!(!moving.client.device_unlinked);
         moving = reopen(moving).await;
-        assert_eq!(
-            moving.client.trusted_device_group().unwrap(),
-            Some(old.clone())
-        );
+        assert_eq!(moving.trusted_group(), Some(old.clone()));
         assert_eq!(
             store
                 .app_storage()

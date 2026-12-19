@@ -4,9 +4,12 @@
 //! hand-off by asking again, and send again what reached no relay. A sibling
 //! Welcome (3.5b) adds a device to a chat with one of them.
 
+use super::devices::{alice_id, create_chat, published_count};
+use super::heartbeats::{devices_storage, group_messages_since};
 use super::*;
 use crate::tests::canonical_membership::deliver_events;
 use base64::Engine as _;
+use cgka_traits::DEFAULT_CIPHERSUITE_ID;
 use cgka_traits::app_components::DeviceSlotId;
 use cgka_traits::app_components::NOSTR_ROUTING_MAX_RELAYS;
 use cgka_traits::engine::{SendIntent, SiblingKeyPackage};
@@ -18,10 +21,6 @@ use marmot_session::{
     SiblingWelcome,
 };
 use storage_sqlite::{ReceivedPrivateKeyPackage, StashedSiblingWelcome};
-
-fn slot(client: &AppClient) -> DeviceSlotId {
-    hex::decode(own_slot(client)).unwrap().try_into().unwrap()
-}
 
 fn issued(client: &AppClient) -> Vec<IssuedPrivateKeyPackage> {
     client.runtime.issued_private_key_packages().unwrap()
@@ -37,6 +36,15 @@ fn issued_in(client: &AppClient, suite: u16) -> Vec<IssuedPrivateKeyPackage> {
         .into_iter()
         .filter(|record| suite_of(&record.key_package) == suite)
         .collect()
+}
+
+fn stock_need(
+    client: &AppClient,
+    issuer: &DeviceSlotId,
+) -> Option<storage_sqlite::PrivateKeyPackageNeed> {
+    devices_storage(client)
+        .private_key_package_need(&hex::encode(issuer))
+        .unwrap()
 }
 
 /// How many suites siblings hand each other stock in: `0x0001` always, and
@@ -65,11 +73,7 @@ fn received_in(
 
 /// What `client` holds from the sibling in `issuer`.
 fn received_from(client: &AppClient, issuer: &DeviceSlotId) -> Vec<ReceivedPrivateKeyPackage> {
-    client
-        .app
-        .account_storage("alice")
-        .unwrap()
-        .app_storage()
+    devices_storage(client)
         .received_private_key_packages()
         .unwrap()
         .into_iter()
@@ -95,6 +99,18 @@ fn private_candidate(client: &AppClient, issuer: &DeviceSlotId) -> ReceivedPriva
         .expect("a private KeyPackage in the chat's suite")
 }
 
+fn add_with_private_key<'a>(
+    client: &'a mut AppClient,
+    chat: &'a GroupId,
+    slot: &'a DeviceSlotId,
+) -> impl std::future::Future<Output = Result<(), AppError>> + 'a {
+    boxed(move || async move {
+        client
+            .add_sibling_to_chat(chat, slot, private_candidate(client, slot))
+            .await
+    })
+}
+
 fn take_private_key_package(client: &AppClient, issuer: &DeviceSlotId) -> KeyPackage {
     let record = private_candidate(client, issuer);
     assert!(
@@ -105,13 +121,6 @@ fn take_private_key_package(client: &AppClient, issuer: &DeviceSlotId) -> KeyPac
     AppClient::received_private_key_package(&record)
 }
 
-fn group_messages_since(relay: &ScriptedPushRelayClient, since: usize) -> usize {
-    published_kinds(relay, since)
-        .into_iter()
-        .filter(|kind| *kind == transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE)
-        .count()
-}
-
 /// Until its leaf is tagged, the joining laptop issues and asks for nothing,
 /// and the phone refuses a request it sends anyway (D33). Then the phone
 /// serves the laptop and asks for its own; the laptop keeps them and
@@ -120,14 +129,14 @@ fn group_messages_since(relay: &ScriptedPushRelayClient, since: usize) -> usize 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn siblings_hand_each_other_private_key_packages() {
     let (mut devices, group) = linked_devices().await;
-    let (phone_slot, laptop_slot) = (slot(&devices.phone), slot(&devices.laptop));
-    let before = devices.relay.published_events.lock().unwrap().len();
+    let (phone_slot, laptop_slot) = (slot_of(&devices.phone), slot_of(&devices.laptop));
+    let before = published_count(&devices.relay);
 
     let untagged = PrivateKeyPackageRequest {
         from: laptop_slot,
         to: phone_slot,
         want: 5,
-        ciphersuite: cgka_traits::DEFAULT_CIPHERSUITE_ID,
+        ciphersuite: DEFAULT_CIPHERSUITE_ID,
     };
     devices
         .laptop
@@ -137,12 +146,7 @@ async fn siblings_hand_each_other_private_key_packages() {
     // This pass tags the laptop's leaf, after upkeep has passed it by.
     devices.laptop.run_due_maintenance().await.unwrap();
     assert!(issued(&devices.laptop).is_empty());
-    assert_eq!(
-        devices_storage(&devices.laptop)
-            .private_key_package_need(&hex::encode(phone_slot))
-            .unwrap(),
-        None
-    );
+    assert_eq!(stock_need(&devices.laptop, &phone_slot), None);
     deliver_all(&mut devices.phone, &devices.relay).await;
     assert!(issued(&devices.phone).is_empty());
 
@@ -217,7 +221,7 @@ async fn siblings_hand_each_other_private_key_packages() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_device_takes_only_its_siblings_own_key_packages() {
     let (mut devices, group) = tagging_devices().await;
-    let (phone_slot, laptop_slot) = (slot(&devices.phone), slot(&devices.laptop));
+    let (phone_slot, laptop_slot) = (slot_of(&devices.phone), slot_of(&devices.laptop));
 
     // The laptop hands the phone's own KeyPackages back as its own.
     let forwarded = PrivateKeyPackageHandOff {
@@ -243,7 +247,7 @@ async fn a_device_takes_only_its_siblings_own_key_packages() {
         from: [0x77; 32],
         to: phone_slot,
         want: 5,
-        ciphersuite: cgka_traits::DEFAULT_CIPHERSUITE_ID,
+        ciphersuite: DEFAULT_CIPHERSUITE_ID,
     };
     devices
         .laptop
@@ -260,13 +264,7 @@ async fn a_device_takes_only_its_siblings_own_key_packages() {
     // The insertion can fail after its first write too. Such a hand-off
     // certifies no new stock; the issuer can hand the same unspent keys over
     // again once the write works, without changing the allocation protocol.
-    let chat = devices
-        .phone
-        .create_group("receive stock", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let chat = create_chat(&mut devices.phone, "receive stock", &[]).await;
     let mut selection = Default::default();
     assert!(
         devices
@@ -335,7 +333,7 @@ async fn a_device_takes_only_its_siblings_own_key_packages() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sibling_takes_asks_for_more_and_discards_private_key_packages() {
     let (mut devices, _) = tagging_devices().await;
-    let (phone_slot, laptop_slot) = (slot(&devices.phone), slot(&devices.laptop));
+    let (phone_slot, laptop_slot) = (slot_of(&devices.phone), slot_of(&devices.laptop));
 
     let taken = take_private_key_package(&devices.laptop, &phone_slot);
     let metadata = marmot_session::private_key_package_metadata(&taken).unwrap();
@@ -353,15 +351,11 @@ async fn a_sibling_takes_asks_for_more_and_discards_private_key_packages() {
     // A burst of 30: the phone answers with 30, in two hand-offs.
     devices
         .laptop
-        .want_private_key_packages_for_ciphersuite(
-            &phone_slot,
-            cgka_traits::DEFAULT_CIPHERSUITE_ID,
-            30,
-        )
+        .want_private_key_packages_for_ciphersuite(&phone_slot, DEFAULT_CIPHERSUITE_ID, 30)
         .unwrap();
     devices.laptop.run_due_maintenance().await.unwrap();
     deliver_all(&mut devices.phone, &devices.relay).await;
-    let counted = issued_in(&devices.phone, cgka_traits::DEFAULT_CIPHERSUITE_ID)
+    let counted = issued_in(&devices.phone, DEFAULT_CIPHERSUITE_ID)
         .iter()
         .filter(|record| record.recipient_slot == laptop_slot && record.counted)
         .count();
@@ -370,12 +364,7 @@ async fn a_sibling_takes_asks_for_more_and_discards_private_key_packages() {
     deliver_all(&mut devices.laptop, &devices.relay).await;
     // The taken one was in the chat's suite; the burst is in `0x0001`.
     assert_eq!(
-        received_in(
-            &devices.laptop,
-            &phone_slot,
-            cgka_traits::DEFAULT_CIPHERSUITE_ID
-        )
-        .len(),
+        received_in(&devices.laptop, &phone_slot, DEFAULT_CIPHERSUITE_ID).len(),
         40
     );
     assert_eq!(
@@ -409,27 +398,20 @@ async fn a_sibling_takes_asks_for_more_and_discards_private_key_packages() {
     );
 }
 
-fn devices_storage(client: &AppClient) -> storage_sqlite::SqliteAppStorage {
-    client.app.account_storage("alice").unwrap().app_storage()
-}
-
 /// With its hand-off lost, a sibling asks again, and only once an hour; the
 /// answer replaces what was lost.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lost_hand_off_is_repaired_by_the_next_request() {
     let (mut devices, _) = tagging_devices().await;
-    let phone_slot = slot(&devices.phone);
+    let phone_slot = slot_of(&devices.phone);
     devices_storage(&devices.laptop)
         .delete_received_private_key_packages_from(&hex::encode(phone_slot))
         .unwrap();
 
     devices.laptop.run_due_maintenance().await.unwrap();
-    let need = devices_storage(&devices.laptop)
-        .private_key_package_need(&hex::encode(phone_slot))
-        .unwrap()
-        .unwrap();
+    let need = stock_need(&devices.laptop, &phone_slot).unwrap();
     assert!(need.requested_at.is_some());
-    let after_request = devices.relay.published_events.lock().unwrap().len();
+    let after_request = published_count(&devices.relay);
     devices.laptop.run_due_maintenance().await.unwrap();
     assert_eq!(group_messages_since(&devices.relay, after_request), 0);
 
@@ -441,12 +423,7 @@ async fn a_lost_hand_off_is_repaired_by_the_next_request() {
         10 * stock_suites(&devices.laptop)
     );
     devices.laptop.run_due_maintenance().await.unwrap();
-    assert_eq!(
-        devices_storage(&devices.laptop)
-            .private_key_package_need(&hex::encode(phone_slot))
-            .unwrap(),
-        None
-    );
+    assert_eq!(stock_need(&devices.laptop, &phone_slot), None);
 }
 
 /// Lost hand-offs can fill the phone's cap for the laptop, after which it
@@ -456,10 +433,10 @@ async fn a_lost_hand_off_is_repaired_by_the_next_request() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_at_the_cap_hands_over_again_what_was_lost() {
     let (mut devices, _) = settled_linked_devices().await;
-    let (phone_slot, laptop_slot) = (slot(&devices.phone), slot(&devices.laptop));
+    let (phone_slot, laptop_slot) = (slot_of(&devices.phone), slot_of(&devices.laptop));
     let cap = cgka_engine::private_key_packages::MAX_RETAINED_PRIVATE_KEY_PACKAGES;
     let to_laptop = |phone: &AppClient| {
-        issued_in(phone, cgka_traits::DEFAULT_CIPHERSUITE_ID)
+        issued_in(phone, DEFAULT_CIPHERSUITE_ID)
             .into_iter()
             .filter(|record| record.recipient_slot == laptop_slot)
             .count()
@@ -467,11 +444,7 @@ async fn a_request_at_the_cap_hands_over_again_what_was_lost() {
     let ask_for_a_burst = |devices: &mut Devices| {
         devices
             .laptop
-            .want_private_key_packages_for_ciphersuite(
-                &phone_slot,
-                cgka_traits::DEFAULT_CIPHERSUITE_ID,
-                100,
-            )
+            .want_private_key_packages_for_ciphersuite(&phone_slot, DEFAULT_CIPHERSUITE_ID, 100)
             .unwrap();
     };
 
@@ -495,12 +468,7 @@ async fn a_request_at_the_cap_hands_over_again_what_was_lost() {
     devices.phone.run_due_maintenance().await.unwrap();
     deliver_all(&mut devices.laptop, &devices.relay).await;
     assert_eq!(
-        received_in(
-            &devices.laptop,
-            &phone_slot,
-            cgka_traits::DEFAULT_CIPHERSUITE_ID
-        )
-        .len(),
+        received_in(&devices.laptop, &phone_slot, DEFAULT_CIPHERSUITE_ID).len(),
         100
     );
 }
@@ -511,24 +479,16 @@ async fn a_request_at_the_cap_hands_over_again_what_was_lost() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_or_hand_off_that_reached_no_one_is_sent_again() {
     let (mut devices, _) = settled_linked_devices().await;
-    let phone_slot = slot(&devices.phone);
-    let requested_at = |client: &AppClient| {
-        devices_storage(client)
-            .private_key_package_need(&hex::encode(phone_slot))
-            .unwrap()
-            .and_then(|need| need.requested_at)
-    };
+    let phone_slot = slot_of(&devices.phone);
+    let requested_at =
+        |client: &AppClient| stock_need(client, &phone_slot).and_then(|need| need.requested_at);
     devices
         .laptop
-        .want_private_key_packages_for_ciphersuite(
-            &phone_slot,
-            cgka_traits::DEFAULT_CIPHERSUITE_ID,
-            30,
-        )
+        .want_private_key_packages_for_ciphersuite(&phone_slot, DEFAULT_CIPHERSUITE_ID, 30)
         .unwrap();
 
     devices.relay.reject_next_publish();
-    let before = devices.relay.published_events.lock().unwrap().len();
+    let before = published_count(&devices.relay);
     devices.laptop.run_due_maintenance().await.unwrap();
     assert_eq!(group_messages_since(&devices.relay, before), 0);
     assert_eq!(requested_at(&devices.laptop), None);
@@ -540,14 +500,14 @@ async fn a_request_or_hand_off_that_reached_no_one_is_sent_again() {
     // cap); every relay refuses the first.
     deliver_all(&mut devices.phone, &devices.relay).await;
     let unqueued = |phone: &AppClient| {
-        issued_in(phone, cgka_traits::DEFAULT_CIPHERSUITE_ID)
+        issued_in(phone, DEFAULT_CIPHERSUITE_ID)
             .iter()
             .filter(|record| !record.hand_off_queued)
             .count()
     };
     assert_eq!(unqueued(&devices.phone), 30);
     devices.relay.reject_next_publish();
-    let before = devices.relay.published_events.lock().unwrap().len();
+    let before = published_count(&devices.relay);
     devices.phone.run_due_maintenance().await.unwrap();
     let refused = unqueued(&devices.phone);
     assert!(
@@ -563,12 +523,7 @@ async fn a_request_or_hand_off_that_reached_no_one_is_sent_again() {
 
     deliver_all(&mut devices.laptop, &devices.relay).await;
     assert_eq!(
-        received_in(
-            &devices.laptop,
-            &phone_slot,
-            cgka_traits::DEFAULT_CIPHERSUITE_ID
-        )
-        .len(),
+        received_in(&devices.laptop, &phone_slot, DEFAULT_CIPHERSUITE_ID).len(),
         40
     );
 }
@@ -625,7 +580,7 @@ async fn expired_private_key_packages_go_while_maintenance_is_paused_or_frozen()
         },
         _,
     ) = settled_linked_devices().await;
-    let (phone_slot, laptop_slot) = (slot(&phone), slot(&laptop));
+    let (phone_slot, laptop_slot) = (slot_of(&phone), slot_of(&laptop));
     assert!(!issued(&laptop).is_empty());
 
     expire_private_key_packages(&laptop_app, &phone_slot);
@@ -663,7 +618,7 @@ async fn adding_the_phone(devices: &mut Devices, chat: &GroupId) -> SiblingWelco
 /// KeyPackages, confirming a Commit it never publishes, which leaves the
 /// sibling Welcome owed.
 async fn add_the_phone_unpublished(devices: &mut Devices, chat: &GroupId) {
-    let phone_slot = slot(&devices.phone);
+    let phone_slot = slot_of(&devices.phone);
     let key_package = take_private_key_package(&devices.laptop, &phone_slot);
     confirm_unpublished(
         &mut devices.laptop,
@@ -880,7 +835,7 @@ async fn a_sibling_welcome_adds_this_device_to_a_chat() {
 async fn a_sibling_welcome_from_an_earlier_device_group_epoch_is_stashed() {
     let (mut devices, group, [chat]) = tagging_devices_with_chats::<1>().await;
     let welcome = adding_the_phone(&mut devices, &chat).await;
-    let mut cursor = devices.relay.published_events.lock().unwrap().len();
+    let mut cursor = published_count(&devices.relay);
     send_sibling_welcome(&mut devices.laptop, &group, &welcome).await;
     let epoch = devices.laptop.runtime.group_record(&group).unwrap().epoch;
     let phone_slot = own_slot(&devices.phone);
@@ -1211,7 +1166,7 @@ async fn forget_then_send_again(held_first: bool) {
 async fn a_device_stashes_only_a_sibling_welcome_it_can_trust() {
     let (mut devices, group, [chat]) = tagging_devices_with_chats::<1>().await;
     let welcome = adding_the_phone(&mut devices, &chat).await;
-    let (phone_slot, laptop_slot) = (slot(&devices.phone), slot(&devices.laptop));
+    let (phone_slot, laptop_slot) = (slot_of(&devices.phone), slot_of(&devices.laptop));
     let refs = |client: &AppClient| -> Vec<Vec<u8>> {
         issued(client)
             .into_iter()
@@ -1485,15 +1440,9 @@ async fn a_sibling_welcome_whose_stash_write_fails_is_kept_on_retry() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn adding_a_sibling_sends_its_welcome_once_the_commit_is_published() {
     let (mut devices, _, [chat]) = tagging_devices_with_chats::<1>().await;
-    let phone_slot = slot(&devices.phone);
-    let before = devices.relay.published_events.lock().unwrap().len();
-    devices
-        .laptop
-        .add_sibling_to_chat(
-            &chat,
-            &phone_slot,
-            private_candidate(&devices.laptop, &phone_slot),
-        )
+    let phone_slot = slot_of(&devices.phone);
+    let before = published_count(&devices.relay);
+    add_with_private_key(&mut devices.laptop, &chat, &phone_slot)
         .await
         .unwrap();
     assert_eq!(group_messages_since(&devices.relay, before), 2);
@@ -1545,7 +1494,7 @@ async fn a_sibling_welcome_whose_461_reached_no_one_is_sent_again() {
             .reserve_sibling_welcome_carrier(
                 &pending.id,
                 &group,
-                &slot(&devices.phone),
+                &slot_of(&devices.phone),
                 &reserved,
                 event.created_at,
             )
@@ -1732,7 +1681,7 @@ async fn carried_sibling_welcome_outcomes_settle_while_the_chat_is_held() {
         .reserve_sibling_welcome_carrier(
             &rows[1].0,
             devices.laptop.runtime.device_tag_group().unwrap(),
-            &slot(&devices.phone),
+            &slot_of(&devices.phone),
             b"declined-carrier",
             crate::unix_now_seconds(),
         )
@@ -1751,7 +1700,7 @@ async fn carried_sibling_welcome_outcomes_settle_while_the_chat_is_held() {
         !reserved,
         "declined engine attachment must commit no reservation metadata"
     );
-    let before = devices.relay.published_events.lock().unwrap().len();
+    let before = published_count(&devices.relay);
     devices.laptop.send_owed_sibling_welcomes(&[]).await;
     assert_eq!(group_messages_since(&devices.relay, before), 0);
     for token in pending {
@@ -1815,7 +1764,7 @@ async fn an_unrelated_sibling_welcome_does_not_block_a_heartbeat_projection() {
         ))
         .unwrap();
     assert!(devices.laptop.pending_applied_effects.is_empty());
-    let before = devices.relay.published_events.lock().unwrap().len();
+    let before = published_count(&devices.relay);
     let heartbeat = devices
         .laptop
         .device_group_event(
@@ -1917,15 +1866,15 @@ async fn a_sibling_welcome_whose_settling_fails_replays_its_accepted_carrier() {
     let carrier = unsettled.carrier.unwrap();
     assert!(!devices.laptop.sibling_welcome_carriers.contains(&carrier));
 
-    let sent = devices.relay.published_events.lock().unwrap().len();
+    let sent = published_count(&devices.relay);
     devices.laptop.send_owed_sibling_welcomes(&[]).await;
-    assert_eq!(devices.relay.published_events.lock().unwrap().len(), sent);
+    assert_eq!(published_count(&devices.relay), sent);
     connection
         .execute_batch("DROP TRIGGER fail_settle")
         .unwrap();
     devices.laptop.drain_pending_session_events().await.unwrap();
     devices.laptop.send_owed_sibling_welcomes(&[]).await;
-    assert_eq!(devices.relay.published_events.lock().unwrap().len(), sent);
+    assert_eq!(published_count(&devices.relay), sent);
     assert!(owed(&devices.laptop).is_empty());
     assert!(devices.laptop.sibling_welcome_carriers.is_empty());
     deliver_all(&mut devices.phone, &devices.relay).await;
@@ -2013,7 +1962,7 @@ async fn a_sibling_welcome_refused_by_a_same_number_rival_is_sent_by_the_next_pa
         },
     )
     .await;
-    let mut cursor = devices.relay.published_events.lock().unwrap().len();
+    let mut cursor = published_count(&devices.relay);
     devices
         .phone
         .runtime
@@ -2070,16 +2019,10 @@ async fn a_sibling_welcome_refused_by_a_same_number_rival_is_sent_by_the_next_pa
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sibling_welcome_waits_for_its_commit() {
     let (mut devices, _, [chat]) = tagging_devices_with_chats::<1>().await;
-    let phone_slot = slot(&devices.phone);
+    let phone_slot = slot_of(&devices.phone);
     let stock = received_from(&devices.laptop, &phone_slot).len();
     devices.relay.reject_next_publish();
-    let error = devices
-        .laptop
-        .add_sibling_to_chat(
-            &chat,
-            &phone_slot,
-            private_candidate(&devices.laptop, &phone_slot),
-        )
+    let error = add_with_private_key(&mut devices.laptop, &chat, &phone_slot)
         .await
         .unwrap_err();
     assert_eq!(error.privacy_safe_kind(), "publish");
@@ -2088,13 +2031,7 @@ async fn a_sibling_welcome_waits_for_its_commit() {
     deliver_all(&mut devices.phone, &devices.relay).await;
     assert_eq!(stashed(&devices.phone), 0);
 
-    devices
-        .laptop
-        .add_sibling_to_chat(
-            &chat,
-            &phone_slot,
-            private_candidate(&devices.laptop, &phone_slot),
-        )
+    add_with_private_key(&mut devices.laptop, &chat, &phone_slot)
         .await
         .unwrap();
     deliver_all(&mut devices.phone, &devices.relay).await;
@@ -2126,16 +2063,10 @@ async fn a_refused_sibling_add_spends_its_key_package() {
         .unwrap()
         .operation
         .expect("eligible fixture members");
-    let phone_slot = slot(&devices.phone);
+    let phone_slot = slot_of(&devices.phone);
     let stock = received_from(&devices.laptop, &phone_slot).len();
-    let before = devices.relay.published_events.lock().unwrap().len();
-    let error = devices
-        .laptop
-        .add_sibling_to_chat(
-            &chat,
-            &phone_slot,
-            private_candidate(&devices.laptop, &phone_slot),
-        )
+    let before = published_count(&devices.relay);
+    let error = add_with_private_key(&mut devices.laptop, &chat, &phone_slot)
         .await
         .unwrap_err();
     assert!(
@@ -2143,7 +2074,7 @@ async fn a_refused_sibling_add_spends_its_key_package() {
         "{error}"
     );
     assert_eq!(received_from(&devices.laptop, &phone_slot).len(), stock - 1);
-    assert_eq!(devices.relay.published_events.lock().unwrap().len(), before);
+    assert_eq!(published_count(&devices.relay), before);
     assert!(owed(&devices.laptop).is_empty());
 }
 
@@ -2183,7 +2114,7 @@ async fn a_queued_sibling_add_the_drain_refuses_spends_its_key_package() {
         .session_mut()
         .set_convergence_policy(settling(3_600_000))
         .unwrap();
-    let mut cursor = devices.relay.published_events.lock().unwrap().len();
+    let mut cursor = published_count(&devices.relay);
     bob.runtime
         .send(SendIntent::SelfUpdate {
             group_id: chat.clone(),
@@ -2191,7 +2122,7 @@ async fn a_queued_sibling_add_the_drain_refuses_spends_its_key_package() {
         .await
         .unwrap();
     deliver_new(&mut devices.laptop, &devices.relay, &mut cursor).await;
-    let phone_slot = slot(&devices.phone);
+    let phone_slot = slot_of(&devices.phone);
     let stock = received_from(&devices.laptop, &phone_slot).len();
     let welcomer = |devices: &mut Devices, welcomer: Option<String>| {
         let chat_hex = hex::encode(chat.as_slice());
@@ -2240,13 +2171,7 @@ async fn a_queued_sibling_add_the_drain_refuses_spends_its_key_package() {
         .unwrap();
     assert_eq!(again.key_package_ref_hex, first.key_package_ref_hex);
     welcomer(&mut devices, None);
-    devices
-        .laptop
-        .add_sibling_to_chat(
-            &chat,
-            &phone_slot,
-            private_candidate(&devices.laptop, &phone_slot),
-        )
+    add_with_private_key(&mut devices.laptop, &chat, &phone_slot)
         .await
         .unwrap();
     // The founded copy's confirmation is not forwarded beside its generation,
@@ -2287,7 +2212,7 @@ async fn a_queued_sibling_add_the_drain_refuses_spends_its_key_package() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn founding_and_initial_welcome_wait_for_the_senders_own_tag() {
     let (mut devices, _group) = linked_devices().await;
-    let phone_slot = slot(&devices.phone);
+    let phone_slot = slot_of(&devices.phone);
     devices.phone.sibling_key_package_upkeep(&[]).await;
     deliver_all(&mut devices.laptop, &devices.relay).await;
     let held = received_from(&devices.laptop, &phone_slot).len();
@@ -2303,13 +2228,7 @@ async fn founding_and_initial_welcome_wait_for_the_senders_own_tag() {
             .unwrap()
             .tagged
     );
-    let alone = devices
-        .laptop
-        .create_group("before sender ready", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let alone = create_chat(&mut devices.laptop, "before sender ready", &[]).await;
     assert_eq!(
         devices
             .laptop
@@ -2331,13 +2250,7 @@ async fn founding_and_initial_welcome_wait_for_the_senders_own_tag() {
             .unwrap()
             .tagged
     );
-    let chat = devices
-        .laptop
-        .create_group("sender ready", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let chat = create_chat(&mut devices.laptop, "sender ready", &[]).await;
     assert_eq!(
         devices
             .laptop
@@ -2371,7 +2284,7 @@ async fn a_lost_published_sibling_welcome_is_repaired_after_a_later_heartbeat() 
         }
     }
     let (mut devices, device_group, [chat]) = tagging_devices_with_chats::<1>().await;
-    let phone_slot = slot(&devices.phone);
+    let phone_slot = slot_of(&devices.phone);
     devices
         .phone
         .update_linked_device_settings(&hex::encode(phone_slot), Some(false), None, None)
@@ -2443,10 +2356,10 @@ async fn a_lost_published_sibling_welcome_is_repaired_after_a_later_heartbeat() 
     );
     let epoch = devices.laptop.runtime.group_record(&chat).unwrap().epoch;
     let stock = received_from(&devices.laptop, &phone_slot);
-    let before = devices.relay.published_events.lock().unwrap().len();
+    let before = published_count(&devices.relay);
     devices.laptop.send_owed_sibling_welcomes(&[]).await;
     assert_eq!(
-        devices.relay.published_events.lock().unwrap().len(),
+        published_count(&devices.relay),
         before,
         "roster/link/stock are not heartbeat evidence"
     );
@@ -2460,10 +2373,10 @@ async fn a_lost_published_sibling_welcome_is_repaired_after_a_later_heartbeat() 
         .await
         .unwrap();
     deliver_all(&mut devices.laptop, &devices.relay).await;
-    let before = devices.relay.published_events.lock().unwrap().len();
+    let before = published_count(&devices.relay);
     devices.laptop.send_owed_sibling_welcomes(&[]).await;
     assert_eq!(
-        devices.relay.published_events.lock().unwrap().len(),
+        published_count(&devices.relay),
         before,
         "ordinary DG activity cannot qualify"
     );
@@ -2481,7 +2394,7 @@ async fn a_lost_published_sibling_welcome_is_repaired_after_a_later_heartbeat() 
         .await
         .unwrap();
     deliver_all(&mut devices.laptop, &devices.relay).await;
-    let before = devices.relay.published_events.lock().unwrap().len();
+    let before = published_count(&devices.relay);
     devices.laptop.send_owed_sibling_welcomes(&[]).await;
     assert_eq!(
         group_messages_since(&devices.relay, before),
@@ -2500,10 +2413,10 @@ async fn a_lost_published_sibling_welcome_is_repaired_after_a_later_heartbeat() 
     assert!(
         matches!(StoredMessagePayload::decode(&record.payload).unwrap(), StoredMessagePayload::OutboundSiblingWelcome { welcome, .. } if welcome == original.content)
     );
-    let before = devices.relay.published_events.lock().unwrap().len();
+    let before = published_count(&devices.relay);
     devices.laptop.send_owed_sibling_welcomes(&[]).await;
     assert_eq!(
-        devices.relay.published_events.lock().unwrap().len(),
+        published_count(&devices.relay),
         before,
         "the newly accepted carrier needs a later heartbeat"
     );
@@ -2534,7 +2447,7 @@ async fn a_lost_published_sibling_welcome_is_repaired_after_a_later_heartbeat() 
         cgka_traits::app_components::RejectedSlotReasonV1::Removed
     );
     let storage = store.app_storage();
-    let before_gone = devices.relay.published_events.lock().unwrap().len();
+    let before_gone = published_count(&devices.relay);
     for _ in 0..2 {
         if storage
             .sibling_welcome_resend_batch(None, 32)
@@ -2546,7 +2459,7 @@ async fn a_lost_published_sibling_welcome_is_repaired_after_a_later_heartbeat() 
         devices.laptop.send_owed_sibling_welcomes(&[]).await;
     }
     assert_eq!(
-        devices.relay.published_events.lock().unwrap().len(),
+        published_count(&devices.relay),
         before_gone,
         "proven removal cannot publish a replacement carrier"
     );
@@ -2570,32 +2483,96 @@ async fn a_shared_decline_keeps_native_leave_work_across_a_later_accept_and_rest
     a_shared_decline_keeps_native_leave_work_across_a_later_accept_and_restart_body().await;
 }
 
+fn saved_decision(
+    store: &storage_sqlite::SqliteAccountStorage,
+    chat: &str,
+    generation: &[u8; 32],
+) -> Option<storage_sqlite::InvitationDecision> {
+    store
+        .app_storage()
+        .invitation_decision(chat, generation)
+        .unwrap()
+}
+
+fn no_decision_work(store: &storage_sqlite::SqliteAccountStorage, chat: &str) -> bool {
+    store
+        .app_storage()
+        .invitation_decision_work()
+        .unwrap()
+        .iter()
+        .all(|work| work.decision.group_id_hex != chat)
+}
+
+fn decline_owed(
+    store: &storage_sqlite::SqliteAppStorage,
+    answer: &storage_sqlite::InvitationDecision,
+) -> bool {
+    store
+        .invitation_decision_work()
+        .unwrap()
+        .iter()
+        .any(|work| &work.decision == answer && work.decline_owed)
+}
+
+fn pending_invite(client: &AppClient, chat: &GroupId) -> bool {
+    client
+        .state_group_record(chat)
+        .unwrap()
+        .pending_confirmation
+}
+
+fn active_member(client: &AppClient, chat: &GroupId) -> bool {
+    client
+        .runtime
+        .canonical_group_membership(chat)
+        .unwrap()
+        .local_leaf_active
+}
+
+fn prepare_bob(
+    devices: &mut Devices,
+) -> impl std::future::Future<Output = (tempfile::TempDir, String, MarmotApp, AppClient)> {
+    boxed(move || async move {
+        published_key_package(&mut devices.phone, &devices.relay).await;
+        published_key_package(&mut devices.laptop, &devices.relay).await;
+        let alice = alice_id(&devices.phone_app);
+        let bob_dir = tempfile::tempdir().unwrap();
+        AccountHome::open(bob_dir.path())
+            .create_account("bob")
+            .unwrap();
+        let bob_app = crate::tests::canonical_membership::app_at(&bob_dir, devices.relay.clone());
+        remember_test_member_inbox(&bob_app, &alice, "wss://relay.example");
+        let bob = bob_app.client("bob").await.unwrap();
+        (bob_dir, alice, bob_app, bob)
+    })
+}
+
+fn send_decision<'a>(
+    sender: &'a mut AppClient,
+    group: &'a GroupId,
+    decision: &'a storage_sqlite::InvitationDecision,
+) -> impl std::future::Future<Output = ()> + 'a {
+    use crate::small_state::{KIND_SMALL_STATE_UPDATE, encode_invitation_decision_updates};
+    boxed(move || async move {
+        let [(content, _)] = <[_; 1]>::try_from(encode_invitation_decision_updates(
+            std::slice::from_ref(decision),
+        ))
+        .unwrap();
+        assert!(
+            sender
+                .send_device_group_message(group, KIND_SMALL_STATE_UPDATE, content)
+                .await
+                .unwrap()
+        );
+    })
+}
+
 pub(in crate::tests) async fn a_shared_decline_keeps_native_leave_work_across_a_later_accept_and_restart_body()
  {
-    use crate::small_state::{KIND_SMALL_STATE_UPDATE, encode_invitation_decision_updates};
     use cgka_traits::storage::{GroupStorage as _, LeaveRequestStorage as _};
     let (mut devices, device_group) = tagging_devices().await;
-    published_key_package(&mut devices.phone, &devices.relay).await;
-    published_key_package(&mut devices.laptop, &devices.relay).await;
-    let alice = devices
-        .phone_app
-        .account_home()
-        .account("alice")
-        .unwrap()
-        .account_id_hex;
-    let bob_dir = tempfile::tempdir().unwrap();
-    AccountHome::open(bob_dir.path())
-        .create_account("bob")
-        .unwrap();
-    let bob_app = crate::tests::canonical_membership::app_at(&bob_dir, devices.relay.clone());
-    remember_test_member_inbox(&bob_app, &alice, "wss://relay.example");
-    let mut bob = bob_app.client("bob").await.unwrap();
-    let chat = bob
-        .create_group("shared external admission", &[&alice])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_bob_dir, alice, bob_app, mut bob) = prepare_bob(&mut devices).await;
+    let chat = create_chat(&mut bob, "shared external admission", &[&alice]).await;
     deliver_all(&mut devices.phone, &devices.relay).await;
     deliver_all(&mut devices.laptop, &devices.relay).await;
     let chat_hex = hex::encode(chat.as_slice());
@@ -2611,27 +2588,12 @@ pub(in crate::tests) async fn a_shared_decline_keeps_native_leave_work_across_a_
         original.generation
     );
     assert!(!original.created_locally);
-    assert!(
-        devices
-            .phone
-            .state_group_record(&chat)
-            .unwrap()
-            .pending_confirmation
-    );
-    assert!(
-        devices
-            .laptop
-            .state_group_record(&chat)
-            .unwrap()
-            .pending_confirmation
-    );
+    assert!(pending_invite(&devices.phone, &chat));
+    assert!(pending_invite(&devices.laptop, &chat));
     devices.phone.set_group_archived(&chat, true).unwrap();
     assert!(devices.phone.accept_group_invite(&chat).unwrap().archived);
     assert_eq!(
-        phone_store
-            .app_storage()
-            .invitation_decision(&chat_hex, &original.generation)
-            .unwrap()
+        saved_decision(&phone_store, &chat_hex, &original.generation)
             .unwrap()
             .version,
         1
@@ -2645,20 +2607,13 @@ pub(in crate::tests) async fn a_shared_decline_keeps_native_leave_work_across_a_
         cgka_traits::SendAcceptDisposition::CompletionUnknown
     );
     assert!(laptop_store.leave_request(&chat).unwrap().is_some());
-    let declined = laptop_store
-        .app_storage()
-        .invitation_decision(&chat_hex, &original.generation)
-        .unwrap()
-        .unwrap();
+    let declined = saved_decision(&laptop_store, &chat_hex, &original.generation).unwrap();
     assert!(declined.declined && declined.version == 1);
     devices.relay.allow_publishes();
     devices.laptop.drive_small_state().await;
     deliver_all(&mut devices.phone, &devices.relay).await;
     assert!(
-        phone_store
-            .app_storage()
-            .invitation_decision(&chat_hex, &original.generation)
-            .unwrap()
+        saved_decision(&phone_store, &chat_hex, &original.generation)
             .unwrap()
             .declined
     );
@@ -2674,17 +2629,7 @@ pub(in crate::tests) async fn a_shared_decline_keeps_native_leave_work_across_a_
         declined: false,
         ..declined.clone()
     };
-    let [(content, _)] = <[_; 1]>::try_from(encode_invitation_decision_updates(
-        std::slice::from_ref(&accepted),
-    ))
-    .unwrap();
-    assert!(
-        devices
-            .laptop
-            .send_device_group_message(&device_group, KIND_SMALL_STATE_UPDATE, content)
-            .await
-            .unwrap()
-    );
+    send_decision(&mut devices.laptop, &device_group, &accepted).await;
     deliver_all(&mut devices.phone, &devices.relay).await;
     devices.phone.drive_invitation_decisions().await;
     assert!(
@@ -2693,10 +2638,7 @@ pub(in crate::tests) async fn a_shared_decline_keeps_native_leave_work_across_a_
     );
     assert!(devices.phone.state_group_record(&chat).unwrap().archived);
     assert_eq!(
-        phone_store
-            .app_storage()
-            .invitation_decision(&chat_hex, &original.generation)
-            .unwrap(),
+        saved_decision(&phone_store, &chat_hex, &original.generation),
         Some(accepted.clone()),
         "receiving acceptance is not a fresh local change"
     );
@@ -2707,15 +2649,7 @@ pub(in crate::tests) async fn a_shared_decline_keeps_native_leave_work_across_a_
     unrelated.generation[0] ^= 1;
     unrelated.declined = true;
     unrelated.version = 9;
-    let [(content, _)] =
-        <[_; 1]>::try_from(encode_invitation_decision_updates(&[unrelated])).unwrap();
-    assert!(
-        devices
-            .laptop
-            .send_device_group_message(&device_group, KIND_SMALL_STATE_UPDATE, content)
-            .await
-            .unwrap()
-    );
+    send_decision(&mut devices.laptop, &device_group, &unrelated).await;
     deliver_all(&mut devices.phone, &devices.relay).await;
     devices.phone.drive_invitation_decisions().await;
     assert!(phone_store.leave_request(&chat).unwrap().is_none());
@@ -2725,14 +2659,7 @@ pub(in crate::tests) async fn a_shared_decline_keeps_native_leave_work_across_a_
         declined: true,
         ..accepted.clone()
     };
-    let [(content, _)] = <[_; 1]>::try_from(encode_invitation_decision_updates(&[winner])).unwrap();
-    assert!(
-        devices
-            .laptop
-            .send_device_group_message(&device_group, KIND_SMALL_STATE_UPDATE, content)
-            .await
-            .unwrap()
-    );
+    send_decision(&mut devices.laptop, &device_group, &winner).await;
     deliver_all(&mut devices.phone, &devices.relay).await;
     devices.relay.fail_publishes_as_unavailable();
     devices.phone.drive_invitation_decisions().await;
@@ -2754,17 +2681,7 @@ pub(in crate::tests) async fn a_shared_decline_keeps_native_leave_work_across_a_
         declined: true,
         ..accepted.clone()
     };
-    let [(content, _)] = <[_; 1]>::try_from(encode_invitation_decision_updates(
-        std::slice::from_ref(&repeated),
-    ))
-    .unwrap();
-    assert!(
-        devices
-            .laptop
-            .send_device_group_message(&device_group, KIND_SMALL_STATE_UPDATE, content)
-            .await
-            .unwrap()
-    );
+    send_decision(&mut devices.laptop, &device_group, &repeated).await;
     deliver_all(&mut devices.phone, &devices.relay).await;
     let request = phone_store.leave_request(&chat).unwrap().unwrap();
     let db = account_database(&devices.phone_app);
@@ -2814,26 +2731,13 @@ pub(in crate::tests) async fn a_shared_decline_keeps_native_leave_work_across_a_
         version: 5,
         ..accepted
     };
-    let [(content, _)] = <[_; 1]>::try_from(encode_invitation_decision_updates(
-        std::slice::from_ref(&later),
-    ))
-    .unwrap();
-    assert!(
-        devices
-            .phone
-            .send_device_group_message(&device_group, KIND_SMALL_STATE_UPDATE, content)
-            .await
-            .unwrap()
-    );
+    send_decision(&mut devices.phone, &device_group, &later).await;
     deliver_all(&mut devices.laptop, &devices.relay).await;
     drop(devices.laptop);
     let mut laptop = devices.laptop_app.client("alice").await.unwrap();
     laptop.drive_invitation_decisions().await;
     assert_eq!(
-        laptop_store
-            .app_storage()
-            .invitation_decision(&chat_hex, &original.generation)
-            .unwrap(),
+        saved_decision(&laptop_store, &chat_hex, &original.generation),
         Some(later)
     );
     assert!(
@@ -2847,12 +2751,7 @@ pub(in crate::tests) async fn a_shared_decline_keeps_native_leave_work_across_a_
         // A held maximum cannot create a newer local decision. Once local
         // blocking is lifted, an explicit action may still apply that SAME
         // winning acceptance without writing or broadcasting another value.
-        let maximum_chat = bob
-            .create_group("maximum invitation", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let maximum_chat = create_chat(&mut bob, "maximum invitation", &[]).await;
         let key = published_key_package(&mut devices.phone, &devices.relay).await;
         let effects = bob
             .runtime
@@ -2886,30 +2785,12 @@ pub(in crate::tests) async fn a_shared_decline_keeps_native_leave_work_across_a_
             version: storage_sqlite::MAX_SMALL_STATE_NUMBER,
             declined: false,
         };
-        let [(content, _)] = <[_; 1]>::try_from(encode_invitation_decision_updates(
-            std::slice::from_ref(&maximum),
-        ))
-        .unwrap();
-        assert!(
-            laptop
-                .send_device_group_message(&device_group, KIND_SMALL_STATE_UPDATE, content)
-                .await
-                .unwrap()
-        );
+        send_decision(&mut laptop, &device_group, &maximum).await;
         deliver_all(&mut devices.phone, &devices.relay).await;
         devices.phone.drive_invitation_decisions().await;
-        assert!(
-            devices
-                .phone
-                .state_group_record(&maximum_chat)
-                .unwrap()
-                .pending_confirmation
-        );
+        assert!(pending_invite(&devices.phone, &maximum_chat));
         assert_eq!(
-            phone_store
-                .app_storage()
-                .invitation_decision(&maximum_hex, &maximum.generation)
-                .unwrap(),
+            saved_decision(&phone_store, &maximum_hex, &maximum.generation),
             Some(maximum.clone())
         );
         devices
@@ -2929,10 +2810,7 @@ pub(in crate::tests) async fn a_shared_decline_keeps_native_leave_work_across_a_
                 .pending_confirmation
         );
         assert_eq!(
-            phone_store
-                .app_storage()
-                .invitation_decision(&maximum_hex, &maximum.generation)
-                .unwrap(),
+            saved_decision(&phone_store, &maximum_hex, &maximum.generation),
             Some(maximum.clone())
         );
         assert_eq!(
@@ -2958,46 +2836,20 @@ pub(in crate::tests) async fn a_shared_decline_keeps_native_leave_work_across_a_
                 .unwrap()
                 .is_some()
         );
-        assert!(
-            devices
-                .phone
-                .runtime
-                .canonical_group_membership(&maximum_chat)
-                .unwrap()
-                .local_leaf_active
-        );
+        assert!(active_member(&devices.phone, &maximum_chat));
         let declined = storage_sqlite::InvitationDecision {
             declined: true,
             ..maximum
         };
-        let [(content, _)] = <[_; 1]>::try_from(encode_invitation_decision_updates(
-            std::slice::from_ref(&declined),
-        ))
-        .unwrap();
-        assert!(
-            laptop
-                .send_device_group_message(&device_group, KIND_SMALL_STATE_UPDATE, content)
-                .await
-                .unwrap()
-        );
+        send_decision(&mut laptop, &device_group, &declined).await;
         deliver_all(&mut devices.phone, &devices.relay).await;
         devices.phone.drive_invitation_decisions().await;
         assert_eq!(
-            phone_store
-                .app_storage()
-                .invitation_decision(&maximum_hex, &declined.generation)
-                .unwrap(),
+            saved_decision(&phone_store, &maximum_hex, &declined.generation),
             Some(declined)
         );
         assert!(phone_store.leave_request(&maximum_chat).unwrap().is_none());
-        assert!(
-            devices
-                .phone
-                .runtime
-                .canonical_group_membership(&maximum_chat)
-                .unwrap()
-                .local_leaf_active
-        );
+        assert!(active_member(&devices.phone, &maximum_chat));
         assert!(devices.phone.state_group_record(&maximum_chat).is_none());
         assert!(
             devices
@@ -3006,14 +2858,7 @@ pub(in crate::tests) async fn a_shared_decline_keeps_native_leave_work_across_a_
                 .unwrap()
                 .is_none()
         );
-        assert!(
-            phone_store
-                .app_storage()
-                .invitation_decision_work()
-                .unwrap()
-                .iter()
-                .all(|work| work.decision.group_id_hex != maximum_hex)
-        );
+        assert!(no_decision_work(&phone_store, &maximum_hex));
     })
     .await;
 }
@@ -3029,12 +2874,7 @@ async fn sibling_answer_while_deleted_then_recreated(declined: bool) {
     let (mut devices, _device_group) = tagging_devices().await;
     published_key_package(&mut devices.phone, &devices.relay).await;
     published_key_package(&mut devices.laptop, &devices.relay).await;
-    let alice = devices
-        .phone_app
-        .account_home()
-        .account("alice")
-        .unwrap()
-        .account_id_hex;
+    let alice = alice_id(&devices.phone_app);
     let bob_dir = tempfile::tempdir().unwrap();
     AccountHome::open(bob_dir.path())
         .create_account("bob")
@@ -3046,12 +2886,7 @@ async fn sibling_answer_while_deleted_then_recreated(declined: bool) {
     let bob_app = crate::tests::canonical_membership::app_at(&bob_dir, devices.relay.clone());
     remember_test_member_inbox(&bob_app, &alice, "wss://relay.example");
     let mut bob = bob_app.client("bob").await.unwrap();
-    let chat = bob
-        .create_group("answered while deleted", &[&alice])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let chat = create_chat(&mut bob, "answered while deleted", &[&alice]).await;
     deliver_all(&mut devices.phone, &devices.relay).await;
     deliver_all(&mut devices.laptop, &devices.relay).await;
     let chat_hex = hex::encode(chat.as_slice());
@@ -3061,13 +2896,7 @@ async fn sibling_answer_while_deleted_then_recreated(declined: bool) {
         .unwrap()
         .unwrap()
         .generation;
-    assert!(
-        devices
-            .phone
-            .state_group_record(&chat)
-            .unwrap()
-            .pending_confirmation
-    );
+    assert!(pending_invite(&devices.phone, &chat));
 
     assert!(devices.phone.delete_group_local(&chat).await.unwrap());
     if declined {
@@ -3083,20 +2912,12 @@ async fn sibling_answer_while_deleted_then_recreated(declined: bool) {
     devices.laptop.drive_small_state().await;
     deliver_all(&mut devices.phone, &devices.relay).await;
     devices.phone.drive_invitation_decisions().await;
-    let answer = phone_store
-        .app_storage()
-        .invitation_decision(&chat_hex, &generation)
-        .unwrap()
+    let answer = saved_decision(&phone_store, &chat_hex, &generation)
         .expect("the laptop's answer reaches the phone");
     assert_eq!(answer.declined, declined);
     assert!(devices.phone.state_group_record(&chat).is_none());
     assert!(
-        phone_store
-            .app_storage()
-            .invitation_decision_work()
-            .unwrap()
-            .iter()
-            .all(|work| work.decision.group_id_hex != chat_hex),
+        no_decision_work(&phone_store, &chat_hex),
         "with no row the answer is set aside"
     );
 
@@ -3104,7 +2925,7 @@ async fn sibling_answer_while_deleted_then_recreated(declined: bool) {
     // projection so both crossing events share one batch-start frontier and
     // exercise the multi-event guard in `prepare_local_group_deletion_frontier_clear`
     // (mdk#3555).
-    let mut phone_cursor = devices.relay.published_events.lock().unwrap().len();
+    let mut phone_cursor = published_count(&devices.relay);
     super::history_delivery::send_text(&mut bob, &chat, "a newer message").await;
     super::history_delivery::send_text(&mut bob, &chat, "a second newer message").await;
     let mut batch = marmot_session::AccountDeviceEffects::default();
@@ -3143,12 +2964,7 @@ async fn sibling_answer_while_deleted_then_recreated(declined: bool) {
         // Recreation re-arms the set-aside decline before the decision pass
         // runs, and the pass then hands it off to durable native Leave.
         assert!(
-            phone_store
-                .app_storage()
-                .invitation_decision_work()
-                .unwrap()
-                .iter()
-                .any(|work| work.decision == answer && work.decline_owed),
+            decline_owed(&phone_store.app_storage(), &answer),
             "recreation must re-arm the laptop's decline before driving decisions"
         );
         assert!(phone_store.leave_request(&chat).unwrap().is_none());
@@ -3158,12 +2974,7 @@ async fn sibling_answer_while_deleted_then_recreated(declined: bool) {
             "the re-armed decline must hand off to durable native Leave"
         );
         assert!(
-            phone_store
-                .app_storage()
-                .invitation_decision_work()
-                .unwrap()
-                .iter()
-                .all(|work| work.decision.group_id_hex != chat_hex),
+            no_decision_work(&phone_store, &chat_hex),
             "Leave handoff must clear the re-armed decline work"
         );
         let recreated = devices
@@ -3192,14 +3003,7 @@ async fn sibling_answer_while_deleted_then_recreated(declined: bool) {
             Some(bob_id.as_str())
         );
         devices.phone.drive_invitation_decisions().await;
-        assert!(
-            phone_store
-                .app_storage()
-                .invitation_decision_work()
-                .unwrap()
-                .iter()
-                .all(|work| work.decision.group_id_hex != chat_hex)
-        );
+        assert!(no_decision_work(&phone_store, &chat_hex));
     }
 }
 
@@ -3221,30 +3025,9 @@ async fn a_sibling_decline_made_while_deleted_applies_to_the_recreated_chat() {
 /// inviter).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_replacement_welcome_checkpoint_before_local_delete_does_not_inherit_old_inviter() {
-    use crate::small_state::{KIND_SMALL_STATE_UPDATE, encode_invitation_decision_updates};
-
     let (mut devices, device_group) = tagging_devices().await;
-    published_key_package(&mut devices.phone, &devices.relay).await;
-    published_key_package(&mut devices.laptop, &devices.relay).await;
-    let alice = devices
-        .phone_app
-        .account_home()
-        .account("alice")
-        .unwrap()
-        .account_id_hex;
-    let bob_dir = tempfile::tempdir().unwrap();
-    AccountHome::open(bob_dir.path())
-        .create_account("bob")
-        .unwrap();
-    let bob_app = crate::tests::canonical_membership::app_at(&bob_dir, devices.relay.clone());
-    remember_test_member_inbox(&bob_app, &alice, "wss://relay.example");
-    let mut bob = bob_app.client("bob").await.unwrap();
-    let chat = bob
-        .create_group("replacement welcome checkpoint tear", &[&alice])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_bob_dir, alice, _bob_app, mut bob) = prepare_bob(&mut devices).await;
+    let chat = create_chat(&mut bob, "replacement welcome checkpoint tear", &[&alice]).await;
     deliver_all(&mut devices.phone, &devices.relay).await;
     deliver_all(&mut devices.laptop, &devices.relay).await;
     devices.phone.accept_group_invite(&chat).unwrap();
@@ -3273,17 +3056,7 @@ async fn failed_replacement_welcome_checkpoint_before_local_delete_does_not_inhe
         version: 1,
         declined: false,
     };
-    let [(content, _)] = <[_; 1]>::try_from(encode_invitation_decision_updates(
-        std::slice::from_ref(&accepted),
-    ))
-    .unwrap();
-    assert!(
-        devices
-            .laptop
-            .send_device_group_message(&device_group, KIND_SMALL_STATE_UPDATE, content)
-            .await
-            .unwrap()
-    );
+    send_decision(&mut devices.laptop, &device_group, &accepted).await;
     deliver_all(&mut devices.phone, &devices.relay).await;
     devices.phone.drive_invitation_decisions().await;
 
@@ -3308,26 +3081,10 @@ async fn failed_replacement_welcome_checkpoint_before_local_delete_does_not_inhe
         version: 2,
         ..accepted
     };
-    let [(content, _)] = <[_; 1]>::try_from(encode_invitation_decision_updates(
-        std::slice::from_ref(&later_accept),
-    ))
-    .unwrap();
-    assert!(
-        devices
-            .laptop
-            .send_device_group_message(&device_group, KIND_SMALL_STATE_UPDATE, content)
-            .await
-            .unwrap()
-    );
+    send_decision(&mut devices.laptop, &device_group, &later_accept).await;
     deliver_all(&mut devices.phone, &devices.relay).await;
     devices.phone.drive_invitation_decisions().await;
-    assert!(
-        devices
-            .phone
-            .state_group_record(&chat)
-            .unwrap()
-            .pending_confirmation
-    );
+    assert!(pending_invite(&devices.phone, &chat));
 }
 
 /// A sibling Welcome without an invitation generation clears
@@ -3341,36 +3098,11 @@ async fn torn_ungenerated_sibling_replacement_welcome_before_local_delete_stays_
     use cgka_traits::storage::MessageStorage as _;
 
     let (mut devices, _device_group) = tagging_devices().await;
-    published_key_package(&mut devices.phone, &devices.relay).await;
-    published_key_package(&mut devices.laptop, &devices.relay).await;
-    let alice = devices
-        .phone_app
-        .account_home()
-        .account("alice")
-        .unwrap()
-        .account_id_hex;
-    let bob_dir = tempfile::tempdir().unwrap();
-    AccountHome::open(bob_dir.path())
-        .create_account("bob")
-        .unwrap();
-    let bob_app = crate::tests::canonical_membership::app_at(&bob_dir, devices.relay.clone());
-    remember_test_member_inbox(&bob_app, &alice, "wss://relay.example");
-    let mut bob = bob_app.client("bob").await.unwrap();
-    let chat = bob
-        .create_group("ungenerated sibling replacement tear", &[&alice])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_bob_dir, alice, _bob_app, mut bob) = prepare_bob(&mut devices).await;
+    let chat = create_chat(&mut bob, "ungenerated sibling replacement tear", &[&alice]).await;
     deliver_all(&mut devices.phone, &devices.relay).await;
     devices.phone.accept_group_invite(&chat).unwrap();
-    assert!(
-        !devices
-            .phone
-            .state_group_record(&chat)
-            .unwrap()
-            .pending_confirmation
-    );
+    assert!(!pending_invite(&devices.phone, &chat));
 
     // Model an un-generated sibling replacement Welcome committing in MLS
     // before its app checkpoint runs: `cgka_invitation_admissions` is cleared,
@@ -3431,32 +3163,12 @@ async fn torn_ungenerated_sibling_replacement_welcome_before_local_delete_stays_
 /// A retained pre-Welcome decision must survive maintenance between them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pre_welcome_decline_survives_a_failed_join_projection_checkpoint() {
-    use crate::small_state::{KIND_SMALL_STATE_UPDATE, encode_invitation_decision_updates};
     use cgka_traits::storage::{GroupStorage as _, LeaveRequestStorage as _};
 
     let (mut devices, device_group) = tagging_devices().await;
-    published_key_package(&mut devices.phone, &devices.relay).await;
-    published_key_package(&mut devices.laptop, &devices.relay).await;
-    let alice = devices
-        .phone_app
-        .account_home()
-        .account("alice")
-        .unwrap()
-        .account_id_hex;
-    let bob_dir = tempfile::tempdir().unwrap();
-    AccountHome::open(bob_dir.path())
-        .create_account("bob")
-        .unwrap();
-    let bob_app = crate::tests::canonical_membership::app_at(&bob_dir, devices.relay.clone());
-    remember_test_member_inbox(&bob_app, &alice, "wss://relay.example");
-    let mut bob = bob_app.client("bob").await.unwrap();
-    let first_welcome = devices.relay.published_events.lock().unwrap().len();
-    let chat = bob
-        .create_group("checkpoint retains invitation work", &[&alice])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_bob_dir, alice, _bob_app, mut bob) = prepare_bob(&mut devices).await;
+    let first_welcome = published_count(&devices.relay);
+    let chat = create_chat(&mut bob, "checkpoint retains invitation work", &[&alice]).await;
     let welcomes: Vec<_> = devices.relay.published_events.lock().unwrap()[first_welcome..]
         .iter()
         .filter(|event| event.kind == 1059)
@@ -3474,17 +3186,7 @@ async fn a_pre_welcome_decline_survives_a_failed_join_projection_checkpoint() {
         version: 1,
         declined: true,
     };
-    let [(content, _)] = <[_; 1]>::try_from(encode_invitation_decision_updates(
-        std::slice::from_ref(&decision),
-    ))
-    .unwrap();
-    assert!(
-        devices
-            .laptop
-            .send_device_group_message(&device_group, KIND_SMALL_STATE_UPDATE, content)
-            .await
-            .unwrap()
-    );
+    send_decision(&mut devices.laptop, &device_group, &decision).await;
     // Deliver the actual authenticated DG traffic before the account inbox
     // carrying this device's Welcome, without inventing an admission event.
     let group_events: Vec<_> = devices
@@ -3562,24 +3264,14 @@ async fn a_pre_welcome_decline_survives_a_failed_join_projection_checkpoint() {
             .unwrap()
     );
     assert!(devices.phone.arm_failed_receive_projection_retry());
-    assert!(
-        devices_storage(&devices.phone)
-            .invitation_decision_work()
-            .unwrap()
-            .iter()
-            .any(|work| work.decision == decision && work.decline_owed)
-    );
+    assert!(decline_owed(&devices_storage(&devices.phone), &decision));
     if let Err(error) = devices.phone.run_due_maintenance().await {
         assert!(
             error.to_string().contains("invitation checkpoint held"),
             "{error}"
         );
     }
-    let still_owed = devices_storage(&devices.phone)
-        .invitation_decision_work()
-        .unwrap()
-        .iter()
-        .any(|work| work.decision == decision && work.decline_owed);
+    let still_owed = decline_owed(&devices_storage(&devices.phone), &decision);
     assert!(account.leave_request(&chat).unwrap().is_none());
     db.execute_batch("DROP TRIGGER reject_invitation_checkpoint")
         .unwrap();
@@ -3601,97 +3293,181 @@ async fn a_pre_welcome_decline_survives_a_failed_join_projection_checkpoint() {
     assert!(account.leave_request(&chat).unwrap().is_some());
 }
 
-async fn pq_tagging_devices() -> (Devices, GroupId) {
-    const PQ_SUITE: u16 = 0x0020;
-
-    let dirs: [tempfile::TempDir; 2] = std::array::from_fn(|_| tempfile::tempdir().unwrap());
-    let home = AccountHome::open(dirs[0].path());
-    let alice_id = home.create_account("alice").unwrap().account_id_hex;
-    let secret = home
-        .load_signing_keys("alice")
-        .unwrap()
-        .secret_key()
-        .to_secret_hex();
-    AccountHome::open(dirs[1].path())
-        .import_account("alice", &secret)
-        .unwrap();
-
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let cfg = MarmotAppConfig::default()
+fn sibling_config(suites: &[u16]) -> MarmotAppConfig {
+    MarmotAppConfig::default()
         .with_dev_settlement_quiescence_ms(0)
         .with_dev_scheduled_convergence_delay_ms(0)
         .with_device_groups(true)
         .with_allow_loopback_blob_endpoints(true)
-        .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE]);
-    let phone_app =
-        MarmotApp::with_relay_and_config(dirs[0].path(), "wss://relay.example", cfg.clone())
-            .with_test_relay_client(relay.clone());
-    let laptop_app = MarmotApp::with_relay_and_config(dirs[1].path(), "wss://relay.example", cfg)
-        .with_test_relay_client(relay.clone());
-    for app in [&phone_app, &laptop_app] {
-        remember_test_member_inbox(app, &alice_id, "wss://relay.example");
-    }
+        .with_supported_ciphersuites(suites.iter().copied())
+}
 
-    let mut phone = boxed(|| phone_app.client("alice")).await.unwrap();
-    let mut laptop = boxed(|| laptop_app.client("alice")).await.unwrap();
-    boxed(|| published_key_package(&mut phone, &relay)).await;
+fn siblings_with_suites(
+    suites: &[u16],
+    group_byte: u8,
+    expected_suite: Option<u16>,
+) -> impl std::future::Future<Output = (Devices, String)> {
+    boxed(move || async move {
+        let dirs: [tempfile::TempDir; 2] = std::array::from_fn(|_| tempfile::tempdir().unwrap());
+        let home = AccountHome::open(dirs[0].path());
+        let alice_id = home.create_account("alice").unwrap().account_id_hex;
+        let secret = home
+            .load_signing_keys("alice")
+            .unwrap()
+            .secret_key()
+            .to_secret_hex();
+        AccountHome::open(dirs[1].path())
+            .import_account("alice", &secret)
+            .unwrap();
+
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let phone_app = device_group_app_with(&dirs[0], relay.clone(), sibling_config(suites));
+        let laptop_app = device_group_app_with(&dirs[1], relay.clone(), sibling_config(suites));
+        for app in [&phone_app, &laptop_app] {
+            remember_test_member_inbox(app, &alice_id, "wss://relay.example");
+        }
+
+        let mut phone = boxed(|| phone_app.client("alice")).await.unwrap();
+        let mut laptop = boxed(|| laptop_app.client("alice")).await.unwrap();
+        boxed(|| published_key_package(&mut phone, &relay)).await;
+        let kp = boxed(|| published_key_package(&mut laptop, &relay)).await;
+        let meta = marmot_session::key_package_metadata(&kp).unwrap();
+        if let Some(suite) = expected_suite {
+            assert_eq!(meta.ciphersuite, suite);
+        }
+        let link = ConfirmedDeviceLink {
+            key_package_event_id_hex: hex::encode(kp.source.as_ref().unwrap().event_id.as_slice()),
+            key_package_ref_hex: meta.key_package_ref_hex,
+            device_group_id: GroupId::new(vec![group_byte; 16]),
+            welcome_sender_key: phone
+                .runtime
+                .own_signature_key_for_ciphersuite(meta.ciphersuite)
+                .unwrap(),
+        };
+        let devices = Devices {
+            _dirs: dirs,
+            relay,
+            phone_app,
+            laptop_app,
+            phone,
+            laptop,
+            link,
+        };
+        (devices, alice_id)
+    })
+}
+
+fn link_siblings(devices: &mut Devices) -> impl std::future::Future<Output = GroupId> {
+    boxed(move || async move {
+        let Devices {
+            phone,
+            laptop,
+            link,
+            relay,
+            ..
+        } = devices;
+        laptop
+            .dev_record_confirmed_device_link(link.clone())
+            .unwrap();
+        let group = boxed(|| phone.dev_create_device_group(link.clone()))
+            .await
+            .unwrap();
+        let mut cursor = 0;
+        boxed(|| deliver_new(laptop, relay, &mut cursor)).await;
+        boxed(|| laptop.sync()).await.unwrap();
+        for client in [phone, laptop] {
+            boxed(|| client.drive_small_state()).await;
+        }
+        group
+    })
+}
+
+fn tag_siblings(devices: &mut Devices) -> impl std::future::Future<Output = ()> {
+    boxed(move || async move {
+        let Devices {
+            phone,
+            laptop,
+            relay,
+            ..
+        } = devices;
+        let start = relay.published_events.lock().unwrap().len();
+        let (mut phone_cursor, mut laptop_cursor) = (start, start);
+        boxed(|| laptop.run_due_maintenance()).await.unwrap();
+        boxed(|| deliver_new(phone, relay, &mut phone_cursor)).await;
+        boxed(|| phone.sync()).await.unwrap();
+        boxed(|| phone.run_due_maintenance()).await.unwrap();
+        boxed(|| deliver_new(laptop, relay, &mut laptop_cursor)).await;
+        boxed(|| laptop.sync()).await.unwrap();
+    })
+}
+
+async fn pq_tagging_devices() -> (Devices, GroupId) {
+    const PQ_SUITE: u16 = 0x0020;
+
     // The laptop's own `0x0020` KeyPackage, which it publishes beside its
     // primary one: another under its suite slot would race it for the slot.
-    let pq_kp = boxed(|| published_key_package(&mut laptop, &relay)).await;
-    let pq_meta = marmot_session::key_package_metadata(&pq_kp).unwrap();
-    assert_eq!(pq_meta.ciphersuite, PQ_SUITE);
-    let link = ConfirmedDeviceLink {
-        key_package_event_id_hex: hex::encode(&pq_kp.source.as_ref().unwrap().event_id),
-        key_package_ref_hex: pq_meta.key_package_ref_hex,
-        device_group_id: GroupId::new(vec![0x5c; 16]),
-        welcome_sender_key: phone
-            .runtime
-            .own_signature_key_for_ciphersuite(PQ_SUITE)
-            .unwrap(),
-    };
-    laptop
-        .dev_record_confirmed_device_link(link.clone())
-        .unwrap();
-    let group = boxed(|| phone.dev_create_device_group(link.clone()))
-        .await
-        .unwrap();
-    let mut cursor = 0;
-    boxed(|| deliver_new(&mut laptop, &relay, &mut cursor)).await;
-    boxed(|| laptop.sync()).await.unwrap();
-    for client in [&mut phone, &mut laptop] {
-        boxed(|| client.drive_small_state()).await;
-    }
-    let start = relay.published_events.lock().unwrap().len();
-    let (mut phone_cursor, mut laptop_cursor) = (start, start);
-    boxed(|| laptop.run_due_maintenance()).await.unwrap();
-    boxed(|| deliver_new(&mut phone, &relay, &mut phone_cursor)).await;
-    boxed(|| phone.sync()).await.unwrap();
-    boxed(|| phone.run_due_maintenance()).await.unwrap();
-    boxed(|| deliver_new(&mut laptop, &relay, &mut laptop_cursor)).await;
-    boxed(|| laptop.sync()).await.unwrap();
-    let mut devices = Devices {
-        _dirs: dirs,
-        relay,
-        phone_app,
-        laptop_app,
-        phone,
-        laptop,
-        link,
-    };
+    let (mut devices, _) =
+        siblings_with_suites(&[DEFAULT_CIPHERSUITE_ID, PQ_SUITE], 0x5c, Some(PQ_SUITE)).await;
+    let group = link_siblings(&mut devices).await;
+    tag_siblings(&mut devices).await;
     for _ in 0..4 {
-        let before = devices.relay.published_events.lock().unwrap().len();
+        let before = published_count(&devices.relay);
         boxed(|| devices.laptop.run_due_maintenance())
             .await
             .unwrap();
         deliver_all(&mut devices.phone, &devices.relay).await;
         boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
         deliver_all(&mut devices.laptop, &devices.relay).await;
-        if devices.relay.published_events.lock().unwrap().len() == before {
+        if published_count(&devices.relay) == before {
             break;
         }
     }
 
     (devices, group)
+}
+
+fn chat_in_suite<'a>(
+    laptop: &'a mut AppClient,
+    name: &'a str,
+    group_byte: u8,
+    route_byte: u8,
+    suite: u16,
+) -> impl std::future::Future<Output = GroupId> + 'a {
+    boxed(move || async move {
+        let chat = GroupId::new(vec![group_byte; 16]);
+        let routing = cgka_traits::app_components::encode_nostr_routing_v1(
+            &cgka_traits::app_components::NostrRoutingV1::new(
+                [route_byte; 32],
+                vec!["wss://relay.example".to_owned()],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        laptop
+            .runtime
+            .prepare_create_group_with_chosen_id_and_ciphersuite_and_audit_context(
+                cgka_traits::engine::CreateGroupRequest {
+                    name: name.into(),
+                    description: String::new(),
+                    members: Vec::new(),
+                    required_features: Vec::new(),
+                    app_components: vec![cgka_traits::app_components::AppComponentData {
+                        component_id: cgka_traits::app_components::NOSTR_ROUTING_COMPONENT_ID,
+                        data: routing,
+                    }],
+                    initial_admins: Vec::new(),
+                },
+                chat.clone(),
+                suite,
+                None,
+                cgka_traits::Timestamp(u64::MAX),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        laptop.add_group(&chat).unwrap();
+        chat
+    })
 }
 
 /// Dual-suite (`[0x0001, 0x0020]`) siblings issue and request `0x0001` (`kind 459` v1)
@@ -3706,7 +3482,7 @@ async fn pq_kind459_v2_and_28_kib_kind460_batching_scope_private_stock_and_pq_ch
     fn scenario() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> {
         Box::pin(async {
             let (mut devices, _group) = pq_tagging_devices().await;
-            let (phone_slot, laptop_slot) = (slot(&devices.phone), slot(&devices.laptop));
+            let (phone_slot, laptop_slot) = (slot_of(&devices.phone), slot_of(&devices.laptop));
 
             // Initial upkeep exchanged both 0x0001 and 0x0020 stock between dual-suite leaves.
             assert!(
@@ -3719,7 +3495,7 @@ async fn pq_kind459_v2_and_28_kib_kind460_batching_scope_private_stock_and_pq_ch
             assert!(
                 received_from(&devices.phone, &laptop_slot).iter().any(|r| {
                     marmot_session::private_key_package_ciphersuite_id(&r.key_package)
-                        == Some(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+                        == Some(DEFAULT_CIPHERSUITE_ID)
                 }),
                 "phone must hold 0x0001 private KeyPackages from dual-suite laptop"
             );
@@ -3729,7 +3505,7 @@ async fn pq_kind459_v2_and_28_kib_kind460_batching_scope_private_stock_and_pq_ch
             devices_storage(&devices.laptop)
                 .delete_received_private_key_packages_from(&hex::encode(phone_slot))
                 .unwrap();
-            let before_req = devices.relay.published_events.lock().unwrap().len();
+            let before_req = published_count(&devices.relay);
             devices
                 .laptop
                 .want_private_key_packages_for_ciphersuite(&phone_slot, PQ_SUITE, 20)
@@ -3751,7 +3527,7 @@ async fn pq_kind459_v2_and_28_kib_kind460_batching_scope_private_stock_and_pq_ch
                 .iter()
                 .filter(|r| {
                     marmot_session::private_key_package_ciphersuite_id(&r.key_package)
-                        == Some(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+                        == Some(DEFAULT_CIPHERSUITE_ID)
                 })
                 .cloned()
                 .collect();
@@ -3788,7 +3564,7 @@ async fn pq_kind459_v2_and_28_kib_kind460_batching_scope_private_stock_and_pq_ch
             }
 
             // Phone emits `batches_0001.len()` + `batches.len()` hand-offs (`<= 28 KiB`).
-            let before_handoff = devices.relay.published_events.lock().unwrap().len();
+            let before_handoff = published_count(&devices.relay);
             devices.phone.run_due_maintenance().await.unwrap();
             let emitted = group_messages_since(&devices.relay, before_handoff);
             assert_eq!(
@@ -3817,7 +3593,7 @@ async fn pq_kind459_v2_and_28_kib_kind460_batching_scope_private_stock_and_pq_ch
                 from: laptop_slot,
                 to: phone_slot,
                 want: 10,
-                ciphersuite: cgka_traits::DEFAULT_CIPHERSUITE_ID,
+                ciphersuite: DEFAULT_CIPHERSUITE_ID,
             };
             assert!(!v1.encode().contains(r#""ciphersuite""#));
             let v2 = PrivateKeyPackageRequest {
@@ -3833,39 +3609,7 @@ async fn pq_kind459_v2_and_28_kib_kind460_batching_scope_private_stock_and_pq_ch
             // Create a `0x0020` chat on Laptop and verify `next_private_key_package_for_chat`
             // admits ONLY `0x0020` stock that Phone just handed over (never falling back to
             // `0x0001` stock or public KeyPackages), adds Phone, and Phone joins `pq_chat`.
-            let pq_chat = GroupId::new(vec![0x7a; 16]);
-            let routing = cgka_traits::app_components::encode_nostr_routing_v1(
-                &cgka_traits::app_components::NostrRoutingV1::new(
-                    [0x7b; 32],
-                    vec!["wss://relay.example".to_owned()],
-                )
-                .unwrap(),
-            )
-            .unwrap();
-            devices
-                .laptop
-                .runtime
-                .prepare_create_group_with_chosen_id_and_ciphersuite_and_audit_context(
-                    cgka_traits::engine::CreateGroupRequest {
-                        name: "pq-chat".into(),
-                        description: String::new(),
-                        members: Vec::new(),
-                        required_features: Vec::new(),
-                        app_components: vec![cgka_traits::app_components::AppComponentData {
-                            component_id: cgka_traits::app_components::NOSTR_ROUTING_COMPONENT_ID,
-                            data: routing,
-                        }],
-                        initial_admins: Vec::new(),
-                    },
-                    pq_chat.clone(),
-                    PQ_SUITE,
-                    None,
-                    cgka_traits::Timestamp(u64::MAX),
-                    Default::default(),
-                )
-                .await
-                .unwrap();
-            devices.laptop.add_group(&pq_chat).unwrap();
+            let pq_chat = chat_in_suite(&mut devices.laptop, "pq-chat", 0x7a, 0x7b, PQ_SUITE).await;
             let mut selection = Default::default();
             let chosen_pq = devices
                 .laptop
@@ -3880,7 +3624,7 @@ async fn pq_kind459_v2_and_28_kib_kind460_batching_scope_private_stock_and_pq_ch
                 .into_iter()
                 .find(|r| {
                     marmot_session::private_key_package_ciphersuite_id(&r.key_package)
-                        == Some(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+                        == Some(DEFAULT_CIPHERSUITE_ID)
                 })
                 .unwrap();
             assert_eq!(
@@ -3945,43 +3689,12 @@ async fn pq_kind459_v2_and_28_kib_kind460_batching_scope_private_stock_and_pq_ch
             assert!(
                 received_from(&devices.laptop, &phone_slot).iter().any(|r| {
                     marmot_session::private_key_package_ciphersuite_id(&r.key_package)
-                        == Some(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+                        == Some(DEFAULT_CIPHERSUITE_ID)
                 }),
                 "0x0001 stock must stay available"
             );
-            let pq_chat_2 = GroupId::new(vec![0x7c; 16]);
-            let routing_2 = cgka_traits::app_components::encode_nostr_routing_v1(
-                &cgka_traits::app_components::NostrRoutingV1::new(
-                    [0x7d; 32],
-                    vec!["wss://relay.example".to_owned()],
-                )
-                .unwrap(),
-            )
-            .unwrap();
-            devices
-                .laptop
-                .runtime
-                .prepare_create_group_with_chosen_id_and_ciphersuite_and_audit_context(
-                    cgka_traits::engine::CreateGroupRequest {
-                        name: "pq-chat-2".into(),
-                        description: String::new(),
-                        members: Vec::new(),
-                        required_features: Vec::new(),
-                        app_components: vec![cgka_traits::app_components::AppComponentData {
-                            component_id: cgka_traits::app_components::NOSTR_ROUTING_COMPONENT_ID,
-                            data: routing_2,
-                        }],
-                        initial_admins: Vec::new(),
-                    },
-                    pq_chat_2.clone(),
-                    PQ_SUITE,
-                    None,
-                    cgka_traits::Timestamp(u64::MAX),
-                    Default::default(),
-                )
-                .await
-                .unwrap();
-            devices.laptop.add_group(&pq_chat_2).unwrap();
+            let pq_chat_2 =
+                chat_in_suite(&mut devices.laptop, "pq-chat-2", 0x7c, 0x7d, PQ_SUITE).await;
             assert!(
                 devices
                     .laptop
@@ -3990,39 +3703,14 @@ async fn pq_kind459_v2_and_28_kib_kind460_batching_scope_private_stock_and_pq_ch
                     .is_none(),
                 "0x0020 chat must never fall back to 0x0001 stock or public KeyPackages"
             );
-            let classical_chat = GroupId::new(vec![0x7e; 16]);
-            let classical_routing = cgka_traits::app_components::encode_nostr_routing_v1(
-                &cgka_traits::app_components::NostrRoutingV1::new(
-                    [0x7f; 32],
-                    vec!["wss://relay.example".to_owned()],
-                )
-                .unwrap(),
+            let classical_chat = chat_in_suite(
+                &mut devices.laptop,
+                "classical-check",
+                0x7e,
+                0x7f,
+                DEFAULT_CIPHERSUITE_ID,
             )
-            .unwrap();
-            devices
-                .laptop
-                .runtime
-                .prepare_create_group_with_chosen_id_and_ciphersuite_and_audit_context(
-                    cgka_traits::engine::CreateGroupRequest {
-                        name: "classical-check".into(),
-                        description: String::new(),
-                        members: Vec::new(),
-                        required_features: Vec::new(),
-                        app_components: vec![cgka_traits::app_components::AppComponentData {
-                            component_id: cgka_traits::app_components::NOSTR_ROUTING_COMPONENT_ID,
-                            data: classical_routing,
-                        }],
-                        initial_admins: Vec::new(),
-                    },
-                    classical_chat.clone(),
-                    cgka_traits::DEFAULT_CIPHERSUITE_ID,
-                    None,
-                    cgka_traits::Timestamp(u64::MAX),
-                    Default::default(),
-                )
-                .await
-                .unwrap();
-            devices.laptop.add_group(&classical_chat).unwrap();
+            .await;
             let chosen_classical = devices
                 .laptop
                 .next_private_key_package_for_chat(&classical_chat, &phone_slot, &mut selection)
@@ -4030,7 +3718,7 @@ async fn pq_kind459_v2_and_28_kib_kind460_batching_scope_private_stock_and_pq_ch
                 .expect("0x0001 chat still admits 0x0001 stock");
             assert_eq!(
                 marmot_session::private_key_package_ciphersuite_id(&chosen_classical.key_package),
-                Some(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+                Some(DEFAULT_CIPHERSUITE_ID)
             );
         })
     }
@@ -4046,99 +3734,37 @@ async fn classical_sibling_rejects_pq_kind459_v2_and_mixed_or_pq_kind460_hand_of
 
     fn scenario() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> {
         Box::pin(async {
-            let dirs: [tempfile::TempDir; 2] =
-                std::array::from_fn(|_| tempfile::tempdir().unwrap());
-            let home = AccountHome::open(dirs[0].path());
-            let alice_id = home.create_account("alice").unwrap().account_id_hex;
-            let secret = home
-                .load_signing_keys("alice")
-                .unwrap()
-                .secret_key()
-                .to_secret_hex();
-            AccountHome::open(dirs[1].path())
-                .import_account("alice", &secret)
-                .unwrap();
-
-            let relay = Arc::new(ScriptedPushRelayClient::default());
-            let phone_config = |suites: &[u16]| {
-                MarmotAppConfig::default()
-                    .with_dev_settlement_quiescence_ms(0)
-                    .with_dev_scheduled_convergence_delay_ms(0)
-                    .with_device_groups(true)
-                    .with_allow_loopback_blob_endpoints(true)
-                    .with_supported_ciphersuites(suites.iter().copied())
-            };
             // The phone founds the classical device group before it enables
             // post-quantum: a post-quantum device founds none (mdk#4237).
-            let phone_app = MarmotApp::with_relay_and_config(
-                dirs[0].path(),
-                "wss://relay.example",
-                phone_config(&[cgka_traits::DEFAULT_CIPHERSUITE_ID]),
-            )
-            .with_test_relay_client(relay.clone());
             // Classical pin: the laptop is the classical-only sibling (an
             // older build) this test is about.
-            let laptop_app = MarmotApp::with_relay_and_config(
-                dirs[1].path(),
-                "wss://relay.example",
-                phone_config(&[cgka_traits::DEFAULT_CIPHERSUITE_ID]),
-            )
-            .with_test_relay_client(relay.clone());
-            for app in [&phone_app, &laptop_app] {
-                remember_test_member_inbox(app, &alice_id, "wss://relay.example");
-            }
+            let (mut devices, alice_id) =
+                siblings_with_suites(&[DEFAULT_CIPHERSUITE_ID], 0x5d, None).await;
+            let group = link_siblings(&mut devices).await;
+            drop(devices.phone);
+            drop(devices.phone_app);
+            devices.phone_app = device_group_app_with(
+                &devices._dirs[0],
+                devices.relay.clone(),
+                sibling_config(&[DEFAULT_CIPHERSUITE_ID, PQ_SUITE]),
+            );
+            remember_test_member_inbox(&devices.phone_app, &alice_id, "wss://relay.example");
+            devices.phone = boxed(|| devices.phone_app.client("alice")).await.unwrap();
+            tag_siblings(&mut devices).await;
+            let Devices {
+                _dirs,
+                mut phone,
+                mut laptop,
+                relay,
+                ..
+            } = devices;
 
-            let mut phone = boxed(|| phone_app.client("alice")).await.unwrap();
-            let mut laptop = boxed(|| laptop_app.client("alice")).await.unwrap();
-            boxed(|| published_key_package(&mut phone, &relay)).await;
-            let kp = boxed(|| published_key_package(&mut laptop, &relay)).await;
-            let link = ConfirmedDeviceLink {
-                key_package_event_id_hex: hex::encode(
-                    kp.source.as_ref().unwrap().event_id.as_slice(),
-                ),
-                key_package_ref_hex: marmot_session::key_package_metadata(&kp)
-                    .unwrap()
-                    .key_package_ref_hex,
-                device_group_id: GroupId::new(vec![0x5d; 16]),
-                welcome_sender_key: crate::tests::link_sender_key(&phone, &kp),
-            };
-            laptop
-                .dev_record_confirmed_device_link(link.clone())
-                .unwrap();
-            let group = boxed(|| phone.dev_create_device_group(link.clone()))
-                .await
-                .unwrap();
-            let mut cursor = 0;
-            boxed(|| deliver_new(&mut laptop, &relay, &mut cursor)).await;
-            boxed(|| laptop.sync()).await.unwrap();
-            for client in [&mut phone, &mut laptop] {
-                boxed(|| client.drive_small_state()).await;
-            }
-            drop(phone);
-            drop(phone_app);
-            let phone_app = MarmotApp::with_relay_and_config(
-                dirs[0].path(),
-                "wss://relay.example",
-                phone_config(&[cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE]),
-            )
-            .with_test_relay_client(relay.clone());
-            remember_test_member_inbox(&phone_app, &alice_id, "wss://relay.example");
-            let mut phone = boxed(|| phone_app.client("alice")).await.unwrap();
-            let start = relay.published_events.lock().unwrap().len();
-            let (mut phone_cursor, mut laptop_cursor) = (start, start);
-            boxed(|| laptop.run_due_maintenance()).await.unwrap();
-            boxed(|| deliver_new(&mut phone, &relay, &mut phone_cursor)).await;
-            boxed(|| phone.sync()).await.unwrap();
-            boxed(|| phone.run_due_maintenance()).await.unwrap();
-            boxed(|| deliver_new(&mut laptop, &relay, &mut laptop_cursor)).await;
-            boxed(|| laptop.sync()).await.unwrap();
-
-            let (phone_slot, laptop_slot) = (slot(&phone), slot(&laptop));
+            let (phone_slot, laptop_slot) = (slot_of(&phone), slot_of(&laptop));
 
             // Dual-suite phone must NOT issue 0x0020 stock to classical-only laptop.
             assert!(issued(&phone).iter().all(|r| {
                 marmot_session::private_key_package_ciphersuite_id(&r.key_package)
-                    == Some(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+                    == Some(DEFAULT_CIPHERSUITE_ID)
             }));
 
             // Phone sends a `kind 459` v2 request for `0x0020` to classical-only laptop:
@@ -4167,7 +3793,7 @@ async fn classical_sibling_rejects_pq_kind459_v2_and_mixed_or_pq_kind460_hand_of
             let classical_kp = phone
                 .runtime
                 .session_mut()
-                .fresh_key_package_for_ciphersuite(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+                .fresh_key_package_for_ciphersuite(DEFAULT_CIPHERSUITE_ID)
                 .unwrap();
             let pq_kp = phone
                 .runtime

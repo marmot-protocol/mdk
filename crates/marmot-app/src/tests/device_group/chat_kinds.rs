@@ -5,6 +5,7 @@
 //! ordinary chat they make no row, no host message and no notification, and no
 //! host sends one as a custom event.
 
+use super::devices::create_chat;
 use super::*;
 use crate::notifications::{
     NotificationResolver, notification_update_from_event_cached, recover_notification_updates,
@@ -17,22 +18,8 @@ const DEVICE_GROUP_KINDS: [u64; 8] = [457, 458, 459, 460, 461, 473, 475, 476];
 /// chat message she sends after them, and nothing of the eight.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn device_group_kinds_in_a_chat_are_ignored_and_never_sent_as_custom_events() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = AccountHome::open(dir.path());
-    home.create_account("alice").unwrap();
-    let bob_id = home.create_account("bob").unwrap().account_id_hex;
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = device_group_app_at(&dir, relay.clone());
-    remember_test_member_inbox(&app, &bob_id, "wss://relay.example");
-    let mut bob = app.client("bob").await.unwrap();
-    bob.publish_key_package().await.unwrap();
-    let mut alice = app.client("alice").await.unwrap();
-    let chat = alice
-        .create_group("chat", &[&bob_id])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_dir, relay, app, bob_id, mut bob, mut alice) = history::alice_and_bob().await;
+    let chat = create_chat(&mut alice, "chat", &[&bob_id]).await;
     let chat_hex = hex::encode(chat.as_slice());
     let mut cursor = 0;
     deliver_new(&mut bob, &relay, &mut cursor).await;
