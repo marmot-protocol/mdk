@@ -178,13 +178,7 @@ impl SqliteAppStorage {
             .storage()?;
         let rows = stmt
             .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, i64>(4)?,
-                ))
+                <(String, String, String, i64, i64)>::try_from(row)
             })
             .storage()?
             .collect::<Result<Vec<_>, _>>()
@@ -470,21 +464,10 @@ mod tests {
         let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
         assert!(!gather(&store, &[], &[], None, 10));
         assert!(open(&store).is_empty());
-        assert!(gather(
-            &store,
-            &[item(RejectedSignIn, "aa", 5)],
-            &[],
-            None,
-            10
-        ));
+        let own = [item(RejectedSignIn, "aa", 5)];
+        assert!(gather(&store, &own, &[], None, 10));
         // The same item again is no change.
-        assert!(!gather(
-            &store,
-            &[item(RejectedSignIn, "aa", 5)],
-            &[],
-            None,
-            20
-        ));
+        assert!(!gather(&store, &own, &[], None, 20));
         let records = store.compromise_warning().unwrap();
         assert_eq!(
             records,
@@ -501,13 +484,7 @@ mod tests {
         assert!(open(&store).is_empty());
         // Lost, then found again: still seen.
         assert!(!gather(&store, &[], &[], None, 40));
-        assert!(!gather(
-            &store,
-            &[item(RejectedSignIn, "aa", 5)],
-            &[],
-            None,
-            50
-        ));
+        assert!(!gather(&store, &own, &[], None, 50));
         assert!(open(&store).is_empty());
         // Something new opens the warning again, with only the new item.
         assert!(found(&store, "k1", 60));

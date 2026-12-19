@@ -58,6 +58,15 @@ fn snapshot(identifier: &str, event_id: &str) -> StoredInstalledEmojiSet {
     }
 }
 
+fn install(
+    store: &SqliteAppStorage,
+    name: &str,
+    id: &str,
+    items: &[(StoredInstalledEmoji, Vec<u8>)],
+) -> StorageResult<EmojiSetInstallOutcome> {
+    store.install_emoji_set(&snapshot(name, &id.repeat(32)), items, LIMITS)
+}
+
 fn emoji(shortcode: &str, bytes: &[u8]) -> (StoredInstalledEmoji, Vec<u8>) {
     (
         StoredInstalledEmoji {
@@ -147,13 +156,7 @@ fn install_pins_bytes_hash_and_version_until_reinstall() {
     store.replace_emoji_set_if_newer(&set).unwrap();
     let first = emoji("Wave_1", b"first image");
     assert_eq!(
-        store
-            .install_emoji_set(
-                &snapshot("cats", &"bb".repeat(32)),
-                std::slice::from_ref(&first),
-                LIMITS
-            )
-            .unwrap(),
+        install(&store, "cats", "bb", std::slice::from_ref(&first)).unwrap(),
         EmojiSetInstallOutcome::Installed
     );
 
@@ -174,13 +177,7 @@ fn install_pins_bytes_hash_and_version_until_reinstall() {
 
     // Reinstalling replaces the snapshot as a whole.
     let second = emoji("Other", b"second");
-    store
-        .install_emoji_set(
-            &snapshot("cats", &"cc".repeat(32)),
-            std::slice::from_ref(&second),
-            LIMITS,
-        )
-        .unwrap();
+    install(&store, "cats", "cc", std::slice::from_ref(&second)).unwrap();
     assert!(
         store
             .installed_custom_emoji_bytes(&set.coordinate, "Wave_1")
@@ -199,59 +196,27 @@ fn install_pins_bytes_hash_and_version_until_reinstall() {
     // Bytes that do not hash to their recorded digest never land.
     let mut forged = emoji("Forged", b"real");
     forged.1 = b"swap".to_vec();
-    assert!(
-        store
-            .install_emoji_set(&snapshot("cats", &"cc".repeat(32)), &[forged], LIMITS)
-            .is_err()
-    );
-    assert!(
-        store
-            .install_emoji_set(&snapshot("cats", &"cc".repeat(32)), &[], LIMITS)
-            .is_err()
-    );
+    assert!(install(&store, "cats", "cc", &[forged]).is_err());
+    assert!(install(&store, "cats", "cc", &[]).is_err());
 }
 
 #[test]
 fn install_caps_refuse_without_changing_existing_snapshots() {
     let store = storage();
     for (name, id) in [("a", "aa"), ("b", "bb")] {
-        store
-            .install_emoji_set(
-                &snapshot(name, &id.repeat(32)),
-                &[emoji("x", &[0; 16])],
-                LIMITS,
-            )
-            .unwrap();
+        install(&store, name, id, &[emoji("x", &[0; 16])]).unwrap();
     }
     assert_eq!(
-        store
-            .install_emoji_set(
-                &snapshot("c", &"cc".repeat(32)),
-                &[emoji("x", &[0; 1])],
-                LIMITS
-            )
-            .unwrap(),
+        install(&store, "c", "cc", &[emoji("x", &[0; 1])]).unwrap(),
         EmojiSetInstallOutcome::TooManySets
     );
     // A reinstall at the set cap is allowed, but not past the byte budget.
     assert_eq!(
-        store
-            .install_emoji_set(
-                &snapshot("a", &"aa".repeat(32)),
-                &[emoji("y", &[1; 49])],
-                LIMITS
-            )
-            .unwrap(),
+        install(&store, "a", "aa", &[emoji("y", &[1; 49])]).unwrap(),
         EmojiSetInstallOutcome::OverByteBudget
     );
     assert_eq!(
-        store
-            .install_emoji_set(
-                &snapshot("a", &"aa".repeat(32)),
-                &[emoji("y", &[1; 48])],
-                LIMITS
-            )
-            .unwrap(),
+        install(&store, "a", "aa", &[emoji("y", &[1; 48])]).unwrap(),
         EmojiSetInstallOutcome::Installed
     );
     // The refused installs left nothing behind; the reinstall kept its place.
@@ -281,13 +246,7 @@ fn uninstall_removes_stored_bytes_and_unprotects_discovery() {
     store
         .replace_emoji_set_if_newer(&discovered("dogs", &"cc".repeat(32), 2))
         .unwrap();
-    store
-        .install_emoji_set(
-            &snapshot("cats", &"bb".repeat(32)),
-            &[emoji("Wave_1", b"png")],
-            LIMITS,
-        )
-        .unwrap();
+    install(&store, "cats", "bb", &[emoji("Wave_1", b"png")]).unwrap();
 
     // Installed sets survive pruning, whatever their age.
     assert_eq!(store.prune_uninstalled_emoji_sets(1, &[]).unwrap(), 1);
@@ -327,13 +286,7 @@ fn uninstall_removes_stored_bytes_and_unprotects_discovery() {
 #[test]
 fn corrupt_stored_bytes_fail_the_read() {
     let store = storage();
-    store
-        .install_emoji_set(
-            &snapshot("cats", &"bb".repeat(32)),
-            &[emoji("Wave_1", b"png")],
-            LIMITS,
-        )
-        .unwrap();
+    install(&store, "cats", "bb", &[emoji("Wave_1", b"png")]).unwrap();
     store
         .lock()
         .unwrap()

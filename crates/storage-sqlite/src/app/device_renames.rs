@@ -43,7 +43,7 @@ impl SqliteAppStorage {
             )
             .storage()?;
         let rows = stmt
-            .query_map([], device_rename_row)
+            .query_map([], |row| row.try_into())
             .storage()?
             .collect::<Result<Vec<_>, _>>()
             .storage()?;
@@ -57,7 +57,7 @@ impl SqliteAppStorage {
                 "SELECT slot_id_hex, label, written, replaced, settings
                  FROM device_renames WHERE slot_id_hex = ?1",
                 params![slot_id_hex],
-                device_rename_row,
+                |row| row.try_into(),
             )
             .optional()
             .storage()?
@@ -118,16 +118,6 @@ impl SqliteAppStorage {
 }
 
 type DeviceRenameRow = (String, String, Vec<u8>, Vec<u8>, Option<u8>);
-
-fn device_rename_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeviceRenameRow> {
-    Ok((
-        row.get(0)?,
-        row.get(1)?,
-        row.get(2)?,
-        row.get(3)?,
-        row.get(4)?,
-    ))
-}
 
 fn device_rename_record(
     (slot_id_hex, label, written, replaced, settings): DeviceRenameRow,

@@ -170,19 +170,7 @@ fn invalid(detail: &str) -> StorageError {
 
 impl SqliteAppStorage {
     pub fn chat_presentation_version(&self) -> StorageResult<ChatPresentationVersion> {
-        self.connection.with_read_only(|conn| {
-            conn.query_row(
-                "SELECT store_epoch, revision FROM chat_presentation_meta WHERE id = 1",
-                [],
-                |r| {
-                    Ok(ChatPresentationVersion {
-                        store_epoch: r.get(0)?,
-                        revision: nonnegative(r, 1)?,
-                    })
-                },
-            )
-            .storage()
-        })
+        self.connection.with_read_only(presentation_version_tx)
     }
     /// Missing/pending are explicit; this read never writes or hydrates. Same-subject dirty
     /// values remain renderable as LastKnown. Membership changes erase old-subject evidence.
@@ -242,29 +230,34 @@ impl SqliteAppStorage {
         if !pending {
             return Ok(Vec::new());
         }
+        self.presentation_batch_inputs(
+            "SELECT group_id_hex FROM chat_list_rows INDEXED BY chat_presentation_pending
+             WHERE presentation_json IS NULL
+                OR presentation_applied_source_revision != presentation_source_revision
+             ORDER BY group_id_hex LIMIT ?1",
+            [CHAT_PRESENTATION_BATCH_LIMIT as i64],
+        )
+    }
+
+    fn presentation_batch_inputs(
+        &self,
+        sql: &str,
+        params: impl rusqlite::Params,
+    ) -> StorageResult<Vec<ChatPresentationInput>> {
         self.connection.with_transaction(|| {
-            let conn = self.lock()?;
-            let mut query = conn
-                .prepare_cached(
-                    "SELECT group_id_hex FROM chat_list_rows INDEXED BY chat_presentation_pending
-                 WHERE presentation_json IS NULL
-                    OR presentation_applied_source_revision != presentation_source_revision
-                 ORDER BY group_id_hex LIMIT ?1",
-                )
-                .storage()?;
-            let groups = query
-                .query_map([CHAT_PRESENTATION_BATCH_LIMIT as i64], |r| {
-                    r.get::<_, String>(0)
-                })
-                .storage()?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .storage()?;
-            drop(query);
-            drop(conn);
+            let groups = {
+                let conn = self.lock()?;
+                let mut query = conn.prepare_cached(sql).storage()?;
+                query
+                    .query_map(params, |row| row.get::<_, String>(0))
+                    .storage()?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .storage()?
+            };
             groups
                 .iter()
-                .map(|g| {
-                    self.chat_presentation_input(g)?
+                .map(|group| {
+                    self.chat_presentation_input(group)?
                         .ok_or_else(|| invalid("presentation row disappeared"))
                 })
                 .collect()
@@ -471,6 +464,32 @@ impl SqliteAppStorage {
     }
 }
 
+fn presentation_version_tx(conn: &rusqlite::Connection) -> StorageResult<ChatPresentationVersion> {
+    conn.query_row(
+        "SELECT store_epoch, revision FROM chat_presentation_meta WHERE id = 1",
+        [],
+        |r| {
+            Ok(ChatPresentationVersion {
+                store_epoch: r.get(0)?,
+                revision: nonnegative(r, 1)?,
+            })
+        },
+    )
+    .storage()
+}
+
+fn presentation_members_tx(conn: &rusqlite::Connection, group: &str) -> StorageResult<Vec<String>> {
+    conn.prepare_cached(
+        "SELECT member_id_hex FROM chat_presentation_members
+     WHERE group_id_hex = ?1 ORDER BY member_id_hex LIMIT 3",
+    )
+    .storage()?
+    .query_map([group], |row| row.get(0))
+    .storage()?
+    .collect::<rusqlite::Result<Vec<_>>>()
+    .storage()
+}
+
 pub(crate) fn replace_members_tx(
     conn: &rusqlite::Connection,
     group: &str,
@@ -490,18 +509,7 @@ pub(crate) fn replace_members_tx(
     if normalized.len() != 2 || normalized.iter().any(|s| !valid_member_identity(s)) {
         normalized.clear();
     }
-    let mut query = conn
-        .prepare_cached(
-            "SELECT member_id_hex FROM chat_presentation_members
-                 WHERE group_id_hex = ?1 ORDER BY member_id_hex LIMIT 3",
-        )
-        .storage()?;
-    let previous = query
-        .query_map([group.as_ref()], |row| row.get::<_, String>(0))
-        .storage()?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .storage()?;
-    drop(query);
+    let previous = presentation_members_tx(conn, group.as_ref())?;
     if previous == normalized {
         return Ok(());
     }
@@ -623,9 +631,8 @@ impl SqliteAppStorage {
                 None if query.include_archived => "SELECT group_id_hex, presentation_json, presentation_applied_source_revision != presentation_source_revision FROM chat_list_rows",
                 None => "SELECT group_id_hex, presentation_json, presentation_applied_source_revision != presentation_source_revision FROM chat_list_rows WHERE archived = 0",
             }).storage()?;
-            let parameters: Vec<&str> = group.into_iter().collect();
             let mut selections = statement
-                .query_map(rusqlite::params_from_iter(parameters), |r| {
+                .query_map(rusqlite::params_from_iter(group), |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         (r.get::<_, Option<Vec<u8>>>(1)?, r.get::<_, bool>(2)?),
@@ -635,18 +642,7 @@ impl SqliteAppStorage {
                 .collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()
                 .storage()?;
             drop(statement);
-            let presentation_version = tx
-                .query_row(
-                    "SELECT store_epoch, revision FROM chat_presentation_meta WHERE id = 1",
-                    [],
-                    |r| {
-                        Ok(ChatPresentationVersion {
-                            store_epoch: r.get(0)?,
-                            revision: nonnegative(r, 1)?,
-                        })
-                    },
-                )
-                .storage()?;
+            let presentation_version = presentation_version_tx(tx)?;
             let mut presented = Vec::with_capacity(rows.len());
             for row in rows {
                 let Some((Some(bytes), dirty)) = selections.remove(&row.group_id_hex) else {
@@ -739,16 +735,6 @@ pub(crate) fn presentation_input_tx(
     let Some(mut input) = input else {
         return Ok(None);
     };
-    let mut query = conn
-        .prepare_cached(
-            "SELECT member_id_hex FROM chat_presentation_members
-         WHERE group_id_hex = ?1 ORDER BY member_id_hex LIMIT 3",
-        )
-        .storage()?;
-    input.members = query
-        .query_map([group.as_ref()], |row| row.get::<_, String>(0))
-        .storage()?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .storage()?;
+    input.members = presentation_members_tx(conn, group.as_ref())?;
     Ok(Some(input))
 }
