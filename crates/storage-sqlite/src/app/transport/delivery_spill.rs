@@ -105,6 +105,17 @@ fn already_spilled(conn: &Connection, event_id: &[u8]) -> StorageResult<bool> {
     .storage()
 }
 
+fn spill_usage(conn: &Connection) -> StorageResult<(u64, u64)> {
+    let (rows, bytes): (i64, i64) = conn
+        .query_row_cached(
+            "SELECT COUNT(*), COALESCE(SUM(bytes), 0) FROM account_delivery_spill",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .storage()?;
+    Ok((i64_to_u64(rows)?, i64_to_u64(bytes)?))
+}
+
 impl SqliteAppStorage {
     /// Spill deliveries in order and report one disposition per input.
     pub fn spill_account_deliveries(
@@ -121,14 +132,7 @@ impl SqliteAppStorage {
         retry_on_busy(|| {
             self.connection.with_transaction(|| {
                 let conn = self.lock()?;
-                let (rows, bytes): (i64, i64) = conn
-                    .query_row_cached(
-                        "SELECT COUNT(*), COALESCE(SUM(bytes), 0) FROM account_delivery_spill",
-                        [],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .storage()?;
-                let (mut rows, mut bytes) = (i64_to_u64(rows)?, i64_to_u64(bytes)?);
+                let (mut rows, mut bytes) = spill_usage(&conn)?;
                 let mut dispositions = Vec::with_capacity(encoded.len());
                 for delivery in &encoded {
                     let disposition = if already_seen(&conn, &delivery.event_id)? {
@@ -196,14 +200,7 @@ impl SqliteAppStorage {
                     .storage()?;
                     return Ok(DeliverySpillDisposition::Stored);
                 }
-                let (rows, bytes): (i64, i64) = conn
-                    .query_row_cached(
-                        "SELECT COUNT(*), COALESCE(SUM(bytes), 0) FROM account_delivery_spill",
-                        [],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .storage()?;
-                let (rows, bytes) = (i64_to_u64(rows)?, i64_to_u64(bytes)?);
+                let (rows, bytes) = spill_usage(&conn)?;
                 if rows >= limits.max_rows || bytes.saturating_add(encoded.bytes) > limits.max_bytes
                 {
                     return Ok(DeliverySpillDisposition::Full);
@@ -600,36 +597,27 @@ mod tests {
             .unwrap();
         let seq = due(&app, 100).deliveries[0].seq;
 
-        assert_eq!(
-            app.defer_spilled_account_delivery(seq, 100).unwrap(),
-            Some(SpilledDeliveryDeferral {
-                attempts: 1,
-                not_before: 160
-            })
-        );
+        let assert_deferred = |now, attempts, not_before| {
+            assert_eq!(
+                app.defer_spilled_account_delivery(seq, now).unwrap(),
+                Some(SpilledDeliveryDeferral {
+                    attempts,
+                    not_before
+                })
+            );
+        };
+        assert_deferred(100, 1, 160);
         let waiting = due(&app, 159);
         assert!(waiting.deliveries.is_empty());
         assert_eq!(waiting.next_retry_at, Some(160));
         assert_eq!(due(&app, 160).deliveries.len(), 1);
-        assert_eq!(
-            app.defer_spilled_account_delivery(seq, 160).unwrap(),
-            Some(SpilledDeliveryDeferral {
-                attempts: 2,
-                not_before: 280
-            })
-        );
+        assert_deferred(160, 2, 280);
         for _ in 0..10 {
             app.defer_spilled_account_delivery(seq, 1_000).unwrap();
         }
         let capped = due(&app, u64::MAX >> 2);
         assert_eq!(capped.deliveries.len(), 1, "deferral never deletes a row");
-        assert_eq!(
-            app.defer_spilled_account_delivery(seq, 5_000).unwrap(),
-            Some(SpilledDeliveryDeferral {
-                attempts: 13,
-                not_before: 5_000 + 3_600
-            })
-        );
+        assert_deferred(5_000, 13, 5_000 + 3_600);
 
         // The loss record references an account this store does not hold.
         let refused = app.discard_spilled_account_deliveries(&[seq], "unknown-account", 5, 5_000);
@@ -680,11 +668,11 @@ mod tests {
         // check failed transiently): deferred live spill must still store it.
         mark_seen(&store, 1);
 
-        assert_eq!(
-            app.spill_account_delivery_deferred(&delivery(1), LIMITS, 100, 102)
-                .unwrap(),
-            Stored
-        );
+        let spill = |id, now, not_before| {
+            app.spill_account_delivery_deferred(&delivery(id), LIMITS, now, not_before)
+                .unwrap()
+        };
+        assert_eq!(spill(1, 100, 102), Stored);
         let early = due(&app, 101);
         assert!(early.deliveries.is_empty());
         assert_eq!(early.next_retry_at, Some(102));
@@ -700,44 +688,24 @@ mod tests {
             .unwrap();
         assert_eq!(deferral.attempts, 1);
         assert_eq!(deferral.not_before, 162);
-        assert_eq!(
-            app.spill_account_delivery_deferred(&delivery(1), LIMITS, 103, 105)
-                .unwrap(),
-            Stored
-        );
+        assert_eq!(spill(1, 103, 105), Stored);
         // Existing `not_before` (162) stays above the shorter 105 floor.
         assert_eq!(due(&app, 161).next_retry_at, Some(162));
         assert_eq!(due(&app, 162).deliveries.len(), 1);
 
         // Advances when the new floor is later than the existing one.
-        assert_eq!(
-            app.spill_account_delivery_deferred(&delivery(1), LIMITS, 103, 200)
-                .unwrap(),
-            Stored
-        );
+        assert_eq!(spill(1, 103, 200), Stored);
         assert_eq!(due(&app, 199).next_retry_at, Some(200));
         assert_eq!(due(&app, 200).deliveries.len(), 1);
 
         // Limits are enforced for new rows, while copies of held rows succeed.
-        assert_eq!(
-            app.spill_account_delivery_deferred(&delivery(2), LIMITS, 103, 105)
-                .unwrap(),
-            Stored
-        );
-        assert_eq!(
-            app.spill_account_delivery_deferred(&delivery(3), LIMITS, 103, 105)
-                .unwrap(),
-            Stored
-        );
-        assert_eq!(
-            app.spill_account_delivery_deferred(&delivery(4), LIMITS, 103, 105)
-                .unwrap(),
-            Full
-        );
-        assert_eq!(
-            app.spill_account_delivery_deferred(&delivery(3), LIMITS, 103, 110)
-                .unwrap(),
-            Stored
-        );
+        for (id, not_before, outcome) in [
+            (2, 105, Stored),
+            (3, 105, Stored),
+            (4, 105, Full),
+            (3, 110, Stored),
+        ] {
+            assert_eq!(spill(id, 103, not_before), outcome, "event {id}");
+        }
     }
 }

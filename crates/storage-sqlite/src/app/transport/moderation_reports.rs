@@ -306,13 +306,22 @@ impl SqliteAppStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ModerationReportOutboxOutcome::{AcceptedPending, CompletionUnknown, Published};
+
+    fn staged(entries: &[(char, char, u64)]) -> SqliteAppStorage {
+        let app = SqliteAccountStorage::in_memory().unwrap().app_storage();
+        for &(id, key, at) in entries {
+            app.stage_moderation_report(&entry(id, key, at)).unwrap();
+        }
+        app
+    }
 
     fn entry(id: char, key: char, created_at_ms: u64) -> ModerationReportOutboxEntry {
         ModerationReportOutboxEntry {
             report_id: id.to_string().repeat(32),
             dedupe_key: key.to_string().repeat(64),
             recipient_pubkey_hex: "c".repeat(64),
-            outcome: ModerationReportOutboxOutcome::AcceptedPending,
+            outcome: AcceptedPending,
             event_json: Some("{\"kind\":1059}".into()),
             created_at_ms,
             attempts: 0,
@@ -321,293 +330,118 @@ mod tests {
 
     #[test]
     fn staged_report_publishes_once_and_drops_its_wrap() {
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        store
-            .app_storage()
-            .stage_moderation_report(&entry('a', 'd', 1_000))
-            .unwrap();
-        assert!(
-            store
-                .app_storage()
-                .has_pending_moderation_reports()
-                .unwrap()
-        );
-        assert_eq!(
-            store
-                .app_storage()
-                .pending_moderation_reports(10)
-                .unwrap()
-                .len(),
-            1
-        );
+        let app = staged(&[('a', 'd', 1_000)]);
+        assert!(app.has_pending_moderation_reports().unwrap());
+        assert_eq!(app.pending_moderation_reports(10).unwrap().len(), 1);
 
         assert!(
-            store
-                .app_storage()
-                .record_moderation_report_attempt(
-                    &"a".repeat(32),
-                    ModerationReportOutboxOutcome::CompletionUnknown,
-                    2_000
-                )
+            app.record_moderation_report_attempt(&"a".repeat(32), CompletionUnknown, 2_000)
                 .unwrap()
         );
-        let pending = store.app_storage().pending_moderation_reports(10).unwrap();
+        let pending = app.pending_moderation_reports(10).unwrap();
         assert_eq!(pending[0].attempts, 1);
-        assert_eq!(
-            pending[0].outcome,
-            ModerationReportOutboxOutcome::CompletionUnknown
-        );
+        assert_eq!(pending[0].outcome, CompletionUnknown);
 
         assert!(
-            store
-                .app_storage()
-                .record_moderation_report_attempt(
-                    &"a".repeat(32),
-                    ModerationReportOutboxOutcome::Published,
-                    3_000
-                )
+            app.record_moderation_report_attempt(&"a".repeat(32), Published, 3_000)
                 .unwrap()
         );
-        assert!(
-            !store
-                .app_storage()
-                .has_pending_moderation_reports()
-                .unwrap()
-        );
-        let published = store
-            .app_storage()
+        assert!(!app.has_pending_moderation_reports().unwrap());
+        let published = app
             .moderation_report_by_dedupe_key(&"d".repeat(64), 0)
             .unwrap()
             .unwrap();
-        assert_eq!(published.outcome, ModerationReportOutboxOutcome::Published);
+        assert_eq!(published.outcome, Published);
         assert_eq!(published.event_json, None);
         // A published row accepts no further attempts.
         assert!(
-            !store
-                .app_storage()
-                .record_moderation_report_attempt(
-                    &"a".repeat(32),
-                    ModerationReportOutboxOutcome::AcceptedPending,
-                    4_000
-                )
+            !app.record_moderation_report_attempt(&"a".repeat(32), AcceptedPending, 4_000)
                 .unwrap()
         );
     }
 
     #[test]
     fn only_an_unrecorded_attempt_makes_a_report_completion_unknown() {
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        store
-            .app_storage()
-            .stage_moderation_report(&entry('a', 'd', 1_000))
-            .unwrap();
+        let app = staged(&[('a', 'd', 1_000)]);
         let id = "a".repeat(32);
-        let outcome = |store: &SqliteAccountStorage| {
-            store
-                .app_storage()
-                .moderation_report_by_dedupe_key(&"d".repeat(64), 0)
+        let outcome = || {
+            app.moderation_report_by_dedupe_key(&"d".repeat(64), 0)
                 .unwrap()
                 .unwrap()
                 .outcome
         };
-        assert_eq!(
-            outcome(&store),
-            ModerationReportOutboxOutcome::AcceptedPending
-        );
+        assert_eq!(outcome(), AcceptedPending);
         // An attempt that records its refusal leaves no uncertainty behind.
-        assert!(
-            store
-                .app_storage()
-                .begin_moderation_report_attempt(&id)
-                .unwrap()
-        );
-        store
-            .app_storage()
-            .record_moderation_report_attempt(
-                &id,
-                ModerationReportOutboxOutcome::AcceptedPending,
-                1_500,
-            )
+        assert!(app.begin_moderation_report_attempt(&id).unwrap());
+        app.record_moderation_report_attempt(&id, AcceptedPending, 1_500)
             .unwrap();
-        assert_eq!(
-            outcome(&store),
-            ModerationReportOutboxOutcome::AcceptedPending
-        );
+        assert_eq!(outcome(), AcceptedPending);
         // In flight: the wrap may be leaving the device.
-        assert!(
-            store
-                .app_storage()
-                .begin_moderation_report_attempt(&id)
-                .unwrap()
-        );
-        assert_eq!(
-            outcome(&store),
-            ModerationReportOutboxOutcome::CompletionUnknown
-        );
+        assert!(app.begin_moderation_report_attempt(&id).unwrap());
+        assert_eq!(outcome(), CompletionUnknown);
         // Interrupted (never recorded), then a later attempt is refused before sending.
-        assert!(
-            store
-                .app_storage()
-                .begin_moderation_report_attempt(&id)
-                .unwrap()
-        );
-        store
-            .app_storage()
-            .record_moderation_report_attempt(
-                &id,
-                ModerationReportOutboxOutcome::AcceptedPending,
-                2_000,
-            )
+        assert!(app.begin_moderation_report_attempt(&id).unwrap());
+        app.record_moderation_report_attempt(&id, AcceptedPending, 2_000)
             .unwrap();
-        assert_eq!(
-            outcome(&store),
-            ModerationReportOutboxOutcome::CompletionUnknown
-        );
+        assert_eq!(outcome(), CompletionUnknown);
     }
 
     #[test]
     fn retry_selection_rotates_past_reports_that_keep_failing() {
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        store
-            .app_storage()
-            .stage_moderation_report(&entry('a', 'd', 1_000))
-            .unwrap();
-        store
-            .app_storage()
-            .stage_moderation_report(&entry('b', 'e', 2_000))
-            .unwrap();
-        store
-            .app_storage()
-            .stage_moderation_report(&entry('f', 'f', 3_000))
-            .unwrap();
-        let ids = |store: &SqliteAccountStorage| {
-            store
-                .app_storage()
-                .pending_moderation_reports(2)
+        let app = staged(&[('a', 'd', 1_000), ('b', 'e', 2_000), ('f', 'f', 3_000)]);
+        let ids = || {
+            app.pending_moderation_reports(2)
                 .unwrap()
                 .into_iter()
                 .map(|entry| entry.report_id.chars().next().unwrap())
                 .collect::<String>()
         };
-        assert_eq!(ids(&store), "ab");
+        assert_eq!(ids(), "ab");
         for (id, at) in [('a', 5_000), ('b', 6_000)] {
-            store
-                .app_storage()
-                .record_moderation_report_attempt(
-                    &id.to_string().repeat(32),
-                    ModerationReportOutboxOutcome::AcceptedPending,
-                    at,
-                )
+            app.record_moderation_report_attempt(&id.to_string().repeat(32), AcceptedPending, at)
                 .unwrap();
         }
         // The never-attempted report comes first, then the least recently tried.
-        assert_eq!(ids(&store), "fa");
+        assert_eq!(ids(), "fa");
     }
 
     #[test]
     fn dedupe_lookup_and_rate_count_respect_their_windows() {
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        store
-            .app_storage()
-            .stage_moderation_report(&entry('a', 'd', 1_000))
-            .unwrap();
-        store
-            .app_storage()
-            .stage_moderation_report(&entry('b', 'd', 5_000))
-            .unwrap();
-        store
-            .app_storage()
-            .stage_moderation_report(&entry('e', 'f', 9_000))
-            .unwrap();
+        let app = staged(&[('a', 'd', 1_000), ('b', 'd', 5_000), ('e', 'f', 9_000)]);
 
-        let newest = store
-            .app_storage()
+        let newest = app
             .moderation_report_by_dedupe_key(&"d".repeat(64), 0)
             .unwrap()
             .unwrap();
         assert_eq!(newest.report_id, "b".repeat(32));
         assert!(
-            store
-                .app_storage()
-                .moderation_report_by_dedupe_key(&"d".repeat(64), 6_000)
+            app.moderation_report_by_dedupe_key(&"d".repeat(64), 6_000)
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(
-            store
-                .app_storage()
-                .moderation_reports_created_since(0)
-                .unwrap(),
-            3
-        );
-        assert_eq!(
-            store
-                .app_storage()
-                .moderation_reports_created_since(5_000)
-                .unwrap(),
-            2
-        );
+        assert_eq!(app.moderation_reports_created_since(0).unwrap(), 3);
+        assert_eq!(app.moderation_reports_created_since(5_000).unwrap(), 2);
     }
 
     #[test]
     fn prune_and_purge_remove_the_right_rows() {
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        store
-            .app_storage()
-            .stage_moderation_report(&entry('a', 'd', 1_000))
-            .unwrap();
-        store
-            .app_storage()
-            .stage_moderation_report(&entry('b', 'e', 2_000))
-            .unwrap();
-        store
-            .app_storage()
-            .stage_moderation_report(&entry('f', 'f', 9_000))
-            .unwrap();
-        store
-            .app_storage()
-            .record_moderation_report_attempt(
-                &"b".repeat(32),
-                ModerationReportOutboxOutcome::Published,
-                2_500,
-            )
+        let app = staged(&[('a', 'd', 1_000), ('b', 'e', 2_000), ('f', 'f', 9_000)]);
+        app.record_moderation_report_attempt(&"b".repeat(32), Published, 2_500)
             .unwrap();
 
         // Published metadata before 3s goes; pending before 1.5s is abandoned.
-        assert_eq!(
-            store
-                .app_storage()
-                .prune_moderation_reports(3_000, 1_500)
-                .unwrap(),
-            1
-        );
-        assert_eq!(
-            store
-                .app_storage()
-                .moderation_reports_created_since(0)
-                .unwrap(),
-            1
-        );
+        assert_eq!(app.prune_moderation_reports(3_000, 1_500).unwrap(), 1);
+        assert_eq!(app.moderation_reports_created_since(0).unwrap(), 1);
 
-        assert_eq!(store.app_storage().purge_moderation_reports().unwrap(), 1);
-        assert!(
-            !store
-                .app_storage()
-                .has_pending_moderation_reports()
-                .unwrap()
-        );
+        assert_eq!(app.purge_moderation_reports().unwrap(), 1);
+        assert!(!app.has_pending_moderation_reports().unwrap());
     }
 
     #[test]
     fn a_published_row_cannot_be_staged_with_a_wrap() {
-        let store = SqliteAccountStorage::in_memory().unwrap();
+        let app = SqliteAccountStorage::in_memory().unwrap().app_storage();
         let mut published = entry('a', 'd', 1_000);
-        published.outcome = ModerationReportOutboxOutcome::Published;
-        assert!(
-            store
-                .app_storage()
-                .stage_moderation_report(&published)
-                .is_err()
-        );
+        published.outcome = Published;
+        assert!(app.stage_moderation_report(&published).is_err());
     }
 }

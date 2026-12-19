@@ -199,26 +199,16 @@ fn assert_all_ui_reads_succeed(app: &SqliteAppStorage) {
     assert!(app.chat_presentation_input(GROUP).unwrap().is_some());
     assert!(app.chat_presentation_checkpoint().is_ok());
 
-    let ids_text = app
-        .chat_list_ids(
-            ChatListViewQuery {
-                view: ChatListView::Chats,
-                filter: Some(ChatListFilter::Text("alpha".into())),
-            },
-            1_000,
-        )
-        .unwrap();
-    assert_eq!(ids_text, [GROUP]);
-    let ids_msg = app
-        .chat_list_ids(
-            ChatListViewQuery {
-                view: ChatListView::Chats,
-                filter: Some(ChatListFilter::MessageText("needle".into())),
-            },
-            1_000,
-        )
-        .unwrap();
-    assert_eq!(ids_msg, [GROUP]);
+    for filter in [
+        ChatListFilter::Text("alpha".into()),
+        ChatListFilter::MessageText("needle".into()),
+    ] {
+        let query = ChatListViewQuery {
+            view: ChatListView::Chats,
+            filter: Some(filter),
+        };
+        assert_eq!(app.chat_list_ids(query, 1_000).unwrap(), [GROUP]);
+    }
 
     let conv_window = app
         .conversation_window(GROUP, ConversationWindowQuery::default())
@@ -288,6 +278,32 @@ fn assert_all_ui_reads_succeed(app: &SqliteAppStorage) {
     assert!(!group_state.disbanded);
 }
 
+fn read_while_held(app: SqliteAppStorage, release: mpsc::Sender<()>, failure: &str) {
+    let (done_tx, done_rx) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        assert_all_ui_reads_succeed(&app);
+        let _ = done_tx.send(());
+    });
+    done_rx.recv_timeout(Duration::from_secs(5)).expect(failure);
+    let _ = release.send(());
+    reader.join().unwrap();
+}
+
+fn hold_reader(store: &SqliteAccountStorage) -> (mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+    let (held_tx, held_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let conn = store.connection.clone();
+    let reader = std::thread::spawn(move || {
+        let _guard = conn.lock_read_only().unwrap();
+        let _ = held_tx.send(());
+        release_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("holder must wait for explicit release");
+    });
+    held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    (release_tx, reader)
+}
+
 #[test]
 fn ui_reads_complete_concurrently_while_write_tx_or_compaction_holds_rw() {
     let dir = tempfile::tempdir().unwrap();
@@ -321,17 +337,11 @@ fn ui_reads_complete_concurrently_while_write_tx_or_compaction_holds_rw() {
         .recv_timeout(Duration::from_secs(5))
         .expect("RW transaction did not start");
 
-    let reader_app = store.app_storage();
-    let (done_tx, done_rx) = mpsc::channel();
-    let reader_handle = std::thread::spawn(move || {
-        assert_all_ui_reads_succeed(&reader_app);
-        let _ = done_tx.send(());
-    });
-    done_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("UI reads blocked behind active RW transaction");
-    let _ = tx_release_tx.send(());
-    reader_handle.join().unwrap();
+    read_while_held(
+        store.app_storage(),
+        tx_release_tx,
+        "UI reads blocked behind active RW transaction",
+    );
     writer_handle.join().unwrap();
 
     // 2. Hold RW inside `compact_database_pausing_for_test`, verify UI reads
@@ -356,21 +366,48 @@ fn ui_reads_complete_concurrently_while_write_tx_or_compaction_holds_rw() {
         .recv_timeout(Duration::from_secs(5))
         .expect("compaction did not pause");
 
-    let reader_app = store.app_storage();
-    let (done_tx, done_rx) = mpsc::channel();
-    let reader_handle = std::thread::spawn(move || {
-        assert_all_ui_reads_succeed(&reader_app);
-        let _ = done_tx.send(());
-    });
-    done_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("UI reads blocked behind held compaction");
-    let _ = compact_release_tx.send(());
-    reader_handle.join().unwrap();
+    read_while_held(
+        store.app_storage(),
+        compact_release_tx,
+        "UI reads blocked behind held compaction",
+    );
     assert!(
         compact_handle.join().unwrap().unwrap(),
         "idle RO companion must not block WAL truncation after compaction"
     );
+}
+
+fn import_chat(
+    app: &SqliteAppStorage,
+    slot: &DeviceSlotId,
+    id: &str,
+    source_epoch: u64,
+    body: &str,
+    created_at: u64,
+) -> StorageResult<()> {
+    let event = ImportedAppEvent {
+        message_id_hex: id.to_owned(),
+        source_epoch,
+        sender: "cc".repeat(32),
+        plaintext: body.to_owned(),
+        kind: MARMOT_APP_EVENT_KIND_CHAT,
+        tags: Vec::new(),
+        created_at,
+        retention: None,
+        moderation_grant: None,
+        file_keys: Vec::new(),
+    };
+    app.import_app_events(GROUP, slot, &[event], created_at)?;
+    Ok(())
+}
+
+fn imported_label(app: &SqliteAppStorage, id: &str) -> String {
+    app.timeline_message(GROUP, id)
+        .unwrap()
+        .unwrap()
+        .imported_from
+        .unwrap()
+        .device_label
 }
 
 #[test]
@@ -386,33 +423,8 @@ fn same_thread_ui_reads_inside_transaction_see_uncommitted_writes_and_rollback()
 
     app.set_device_labels(&[(slot, "Committed Phone".to_owned())])
         .unwrap();
-    app.import_app_events(
-        GROUP,
-        &slot,
-        &[ImportedAppEvent {
-            message_id_hex: committed_id.clone(),
-            source_epoch: 1,
-            sender: "cc".repeat(32),
-            plaintext: "committed tx message".to_owned(),
-            kind: MARMOT_APP_EVENT_KIND_CHAT,
-            tags: Vec::new(),
-            created_at: 150,
-            retention: None,
-            moderation_grant: None,
-            file_keys: Vec::new(),
-        }],
-        150,
-    )
-    .unwrap();
-    assert_eq!(
-        app.timeline_message(GROUP, &committed_id)
-            .unwrap()
-            .unwrap()
-            .imported_from
-            .unwrap()
-            .device_label,
-        "Committed Phone"
-    );
+    import_chat(&app, &slot, &committed_id, 1, "committed tx message", 150).unwrap();
+    assert_eq!(imported_label(&app, &committed_id), "Committed Phone");
     assert_eq!(
         app.latest_history_imports().unwrap()[0].source.device_label,
         "Committed Phone"
@@ -439,23 +451,7 @@ fn same_thread_ui_reads_inside_transaction_see_uncommitted_writes_and_rollback()
 
     let outcome: Result<(), StorageError> = store.with_transaction(|s| {
         app.set_device_labels(&[(slot, "Staging Phone".to_owned())])?;
-        app.import_app_events(
-            GROUP,
-            &slot,
-            &[ImportedAppEvent {
-                message_id_hex: imported_id.clone(),
-                source_epoch: 2,
-                sender: "cc".repeat(32),
-                plaintext: "uncommitted tx message".to_owned(),
-                kind: MARMOT_APP_EVENT_KIND_CHAT,
-                tags: Vec::new(),
-                created_at: 200,
-                retention: None,
-                moderation_grant: None,
-                file_keys: Vec::new(),
-            }],
-            200,
-        )?;
+        import_chat(&app, &slot, &imported_id, 2, "uncommitted tx message", 200)?;
         s.lock()?
             .execute(
                 "INSERT INTO user_blocks(public_key, is_private, created_at_ms) VALUES (?1, 0, 200)",
@@ -563,15 +559,7 @@ fn same_thread_ui_reads_inside_transaction_see_uncommitted_writes_and_rollback()
     // After rollback, RO reads see neither the rolled-back rows nor the
     // uncommitted device-label publish (`after_commit` discarded it).
     assert!(app.timeline_message(GROUP, &imported_id).unwrap().is_none());
-    assert_eq!(
-        app.timeline_message(GROUP, &committed_id)
-            .unwrap()
-            .unwrap()
-            .imported_from
-            .unwrap()
-            .device_label,
-        "Committed Phone"
-    );
+    assert_eq!(imported_label(&app, &committed_id), "Committed Phone");
     let imports = app.latest_history_imports().unwrap();
     assert_eq!(imports.len(), 1);
     assert_eq!(imports[0].source.device_label, "Committed Phone");
@@ -603,33 +591,8 @@ fn device_labels_sync_to_read_only_connection_when_idle_and_when_busy() {
 
     app.set_device_labels(&[(slot, "Phone 1".to_owned())])
         .unwrap();
-    app.import_app_events(
-        GROUP,
-        &slot,
-        &[ImportedAppEvent {
-            message_id_hex: imported_id.clone(),
-            source_epoch: 2,
-            sender: "cc".repeat(32),
-            plaintext: "imported".to_owned(),
-            kind: MARMOT_APP_EVENT_KIND_CHAT,
-            tags: Vec::new(),
-            created_at: 200,
-            retention: None,
-            moderation_grant: None,
-            file_keys: Vec::new(),
-        }],
-        200,
-    )
-    .unwrap();
-    assert_eq!(
-        app.timeline_message(GROUP, &imported_id)
-            .unwrap()
-            .unwrap()
-            .imported_from
-            .unwrap()
-            .device_label,
-        "Phone 1"
-    );
+    import_chat(&app, &slot, &imported_id, 2, "imported", 200).unwrap();
+    assert_eq!(imported_label(&app, &imported_id), "Phone 1");
     assert_eq!(
         app.latest_history_imports().unwrap()[0].source.device_label,
         "Phone 1"
@@ -638,17 +601,7 @@ fn device_labels_sync_to_read_only_connection_when_idle_and_when_busy() {
     // Hold the RO lock on a background thread while `set_device_labels` commits
     // a rename on RW: the writer must NOT block on the held RO lock, and the
     // next RO read after releasing must pick up the new label lazily.
-    let (held_tx, held_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel();
-    let holder_conn = store.connection.clone();
-    let holder = std::thread::spawn(move || {
-        let _guard = holder_conn.lock_read_only().unwrap();
-        let _ = held_tx.send(());
-        release_rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("holder must wait for explicit release");
-    });
-    held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (release_tx, holder) = hold_reader(&store);
 
     let writer_app = app.clone();
     let (wrote_tx, wrote_rx) = mpsc::channel();
@@ -666,15 +619,7 @@ fn device_labels_sync_to_read_only_connection_when_idle_and_when_busy() {
     let _ = release_tx.send(());
     holder.join().unwrap();
 
-    assert_eq!(
-        app.timeline_message(GROUP, &imported_id)
-            .unwrap()
-            .unwrap()
-            .imported_from
-            .unwrap()
-            .device_label,
-        "Laptop 2"
-    );
+    assert_eq!(imported_label(&app, &imported_id), "Laptop 2");
     assert_eq!(
         app.latest_history_imports().unwrap()[0].source.device_label,
         "Laptop 2"
@@ -808,17 +753,7 @@ fn close_and_closer_and_drop_fail_closed_for_ui_reads() {
     let store2 = SqliteAccountStorage::open_encrypted(&path2, &key()).unwrap();
     seed_rich_account(&store2);
     let closer2 = store2.closer();
-    let (held_tx, held_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel();
-    let conn2 = store2.connection.clone();
-    let reader = std::thread::spawn(move || {
-        let _ro = conn2.lock_read_only().unwrap();
-        let _ = held_tx.send(());
-        release_rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("holder must wait for explicit release");
-    });
-    held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (release_tx, reader) = hold_reader(&store2);
 
     closer2.begin_close();
     assert!(matches!(

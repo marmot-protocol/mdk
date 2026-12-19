@@ -138,16 +138,11 @@ struct JsonLength {
 
 impl Write for JsonLength {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.write_all(bytes)?;
-        Ok(bytes.len())
-    }
-
-    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.bytes = self
             .bytes
             .checked_add(bytes.len())
             .ok_or_else(|| io::Error::other("sensitive JSON length overflow"))?;
-        Ok(())
+        Ok(bytes.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -160,26 +155,8 @@ struct SensitiveJsonWriter {
     limit: usize,
 }
 
-impl SensitiveJsonWriter {
-    fn with_capacity(capacity: usize) -> Self {
-        Self {
-            bytes: SensitiveBytes::with_capacity(capacity),
-            limit: capacity,
-        }
-    }
-
-    fn into_bytes(self) -> SensitiveBytes {
-        self.bytes
-    }
-}
-
 impl Write for SensitiveJsonWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.write_all(bytes)?;
-        Ok(bytes.len())
-    }
-
-    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         let remaining = self.limit - self.bytes.0.len();
         if bytes.len() > remaining {
             return Err(io::Error::other(
@@ -187,7 +164,7 @@ impl Write for SensitiveJsonWriter {
             ));
         }
         self.bytes.0.extend_from_slice(bytes);
-        Ok(())
+        Ok(bytes.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -207,9 +184,12 @@ pub(crate) fn serialize_sensitive_json<T: Serialize + ?Sized>(
     // if a stateful Serialize implementation produces a larger document.
     let mut length = JsonLength::default();
     serde_json::to_writer(&mut length, value)?;
-    let mut writer = SensitiveJsonWriter::with_capacity(length.bytes);
+    let mut writer = SensitiveJsonWriter {
+        bytes: SensitiveBytes::with_capacity(length.bytes),
+        limit: length.bytes,
+    };
     serde_json::to_writer(&mut writer, value)?;
-    Ok(writer.into_bytes())
+    Ok(writer.bytes)
 }
 
 pub(crate) fn serialize_sensitive<T: Serialize + ?Sized>(
@@ -482,47 +462,26 @@ mod tests {
     /// encrypted file (NOTADB) is not proof of corruption.
     #[test]
     fn sqlite_errors_keep_their_failure_class() {
+        use StorageError::{Backend, Busy, Capacity, Corruption};
         use rusqlite::ffi;
         type Variant = fn(String) -> StorageError;
-        let rows: [(&str, rusqlite::Error, Variant); 8] = [
-            ("BUSY", sqlite_failure(ffi::SQLITE_BUSY), StorageError::Busy),
-            (
-                "LOCKED",
-                sqlite_failure(ffi::SQLITE_LOCKED),
-                StorageError::Busy,
-            ),
-            (
-                "BUSY_RECOVERY",
-                sqlite_failure(ffi::SQLITE_BUSY_RECOVERY),
-                StorageError::Busy,
-            ),
-            (
-                "LOCKED_SHAREDCACHE",
-                sqlite_failure(ffi::SQLITE_LOCKED_SHAREDCACHE),
-                StorageError::Busy,
-            ),
-            (
-                "CORRUPT",
-                sqlite_failure(ffi::SQLITE_CORRUPT),
-                StorageError::Corruption,
-            ),
-            (
-                "FULL",
-                sqlite_failure(ffi::SQLITE_FULL),
-                StorageError::Capacity,
-            ),
-            (
-                "NOTADB",
-                sqlite_failure(ffi::SQLITE_NOTADB),
-                StorageError::Backend,
-            ),
-            (
-                "no rows",
-                rusqlite::Error::QueryReturnedNoRows,
-                StorageError::Backend,
-            ),
+        let failures: [(&str, std::os::raw::c_int, Variant); 7] = [
+            ("BUSY", ffi::SQLITE_BUSY, Busy),
+            ("LOCKED", ffi::SQLITE_LOCKED, Busy),
+            ("BUSY_RECOVERY", ffi::SQLITE_BUSY_RECOVERY, Busy),
+            ("LOCKED_SHAREDCACHE", ffi::SQLITE_LOCKED_SHAREDCACHE, Busy),
+            ("CORRUPT", ffi::SQLITE_CORRUPT, Corruption),
+            ("FULL", ffi::SQLITE_FULL, Capacity),
+            ("NOTADB", ffi::SQLITE_NOTADB, Backend),
         ];
-        for (name, error, variant) in rows {
+        let rows = failures
+            .into_iter()
+            .map(|(name, code, variant)| (name, sqlite_failure(code), variant));
+        for (name, error, variant) in rows.chain([(
+            "no rows",
+            rusqlite::Error::QueryReturnedNoRows,
+            Backend as Variant,
+        )]) {
             let expected = variant(error.to_string());
             let busy = matches!(expected, StorageError::Busy(_));
             assert_eq!(is_busy_error(&error), busy, "{name}");

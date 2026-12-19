@@ -6,6 +6,12 @@ use crate::{SqliteAppStorage, SqliteResultExt};
 use cgka_traits::storage::StorageResult;
 
 impl SqliteAppStorage {
+    fn worker_scalar<T: rusqlite::types::FromSql>(&self, sql: &str) -> StorageResult<T> {
+        self.lock()?
+            .query_row_cached(sql, [], |row| row.get(0))
+            .storage()
+    }
+
     /// Whether stored device-pairing state still has work for pairing's
     /// timers: a device group being created or waiting for its Welcome, a
     /// join or a move not yet finished, or a link not yet decided or whose failed
@@ -14,19 +20,15 @@ impl SqliteAppStorage {
     /// pairing every 15 s. A failed link still listed in the roster is the
     /// app's to find, from the roster.
     pub fn device_pairing_state_exists(&self) -> StorageResult<bool> {
-        self.lock()?
-            .query_row_cached(
-                "SELECT EXISTS(SELECT 1 FROM device_groups
-                                WHERE trust IN ('creating', 'awaiting_welcome'))
-                     OR EXISTS(SELECT 1 FROM device_group_joins)
-                     OR EXISTS(SELECT 1 FROM device_group_moves WHERE phase != 3)
-                     OR EXISTS(SELECT 1 FROM device_links
-                                WHERE outcome = 'pending'
-                                   OR (outcome = 'failed' AND welcome_withdrawn = 0))",
-                [],
-                |row| row.get(0),
-            )
-            .storage()
+        self.worker_scalar(
+            "SELECT EXISTS(SELECT 1 FROM device_groups
+                            WHERE trust IN ('creating', 'awaiting_welcome'))
+                 OR EXISTS(SELECT 1 FROM device_group_joins)
+                 OR EXISTS(SELECT 1 FROM device_group_moves WHERE phase != 3)
+                 OR EXISTS(SELECT 1 FROM device_links
+                            WHERE outcome = 'pending'
+                               OR (outcome = 'failed' AND welcome_withdrawn = 0))",
+        )
     }
 
     /// Whether device-group work is stored that maintenance must retry with
@@ -37,35 +39,26 @@ impl SqliteAppStorage {
     /// not counted: one no relay took fails its pass, which retries, and the
     /// rest wait for the device group to settle or never apply (`not_me`).
     pub fn device_group_work_owed(&self) -> StorageResult<bool> {
-        self.lock()?
-            .query_row_cached(
-                "SELECT EXISTS(SELECT 1 FROM small_state_items WHERE unsent = 1)
-                     OR EXISTS(SELECT 1 FROM invitation_decisions WHERE unsent = 1)
-                     OR EXISTS(SELECT 1 FROM small_state_sync WHERE request_owed = 1)
-                     OR EXISTS(SELECT 1 FROM history_deliveries_owed
-                                WHERE sent_at IS NULL AND blossom_due_at IS NULL)
-                     OR EXISTS(SELECT 1 FROM sibling_welcomes_received
-                                WHERE held_group_id_hex IS NULL)
-                     OR EXISTS(SELECT 1 FROM private_key_package_requests
-                                WHERE requested_at IS NULL)",
-                [],
-                |row| row.get(0),
-            )
-            .storage()
+        self.worker_scalar(
+            "SELECT EXISTS(SELECT 1 FROM small_state_items WHERE unsent = 1)
+                 OR EXISTS(SELECT 1 FROM invitation_decisions WHERE unsent = 1)
+                 OR EXISTS(SELECT 1 FROM small_state_sync WHERE request_owed = 1)
+                 OR EXISTS(SELECT 1 FROM history_deliveries_owed
+                            WHERE sent_at IS NULL AND blossom_due_at IS NULL)
+                 OR EXISTS(SELECT 1 FROM sibling_welcomes_received
+                            WHERE held_group_id_hex IS NULL)
+                 OR EXISTS(SELECT 1 FROM private_key_package_requests
+                            WHERE requested_at IS NULL)",
+        )
     }
 
     /// The earliest second an unmet private KeyPackage need was last asked
     /// for, which paces when it may be asked for again (mdk#3265).
     pub fn private_key_package_earliest_request(&self) -> StorageResult<Option<u64>> {
-        let next: Option<i64> = self
-            .lock()?
-            .query_row_cached(
-                "SELECT MIN(requested_at) FROM private_key_package_requests
-                 WHERE requested_at IS NOT NULL",
-                [],
-                |row| row.get(0),
-            )
-            .storage()?;
+        let next: Option<i64> = self.worker_scalar(
+            "SELECT MIN(requested_at) FROM private_key_package_requests
+             WHERE requested_at IS NOT NULL",
+        )?;
         Ok(next.map(|at| u64::try_from(at).unwrap_or(0)))
     }
 
@@ -73,14 +66,12 @@ impl SqliteAppStorage {
     /// on fetch time, which only sampling counts, so the worker samples it
     /// every 15 s while either holds. Both use their partial indexes.
     pub fn push_gossip_timing_pending(&self) -> StorageResult<bool> {
-        self.lock()?
-            .query_row_cached(
-                "SELECT EXISTS(SELECT 1 FROM group_push_gossip_state WHERE joining_since_ms IS NOT NULL)
-                     OR EXISTS(SELECT 1 FROM group_push_gossip_state WHERE announce_owed_at_ms IS NOT NULL)",
-                [],
-                |row| row.get(0),
-            )
-            .storage()
+        self.worker_scalar(
+            "SELECT EXISTS(SELECT 1 FROM group_push_gossip_state
+                            WHERE joining_since_ms IS NOT NULL)
+                 OR EXISTS(SELECT 1 FROM group_push_gossip_state
+                            WHERE announce_owed_at_ms IS NOT NULL)",
+        )
     }
 
     /// The earliest second history dispatch has work: an owed history
