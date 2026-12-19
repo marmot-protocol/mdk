@@ -392,10 +392,7 @@
     "crates/marmot-session/tests/session/session_lifecycle.rs": {
       "sleep": 3
     },
-    "crates/marmot-uniffi/src/commands/chat_list.rs": {
-      "sleep": 1
-    },
-    "crates/marmot-uniffi/src/commands/directory.rs": {
+    "crates/marmot-uniffi/src/commands/mod.rs": {
       "sleep": 1
     },
     "crates/marmot-uniffi/src/tokio_runtime.rs": {
