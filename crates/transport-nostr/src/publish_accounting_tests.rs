@@ -8,16 +8,19 @@ use cgka_traits::transport::{TransportEnvelope, TransportSource};
 use cgka_traits::{
     GroupId, MemberId, MessageId, TransportAccountActivation, TransportAdapter,
     TransportAdapterError, TransportEndpoint, TransportEndpointFailure, TransportEndpointReceipt,
-    TransportEndpointRejectionCategory, TransportGroupSubscription, TransportPublishRequest,
-    TransportPublishTarget,
+    TransportEndpointRejectionCategory, TransportGroupSubscription, TransportPublishTarget,
 };
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use tokio::time::timeout;
 use transport_nostr_adapter::NostrPublishOutcome;
-use transport_nostr_peeler::{NOSTR_SOURCE, NostrTransportEvent};
+use transport_nostr_peeler::NOSTR_SOURCE;
 
 use super::test_support::*;
+use super::tests::{
+    frozen, group_activation, group_request, loopback_plane, sdk_account_adapter,
+    signed_group_event,
+};
 use super::*;
 
 /// `(attempts, successes, failures, cancellations)`.
@@ -55,7 +58,7 @@ fn failure(endpoint: &TransportEndpoint) -> TransportEndpointFailure {
 async fn signed_fanout_counts_once() {
     use nostr_sdk::local_relay::LocalRelay;
     use nostr_sdk::local_relay::LocalRelayBuilderNip42;
-    use nostr_sdk::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Tag};
+    use nostr_sdk::prelude::Keys;
 
     let public = LocalRelay::builder().build();
     let second_public = LocalRelay::builder().build();
@@ -73,39 +76,23 @@ async fn signed_fanout_counts_once() {
         TransportEndpoint(public.url().await.to_string()),
         TransportEndpoint(authenticated.url().await.to_string()),
     ];
-    let plane = MarmotRelayPlane::runtime_default_with_loopback(Duration::from_secs(30), true);
+    let plane = loopback_plane();
     let keys = Arc::new(Keys::generate());
     let account_id = MemberId::new(keys.public_key().to_bytes().to_vec());
     plane.set_transport_signer(&account_id, keys).await.unwrap();
-    let client = plane
-        .inner
-        .transport
-        .sdk_relay_client
-        .as_ref()
-        .unwrap()
-        .clone();
-    let adapter = plane.account_adapter(account_id.clone(), Arc::new(client));
-    let transport_group_id = vec![0xD4; 32];
-    let signed = EventBuilder::new(Kind::MlsGroupMessage, "accounted signed publication")
-        .tags([Tag::custom("h", [hex::encode(&transport_group_id)])])
-        .finalize(&Keys::generate())
-        .unwrap();
-    let message = NostrTransportEvent::from_nostr_event(&signed)
-        .unwrap()
-        .to_transport_message()
-        .unwrap();
+    let adapter = sdk_account_adapter(&plane, &account_id);
+    let message = frozen(&signed_group_event(
+        "accounted signed publication",
+        &[0xD4; 32],
+    ));
     let report = timeout(
         Duration::from_secs(10),
-        adapter.publish(TransportPublishRequest {
-            account_id: account_id.clone(),
-            message: message.clone(),
-            target: TransportPublishTarget::Group {
-                group_id: GroupId::new(vec![0xC3; 32]),
-                transport_group_id: transport_group_id.clone(),
-                endpoints: public_endpoints.clone(),
-            },
-            required_acks: 2,
-        }),
+        adapter.publish(group_request(
+            account_id.clone(),
+            message.clone(),
+            public_endpoints.clone(),
+            2,
+        )),
     )
     .await
     .unwrap()
@@ -125,16 +112,12 @@ async fn signed_fanout_counts_once() {
     // when quorum is unmet, without falling back to NIP-42 authentication.
     let err = timeout(
         Duration::from_secs(10),
-        adapter.publish(TransportPublishRequest {
+        adapter.publish(group_request(
             account_id,
             message,
-            target: TransportPublishTarget::Group {
-                group_id: GroupId::new(vec![0xC3; 32]),
-                transport_group_id,
-                endpoints: mixed_endpoints.clone(),
-            },
-            required_acks: 2,
-        }),
+            mixed_endpoints.clone(),
+            2,
+        )),
     )
     .await
     .unwrap()
@@ -229,32 +212,20 @@ async fn account_publish_classifies_against_met_required_acks() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn account_admission_and_unpolled_future_do_not_publish() {
     let fixture = AccountPublishFixture::activate().await;
+    let mut wrong = fixture.request(1);
+    wrong.account_id = MemberId::new(vec![0xB2; 32]);
     let wrong = fixture
         .adapter
-        .publish(TransportPublishRequest {
-            account_id: MemberId::new(vec![0xB2; 32]),
-            message: fixture.message.clone(),
-            target: TransportPublishTarget::Group {
-                group_id: GroupId::new(vec![0xC3; 32]),
-                transport_group_id: fixture.transport_group_id.clone(),
-                endpoints: vec![fixture.endpoint.clone()],
-            },
-            required_acks: 1,
-        })
+        .publish(wrong)
         .await
         .expect_err("wrong account");
     assert!(matches!(wrong, TransportAdapterError::AccountNotActive(_)));
 
-    let unsafe_request = TransportPublishRequest {
-        account_id: fixture.account_id.clone(),
-        message: fixture.message.clone(),
-        target: TransportPublishTarget::Group {
-            group_id: GroupId::new(vec![0xC3; 32]),
-            transport_group_id: fixture.transport_group_id.clone(),
-            endpoints: vec![TransportEndpoint("wss://10.1.1.1".into())],
-        },
-        required_acks: 1,
+    let mut unsafe_request = fixture.request(1);
+    let TransportPublishTarget::Group { endpoints, .. } = &mut unsafe_request.target else {
+        panic!("expected a group publish");
     };
+    endpoints[0] = TransportEndpoint("wss://10.1.1.1".into());
     let unsafe_endpoint = fixture
         .adapter
         .publish(unsafe_request)
@@ -266,22 +237,13 @@ async fn account_admission_and_unpolled_future_do_not_publish() {
         TransportAdapterError::PublishEndpoints(_)
     ));
 
-    let mut mismatched = fixture.message.clone();
-    mismatched.envelope = TransportEnvelope::GroupMessage {
+    let mut mismatched = fixture.request(1);
+    mismatched.message.envelope = TransportEnvelope::GroupMessage {
         transport_group_id: vec![0xEE; 32],
     };
     let mismatch = fixture
         .adapter
-        .publish(TransportPublishRequest {
-            account_id: fixture.account_id.clone(),
-            message: mismatched,
-            target: TransportPublishTarget::Group {
-                group_id: GroupId::new(vec![0xC3; 32]),
-                transport_group_id: fixture.transport_group_id.clone(),
-                endpoints: vec![fixture.endpoint.clone()],
-            },
-            required_acks: 1,
-        })
+        .publish(mismatched)
         .await
         .expect_err("envelope mismatch");
     assert!(matches!(
@@ -289,21 +251,12 @@ async fn account_admission_and_unpolled_future_do_not_publish() {
         TransportAdapterError::PublishTargetMismatch { .. }
     ));
 
-    let mut malformed = fixture.message.clone();
-    malformed.payload = b"not-json".to_vec();
-    malformed.source = TransportSource(NOSTR_SOURCE.into());
+    let mut malformed = fixture.request(1);
+    malformed.message.payload = b"not-json".to_vec();
+    malformed.message.source = TransportSource(NOSTR_SOURCE.into());
     let malformed = fixture
         .adapter
-        .publish(TransportPublishRequest {
-            account_id: fixture.account_id.clone(),
-            message: malformed,
-            target: TransportPublishTarget::Group {
-                group_id: GroupId::new(vec![0xC3; 32]),
-                transport_group_id: fixture.transport_group_id.clone(),
-                endpoints: vec![fixture.endpoint.clone()],
-            },
-            required_acks: 1,
-        })
+        .publish(malformed)
         .await
         .expect_err("malformed payload");
     assert!(matches!(malformed, TransportAdapterError::Publish(_)));
@@ -393,9 +346,7 @@ async fn cancellation_during_local_fanout_keeps_the_success() {
     let task = tokio::spawn(async move { adapter.publish(request).await });
     timeout(Duration::from_secs(2), async {
         loop {
-            let (attempts, successes, failures, cancellations) = counts(&fixture.plane).await;
-            if (attempts, successes, failures, cancellations) == (1, 1, 0, 0) && !task.is_finished()
-            {
+            if counts(&fixture.plane).await == (1, 1, 0, 0) && !task.is_finished() {
                 break;
             }
             tokio::task::yield_now().await;
@@ -447,16 +398,12 @@ async fn successful_fanout_delivers_once_per_route_and_keeps_the_message_id() {
         failed: vec![],
     }));
     let report = alice
-        .publish(TransportPublishRequest {
-            account_id: alice_id.clone(),
-            message: message.clone(),
-            target: TransportPublishTarget::Group {
-                group_id: group_id.clone(),
-                transport_group_id,
-                endpoints: vec![endpoint_a, endpoint_b],
-            },
-            required_acks: 1,
-        })
+        .publish(group_request(
+            alice_id.clone(),
+            message,
+            vec![endpoint_a, endpoint_b],
+            1,
+        ))
         .await
         .expect("overlapping publish");
     assert_eq!(report.message_id, canonical);
@@ -481,26 +428,30 @@ async fn successful_fanout_delivers_once_per_route_and_keeps_the_message_id() {
     }
 }
 
+async fn activate_bob(
+    fixture: &AccountPublishFixture,
+    bob_id: MemberId,
+) -> MarmotRelayPlaneAccountAdapter {
+    let bob = fixture
+        .plane
+        .account_adapter(bob_id.clone(), fixture.client.clone());
+    bob.activate_account(group_activation(
+        bob_id,
+        GroupId::new(vec![0xC3; 32]),
+        fixture.transport_group_id.clone(),
+        vec![fixture.endpoint.clone()],
+        None,
+    ))
+    .await
+    .expect("bob activation");
+    bob
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rejected_and_failed_publishes_do_not_invent_local_delivery() {
     let fixture = AccountPublishFixture::activate().await;
     let bob_id = MemberId::new(vec![0xB2; 32]);
-    let bob = fixture
-        .plane
-        .account_adapter(bob_id.clone(), fixture.client.clone());
-    bob.activate_account(TransportAccountActivation {
-        account_id: bob_id,
-        inbox_endpoints: vec![fixture.endpoint.clone()],
-        group_subscriptions: vec![TransportGroupSubscription {
-            group_id: GroupId::new(vec![0xC3; 32]),
-            transport_group_id: fixture.transport_group_id.clone(),
-            endpoints: vec![fixture.endpoint.clone()],
-            retained_since: None,
-        }],
-        since: None,
-    })
-    .await
-    .expect("bob activation");
+    let bob = activate_bob(&fixture, bob_id).await;
 
     let rejected = fixture
         .publish(
@@ -563,22 +514,7 @@ async fn rejected_and_failed_publishes_do_not_invent_local_delivery() {
 async fn account_and_direct_clones_share_one_counter() {
     let fixture = AccountPublishFixture::activate().await;
     let bob_id = MemberId::new(vec![0xB2; 32]);
-    let bob = fixture
-        .plane
-        .account_adapter(bob_id.clone(), fixture.client.clone());
-    bob.activate_account(TransportAccountActivation {
-        account_id: bob_id.clone(),
-        inbox_endpoints: vec![fixture.endpoint.clone()],
-        group_subscriptions: vec![TransportGroupSubscription {
-            group_id: GroupId::new(vec![0xC3; 32]),
-            transport_group_id: fixture.transport_group_id.clone(),
-            endpoints: vec![fixture.endpoint.clone()],
-            retained_since: None,
-        }],
-        since: None,
-    })
-    .await
-    .expect("bob activation");
+    let bob = activate_bob(&fixture, bob_id.clone()).await;
     fixture.client.set_script(PublishScript::Accept);
     let direct_a = fixture.plane.inner.transport.adapter.clone();
     let direct_b = direct_a.clone();
