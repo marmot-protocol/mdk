@@ -16,7 +16,9 @@ three external-signer entry points: `register_external_signer`, `login_external_
 and `begin_external_signer_onboarding`.
 
 The concrete `marmot_nip46_*` session adapter exposes NIP-46 login and registration
-without a general C signer callback interface. See the
+without a general C signer callback interface. C exposes `marmot_nip46_review_grants`,
+which records the grants presented for review. It does not expose UniFFI's read-only
+`Nip46SessionFfi::permissions` query. See the
 [session lifecycle](README.md#nip-46-accounts) for mixed accounts and restart.
 
 Prefer `marmot_client_new_with_configuration` when combining options, prepared chat and

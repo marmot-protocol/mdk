@@ -774,6 +774,72 @@ fn begin_onboarding_with_options_validates_flags_and_persists_opt_in_options() {
 }
 
 #[test]
+fn flat_moderation_clear_ignores_the_relay_array() {
+    use marmot_c::commands::{
+        marmot_configure_moderation_reporting, marmot_moderation_reporting_available,
+    };
+    let fixture = ClientFixture::new();
+    let recipient = CString::new(nostr::prelude::Keys::generate().public_key().to_hex()).unwrap();
+    let relay = fixture.relay_url.as_ptr();
+    let invalid = c"\xff".as_ptr();
+    let mut available = false;
+    unsafe {
+        assert_eq!(
+            marmot_configure_moderation_reporting(fixture.client, recipient.as_ptr(), &relay, 1),
+            MarmotStatus::Ok
+        );
+        assert_eq!(
+            marmot_moderation_reporting_available(fixture.client, &mut available),
+            MarmotStatus::Ok
+        );
+        assert!(available);
+        assert_eq!(
+            marmot_configure_moderation_reporting(fixture.client, std::ptr::null(), &invalid, 1),
+            MarmotStatus::Ok
+        );
+        assert_eq!(
+            marmot_moderation_reporting_available(fixture.client, &mut available),
+            MarmotStatus::Ok
+        );
+        assert!(!available);
+    }
+}
+
+#[test]
+fn flat_sticker_submission_checks_token_before_tag_strings() {
+    let fixture = ClientFixture::new();
+    let invalid = c"\xff".as_ptr();
+    let tags = marmot_c::types::common::MarmotStringArray {
+        values: &invalid,
+        values_len: 1,
+    };
+    for (token, status) in [
+        (std::ptr::null(), MarmotStatus::NullPointer),
+        (c"token".as_ptr(), MarmotStatus::InvalidUtf8),
+    ] {
+        let mut out = std::ptr::dangling_mut();
+        assert_eq!(
+            unsafe {
+                marmot_c::commands::marmot_submit_tagged_sticker(
+                    fixture.client,
+                    c"account".as_ptr(),
+                    c"group".as_ptr(),
+                    c"pack".as_ptr(),
+                    c"shortcode".as_ptr(),
+                    c"digest".as_ptr(),
+                    &tags,
+                    1,
+                    token,
+                    &mut out,
+                )
+            },
+            status
+        );
+        assert!(out.is_null());
+    }
+}
+
+#[test]
 fn send_custom_event_to_members_c_abi_enforces_preflight_audience_and_idempotency() {
     use marmot_c::commands::{
         marmot_local_send_status, marmot_send_custom_event_to_members_with_client_token,

@@ -50,9 +50,8 @@ Sources:
 [draft invalidation](../../../crates/marmot-app/src/drafts.rs),
 [revisioned draft storage](../../../crates/storage-sqlite/src/app/message_drafts/revisioned.rs),
 [UniFFI base fields](../../../crates/marmot-uniffi/src/conversions/chat_list.rs),
-[UniFFI selected fields](../../../crates/marmot-uniffi/src/conversions/presentation.rs),
-[C base fields](../../../crates/marmot-c/src/types/chat_list.rs), and
-[C selected fields](../../../crates/marmot-c/src/types/presentation.rs).
+[UniFFI selected fields](../../../crates/marmot-uniffi/src/conversions/presentation.rs), and
+[generated C record layouts](../../../crates/marmot-c-bindgen/README.md#existing-records).
 
 ## Next implementation scope
 
