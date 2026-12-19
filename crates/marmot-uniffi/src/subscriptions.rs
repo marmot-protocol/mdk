@@ -35,6 +35,12 @@ use crate::conversions::{
 };
 pub use relay_liveness::RelayLivenessSubscription;
 
+fn take_rows<T, U: From<T>>(rows: &mut Vec<T>) -> StdMutex<Option<Vec<U>>> {
+    StdMutex::new(Some(
+        std::mem::take(rows).into_iter().map(U::from).collect(),
+    ))
+}
+
 #[derive(uniffi::Object)]
 pub struct ChatsSubscription {
     snapshot: StdMutex<Option<Vec<AppGroupRecordFfi>>>,
@@ -43,12 +49,8 @@ pub struct ChatsSubscription {
 
 impl ChatsSubscription {
     pub(crate) fn new(mut inner: RuntimeChatsSubscription) -> Arc<Self> {
-        let snapshot: Vec<AppGroupRecordFfi> = std::mem::take(&mut inner.snapshot)
-            .into_iter()
-            .map(Into::into)
-            .collect();
         Arc::new(Self {
-            snapshot: StdMutex::new(Some(snapshot)),
+            snapshot: take_rows(&mut inner.snapshot),
             inner: Mutex::new(inner),
         })
     }
@@ -81,12 +83,8 @@ struct ChatListSubscriptionState {
 
 impl ChatListSubscription {
     pub(crate) fn new(mut inner: RuntimeChatListSubscription) -> Arc<Self> {
-        let snapshot: Vec<ChatListRowFfi> = std::mem::take(&mut inner.snapshot)
-            .into_iter()
-            .map(Into::into)
-            .collect();
         Arc::new(Self {
-            snapshot: StdMutex::new(Some(snapshot)),
+            snapshot: take_rows(&mut inner.snapshot),
             state: Mutex::new(ChatListSubscriptionState {
                 inner,
                 pending_rows: VecDeque::new(),
@@ -152,12 +150,8 @@ pub struct MessagesSubscription {
 
 impl MessagesSubscription {
     pub(crate) fn new(mut inner: RuntimeMessagesSubscription) -> Arc<Self> {
-        let snapshot: Vec<AppMessageRecordFfi> = std::mem::take(&mut inner.snapshot)
-            .into_iter()
-            .map(Into::into)
-            .collect();
         Arc::new(Self {
-            snapshot: StdMutex::new(Some(snapshot)),
+            snapshot: take_rows(&mut inner.snapshot),
             inner: Mutex::new(inner),
         })
     }
