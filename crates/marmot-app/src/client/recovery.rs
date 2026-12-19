@@ -111,26 +111,22 @@ impl AppClient {
         let routing = self.routing.snapshot();
         let mut goals = std::collections::BTreeMap::<u64, Vec<_>>::new();
         for source in observation.sources() {
-            let routes = source
-                .group_routes()
-                .copied()
-                .filter(|route| {
-                    routing
-                        .group_routes
-                        .iter()
-                        .any(|current| current.transport_group_id.as_slice() == route.as_slice())
-                })
-                .map(storage_sqlite::TransportReconciliationRoute::Group)
-                .collect::<Vec<_>>();
-            let routes = if source.group_routes().next().is_none() {
-                vec![storage_sqlite::TransportReconciliationRoute::Inbox]
+            let routes = goals.entry(source.since().max(floor)).or_default();
+            let mut groups = source.group_routes().peekable();
+            if groups.peek().is_none() {
+                routes.push(storage_sqlite::TransportReconciliationRoute::Inbox);
             } else {
-                routes
-            };
-            goals
-                .entry(source.since().max(floor))
-                .or_default()
-                .extend(routes);
+                routes.extend(
+                    groups
+                        .copied()
+                        .filter(|route| {
+                            routing.group_routes.iter().any(|current| {
+                                current.transport_group_id.as_slice() == route.as_slice()
+                            })
+                        })
+                        .map(storage_sqlite::TransportReconciliationRoute::Group),
+                );
+            }
         }
         drop(observation);
         #[cfg(test)]
@@ -474,31 +470,58 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
+    fn native_app() -> impl Future<
+        Output = (
+            tempfile::TempDir,
+            crate::MarmotApp,
+            Arc<crate::tests::ScriptedPushRelayClient>,
+        ),
+    > {
+        crate::client::boxed(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            crate::AccountHome::open(dir.path())
+                .create_account("alice")
+                .unwrap();
+            let relay = Arc::new(crate::tests::ScriptedPushRelayClient::default());
+            // These tests answer each REQ themselves, to see the owner before
+            // and after its EOSE.
+            relay.hold_replies(Some(crate::tests::every_reply));
+            let mut app = crate::MarmotApp::with_relay(dir.path(), "wss://relay.example")
+                .with_test_relay_client(relay.clone());
+            app.inner_mut().relay_plane =
+                crate::MarmotRelayPlane::new_with_directory_fetcher_for_test(
+                    Some(Duration::from_secs(120)),
+                    relay.clone(),
+                    relay.clone(),
+                    app.inner.config.allow_loopback_relay_endpoints,
+                );
+            relay.connect_relays(&["wss://relay.example"]).await;
+            (dir, app, relay)
+        })
+    }
+
     async fn native_fixture() -> (
         tempfile::TempDir,
         crate::MarmotApp,
         Arc<crate::tests::ScriptedPushRelayClient>,
         AppClient,
     ) {
-        let dir = tempfile::tempdir().unwrap();
-        crate::AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let relay = Arc::new(crate::tests::ScriptedPushRelayClient::default());
-        // These tests answer each REQ themselves, to see the owner before
-        // and after its EOSE.
-        relay.hold_replies(Some(crate::tests::every_reply));
-        let mut app = crate::MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(relay.clone());
-        app.inner_mut().relay_plane = crate::MarmotRelayPlane::new_with_directory_fetcher_for_test(
-            Some(Duration::from_secs(120)),
-            relay.clone(),
-            relay.clone(),
-            app.inner.config.allow_loopback_relay_endpoints,
-        );
-        relay.connect_relays(&["wss://relay.example"]).await;
+        let (dir, app, relay) = native_app().await;
         let client = crate::tests::client_on_app_relay_plane(&app, "alice").await;
         (dir, app, relay, client)
+    }
+
+    fn spans_for(
+        telemetry: &marmot_observability::PerformanceRecorder,
+        op: crate::RuntimePerformanceOperation,
+    ) -> (u64, u64) {
+        telemetry
+            .snapshot()
+            .runtime_operations
+            .into_iter()
+            .find(|snapshot| snapshot.operation == op)
+            .map(|snapshot| (snapshot.completed, snapshot.successes))
+            .unwrap()
     }
 
     /// #2793: an unadmitted, unfloored inbox scope an earlier owner left
@@ -509,21 +532,7 @@ mod tests {
     async fn runner_owned_inbox_debt_does_not_lower_a_new_groups_live_req() {
         use cgka_traits::transport::Timestamp;
         use transport_nostr_adapter::NostrSubscription;
-        let dir = tempfile::tempdir().unwrap();
-        crate::AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let relay = Arc::new(crate::tests::ScriptedPushRelayClient::default());
-        relay.hold_replies(Some(crate::tests::every_reply));
-        let mut app = crate::MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(relay.clone());
-        app.inner_mut().relay_plane = crate::MarmotRelayPlane::new_with_directory_fetcher_for_test(
-            Some(Duration::from_secs(120)),
-            relay.clone(),
-            relay.clone(),
-            app.inner.config.allow_loopback_relay_endpoints,
-        );
-        relay.connect_relays(&["wss://relay.example"]).await;
+        let (_dir, app, relay) = native_app().await;
         // Durable inbox loss predating the saved cursor: opening the account
         // imports it into inbox ledger debt without lowering a new group's live
         // REQ floor.
@@ -609,15 +618,7 @@ mod tests {
         let (_dir, _app, relay, mut client) = native_fixture().await;
         let telemetry = marmot_observability::PerformanceRecorder::default();
         client.runtime_telemetry = Some(telemetry.clone());
-        let spans = |op: Op| {
-            telemetry
-                .snapshot()
-                .runtime_operations
-                .into_iter()
-                .find(|snapshot| snapshot.operation == op)
-                .map(|snapshot| (snapshot.completed, snapshot.successes))
-                .unwrap()
-        };
+        let spans = |op| spans_for(&telemetry, op);
         client.prepare_transport().await.unwrap();
         assert!(
             spans(Op::ReplaySyncSourcesChanged).0 >= 1,
@@ -715,15 +716,7 @@ mod tests {
         let (_dir, _app, relay, mut client) = native_fixture().await;
         let telemetry = marmot_observability::PerformanceRecorder::default();
         client.runtime_telemetry = Some(telemetry.clone());
-        let changed = || {
-            telemetry
-                .snapshot()
-                .runtime_operations
-                .into_iter()
-                .find(|snapshot| snapshot.operation == Op::ReplaySyncSourcesChanged)
-                .unwrap()
-                .completed
-        };
+        let changed = || spans_for(&telemetry, Op::ReplaySyncSourcesChanged).0;
         client.prepare_transport().await.unwrap();
         relay.answer_held_replies().await;
         client.synchronize_native_replay().await.unwrap();

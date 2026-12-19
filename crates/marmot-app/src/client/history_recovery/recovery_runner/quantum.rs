@@ -545,6 +545,26 @@ pub(super) enum BatchExecution {
     },
 }
 
+impl BatchExecution {
+    fn fallback_without_answer(
+        batch_bytes: u64,
+        batch_requests: u32,
+        suppression: BatchSuppression,
+    ) -> Self {
+        Self::FallbackToPrimary {
+            batch_bytes,
+            primary_batch_bytes: 0,
+            route_bytes: Vec::new(),
+            batch_requests,
+            batch_answers: 0,
+            batch_events: 0,
+            rate_limited: false,
+            observed_cap: None,
+            suppression,
+        }
+    }
+}
+
 /// Run one multi-`#h` quiet-sweep REQ across `entries` (`len >= 2`, all group
 /// routes on the same relay) over `[query_since, query_until]`.
 ///
@@ -576,17 +596,7 @@ pub(super) async fn run_batch<H: RunnerHost>(
         meter: &meter,
     };
     if !metered.supports_group_batch_slice() {
-        return BatchExecution::FallbackToPrimary {
-            batch_bytes: 0,
-            primary_batch_bytes: 0,
-            route_bytes: Vec::new(),
-            batch_requests: 0,
-            batch_answers: 0,
-            batch_events: 0,
-            rate_limited: false,
-            observed_cap: None,
-            suppression: BatchSuppression::None,
-        };
+        return BatchExecution::fallback_without_answer(0, 0, BatchSuppression::None);
     }
 
     let caps = metered.caps();
@@ -598,17 +608,7 @@ pub(super) async fn run_batch<H: RunnerHost>(
     let mut nostr_group_ids = Vec::with_capacity(entries.len());
     for entry in entries {
         let SweepRoute::Group { nostr_group_id } = entry.plan.route else {
-            return BatchExecution::FallbackToPrimary {
-                batch_bytes: 0,
-                primary_batch_bytes: 0,
-                route_bytes: Vec::new(),
-                batch_requests: 0,
-                batch_answers: 0,
-                batch_events: 0,
-                rate_limited: false,
-                observed_cap: None,
-                suppression: BatchSuppression::None,
-            };
+            return BatchExecution::fallback_without_answer(0, 0, BatchSuppression::None);
         };
         nostr_group_ids.push(nostr_group_id);
     }
@@ -651,56 +651,30 @@ pub(super) async fn run_batch<H: RunnerHost>(
     meter
         .bytes
         .fetch_add(relay.take_fetched_bytes(), Ordering::Relaxed);
+    let batch_bytes = meter.bytes.into_inner();
+    let failed = |end, rate_limited| BatchExecution::RelayFailed {
+        end,
+        batch_bytes,
+        batch_requests: 1,
+        rate_limited,
+    };
     let (events, received, more) = match raw_reply {
         None => {
-            return BatchExecution::FallbackToPrimary {
-                batch_bytes: meter.bytes.into_inner(),
-                primary_batch_bytes: 0,
-                route_bytes: Vec::new(),
-                batch_requests: 0,
-                batch_answers: 0,
-                batch_events: 0,
-                rate_limited: false,
-                observed_cap: None,
-                suppression: BatchSuppression::None,
-            };
+            return BatchExecution::fallback_without_answer(batch_bytes, 0, BatchSuppression::None);
         }
         Some(SliceReply::Unreachable(kind)) => {
-            return BatchExecution::RelayFailed {
-                end: SweepEnd::Unreachable(kind),
-                batch_bytes: meter.bytes.into_inner(),
-                batch_requests: 1,
-                rate_limited: meter.rate_limited.into_inner(),
-            };
+            return failed(SweepEnd::Unreachable(kind), meter.rate_limited.into_inner());
         }
-        Some(SliceReply::Busy) => {
-            return BatchExecution::RelayFailed {
-                end: SweepEnd::LocalBusy,
-                batch_bytes: meter.bytes.into_inner(),
-                batch_requests: 1,
-                rate_limited: false,
-            };
-        }
+        Some(SliceReply::Busy) => return failed(SweepEnd::LocalBusy, false),
         Some(SliceReply::Closed(reason)) if is_rate_limit(&reason) => {
-            return BatchExecution::RelayFailed {
-                end: SweepEnd::RateLimited,
-                batch_bytes: meter.bytes.into_inner(),
-                batch_requests: 1,
-                rate_limited: true,
-            };
+            return failed(SweepEnd::RateLimited, true);
         }
         Some(SliceReply::Closed(_)) => {
-            return BatchExecution::FallbackToPrimary {
-                batch_bytes: meter.bytes.into_inner(),
-                primary_batch_bytes: 0,
-                route_bytes: Vec::new(),
-                batch_requests: 1,
-                batch_answers: 0,
-                batch_events: 0,
-                rate_limited: false,
-                observed_cap: None,
-                suppression: BatchSuppression::Relay,
-            };
+            return BatchExecution::fallback_without_answer(
+                batch_bytes,
+                1,
+                BatchSuppression::Relay,
+            );
         }
         Some(SliceReply::Answered {
             events,
@@ -713,20 +687,17 @@ pub(super) async fn run_batch<H: RunnerHost>(
         // Capped / truncated / saturated / unproven: NEVER certify any second.
         let learned_cap = (!more && caps.max_limit.is_none()).then_some(received_u32);
         let wanted: BTreeSet<[u8; 32]> = nostr_group_ids.iter().copied().collect();
-        let mut busy_groups: BTreeSet<[u8; 32]> = BTreeSet::new();
         let mut group_bytes: BTreeMap<[u8; 32], u64> = BTreeMap::new();
         for event in &events {
             let matching = matching_group_h_tags(event, &wanted);
             if !matching.is_empty() {
                 let bytes = event_bytes(std::slice::from_ref(event));
                 for group_id in matching {
-                    busy_groups.insert(group_id);
                     let entry = group_bytes.entry(group_id).or_default();
                     *entry = entry.saturating_add(bytes);
                 }
             }
         }
-        let batch_bytes = meter.bytes.into_inner();
         let raw_weights: Vec<u64> = nostr_group_ids
             .iter()
             .map(|id| group_bytes.get(id).copied().unwrap_or(0))
@@ -739,13 +710,13 @@ pub(super) async fn run_batch<H: RunnerHost>(
             .filter(|(_, bytes)| *bytes > 0)
             .map(|(entry, bytes)| (entry.plan.key.route.clone(), bytes))
             .collect();
-        let suppressed_units: Vec<UnitKey> = if busy_groups.is_empty() {
+        let suppressed_units: Vec<UnitKey> = if group_bytes.is_empty() {
             entries.iter().map(|entry| entry.plan.key.clone()).collect()
         } else {
             entries
                 .iter()
                 .zip(&nostr_group_ids)
-                .filter(|(_, group_id)| busy_groups.contains(*group_id))
+                .filter(|(_, group_id)| group_bytes.contains_key(*group_id))
                 .map(|(entry, _)| entry.plan.key.clone())
                 .collect()
         };
@@ -848,7 +819,6 @@ pub(super) async fn run_batch<H: RunnerHost>(
         });
     }
 
-    let batch_bytes = meter.bytes.into_inner();
     for (route, bytes) in routes
         .iter_mut()
         .zip(allocate_batch_bytes(batch_bytes, &raw_weights))

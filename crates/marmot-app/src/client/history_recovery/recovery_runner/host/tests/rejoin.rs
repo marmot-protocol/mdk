@@ -305,12 +305,7 @@ async fn a_rejoined_copy_owes_only_its_own_span_and_says_so_once() {
 async fn a_relay_added_after_a_rejoin_owes_only_the_new_copys_span() {
     use cgka_traits::{EpochId, TransportEndpoint};
     let (_dir, _relay, app, mut client) = super::direct_client().await;
-    let group = client
-        .create_group("later", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group = super::empty_group(&mut client, "later").await;
     let account = app.account_storage("alice").unwrap();
     let ledger = account.app_storage();
     let installed = client
@@ -445,12 +440,7 @@ async fn settled_recovery_copies_cache_avoids_steady_state_group_reads_and_inval
     };
 
     let (_dir, _relay, app, mut client) = super::direct_client().await;
-    let group = client
-        .create_group("cache-check", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group = super::empty_group(&mut client, "cache-check").await;
     let account = app.account_storage("alice").unwrap();
     let engine_storage = client.engine_storage.clone();
     let ledger = account.app_storage();
