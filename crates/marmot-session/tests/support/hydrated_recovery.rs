@@ -125,20 +125,12 @@ async fn hydrated_recovery_fixture(
             peers.push((build(name.as_bytes(), peer_storage.clone()), peer_storage));
         }
     }
-    let request = |name: &str, members| CreateGroupRequest {
-        name: name.into(),
-        description: String::new(),
-        members,
-        required_features: vec![],
-        app_components: vec![],
-        initial_admins: vec![],
-    };
-    let (a, _) = alice.create_group(request("A", vec![])).unwrap();
+    let (a, _) = alice.create_group(fanout_request("A", vec![])).unwrap();
     let mut members = vec![bob.fresh_key_package().unwrap()];
     for (peer, _) in &mut peers {
         members.push(peer.fresh_key_package().unwrap());
     }
-    let (b, created) = alice.create_group(request("B", members)).unwrap();
+    let (b, created) = alice.create_group(fanout_request("B", members)).unwrap();
     let SendResult::FoundingGroupCreated { welcomes } = created else {
         panic!("founding group")
     };
@@ -226,19 +218,14 @@ async fn hydrated_recovery_fixture(
         // It failed a minute ago, so its relay's backoff has passed.
         let adapter = RecordingAdapter::default();
         adapter.accept_only_endpoints(vec![]);
-        let mut runtime = AccountDeviceRuntime::new(
+        let mut runtime = fanout_runtime(
             current_session(&path, &key, b"hydrated-alice"),
             adapter,
             StaticTransportRouting::new(vec![]).with_inbox_route(
                 bob.self_id(),
                 vec![TransportEndpoint("wss://recovery-inbox.example".into())],
             ),
-            RecordingKeyPackages::default(),
-        )
-        .with_maintenance_sources(
             Arc::new(TestWallClock::new(unix_now() - 60)),
-            Arc::new(TestMonotonicClock::default()),
-            Arc::new(TestRandom::new(0)),
         );
         runtime
             .publish_welcome_messages_with_audit_context(
