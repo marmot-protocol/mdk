@@ -923,7 +923,74 @@ pub(crate) fn is_ignored_replay(outcome: &IngestOutcome) -> bool {
     )
 }
 
+fn refused_transition(from: &'static str, to: &'static str, reason: &'static str) -> EngineError {
+    EngineError::InvalidTransition(cgka_traits::engine_state::InvalidTransition {
+        from,
+        to,
+        reason,
+    })
+}
+
 impl<S: StorageProvider> Engine<S> {
+    fn require_stable_send(
+        &self,
+        group_id: &GroupId,
+        to: &'static str,
+        reason: &'static str,
+    ) -> Result<(), EngineError> {
+        if let Some(state) = self.epoch_manager.state(group_id)
+            && !state.is_stable()
+        {
+            return Err(refused_transition(state.name(), to, reason));
+        }
+        Ok(())
+    }
+
+    fn check_outbound_copy(
+        &mut self,
+        group_id: &GroupId,
+        group: Option<&cgka_traits::group::Group>,
+        intent: &SendIntent,
+    ) -> Result<(), EngineError> {
+        if group.is_some_and(|group| group.removed) {
+            return Err(refused_transition(
+                "Removed",
+                crate::audit_helpers::send_intent_kind_str(intent),
+                "local group copy is marked removed (self-evicted)",
+            ));
+        }
+        if self.sync_unrecoverable_halt_from_record(group_id, group) {
+            // mdk#1177: typed, not `InvalidTransition`. A halted group is a
+            // durable condition whose only exit is another member's repair
+            // Welcome, so the host has something to tell the user and act on —
+            // that is not an engine bug, which is what `InvalidTransition`
+            // denotes.
+            return Err(EngineError::GroupUnrecoverableRepairRequired {
+                group_id: group_id.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    fn pending_terminal_transition(
+        &self,
+        group_id: &GroupId,
+        intent: &SendIntent,
+    ) -> Result<Option<EngineError>, EngineError> {
+        let (from, reason) = if self.disbanding_in_progress(group_id)? {
+            ("Disbanding", "disband requested or awaiting convergence")
+        } else if self.reinitializing_in_progress(group_id)? {
+            ("Reinitializing", "reinit staged or awaiting convergence")
+        } else {
+            return Ok(None);
+        };
+        Ok(Some(refused_transition(
+            from,
+            crate::audit_helpers::send_intent_kind_str(intent),
+            reason,
+        )))
+    }
+
     pub(crate) fn strict_cutover_rejects_legacy_group_addition(
         &self,
         group_id: &GroupId,
@@ -934,12 +1001,10 @@ impl<S: StorageProvider> Engine<S> {
             && self.live_group_record(group_id)?.protocol_profile
                 == cgka_traits::group::ProtocolProfile::Legacy
         {
-            return Err(EngineError::InvalidTransition(
-                cgka_traits::engine_state::InvalidTransition {
-                    from: "LegacyProfile",
-                    to: "AddMember",
-                    reason: "strict cutover forbids adding members to legacy groups",
-                },
+            return Err(refused_transition(
+                "LegacyProfile",
+                "AddMember",
+                "strict cutover forbids adding members to legacy groups",
             ));
         }
         Ok(())
@@ -1012,7 +1077,7 @@ impl<S: StorageProvider> Engine<S> {
                 }
             }
             (TransportEnvelope::GroupMessage { transport_group_id }, None) => {
-                self.ingest_group_message(msg, transport_group_id.clone())?
+                self.ingest_group_message(msg, transport_group_id)?
             }
             (TransportEnvelope::GroupMessage { .. }, Some(_)) => {
                 return Err(EngineError::Peeler(PeelerError::Malformed(
@@ -1068,41 +1133,26 @@ impl<S: StorageProvider> Engine<S> {
         };
         let group_id = self.validate_send_acceptance(&probe)?;
         self.resume_unfinished_staging_cleanup(&group_id)?;
-        if let Some(state) = self.epoch_manager.state(&group_id)
-            && !state.is_stable()
-        {
-            return Err(EngineError::InvalidTransition(
-                cgka_traits::engine_state::InvalidTransition {
-                    from: state.name(),
-                    to: "EnableAccountIdentityProofV3",
-                    reason: "account identity proof v3 activation requires Stable",
-                },
-            ));
-        }
+        self.require_stable_send(
+            &group_id,
+            "EnableAccountIdentityProofV3",
+            "account identity proof v3 activation requires Stable",
+        )?;
         if self.outbound_queue_reason(&group_id, &probe)?.is_some() {
-            return Err(EngineError::InvalidTransition(
-                cgka_traits::engine_state::InvalidTransition {
-                    from: "Unsettled",
-                    to: "EnableAccountIdentityProofV3",
-                    reason: "account identity proof v3 activation requires settled convergence with no earlier queued outbound work",
-                },
+            return Err(refused_transition(
+                "Unsettled",
+                "EnableAccountIdentityProofV3",
+                "account identity proof v3 activation requires settled convergence with no earlier queued outbound work",
             ));
         }
         // Settling inbound convergence inputs above can leave the group terminal,
         // evicted, or non-Stable before `enable_account_identity_proof_v3` reads state.
         let group_id = self.validate_send_acceptance(&probe)?;
-        if let Some(state) = self.epoch_manager.state(&group_id)
-            && !state.is_stable()
-        {
-            return Err(EngineError::InvalidTransition(
-                cgka_traits::engine_state::InvalidTransition {
-                    from: state.name(),
-                    to: "EnableAccountIdentityProofV3",
-                    reason: "account identity proof v3 activation requires Stable after convergence settlement",
-                },
-            ));
-        }
-        Ok(())
+        self.require_stable_send(
+            &group_id,
+            "EnableAccountIdentityProofV3",
+            "account identity proof v3 activation requires Stable after convergence settlement",
+        )
     }
 
     pub(crate) fn do_send_with_ratchet_tree_mode_and_queue_policy(
@@ -1206,23 +1256,19 @@ impl<S: StorageProvider> Engine<S> {
                 queue_policy,
                 SendQueuePolicy::RejectIfUnsettledOrStateChanged { .. }
             ) {
-                return Err(EngineError::InvalidTransition(
-                    cgka_traits::engine_state::InvalidTransition {
-                        from: "Unsettled",
-                        to: "EnableAccountIdentityProofV3",
-                        reason: "account identity proof v3 activation requires settled convergence without queueing",
-                    },
+                return Err(refused_transition(
+                    "Unsettled",
+                    "EnableAccountIdentityProofV3",
+                    "account identity proof v3 activation requires settled convergence without queueing",
                 ));
             }
             if ratchet_tree_mode
                 == cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode::ExternalReference
             {
-                return Err(EngineError::InvalidTransition(
-                    cgka_traits::engine_state::InvalidTransition {
-                        from: "Unsettled",
-                        to: crate::audit_helpers::send_intent_kind_str(&intent),
-                        reason: "external ratchet tree commit requires Stable without queueing",
-                    },
+                return Err(refused_transition(
+                    "Unsettled",
+                    crate::audit_helpers::send_intent_kind_str(&intent),
+                    "external ratchet tree commit requires Stable without queueing",
                 ));
             }
             if matches!(&intent, SendIntent::RecoverMembers { .. }) {
@@ -1308,12 +1354,10 @@ impl<S: StorageProvider> Engine<S> {
                     && current.confirmation_tag() == &expected_confirmation_tag)
             })?;
             if !matches_snapshot {
-                return Err(EngineError::InvalidTransition(
-                    cgka_traits::engine_state::InvalidTransition {
-                        from: "Unsettled",
-                        to: "EnableAccountIdentityProofV3",
-                        reason: "group state changed before account identity proof v3 activation staged",
-                    },
+                return Err(refused_transition(
+                    "Unsettled",
+                    "EnableAccountIdentityProofV3",
+                    "group state changed before account identity proof v3 activation staged",
                 ));
             }
         }
@@ -1348,12 +1392,10 @@ impl<S: StorageProvider> Engine<S> {
             && !state.is_stable()
             && !state.is_resolving_local_publish()
         {
-            return Err(EngineError::InvalidTransition(
-                cgka_traits::engine_state::InvalidTransition {
-                    from: state.name(),
-                    to: "queue_app_message",
-                    reason: "queue_app_message requires Stable or an unresolved local publish",
-                },
+            return Err(refused_transition(
+                state.name(),
+                "queue_app_message",
+                "queue_app_message requires Stable or an unresolved local publish",
             ));
         }
         self.retain_outbound_intent(group_id, intent, OutboundQueueReason::ExplicitQueueRequest)
@@ -1371,7 +1413,7 @@ impl<S: StorageProvider> Engine<S> {
     }
 
     fn validate_send_acceptance(&mut self, intent: &SendIntent) -> Result<GroupId, EngineError> {
-        let group_id = send_intent_group_id(intent).clone();
+        let group_id = crate::audit_helpers::send_intent_group_id(intent);
         // A send targeting a seeded-but-unhydrated group promotes it first
         // (mdk#1161); a hydration failure quarantines it and falls through to
         // the gate below as UnknownGroup.
@@ -1446,12 +1488,10 @@ impl<S: StorageProvider> Engine<S> {
                 if matches!(intent, SendIntent::RecoverMembers { .. }) {
                     return Err(EngineError::GroupRecoverySourceMismatch { group_id });
                 }
-                return Err(EngineError::InvalidTransition(
-                    cgka_traits::engine_state::InvalidTransition {
-                        from: "LegacyProfile",
-                        to: "Invite",
-                        reason: "strict cutover forbids adding members to legacy groups",
-                    },
+                return Err(refused_transition(
+                    "LegacyProfile",
+                    "Invite",
+                    "strict cutover forbids adding members to legacy groups",
                 ));
             }
         }
@@ -1460,25 +1500,7 @@ impl<S: StorageProvider> Engine<S> {
         // again in `do_send_ready` so queued-intent drains for a copy removed
         // after queueing hit the same deterministic error. Disband reaches the
         // tombstone gate above first, so the message below stays accurate.
-        if group.as_ref().is_some_and(|group| group.removed) {
-            return Err(EngineError::InvalidTransition(
-                cgka_traits::engine_state::InvalidTransition {
-                    from: "Removed",
-                    to: crate::audit_helpers::send_intent_kind_str(intent),
-                    reason: "local group copy is marked removed (self-evicted)",
-                },
-            ));
-        }
-        // mdk#971: durable Unrecoverable halt — sync into memory and refuse
-        // outbound work until a verified repair path clears the marker.
-        if self.sync_unrecoverable_halt_from_record(&group_id, group.as_ref()) {
-            // mdk#1177: typed, not `InvalidTransition`. A halted group is a
-            // durable condition whose only exit is another member's repair
-            // Welcome, so the host has something to tell the user and act on —
-            // that is not an engine bug, which is what `InvalidTransition`
-            // denotes.
-            return Err(EngineError::GroupUnrecoverableRepairRequired { group_id });
-        }
+        self.check_outbound_copy(&group_id, group.as_ref(), intent)?;
         // Recovery replaces a leaf through an Add, but a device group admits
         // new leaves only through LinkDevice. Refuse permanently before any
         // settlement gate or transition to Preparing, as the source read does.
@@ -1491,29 +1513,11 @@ impl<S: StorageProvider> Engine<S> {
         {
             return Err(EngineError::GroupRecoverySourceMismatch { group_id });
         }
-        if self.disbanding_in_progress(&group_id)? {
+        if let Some(error) = self.pending_terminal_transition(&group_id, intent)? {
             if matches!(intent, SendIntent::RecoverMembers { .. }) {
                 return Err(EngineError::GroupRecoveryUnsettled { group_id });
             }
-            return Err(EngineError::InvalidTransition(
-                cgka_traits::engine_state::InvalidTransition {
-                    from: "Disbanding",
-                    to: crate::audit_helpers::send_intent_kind_str(intent),
-                    reason: "disband requested or awaiting convergence",
-                },
-            ));
-        }
-        if self.reinitializing_in_progress(&group_id)? {
-            if matches!(intent, SendIntent::RecoverMembers { .. }) {
-                return Err(EngineError::GroupRecoveryUnsettled { group_id });
-            }
-            return Err(EngineError::InvalidTransition(
-                cgka_traits::engine_state::InvalidTransition {
-                    from: "Reinitializing",
-                    to: crate::audit_helpers::send_intent_kind_str(intent),
-                    reason: "reinit staged or awaiting convergence",
-                },
-            ));
+            return Err(error);
         }
         if !matches!(
             intent,
@@ -1523,12 +1527,10 @@ impl<S: StorageProvider> Engine<S> {
             if matches!(intent, SendIntent::RecoverMembers { .. }) {
                 return Err(EngineError::GroupRecoveryUnsettled { group_id });
             }
-            return Err(EngineError::InvalidTransition(
-                cgka_traits::engine_state::InvalidTransition {
-                    from: "Leaving",
-                    to: crate::audit_helpers::send_intent_kind_str(intent),
-                    reason: "leave requested",
-                },
+            return Err(refused_transition(
+                "Leaving",
+                crate::audit_helpers::send_intent_kind_str(intent),
+                "leave requested",
             ));
         }
         if matches!(intent, SendIntent::RecoverMembers { .. })
@@ -1556,12 +1558,10 @@ impl<S: StorageProvider> Engine<S> {
                 crate::app_components::group_requires_device_roster,
             )?
         {
-            return Err(EngineError::InvalidTransition(
-                cgka_traits::engine_state::InvalidTransition {
-                    from: "DeviceGroup",
-                    to: crate::audit_helpers::send_intent_kind_str(intent),
-                    reason: "a device joins the device group only through LinkDevice",
-                },
+            return Err(refused_transition(
+                "DeviceGroup",
+                crate::audit_helpers::send_intent_kind_str(intent),
+                "a device joins the device group only through LinkDevice",
             ));
         }
         Ok(group_id)
@@ -1648,7 +1648,8 @@ impl<S: StorageProvider> Engine<S> {
                 continue;
             }
             if !reservation.is_available()
-                && !self.advance_before_queued_outbound_intents(group_id, now_ms)?
+                && self.advance_foreground_inputs(group_id, now_ms)?
+                    != AdvanceConvergenceStatus::Settled
             {
                 break;
             }
@@ -1811,12 +1812,10 @@ impl<S: StorageProvider> Engine<S> {
             self.discard_queued_outbound_intents_for_removed_group(group_id)?;
             return Ok(false);
         }
-        if let Some(state) = self.epoch_manager.state(group_id)
-            && !matches!(state, EpochState::Stable { .. })
-        {
-            return Ok(false);
-        }
-        Ok(true)
+        Ok(self
+            .epoch_manager
+            .state(group_id)
+            .is_none_or(EpochState::is_stable))
     }
 
     fn run_drain_maintenance(
@@ -1893,15 +1892,7 @@ impl<S: StorageProvider> Engine<S> {
         // rows whose durable fingerprint is unchanged, so an existing queue
         // still outranks historical-only maintenance without broadening that
         // exemption to newly arrived or changed-context rows.
-        let mut budget = ForegroundPeelBudget::new(
-            self.foreground_deferred_peel_budget_ms,
-            self.foreground_deferred_peel_rows,
-        );
-        match self.advance_convergence_inputs_with_execution(
-            group_id,
-            now_ms,
-            DeferredPeelExecution::Foreground(&mut budget),
-        )? {
+        match self.advance_foreground_inputs(group_id, now_ms)? {
             AdvanceConvergenceStatus::Settled => {}
             AdvanceConvergenceStatus::Pending => {
                 return Ok(Some(OutboundQueueReason::ConvergencePending));
@@ -1966,31 +1957,14 @@ impl<S: StorageProvider> Engine<S> {
         group_id: &GroupId,
     ) -> Result<bool, EngineError> {
         let now_ms = self.convergence_now_ms();
-        let mut budget = ForegroundPeelBudget::new(
-            self.foreground_deferred_peel_budget_ms,
-            self.foreground_deferred_peel_rows,
-        );
-        match self.advance_convergence_inputs_with_execution(
-            group_id,
-            now_ms,
-            DeferredPeelExecution::Foreground(&mut budget),
-        )? {
-            AdvanceConvergenceStatus::Settled => {
-                if self.has_pending_convergence_inputs(group_id)? {
-                    return Ok(false);
-                }
-            }
-            AdvanceConvergenceStatus::Pending
-            | AdvanceConvergenceStatus::ForegroundBudgetExhausted => {
-                return Ok(false);
-            }
-        }
-        if let Some(state) = self.epoch_manager.state(group_id)
-            && !matches!(state, EpochState::Stable { .. })
-        {
-            return Ok(false);
-        }
-        Ok(true)
+        Ok(
+            self.advance_foreground_inputs(group_id, now_ms)? == AdvanceConvergenceStatus::Settled
+                && !self.has_pending_convergence_inputs(group_id)?
+                && self
+                    .epoch_manager
+                    .state(group_id)
+                    .is_none_or(EpochState::is_stable),
+        )
     }
 
     /// Whether an intent queued for `group_id` still waits for the drain to
@@ -2044,23 +2018,20 @@ impl<S: StorageProvider> Engine<S> {
     /// their bounded foreground opportunity before regenerating queued output.
     /// Rows already tested under the unchanged fingerprint are skipped, so
     /// historical-only maintenance remains behind the queue.
-    fn advance_before_queued_outbound_intents(
+    fn advance_foreground_inputs(
         &mut self,
         group_id: &GroupId,
         now_ms: u64,
-    ) -> Result<bool, EngineError> {
+    ) -> Result<AdvanceConvergenceStatus, EngineError> {
         let mut budget = ForegroundPeelBudget::new(
             self.foreground_deferred_peel_budget_ms,
             self.foreground_deferred_peel_rows,
         );
-        Ok(matches!(
-            self.advance_convergence_inputs_with_execution(
-                group_id,
-                now_ms,
-                DeferredPeelExecution::Foreground(&mut budget),
-            )?,
-            AdvanceConvergenceStatus::Settled
-        ))
+        self.advance_convergence_inputs_with_execution(
+            group_id,
+            now_ms,
+            DeferredPeelExecution::Foreground(&mut budget),
+        )
     }
 
     /// Whether a durable queued intent was already regenerated, in this
@@ -2161,18 +2132,19 @@ impl<S: StorageProvider> Engine<S> {
     ) {
         let due_at_ms =
             now_ms.saturating_add(self.self_remove_auto_commit_jitter_ms(group_id, proposal_id));
-        let scheduled = ScheduledSelfRemoveAutoCommit {
-            group_id: group_id.clone(),
-            proposal_id: proposal_id.clone(),
-            source_epoch,
-            due_at_ms,
-        };
-        match self.scheduled_self_remove_auto_commits.get(proposal_id) {
-            Some(existing) if existing.due_at_ms <= due_at_ms => {}
-            _ => {
-                self.scheduled_self_remove_auto_commits
-                    .insert(proposal_id.clone(), scheduled);
-            }
+        if self
+            .scheduled_self_remove_auto_commits
+            .get(proposal_id)
+            .is_none_or(|existing| existing.due_at_ms > due_at_ms)
+        {
+            let scheduled = ScheduledSelfRemoveAutoCommit {
+                group_id: group_id.clone(),
+                proposal_id: proposal_id.clone(),
+                source_epoch,
+                due_at_ms,
+            };
+            self.scheduled_self_remove_auto_commits
+                .insert(proposal_id.clone(), scheduled);
         }
         self.schedule_pending_convergence_group(group_id);
     }
@@ -2362,10 +2334,10 @@ impl<S: StorageProvider> Engine<S> {
             // un-witnessed `RemoveMembers`). Run the deferred-peel sweep
             // before converging so selection sees those witnesses instead of
             // freezing on a blind prefix and permanently removing this device.
-            if self.has_unresolved_convergence_inputs(group_id)?
+            let converge_first = self.has_unresolved_convergence_inputs(group_id)?
                 && !peel_generation_active
-                && !self.has_unattempted_contested_deferred_peels(group_id)?
-            {
+                && !self.has_unattempted_contested_deferred_peels(group_id)?;
+            if converge_first {
                 let convergence_started = self.monotonic.elapsed();
                 let result = self
                     .converge_stored_openmls_messages_with_deadline(
@@ -2386,22 +2358,25 @@ impl<S: StorageProvider> Engine<S> {
                 {
                     return Ok(AdvanceConvergenceStatus::Pending);
                 }
+            }
+
+            execution.start_phase(self.monotonic.elapsed());
+            let peel = self.retry_deferred_peels_with_execution(group_id, &mut execution);
+            execution.finish_phase(self.monotonic.elapsed());
+            let peel = peel?;
+            if peel.status == DeferredPeelWorkStatus::BudgetExhausted {
+                self.schedule_pending_convergence_group(group_id);
+                return Ok(if record_outbound_phases {
+                    AdvanceConvergenceStatus::ForegroundBudgetExhausted
+                } else {
+                    AdvanceConvergenceStatus::Pending
+                });
+            }
+            if converge_first {
                 // A completed frozen batch grants one queued user intent before
                 // an inbound-only follow-up pass. Retry one deferred-peel sweep
                 // first so newly available canonical context is visible. Return
                 // to the drain only when that durable slot actually exists.
-                execution.start_phase(self.monotonic.elapsed());
-                let peel = self.retry_deferred_peels_with_execution(group_id, &mut execution);
-                execution.finish_phase(self.monotonic.elapsed());
-                let peel = peel?;
-                if peel.status == DeferredPeelWorkStatus::BudgetExhausted {
-                    self.schedule_pending_convergence_group(group_id);
-                    return Ok(if record_outbound_phases {
-                        AdvanceConvergenceStatus::ForegroundBudgetExhausted
-                    } else {
-                        AdvanceConvergenceStatus::Pending
-                    });
-                }
                 let fairness_slot_available =
                     self.storage
                         .convergence_pass(group_id)?
@@ -2412,30 +2387,11 @@ impl<S: StorageProvider> Engine<S> {
                 if fairness_slot_available && peel.status == DeferredPeelWorkStatus::Complete {
                     return Ok(AdvanceConvergenceStatus::Settled);
                 }
-                continue;
-            }
-
-            execution.start_phase(self.monotonic.elapsed());
-            let peel = self.retry_deferred_peels_with_execution(group_id, &mut execution);
-            execution.finish_phase(self.monotonic.elapsed());
-            let peel = peel?;
-            match peel.status {
-                DeferredPeelWorkStatus::BudgetExhausted => {
-                    self.schedule_pending_convergence_group(group_id);
-                    return Ok(if record_outbound_phases {
-                        AdvanceConvergenceStatus::ForegroundBudgetExhausted
-                    } else {
-                        AdvanceConvergenceStatus::Pending
-                    });
-                }
-                DeferredPeelWorkStatus::Pending => continue,
-                DeferredPeelWorkStatus::Complete => {
-                    if !self.has_unresolved_convergence_inputs(group_id)?
-                        && self.storage.deferred_peel_generation(group_id)?.is_none()
-                    {
-                        return self.drain_canonical_applications(group_id, &mut execution);
-                    }
-                }
+            } else if peel.status == DeferredPeelWorkStatus::Complete
+                && !self.has_unresolved_convergence_inputs(group_id)?
+                && self.storage.deferred_peel_generation(group_id)?.is_none()
+            {
+                return self.drain_canonical_applications(group_id, &mut execution);
             }
         }
 
@@ -2650,16 +2606,14 @@ impl<S: StorageProvider> Engine<S> {
         &mut self,
         group_id: &GroupId,
     ) -> Result<Option<u64>, EngineError> {
-        if self.quarantined_reason(group_id).is_some() || self.unhydrated_groups.contains(group_id)
+        if self.quarantined_reason(group_id).is_some()
+            || self.unhydrated_groups.contains(group_id)
+            || self
+                .epoch_manager
+                .state(group_id)
+                .is_some_and(|state| !state.is_stable())
+            || self.load_leave_request_state(group_id)?.is_some()
         {
-            return Ok(None);
-        }
-        if let Some(state) = self.epoch_manager.state(group_id)
-            && !matches!(state, EpochState::Stable { .. })
-        {
-            return Ok(None);
-        }
-        if self.load_leave_request_state(group_id)?.is_some() {
             return Ok(None);
         }
         let now_ms = self.convergence_now_ms();
@@ -2922,45 +2876,57 @@ impl<S: StorageProvider> Engine<S> {
             DeferredPeelExecution::Foreground(budget) => Some(budget.budget_ms),
             DeferredPeelExecution::Background { .. } => None,
         };
+        use crate::engine_metrics::DeferredPeelMetricOutcome as Outcome;
+        let note = |engine: &mut Self, attempted, backlog, outcome| {
+            engine.note_foreground_deferred_phase(
+                sweep_started,
+                foreground_budget_ms,
+                attempted,
+                backlog,
+                outcome,
+            );
+        };
+        let exhausted = |engine: &mut Self, backlog| {
+            note(engine, 0, backlog, Outcome::BudgetExhausted);
+            DeferredPeelWorkResult {
+                status: DeferredPeelWorkStatus::BudgetExhausted,
+                progressed: 0,
+            }
+        };
+        let status_for = |incomplete: bool| {
+            if !incomplete {
+                DeferredPeelWorkStatus::Complete
+            } else if foreground_budget_ms.is_some() {
+                DeferredPeelWorkStatus::BudgetExhausted
+            } else {
+                DeferredPeelWorkStatus::Pending
+            }
+        };
+        let note_finished = |engine: &mut Self, attempted, backlog, status| {
+            let outcome = if status == DeferredPeelWorkStatus::BudgetExhausted {
+                Outcome::BudgetExhausted
+            } else {
+                Outcome::Completed
+            };
+            note(engine, attempted, backlog, outcome);
+        };
         // Durably blocked: quarantined or halted Unrecoverable. This is the
         // same question `ensure_peel_deferred_usage_initialized` asks when it
         // decides whose rows the account budget is bounding. A failed rewind
         // restore quarantines first, so the check sees it (mdk#3272).
         self.quarantine_failed_rewinds();
-        if self.deferred_peel_sweep_is_blocked(group_id) {
-            self.note_foreground_deferred_phase(
-                sweep_started,
-                foreground_budget_ms,
-                0,
-                0,
-                crate::engine_metrics::DeferredPeelMetricOutcome::Completed,
-            );
-            return Ok(DeferredPeelWorkResult::complete());
-        }
         // A seeded-but-unhydrated group holds a provisional Stable entry, so
         // the gate below would fall through and re-ingest retained rows
         // against unvalidated state (mdk#1161). Skip; the sweep after
         // `ensure_hydrated` promotes the group picks the rows up.
-        if self.unhydrated_groups.contains(group_id) {
-            self.note_foreground_deferred_phase(
-                sweep_started,
-                foreground_budget_ms,
-                0,
-                0,
-                crate::engine_metrics::DeferredPeelMetricOutcome::Completed,
-            );
-            return Ok(DeferredPeelWorkResult::complete());
-        }
-        if let Some(state) = self.epoch_manager.state(group_id)
-            && !matches!(state, EpochState::Stable { .. })
+        if self.deferred_peel_sweep_is_blocked(group_id)
+            || self.unhydrated_groups.contains(group_id)
+            || self
+                .epoch_manager
+                .state(group_id)
+                .is_some_and(|state| !matches!(state, EpochState::Stable { .. }))
         {
-            self.note_foreground_deferred_phase(
-                sweep_started,
-                foreground_budget_ms,
-                0,
-                0,
-                crate::engine_metrics::DeferredPeelMetricOutcome::Completed,
-            );
+            note(self, 0, 0, Outcome::Completed);
             return Ok(DeferredPeelWorkResult::complete());
         }
 
@@ -2978,17 +2944,7 @@ impl<S: StorageProvider> Engine<S> {
             "deferred-peel preparation"
         );
         if execution.exhausted(self.monotonic.elapsed()) && !finish_one_background_row {
-            self.note_foreground_deferred_phase(
-                sweep_started,
-                foreground_budget_ms,
-                0,
-                deferred.len(),
-                crate::engine_metrics::DeferredPeelMetricOutcome::BudgetExhausted,
-            );
-            return Ok(DeferredPeelWorkResult {
-                status: DeferredPeelWorkStatus::BudgetExhausted,
-                progressed: 0,
-            });
+            return Ok(exhausted(self, deferred.len()));
         }
         let row_limit = execution.row_limit();
         // Charge normalization only to the wall-clock worker's allowance.
@@ -3028,13 +2984,7 @@ impl<S: StorageProvider> Engine<S> {
             // so migrate them in the same bounded slices as peel attempts.
             // The pending edge keeps the scheduler advancing the backlog.
             self.schedule_pending_convergence_group(group_id);
-            self.note_foreground_deferred_phase(
-                sweep_started,
-                foreground_budget_ms,
-                0,
-                deferred.len(),
-                crate::engine_metrics::DeferredPeelMetricOutcome::NormalizationPending,
-            );
+            note(self, 0, deferred.len(), Outcome::NormalizationPending);
             return Ok(DeferredPeelWorkResult {
                 status: DeferredPeelWorkStatus::Pending,
                 progressed: 0,
@@ -3042,17 +2992,7 @@ impl<S: StorageProvider> Engine<S> {
         }
 
         if execution.exhausted(self.monotonic.elapsed()) && !finish_one_background_row {
-            self.note_foreground_deferred_phase(
-                sweep_started,
-                foreground_budget_ms,
-                0,
-                deferred.len(),
-                crate::engine_metrics::DeferredPeelMetricOutcome::BudgetExhausted,
-            );
-            return Ok(DeferredPeelWorkResult {
-                status: DeferredPeelWorkStatus::BudgetExhausted,
-                progressed: 0,
-            });
+            return Ok(exhausted(self, deferred.len()));
         }
         let row_limit = execution.row_limit();
 
@@ -3063,39 +3003,32 @@ impl<S: StorageProvider> Engine<S> {
         // arrived, let the main sweep loop give them one bounded peel attempt
         // first so an unlocking commit landing at the deadline is never
         // silently discarded.
-        let due_any = deferred.iter().any(|record| {
-            record.deferred_peel.as_ref().is_some_and(|lifecycle| {
-                lifecycle.clock_instance_id == self.convergence_clock_instance_id
-                    && now.monotonic_ms >= lifecycle.residence_deadline_monotonic_ms
-            })
-        });
-        let cached_context = if due_any {
-            Some(self.deferred_peel_context(group_id)?)
-        } else {
-            None
+        let clock_id = self.convergence_clock_instance_id;
+        let expired = |lifecycle: &cgka_traits::message::DeferredPeelLifecycle| {
+            lifecycle.clock_instance_id == clock_id
+                && now.monotonic_ms >= lifecycle.residence_deadline_monotonic_ms
         };
-        let due = if let Some(context) = cached_context.as_ref() {
-            deferred
-                .iter()
-                .filter(|record| {
-                    record.deferred_peel.as_ref().is_some_and(|lifecycle| {
-                        let expired = lifecycle.clock_instance_id
-                            == self.convergence_clock_instance_id
-                            && now.monotonic_ms >= lifecycle.residence_deadline_monotonic_ms;
-                        let already_tried_current_context =
-                            lifecycle.last_context_fingerprint == Some(context.full);
-                        expired && already_tried_current_context
-                    })
+        let due_any = deferred
+            .iter()
+            .any(|row| row.deferred_peel.as_ref().is_some_and(expired));
+        let cached_context = due_any
+            .then(|| self.deferred_peel_context(group_id))
+            .transpose()?;
+        let mut due = deferred
+            .iter()
+            .filter(|row| {
+                row.deferred_peel.as_ref().is_some_and(|lifecycle| {
+                    expired(lifecycle)
+                        && cached_context.as_ref().is_some_and(|context| {
+                            lifecycle.last_context_fingerprint == Some(context.full)
+                        })
                 })
-                .take(row_limit)
-                .cloned()
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
-        if !due.is_empty() {
-            let mut released = 0usize;
-            for metadata in &due {
+            })
+            .take(row_limit)
+            .peekable();
+        if due.peek().is_some() {
+            let mut released = 0;
+            for metadata in due {
                 if execution.exhausted(self.monotonic.elapsed()) && !finish_one_background_row {
                     break;
                 }
@@ -3109,29 +3042,13 @@ impl<S: StorageProvider> Engine<S> {
                 )?;
                 released += 1;
             }
-            if deferred.len() > released {
+
+            let incomplete = deferred.len() > released;
+            if incomplete {
                 self.schedule_pending_convergence_group(group_id);
             }
-            let status = if deferred.len() > released {
-                if matches!(execution, DeferredPeelExecution::Foreground(_)) {
-                    DeferredPeelWorkStatus::BudgetExhausted
-                } else {
-                    DeferredPeelWorkStatus::Pending
-                }
-            } else {
-                DeferredPeelWorkStatus::Complete
-            };
-            self.note_foreground_deferred_phase(
-                sweep_started,
-                foreground_budget_ms,
-                released,
-                deferred.len(),
-                if status == DeferredPeelWorkStatus::BudgetExhausted {
-                    crate::engine_metrics::DeferredPeelMetricOutcome::BudgetExhausted
-                } else {
-                    crate::engine_metrics::DeferredPeelMetricOutcome::Completed
-                },
-            );
+            let status = status_for(incomplete);
+            note_finished(self, released, deferred.len(), status);
             return Ok(DeferredPeelWorkResult {
                 status,
                 progressed: released,
@@ -3160,13 +3077,7 @@ impl<S: StorageProvider> Engine<S> {
                     EngineError::Backend(format!("converge completed peel generation: {error}"))
                 })?;
             }
-            self.note_foreground_deferred_phase(
-                sweep_started,
-                foreground_budget_ms,
-                0,
-                0,
-                crate::engine_metrics::DeferredPeelMetricOutcome::Completed,
-            );
+            note(self, 0, 0, Outcome::Completed);
             return Ok(DeferredPeelWorkResult::complete());
         }
 
@@ -3183,16 +3094,15 @@ impl<S: StorageProvider> Engine<S> {
             budget_exhausted = execution.exhausted(self.monotonic.elapsed()),
             "deferred-peel preparation"
         );
-        let unattempted = deferred
+        let mut unattempted = deferred
             .iter()
             .filter(|record| {
                 record.deferred_peel.as_ref().is_none_or(|lifecycle| {
                     lifecycle.last_context_fingerprint != Some(context.full)
                 })
             })
-            .cloned()
-            .collect::<Vec<_>>();
-        if unattempted.is_empty() {
+            .peekable();
+        if unattempted.peek().is_none() {
             self.clear_peel_candidates(group_id);
             if self.storage.deferred_peel_generation(group_id)?.is_some() {
                 self.storage.delete_deferred_peel_generation(group_id)?;
@@ -3208,13 +3118,7 @@ impl<S: StorageProvider> Engine<S> {
                 method = "retry_deferred_peels",
                 "skipping deferred-peel sweep: peel context unchanged"
             );
-            self.note_foreground_deferred_phase(
-                sweep_started,
-                foreground_budget_ms,
-                0,
-                total,
-                crate::engine_metrics::DeferredPeelMetricOutcome::Unchanged,
-            );
+            note(self, 0, total, Outcome::Unchanged);
             return Ok(DeferredPeelWorkResult::complete());
         }
 
@@ -3225,17 +3129,7 @@ impl<S: StorageProvider> Engine<S> {
             .sweep_count += 1;
 
         if execution.exhausted(self.monotonic.elapsed()) && !finish_one_background_row {
-            self.note_foreground_deferred_phase(
-                sweep_started,
-                foreground_budget_ms,
-                0,
-                total,
-                crate::engine_metrics::DeferredPeelMetricOutcome::BudgetExhausted,
-            );
-            return Ok(DeferredPeelWorkResult {
-                status: DeferredPeelWorkStatus::BudgetExhausted,
-                progressed: 0,
-            });
+            return Ok(exhausted(self, total));
         }
 
         // Candidate branch states are part of this group's peel context, not a
@@ -3308,17 +3202,7 @@ impl<S: StorageProvider> Engine<S> {
                 Ok(Some(peel)) => peel,
                 Ok(None) => {
                     self.schedule_pending_convergence_group(group_id);
-                    self.note_foreground_deferred_phase(
-                        sweep_started,
-                        foreground_budget_ms,
-                        0,
-                        total,
-                        crate::engine_metrics::DeferredPeelMetricOutcome::BudgetExhausted,
-                    );
-                    return Ok(DeferredPeelWorkResult {
-                        status: DeferredPeelWorkStatus::BudgetExhausted,
-                        progressed: 0,
-                    });
+                    return Ok(exhausted(self, total));
                 }
                 Err(failure) => {
                     self.engine_metrics
@@ -3327,13 +3211,7 @@ impl<S: StorageProvider> Engine<S> {
                             std::iter::empty(),
                             failure.replay_probe_count,
                         );
-                    self.note_foreground_deferred_phase(
-                        sweep_started,
-                        foreground_budget_ms,
-                        0,
-                        total,
-                        crate::engine_metrics::DeferredPeelMetricOutcome::Error,
-                    );
+                    note(self, 0, total, Outcome::Error);
                     return Err(failure.error);
                 }
             };
@@ -3396,7 +3274,7 @@ impl<S: StorageProvider> Engine<S> {
         let mut attempted = 0usize;
         let mut timed_out = false;
         let mut contexts_invalidated = false;
-        for metadata in unattempted.into_iter().take(row_limit) {
+        for metadata in unattempted.take(row_limit) {
             if execution.exhausted(self.monotonic.elapsed()) && !finish_one_background_row {
                 timed_out = true;
                 break;
@@ -3420,22 +3298,14 @@ impl<S: StorageProvider> Engine<S> {
                 .deferred_peel
                 .as_ref()
                 .expect("deferred lifecycle normalized before sweep");
-            let residence_expired = lifecycle.clock_instance_id
-                == self.convergence_clock_instance_id
-                && now.monotonic_ms >= lifecycle.residence_deadline_monotonic_ms;
+            let residence_expired = expired(lifecycle);
             let over_retry_budget = lifecycle.live_context_attempts >= retry_budget;
             execution.consume_row();
             attempted += 1;
             let result = match self.reingest_deferred_peel_row(group_id, &record, sweep) {
                 Ok(result) => result,
                 Err(error) => {
-                    self.note_foreground_deferred_phase(
-                        sweep_started,
-                        foreground_budget_ms,
-                        attempted,
-                        total,
-                        crate::engine_metrics::DeferredPeelMetricOutcome::Error,
-                    );
+                    note(self, attempted, total, Outcome::Error);
                     return Err(error);
                 }
             };
@@ -3533,27 +3403,9 @@ impl<S: StorageProvider> Engine<S> {
         if incomplete {
             self.schedule_pending_convergence_group(group_id);
         }
-        let status = if incomplete {
-            if matches!(execution, DeferredPeelExecution::Foreground(_)) {
-                DeferredPeelWorkStatus::BudgetExhausted
-            } else {
-                DeferredPeelWorkStatus::Pending
-            }
-        } else {
-            DeferredPeelWorkStatus::Complete
-        };
+        let status = status_for(incomplete);
         let duration_ms = self.elapsed_ms_since(sweep_started);
-        self.note_foreground_deferred_phase(
-            sweep_started,
-            foreground_budget_ms,
-            attempted,
-            total,
-            if status == DeferredPeelWorkStatus::BudgetExhausted {
-                crate::engine_metrics::DeferredPeelMetricOutcome::BudgetExhausted
-            } else {
-                crate::engine_metrics::DeferredPeelMetricOutcome::Completed
-            },
-        );
+        note_finished(self, attempted, total, status);
         let queue_depth = self
             .deferred_peel
             .get(group_id)
@@ -3684,13 +3536,10 @@ impl<S: StorageProvider> Engine<S> {
         self.quarantine_failed_rewinds();
         if self.deferred_peel_sweep_is_blocked(group_id)
             || self.unhydrated_groups.contains(group_id)
-        {
-            return Ok(false);
-        }
-        if self
-            .epoch_manager
-            .state(group_id)
-            .is_some_and(|state| !matches!(state, EpochState::Stable { .. }))
+            || self
+                .epoch_manager
+                .state(group_id)
+                .is_some_and(|state| !state.is_stable())
         {
             return Ok(false);
         }
@@ -3741,44 +3590,6 @@ impl<S: StorageProvider> Engine<S> {
 
     /// Classify this group's convergence graph as contested or not, and
     /// materialize the candidate branches it offers.
-    fn candidate_branch_peel(
-        &self,
-        group_id: &GroupId,
-    ) -> Result<
-        crate::openmls_projection::CandidateBranchPeel,
-        DeferredPeelCandidateEnumerationFailure,
-    > {
-        let group = self.live_group_record(group_id).map_err(|error| {
-            DeferredPeelCandidateEnumerationFailure {
-                error,
-                replay_probe_count: 0,
-            }
-        })?;
-        let policy = self
-            .convergence_policy_for_group_ungated(group_id)
-            .map_err(|error| DeferredPeelCandidateEnumerationFailure {
-                error: EngineError::Backend(format!("load convergence policy: {error}")),
-                replay_probe_count: 0,
-            })?;
-        let max_rewind_commits = policy.convergence.max_rewind_commits;
-        crate::openmls_projection::candidate_branch_peel(
-            self.storage.as_ref(),
-            &self.rewinds,
-            group_id,
-            group.epoch.0.saturating_sub(max_rewind_commits),
-            max_rewind_commits,
-            crate::openmls_projection::ReplayProfilePolicy {
-                reject_legacy_group_additions: self.new_protocol_profile
-                    == cgka_traits::group::ProtocolProfile::Current,
-            },
-            MAX_CANDIDATE_BRANCH_PEEL_CONTEXTS,
-        )
-        .map_err(|failure| DeferredPeelCandidateEnumerationFailure {
-            error: EngineError::Backend(format!("candidate branch peel: {}", failure.error)),
-            replay_probe_count: failure.replay_probe_count,
-        })
-    }
-
     fn candidate_branch_peel_with_deadline(
         &mut self,
         group_id: &GroupId,
@@ -3787,10 +3598,9 @@ impl<S: StorageProvider> Engine<S> {
         Option<crate::openmls_projection::CandidateBranchPeel>,
         DeferredPeelCandidateEnumerationFailure,
     > {
-        let Some(deadline) = deadline else {
+        if deadline.is_none() {
             self.peel_replays.remove(group_id);
-            return self.candidate_branch_peel(group_id).map(Some);
-        };
+        }
         let group = self.live_group_record(group_id).map_err(|error| {
             DeferredPeelCandidateEnumerationFailure {
                 error,
@@ -3804,33 +3614,50 @@ impl<S: StorageProvider> Engine<S> {
                 replay_probe_count: 0,
             })?;
         let max_rewind = policy.convergence.max_rewind_commits;
-        let mut continuation = self.peel_replays.remove(group_id);
-        let result = crate::openmls_projection::candidate_peel_slice(
-            self.storage.as_ref(),
-            &self.rewinds,
-            group_id,
-            group.epoch.0.saturating_sub(max_rewind),
-            max_rewind,
-            crate::openmls_projection::ReplayProfilePolicy {
-                reject_legacy_group_additions: self.new_protocol_profile
-                    == cgka_traits::group::ProtocolProfile::Current,
-            },
-            MAX_CANDIDATE_BRANCH_PEEL_CONTEXTS,
-            &mut continuation,
-            &mut crate::openmls_projection::ReplaySlice::new(
-                self.monotonic.as_ref(),
-                deadline,
-                self.replay_slice_probe_limit,
-            ),
-        )
-        .map_err(|failure| DeferredPeelCandidateEnumerationFailure {
+        let anchor = group.epoch.0.saturating_sub(max_rewind);
+        let profile = crate::openmls_projection::ReplayProfilePolicy {
+            reject_legacy_group_additions: self.new_protocol_profile
+                == cgka_traits::group::ProtocolProfile::Current,
+        };
+        let result = if let Some(deadline) = deadline {
+            let mut continuation = self.peel_replays.remove(group_id);
+            let result = crate::openmls_projection::candidate_peel_slice(
+                self.storage.as_ref(),
+                &self.rewinds,
+                group_id,
+                anchor,
+                max_rewind,
+                profile,
+                MAX_CANDIDATE_BRANCH_PEEL_CONTEXTS,
+                &mut continuation,
+                &mut crate::openmls_projection::ReplaySlice::new(
+                    self.monotonic.as_ref(),
+                    deadline,
+                    self.replay_slice_probe_limit,
+                ),
+            );
+            if result.is_ok()
+                && let Some(continuation) = continuation
+            {
+                self.peel_replays.insert(group_id.clone(), continuation);
+            }
+            result
+        } else {
+            crate::openmls_projection::candidate_branch_peel(
+                self.storage.as_ref(),
+                &self.rewinds,
+                group_id,
+                anchor,
+                max_rewind,
+                profile,
+                MAX_CANDIDATE_BRANCH_PEEL_CONTEXTS,
+            )
+            .map(Some)
+        };
+        result.map_err(|failure| DeferredPeelCandidateEnumerationFailure {
             error: EngineError::Backend(format!("candidate branch peel: {}", failure.error)),
             replay_probe_count: failure.replay_probe_count,
-        })?;
-        if let Some(continuation) = continuation {
-            self.peel_replays.insert(group_id.clone(), continuation);
-        }
-        Ok(result)
+        })
     }
 
     /// Re-ingest one retained raw-transport row and settle its retry lifecycle
@@ -3850,10 +3677,10 @@ impl<S: StorageProvider> Engine<S> {
 
         let stored_payload = StoredMessagePayload::decode(&record.payload)
             .map_err(|e| EngineError::Serialize(format!("{e:?}")))?;
-        let Some(msg) = stored_payload.as_raw_transport().cloned() else {
+        let Some(msg) = stored_payload.as_raw_transport() else {
             return Ok(false);
         };
-        match self.ingest_group_message_from_sweep(&msg, group_id.as_slice().to_vec(), sweep) {
+        match self.ingest_group_message_from_sweep(msg, group_id.as_slice(), sweep) {
             // The live caller classifies lineage for recovery evidence. A
             // sweep consumes only retention/progress, so its opaque result
             // deliberately carries no lineage and does not scan stored history.
@@ -3890,24 +3717,6 @@ impl<S: StorageProvider> Engine<S> {
             | Ok(Outcome(IngestOutcome::InboxSealed)) => Err(EngineError::Peeler(
                 PeelerError::Malformed("group retry returned account control".into()),
             )),
-            Ok(Outcome(IngestOutcome::Processed)) => {
-                // Applied. A direct apply records the wrapper in the
-                // processed-transport-id set rather than restating its row, so
-                // that row still needs retiring here — but ONLY while it is
-                // still awaiting retry. `record` is the pre-ingest sweep
-                // snapshot; ingest may have committed a terminal state to this
-                // same row during the call (or a convergence rollback may have
-                // deleted it), and that verdict is authoritative (seam parity
-                // with `replay_buffered_messages`, 5ae9a440).
-                if self.raw_transport_row_awaiting_retry(&record.id)? {
-                    self.update_stored_message_state(&record.id, MessageState::Processed)?;
-                }
-                // Release the flood-cap slot whenever the row leaves the retry
-                // lifecycle, whether this arm retired it or ingest already
-                // terminalized it.
-                self.note_peel_deferred_row_retired(record);
-                Ok(true)
-            }
             Ok(Outcome(IngestOutcome::LocalState {
                 state: LocalIngestState::Removed,
             })) => {
@@ -3923,18 +3732,15 @@ impl<S: StorageProvider> Engine<S> {
                 Ok(false)
             }
             Ok(Outcome(
-                IngestOutcome::Stale { .. }
+                IngestOutcome::Processed
+                | IngestOutcome::Stale { .. }
                 | IngestOutcome::Ignored { .. }
                 | IngestOutcome::LocalState { .. }
                 | IngestOutcome::Rejected { .. },
             )) => {
-                // Terminal stale classifications are still successful
-                // reclassifications of this raw deferred row. Retire it only
-                // while it is still awaiting retry: ingest may have committed a
-                // terminal state to this same row during the call and that
-                // verdict is authoritative, so re-read the row rather than
-                // trusting the pre-ingest snapshot. Our own eviction is handled
-                // by the arm above and never reaches here.
+                // Direct apply records the processed transport id without updating the raw
+                // row. A rejection may already have retired it. Keep either verdict and
+                // retire only a wrapper that still awaits retry (as in replay_buffered_messages).
                 if self.raw_transport_row_awaiting_retry(&record.id)? {
                     self.update_stored_message_state(&record.id, MessageState::Processed)?;
                 }
@@ -3943,18 +3749,10 @@ impl<S: StorageProvider> Engine<S> {
                 self.note_peel_deferred_row_retired(record);
                 Ok(true)
             }
-            Err(EngineError::ForkedEpoch {
-                group_id: forked_group_id,
-                last_stable,
-                conflicting_epoch,
-            }) => {
+            Err(error @ EngineError::ForkedEpoch { .. }) => {
                 self.update_stored_message_state(&record.id, MessageState::EpochInvalidated)?;
                 self.note_peel_deferred_row_retired(record);
-                Err(EngineError::ForkedEpoch {
-                    group_id: forked_group_id,
-                    last_stable,
-                    conflicting_epoch,
-                })
+                Err(error)
             }
             Err(e) => {
                 self.update_stored_message_state(&record.id, MessageState::Retryable)?;
@@ -4838,7 +4636,7 @@ impl<S: StorageProvider> Engine<S> {
             EpochId(0),
         )?;
         if execution.is_some() {
-            let retained_ids: HashSet<_> = records.iter().map(|record| record.id.clone()).collect();
+            let retained_ids: HashSet<_> = records.iter().map(|record| &record.id).collect();
             let visited = &mut self
                 .deferred_peel
                 .entry(group_id.clone())
@@ -4864,7 +4662,7 @@ impl<S: StorageProvider> Engine<S> {
             }
             let stored_payload = StoredMessagePayload::decode(&record.payload)
                 .map_err(|e| EngineError::Serialize(format!("{e:?}")))?;
-            let Some(msg) = stored_payload.as_raw_transport().cloned() else {
+            let Some(msg) = stored_payload.as_raw_transport() else {
                 if execution.is_some() {
                     self.deferred_peel
                         .entry(group_id.clone())
@@ -4879,8 +4677,8 @@ impl<S: StorageProvider> Engine<S> {
             // and the rows behind it must not be offered stale ones.
             let past_contexts = self.past_peel_contexts(group_id);
             match self.ingest_group_message_from_sweep(
-                &msg,
-                group_id.as_slice().to_vec(),
+                msg,
+                group_id.as_slice(),
                 ingest::DeferredPeelSweep::LIVE.with_past_contexts(past_contexts.as_deref()),
             ) {
                 Ok(
@@ -4992,20 +4790,12 @@ impl<S: StorageProvider> Engine<S> {
                         self.note_peel_deferred_row_retired(&record);
                     }
                 }
-                Err(EngineError::ForkedEpoch {
-                    group_id: forked_group_id,
-                    last_stable,
-                    conflicting_epoch,
-                }) => {
+                Err(error @ EngineError::ForkedEpoch { .. }) => {
                     self.update_stored_message_state(&record.id, MessageState::EpochInvalidated)?;
                     if was_peel_deferred {
                         self.note_peel_deferred_row_retired(&record);
                     }
-                    return Err(EngineError::ForkedEpoch {
-                        group_id: forked_group_id,
-                        last_stable,
-                        conflicting_epoch,
-                    });
+                    return Err(error);
                 }
                 Err(e) => {
                     self.update_stored_message_state(&record.id, MessageState::Retryable)?;
@@ -5064,32 +4854,6 @@ pub(crate) fn route_wrapped_group_message(
     TransportMessage {
         envelope: TransportEnvelope::GroupMessage { transport_group_id },
         ..msg
-    }
-}
-
-fn send_intent_group_id(intent: &SendIntent) -> &GroupId {
-    match intent {
-        SendIntent::AppMessage { group_id, .. }
-        | SendIntent::Invite { group_id, .. }
-        | SendIntent::RecoverMembers { group_id, .. }
-        | SendIntent::RemoveMembers { group_id, .. }
-        | SendIntent::AddOwnAccountDevices { group_id, .. }
-        | SendIntent::RemoveOwnAccountDevices { group_id, .. }
-        | SendIntent::Leave { group_id }
-        | SendIntent::StepDownAndLeave { group_id }
-        | SendIntent::SelfUpdate { group_id }
-        | SendIntent::UpdateAppComponents { group_id, .. }
-        | SendIntent::ReplaceDeviceEntry { group_id, .. }
-        | SendIntent::ReplaceAccountEntry { group_id, .. }
-        | SendIntent::UpdateGroupData { group_id, .. }
-        | SendIntent::EnableDisbanding { group_id }
-        | SendIntent::EnableAccountDevices { group_id }
-        | SendIntent::LinkDevice { group_id, .. }
-        | SendIntent::UnlinkDevice { group_id, .. }
-        | SendIntent::ImportDeviceGroupRejections { group_id, .. }
-        | SendIntent::MarkDeviceGroupMoved { group_id, .. }
-        | SendIntent::RecordRemovedSlot { group_id, .. }
-        | SendIntent::Disband { group_id } => group_id,
     }
 }
 
@@ -5156,49 +4920,117 @@ impl<S: StorageProvider> Engine<S> {
 }
 
 #[cfg(test)]
+fn create_replay_group(
+    engine: &mut Engine<storage_sqlite::SqliteAccountStorage>,
+    name: &str,
+) -> GroupId {
+    use cgka_traits::engine::{CgkaEngine, CreateGroupRequest};
+    let (group_id, created) = engine
+        .create_group(CreateGroupRequest {
+            name: name.into(),
+            description: String::new(),
+            members: vec![],
+            required_features: vec![],
+            app_components: vec![],
+            initial_admins: vec![],
+        })
+        .unwrap();
+    if let SendResult::GroupCreated { pending, .. } = created {
+        engine.confirm_published(pending).unwrap();
+    }
+    group_id
+}
+
+#[cfg(test)]
+fn application_row(
+    engine: &mut Engine<storage_sqlite::SqliteAccountStorage>,
+    group: &GroupId,
+    id: MessageId,
+    text: &str,
+) -> MessageRecord {
+    use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
+    use cgka_traits::engine::CgkaEngine;
+    let payload = MarmotAppEvent::new(
+        hex::encode(engine.self_id().as_slice()),
+        1_700_000_000,
+        MARMOT_APP_EVENT_KIND_CHAT,
+        vec![],
+        text,
+    )
+    .encode()
+    .unwrap();
+    let SendResult::ApplicationMessage { mut msg, .. } = engine
+        .send(SendIntent::AppMessage {
+            expected_epoch: None,
+            only_to_members: None,
+            group_id: group.clone(),
+            payload,
+        })
+        .unwrap()
+    else {
+        panic!("application");
+    };
+    msg.id = id.clone();
+    MessageRecord {
+        id,
+        group_id: group.clone(),
+        epoch: engine.epoch(group).unwrap(),
+        state: MessageState::Created,
+        payload: StoredMessagePayload::openmls_wire(msg).encode().unwrap(),
+        deferred_peel: None,
+    }
+}
+
+#[cfg(test)]
 mod deferred_peel_accounting_tests {
     use super::*;
+    use cgka_traits::engine::CgkaEngine;
+    use cgka_traits::storage::MessageStorage;
+    use cgka_traits::transport::{Timestamp, TransportSource};
 
-    #[test]
-    fn zero_budget_advance_preserves_row_and_rearms_recovery() {
-        use cgka_traits::engine::{CgkaEngine, CreateGroupRequest};
-        use cgka_traits::message::{MessageRecord, StoredMessagePayload};
-        use cgka_traits::storage::MessageStorage;
-        use cgka_traits::transport::{Timestamp, TransportEnvelope, TransportSource};
+    fn replay_engine(name: &str) -> (Engine<storage_sqlite::SqliteAccountStorage>, GroupId) {
         let mut engine = crate::distributed_convergence::tests::test_engine();
-        let (group_id, created) = engine
-            .create_group(CreateGroupRequest {
-                name: "zero-budget recovery".into(),
-                description: String::new(),
-                members: vec![],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            })
-            .unwrap();
-        if let SendResult::GroupCreated { pending, .. } = created {
-            engine.confirm_published(pending).unwrap();
-        }
-        let id = MessageId::new(vec![0x71; 32]);
-        let record = MessageRecord {
+        let group = create_replay_group(&mut engine, name);
+        (engine, group)
+    }
+
+    fn raw_record(
+        group_id: &GroupId,
+        id: MessageId,
+        byte: u8,
+        transport_group_id: Vec<u8>,
+        state: MessageState,
+    ) -> MessageRecord {
+        MessageRecord {
             id: id.clone(),
             group_id: group_id.clone(),
             epoch: EpochId(0),
-            state: MessageState::PeelDeferred,
+            state,
             payload: StoredMessagePayload::raw_transport(TransportMessage {
-                id: id.clone(),
-                payload: vec![0x42],
+                id,
+                payload: vec![byte],
                 timestamp: Timestamp(1),
                 causal_deps: vec![],
                 source: TransportSource("test".into()),
-                envelope: TransportEnvelope::GroupMessage {
-                    transport_group_id: vec![0x31; 32],
-                },
+                envelope: TransportEnvelope::GroupMessage { transport_group_id },
             })
             .encode()
             .unwrap(),
             deferred_peel: None,
-        };
+        }
+    }
+
+    #[test]
+    fn zero_budget_advance_preserves_row_and_rearms_recovery() {
+        let (mut engine, group_id) = replay_engine("zero-budget recovery");
+        let id = MessageId::new(vec![0x71; 32]);
+        let record = raw_record(
+            &group_id,
+            id.clone(),
+            0x42,
+            vec![0x31; 32],
+            MessageState::PeelDeferred,
+        );
         engine.storage.put_message(&record).unwrap();
         engine.pending_confirmation_replays.insert(group_id.clone());
         for (deadline, rows_remaining) in [(Some(Duration::ZERO), 64), (None, 0)] {
@@ -5255,13 +5087,11 @@ mod deferred_peel_accounting_tests {
     /// A permanently opaque prefix must not monopolize every confirmation retry slice.
     #[test]
     fn confirmation_retry_resumes_after_deferred_prefix() {
-        use cgka_traits::engine::{CgkaEngine, CreateGroupRequest};
         use cgka_traits::error::PeelerError;
         use cgka_traits::group_context::GroupContextSnapshot;
         use cgka_traits::ingest::PeeledMessage;
         use cgka_traits::peeler::TransportPeeler;
-        use cgka_traits::storage::MessageStorage;
-        use cgka_traits::transport::{EncryptedPayload, Timestamp, TransportSource};
+        use cgka_traits::transport::EncryptedPayload;
         struct OpaquePeeler;
         impl TransportPeeler for OpaquePeeler {
             fn peel_group_message(
@@ -5279,46 +5109,20 @@ mod deferred_peel_accounting_tests {
                 unreachable!()
             }
         }
-        let mut engine = crate::distributed_convergence::tests::test_engine();
-        let (group_id, created) = engine
-            .create_group(CreateGroupRequest {
-                name: "confirmation retry fairness".into(),
-                description: String::new(),
-                members: vec![],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            })
-            .unwrap();
-        if let SendResult::GroupCreated { pending, .. } = created {
-            engine.confirm_published(pending).unwrap();
-        }
+        let (mut engine, group_id) = replay_engine("confirmation retry fairness");
         engine.peeler = std::sync::Arc::new(OpaquePeeler);
         let mut ids = Vec::new();
         for index in 0..65u8 {
             let id = MessageId::new(vec![255 - index; 32]);
-            let msg = TransportMessage {
-                id: id.clone(),
-                payload: vec![index],
-                timestamp: Timestamp(1),
-                causal_deps: vec![],
-                source: TransportSource("test".into()),
-                envelope: TransportEnvelope::GroupMessage {
-                    transport_group_id: group_id.as_slice().to_vec(),
-                },
-            };
-            engine
-                .storage
-                .put_message(&MessageRecord {
-                    id: id.clone(),
-                    group_id: group_id.clone(),
-                    epoch: EpochId(0),
-                    state: MessageState::Retryable,
-                    payload: StoredMessagePayload::raw_transport(msg).encode().unwrap(),
-                    deferred_peel: None,
-                })
-                .unwrap();
-            ids.push(id);
+            let record = raw_record(
+                &group_id,
+                id,
+                index,
+                group_id.as_slice().to_vec(),
+                MessageState::Retryable,
+            );
+            engine.storage.put_message(&record).unwrap();
+            ids.push(record.id);
         }
         engine.pending_confirmation_replays.insert(group_id.clone());
         let mut execution = DeferredPeelExecution::Background {
@@ -5374,27 +5178,14 @@ mod deferred_peel_accounting_tests {
             // already PeelDeferred, so visiting it does not alter durable state.
             for index in 65..1_024u32 {
                 let id = MessageId::new(index.to_be_bytes().to_vec());
-                let msg = TransportMessage {
-                    id: id.clone(),
-                    payload: vec![0x42],
-                    timestamp: Timestamp(1),
-                    causal_deps: vec![],
-                    source: TransportSource("test".into()),
-                    envelope: TransportEnvelope::GroupMessage {
-                        transport_group_id: group_id.as_slice().to_vec(),
-                    },
-                };
-                engine
-                    .storage
-                    .put_message(&MessageRecord {
-                        id,
-                        group_id: group_id.clone(),
-                        epoch: EpochId(0),
-                        state: MessageState::PeelDeferred,
-                        payload: StoredMessagePayload::raw_transport(msg).encode().unwrap(),
-                        deferred_peel: None,
-                    })
-                    .unwrap();
+                let record = raw_record(
+                    &group_id,
+                    id,
+                    0x42,
+                    group_id.as_slice().to_vec(),
+                    MessageState::PeelDeferred,
+                );
+                engine.storage.put_message(&record).unwrap();
             }
             engine.pending_confirmation_replays.insert(group_id.clone());
             engine.schedule_pending_convergence_group(&group_id);
@@ -5502,63 +5293,16 @@ mod deferred_peel_accounting_tests {
 
     #[test]
     fn canonical_application_drain_finishes_one_unit_after_time_or_rows_are_spent() {
-        use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
-        use cgka_traits::engine::{CgkaEngine, CreateGroupRequest};
-        use cgka_traits::message::{MessageRecord, StoredMessagePayload};
-        use cgka_traits::storage::MessageStorage;
         for rows_remaining in [0, 64] {
-            let mut engine = crate::distributed_convergence::tests::test_engine();
-            let (group_id, created) = engine
-                .create_group(CreateGroupRequest {
-                    name: "spent application allowance".into(),
-                    description: String::new(),
-                    members: vec![],
-                    required_features: vec![],
-                    app_components: vec![],
-                    initial_admins: vec![],
-                })
-                .unwrap();
-            if let SendResult::GroupCreated { pending, .. } = created {
-                engine.confirm_published(pending).unwrap();
-            }
+            let (mut engine, group_id) = replay_engine("spent application allowance");
             let mut ids = Vec::new();
             for index in 0..3 {
-                let payload = MarmotAppEvent::new(
-                    hex::encode(engine.self_id().as_slice()),
-                    1_700_000_000,
-                    MARMOT_APP_EVENT_KIND_CHAT,
-                    vec![],
-                    format!("unit-{index}"),
-                )
-                .encode()
-                .unwrap();
-                let SendResult::ApplicationMessage { mut msg, .. } = engine
-                    .send(SendIntent::AppMessage {
-                        expected_epoch: None,
-                        only_to_members: None,
-                        group_id: group_id.clone(),
-                        payload,
-                    })
-                    .unwrap()
-                else {
-                    panic!("application");
-                };
                 // Treat the ciphertext as inbound: an own sender ratchet cannot
                 // decrypt it. Each selected row must still become terminal.
                 let id = MessageId::new(vec![index + 0x80; 32]);
-                msg.id = id.clone();
-                engine
-                    .storage
-                    .put_message(&MessageRecord {
-                        id: id.clone(),
-                        group_id: group_id.clone(),
-                        epoch: engine.epoch(&group_id).unwrap(),
-                        state: MessageState::Created,
-                        payload: StoredMessagePayload::openmls_wire(msg).encode().unwrap(),
-                        deferred_peel: None,
-                    })
-                    .unwrap();
-                ids.push(id);
+                let row = application_row(&mut engine, &group_id, id, &format!("unit-{index}"));
+                engine.storage.put_message(&row).unwrap();
+                ids.push(row.id);
             }
             for remaining in (0..3).rev() {
                 let mut execution = DeferredPeelExecution::Background {

@@ -7,7 +7,7 @@
 //! unclassified OpenMLS failures.
 
 use super::store::RowEpochs;
-use super::{DeferredPeelPayloadPreparationError, content_dedup_id, route_wrapped_group_message};
+use super::{DeferredPeelPayloadPreparationError, content_dedup_id};
 use crate::engine::{Engine, ScheduledSelfRemoveAutoCommit};
 use crate::group_lifecycle::{self};
 use crate::identity::member_id_of_processed_message;
@@ -28,7 +28,7 @@ use cgka_traits::ingest::{
 use cgka_traits::message::{MessageState, StoredMessagePayload};
 use cgka_traits::peeler::PreparedGroupMessage;
 use cgka_traits::storage::{StorageError, StorageProvider};
-use cgka_traits::transport::{EncryptedPayload, TransportMessage};
+use cgka_traits::transport::TransportMessage;
 use cgka_traits::types::{EpochId, GroupId, MemberId, MessageId};
 use openmls::framing::errors::{MessageDecryptionError, SecretTreeError};
 use openmls::group::{MlsGroup, MlsGroupStateError, ProcessMessageError};
@@ -755,7 +755,7 @@ impl<S: StorageProvider> Engine<S> {
     pub(crate) fn ingest_group_message(
         &mut self,
         msg: &TransportMessage,
-        transport_group_id: Vec<u8>,
+        transport_group_id: &[u8],
     ) -> Result<IngestOutcome, EngineError> {
         match self.ingest_group_message_from_sweep(
             msg,
@@ -781,11 +781,11 @@ impl<S: StorageProvider> Engine<S> {
     pub(super) fn ingest_group_message_from_sweep(
         &mut self,
         msg: &TransportMessage,
-        transport_group_id: Vec<u8>,
+        transport_group_id: &[u8],
         sweep: DeferredPeelSweep<'_>,
     ) -> Result<GroupMessageIngestOutcome, EngineError> {
         let reported = |outcome| Ok(GroupMessageIngestOutcome::Outcome(outcome));
-        let group_id = self.resolve_or_backfill_group_id_for_transport(&transport_group_id)?;
+        let group_id = self.resolve_or_backfill_group_id_for_transport(transport_group_id)?;
 
         // Before a fresh Welcome, no group message may restart abandoned work.
         // After joining, use MLS validation and its join-epoch bound: outer
@@ -1023,22 +1023,21 @@ impl<S: StorageProvider> Engine<S> {
 
         // Peel only after the group and its ingest gate have been checked.
         let provider = EngineOpenMlsProvider::<S>::new(&self.crypto, self.storage.mls_storage());
-        let raw_msg_id = msg.id.clone();
+        let raw_msg_id = &msg.id;
         let msg_id_hex = hex::encode(raw_msg_id.as_slice());
-        let (prepared, peel_result) = if !mls_group.is_active() {
-            match self.peeler.prepare_group_message(msg) {
-                Ok(prepared) => (Some(prepared), Err(PeelerError::DecryptFailed)),
-                Err(error) => (None, Err(error)),
+        let live_context = mls_group
+            .is_active()
+            .then(|| group_lifecycle::build_group_context_snapshot(&mls_group, &provider))
+            .transpose()?;
+        let (prepared, peel_result) = match self.peeler.prepare_group_message(msg) {
+            Ok(prepared) => {
+                let result = match live_context {
+                    Some(ctx) => self.peeler.peel_group_message(&prepared, &ctx),
+                    None => Err(PeelerError::DecryptFailed),
+                };
+                (Some(prepared), result)
             }
-        } else {
-            let ctx = group_lifecycle::build_group_context_snapshot(&mls_group, &provider)?;
-            match self.peeler.prepare_group_message(msg) {
-                Ok(prepared) => {
-                    let result = self.peeler.peel_group_message(&prepared, &ctx);
-                    (Some(prepared), result)
-                }
-                Err(error) => (None, Err(error)),
-            }
+            Err(error) => (None, Err(error)),
         };
         // Plain decrypt misses are expected for future epochs, pre-join
         // messages, and retained-snapshot fallback. The terminal state
@@ -1046,19 +1045,14 @@ impl<S: StorageProvider> Engine<S> {
         // deferrals; logging every raw miss here swamps the audit receiver
         // with routine retry noise.
         if !matches!(&peel_result, Err(PeelerError::DecryptFailed)) {
+            use marmot_forensics::PeelerOutcomeKind;
             let raw_outcome = match &peel_result {
-                Ok(_) => marmot_forensics::PeelerOutcomeKind::Success,
-                Err(PeelerError::StaleEpoch { .. }) => {
-                    marmot_forensics::PeelerOutcomeKind::StaleEpoch
-                }
-                Err(PeelerError::Malformed(_)) => marmot_forensics::PeelerOutcomeKind::Malformed,
-                Err(PeelerError::InvalidSignature) => {
-                    marmot_forensics::PeelerOutcomeKind::InvalidSignature
-                }
-                Err(PeelerError::WrongRecipient) => {
-                    marmot_forensics::PeelerOutcomeKind::WrongRecipient
-                }
-                Err(_) => marmot_forensics::PeelerOutcomeKind::Other,
+                Ok(_) => PeelerOutcomeKind::Success,
+                Err(PeelerError::StaleEpoch { .. }) => PeelerOutcomeKind::StaleEpoch,
+                Err(PeelerError::Malformed(_)) => PeelerOutcomeKind::Malformed,
+                Err(PeelerError::InvalidSignature) => PeelerOutcomeKind::InvalidSignature,
+                Err(PeelerError::WrongRecipient) => PeelerOutcomeKind::WrongRecipient,
+                Err(_) => PeelerOutcomeKind::Other,
             };
             self.audit_group(
                 &group_id,
@@ -1071,14 +1065,11 @@ impl<S: StorageProvider> Engine<S> {
                     fallback_snapshot_name: None,
                     fallback_snapshot_source_epoch: None,
                     fallback_attempt_count: None,
-                    error_kind: match &peel_result {
-                        Err(e) => Some(crate::audit_helpers::peeler_error_kind(e).to_string()),
-                        Ok(_) => None,
-                    },
-                    detail: match &peel_result {
-                        Err(e) => Some(format!("{e}")),
-                        Ok(_) => None,
-                    },
+                    error_kind: peel_result
+                        .as_ref()
+                        .err()
+                        .map(|e| crate::audit_helpers::peeler_error_kind(e).to_string()),
+                    detail: peel_result.as_ref().err().map(ToString::to_string),
                 },
             );
         }
@@ -1088,7 +1079,7 @@ impl<S: StorageProvider> Engine<S> {
         let mut recovered_from_candidate_branch = false;
         let peeled = match peel_result {
             Ok(p) => p,
-            Err(PeelerError::DecryptFailed) => {
+            Err(miss @ (PeelerError::DecryptFailed | PeelerError::StaleEpoch { .. })) => {
                 let recovered = match self.try_peel_group_message_from_recovery_contexts(
                     prepared.as_ref(),
                     &group_id,
@@ -1119,8 +1110,7 @@ impl<S: StorageProvider> Engine<S> {
                         };
                         self.return_unmodified_mls_group(&group_id, mls_group);
                         return reported(self.terminal_peel_rejection_ignored(
-                            &raw_msg_id,
-                            &msg.id,
+                            raw_msg_id,
                             "malformed_payload_snapshot_fallback",
                             category,
                         )?);
@@ -1128,8 +1118,7 @@ impl<S: StorageProvider> Engine<S> {
                     Err(EngineError::Peeler(PeelerError::WrongRecipient)) => {
                         self.return_unmodified_mls_group(&group_id, mls_group);
                         return reported(self.terminal_peel_rejection_ignored(
-                            &raw_msg_id,
-                            &msg.id,
+                            raw_msg_id,
                             "wrong_recipient_snapshot_fallback",
                             InputRejectionCategory::WrongRecipient,
                         )?);
@@ -1151,10 +1140,51 @@ impl<S: StorageProvider> Engine<S> {
                             fallback_snapshot_source_epoch: Some(recovery.source_epoch.0),
                             fallback_attempt_count: Some(recovery.attempt_count),
                             error_kind: None,
-                            detail: Some("recovered_after_decrypt_failed".to_string()),
+                            detail: Some(
+                                if matches!(miss, PeelerError::StaleEpoch { .. }) {
+                                    "recovered_after_stale_epoch"
+                                } else {
+                                    "recovered_after_decrypt_failed"
+                                }
+                                .to_string(),
+                            ),
                         },
                     );
                     recovery.peeled
+                } else if let PeelerError::StaleEpoch {
+                    message_epoch,
+                    context_epoch,
+                } = miss
+                {
+                    // Terminal peel failure. Retire the raw deferred row
+                    // (if this came via the retry lifecycle) so it stops
+                    // holding a per-group cap slot (mdk#339); a no-op on
+                    // the direct path where no deferred row exists.
+                    self.mark_raw_transport_message_failed_if_awaiting_retry(
+                        raw_msg_id,
+                        "stale_epoch_no_snapshot",
+                    )?;
+                    self.persist_transport_message(
+                        msg,
+                        &group_id,
+                        current_epoch,
+                        MessageState::Failed,
+                    )?;
+                    self.audit_group(
+                        &group_id,
+                        crate::audit_helpers::message_state_changed_event(
+                            msg_id_hex.clone(),
+                            MessageState::Failed,
+                            "stale_epoch_no_snapshot",
+                        ),
+                    );
+                    self.return_unmodified_mls_group(&group_id, mls_group);
+                    return reported(IngestOutcome::Stale {
+                        reason: StaleReason::AlreadyAtEpoch {
+                            current: context_epoch,
+                            msg_epoch: message_epoch,
+                        },
+                    });
                 } else {
                     // Flood cap (mdk#339): raw transport ids are
                     // attacker-controllable, so retained rows are capped
@@ -1217,108 +1247,6 @@ impl<S: StorageProvider> Engine<S> {
                     return Ok(GroupMessageIngestOutcome::Deferred(group_id));
                 }
             }
-            Err(PeelerError::StaleEpoch {
-                message_epoch,
-                context_epoch,
-            }) => {
-                let recovered = match self.try_peel_group_message_from_recovery_contexts(
-                    prepared.as_ref(),
-                    &group_id,
-                    current_epoch,
-                    sweep,
-                ) {
-                    Ok(peel) => {
-                        self.engine_metrics
-                            .note_past_peel_context_derivations(peel.derived_contexts);
-                        peel.recovery
-                    }
-                    // Defense-in-depth for the public TransportPeeler
-                    // contract: a malformed or invalid-signature verdict
-                    // raised only by the snapshot fallback is terminal on
-                    // this seam too — never an aborted drain (mdk#707). Not
-                    // reachable via the production Nostr peeler (both
-                    // checks are deterministic in the message bytes, so
-                    // the direct peel catches them first); MissingContext /
-                    // storage errors keep propagating as genuine engine
-                    // faults.
-                    Err(EngineError::Peeler(
-                        rejection @ (PeelerError::Malformed(_) | PeelerError::InvalidSignature),
-                    )) => {
-                        let category = if matches!(rejection, PeelerError::InvalidSignature) {
-                            InputRejectionCategory::InvalidSignature
-                        } else {
-                            InputRejectionCategory::InvalidEncoding
-                        };
-                        self.return_unmodified_mls_group(&group_id, mls_group);
-                        return reported(self.terminal_peel_rejection_ignored(
-                            &raw_msg_id,
-                            &msg.id,
-                            "malformed_payload_snapshot_fallback",
-                            category,
-                        )?);
-                    }
-                    Err(EngineError::Peeler(PeelerError::WrongRecipient)) => {
-                        self.return_unmodified_mls_group(&group_id, mls_group);
-                        return reported(self.terminal_peel_rejection_ignored(
-                            &raw_msg_id,
-                            &msg.id,
-                            "wrong_recipient_snapshot_fallback",
-                            InputRejectionCategory::WrongRecipient,
-                        )?);
-                    }
-                    Err(e) => return Err(e),
-                };
-                if let Some(recovery) = recovered {
-                    recovered_source_retention =
-                        recovery.source.live_apply_retention(recovery.source_epoch);
-                    recovered_from_candidate_branch = recovery.source.is_candidate_branch();
-                    self.audit_group(
-                        &group_id,
-                        marmot_forensics::AuditEventKind::PeelerOutcome {
-                            msg_id: msg_id_hex.clone(),
-                            artifact_kind: None,
-                            outcome: marmot_forensics::PeelerOutcomeKind::Success,
-                            fallback_snapshot_used: true,
-                            fallback_snapshot_name: Some(recovery.source.label()),
-                            fallback_snapshot_source_epoch: Some(recovery.source_epoch.0),
-                            fallback_attempt_count: Some(recovery.attempt_count),
-                            error_kind: None,
-                            detail: Some("recovered_after_stale_epoch".to_string()),
-                        },
-                    );
-                    recovery.peeled
-                } else {
-                    // Terminal peel failure. Retire the raw deferred row
-                    // (if this came via the retry lifecycle) so it stops
-                    // holding a per-group cap slot (mdk#339); a no-op on
-                    // the direct path where no deferred row exists.
-                    self.mark_raw_transport_message_failed_if_awaiting_retry(
-                        &raw_msg_id,
-                        "stale_epoch_no_snapshot",
-                    )?;
-                    self.persist_transport_message(
-                        msg,
-                        &group_id,
-                        current_epoch,
-                        MessageState::Failed,
-                    )?;
-                    self.audit_group(
-                        &group_id,
-                        crate::audit_helpers::message_state_changed_event(
-                            msg_id_hex.clone(),
-                            MessageState::Failed,
-                            "stale_epoch_no_snapshot",
-                        ),
-                    );
-                    self.return_unmodified_mls_group(&group_id, mls_group);
-                    return reported(IngestOutcome::Stale {
-                        reason: StaleReason::AlreadyAtEpoch {
-                            current: context_epoch,
-                            msg_epoch: message_epoch,
-                        },
-                    });
-                }
-            }
             Err(rejection @ (PeelerError::Malformed(_) | PeelerError::InvalidSignature)) => {
                 // Structurally-invalid or unauthenticated content is
                 // ordinary hostile input: anyone can publish to the
@@ -1332,29 +1260,23 @@ impl<S: StorageProvider> Engine<S> {
                 // would grow without bound. Retire the raw deferred row if
                 // this arrived via the retry lifecycle; a no-op on the
                 // direct path.
-                let reason = if matches!(rejection, PeelerError::InvalidSignature) {
-                    "invalid_signature"
+                let (reason, category) = if matches!(rejection, PeelerError::InvalidSignature) {
+                    (
+                        "invalid_signature",
+                        InputRejectionCategory::InvalidSignature,
+                    )
                 } else {
-                    "malformed_payload"
-                };
-                let category = if matches!(rejection, PeelerError::InvalidSignature) {
-                    InputRejectionCategory::InvalidSignature
-                } else {
-                    InputRejectionCategory::InvalidEncoding
+                    ("malformed_payload", InputRejectionCategory::InvalidEncoding)
                 };
                 self.return_unmodified_mls_group(&group_id, mls_group);
-                return reported(self.terminal_peel_rejection_ignored(
-                    &raw_msg_id,
-                    &msg.id,
-                    reason,
-                    category,
-                )?);
+                return reported(
+                    self.terminal_peel_rejection_ignored(raw_msg_id, reason, category)?,
+                );
             }
             Err(PeelerError::WrongRecipient) => {
                 self.return_unmodified_mls_group(&group_id, mls_group);
                 return reported(self.terminal_peel_rejection_ignored(
-                    &raw_msg_id,
-                    &msg.id,
+                    raw_msg_id,
                     "wrong_recipient",
                     InputRejectionCategory::WrongRecipient,
                 )?);
@@ -1368,7 +1290,7 @@ impl<S: StorageProvider> Engine<S> {
                 // malformed: terminal. Retire the raw deferred row first
                 // so its cap slot is released (mdk#339).
                 self.mark_raw_transport_message_failed_if_awaiting_retry(
-                    &raw_msg_id,
+                    raw_msg_id,
                     "peeled_welcome_in_group_message",
                 )?;
                 self.persist_transport_message(
@@ -1399,12 +1321,12 @@ impl<S: StorageProvider> Engine<S> {
             // Remember the exact wrapper outside the bounded hostile-input
             // marker pool so a later restart can short-circuit before peel.
             self.storage
-                .put_processed_transport_id(&group_id, &raw_msg_id)?;
+                .put_processed_transport_id(&group_id, raw_msg_id)?;
             // This wrapper is one of the arbitrarily many re-wraps a member can
             // mint for the same MLS bytes, and the content record already
             // stands for them. See AGENTS.md, "a `Buffered` outcome never lets
             // the caller retire the wrapper".
-            self.retire_raw_wrapper(&raw_msg_id, &content_id, "content_record_already_durable")?;
+            self.retire_raw_wrapper(raw_msg_id, &content_id, "content_record_already_durable")?;
             return reported(outcome);
         }
         if self.seen_message_ids.contains(&content_id) {
@@ -1429,15 +1351,22 @@ impl<S: StorageProvider> Engine<S> {
         // `msg` is only read above the peel, before this shadow.
         let msg = &content_msg;
         let openmls_msg = TransportMessage {
-            payload: mls_bytes.clone(),
+            payload: mls_bytes,
             ..msg.clone()
         };
 
         // Parse into ProtocolMessage. Grab its epoch before process_message
         // consumes it — we need it for the fork-detection branch below.
-        let msg_in = match MlsMessageIn::tls_deserialize_exact(mls_bytes.as_slice()) {
-            Ok(msg_in) => msg_in,
-            Err(_) => {
+        let parsed = MlsMessageIn::tls_deserialize_exact(openmls_msg.payload.as_slice())
+            .map_err(|_| "malformed_mls_message")
+            .and_then(|msg| match msg.extract() {
+                MlsMessageBodyIn::PrivateMessage(p) => Ok(ProtocolMessage::from(p)),
+                MlsMessageBodyIn::PublicMessage(p) => Ok(ProtocolMessage::from(p)),
+                _ => Err("non_mls_message_body"),
+            });
+        let proto = match parsed {
+            Ok(proto) => proto,
+            Err(reason) => {
                 // The transport envelope authenticated successfully, but
                 // a member is still free to wrap arbitrary bytes. Treat a
                 // structurally invalid MLS message as terminal hostile
@@ -1448,37 +1377,9 @@ impl<S: StorageProvider> Engine<S> {
                     &group_id,
                     current_epoch,
                     MessageState::Failed,
-                    &raw_msg_id,
+                    raw_msg_id,
                 )?;
-                self.mark_raw_transport_message_failed_if_awaiting_retry(
-                    &raw_msg_id,
-                    "malformed_mls_message",
-                )?;
-                self.return_unmodified_mls_group(&group_id, mls_group);
-                return reported(IngestOutcome::Ignored {
-                    category: InputRejectionCategory::InvalidEncoding,
-                });
-            }
-        };
-        let body = msg_in.extract();
-        let proto: ProtocolMessage = match body {
-            MlsMessageBodyIn::PrivateMessage(p) => p.into(),
-            MlsMessageBodyIn::PublicMessage(p) => p.into(),
-            _ => {
-                self.persist_openmls_wire_message_with_processed_transport_id(
-                    &openmls_msg,
-                    &group_id,
-                    current_epoch,
-                    MessageState::Failed,
-                    &raw_msg_id,
-                )?;
-                // Peeled successfully but the MLS body is neither a
-                // public nor private message: terminal. Retire the raw
-                // deferred row so it leaves the retry lifecycle (mdk#339).
-                self.mark_raw_transport_message_failed_if_awaiting_retry(
-                    &raw_msg_id,
-                    "non_mls_message_body",
-                )?;
+                self.mark_raw_transport_message_failed_if_awaiting_retry(raw_msg_id, reason)?;
                 self.return_unmodified_mls_group(&group_id, mls_group);
                 return reported(IngestOutcome::Ignored {
                     category: InputRejectionCategory::InvalidEncoding,
@@ -1505,7 +1406,7 @@ impl<S: StorageProvider> Engine<S> {
                 &group_id,
                 current_epoch,
                 MessageState::Failed,
-                &raw_msg_id,
+                raw_msg_id,
             )?;
             self.audit_group(
                 &group_id,
@@ -1515,7 +1416,7 @@ impl<S: StorageProvider> Engine<S> {
                     tag,
                 ),
             );
-            self.mark_raw_transport_message_failed_if_awaiting_retry(&raw_msg_id, tag)?;
+            self.mark_raw_transport_message_failed_if_awaiting_retry(raw_msg_id, tag)?;
             self.return_unmodified_mls_group(&group_id, mls_group);
             return reported(IngestOutcome::Stale {
                 reason: StaleReason::PreMembership,
@@ -1557,26 +1458,9 @@ impl<S: StorageProvider> Engine<S> {
         // into convergence.
         let evidence_for_a_contested_pass =
             msg_content_type == ContentType::Application && sweep.has_branch_contexts();
-        if below_this_copys_history.is_none()
+        let non_commit_evidence = below_this_copys_history.is_none()
             && msg_content_type != ContentType::Commit
-            && (recovered_from_candidate_branch || evidence_for_a_contested_pass)
-        {
-            return reported(self.buffer_openmls_message_into_convergence(
-                group_id,
-                &openmls_msg,
-                msg,
-                &raw_msg_id,
-                msg_epoch,
-                ConvergenceHandoff {
-                    wrapper_retirement_reason: if recovered_from_candidate_branch {
-                        "recovered_under_candidate_branch"
-                    } else {
-                        "app_evidence_for_contested_pass"
-                    },
-                    drain: sweep.drain_policy(),
-                },
-            )?);
-        }
+            && (recovered_from_candidate_branch || evidence_for_a_contested_pass);
 
         // Set when convergence admission is refused ONLY because the
         // fork-source anchor snapshot is gone for an epoch authenticated local
@@ -1646,35 +1530,25 @@ impl<S: StorageProvider> Engine<S> {
         } else {
             false
         };
-        if commit_should_enter_convergence {
-            return reported(self.buffer_openmls_message_into_convergence(
-                group_id,
-                &openmls_msg,
-                msg,
-                &raw_msg_id,
-                msg_epoch,
-                ConvergenceHandoff {
-                    wrapper_retirement_reason: if recovered_from_candidate_branch {
-                        "recovered_under_candidate_branch"
-                    } else {
-                        "buffered_into_convergence"
-                    },
-                    drain: sweep.drain_policy(),
-                },
-            )?);
-        }
-        if msg_content_type == ContentType::Application
+        let future_application = msg_content_type == ContentType::Application
             && below_this_copys_history.is_none()
-            && msg_epoch > current_epoch
-        {
+            && msg_epoch > current_epoch;
+        if non_commit_evidence || commit_should_enter_convergence || future_application {
+            let wrapper_retirement_reason = if recovered_from_candidate_branch {
+                "recovered_under_candidate_branch"
+            } else if evidence_for_a_contested_pass {
+                "app_evidence_for_contested_pass"
+            } else {
+                "buffered_into_convergence"
+            };
             return reported(self.buffer_openmls_message_into_convergence(
                 group_id,
                 &openmls_msg,
                 msg,
-                &raw_msg_id,
+                raw_msg_id,
                 msg_epoch,
                 ConvergenceHandoff {
-                    wrapper_retirement_reason: "buffered_into_convergence",
+                    wrapper_retirement_reason,
                     drain: sweep.drain_policy(),
                 },
             )?);
@@ -1700,7 +1574,7 @@ impl<S: StorageProvider> Engine<S> {
                 &group_id,
                 RowEpochs::row_at(row_epoch, current_epoch),
                 MessageState::Created,
-                &raw_msg_id,
+                raw_msg_id,
             )?;
             let processed = match mls_group.process_message(&provider, proto) {
                 Ok(processed) => processed,
@@ -1758,7 +1632,7 @@ impl<S: StorageProvider> Engine<S> {
                     MessageState::Failed,
                     current_epoch,
                 )?;
-                self.mark_raw_transport_message_failed_if_awaiting_retry(&raw_msg_id, tag)?;
+                self.mark_raw_transport_message_failed_if_awaiting_retry(raw_msg_id, tag)?;
                 return reported(IngestOutcome::Stale { reason });
             }
             Err(ProcessMessageError::ValidationError(ValidationError::WrongEpoch)) => {
@@ -1777,7 +1651,7 @@ impl<S: StorageProvider> Engine<S> {
                     // witness for this rival and the group is scheduled for a
                     // pass.
                     self.retire_raw_wrapper(
-                        &raw_msg_id,
+                        raw_msg_id,
                         &msg.id,
                         "fork_rival_missing_retained_anchor",
                     )?;
@@ -1856,7 +1730,7 @@ impl<S: StorageProvider> Engine<S> {
                     // retired here: see AGENTS.md, "a `Buffered` outcome never
                     // lets the caller retire the wrapper".
                     self.retire_raw_wrapper(
-                        &raw_msg_id,
+                        raw_msg_id,
                         &msg.id,
                         "parent_dependent_proposal_converged",
                     )?;
@@ -1882,7 +1756,7 @@ impl<S: StorageProvider> Engine<S> {
                         ) => reported(self.terminalize_rejected_proposal(
                             &group_id,
                             &msg.id,
-                            Some(&raw_msg_id),
+                            Some(raw_msg_id),
                             Some(current_epoch),
                             category,
                         )?),
@@ -1891,7 +1765,7 @@ impl<S: StorageProvider> Engine<S> {
                         ) => reported(self.terminalize_rejected_message(
                             &group_id,
                             &msg.id,
-                            Some(&raw_msg_id),
+                            Some(raw_msg_id),
                             Some(current_epoch),
                             crate::audit_helpers::input_rejection_category_tag(category),
                             IngestOutcome::Ignored { category },
@@ -1934,7 +1808,7 @@ impl<S: StorageProvider> Engine<S> {
                 );
                 self.update_stored_message_state(&msg.id, MessageState::Failed)?;
                 self.mark_raw_transport_message_failed_if_awaiting_retry(
-                    &raw_msg_id,
+                    raw_msg_id,
                     "unattributable_sender",
                 )?;
                 reported(IngestOutcome::Ignored {
@@ -1949,7 +1823,7 @@ impl<S: StorageProvider> Engine<S> {
                 );
                 self.update_stored_message_state(&msg.id, MessageState::Failed)?;
                 self.mark_raw_transport_message_failed_if_awaiting_retry(
-                    &raw_msg_id,
+                    raw_msg_id,
                     "invalid_app_payload",
                 )?;
                 reported(IngestOutcome::Ignored {
@@ -1959,7 +1833,7 @@ impl<S: StorageProvider> Engine<S> {
             DirectMessageContent::RejectedApplication(category) => {
                 self.update_stored_message_state(&msg.id, MessageState::Failed)?;
                 self.mark_raw_transport_message_failed_if_awaiting_retry(
-                    &raw_msg_id,
+                    raw_msg_id,
                     crate::audit_helpers::input_rejection_category_tag(category),
                 )?;
                 reported(IngestOutcome::Ignored { category })
@@ -1971,7 +1845,7 @@ impl<S: StorageProvider> Engine<S> {
                     return reported(self.terminalize_rejected_proposal(
                         &group_id,
                         &msg.id,
-                        Some(&raw_msg_id),
+                        Some(raw_msg_id),
                         None,
                         rejection.category,
                     )?);
@@ -2027,7 +1901,7 @@ impl<S: StorageProvider> Engine<S> {
                 reported(self.terminalize_rejected_proposal(
                     &group_id,
                     &msg.id,
-                    Some(&raw_msg_id),
+                    Some(raw_msg_id),
                     None,
                     category,
                 )?)
@@ -2036,7 +1910,7 @@ impl<S: StorageProvider> Engine<S> {
                 reported(self.terminalize_rejected_proposal(
                     &group_id,
                     &msg.id,
-                    Some(&raw_msg_id),
+                    Some(raw_msg_id),
                     None,
                     ProposalRejectionCategory::UnsupportedProposal,
                 )?)
@@ -2048,7 +1922,7 @@ impl<S: StorageProvider> Engine<S> {
                 // pending commit: MDK applies local commits only through
                 // its explicit publish-before-apply confirmation path.
                 self.update_stored_message_state(&msg.id, MessageState::Processed)?;
-                self.mark_raw_transport_message_failed_if_awaiting_retry(&raw_msg_id, "own_echo")?;
+                self.mark_raw_transport_message_failed_if_awaiting_retry(raw_msg_id, "own_echo")?;
                 self.seen_message_ids.insert(msg.id.clone());
                 reported(IngestOutcome::Ignored {
                     category: InputRejectionCategory::OwnEcho,
@@ -2581,10 +2455,8 @@ impl<S: StorageProvider> Engine<S> {
         let commit_out = self.storage.with_transaction(|tx_storage| {
             let tx_provider =
                 EngineOpenMlsProvider::<S>::new(&self.crypto, tx_storage.mls_storage());
-            let tx_mls_storage =
-                <EngineOpenMlsProvider<'_, S> as openmls_traits::OpenMlsProvider>::storage(
-                    &tx_provider,
-                );
+            use openmls_traits::OpenMlsProvider as _;
+            let tx_mls_storage = tx_provider.storage();
             for queued in queued_proposals {
                 mls_group
                     .store_pending_proposal(tx_mls_storage, queued)
@@ -2598,13 +2470,7 @@ impl<S: StorageProvider> Engine<S> {
                 .leaf_node_parameters(leaf_node_parameters)
                 .load_psks(tx_mls_storage)
                 .map_err(|e| EngineError::Backend(format!("auto_commit load_psks: {e:?}")))?
-                .build(
-                    <EngineOpenMlsProvider<'_, S> as openmls_traits::OpenMlsProvider>::crypto(
-                        &tx_provider,
-                    ),
-                    &signer,
-                    |_| true,
-                )
+                .build(tx_provider.crypto(), &signer, |_| true)
                 .map_err(|e| EngineError::Backend(format!("auto_commit build: {e:?}")))?
                 .stage_commit(&tx_provider)
                 .map_err(|e| EngineError::Backend(format!("auto_commit stage: {e:?}")))?
@@ -2638,17 +2504,7 @@ impl<S: StorageProvider> Engine<S> {
         let commit_bytes = commit_out
             .tls_serialize_detached()
             .map_err(|e| EngineError::Serialize(format!("{e:?}")))?;
-        let wrapped = self
-            .peeler
-            .wrap_group_message(
-                &EncryptedPayload {
-                    ciphertext: commit_bytes.clone(),
-                    aad: vec![],
-                },
-                &pre_commit_ctx,
-            )
-            .map_err(EngineError::Peeler)?;
-        let wrapped = route_wrapped_group_message(wrapped, &pre_commit_ctx);
+        let (wrapped, commit_bytes) = self.wrap_handshake(commit_bytes, &pre_commit_ctx)?;
         // Derive the pending membership projection before exposing any sent
         // artifacts. A late group write rolls back the Commit and marker too.
         let new_epoch = EpochId(pre_commit_epoch.0.saturating_add(1));
@@ -2672,16 +2528,7 @@ impl<S: StorageProvider> Engine<S> {
         projected
             .members
             .retain(|member| !removed_leaf_keys.contains(&member.credential));
-        let staged =
-            cgka_traits::engine_state::StagedCommitHandle::from_bytes(group_id.as_slice().to_vec());
-        let prepared_pending = self.epoch_manager.prepare_pending(
-            group_id.clone(),
-            pre_commit_epoch,
-            new_epoch,
-            staged,
-            crate::epoch_manager::PendingKind::GroupEvolution,
-            self.current_audit_context.clone(),
-        )?;
+        let prepared_pending = self.prepare_membership_publish(group_id, pre_commit_epoch)?;
         let pending_ref = prepared_pending.pending_ref();
         self.record_sent_openmls_message_with_group(
             &wrapped,
@@ -2792,12 +2639,11 @@ impl<S: StorageProvider> Engine<S> {
     fn terminal_peel_rejection_ignored(
         &mut self,
         raw_msg_id: &MessageId,
-        msg_id: &MessageId,
         reason: &'static str,
         category: InputRejectionCategory,
     ) -> Result<IngestOutcome, EngineError> {
         self.mark_raw_transport_message_failed_if_awaiting_retry(raw_msg_id, reason)?;
-        self.seen_message_ids.insert(msg_id.clone());
+        self.seen_message_ids.insert(raw_msg_id.clone());
         Ok(IngestOutcome::Ignored { category })
     }
 
@@ -3285,47 +3131,7 @@ impl<S: StorageProvider> Engine<S> {
             guard.commit()?;
             return Ok(context?.map(own_context));
         }
-        if self.storage.supports_readonly_overlay() {
-            // Hold the exclusive transaction boundary required by
-            // `past_peel_context_generation` so foreign writers cannot replace
-            // the snapshot between reading its fingerprint/bytes and stamping
-            // the cache, while reading into an isolated ephemeral in-memory
-            // OpenMLS store so zero SQLite rows, WAL frames, or fsyncs occur.
-            let (context, mut update) = self.storage.with_transaction(|storage| {
-                let update = cache
-                    .map(|cache| cache.begin_update(storage.past_peel_context_generation()))
-                    .transpose()?;
-                let fingerprint = if update.is_some() {
-                    storage.group_snapshot_fingerprint(group_id, snapshot_name)?
-                } else {
-                    None
-                };
-                let image = storage
-                    .load_group_state_snapshot_readonly(group_id, snapshot_name)?
-                    .ok_or_else(|| {
-                        EngineError::Backend(
-                            "backing store missing read-only snapshot loader".into(),
-                        )
-                    })?;
-                crate::test_crash_hooks::pause_if_requested("past-peel-after-rewind");
-                let context = self
-                    .context_from_mls_storage(&image.openmls, group_id)?
-                    .map(own_context);
-                if let Some(update) = &update {
-                    update.cache.insert(
-                        snapshot_name,
-                        fingerprint,
-                        context.clone(),
-                        storage.past_peel_context_generation(),
-                    )?;
-                }
-                Ok::<_, EngineError>((context, update))
-            })?;
-            if let Some(update) = &mut update {
-                update.committed = true;
-            }
-            return Ok(context);
-        }
+        let readonly = self.storage.supports_readonly_overlay();
         let (context, mut update) = self.storage.with_transaction(|storage| {
             // Recheck under the writer lock: a foreign replacement before this
             // transaction invalidates existing entries, even if our own restore
@@ -3340,22 +3146,39 @@ impl<S: StorageProvider> Engine<S> {
             } else {
                 None
             };
-            let context = SnapshotRollbackGuard::contained(
-                storage,
-                &self.rewinds,
-                group_id,
-                RewindSite::PastPeelContext,
-                &suffix,
-                |storage| {
-                    storage.rollback_group_state_keeping_live_records(group_id, snapshot_name)?;
-                    crate::test_crash_hooks::pause_if_requested("past-peel-after-rewind");
-                    self.context_from_rewound_group(group_id)
-                },
-            )?
+            let context = if readonly {
+                // Hold the exclusive transaction boundary required by
+                // `past_peel_context_generation` so foreign writers cannot replace
+                // the snapshot between reading its fingerprint/bytes and stamping
+                // the cache, while reading into an isolated ephemeral in-memory
+                // OpenMLS store so zero SQLite rows, WAL frames, or fsyncs occur.
+                let image = storage
+                    .load_group_state_snapshot_readonly(group_id, snapshot_name)?
+                    .ok_or_else(|| {
+                        EngineError::Backend(
+                            "backing store missing read-only snapshot loader".into(),
+                        )
+                    })?;
+                crate::test_crash_hooks::pause_if_requested("past-peel-after-rewind");
+                self.context_from_mls_storage(&image.openmls, group_id)?
+            } else {
+                SnapshotRollbackGuard::contained(
+                    storage,
+                    &self.rewinds,
+                    group_id,
+                    RewindSite::PastPeelContext,
+                    &suffix,
+                    |storage| {
+                        storage
+                            .rollback_group_state_keeping_live_records(group_id, snapshot_name)?;
+                        crate::test_crash_hooks::pause_if_requested("past-peel-after-rewind");
+                        self.context_from_rewound_group(group_id)
+                    },
+                )?
+            }
             .map(own_context);
             if let Some(update) = &update {
-                // The guard has restored and released its snapshot, but no
-                // other writer can run before this exact generation is stamped.
+                // Any rewind is complete, and the writer lock still protects this generation.
                 update.cache.insert(
                     snapshot_name,
                     fingerprint,
@@ -3579,13 +3402,14 @@ fn convergence_ingest_outcome(
     // instead of treating every non-accepted result as "Buffered, retry
     // later" — a message that was dropped (BeyondAnchor) or invalidated
     // (LosingBranch) is terminal.
-    let accepted = result
-        .accepted_commits
-        .iter()
-        .chain(&result.accepted_proposals)
-        .chain(&result.accepted_app_messages)
-        .any(|accepted| accepted == &message_id || accepted == &content_message_id);
-    if accepted && result.convergence_status == crate::canonicalization::ConvergenceStatus::Settled
+    let is_target = |id: &str| id == message_id || id == content_message_id;
+    if result.convergence_status == crate::canonicalization::ConvergenceStatus::Settled
+        && result
+            .accepted_commits
+            .iter()
+            .chain(&result.accepted_proposals)
+            .chain(&result.accepted_app_messages)
+            .any(|id| is_target(id))
     {
         return IngestOutcome::Processed;
     }
@@ -3593,7 +3417,7 @@ fn convergence_ingest_outcome(
     if result
         .already_seen
         .iter()
-        .any(|seen| seen.message_id == message_id || seen.message_id == content_message_id)
+        .any(|seen| is_target(&seen.message_id))
     {
         return IngestOutcome::Ignored {
             category: InputRejectionCategory::Duplicate,
@@ -3609,65 +3433,47 @@ fn convergence_ingest_outcome(
     // future epoch the local context can't yet peel. A subsequent
     // canonicalize pass that advances the MLS context will re-evaluate
     // it. Keep that case as Buffered.
-    if let Some(dropped) = result.dropped_messages.iter().find(|dropped| {
-        dropped.message_id == message_id || dropped.message_id == content_message_id
-    }) {
+    if let Some(dropped) = result
+        .dropped_messages
+        .iter()
+        .find(|msg| is_target(&msg.message_id))
+    {
         if let Some(category) = dropped.rejection_category {
             return IngestOutcome::Rejected { category };
         }
-        use crate::canonicalization::DroppedMessageReason;
-        return match dropped.reason {
-            DroppedMessageReason::BeyondRollbackHorizon => IngestOutcome::Stale {
-                reason: StaleReason::BeyondRollbackHorizon,
-            },
-            DroppedMessageReason::BeyondAnchor => IngestOutcome::Stale {
-                reason: StaleReason::BeyondAnchor,
-            },
-            DroppedMessageReason::BeyondAppRetention => IngestOutcome::Stale {
-                reason: StaleReason::BeyondAppRetention,
-            },
-            DroppedMessageReason::InvalidAgainstCandidateState => IngestOutcome::Stale {
-                reason: StaleReason::InvalidAgainstCanonicalState,
-            },
-            DroppedMessageReason::UnsupportedPolicy => IngestOutcome::Ignored {
-                category: InputRejectionCategory::UnsupportedRequiredFeature,
-            },
-            DroppedMessageReason::Malformed => IngestOutcome::Ignored {
-                category: InputRejectionCategory::InvalidEncoding,
-            },
+        use crate::canonicalization::DroppedMessageReason as DropReason;
+        let reason = match dropped.reason {
+            DropReason::BeyondRollbackHorizon => StaleReason::BeyondRollbackHorizon,
+            DropReason::BeyondAnchor => StaleReason::BeyondAnchor,
+            DropReason::BeyondAppRetention => StaleReason::BeyondAppRetention,
+            DropReason::InvalidAgainstCandidateState => StaleReason::InvalidAgainstCanonicalState,
+            DropReason::UnsupportedPolicy => {
+                return IngestOutcome::Ignored {
+                    category: InputRejectionCategory::UnsupportedRequiredFeature,
+                };
+            }
+            DropReason::Malformed => {
+                return IngestOutcome::Ignored {
+                    category: InputRejectionCategory::InvalidEncoding,
+                };
+            }
         };
+        return IngestOutcome::Stale { reason };
     }
-    if let Some(inv) = result
+    use crate::canonicalization::InvalidatedAppMessageReason as Invalidated;
+    let invalidation = result
         .invalidated_app_messages
         .iter()
-        .find(|inv| inv.message_id == message_id || inv.message_id == content_message_id)
-    {
-        use crate::canonicalization::InvalidatedAppMessageReason;
-        match inv.reason {
-            InvalidatedAppMessageReason::UndecryptableInCanonicalState => {
-                // Possibly retryable on a later pass; fall through to
-                // Buffered so the application keeps the message and
-                // waits for branch selection to advance.
-            }
-            InvalidatedAppMessageReason::LosingBranch => {
-                return IngestOutcome::Stale {
-                    reason: StaleReason::LosingBranch,
-                };
-            }
-            InvalidatedAppMessageReason::BeyondAnchor => {
-                return IngestOutcome::Stale {
-                    reason: StaleReason::BeyondAnchor,
-                };
-            }
-            InvalidatedAppMessageReason::BeyondAppRetention => {
-                return IngestOutcome::Stale {
-                    reason: StaleReason::BeyondAppRetention,
-                };
-            }
+        .find(|msg| is_target(&msg.message_id));
+    let reason = match invalidation.map(|msg| &msg.reason) {
+        Some(Invalidated::LosingBranch) => StaleReason::LosingBranch,
+        Some(Invalidated::BeyondAnchor) => StaleReason::BeyondAnchor,
+        Some(Invalidated::BeyondAppRetention) => StaleReason::BeyondAppRetention,
+        Some(Invalidated::UndecryptableInCanonicalState) | None => {
+            return IngestOutcome::Buffered { group_id, epoch };
         }
-    }
-
-    IngestOutcome::Buffered { group_id, epoch }
+    };
+    IngestOutcome::Stale { reason }
 }
 
 fn welcome_ciphersuite_from_bytes(bytes: &[u8]) -> Option<openmls_traits::types::Ciphersuite> {
