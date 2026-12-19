@@ -1,8 +1,17 @@
 {
   "schema_version": 1,
-  "state": "green",
-  "updated_at": "2026-12-15T05:23:02Z",
-  "reason": "hosted_canary recovered green on 2f5dcebf1",
-  "run_url": "https://github.com/marmot-protocol/mdk/actions/runs/49462388757",
-  "incidents": {}
+  "state": "red",
+  "updated_at": "2026-12-19T18:41:13Z",
+  "reason": "2 consecutive red hosted_canary runs on non-Linux job `Full cross-platform CI (6 shards) / Windows filesystem contracts` (step `Test filesystem, account replacement, and audit delivery`)",
+  "run_url": "https://github.com/marmot-protocol/mdk/actions/runs/50513950729",
+  "incidents": {
+    "hosted_canary": {
+      "source": "hosted_canary",
+      "tip_sha": "df647e65532f91fa68ddd4c4b82cbff5b6a73245",
+      "started_at": 1797705672.440416,
+      "reason": "2 consecutive red hosted_canary runs on non-Linux job `Full cross-platform CI (6 shards) / Windows filesystem contracts` (step `Test filesystem, account replacement, and audit delivery`)",
+      "run_url": "https://github.com/marmot-protocol/mdk/actions/runs/50513950729",
+      "culprit_sha": null
+    }
+  }
 }
