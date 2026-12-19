@@ -1,8 +1,9 @@
 use super::*;
 use marmot_forensics::audit::{
-    AuditEventKind, AuditRecord, ForensicRecorder, JsonlRecorder, default_jsonl_path,
+    AuditEventKind, AuditRecord, ForensicRecorder, JsonlRecorder, default_v5_jsonl_path,
 };
 use marmot_forensics::local_delivery::{DeliveryStep, LocalAuditDelivery, Preparation};
+use marmot_forensics::v5::{BuildProfile, Platform, Producer};
 use std::process::Command;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -17,9 +18,21 @@ fn prepared() -> (
     DeliveryBatch,
 ) {
     let dir = TempDir::new().unwrap();
-    let active = default_jsonl_path(dir.path(), "engine-abc");
+    let engine_id = "0123456789abcdef0123456789abcdef";
+    let active = default_v5_jsonl_path(dir.path(), engine_id);
     let state = dir.path().join("delivery");
-    let recorder = JsonlRecorder::open(&active, "engine-abc".into()).unwrap();
+    let recorder = JsonlRecorder::open_v5_with_account_ref(
+        &active,
+        engine_id.into(),
+        None,
+        Producer {
+            mdk_revision: None,
+            build_profile: BuildProfile::Debug,
+            platform: Platform::Other,
+            host_build: None,
+        },
+    )
+    .unwrap();
     recorder.record(AuditRecord::new(
         None,
         AuditEventKind::SendEntry {
@@ -657,11 +670,11 @@ async fn endpoint_and_batch_limits_are_checked_before_network() {
     // Use a real recorder row with a larger ordinary intent string. Every
     // boundary row remains UTF-8 JSON with exactly one trailing LF.
     let mut row: serde_json::Value = serde_json::from_slice(batch.bodies.last().unwrap()).unwrap();
-    row["kind"]["intent_kind"] = "".into();
+    row["event"]["intent_kind"] = "".into();
     let empty_row_bytes = serde_json::to_vec(&row).unwrap().len();
     let sized_line = |body_bytes: usize| {
         let mut row = row.clone();
-        row["kind"]["intent_kind"] = "x".repeat(body_bytes - empty_row_bytes).into();
+        row["event"]["intent_kind"] = "x".repeat(body_bytes - empty_row_bytes).into();
         let mut line = serde_json::to_vec(&row).unwrap();
         assert_eq!(line.len(), body_bytes);
         line.push(b'\n');

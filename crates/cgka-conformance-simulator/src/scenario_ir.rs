@@ -263,14 +263,6 @@ fn validate_step_version(
     Ok(())
 }
 
-pub(crate) fn minimum_ir_version(steps: &[ScenarioStep]) -> &'static str {
-    if steps.iter().any(step_requires_v3) {
-        SCENARIO_IR_V3_VERSION
-    } else {
-        SCENARIO_IR_V2_VERSION
-    }
-}
-
 fn step_requires_v3(step: &ScenarioStep) -> bool {
     let executable = match step {
         ScenarioStep::InGroup { action, .. } => action.as_ref(),

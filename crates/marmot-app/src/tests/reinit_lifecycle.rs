@@ -990,7 +990,7 @@ async fn group_mls_state_encryption_status_tracks_active_suite_and_hides_termina
     };
     drop(classical_app);
 
-    // Reopen with default suites (includes PQ when pq-ciphersuites-experimental is enabled).
+    // Reopen with default suites (includes PQ 0x0020).
     let pq_app =
         MarmotApp::with_relay_and_config(dir.path(), RELAY, MarmotAppConfig::white_noise())
             .with_test_relay_client(relay.clone());

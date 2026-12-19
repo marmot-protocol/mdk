@@ -103,12 +103,9 @@ commit-time (not proposal-time, to capture new leaves added during the race wind
 non-same-identity member, following the same lowest-index-remaining auto-commit rule used for SelfRemove. Stands outside
 the Safe framework.
 
-Deep design in [`../further-context/custom_extensions.md`](../further-context/custom_extensions.md) §7.
 
 ---
 
 ## See also
 
-- Full framework teaching + per-MIP review:
-  [`../further-context/custom_extensions.md`](../further-context/custom_extensions.md)
 - The decision framework in principle form: [`../../required-features.md`](../../required-features.md)

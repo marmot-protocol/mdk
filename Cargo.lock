@@ -747,7 +747,6 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "serde_yaml_ng",
  "sha2 0.10.9",
  "stateright",
  "storage-sqlite",
@@ -3219,12 +3218,10 @@ dependencies = [
  "marmot-uniffi",
  "nostr",
  "nostr-sdk",
- "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "transport-nostr-adapter",
- "url",
  "workspace-hack",
  "zeroize",
 ]
@@ -3306,16 +3303,8 @@ dependencies = [
 name = "marmot-markdown"
 version = "0.25.0-dev"
 dependencies = [
- "marmot-markdown-ast",
- "serde_json",
- "workspace-hack",
-]
-
-[[package]]
-name = "marmot-markdown-ast"
-version = "0.25.0-dev"
-dependencies = [
  "serde",
+ "serde_json",
  "workspace-hack",
 ]
 
@@ -5934,6 +5923,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-tungstenite",
+ "tokio-util",
  "tracing",
  "transport-nostr-adapter",
  "transport-nostr-peeler",
@@ -6767,7 +6757,6 @@ dependencies = [
  "linux-raw-sys",
  "log",
  "memchr",
- "ml-dsa",
  "module-lattice",
  "nostr",
  "num",
@@ -6776,7 +6765,6 @@ dependencies = [
  "once_cell",
  "openmls",
  "openmls_memory_storage",
- "openmls_rust_crypto",
  "openmls_traits",
  "p256",
  "p384",

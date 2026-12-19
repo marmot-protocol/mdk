@@ -440,6 +440,19 @@ fn load_checked_in_template_from(
     let bob_path = temp.path().join("bob.sqlite");
     drop(create_new_private(&bob_path).expect("pre-create private bob.sqlite"));
 
+    // Create the live SQLite schema via storage-sqlite migrations so checked-in
+    // bob.sql stores only deterministic data rows rather than thousands of lines
+    // of duplicated DDL.
+    let init_store = SqliteAccountStorage::open_encrypted_with_options(
+        &bob_path,
+        &SqlCipherKey::raw(BOB_DB_KEY_BYTES),
+        sqlite_options(),
+    )
+    .expect("initialize schema for bob fixture db");
+    init_store
+        .close()
+        .expect("close schema-initialized bob fixture db");
+
     let conn = rusqlite::Connection::open(&bob_path).expect("open bob sqlcipher target");
     open_hardened_sqlcipher(
         &conn,
@@ -447,8 +460,32 @@ fn load_checked_in_template_from(
         SqlCipherHardening::cipher_only(),
     )
     .expect("apply hardened sqlcipher to bob fixture db");
+    // Drop live schema triggers while replaying data-only bob.sql so row inserts
+    // (for example into `openmls_values`) do not fire triggers such as
+    // `trg_openmls_values_write_epoch_insert` and mutate dumped state, then
+    // recreate every trigger verbatim before reopening storage.
+    let triggers: Vec<(String, String)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT name, sql FROM sqlite_master                  WHERE type = 'trigger' AND sql IS NOT NULL ORDER BY name",
+            )
+            .expect("prepare trigger list query");
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("query trigger list")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect trigger list")
+    };
+    for (name, _) in &triggers {
+        let escaped = name.replace('"', "\"\"");
+        conn.execute_batch(&format!(r#"DROP TRIGGER "{escaped}";"#))
+            .expect("drop trigger before bob.sql replay");
+    }
     conn.execute_batch(bob_sql)
         .expect("replay deterministic bob.sql fixture");
+    for (_, sql) in &triggers {
+        conn.execute_batch(sql)
+            .expect("recreate trigger after bob.sql replay");
+    }
     drop(conn);
 
     let bob_store = SqliteAccountStorage::open_encrypted_with_options(
@@ -799,6 +836,35 @@ fn generate_pq_template_files(dir: &Path) -> (String, MlsFixtureManifest) {
     (sql_dump, manifest)
 }
 
+fn read_openmls_write_epoch(db_bytes: &[u8]) -> u64 {
+    let temp = tempfile::Builder::new()
+        .prefix("marmot-fuzz-mls-epoch-")
+        .tempdir()
+        .expect("create private temp dir for write epoch read");
+    let path = temp.path().join("bob.sqlite");
+    {
+        use std::io::Write as _;
+        let mut file = create_new_private(&path).expect("create private bob template file");
+        file.write_all(db_bytes)
+            .expect("write bob template bytes for write epoch read");
+    }
+    let conn = rusqlite::Connection::open(&path).expect("open bob template for write epoch read");
+    open_hardened_sqlcipher(
+        &conn,
+        &SqlCipherKey::raw(BOB_DB_KEY_BYTES),
+        SqlCipherHardening::cipher_only(),
+    )
+    .expect("apply hardened sqlcipher for write epoch read");
+    let generation = conn
+        .query_row(
+            "SELECT generation FROM cgka_openmls_write_epoch WHERE singleton = 1",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .expect("read cgka_openmls_write_epoch.generation");
+    u64::try_from(generation).expect("non-negative write epoch generation")
+}
+
 /// Produce a deterministic digest snapshot from both checked-in `mls_ingest`
 /// fixtures (classical `0x0001` and PQ `0x0020` + `ReInit`) and mutated wire
 /// outputs for `sample_input`, enabling cross-process determinism tests across
@@ -816,6 +882,7 @@ pub fn fixture_determinism_snapshot(sample_input: &[u8]) -> serde_json::Value {
     let fp_b = storage
         .group_replay_state_fingerprint(&classical.group_b)
         .expect("fp_b");
+    let write_epoch = read_openmls_write_epoch(&classical.bob_db_bytes);
     storage.close().expect("close snapshot clone storage");
     drop(dir);
 
@@ -826,6 +893,7 @@ pub fn fixture_determinism_snapshot(sample_input: &[u8]) -> serde_json::Value {
     let pq_fp_b = pq_storage
         .group_replay_state_fingerprint(&pq.group_b)
         .expect("pq_fp_b");
+    let pq_write_epoch = read_openmls_write_epoch(&pq.bob_db_bytes);
     pq_storage.close().expect("close pq snapshot clone storage");
     drop(pq_dir);
 
@@ -848,6 +916,7 @@ pub fn fixture_determinism_snapshot(sample_input: &[u8]) -> serde_json::Value {
         ),
         "group_a_replay_fingerprint": format!("{fp_a:?}"),
         "group_b_replay_fingerprint": format!("{fp_b:?}"),
+        "openmls_data_version": write_epoch,
         "mutated_wire_sha256": sha256_hex(&mutated_wire),
         "pq_group_a": hex::encode(pq.group_a.as_slice()),
         "pq_group_b": hex::encode(pq.group_b.as_slice()),
@@ -861,6 +930,7 @@ pub fn fixture_determinism_snapshot(sample_input: &[u8]) -> serde_json::Value {
         ),
         "pq_group_a_replay_fingerprint": format!("{pq_fp_a:?}"),
         "pq_group_b_replay_fingerprint": format!("{pq_fp_b:?}"),
+        "pq_openmls_data_version": pq_write_epoch,
         "pq_mutated_wire_sha256": sha256_hex(&pq_mutated_wire),
     })
 }
@@ -1083,38 +1153,35 @@ fn format_sql_value(value: ValueRef<'_>) -> String {
 #[cfg(test)]
 fn dump_sqlite_connection_to_sql(conn: &rusqlite::Connection) -> String {
     let mut out = String::new();
-    out.push_str("-- Deterministic synthetic SQLite fixture for marmot-fuzz mls_ingest\n");
+    out.push_str("-- Deterministic data-only SQLite fixture for marmot-fuzz mls_ingest\n");
     out.push_str("PRAGMA foreign_keys=OFF;\n");
-    let user_version: i64 = conn
-        .query_row("PRAGMA user_version", [], |row| row.get(0))
-        .expect("read user_version");
-    if user_version != 0 {
-        out.push_str(&format!("PRAGMA user_version={user_version};\n"));
-    }
     out.push_str("BEGIN TRANSACTION;\n");
 
     let mut tables_stmt = conn
         .prepare(
-            "SELECT name, sql FROM sqlite_schema \
-             WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND sql IS NOT NULL \
+            "SELECT name FROM sqlite_schema \
+             WHERE type = 'table' AND name NOT LIKE 'sqlite_%' \
+               AND name != 'cgka_schema_migrations' AND sql IS NOT NULL \
              ORDER BY name ASC",
         )
         .expect("prepare sqlite_schema tables");
-    let tables: Vec<(String, String)> = tables_stmt
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+    let tables: Vec<String> = tables_stmt
+        .query_map([], |row| row.get(0))
         .expect("query sqlite_schema tables")
         .collect::<Result<_, _>>()
         .expect("collect tables");
 
-    for (name, create_sql) in &tables {
-        out.push_str(create_sql);
-        out.push_str(";\n");
-
+    for name in &tables {
         let quoted = escape_sql_ident(name);
         let mut row_stmt = conn
             .prepare(&format!("SELECT * FROM \"{quoted}\""))
             .expect("prepare table scan");
-        let col_count = row_stmt.column_count();
+        let col_names: Vec<String> = row_stmt
+            .column_names()
+            .map(|col| format!("\"{}\"", escape_sql_ident(col)))
+            .collect();
+        let col_list = col_names.join(",");
+        let col_count = col_names.len();
         let mut rows = row_stmt.query([]).expect("query table rows");
         let mut insert_lines = Vec::new();
         while let Some(row) = rows.next().expect("step row") {
@@ -1124,14 +1191,17 @@ fn dump_sqlite_connection_to_sql(conn: &rusqlite::Connection) -> String {
                 values.push(format_sql_value(val_ref));
             }
             insert_lines.push(format!(
-                "INSERT INTO \"{quoted}\" VALUES({});",
+                "INSERT INTO \"{quoted}\"({col_list}) VALUES({});",
                 values.join(",")
             ));
         }
-        insert_lines.sort();
-        for line in insert_lines {
-            out.push_str(&line);
-            out.push('\n');
+        if !insert_lines.is_empty() {
+            out.push_str(&format!("DELETE FROM \"{quoted}\";\n"));
+            insert_lines.sort();
+            for line in insert_lines {
+                out.push_str(&line);
+                out.push('\n');
+            }
         }
     }
 
@@ -1158,23 +1228,6 @@ fn dump_sqlite_connection_to_sql(conn: &rusqlite::Connection) -> String {
                 name.replace('\'', "''")
             ));
         }
-    }
-
-    let mut objs_stmt = conn
-        .prepare(
-            "SELECT sql FROM sqlite_schema \
-             WHERE type IN ('index', 'trigger', 'view') AND name NOT LIKE 'sqlite_%' AND sql IS NOT NULL \
-             ORDER BY type ASC, name ASC",
-        )
-        .expect("prepare sqlite_schema indexes/views/triggers");
-    let objs: Vec<String> = objs_stmt
-        .query_map([], |row| row.get(0))
-        .expect("query sqlite_schema objects")
-        .collect::<Result<_, _>>()
-        .expect("collect objects");
-    for create_sql in objs {
-        out.push_str(&create_sql);
-        out.push_str(";\n");
     }
 
     out.push_str("COMMIT;\n");

@@ -7,8 +7,7 @@
 //! application-facing state machine, durable message records, convergence
 //! policy, feature negotiation, and transport wrapping boundary.
 //!
-//! The state machine lives above OpenMLS; MLS semantics stay inside OpenMLS
-//! (`docs/marmot-architecture/further-context/cgka-engine-design.md:52`).
+//! The state machine lives above OpenMLS; MLS semantics stay inside OpenMLS.
 //!
 //! ## Module layout
 //!

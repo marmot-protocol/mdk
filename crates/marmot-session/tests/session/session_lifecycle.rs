@@ -28,9 +28,7 @@ use cgka_traits::{
     TransportDelivery, TransportDeliveryPlane, TransportDeliverySource, TransportEndpoint,
     TransportWireMetadata,
 };
-use marmot_forensics::{
-    AuditEvent, AuditEventKind, AuditTransportContext, AuditTransportWire, JsonlRecorder,
-};
+use marmot_forensics::{AuditEventKind, AuditTransportContext, AuditTransportWire, JsonlRecorder};
 use marmot_session::{AccountDeviceSession, HydrationProgress, PublishWork, SessionConfig};
 use nostr::prelude::FinalizeEvent;
 use std::io::Write;
@@ -2030,7 +2028,19 @@ async fn configured_recorder_preserves_delivery_source_and_open_health() {
     let dir = relaxed_storage_dir().unwrap();
     let key = SqlCipherKey::new("session delivery audit key").unwrap();
     let audit_path = dir.path().join("session-audit.jsonl");
-    let recorder = JsonlRecorder::open(&audit_path, "11".repeat(32)).unwrap();
+    let test_producer = || marmot_forensics::v5::Producer {
+        mdk_revision: None,
+        build_profile: marmot_forensics::v5::BuildProfile::Debug,
+        platform: marmot_forensics::v5::Platform::Other,
+        host_build: None,
+    };
+    let recorder = JsonlRecorder::open_v5_with_account_ref(
+        &audit_path,
+        "11".repeat(16),
+        None,
+        test_producer(),
+    )
+    .unwrap();
     let mut alice =
         AccountDeviceSession::open(config(dir.path().join("alice.sqlite"), &key, b"alice"))
             .unwrap();
@@ -2177,26 +2187,30 @@ async fn configured_recorder_preserves_delivery_source_and_open_health() {
         assert_eq!(ingested.left_object_unpersisted, unpersisted);
     }
     drop(bob);
-    let records = std::fs::read_to_string(audit_path)
+    let v5_records = std::fs::read_to_string(audit_path)
         .unwrap()
         .lines()
-        .map(|line| serde_json::from_str::<AuditEvent>(line).unwrap())
+        .map(|line| marmot_forensics::v5::Record::from_json(line.as_bytes()).unwrap())
         .collect::<Vec<_>>();
-    let first = records
+    let first = v5_records
         .first()
         .expect("configured recorder must receive session and engine rows");
-    assert!(first.recorder_session_id.is_some());
+    assert!(v5_records.iter().all(|record| {
+        record.fields().source_ref == first.fields().source_ref
+            && record.fields().session_id == first.fields().session_id
+    }));
     assert!(
-        records
-            .iter()
-            .all(|record| record.engine_id == first.engine_id
-                && record.recorder_session_id == first.recorder_session_id)
-    );
-    assert!(
-        records
+        v5_records
             .windows(2)
-            .all(|pair| pair[1].seq == pair[0].seq + 1)
+            .all(|pair| pair[1].fields().seq.get() == pair[0].fields().seq.get() + 1)
     );
+    let records = v5_records
+        .into_iter()
+        .filter_map(|record| match record.fields().event.clone() {
+            marmot_forensics::v5::Event::Operational(op) => Some(*op),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
     assert_eq!(
         records
             .iter()
@@ -2275,6 +2289,27 @@ async fn configured_recorder_preserves_delivery_source_and_open_health() {
         no_wire.clone(),
         no_wire,
     ];
+    let protect_transport = |transport: AuditTransportContext| {
+        let op = marmot_forensics::v5::OperationalEvent::from_audit(
+            marmot_forensics::AuditRecord::new(
+                None,
+                AuditEventKind::SendEntry {
+                    intent_kind: "probe".into(),
+                },
+            )
+            .with_context(marmot_forensics::AuditEventContext {
+                transport: Some(transport),
+                ..Default::default()
+            }),
+        );
+        let wire = serde_json::to_value(&op).unwrap();
+        let decoded: marmot_forensics::v5::OperationalEvent = serde_json::from_value(wire).unwrap();
+        decoded.context.and_then(|ctx| ctx.transport).unwrap()
+    };
+    let expected = expected
+        .into_iter()
+        .map(protect_transport)
+        .collect::<Vec<_>>();
     // Every delivery's outcome carries its source, a replay's too.
     let outcomes = records
         .iter()
@@ -2418,7 +2453,19 @@ async fn record_device_group_move_made_does_not_mutate_engine_when_commit_fails(
     let dir = relaxed_storage_dir().unwrap();
     let key = SqlCipherKey::new("move made rollback safety").unwrap();
     let audit_path = dir.path().join("alice-audit.jsonl");
-    let recorder = JsonlRecorder::open(&audit_path, "11".repeat(32)).unwrap();
+    let test_producer = || marmot_forensics::v5::Producer {
+        mdk_revision: None,
+        build_profile: marmot_forensics::v5::BuildProfile::Debug,
+        platform: marmot_forensics::v5::Platform::Other,
+        host_build: None,
+    };
+    let recorder = JsonlRecorder::open_v5_with_account_ref(
+        &audit_path,
+        "11".repeat(16),
+        None,
+        test_producer(),
+    )
+    .unwrap();
     let mut supported = default_group_components();
     supported.extend([
         ACCOUNT_DEVICES_COMPONENT_ID,
@@ -2454,7 +2501,13 @@ async fn record_device_group_move_made_does_not_mutate_engine_when_commit_fails(
             }
             if with_audit {
                 cfg = cfg.recorder(Box::new(
-                    JsonlRecorder::open(&audit_path, "11".repeat(32)).unwrap(),
+                    JsonlRecorder::open_v5_with_account_ref(
+                        &audit_path,
+                        "11".repeat(16),
+                        None,
+                        test_producer(),
+                    )
+                    .unwrap(),
                 ));
             }
             AccountDeviceSession::open(cfg).unwrap()

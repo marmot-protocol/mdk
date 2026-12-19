@@ -29,6 +29,92 @@ const HOST_THREAD_STACK_BYTES: usize = if cfg!(debug_assertions) {
     512 * 1024
 };
 
+/// Programmatic synthetic seeds for deeply nested containers and long
+/// delimiter runs, kept out of git to avoid checking in 2,500+ lines of
+/// synthetic repetition while replaying and fuzzing the exact same bytes.
+#[must_use]
+pub fn synthetic_seeds() -> Vec<Vec<u8>> {
+    vec![deep_nesting_seed(), delimiter_runs_seed()]
+}
+
+fn deep_nesting_seed() -> Vec<u8> {
+    let mut out = String::with_capacity(62_000);
+    out.push_str(&">".repeat(200));
+    out.push_str(" quoted\n\n");
+    for i in 0..150 {
+        out.push_str(&" ".repeat(i * 2));
+        out.push_str("- level\n");
+    }
+    out.push('\n');
+    for i in 0..120 {
+        out.push_str(&" ".repeat(i * 3));
+        out.push_str("1. item\n");
+    }
+    out.push('\n');
+    out.push_str(&"*".repeat(150));
+    out.push_str("emph");
+    out.push_str(&"*".repeat(150));
+    out.push_str("\n\n");
+    out.push_str(&"[".repeat(300));
+    out.push_str("link");
+    out.push_str(&"](https://deep.example/)".repeat(300));
+    out.push_str("\n\n");
+    out.push_str(&"![".repeat(120));
+    out.push_str("img");
+    out.push_str(&"](https://deep.example/i)".repeat(120));
+    out.push_str("\n\n");
+    out.push_str(&"<details>\n<summary>s</summary>\n".repeat(80));
+    out.push_str("body\n");
+    out.push_str(&"</details>\n".repeat(80));
+    out.push('\n');
+    out.push_str(&"> - > 1. > * ".repeat(60));
+    out.push_str("mixed\n\n");
+    out.push_str(&"**_~~`".repeat(100));
+    out.push_str("x\n");
+    out.into_bytes()
+}
+
+fn delimiter_runs_seed() -> Vec<u8> {
+    let mut out = String::with_capacity(45_000);
+    out.push_str(&"*".repeat(4_000));
+    out.push_str("\n\n");
+    out.push_str(&"_".repeat(3_000));
+    out.push_str("\n\n");
+    out.push_str(&"`".repeat(2_000));
+    out.push_str("\n\n");
+    out.push_str(&"~".repeat(2_000));
+    out.push_str("\n\n");
+    out.push_str(&"[".repeat(2_000));
+    out.push_str(&"]".repeat(2_000));
+    out.push_str("\n\n");
+    out.push_str(&"](".repeat(1_500));
+    out.push_str("\n\n");
+    out.push_str(&"<".repeat(1_500));
+    out.push_str(&">".repeat(1_500));
+    out.push_str("\n\n");
+    out.push_str(&"\\".repeat(2_000));
+    out.push_str("\n\n");
+    out.push_str(&"*a ".repeat(1_500));
+    out.push_str("\n\n");
+    out.push_str(&"a_".repeat(1_500));
+    out.push_str("\n\n");
+    out.push_str(&"**a*".repeat(1_000));
+    out.push_str("\n\n");
+    out.push_str(&"$".repeat(1_000));
+    out.push_str("\n\n");
+    out.push_str(&"|".repeat(1_000));
+    out.push('\n');
+    out.push_str(&"|-".repeat(500));
+    out.push_str("|\n\n");
+    out.push_str(&"&amp;".repeat(500));
+    out.push_str(&"&#".repeat(500));
+    out.push('\n');
+    out.push_str(&"\n".repeat(2_001));
+    out.push_str(&"#".repeat(1_000));
+    out.push_str(" heading\n");
+    out.into_bytes()
+}
+
 /// Bounded entrypoint for Seam 5 (`marmot-markdown` through the bindings).
 pub fn fuzz_marmot_markdown(raw: &[u8]) {
     let plaintext = String::from_utf8_lossy(&raw[..raw.len().min(MAX_INPUT_BYTES)]).into_owned();

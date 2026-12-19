@@ -12,7 +12,6 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 # Historical records keep their original wording; this script matches itself.
 HISTORY_EXCLUDES=(
     --glob '!Cargo.lock'
-    --glob '!docs/learnings.md'
     --glob '!crates/cli/CHANGELOG.md'
     --glob '!scripts/check_legacy_naming.sh'
 )

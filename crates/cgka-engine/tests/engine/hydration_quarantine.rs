@@ -35,7 +35,7 @@ use cgka_traits::welcome::PendingWelcome;
 use cgka_traits::{
     Backend, OutboundFanout, TransportEndpoint, TransportPublishRequest, TransportPublishTarget,
 };
-use marmot_forensics::{AuditEvent, AuditEventKind, JsonlRecorder};
+use marmot_forensics::AuditEventKind;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use storage_sqlite::SqliteAccountStorage;
@@ -480,7 +480,7 @@ fn hydration_quarantines_bad_group_and_keeps_healthy_groups_available() {
 
     let dir = tempfile::TempDir::new().unwrap();
     let audit_path = dir.path().join("audit.jsonl");
-    let recorder = JsonlRecorder::open(&audit_path, "hydration-test-engine".to_string()).unwrap();
+    let recorder = crate::support::open_test_audit_recorder(&audit_path, "hydration-test-engine");
     let mut reopened = EngineBuilder::new(storage.clone())
         .legacy_compatibility_profile()
         .identity(pad32(b"alice-hydration"))
@@ -513,11 +513,7 @@ fn hydration_quarantines_bad_group_and_keeps_healthy_groups_available() {
     );
     drop(reopened);
 
-    let audit_events: Vec<AuditEvent> = std::fs::read_to_string(&audit_path)
-        .expect("read audit log")
-        .lines()
-        .map(|line| serde_json::from_str(line).expect("parse audit event"))
-        .collect();
+    let audit_events = crate::support::read_operational_audit_rows(&audit_path);
     assert!(
         audit_events.iter().any(|event| matches!(
             &event.kind,

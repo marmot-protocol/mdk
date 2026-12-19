@@ -1540,7 +1540,7 @@ fn requires_roster(group: &Group) -> bool {
 
 /// The only ciphersuite a first link founds the device group at: this
 /// device's strongest supported suite. Once post-quantum is enabled (`0x0020`
-/// supported, which needs the `pq-ciphersuites-experimental` feature) that is
+/// supported) that is
 /// `0x0020`, with no classical fallback; otherwise it is `0x0001`, as before
 /// (mdk#4237).
 pub(crate) fn device_group_founding_ciphersuite(supported_ciphersuites: &[u16]) -> u16 {

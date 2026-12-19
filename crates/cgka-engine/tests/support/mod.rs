@@ -102,3 +102,103 @@ impl AccountIdentityProofSigner for TestAccountIdentityProofSigner {
         Ok(signature.to_bytes())
     }
 }
+
+pub fn test_audit_source_ref(seed: &str) -> String {
+    let digest = Sha256::digest(seed.as_bytes());
+    hex::encode(&digest[..16])
+}
+
+pub fn test_audit_producer() -> marmot_forensics::v5::Producer {
+    marmot_forensics::v5::Producer {
+        mdk_revision: None,
+        build_profile: marmot_forensics::v5::BuildProfile::Debug,
+        platform: marmot_forensics::v5::Platform::Other,
+        host_build: None,
+    }
+}
+
+pub fn open_test_audit_recorder(
+    path: &std::path::Path,
+    seed: &str,
+) -> marmot_forensics::JsonlRecorder {
+    marmot_forensics::JsonlRecorder::open_v5_with_account_ref(
+        path,
+        test_audit_source_ref(seed),
+        None,
+        test_audit_producer(),
+    )
+    .expect("open v5 test audit recorder")
+}
+
+#[derive(Debug, Clone)]
+pub struct OperationalAuditRow {
+    pub seq: u64,
+    pub source_ref: String,
+    pub group_ref: Option<marmot_forensics::v5::GroupRef>,
+    pub context: Option<marmot_forensics::AuditEventContext>,
+    pub kind: marmot_forensics::AuditEventKind,
+}
+
+pub fn read_v5_audit_records(path: &std::path::Path) -> Vec<marmot_forensics::v5::Record> {
+    std::fs::read_to_string(path)
+        .expect("read audit log")
+        .lines()
+        .map(|line| {
+            marmot_forensics::v5::Record::from_json(line.as_bytes()).expect("parse v5 audit record")
+        })
+        .collect()
+}
+
+pub fn read_operational_audit_rows(path: &std::path::Path) -> Vec<OperationalAuditRow> {
+    read_v5_audit_records(path)
+        .into_iter()
+        .filter_map(|record| {
+            let fields = record.fields();
+            match &fields.event {
+                marmot_forensics::v5::Event::Operational(op) => Some(OperationalAuditRow {
+                    seq: fields.seq.get(),
+                    source_ref: fields.source_ref.as_str().to_owned(),
+                    group_ref: fields.group_ref.clone(),
+                    context: op.context.clone(),
+                    kind: op.kind.clone(),
+                }),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+pub fn v5_msg_ref(msg_id: &cgka_traits::types::MessageId) -> String {
+    marmot_forensics::v5::EngineMessageRef::from_message_id(msg_id.as_slice())
+        .expect("valid v5 message ref")
+        .as_str()
+        .to_owned()
+}
+
+pub fn v5_group_ref(group_id: &cgka_traits::types::GroupId) -> marmot_forensics::v5::GroupRef {
+    marmot_forensics::v5::GroupRef::from_group_id(group_id.as_slice()).expect("valid v5 group ref")
+}
+
+pub fn v5_protect_transport(
+    transport: &marmot_forensics::AuditTransportContext,
+) -> marmot_forensics::AuditTransportContext {
+    let op = marmot_forensics::v5::OperationalEvent::from_audit(
+        marmot_forensics::AuditRecord::new(
+            None,
+            marmot_forensics::AuditEventKind::SendEntry {
+                intent_kind: "probe".into(),
+            },
+        )
+        .with_context(marmot_forensics::AuditEventContext {
+            transport: Some(transport.clone()),
+            ..Default::default()
+        }),
+    );
+    let wire = serde_json::to_value(&op).expect("serialize v5 operational event");
+    let decoded: marmot_forensics::v5::OperationalEvent =
+        serde_json::from_value(wire).expect("decode v5 operational event");
+    decoded
+        .context
+        .and_then(|ctx| ctx.transport)
+        .expect("protected transport context")
+}

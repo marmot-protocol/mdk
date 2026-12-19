@@ -25,21 +25,20 @@ alloc-audit = ["marmot-ffi-runtime/alloc-audit"]
 [dependencies]
 marmot-ffi-runtime.workspace = true
 marmot-uniffi.workspace = true
+# Used by build.rs-generated C wrappers from marmot-c-bindgen (records.rs, nip46.rs).
+serde_json.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "rt-multi-thread", "time"] }
-transport-nostr-adapter = { workspace = true, features = ["sdk"] }
 # Holds a host-supplied secret-key hex only as long as the boundary needs it.
 zeroize.workspace = true
-nostr = { workspace = true, features = ["nip46"] }
-nostr-sdk.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-url.workspace = true
-futures.workspace = true
 
 [dev-dependencies]
+futures.workspace = true
 marmot-app = { workspace = true, features = ["test-support"] }
+nostr = { workspace = true, features = ["nip46"] }
+nostr-sdk.workspace = true
 tempfile.workspace = true
 keyring-core.workspace = true
+transport-nostr-adapter = { workspace = true, features = ["sdk"] }
 workspace-hack.workspace = true
 
 [lints]

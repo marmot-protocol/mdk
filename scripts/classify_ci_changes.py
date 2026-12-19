@@ -46,7 +46,6 @@ C_WORKSPACE_CRATES = {
     "marmot-forensics",
     "marmot-markdown",
     "marmot-observability",
-    "marmot-markdown-ast",
     "marmot-pairing",
     "marmot-session",
     "nostr-directory",
@@ -90,7 +89,6 @@ CONFORMANCE_WORKSPACE_CRATES = {
     "marmot-forensics",
     "marmot-markdown",
     "marmot-observability",
-    "marmot-markdown-ast",
     "marmot-pairing",
     "marmot-session",
     "nostr-directory",
@@ -127,7 +125,6 @@ CLASSIFIED_WORKSPACE_CRATES = (
 SPECIALIST_EXACT_PATHS = {
     ".github/workflows/bindings.yaml",
     ".github/workflows/bindings-profile.yml",
-    ".github/workflows/bindings-profile-measurement.yml",
     ".github/workflows/convergence-hardening.yml",
     ".github/workflows/fuzz-nightly.yml",
     ".github/workflows/sanitizers-nightly.yml",
@@ -229,7 +226,6 @@ def classify(paths: list[str], *, force_all: bool = False) -> dict[str, bool]:
         in {
             ".github/workflows/bindings.yaml",
             ".github/workflows/bindings-profile.yml",
-            ".github/workflows/bindings-profile-measurement.yml",
         }
         for path in normalized
     )

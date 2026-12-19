@@ -2,8 +2,7 @@
 //!
 //! **Invariant (enforced at trait-definition time):** neither [`Group`] nor
 //! [`Member`] contains any transport-layer types. No `nostr_group_id`, no
-//! relay URLs, no FIPS mesh ids. That mapping lives in the transport adapter
-//! (see `docs/marmot-architecture/further-context/cgka-engine-design.md:247-268`).
+//! relay URLs, no FIPS mesh ids. That mapping lives in the transport adapter.
 
 use crate::capabilities::GroupCapabilities;
 use crate::types::{EpochId, GroupId, MemberId, MessageId};

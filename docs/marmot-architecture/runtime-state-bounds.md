@@ -307,8 +307,7 @@ Retirement is per occurrence and only on the user's decision; it is not such a c
 | Unresolved obligations/scopes | Input-relative to unresolved events and frozen historical route/endpoint goals; not a fixed account-wide byte cap | Independent qualified completion, explicit terminal domain retirement, or the user's explicit retirement of a parked occurrence (`state = 2`, "history may be incomplete"). A retired row keeps its unique demand key and its latest scope checkpoints, so it is bounded by the key space; genuinely new demand for that key reopens it. Obsolete routes cannot be silently removed from an outstanding goal. Each scope retains one latest checkpoint rather than an attempt history. |
 
 The owner holds no grant, frozen inventory or in-memory acknowledgment: the
-recovery runner fetches all history against the coverage ledger (see
-[account history recovery](further-context/account-recovery.md), section 9), and
+recovery runner fetches all history against the coverage ledger, and
 conversion turns retained obligations into ledger debt before it starts.
 Each parked obligation is one "history may be incomplete" notice, identified by its
 obligation id and revision and recorded with a `parked_at_ms` time. Dismissing it is

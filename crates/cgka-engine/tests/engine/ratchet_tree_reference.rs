@@ -629,7 +629,6 @@ fn non_consuming_prefetch_exporter_parity_and_join_classical() {
     );
 }
 
-#[cfg(feature = "pq-ciphersuites-experimental")]
 #[test]
 fn non_consuming_prefetch_exporter_parity_and_join_pq_0x0020() {
     let suite = Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;

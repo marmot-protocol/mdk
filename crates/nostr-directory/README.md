@@ -40,7 +40,7 @@ set is a report, not permission to create a group without its requested members.
 failure instead. Invalid references, storage failures and fetch-resource errors remain global errors under both
 policies. Incomplete relay reads can fall back per account; an error from the completion fetch aborts the lookup.
 Over-budget published member routes remain account-local and do not renew prewarm readiness.
-`resolve_member_key_packages` and composition prewarm retain their atomic readiness contract.
+Composition prewarm retains its atomic readiness contract.
 The outbox hop skips every relay discovery already asked, whether it answered or stalled.
 A partial discovery remains incomplete, and commits read fresh KeyPackages after route selection.
 Within one member lookup, later reads can reuse a relay connection that completed an earlier read.

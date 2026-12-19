@@ -65,7 +65,7 @@ use crate::history_bundle::{
     seal_history_bundle_with_key,
 };
 use crate::history_delivery::blossom_server_is_valid;
-use crate::small_state::{decode_small_state_items, encode_small_state_items};
+use crate::small_state::encode_small_state_items;
 
 /// The length of a backup id.
 pub(crate) const BACKUP_ID_LEN: usize = 16;
@@ -538,39 +538,6 @@ pub(crate) fn seal_backup_small_state(
         .map_err(|_| backup_error("backup_seal"))?;
     let sha256 = Sha256::digest(&ciphertext).into();
     Ok(SealedBlob { ciphertext, sha256 })
-}
-
-/// Open the small-state blob `locator` names. Refused unless it is that
-/// blob, it decrypts, and it is an items object; an item that breaks the
-/// item rules is skipped, as in an update.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "restoring backups (mdk#2628 4.4c) opens them; only tests do so far"
-    )
-)]
-pub(crate) fn open_backup_small_state(
-    archive_key: &ArchiveKey,
-    locator: &BlobLocator,
-    ciphertext: &[u8],
-) -> Result<Vec<SmallStateItem>, AppError> {
-    if !locator.names(ciphertext) {
-        return Err(backup_error("backup_blob_hash"));
-    }
-    let plaintext = Zeroizing::new(
-        cipher(&archive_key.small_state_key())
-            .decrypt(
-                &Nonce::default(),
-                Payload {
-                    msg: ciphertext,
-                    aad: SMALL_STATE_AAD,
-                },
-            )
-            .map_err(|_| backup_error("backup_decrypt"))?,
-    );
-    let content = std::str::from_utf8(&plaintext).map_err(|_| backup_error("backup_format"))?;
-    decode_small_state_items(content, HISTORY_BUNDLE_MAX_PLAINTEXT)
 }
 
 /// A backup's head: its version (`1` or `2`), its id, its archive key sealed

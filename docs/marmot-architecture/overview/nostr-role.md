@@ -107,4 +107,3 @@ transport, there are no outer Nostr events — but the inner application message
 ## See also
 
 - Account transport working note: [`nostr-account-transport.md`](./nostr-account-transport.md)
-- Deep reference: [`../further-context/nostr-role-in-marmot.md`](../further-context/nostr-role-in-marmot.md)

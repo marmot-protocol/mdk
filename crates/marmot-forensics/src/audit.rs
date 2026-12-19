@@ -16,7 +16,7 @@
 //!
 //! ## Schema stability
 //!
-//! Every line is tagged with [`AUDIT_LOG_SCHEMA_VERSION`]. Bump the version
+//! Every line is tagged with [`crate::v5::SCHEMA_VERSION`]. Bump the version
 //! when adding required fields; analyzers should reject unknown versions.
 //!
 use std::fs::File;
@@ -54,8 +54,6 @@ pub use refusal::{
     SubscriptionRefusalOutcome, SubscriptionRefusalRoute,
 };
 pub use shared::{SharedRecorder, WeakRecorder};
-
-pub const AUDIT_LOG_SCHEMA_VERSION: &str = "marmot-forensics-audit/v4";
 
 /// Size at which [`JsonlRecorder`] seals the active file into an immutable
 /// segment and continues into a fresh one (mdk#1181). The repeated source
@@ -136,29 +134,7 @@ pub type DigestHex = String;
 
 static RECORDER_SESSION_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// One line of the JSONL audit log.
-///
-/// `seq`, `wall_time_ms`, `account_ref`, and `engine_id` are
-/// recorder-assigned; the engine supplies the rest via [`AuditRecord`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AuditEvent {
-    pub schema_version: String,
-    pub seq: u64,
-    pub wall_time_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recorder_session_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub account_ref: Option<AccountRefHex>,
-    pub engine_id: EngineIdHex,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub group_ref: Option<GroupRefHex>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context: Option<AuditEventContext>,
-    pub kind: AuditEventKind,
-}
-
-/// Caller-supplied payload. The recorder enriches into [`AuditEvent`].
+/// Caller-supplied payload. The recorder enriches into a v5 [`crate::v5::Record`].
 #[derive(Clone, Debug)]
 pub struct AuditRecord {
     pub group_ref: Option<GroupRefHex>,
@@ -437,21 +413,10 @@ pub struct AuditGroupContext {
     pub convergence_max_rewind_commits: Option<u64>,
     /// The group's own MLS ciphersuite id, read from its live state; the
     /// engine context's `ciphersuite` is the engine's primary suite instead.
-    /// Audit v5 only (mdk#4239): a v4 recorder drops it. Absence is ambiguous
-    /// between a row from an older producer and a suite that was unreadable.
+    /// Active MLS ciphersuite (mdk#4239). Absence is ambiguous between a row
+    /// from an older producer and a suite that was unreadable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ciphersuite: Option<u16>,
-}
-
-impl AuditGroupContext {
-    /// This context without the fields only audit v5 carries, as a v4
-    /// recorder writes it.
-    fn without_v5_only_fields(self) -> Self {
-        Self {
-            ciphersuite: None,
-            ..self
-        }
-    }
 }
 
 /// What kind of artifact an outbound message is.
@@ -608,7 +573,7 @@ pub struct AuditRecorderHealthSnapshot {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AuditEventKind {
     /// The JSONL recorder opened a new local recorder session. The session id
-    /// is carried on the enclosing [`AuditEvent::recorder_session_id`] rather
+    /// is carried on the enclosing v5 record `session_id` rather
     /// than duplicated here.
     RecorderStarted { recorder: String },
     /// Engine/session settings that explain how later decisions should be read.
@@ -762,9 +727,8 @@ pub enum AuditEventKind {
         /// resends the exact signed event, so for a commit this is how long it
         /// has waited for relays since it was wrapped; a member whose cursor
         /// passed that `created_at` before a relay accepted it cannot receive
-        /// it live (mdk#2256). Absent on rows written before this field
-        /// existed. Audit v5 only: a v4 recorder drops it (see
-        /// [`AuditEventKind::without_v5_only_fields`]).
+        /// it live (mdk#2256). Absent (`None`) on rows written before this
+        /// field existed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         event_age_secs: Option<u64>,
     },
@@ -1054,7 +1018,7 @@ pub enum AuditEventKind {
     /// evidence loop for tuning the empirical backfill threshold.
     ///
     /// Group-scoped: the stalled group's id is on the enclosing
-    /// [`AuditEvent::group_ref`], exactly as the `human_action` group rows carry
+    /// v5 `group_ref`, exactly as the `human_action` group rows carry
     /// it; it is deliberately not duplicated into a field here. `stalled_epoch`
     /// is the group epoch the device was stuck at when it armed — correlate it
     /// against the group's live epoch (visible on `group_context` / `epoch_*`
@@ -1205,7 +1169,7 @@ pub enum AuditEventKind {
     /// run, that evidence is durable, so a restart neither erases it nor
     /// re-reports a group already reported.
     ///
-    /// Group-scoped: the group id is on the enclosing [`AuditEvent::group_ref`],
+    /// Group-scoped: the group id is on the enclosing v5 `group_ref`,
     /// exactly as `epoch_stall_backfill_armed` carries it. `stalled_epoch` is the
     /// epoch the device sat at when the escalating arm fired.
     ///
@@ -1226,7 +1190,7 @@ pub enum AuditEventKind {
     /// `generation` is the discarded pass's generation, so an export shows which
     /// scheduling state was dropped.
     ///
-    /// Group-scoped through the enclosing [`AuditEvent::group_ref`]; three scalar
+    /// Group-scoped through the enclosing v5 `group_ref`; three scalar
     /// epochs/counters only.
     ConvergencePassDiscarded {
         stale_base_epoch: u64,
@@ -1644,61 +1608,6 @@ impl AuditEventKind {
             AuditEventKind::PendingCommitChanged { .. } => "pending_commit_changed",
         }
     }
-
-    /// This kind without the fields only audit v5 carries. The frozen v4
-    /// schema cannot express them, so a v4 recorder writes this projection.
-    pub fn without_v5_only_fields(self) -> Self {
-        match self {
-            AuditEventKind::PublishOutcome {
-                msg_id,
-                artifact_kind,
-                target_kind,
-                relay_url,
-                accepted_relay_urls,
-                failed_relays,
-                required_acks,
-                met_required_acks,
-                transport,
-                event_age_secs: _,
-            } => AuditEventKind::PublishOutcome {
-                msg_id,
-                artifact_kind,
-                target_kind,
-                relay_url,
-                accepted_relay_urls,
-                failed_relays,
-                required_acks,
-                met_required_acks,
-                transport,
-                event_age_secs: None,
-            },
-            AuditEventKind::GroupContext { reason, context } => AuditEventKind::GroupContext {
-                reason,
-                context: context.without_v5_only_fields(),
-            },
-            kind => kind,
-        }
-    }
-
-    /// Kinds that exist only in audit v5. The frozen v4 schema cannot express
-    /// them, so a v4 recorder drops them instead of writing an invalid row.
-    pub fn is_v5_only(&self) -> bool {
-        matches!(
-            self,
-            AuditEventKind::RecoveryNeedChanged { .. }
-                | AuditEventKind::RecoveryAttemptStarted { .. }
-                | AuditEventKind::RecoveryAttemptFinished { .. }
-                | AuditEventKind::RecoveryObligationReassessed { .. }
-                | AuditEventKind::TransportCursorAdvanced { .. }
-                | AuditEventKind::SubscriptionEoseRepaired { .. }
-                | AuditEventKind::SubscriptionRefused { .. }
-                | AuditEventKind::RecoveryRunnerPaused { .. }
-                | AuditEventKind::RecoveryRunnerFetched { .. }
-                | AuditEventKind::RecoveryRunnerRaced { .. }
-                | AuditEventKind::RecoveryRunnerChanged { .. }
-                | AuditEventKind::PendingCommitChanged { .. }
-        )
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1877,10 +1786,10 @@ struct JsonlInner {
     // buffered tail. A live recorder always has Some(writer).
     writer: Option<BufWriter<File>>,
     seq: u64,
-    account_ref: Option<AccountRefHex>,
-    engine_id: EngineIdHex,
-    recorder_session_id: String,
-    format: RecorderFormat,
+    source_ref: crate::v5::SourceRef,
+    session_id: crate::v5::SessionId,
+    producer: crate::v5::Producer,
+    opened_at: Instant,
     health: AuditRecorderHealthSnapshot,
     /// In-memory failed record attempts since the last successfully persisted
     /// capture-loss row. This is not a replay journal or a completeness count.
@@ -1958,16 +1867,6 @@ impl PendingCaptureLoss {
     }
 }
 
-enum RecorderFormat {
-    V4,
-    V5 {
-        source_ref: crate::v5::SourceRef,
-        session_id: crate::v5::SessionId,
-        producer: crate::v5::Producer,
-        opened_at: Instant,
-    },
-}
-
 fn v5_session_id(recorder_session_id: &str) -> crate::v5::SessionId {
     let digest = Sha256::digest(recorder_session_id.as_bytes());
     hex::encode(&digest[..16])
@@ -1988,73 +1887,39 @@ fn validate_account_ref_hex(account_ref: &str) -> std::io::Result<()> {
 }
 
 impl JsonlRecorder {
-    pub fn open(path: impl AsRef<Path>, engine_id: EngineIdHex) -> std::io::Result<Self> {
-        Self::open_with_account_ref(path, engine_id, None)
-    }
-
-    /// Open a recorder with an optional obfuscated account reference.
-    pub fn open_with_account_ref(
-        path: impl AsRef<Path>,
-        engine_id: EngineIdHex,
-        account_ref: Option<AccountRefHex>,
-    ) -> std::io::Result<Self> {
-        Self::open_with_format(path, engine_id, account_ref, None)
-    }
-
-    /// Open the opt-in v5 writer. It shares the v4 writer's private file,
-    /// segment, retry, health and destructive-rotation machinery, but never
-    /// appends to a v4 filename or changes a v4 body's bytes.
+    /// Open the opt-in v5 JSONL writer with an optional validated account
+    /// reference.
     pub fn open_v5_with_account_ref(
         path: impl AsRef<Path>,
         engine_id: EngineIdHex,
         account_ref: Option<AccountRefHex>,
         producer: crate::v5::Producer,
     ) -> std::io::Result<Self> {
-        Self::open_with_format(path, engine_id, account_ref, Some(producer))
-    }
-
-    fn open_with_format(
-        path: impl AsRef<Path>,
-        engine_id: EngineIdHex,
-        account_ref: Option<AccountRefHex>,
-        producer: Option<crate::v5::Producer>,
-    ) -> std::io::Result<Self> {
         if let Some(account_ref) = account_ref.as_deref() {
             validate_account_ref_hex(account_ref)?;
         }
+        let source_ref = crate::v5::SourceRef::try_from(engine_id).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "v5 source must be a 16-byte lowercase hex reference",
+            )
+        })?;
         let path = path.as_ref().to_path_buf();
         // Audit files are private local operational artifacts. Create them
         // owner-only and tighten pre-existing permissive files.
         let file = fs_private::open_private_append(&path)?;
         let active_bytes = file.metadata().map(|meta| meta.len()).unwrap_or(0);
         let active_started_at = active_file_started_at(&path, active_bytes);
-        let recorder_session_id = generate_recorder_session_id();
-        let is_v5 = producer.is_some();
-        let format = if let Some(producer) = producer {
-            let source_ref = crate::v5::SourceRef::try_from(engine_id.clone()).map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "v5 source must be a 16-byte lowercase hex reference",
-                )
-            })?;
-            RecorderFormat::V5 {
-                source_ref,
-                session_id: v5_session_id(&recorder_session_id),
-                producer,
-                opened_at: Instant::now(),
-            }
-        } else {
-            RecorderFormat::V4
-        };
+        let session_id = v5_session_id(&generate_recorder_session_id());
         let recorder = Self {
             path: path.clone(),
             inner: Mutex::new(JsonlInner {
                 writer: Some(BufWriter::new(file)),
                 seq: 0,
-                account_ref,
-                engine_id,
-                recorder_session_id,
-                format,
+                source_ref,
+                session_id,
+                producer,
+                opened_at: Instant::now(),
                 health: AuditRecorderHealthSnapshot::default(),
                 pending_capture_loss: PendingCaptureLoss::default(),
                 recording_finished: false,
@@ -2099,9 +1964,7 @@ impl JsonlRecorder {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             recorder.try_roll_segment(&mut inner, Instant::now());
         }
-        if is_v5 {
-            recorder.record_v5_event(None, recording_started_event());
-        }
+        recorder.record_v5_event(None, recording_started_event());
         recorder.record(AuditRecord::new(None, recorder_started_kind()));
         Ok(recorder)
     }
@@ -2136,9 +1999,10 @@ fn active_file_started_at(path: &Path, active_bytes: u64) -> SystemTime {
     })
 }
 
-/// The `recorder_started` boundary row recorded by [`JsonlRecorder::open`] and
-/// after each destructive rotation. The recorder session id lives on the enclosing
-/// [`AuditEvent::recorder_session_id`], so the kind only names the recorder.
+/// The `recorder_started` boundary row recorded by
+/// [`JsonlRecorder::open_v5_with_account_ref`] and after each destructive
+/// rotation. The recorder session id lives on the enclosing v5 record
+/// `session_id`, so the kind only names the recorder.
 fn recorder_started_kind() -> AuditEventKind {
     AuditEventKind::RecorderStarted {
         recorder: "marmot_forensics::JsonlRecorder".to_string(),
@@ -2211,11 +2075,6 @@ impl ForensicRecorder for JsonlRecorder {
         if inner.recording_finished {
             return;
         }
-        // The frozen v4 schema cannot express v5-only kinds; dropping them
-        // keeps a v4 file valid. Nothing was attempted, so health is untouched.
-        if matches!(inner.format, RecorderFormat::V4) && record.kind.is_v5_only() {
-            return;
-        }
         if self.ensure_safe_writer(&mut inner).is_err() {
             return;
         }
@@ -2243,7 +2102,7 @@ impl ForensicRecorder for JsonlRecorder {
         if Self::write_record(&mut inner, record) {
             inner.seal_retry_after = None;
             self.try_roll_segment(&mut inner, Instant::now());
-        } else if matches!(inner.format, RecorderFormat::V5 { .. }) {
+        } else {
             Self::remember_failed_attempt(&mut inner, &before);
         }
     }
@@ -2253,7 +2112,7 @@ impl ForensicRecorder for JsonlRecorder {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !matches!(inner.format, RecorderFormat::V5 { .. }) || inner.recording_finished {
+        if inner.recording_finished {
             return;
         }
         if self.ensure_safe_writer(&mut inner).is_err() {
@@ -2291,7 +2150,7 @@ impl ForensicRecorder for JsonlRecorder {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !matches!(inner.format, RecorderFormat::V5 { .. }) || inner.recording_finished {
+        if inner.recording_finished {
             return;
         }
         // The observed clean-close boundary is terminal even if its row
@@ -2338,10 +2197,7 @@ impl ForensicRecorder for JsonlRecorder {
     }
 
     fn records_v5(&self) -> bool {
-        matches!(
-            self.inner.lock().unwrap_or_else(|p| p.into_inner()).format,
-            RecorderFormat::V5 { .. }
-        )
+        true
     }
 
     fn health_snapshot(&self) -> AuditRecorderHealthSnapshot {
@@ -2391,20 +2247,16 @@ impl ForensicRecorder for JsonlRecorder {
         self.swap_to_fresh_file(&mut inner)?;
         // Replay lifecycle rows under the same mutex. `record()` would
         // re-lock; size-based segment rolls must not take this path.
-        if matches!(inner.format, RecorderFormat::V5 { .. }) {
-            let before = inner.health.clone();
-            if !Self::write_v5_event(&mut inner, None, recording_started_event()) {
-                Self::remember_failed_attempt(&mut inner, &before);
-            }
-            if inner.writer_needs_seal {
-                return Ok(());
-            }
-            Self::try_report_pending_capture_loss(&mut inner);
-        }
         let before = inner.health.clone();
-        if !Self::write_record(&mut inner, AuditRecord::new(None, recorder_started_kind()))
-            && matches!(inner.format, RecorderFormat::V5 { .. })
-        {
+        if !Self::write_v5_event(&mut inner, None, recording_started_event()) {
+            Self::remember_failed_attempt(&mut inner, &before);
+        }
+        if inner.writer_needs_seal {
+            return Ok(());
+        }
+        Self::try_report_pending_capture_loss(&mut inner);
+        let before = inner.health.clone();
+        if !Self::write_record(&mut inner, AuditRecord::new(None, recorder_started_kind())) {
             Self::remember_failed_attempt(&mut inner, &before);
         }
         if inner.writer_needs_seal {
@@ -2415,8 +2267,7 @@ impl ForensicRecorder for JsonlRecorder {
             if !Self::write_record(
                 &mut inner,
                 AuditRecord::new(None, AuditEventKind::SourceContext { source }),
-            ) && matches!(inner.format, RecorderFormat::V5 { .. })
-            {
+            ) {
                 Self::remember_failed_attempt(&mut inner, &before);
             }
         }
@@ -2426,7 +2277,7 @@ impl ForensicRecorder for JsonlRecorder {
 
 impl JsonlRecorder {
     fn ensure_safe_writer(&self, inner: &mut JsonlInner) -> std::io::Result<()> {
-        if !matches!(inner.format, RecorderFormat::V5 { .. }) || !inner.writer_needs_seal {
+        if !inner.writer_needs_seal {
             return Ok(());
         }
         let now = Instant::now();
@@ -2526,9 +2377,7 @@ impl JsonlRecorder {
     }
 
     fn try_report_pending_capture_loss(inner: &mut JsonlInner) {
-        if !matches!(inner.format, RecorderFormat::V5 { .. })
-            || inner.pending_capture_loss.is_empty()
-        {
+        if inner.pending_capture_loss.is_empty() {
             return;
         }
         let pending = inner.pending_capture_loss;
@@ -2559,55 +2408,27 @@ impl JsonlRecorder {
             inner.health.write_failures = inner.health.write_failures.saturating_add(1);
             return false;
         }
-        let seq = inner.seq;
-        inner.seq = seq.wrapping_add(1);
-        let body = match &inner.format {
-            RecorderFormat::V4 => {
-                let kind = record.kind.without_v5_only_fields();
-                let context = record.context.map(|context| AuditEventContext {
-                    group: context.group.map(AuditGroupContext::without_v5_only_fields),
-                    ..context
-                });
-                let context = stamp_system_human_action(context, &kind);
-                let event = AuditEvent {
-                    schema_version: AUDIT_LOG_SCHEMA_VERSION.to_string(),
-                    seq,
-                    wall_time_ms: SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_millis() as u64)
-                        .unwrap_or(0),
-                    recorder_session_id: Some(inner.recorder_session_id.clone()),
-                    account_ref: inner.account_ref.clone(),
-                    engine_id: inner.engine_id.clone(),
-                    group_ref: record.group_ref,
-                    context,
-                    kind,
-                };
-                serde_json::to_vec(&event).ok()
-            }
-            RecorderFormat::V5 { .. } => {
-                let group_ref = record
-                    .group_ref
-                    .as_deref()
-                    .map(crate::v5::group_ref_from_legacy_hex)
-                    .transpose();
-                group_ref.ok().and_then(|group_ref| {
-                    let kind = record.kind;
-                    let context = stamp_system_human_action(record.context, &kind);
-                    Self::v5_body(
-                        inner,
-                        group_ref,
-                        crate::v5::Event::Operational(Box::new(
-                            crate::v5::OperationalEvent::from_audit(AuditRecord {
-                                group_ref: None,
-                                context,
-                                kind,
-                            }),
-                        )),
-                    )
-                })
-            }
-        };
+        inner.seq = inner.seq.wrapping_add(1);
+        let group_ref = record
+            .group_ref
+            .as_deref()
+            .map(crate::v5::group_ref_from_legacy_hex)
+            .transpose();
+        let body = group_ref.ok().and_then(|group_ref| {
+            let kind = record.kind;
+            let context = stamp_system_human_action(record.context, &kind);
+            Self::v5_body(
+                inner,
+                group_ref,
+                crate::v5::Event::Operational(Box::new(crate::v5::OperationalEvent::from_audit(
+                    AuditRecord {
+                        group_ref: None,
+                        context,
+                        kind,
+                    },
+                ))),
+            )
+        });
         if let Some(body) = body {
             Self::write_body(inner, &body)
         } else {
@@ -2643,27 +2464,18 @@ impl JsonlRecorder {
         group_ref: Option<crate::v5::GroupRef>,
         event: crate::v5::Event,
     ) -> Option<Vec<u8>> {
-        let RecorderFormat::V5 {
-            source_ref,
-            session_id,
-            producer,
-            opened_at,
-        } = &inner.format
-        else {
-            return None;
-        };
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .ok()?
             .as_millis();
         crate::v5::Record::new(crate::v5::RecordFields {
             schema_version: crate::v5::SchemaVersion::V5,
-            source_ref: source_ref.clone(),
-            session_id: session_id.clone(),
+            source_ref: inner.source_ref.clone(),
+            session_id: inner.session_id.clone(),
             seq: inner.seq.into(),
             wall_time_ms: (now_ms.min(i64::MAX as u128) as i64).into(),
-            mono_us: (opened_at.elapsed().as_micros().min(u64::MAX as u128) as u64).into(),
-            producer: producer.clone(),
+            mono_us: (inner.opened_at.elapsed().as_micros().min(u64::MAX as u128) as u64).into(),
+            producer: inner.producer.clone(),
             group_ref,
             event,
         })
@@ -2730,7 +2542,7 @@ impl JsonlRecorder {
                 .is_err()
         {
             inner.health.write_failures = inner.health.write_failures.saturating_add(1);
-            inner.writer_needs_seal = matches!(inner.format, RecorderFormat::V5 { .. });
+            inner.writer_needs_seal = true;
             return false;
         }
         if inner
@@ -2741,7 +2553,7 @@ impl JsonlRecorder {
             .is_err()
         {
             inner.health.flush_failures = inner.health.flush_failures.saturating_add(1);
-            inner.writer_needs_seal = matches!(inner.format, RecorderFormat::V5 { .. });
+            inner.writer_needs_seal = true;
             return false;
         }
         inner.active_bytes = inner.active_bytes.saturating_add(body.len() as u64 + 1);
@@ -2818,16 +2630,8 @@ impl JsonlRecorder {
         // fd of the replaced (now unlinked) file.
         inner.writer = Some(BufWriter::new(file));
         inner.seq = 0;
-        inner.recorder_session_id = generate_recorder_session_id();
-        if let RecorderFormat::V5 {
-            session_id,
-            opened_at,
-            ..
-        } = &mut inner.format
-        {
-            *session_id = v5_session_id(&inner.recorder_session_id);
-            *opened_at = Instant::now();
-        }
+        inner.session_id = v5_session_id(&generate_recorder_session_id());
+        inner.opened_at = Instant::now();
         inner.health = AuditRecorderHealthSnapshot::default();
         inner.pending_capture_loss = PendingCaptureLoss::default();
         inner.recording_finished = false;
@@ -3070,16 +2874,10 @@ fn staged_swap_path(path: &Path) -> PathBuf {
     PathBuf::from(staged)
 }
 
-/// Filename convention for the engine-scoped audit log.
+/// Filename convention for the engine-scoped opt-in v5 audit log.
 ///
-/// Returned path is `<dir>/audit-<engine_id>-v4.jsonl`. The caller is
+/// Returned path is `<dir>/audit-<engine_id>-v5.jsonl`. The caller is
 /// responsible for ensuring the directory exists.
-pub fn default_jsonl_path(dir: impl AsRef<Path>, engine_id: &str) -> std::path::PathBuf {
-    dir.as_ref().join(format!("audit-{engine_id}-v4.jsonl"))
-}
-
-/// Distinct opt-in v5 active file; old v4 files and sealed segments remain
-/// byte-for-byte intact and are never adopted by the v5 writer.
 pub fn default_v5_jsonl_path(dir: impl AsRef<Path>, engine_id: &str) -> std::path::PathBuf {
     dir.as_ref().join(format!("audit-{engine_id}-v5.jsonl"))
 }

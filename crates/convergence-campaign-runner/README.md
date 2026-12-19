@@ -1,12 +1,12 @@
 # convergence-campaign-runner
 
 Operating-system-level convergence campaigns for Marmot: OCI containers, network namespaces and faults, process and
-host restarts, disk pressure, mixed participant builds, and delegation to external VM drivers. Use it when a convergence
-question needs real sockets, separate participant images, or host isolation that the in-process
+host restarts, disk pressure, and mixed participant builds. Use it when a convergence
+question needs real sockets, separate participant images, or network-namespace isolation that the in-process
 [`cgka-conformance-simulator`](../cgka-conformance-simulator/) cannot represent.
 
 The simulator defines canonical scenarios, the black-box node protocol, and the oracle; this crate only runs them in a
-wider environment. For when *not* to use containers or VMs, read
+wider environment. For when *not* to use containers, read
 [`RUNNING_CAMPAIGNS.md`](../cgka-conformance-simulator/RUNNING_CAMPAIGNS.md); for large seed/case matrices and
 promotion rules, read [`SCALING_CAMPAIGNS.md`](../cgka-conformance-simulator/SCALING_CAMPAIGNS.md). The full operator
 contract, backend boundary, and artifact posture are in
@@ -23,9 +23,8 @@ contract, backend boundary, and artifact posture are in
 
 ## Running a campaign
 
-A versioned YAML or JSON manifest selects either a container backend (`docker` or `podman`) for ordinary distributed
-runs, or an external VM driver when a campaign needs kernel, block-device, filesystem, or stronger host-isolation
-behavior that containers cannot represent faithfully.
+A versioned YAML or JSON manifest selects a container backend (`docker` or `podman`) for distributed
+campaign runs.
 
 ```sh
 docker build -f Dockerfile.convergence-campaign -t marmot-conformance:local .
@@ -38,7 +37,7 @@ cargo run -p convergence-campaign-runner --bin cgka-distributed-campaign -- run 
 
 `validate` checks the manifest and pinned scenario bytes without side effects (`--require-mixed-builds` demands at
 least two participant builds). `plan` prints the normalized argv execution plan, `doctor` checks that the container
-runtime or VM driver is executable, and only `run` performs external mutation. Container manifests require
+runtime is executable, and only `run` performs external mutation. Container manifests require
 `NAME@sha256:DIGEST` image references unless they deliberately set `allow_mutable_image_references: true`, which
 marks the evidence as not digest-pinned.
 
@@ -47,8 +46,7 @@ marks the evidence as not digest-pinned.
 The scenario path may contain raw canonical Scenario IR or a `GeneratedScenarioInputV1` saved by the simulator report
 runner. Generated inputs pin both their exact envelope digest and their resolved canonical-IR digest. Container runs
 resolve the selected IR in memory and record the digest of the post-lowering IR they execute; manifest-declared host
-crashes add deterministic process lifecycle steps. VM runs write the selected IR privately as
-`canonical-scenario.json`, so external drivers do not need to understand the generator envelope.
+crashes add deterministic process lifecycle steps.
 
 ## Safety posture
 
@@ -64,17 +62,10 @@ crashes add deterministic process lifecycle steps. VM runs write the selected IR
 - The relay's reversible visibility control uses an owner-only ephemeral directory and opaque run-local event tokens;
   campaign evidence retains no Nostr event ids.
 
-### VM drivers
-
-VM drivers implement lifecycle contract v1: the manifest supplies ordinary run argv plus separate idempotent cleanup
-argv and a cleanup timeout. The runner invokes cleanup after success, failure, or timeout and records both its command
-receipt and any cleanup failure. Cleanup argv must include `{manifest}` so the driver receives the normalized,
-versioned ownership record for the exact run.
-
 ## Execution lanes and resource budgets
 
 Scheduled lanes use the same binary to collect and enforce resource evidence against reviewed policies in
-[`lanes/`](lanes/). Lanes are `pull_request`, `nightly`, `weekly_manual`, and `release_hardening`.
+[`lanes/`](lanes/). Lanes are `nightly`, `weekly_manual`, and `release_hardening`.
 
 - `lane <lane>` prints or privately writes a lane's reviewed policy.
 - `observe-step --name <name> --output <step.json> -- <argv...>` runs one trusted workflow command, preserves its
@@ -103,17 +94,6 @@ containing only the canonical scenario and raw process-report digests, not their
 revisions only; it is not a universal convergence claim. `just convergence-release-hardening-lane <manifest>` runs the
 whole lane.
 
-## Failure corpus
-
-Failed distributed executions append a privacy-safe entry to the private `failure-corpus.v1.json` in the campaign
-output directory:
-
-- `index-capsule` and `index-node-capsule` add simulator or process-node failures.
-- `classify-failure` applies the reviewed four-way disposition.
-- `diagnose-failure` records time-to-diagnosis.
-- `promote-capsule` creates a fixed vector candidate from validated synthetic-shareable evidence and records its
-  capsule/vector digests in the corpus. Promotion cannot be asserted through the diagnosis command.
-
 ## Real-container tests
 
 The default test run validates command construction and the process boundary without Docker. The real-container tests
@@ -126,7 +106,7 @@ CGKA_CONVERGENCE_IMAGE=marmot-conformance:local \
 
 The scheduled real-container lane runs both the network-shaping smoke and the shared four-party cross-route
 checkpoint. Set `CGKA_DISTRIBUTED_ARTIFACTS_DIR` to an absolute path to retain the checkpoint's exact scenario,
-normalized manifest, process report, distributed receipt, and any failure-corpus entry; without it, the test uses an
+normalized manifest, process report, and distributed receipt; without it, the test uses an
 automatically deleted temporary directory:
 
 ```sh

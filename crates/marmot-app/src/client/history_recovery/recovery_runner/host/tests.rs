@@ -2373,7 +2373,7 @@ async fn runner_loss_handoff_restores_the_guard_after_reclaim_failure() {
             ))
     );
     // Same durable-marker adoption boundary the plane uses on reopen.
-    client.adapter.start_delivery_overflow_recovery(77);
+    client.adapter.restore_delivery_overflow_guard(77);
     assert!(client.adapter.delivery_loss_blocks_cursor());
     let faults = fault_connection(&client);
     faults

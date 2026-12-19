@@ -811,7 +811,6 @@ fn device_group_rejects_all_reinit_surfaces_with_authorization_failed() {
 
 // Proposes ReInits to `PQ_SUITE`, which ranks as an upgrade only where this
 // build operates it; the ordering itself is owned by `reinit.rs`'s unit tests.
-#[cfg(feature = "pq-ciphersuites-experimental")]
 #[test]
 fn ciphersuite_upgrade_ordering_and_structural_reinit_commit_guards() {
     let now_secs = SystemWallClock.now().0;
@@ -1117,7 +1116,6 @@ fn ciphersuite_upgrade_ordering_and_structural_reinit_commit_guards() {
     send_alice_commit_assert_unauthorized(&mut bob, missing_8010_req, false);
 }
 
-#[cfg(feature = "pq-ciphersuites-experimental")]
 #[test]
 fn admin_reinit_allows_routing_relay_migration_while_rejecting_non_admin() {
     let now_secs = SystemWallClock.now().0;

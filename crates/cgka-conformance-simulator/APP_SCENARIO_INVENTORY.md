@@ -20,11 +20,10 @@ Orderly offline/reopen steps close the app and restart the child against the sam
 and databases. Abrupt action-boundary kills remain separately covered by the canonical
 process adapter and its process-kill canary. Neither route injects a kill inside a transaction.
 
-`AppRuntimeHarness::new_in_process_stress` is an explicit shared-runtime component/stress
-control. It is not the default acceptance route. Engine scenarios remain engine scenarios.
+Engine scenarios remain engine scenarios.
 The older `ProcessOrchestrator` also uses the shared relay child for locally owned relays;
 its separate versioned node protocol retains its existing capability checks. External
-container/VM relays remain owned by those runners. Both adapters execute the canonical cross-route
+container relays remain owned by the container runner. Both adapters execute the canonical cross-route
 public-state wait before the branch witness; the process report retains bounded assertion evidence.
 No assertion is removed to fit an adapter. Both cross-route recovery regressions run in `just simulator-smoke`.
 
@@ -92,14 +91,12 @@ Private fixture/history diagnostics are diagnostic entrypoints, not extra accept
 
 ## Running consistently
 
-Cargo integration tests build the sibling node helper. For direct report/inventory binaries,
+Cargo integration tests build the sibling node helper. For direct report binaries,
 build the helper in the same profile and feature mode first:
 
 ```sh
 cargo build --release --locked -p cgka-conformance-simulator \
-  --bin cgka-conformance-node --bin cgka-conformance-simulator-report \
-  --bin cgka-conformance-app-inventory
-RUST_MIN_STACK=4194304 target/release/cgka-conformance-app-inventory target/app-inventory-new 7 42 17001
+  --bin cgka-conformance-node --bin cgka-conformance-simulator-report
 python3 scripts/app_stack_campaign.py target/app-campaign-new --mode canary --allow-dirty
 ```
 

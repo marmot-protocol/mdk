@@ -1273,7 +1273,7 @@ async fn record_native_coverage_honors_delivery_loss_guards_and_matches_streamin
     *relay_mock.on_connection_read_at.lock().unwrap() = Some((
         before_part_c + per_look + 1,
         Box::new(move || {
-            let _ = adapter.start_delivery_overflow_recovery(99);
+            adapter.restore_delivery_overflow_guard(99);
         }),
     ));
     let tails_c = client.live_tails(&app, later).await;

@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 use crate::RunnerError;
 
 pub const DISTRIBUTED_CAMPAIGN_MANIFEST_VERSION: &str = "1";
-pub const VM_DRIVER_CONTRACT_VERSION: &str = "1";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DistributedCampaignManifestV1 {
@@ -70,7 +69,6 @@ pub struct DistributedParticipantV1 {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DistributedBackendV1 {
     Container(ContainerBackendV1),
-    VirtualMachine(VirtualMachineBackendV1),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,37 +133,6 @@ impl OciRuntimeV1 {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VirtualMachineBackendV1 {
-    /// Versioned lifecycle contract implemented by the external driver.
-    pub driver_contract_version: String,
-    /// External VM harness. The MDK runner owns the manifest/evidence contract;
-    /// provisioning remains in the dedicated multi-VM repository.
-    pub driver: PathBuf,
-    #[serde(default)]
-    pub driver_args: Vec<String>,
-    /// Idempotent cancellation/cleanup invocation on the same driver. The
-    /// runner executes it after success, failure, or timeout.
-    pub cleanup_args: Vec<String>,
-    /// Campaign-scale wall timeout for the synchronous external driver. This
-    /// is deliberately distinct from the short infrastructure-command timeout
-    /// used for setup and fault mutations.
-    pub timeout_seconds: u64,
-    /// Independent bound for cleanup so a timed-out campaign cannot consume
-    /// the entire cleanup window.
-    pub cleanup_timeout_seconds: u64,
-    pub capabilities: BTreeSet<VirtualMachineCapabilityV1>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VirtualMachineCapabilityV1 {
-    KernelNetworkIsolation,
-    BlockDeviceLatency,
-    FilesystemFaults,
-    HostIsolation,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduledFaultV1 {
     /// External faults are applied before the named canonical Scenario IR
     /// barrier. `CrashParticipantHost` is the exception for the container
@@ -215,10 +182,6 @@ pub enum DistributedFaultV1 {
     },
     StopDatabaseContention {
         participant: String,
-    },
-    SlowBlockDevice {
-        participant: String,
-        latency_ms: u32,
     },
 }
 
@@ -360,16 +323,6 @@ impl DistributedCampaignManifestV1 {
                         "container images must use NAME@sha256:DIGEST or sha256:IMAGE_ID unless the manifest explicitly enables mutable local references",
                     ));
                 }
-                if self
-                    .faults
-                    .iter()
-                    .any(|fault| matches!(fault.action, DistributedFaultV1::SlowBlockDevice { .. }))
-                {
-                    return Err(RunnerError::validation(
-                        "vm_required_for_block_latency",
-                        "slow block-device latency requires the virtual-machine backend",
-                    ));
-                }
                 if self.faults.iter().any(|fault| {
                     matches!(
                         fault.action,
@@ -384,52 +337,7 @@ impl DistributedCampaignManifestV1 {
                 }) {
                     return Err(RunnerError::validation(
                         "container_participant_partition_unsupported",
-                        "container participants communicate through the relay; use a relay partition or a VM backend for participant-to-participant network faults",
-                    ));
-                }
-            }
-            DistributedBackendV1::VirtualMachine(vm) => {
-                if vm.driver_contract_version != VM_DRIVER_CONTRACT_VERSION {
-                    return Err(RunnerError::validation(
-                        "vm_driver_contract_version",
-                        "virtual-machine driver lifecycle contract version is unsupported",
-                    ));
-                }
-                if vm.driver.as_os_str().is_empty() {
-                    return Err(RunnerError::validation(
-                        "vm_driver",
-                        "virtual-machine backend requires an external driver",
-                    ));
-                }
-                if vm.timeout_seconds == 0 {
-                    return Err(RunnerError::validation(
-                        "vm_timeout",
-                        "virtual-machine campaign timeout must be nonzero",
-                    ));
-                }
-                if vm.cleanup_args.is_empty()
-                    || vm.cleanup_timeout_seconds == 0
-                    || !vm
-                        .cleanup_args
-                        .iter()
-                        .any(|argument| argument.contains("{manifest}"))
-                {
-                    return Err(RunnerError::validation(
-                        "vm_cleanup_contract",
-                        "virtual-machine drivers require idempotent cleanup argv targeting {manifest} and a nonzero cleanup timeout",
-                    ));
-                }
-                let required = self.required_vm_capabilities();
-                if required.is_empty() {
-                    return Err(RunnerError::validation(
-                        "unnecessary_vm_backend",
-                        "use the container backend when no VM-only capability is required",
-                    ));
-                }
-                if !required.is_subset(&vm.capabilities) {
-                    return Err(RunnerError::validation(
-                        "missing_vm_capability",
-                        "VM driver does not declare every capability required by the faults",
+                        "container participants communicate through the relay; use a relay partition instead of a participant-to-participant network fault",
                     ));
                 }
             }
@@ -452,54 +360,28 @@ impl DistributedCampaignManifestV1 {
                 "mixed-build campaigns require at least two participant build ids",
             ));
         }
-        if let DistributedBackendV1::Container(container) = &self.backend {
-            let images = self
-                .participants
-                .iter()
-                .map(|participant| {
-                    participant
-                        .container_image
-                        .as_deref()
-                        .unwrap_or(&container.default_participant_image)
-                })
-                .collect::<BTreeSet<_>>();
-            if images.len() < 2 {
-                return Err(RunnerError::validation(
-                    "mixed_build_images",
-                    "mixed-build container campaigns require at least two effective participant images",
-                ));
-            }
+        let DistributedBackendV1::Container(container) = &self.backend;
+        let images = self
+            .participants
+            .iter()
+            .map(|participant| {
+                participant
+                    .container_image
+                    .as_deref()
+                    .unwrap_or(&container.default_participant_image)
+            })
+            .collect::<BTreeSet<_>>();
+        if images.len() < 2 {
+            return Err(RunnerError::validation(
+                "mixed_build_images",
+                "mixed-build container campaigns require at least two effective participant images",
+            ));
         }
         Ok(())
-    }
-
-    pub fn required_vm_capabilities(&self) -> BTreeSet<VirtualMachineCapabilityV1> {
-        self.faults
-            .iter()
-            .filter_map(|fault| fault.action.required_vm_capability())
-            .collect()
     }
 }
 
 impl DistributedFaultV1 {
-    fn required_vm_capability(&self) -> Option<VirtualMachineCapabilityV1> {
-        match self {
-            Self::NetworkPartition { .. }
-            | Self::NetworkHeal { .. }
-            | Self::NetworkShape { .. }
-            | Self::NetworkReset { .. } => Some(VirtualMachineCapabilityV1::KernelNetworkIsolation),
-            Self::FillDisk { .. }
-            | Self::ReleaseDisk { .. }
-            | Self::DatabaseContention { .. }
-            | Self::StopDatabaseContention { .. } => {
-                Some(VirtualMachineCapabilityV1::FilesystemFaults)
-            }
-            Self::CrashParticipantHost { .. } => Some(VirtualMachineCapabilityV1::HostIsolation),
-            Self::SlowBlockDevice { .. } => Some(VirtualMachineCapabilityV1::BlockDeviceLatency),
-            Self::RestartRelay => None,
-        }
-    }
-
     fn participants(&self) -> Vec<&str> {
         match self {
             Self::NetworkPartition { participant, peer }
@@ -516,8 +398,7 @@ impl DistributedFaultV1 {
             | Self::FillDisk { participant, .. }
             | Self::ReleaseDisk { participant }
             | Self::DatabaseContention { participant, .. }
-            | Self::StopDatabaseContention { participant }
-            | Self::SlowBlockDevice { participant, .. } => vec![participant],
+            | Self::StopDatabaseContention { participant } => vec![participant],
             Self::RestartRelay => Vec::new(),
         }
     }
@@ -540,8 +421,7 @@ impl DistributedFaultV1 {
                 bytes_per_worker: 0,
                 ..
             }
-            | Self::DatabaseContention { duration_ms: 0, .. }
-            | Self::SlowBlockDevice { latency_ms: 0, .. } => Err(RunnerError::validation(
+            | Self::DatabaseContention { duration_ms: 0, .. } => Err(RunnerError::validation(
                 "fault_magnitude",
                 "disk fault magnitudes and contention workers must be nonzero",
             )),

@@ -13,7 +13,7 @@
 //! cargo bench -p cgka-engine --bench group_lifecycle
 //! ```
 //!
-//! With `--features pq-ciphersuites-experimental` it also runs the
+//! It also runs the
 //! `pq_group_lifecycle` cases, which repeat create, join, send, ingest and a
 //! blanked-tree self-update on `0x0020`
 //! (`MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44`) beside
@@ -22,7 +22,6 @@
 //!
 //! ```sh
 //! MDK_PQ_LIFECYCLE_ONLY=1 cargo bench -p cgka-engine --bench group_lifecycle \
-//!     --features pq-ciphersuites-experimental
 //! ```
 
 use std::sync::Arc;
@@ -735,9 +734,16 @@ fn install_benchmark_recorder(
         return None;
     }
     let dir = tempfile::tempdir().expect("create benchmark recorder directory");
-    let recorder = marmot_forensics::JsonlRecorder::open(
-        dir.path().join("deferred-preflight.jsonl"),
-        "deferred-preflight-benchmark".into(),
+    let recorder = marmot_forensics::JsonlRecorder::open_v5_with_account_ref(
+        dir.path().join("deferred-preflight-v5.jsonl"),
+        "11".repeat(16),
+        None,
+        marmot_forensics::v5::Producer {
+            mdk_revision: None,
+            build_profile: marmot_forensics::v5::BuildProfile::Debug,
+            platform: marmot_forensics::v5::Platform::Other,
+            host_build: None,
+        },
     )
     .expect("open benchmark recorder");
     audit.swap(Box::new(recorder));
@@ -1088,7 +1094,6 @@ fn bench_canonical_advance_with_history(c: &mut Criterion) {
 
 // ── post-quantum (0x0020) ───────────────────────────────────────────────────
 
-#[cfg(feature = "pq-ciphersuites-experimental")]
 mod post_quantum {
     use super::*;
     use cgka_engine::account_identity_proof::{
@@ -1301,7 +1306,6 @@ fn main() {
     if std::env::var_os("MDK_RELEASE_PROFILE_CPU_ONLY").is_some() {
         bench_create_group(&mut criterion);
     } else if std::env::var_os("MDK_PQ_LIFECYCLE_ONLY").is_some() {
-        #[cfg(feature = "pq-ciphersuites-experimental")]
         post_quantum::bench(&mut criterion);
     } else {
         report_storage_format_sizes(&mut criterion);
@@ -1314,7 +1318,6 @@ fn main() {
         bench_app_message_ingest(&mut criterion);
         bench_rejoin_welcome_with_history(&mut criterion);
         bench_canonical_advance_with_history(&mut criterion);
-        #[cfg(feature = "pq-ciphersuites-experimental")]
         post_quantum::bench(&mut criterion);
     }
     criterion.final_summary();

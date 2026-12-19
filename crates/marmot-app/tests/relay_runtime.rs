@@ -31,7 +31,7 @@ use marmot_app::{
     MediaUploadAttachmentRequest, MediaUploadRequest, MissingRelayListKind, NotificationTrigger,
     NotificationWakeSource, PushPlatform, RetentionSweepStatus, RuntimeMessageUpdate,
     RuntimeNotificationsSubscription, SelfMembership, SignOutOptions, TimelineMessageQuery,
-    TimelinePagination, UserDirectorySearch, UserProfileMetadata, tag_value,
+    TimelinePagination, UserProfileMetadata, tag_value,
 };
 use marmot_forensics::v5::{EndpointRef, Record as V5Record};
 use nostr_sdk::local_relay::{
@@ -2458,12 +2458,13 @@ async fn app_runtime_create_identity_bootstraps_managed_account_and_key_package(
     );
     assert_eq!(
         app.directory()
-            .fetch_current_follow_list_for_account_id(
+            .fetch_current_follow_list_event_for_account_id(
                 &created.account.account_id_hex,
                 vec![endpoint(&url)],
             )
             .await
-            .unwrap(),
+            .unwrap()
+            .map(|current| current.follow_list.follows),
         Some(Vec::new()),
         "a new identity should publish a kind-3 event with no p tags"
     );
@@ -12868,43 +12869,44 @@ async fn user_directory_refresh_precaches_follows_profiles_and_searches_by_radiu
         Some("Bob Builder")
     );
 
-    let bob_results = app
-        .directory()
-        .search_user_directory(UserDirectorySearch {
-            searcher_account_id_hex: alice_id.clone(),
-            query: "builder".into(),
-            radius_start: 0,
-            radius_end: 1,
-            limit: None,
-        })
-        .unwrap();
-    assert_eq!(bob_results[0].account_id_hex, bob_id);
-    assert_eq!(bob_results[0].radius, 1);
+    async fn collect_search(
+        app: &MarmotApp,
+        searcher_account_id_hex: String,
+        query: &str,
+        radius_end: u8,
+    ) -> std::collections::HashMap<String, marmot_app::UserDirectorySearchResult> {
+        let mut sub = app
+            .directory()
+            .search_users(marmot_app::UserSearchParams {
+                searcher_account_id_hex,
+                query: query.into(),
+                radius_start: 0,
+                radius_end,
+                radius_one_seeds: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let mut results = std::collections::HashMap::new();
+        while let Some(update) = sub.next_update().await {
+            for item in update.new_results.into_iter().chain(update.updated_results) {
+                results.insert(item.account_id_hex.clone(), item);
+            }
+        }
+        results
+    }
 
-    let carol_too_close = app
-        .directory()
-        .search_user_directory(UserDirectorySearch {
-            searcher_account_id_hex: alice_id.clone(),
-            query: "carol".into(),
-            radius_start: 0,
-            radius_end: 1,
-            limit: None,
-        })
-        .unwrap();
-    assert!(carol_too_close.is_empty());
+    let bob_results = collect_search(&app, alice_id.clone(), "builder", 1).await;
+    assert_eq!(bob_results[&bob_id].radius, 1);
 
-    let carol_results = app
-        .directory()
-        .search_user_directory(UserDirectorySearch {
-            searcher_account_id_hex: alice_id,
-            query: "carol".into(),
-            radius_start: 0,
-            radius_end: 2,
-            limit: None,
-        })
-        .unwrap();
-    assert_eq!(carol_results[0].account_id_hex, carol_id);
-    assert_eq!(carol_results[0].radius, 2);
+    let carol_too_close = collect_search(&app, alice_id.clone(), "carol", 1).await;
+    assert!(
+        carol_too_close
+            .get(&carol_id)
+            .is_none_or(|result| result.radius == marmot_app::OFF_GRAPH_SEARCH_RADIUS)
+    );
+
+    let carol_results = collect_search(&app, alice_id, "carol", 2).await;
+    assert_eq!(carol_results[&carol_id].radius, 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -13864,9 +13866,7 @@ async fn signing_out_one_device_deletes_only_its_own_key_package_slot() {
     let mut remaining_slots = remaining.iter().filter_map(slot_of).collect::<Vec<_>>();
     remaining_slots.sort();
     assert_eq!(remaining_slots, slots_b);
-    let resolved = inviter
-        .directory()
-        .resolve_member_key_packages(&[account_id.as_str()])
+    let resolved = test_resolve_member_key_packages(&inviter.directory(), &[account_id.as_str()])
         .await
         .unwrap();
     let published_b = inviter
@@ -16093,8 +16093,7 @@ fn assert_invite_after_restart<'a>(
             group_id,
             ..
         } = group;
-        app.directory()
-            .resolve_member_key_packages(&[carol_id.as_str()])
+        test_resolve_member_key_packages(&app.directory(), &[carol_id.as_str()])
             .await
             .unwrap_or_else(|error| {
                 panic!(
@@ -16297,9 +16296,7 @@ async fn independent_sender_outbox_invite_survives_restart(stale_discovery: bool
             .is_none_or(|entry| entry.relay_lists.inbox.relays.is_empty()),
         "sender must not inherit the receiver's already-resolved inbox cache"
     );
-    sender
-        .directory()
-        .resolve_member_key_packages(&[carol_id.as_str()])
+    test_resolve_member_key_packages(&sender.directory(), &[carol_id.as_str()])
         .await
         .unwrap();
     assert_eq!(
@@ -19668,3 +19665,23 @@ mod attachment_retention;
 
 #[path = "relay_runtime/offline_replay.rs"]
 mod offline_replay;
+
+async fn test_resolve_member_key_packages<
+    R: nostr_directory::DirectoryResources + nostr_directory::DirectoryObserver,
+>(
+    directory: &nostr_directory::Directory<R>,
+    member_refs: &[&str],
+) -> Result<Vec<cgka_traits::engine::KeyPackage>, nostr_directory::error::DirectoryError> {
+    let member_refs = member_refs
+        .iter()
+        .map(|member_ref| (*member_ref).to_owned())
+        .collect();
+    Ok(directory
+        .resolve_member_key_packages_for_purpose_for_test(
+            member_refs,
+            nostr_directory::MemberResolutionPurpose::Commit,
+            None,
+        )
+        .await?
+        .key_packages)
+}

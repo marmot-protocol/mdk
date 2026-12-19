@@ -10,14 +10,13 @@ order and the roles agents most often need.
 3. `overview/target-architecture.md`
 4. `overview/current-state.md`
 5. `overview/cgka-engine-quality-and-vectors.md`
-6. `overview/whitenoise-integration-map.md`
-7. `cgka-engine-spec.md`
-8. `cgka-engine-canonicalization-contract.md`
-9. `convergence-reliability-plan.md`
-10. `distributed-convergence.md`
-11. `relay-delivery-telemetry.md`
-12. `relay-observability.md`
-13. `github.com/marmot-protocol/marmot` when the task touches the Marmot protocol specification.
+6. `cgka-engine-spec.md`
+7. `cgka-engine-canonicalization-contract.md`
+8. `convergence-reliability-plan.md`
+9. `distributed-convergence.md`
+10. `relay-delivery-telemetry.md`
+11. `relay-observability.md`
+12. `github.com/marmot-protocol/marmot` when the task touches the Marmot protocol specification.
 
 ## Document roles
 
@@ -36,9 +35,6 @@ order and the roles agents most often need.
 - **Path:** `overview/nostr-consumer-inventory.md`
   - **Role:** Complete Nostr consumer ownership map, shared vs domain-specific guarantees, retired implementations, and
     `#2897` release-build resource verification summary.
-
-- **Path:** `overview/whitenoise-integration-map.md`
-  - **Role:** Current shim map and engine API friction list for whitenoise-rs integration.
 
 - **Path:** `overview/marmot-app-runtime.md`
   - **Role:** `marmot-app` runtime boundary for client applications and the app-core layer under `wn`.
@@ -66,12 +62,6 @@ order and the roles agents most often need.
 - **Path:** `overview/multi-step-state-changes.md`
   - **Role:** No-torn-writes convention for multi-step state changes: validation/mutation ordering, compensation,
     intent-first reconciliation, and reality-reflecting confirmation.
-
-- **Path:** `review/`
-  - **Role:** The 2026-10 architecture review: `README.md` (scope, lenses, evidence rules), `00-system-map.md` and
-    `map-*.md` (Pass 0, descriptive and pinned to a baseline commit), the Pass 1 system pages, and `core-structure.md`
-    (findings and the target crate structure). Keep the map descriptive; findings and recommendations belong on the
-    Pass 1 and Pass 2 pages. Each extraction step's plan is a tracking issue linked from mdk#2360, not a page here.
 
 - **Path:** `further-context/`
   - **Role:** Older or deeper context. Check status and dates before relying on it.

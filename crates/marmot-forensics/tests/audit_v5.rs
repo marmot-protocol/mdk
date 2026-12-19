@@ -719,18 +719,12 @@ fn domain_separated_references_match_portable_vectors() {
 }
 
 #[test]
-fn diagnostics_never_echo_rejected_input_and_v4_remains_current() {
+fn diagnostics_never_echo_rejected_input() {
     let mut v = fixture("observed");
     v["producer"]["host_build"] = json!("PRIVATE_SECRET /arbitrary/path");
     let error = decode(&v).unwrap_err();
     assert!(!error.to_string().contains("PRIVATE_SECRET"));
     assert!(!format!("{error:?}").contains("PRIVATE_SECRET"));
-    assert_eq!(
-        marmot_forensics::AUDIT_LOG_SCHEMA_VERSION,
-        "marmot-forensics-audit/v4"
-    );
-    assert_ne!(SCHEMA_VERSION, marmot_forensics::AUDIT_LOG_SCHEMA_VERSION);
-    assert!(serde_json::from_value::<marmot_forensics::AuditEvent>(fixture("observed")).is_err());
 }
 
 #[test]

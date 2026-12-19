@@ -21,8 +21,7 @@ Local map for simulator source modules. Read `../AGENTS.md` for the agent workfl
 - Keep app process ownership in `app_runtime/process_io.rs`, the public API bridge in `process_backend.rs`, and local
   relay control in `process_relay.rs`; `process_server.rs` dispatches the node helper's private service modes.
   The coordinator must not open participant storage or replace public assertions with private engine observations.
-- Default app acceptance uses one process per participant and a separate relay process. Keep `new_in_process_stress`
-  explicit for shared-runtime diagnostics. Build and freeze matching node/coordinator feature modes before a campaign;
+- Default app acceptance uses one process per participant and a separate relay process. Build and freeze matching node/coordinator feature modes before a campaign;
   preserve the existing protocol, cleanup and execution-layout checks when adding a command.
 
 ## Assertion timing

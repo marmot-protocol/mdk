@@ -1328,11 +1328,6 @@ three-member group from `0x0001` to `0x0020` once every device has the gate on, 
 in the group (the session suite owns the deterministic two-commit race); it checks one successor per chat, unchanged chat lists and unread counts, no kind 462/463 in any
 timeline, and messaging afterwards (`just simulator-pq-auto-upgrade`; see `APP_PATH_COVERAGE.md`).
 
-`cgka-conformance-app-inventory` inventories unchanged generated inputs against the actual public adapter's action
-capabilities before spending runtime budget. Its bounded selection covers twelve engine families and six public
-companions, and `--vectors DIR` recursively inventories fixed scenario fixtures and saved generated inputs.
-It records unsupported cases explicitly; it does not rewrite scenarios, remove assertions, or count preflight as a pass.
-
 ## Byte Fixtures
 
 The `vectors/byte-fixtures/` files are conformance artifacts, but they are not simulator scenarios. They check byte
@@ -1450,17 +1445,6 @@ Set `MDK_RETAIN_FAILED_APP_FIXTURE=1` to retain stopped synthetic app roots on f
 `retained-fixture/manifest.json` names the retained private roots and `relay-publications.json` preserves admitted
 relay events. These artifacts and roots contain sensitive replay material; keep them private, never commit them,
 and use copies for subsequent diagnosis. Retention does not claim a checkpoint taken before the failed action.
-
-`simulator/app_history_repair_diagnostic.rs::large_app_history_prefix_diagnostic` is an ignored diagnostic target.
-Set `MDK_APP_DIAGNOSTIC_INPUT` to the saved case-4 generated input, `MDK_SCENARIO_PROGRESS=1`, and
-`MDK_APP_JOURNEY_ARTIFACTS` to a nonexistent directory. It executes unchanged actions 0–254 and their
-assertions, then retains stopped roots and relay publications on either outcome. It preserves both the original
-input and selected prefix; it omits the unexecuted suffix's final oracles and must not count as a family pass.
-The same target's ignored `retained_history_repair_diagnostic` reopens one private marked root copy against
-the retained relay publication history at its original loopback port. Set `MDK_RETAINED_APP_ROOT` to the copy
-and `MDK_RETAINED_RELAY_FIXTURE` to the retained-fixture directory; the original relay must be stopped.
-It records up to three repair attempts in the copy's `history-repair-attempts.json`. Success proves a new
-attempt can finish after restart, not that the original repair or full scenario succeeded.
 
 The ignored `diagnose_retained_app_replay` test can reopen one stopped synthetic app fixture for a short reconstruction
 observation. Set `MDK_RETAINED_APP_ROOT` to a private copy containing the `replay-diagnostic-fixture` marker. It uses

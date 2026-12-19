@@ -12,7 +12,6 @@ use convergence_campaign_runner::{
 use sha2::{Digest, Sha256};
 
 const LANES: &[CampaignLaneV1] = &[
-    CampaignLaneV1::PullRequest,
     CampaignLaneV1::Nightly,
     CampaignLaneV1::WeeklyManual,
     CampaignLaneV1::ReleaseHardening,
@@ -283,7 +282,8 @@ fn budget_evaluation_rejects_empty_and_inconsistent_observations() {
 
 #[test]
 fn zero_flake_budget_rejects_any_nonzero_flake_rate() {
-    let config = CampaignLaneConfigV1::builtin(CampaignLaneV1::PullRequest);
+    let mut config = CampaignLaneConfigV1::builtin(CampaignLaneV1::Nightly);
+    config.budgets.max_flake_rate_basis_points = 0;
     let evaluation = config.evaluate(CampaignLaneObservationV1 {
         executed_cases: 10_001,
         flaky_cases: 1,
@@ -373,7 +373,9 @@ fn nightly_wall_clock_budget_regression() {
 
 #[test]
 fn budget_evaluation_reports_every_exceeded_dimension() {
-    let config = CampaignLaneConfigV1::builtin(CampaignLaneV1::PullRequest);
+    let mut config = CampaignLaneConfigV1::builtin(CampaignLaneV1::Nightly);
+    config.budgets.max_flake_rate_basis_points = 0;
+    config.budgets.max_flake_retries = 0;
     let evaluation = config.evaluate(CampaignLaneObservationV1 {
         wall_clock_seconds: config.budgets.max_wall_clock_seconds + 1,
         cpu_seconds: config.budgets.max_cpu_seconds + 1,

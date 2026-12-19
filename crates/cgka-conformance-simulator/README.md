@@ -87,10 +87,9 @@ prove.
 | --- | --- | --- |
 | Engine (`EngineHarnessSubject`) | default; `--adapter engine` | `Engine<SqliteAccountStorage>` clients on a deterministic in-memory `TransportBus`. No sockets, but wrapping goes through the real Nostr peeler: group messages use the Marmot kind-445 envelope and Welcomes use NIP-59 gift wraps. Exposes exact MLS state, input ledgers, pending work, and active decryptability. |
 | Retained relay (`RetainedRelaySubject`) | `--adapter retained-relay` | The real engine subject with independent per-relay durable histories instead of a packet bus. Mailboxes are driven by explicit queries, cursors, EOSE, full backfill, and set reconciliation. Offline recovery belongs here, not in a cleared packet-bus partition. |
-| Reference model (`ReferenceModelSubject`) | Rust tests | Independent symbolic-memory adapter for the common logical group/publication/application lifecycle. It does not advertise exact MLS projection or adversarial transport capabilities. |
 | App runtime (`app_runtime`) | `--adapter app-runtime` | Production app operations with one child process and encrypted database root per participant and a separate real local Nostr relay process. Processes share the host's CPU and memory. Public facts only. |
 | Process orchestrator | `cgka-conformance-process` + `cgka-conformance-node` | One account-device per child process over the versioned JSONL node protocol, with private SQLCipher roots and restart. |
-| Containers and VMs | [`convergence-campaign-runner`](../convergence-campaign-runner/) | Real sockets, network namespaces, network faults, mixed builds, and external VM drivers. |
+| Containers | [`convergence-campaign-runner`](../convergence-campaign-runner/) | Real sockets, network namespaces, network faults, and mixed builds. |
 
 Public app, process, and container projections cannot establish exact MLS-private state, durable input dispositions,
 or active decryptability. Pair them with an engine-capable exact control when a claim needs those facts.
@@ -191,10 +190,6 @@ exact semantics.
   after the repository-owned v2 cutover and is rejected before any subject action runs.
 - **Topology.** New scenarios can declare accounts, devices, processes, groups, relays, roles, and binary/policy
   versions. Older client-only vectors receive a visible deterministic topology projection in reports.
-- **Authoring.** `ScenarioAuthoringSpec` is a non-executable authoring layer with deterministic repeat, logical
-  parallel, rate, burst, and barrier lowering into canonical IR
-  ([`schemas/scenario-authoring.v1.schema.json`](schemas/scenario-authoring.v1.schema.json)). Adapters never interpret
-  authoring control flow.
 - **Client labels** are stable logical names. The Rust harness maps them to deterministic Nostr keys, so Welcome
   routing and NIP-59 decryption exercise the same identity shape as production.
 
@@ -663,12 +658,12 @@ The main public types, for writing tests against the crate:
 - `HarnessClient` — wraps `Engine<SqliteAccountStorage>` and the real Nostr transport peeler while keeping delivery in
   memory.
 - `ConvergenceSubject` — the capability-declared boundary between scenario execution and the implementation under
-  test; `EngineHarnessSubject`, `RetainedRelaySubject`, and `ReferenceModelSubject` implement it. Queue and partition
+  test; `EngineHarnessSubject` and `RetainedRelaySubject` implement it. Queue and partition
   mutation live on the separate, explicitly white-box `ConvergenceFaultSubject`. The `virtual_time` capability advances
   one shared paired clock; the `outbound_publication` capability returns transport-ready artifacts through
   non-destructive polling and accepts typed `accepted` / `reached_no_endpoint` outcomes through opaque adapter-owned
   handles.
-- `ScenarioSpec`, `ScenarioAuthoringSpec`, `VectorFixture`, `ScenarioReport`, `FailureCapsuleV1` — the input, fixture,
+- `ScenarioSpec`, `VectorFixture`, `ScenarioReport`, `FailureCapsuleV1` — the input, fixture,
   report, and failure contracts described above.
 - `SubjectProgressSnapshot` and `await_quiescence` — sanitized structural work/deadline contract and the bounded
   fixed-point driver.
@@ -698,8 +693,7 @@ The main public types, for writing tests against the crate:
 
 Binaries: `cgka-conformance-simulator-report` (in-process reports, vectors, capsule replay), `cgka-conformance-campaign`
 (isolated per-case workers), `cgka-conformance-process` and `cgka-conformance-node` (multi-process orchestrator and
-participant), `cgka-conformance-app-inventory` (enumerate existing generated cases for `--adapter app-runtime` replay),
-and `cgka-policy-casegen` (bounded policy cases shared with Tamarin; `just policy-casegen`).
+participant), and `cgka-policy-casegen` (bounded policy cases shared with Tamarin; `just policy-casegen`).
 
 ## Where to put a new test
 

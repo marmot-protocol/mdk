@@ -23,14 +23,9 @@ use cgka_traits::app_components::{
     LEAF_INSTANCE_COMPONENT_ID, NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID, NostrRoutingV1,
     default_group_components,
 };
-#[expect(
-    deprecated,
-    reason = "re-exports the deprecated component ids so hosts keep compiling"
-)]
 pub use cgka_traits::app_components::{
     GROUP_ADMIN_POLICY_COMPONENT, GROUP_ADMIN_POLICY_COMPONENT_ID, GROUP_AVATAR_URL_COMPONENT_ID,
     GROUP_BLOSSOM_IMAGE_COMPONENT, GROUP_BLOSSOM_IMAGE_COMPONENT_ID,
-    GROUP_ENCRYPTED_MEDIA_COMPONENT, GROUP_ENCRYPTED_MEDIA_COMPONENT_ID,
     GROUP_ENCRYPTED_MEDIA_V1_COMPONENT, GROUP_ENCRYPTED_MEDIA_V1_COMPONENT_ID,
     GROUP_ENCRYPTED_MEDIA_V2_COMPONENT, GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
     GROUP_MESSAGE_RETENTION_COMPONENT, GROUP_MESSAGE_RETENTION_COMPONENT_ID,
@@ -429,8 +424,6 @@ pub use media::{
 };
 pub use messages::{is_reserved_app_event_kind, tag_value, tag_values};
 pub use nostr_directory::Directory;
-#[cfg(test)]
-use nostr_directory::USER_DIRECTORY_SEARCH_MAX_FRONTIER;
 pub use nostr_directory::error::DirectoryError;
 #[cfg(test)]
 pub(crate) use nostr_directory::relays_from_relay_list_event;
@@ -444,7 +437,7 @@ pub use nostr_directory::{
     MAX_FOLLOW_AVAILABILITY_RELAY_FETCHES, MAX_FOLLOW_AVAILABILITY_TARGETS, MatchQuality,
     MatchedField, MemberKeyPackagePrewarmSummary, MemberResolutionOutcome, MemberResolutionPolicy,
     MemberResolutionStatus, OFF_GRAPH_SEARCH_RADIUS, SearchUpdateTrigger,
-    UserDirectoryLocalAccount, UserDirectoryRecord, UserDirectoryRefresh, UserDirectorySearch,
+    UserDirectoryLocalAccount, UserDirectoryRecord, UserDirectoryRefresh,
     UserDirectorySearchResult, UserProfileMetadata, UserSearchParams, UserSearchSubscription,
     UserSearchUpdate, sort_user_search_results,
 };

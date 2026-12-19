@@ -1738,7 +1738,7 @@ fn deferred_peel_retries_after_epoch_advance() {
 fn deferred_peel_redeferral_records_no_self_transition() {
     let dir = tempfile::TempDir::new().unwrap();
     let audit_path = dir.path().join("audit.jsonl");
-    let recorder = marmot_forensics::JsonlRecorder::open(&audit_path, "carol".into()).unwrap();
+    let recorder = crate::support::open_test_audit_recorder(&audit_path, "carol");
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let peeler = CountingEpochGatePeeler::new();
     let mut carol = EngineBuilder::new(storage.clone())
@@ -1801,11 +1801,9 @@ fn deferred_peel_redeferral_records_no_self_transition() {
     );
 
     drop(carol);
-    let stuck_hex = hex::encode(stuck_app.id.as_slice());
-    let self_transitions = std::fs::read_to_string(&audit_path)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str::<marmot_forensics::AuditEvent>(line).unwrap())
+    let stuck_hex = crate::support::v5_msg_ref(&stuck_app.id);
+    let self_transitions = crate::support::read_operational_audit_rows(&audit_path)
+        .into_iter()
         .filter(|event| {
             matches!(
                 &event.kind,

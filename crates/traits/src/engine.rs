@@ -1184,8 +1184,7 @@ pub enum GroupEvent {
 }
 
 /// Request shape for [`CgkaEngine::create_group`]. Carries the intended
-/// transports so the engine can populate the right extensions (per
-/// `docs/marmot-architecture/further-context/cgka-engine-design.md:431-440`).
+/// transports so the engine can populate the right extensions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CreateGroupRequest {
     pub name: String,

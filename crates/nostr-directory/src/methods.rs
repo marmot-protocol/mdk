@@ -9,7 +9,7 @@
 //! follow list is in [`crate::profile_publication`].
 
 use crate::error::{DirectoryError, blocking_directory_task};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use cgka_traits::TransportEndpoint;
 use nostr_sdk::prelude::PublicKey;
@@ -29,24 +29,18 @@ use crate::published_records::{
 };
 use crate::records::{
     CachedIdentityProjection, CurrentFollowList, FetchedFollowList, MAX_CACHED_IDENTITY_PAGE_SIZE,
-    UserDirectoryRecord, UserDirectoryRefresh, UserDirectorySearch, UserDirectorySearchResult,
-    UserProfileMetadata, cached_identity_projection, display_name_for_profile,
-    latest_current_follow_list_from_records, latest_follow_list_from_records,
-    latest_fresh_profiles_from_records, upsert_newer_directory_entry,
-    user_directory_record_from_public, user_record_match,
+    UserDirectoryRecord, UserDirectoryRefresh, UserProfileMetadata, cached_identity_projection,
+    display_name_for_profile, latest_current_follow_list_from_records,
+    latest_follow_list_from_records, latest_fresh_profiles_from_records,
+    upsert_newer_directory_entry, user_directory_record_from_public,
 };
 use crate::{
     AccountRelayListStatus, FetchedKeyPackage, KIND_NOSTR_CONTACT_LIST, KIND_NOSTR_METADATA,
     MissingRelayListKind, push_unique_strings,
 };
-use crate::{
-    DirectoryCache, hydrate_directory_record, plan_directory_sync, sort_user_search_results,
-};
+use crate::{hydrate_directory_record, plan_directory_sync};
 use transport_nostr::DirectorySyncPlan;
 use transport_nostr::{DirectoryEventQuery, DirectoryRelayEventRecord as RelayEventRecord};
-
-pub(crate) const USER_DIRECTORY_SEARCH_MAX_VISITED: usize = 8192;
-pub const USER_DIRECTORY_SEARCH_MAX_FRONTIER: usize = 4096;
 
 impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
     /// Resolve batched profile names with first-cache precedence, then local labels.
@@ -657,38 +651,6 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         Ok((fetched, source))
     }
 
-    pub async fn refresh_directory_entry_for_account_id(
-        &self,
-        account_id_hex: &str,
-        bootstrap_relays: Vec<TransportEndpoint>,
-    ) -> Result<UserDirectoryRecord, DirectoryError> {
-        let status = if bootstrap_relays.is_empty() {
-            let directory = self.clone();
-            let account_id = account_id_hex.to_owned();
-            blocking_directory_task(move || directory.cached_relay_list_status(&account_id)).await?
-        } else {
-            self.fetch_relay_list_status(account_id_hex, bootstrap_relays)
-                .await?
-        };
-        {
-            let directory = self.clone();
-            let account_id = account_id_hex.to_owned();
-            let remembered = status.clone();
-            blocking_directory_task(move || {
-                directory.remember_directory_relay_lists(&account_id, &remembered)
-            })
-            .await?;
-        }
-        let directory = self.clone();
-        let account_id = account_id_hex.to_owned();
-        blocking_directory_task(move || {
-            directory
-                .directory_entry(&account_id)?
-                .ok_or_else(|| DirectoryError::MissingDirectoryEntry(account_id))
-        })
-        .await
-    }
-
     pub fn directory_entry_for_account_id(
         &self,
         account_id_hex: &str,
@@ -785,46 +747,6 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             follow_count: follow_list.follows.len(),
             profile_count,
         })
-    }
-
-    pub fn search_user_directory(
-        &self,
-        search: UserDirectorySearch,
-    ) -> Result<Vec<UserDirectorySearchResult>, DirectoryError> {
-        search.validate()?;
-        let records =
-            self.directory_search_records(&search.searcher_account_id_hex, search.radius_end)?;
-        let query = storage_sqlite::normalize_search_text(&search.query);
-        if query.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let follows =
-            self.cached_search_follows(&parse_account_id_hex(&search.searcher_account_id_hex)?)?;
-        let mut results = Vec::new();
-        for (record, radius) in records {
-            if radius < search.radius_start || radius > search.radius_end {
-                continue;
-            }
-            let Some(search_match) = user_record_match(&record, &query) else {
-                continue;
-            };
-            results.push(UserDirectorySearchResult {
-                is_followed_by_searcher: follows.contains(&record.account_id_hex),
-                account_id_hex: record.account_id_hex.clone(),
-                npub: record.npub.clone(),
-                radius,
-                matched_field: search_match.field,
-                match_quality: search_match.quality,
-                provider_rank: None,
-                profile: record.profile.clone(),
-            });
-        }
-        sort_user_search_results(&mut results);
-        if let Some(limit) = search.limit {
-            results.truncate(limit);
-        }
-        Ok(results)
     }
 
     pub fn account_relay_list_status_for_account_id(
@@ -1014,17 +936,6 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             blocking_directory_task(move || directory.directory_entry(&account_id)).await?
         };
         Ok(cached_or_unknown_follow_list(cached_entry, source_relays))
-    }
-
-    pub async fn fetch_current_follow_list_for_account_id(
-        &self,
-        account_id_hex: &str,
-        source_relays: Vec<TransportEndpoint>,
-    ) -> Result<Option<Vec<String>>, DirectoryError> {
-        Ok(self
-            .fetch_current_follow_list_event_for_account_id(account_id_hex, source_relays)
-            .await?
-            .map(|current| current.follow_list.follows))
     }
 
     /// Fetch the account's current kind-3 event whole, for an edit that must
@@ -1283,74 +1194,6 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             known_user_ids,
             None,
         ))
-    }
-
-    fn directory_search_records(
-        &self,
-        searcher_account_id_hex: &str,
-        radius_end: u8,
-    ) -> Result<Vec<(UserDirectoryRecord, u8)>, DirectoryError> {
-        let mut records = Vec::new();
-        let mut seen = HashSet::new();
-        let mut frontier = vec![parse_account_id_hex(searcher_account_id_hex)?];
-        let caches = self.resources.current_caches()?;
-        // One instant for the whole traversal: a layer must not disagree with
-        // itself about whether a cached profile has expired.
-        let now = crate::unix_now_seconds() as i64;
-
-        for radius in 0..=radius_end {
-            let mut next = Vec::new();
-            frontier.sort();
-            frontier.dedup();
-
-            for account_id in frontier {
-                if seen.len() >= USER_DIRECTORY_SEARCH_MAX_VISITED {
-                    return Ok(records);
-                }
-                if !seen.insert(account_id.clone()) {
-                    continue;
-                }
-
-                let Some(mut record) =
-                    Self::directory_search_record_from_caches(&caches, &account_id, now)?
-                else {
-                    continue;
-                };
-                if radius == 0 {
-                    record.follows = self
-                        .cached_search_follow_list(&account_id)?
-                        .unwrap_or_default();
-                }
-                if radius < radius_end {
-                    for follow in &record.follows {
-                        if next.len() >= USER_DIRECTORY_SEARCH_MAX_FRONTIER {
-                            break;
-                        }
-                        if !seen.contains(follow) {
-                            next.push(follow.clone());
-                        }
-                    }
-                }
-                records.push((record, radius));
-            }
-
-            frontier = next;
-        }
-
-        Ok(records)
-    }
-
-    fn directory_search_record_from_caches(
-        caches: &[DirectoryCache],
-        account_id_hex: &str,
-        now: i64,
-    ) -> Result<Option<UserDirectoryRecord>, DirectoryError> {
-        for cache in caches {
-            if let Some(entry) = cache.search_record(account_id_hex, now)? {
-                return Ok(Some(entry));
-            }
-        }
-        Ok(None)
     }
 }
 

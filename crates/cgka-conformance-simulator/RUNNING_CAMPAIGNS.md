@@ -62,22 +62,6 @@ or drive participant state to create readiness. If no connection appears, or it 
 cut, the existing zero-cut refusal remains a failure. Cancellation during readiness leaves the relay
 available, and cancellation during an outage restores availability.
 
-For an app failure that needs stopped databases and relay history, explicitly run the ignored
-`saved_app_recovery_diagnostic` test in `app_history_repair_diagnostic`. Set
-`MDK_APP_DIAGNOSTIC_INPUT` to the exact saved input, `MDK_APP_JOURNEY_ARTIFACTS` to a fresh private
-output path, and `MDK_APP_PROCESS_NODE` to a frozen matching node binary. The diagnostic preserves
-the scenario and its expectations, then captures public state and a stopped private fixture.
-Optionally set `MDK_APP_DIAGNOSTIC_RECOVERY_CLIENT` to probe a failing run with a 30-second wait,
-another full-history repair, and reopen plus repair. These probes follow the original report and
-never change its verdict. A successful diagnostic test means evidence capture succeeded; check
-`result.json`'s `scenario_passed` and `report.json` for the actual scenario result. Retained fixtures
-contain sensitive state and must remain owner-only and uncommitted.
-
-```sh
-cargo test --release --locked -p cgka-conformance-simulator \
-  --test simulator app_history_repair_diagnostic::saved_app_recovery_diagnostic -- --ignored --exact
-```
-
 To recheck retained process evidence without executing its workload again, build
 `cgka-conformance-process` and run:
 
