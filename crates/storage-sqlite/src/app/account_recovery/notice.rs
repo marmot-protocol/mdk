@@ -66,15 +66,6 @@ mod tests {
     use crate::TransportReconciliationRoute;
     use crate::base::test_support::{gid, sample_group};
 
-    fn fixture() -> SqliteAccountStorage {
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        store
-            .app_storage()
-            .ensure_account_projection("alice")
-            .unwrap();
-        store
-    }
-
     fn arm(store: &SqliteAccountStorage, epoch: u64) {
         store
             .app_storage()

@@ -811,94 +811,42 @@ mod tests {
 
     #[test]
     fn loss_goal_floor_is_a_running_minimum_until_any_charge_is_unknown() {
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        store
-            .app_storage()
-            .ensure_account_projection("alice")
-            .unwrap();
-        let floor = |store: &SqliteAccountStorage| {
-            store
-                .app_storage()
-                .recovery_loss_goal_floor("alice", RecoveryLossCause::Queue)
+        let app = fixture().app_storage();
+        let floor = || {
+            app.recovery_loss_goal_floor("alice", RecoveryLossCause::Queue)
                 .unwrap()
         };
-        assert_eq!(floor(&store), None, "no loss has no bound to certify");
-        store
-            .app_storage()
-            .record_account_recovery_loss_bounded(
+        let lose = |token, count, bound| {
+            app.record_account_recovery_loss_bounded(
                 "alice",
                 RecoveryLossCause::Queue,
-                7,
+                token,
+                count,
                 1,
-                1,
-                Some(500),
+                bound,
             )
             .unwrap();
-        assert_eq!(floor(&store), Some(500));
+        };
+        assert_eq!(floor(), None, "no loss has no bound to certify");
+        lose(7, 1, Some(500));
+        assert_eq!(floor(), Some(500));
         // A later drop can carry an earlier timestamp, as NIP-59 wraps do.
-        store
-            .app_storage()
-            .record_account_recovery_loss_bounded(
-                "alice",
-                RecoveryLossCause::Queue,
-                7,
-                2,
-                1,
-                Some(300),
-            )
-            .unwrap();
-        store
-            .app_storage()
-            .record_account_recovery_loss_bounded(
-                "alice",
-                RecoveryLossCause::Queue,
-                7,
-                3,
-                1,
-                Some(900),
-            )
-            .unwrap();
-        assert_eq!(floor(&store), Some(300));
-        store
-            .app_storage()
-            .record_account_recovery_loss_bounded(
-                "alice",
-                RecoveryLossCause::Queue,
-                8,
-                1,
-                1,
-                Some(200),
-            )
-            .unwrap();
-        assert_eq!(floor(&store), Some(200), "every generation contributes");
+        lose(7, 2, Some(300));
+        lose(7, 3, Some(900));
+        assert_eq!(floor(), Some(300));
+        lose(8, 1, Some(200));
+        assert_eq!(floor(), Some(200), "every generation contributes");
         // A charge with no known time leaves the whole goal unbounded.
-        store
-            .app_storage()
-            .record_account_recovery_loss_bounded("alice", RecoveryLossCause::Queue, 8, 2, 1, None)
-            .unwrap();
-        assert_eq!(floor(&store), None);
-        store
-            .app_storage()
-            .record_account_recovery_loss_bounded(
-                "alice",
-                RecoveryLossCause::Queue,
-                8,
-                3,
-                1,
-                Some(100),
-            )
-            .unwrap();
-        assert_eq!(floor(&store), None, "an unknown charge stays unknown");
+        lose(8, 2, None);
+        assert_eq!(floor(), None);
+        lose(8, 3, Some(100));
+        assert_eq!(floor(), None, "an unknown charge stays unknown");
         // Rows written without a bound, including every pre-migration row,
         // are unknown too.
-        store
-            .app_storage()
-            .record_account_recovery_loss("alice", RecoveryLossCause::NotificationConsumer, 9, 0, 1)
+        app.record_account_recovery_loss("alice", RecoveryLossCause::NotificationConsumer, 9, 0, 1)
             .unwrap();
         assert_eq!(
-            store
-                .app_storage()
-                .recovery_loss_goal_floor("alice", RecoveryLossCause::NotificationConsumer)
+            app.recovery_loss_goal_floor("alice", RecoveryLossCause::NotificationConsumer)
                 .unwrap(),
             None
         );
@@ -910,9 +858,8 @@ mod tests {
     #[test]
     fn loss_reach_is_each_routes_lowest_unresolved_bound() {
         use RecoveryLossCause::{NotificationConsumer, Queue};
-        let store = SqliteAccountStorage::in_memory().unwrap();
+        let store = fixture();
         let app = store.app_storage();
-        app.ensure_account_projection("alice").unwrap();
         let reach = |cause| app.recovery_loss_reach("alice", cause).unwrap();
         let group = |byte| TransportReconciliationRoute::Group([byte; 32]);
         let inbox = TransportReconciliationRoute::Inbox;
@@ -969,25 +916,22 @@ mod tests {
 
     #[test]
     fn loss_snapshot_preserves_every_generation_with_constant_capture_memory() {
-        let store = SqliteAccountStorage::in_memory().unwrap();
+        let store = fixture();
         let app = store.app_storage();
-        app.ensure_account_projection("alice").unwrap();
         store.lock().unwrap().execute_batch("WITH RECURSIVE n(x) AS (SELECT 0 UNION ALL SELECT x+1 FROM n WHERE x<1023)
             INSERT INTO account_delivery_loss_evidence(account_label,cause,marker_token,pending_since,dropped_count)
             SELECT 'alice',x%2,x,1,0 FROM n;").unwrap();
-        let before = app
-            .recovery_loss_snapshot("alice", RecoveryLossCause::Queue)
-            .unwrap();
+        let snapshot = || {
+            app.recovery_loss_snapshot("alice", RecoveryLossCause::Queue)
+                .unwrap()
+        };
+        let before = snapshot();
         assert_eq!(before.rows, 512);
         const {
             assert!(!std::mem::needs_drop::<RecoveryLossSnapshot>());
             assert!(std::mem::size_of::<RecoveryLossSnapshot>() == 40);
         }
-        assert!(
-            app.recovery_loss_snapshot("alice", RecoveryLossCause::Queue)
-                .unwrap()
-                == before
-        );
+        assert!(snapshot() == before);
         assert_eq!(
             app.recovery_loss_watermarks("alice", RecoveryLossCause::NotificationConsumer)
                 .unwrap()
@@ -997,20 +941,14 @@ mod tests {
         app.record_account_recovery_loss("alice", RecoveryLossCause::Queue, 0, 1, 2)
             .unwrap();
         assert!(
-            app.recovery_loss_snapshot("alice", RecoveryLossCause::Queue)
-                .unwrap()
-                != before,
+            snapshot() != before,
             "the earliest generation is still part of the commitment"
         );
-        let changed = app
-            .recovery_loss_snapshot("alice", RecoveryLossCause::Queue)
-            .unwrap();
+        let changed = snapshot();
         app.record_account_recovery_loss("alice", RecoveryLossCause::Queue, 0, 1, 3)
             .unwrap();
         assert!(
-            app.recovery_loss_snapshot("alice", RecoveryLossCause::Queue)
-                .unwrap()
-                == changed,
+            snapshot() == changed,
             "a duplicate observation creates no other generation"
         );
         assert_eq!(
@@ -1046,14 +984,16 @@ mod tests {
                 .unwrap()
                 .app_storage();
             app.ensure_account_projection("alice").unwrap();
-            app.record_account_recovery_loss("alice", RecoveryLossCause::Queue, 11, 3, 5)
+            for (token, count, now) in [(11, 3, 5), (11, 7, 9), (11, 2, 10), (12, 1, 11)] {
+                app.record_account_recovery_loss(
+                    "alice",
+                    RecoveryLossCause::Queue,
+                    token,
+                    count,
+                    now,
+                )
                 .unwrap();
-            app.record_account_recovery_loss("alice", RecoveryLossCause::Queue, 11, 7, 9)
-                .unwrap();
-            app.record_account_recovery_loss("alice", RecoveryLossCause::Queue, 11, 2, 10)
-                .unwrap();
-            app.record_account_recovery_loss("alice", RecoveryLossCause::Queue, 12, 1, 11)
-                .unwrap();
+            }
             assert_eq!(generations(&app), vec![(11, 5, 7), (12, 11, 1)]);
         }
         let app = SqliteAccountStorage::open_encrypted(&path, &key)
@@ -1072,38 +1012,41 @@ mod tests {
         );
     }
 
+    const NOW: u64 = 10_000_000;
+    const W: u64 = NOW - 100_000;
+    const R1: &str = "wss://r1.example";
+
+    fn import_route(route: TransportReconciliationRoute) -> RecoveryLossImportRoute {
+        RecoveryLossImportRoute {
+            route,
+            required_relays: vec![R1.into()],
+        }
+    }
+
+    fn import_input(routes: &[RecoveryLossImportRoute]) -> RecoveryLossImportInput<'_> {
+        RecoveryLossImportInput {
+            routes,
+            retention_floor_seconds: W,
+            now_seconds: NOW,
+        }
+    }
+
     /// Ongoing loss import belongs to the ledger, preserves newer fetch proofs
     /// on duplicate evidence, reopens debt when a generation grows, and
     /// refuses stale reclamation snapshots.
     #[test]
     fn ledger_loss_import_preserves_newer_proof_and_reclaims_exact_watermarks() {
-        const NOW: u64 = 10_000_000;
-        const W: u64 = NOW - 100_000;
-        const R1: &str = "wss://r1.example";
         let group_a = TransportReconciliationRoute::Group([0xaa; 32]);
         let group_b = TransportReconciliationRoute::Group([0xbb; 32]);
-        let store = SqliteAccountStorage::in_memory().unwrap();
+        let store = fixture();
         let app = store.app_storage();
-        app.ensure_account_projection("alice").unwrap();
         let routes = [
-            RecoveryLossImportRoute {
-                route: TransportReconciliationRoute::Inbox,
-                required_relays: vec![R1.into()],
-            },
-            RecoveryLossImportRoute {
-                route: group_a.clone(),
-                required_relays: vec![R1.into()],
-            },
-            RecoveryLossImportRoute {
-                route: group_b.clone(),
-                required_relays: vec![R1.into()],
-            },
-        ];
-        let input = RecoveryLossImportInput {
-            routes: &routes,
-            retention_floor_seconds: W,
-            now_seconds: NOW,
-        };
+            TransportReconciliationRoute::Inbox,
+            group_a.clone(),
+            group_b.clone(),
+        ]
+        .map(import_route);
+        let input = import_input(&routes);
         let prove = |route: &TransportReconciliationRoute| {
             app.record_recovery_coverage(
                 &[crate::RecoveryCoverageSlice {
@@ -1196,34 +1139,18 @@ mod tests {
     /// while routed queue loss parks only its named route.
     #[test]
     fn ledger_loss_import_parks_below_retention_debt_and_rolls_back_atomically() {
-        const NOW: u64 = 10_000_000;
-        const W: u64 = NOW - 100_000;
-        const R1: &str = "wss://r1.example";
         let group_a = TransportReconciliationRoute::Group([0xaa; 32]);
         let group_b = TransportReconciliationRoute::Group([0xbb; 32]);
         for routed in [true, false] {
-            let store = SqliteAccountStorage::in_memory().unwrap();
+            let store = fixture();
             let app = store.app_storage();
-            app.ensure_account_projection("alice").unwrap();
             let routes = [
-                RecoveryLossImportRoute {
-                    route: TransportReconciliationRoute::Inbox,
-                    required_relays: vec![R1.into()],
-                },
-                RecoveryLossImportRoute {
-                    route: group_a.clone(),
-                    required_relays: vec![R1.into()],
-                },
-                RecoveryLossImportRoute {
-                    route: group_b.clone(),
-                    required_relays: vec![R1.into()],
-                },
-            ];
-            let input = RecoveryLossImportInput {
-                routes: &routes,
-                retention_floor_seconds: W,
-                now_seconds: NOW,
-            };
+                TransportReconciliationRoute::Inbox,
+                group_a.clone(),
+                group_b.clone(),
+            ]
+            .map(import_route);
+            let input = import_input(&routes);
             let named = [(group_a.clone(), W - 10)];
             app.record_account_recovery_loss_routed(
                 "alice",
@@ -1264,24 +1191,10 @@ mod tests {
         }
 
         // Atomic rollback on mid-import failure.
-        let store = SqliteAccountStorage::in_memory().unwrap();
+        let store = fixture();
         let app = store.app_storage();
-        app.ensure_account_projection("alice").unwrap();
-        let routes = [
-            RecoveryLossImportRoute {
-                route: TransportReconciliationRoute::Inbox,
-                required_relays: vec![R1.into()],
-            },
-            RecoveryLossImportRoute {
-                route: group_a.clone(),
-                required_relays: vec![R1.into()],
-            },
-        ];
-        let input = RecoveryLossImportInput {
-            routes: &routes,
-            retention_floor_seconds: W,
-            now_seconds: NOW,
-        };
+        let routes = [TransportReconciliationRoute::Inbox, group_a.clone()].map(import_route);
+        let input = import_input(&routes);
         for (cause, token) in [
             (RecoveryLossCause::Queue, 32),
             (RecoveryLossCause::NotificationConsumer, 33),

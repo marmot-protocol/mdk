@@ -743,7 +743,6 @@ impl SqliteAppStorage {
             return Err(invalid("invalid attachment candidate limit"));
         }
         let conn = self.lock()?;
-        let epoch = epoch(&conn)?;
         // Seek only due work before ordering eligible candidates by priority. The
         // explicit-only index also skips paused automatic work. Future backoff
         // and live leases must not be visited on every worker wakeup.
@@ -758,16 +757,7 @@ impl SqliteAppStorage {
             ORDER BY explicit_request DESC,priority_at DESC,due,token LIMIT ?2",
             super::outgoing::STAGED_UPLOAD_MATCH
         );
-        let mut stmt = conn.prepare(&sql).storage()?;
-        stmt.query_map(params![u64_to_i64(now)?, limit as i64], |r| {
-            Ok(AttachmentAssetRef {
-                store_epoch: epoch.clone(),
-                token: r.get(0)?,
-            })
-        })
-        .storage()?
-        .collect::<Result<Vec<_>, _>>()
-        .storage()
+        due_references(&conn, &sql, now, limit)
     }
 
     pub fn attachment_request_is_explicit(
