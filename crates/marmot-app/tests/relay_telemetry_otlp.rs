@@ -24,7 +24,6 @@ struct CapturedRequest {
     path: String,
     authorization: Option<String>,
     content_type: Option<String>,
-    body_len: usize,
     body: Vec<u8>,
 }
 
@@ -37,67 +36,16 @@ fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 async fn capture_one_request(listener: TcpListener, tx: oneshot::Sender<CapturedRequest>) {
     // A restarted exporter can abandon a push it already connected, so skip
     // connections that close before delivering a whole request.
-    'accept: loop {
-        let Ok((mut stream, _)) = listener.accept().await else {
-            return;
+    while let Ok((mut stream, _)) = listener.accept().await {
+        let Some(request) = read_request(&mut stream).await else {
+            continue;
         };
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 4096];
-        loop {
-            let read = match stream.read(&mut chunk).await {
-                Ok(0) | Err(_) => continue 'accept,
-                Ok(read) => read,
-            };
-            buf.extend_from_slice(&chunk[..read]);
-
-            let Some(header_end) = find_subsequence(&buf, b"\r\n\r\n").map(|pos| pos + 4) else {
-                continue;
-            };
-            let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
-            let content_length = headers
-                .lines()
-                .find_map(|line| {
-                    line.to_ascii_lowercase()
-                        .strip_prefix("content-length:")
-                        .and_then(|value| value.trim().parse::<usize>().ok())
-                })
-                .unwrap_or(0);
-            while buf.len() < header_end + content_length {
-                match stream.read(&mut chunk).await {
-                    Ok(0) | Err(_) => continue 'accept,
-                    Ok(read) => buf.extend_from_slice(&chunk[..read]),
-                }
-            }
-
-            let request_line = headers.lines().next().unwrap_or_default();
-            let mut parts = request_line.split_whitespace();
-            let method = parts.next().unwrap_or_default().to_owned();
-            let path = parts.next().unwrap_or_default().to_owned();
-            let header_value = |name: &str| {
-                let prefix = format!("{name}:");
-                headers.lines().find_map(|line| {
-                    line.get(..prefix.len())
-                        .is_some_and(|candidate| candidate.eq_ignore_ascii_case(&prefix))
-                        .then(|| line[prefix.len()..].trim().to_owned())
-                })
-            };
-            let content_type = header_value("content-type");
-            let authorization = header_value("authorization");
-
-            let _ = stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
-                .await;
-            let _ = stream.shutdown().await;
-            let _ = tx.send(CapturedRequest {
-                method,
-                path,
-                authorization,
-                content_type,
-                body_len: content_length,
-                body: buf[header_end..header_end + content_length].to_vec(),
-            });
-            return;
-        }
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .await;
+        let _ = stream.shutdown().await;
+        let _ = tx.send(request);
+        return;
     }
 }
 
@@ -146,7 +94,7 @@ async fn read_request(stream: &mut tokio::net::TcpStream) -> Option<CapturedRequ
             .unwrap_or(0);
         while buf.len() < header_end + content_length {
             match stream.read(&mut chunk).await {
-                Ok(0) | Err(_) => break,
+                Ok(0) | Err(_) => return None,
                 Ok(read) => buf.extend_from_slice(&chunk[..read]),
             }
         }
@@ -168,15 +116,14 @@ async fn read_request(stream: &mut tokio::net::TcpStream) -> Option<CapturedRequ
             path,
             authorization: header_value("authorization"),
             content_type: header_value("content-type"),
-            body_len: content_length,
             body: buf[header_end..header_end + content_length].to_vec(),
         });
     }
 }
 
-fn runtime_config(endpoint: impl Into<String>) -> RelayTelemetryRuntimeConfig {
+fn runtime_config(otlp_endpoint: Option<String>) -> RelayTelemetryRuntimeConfig {
     RelayTelemetryRuntimeConfig {
-        otlp_endpoint: Some(endpoint.into()),
+        otlp_endpoint,
         authorization_bearer_token: Some("test-token".to_owned()),
         resource: Some(RelayTelemetryResource {
             service_version: "1.4.2".to_owned(),
@@ -190,20 +137,31 @@ fn runtime_config(endpoint: impl Into<String>) -> RelayTelemetryRuntimeConfig {
     }
 }
 
-fn runtime_config_without_endpoint() -> RelayTelemetryRuntimeConfig {
-    RelayTelemetryRuntimeConfig {
-        otlp_endpoint: None,
-        authorization_bearer_token: Some("test-token".to_owned()),
-        resource: Some(RelayTelemetryResource {
-            service_version: "1.4.2".to_owned(),
-            service_instance_id: "8e1ca50b-05a2-4c31-a31c-1e69c75a9366".to_owned(),
-            deployment_environment: "staging".to_owned(),
-            tenant: "mdk-ios".to_owned(),
-            os_type: "ios".to_owned(),
-            os_version: "17.5".to_owned(),
-            device_model_identifier: None,
-        }),
+impl CapturedRequest {
+    fn assert_protobuf(&self) {
+        assert_eq!(self.content_type.as_deref(), Some("application/x-protobuf"));
+        assert!(!self.body.is_empty(), "OTLP protobuf body is non-empty");
     }
+}
+
+async fn captured_metrics(rx: oneshot::Receiver<CapturedRequest>) -> CapturedRequest {
+    let captured = tokio::time::timeout(Duration::from_secs(5), rx)
+        .await
+        .expect("runtime exporter pushed in time")
+        .expect("captured request");
+    assert_eq!(captured.method, "POST");
+    assert_eq!(captured.path, "/v1/metrics");
+    captured
+}
+
+fn enable_telemetry(runtime: &MarmotAppRuntime) {
+    runtime.set_usage_diagnostics_consent(true).unwrap();
+    runtime
+        .set_relay_telemetry_settings(RelayTelemetrySettings {
+            export_enabled: true,
+            export_interval_seconds: 10,
+        })
+        .expect("telemetry settings persist");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -227,7 +185,7 @@ async fn export_once_pushes_otlp_metrics_over_http() {
         let exporter = marmot_app::RelayTelemetryExporter::new(
             &relay_plane,
             RelayTelemetryExportConfig::enabled(endpoint.clone())
-                .with_runtime_config(runtime_config(endpoint)),
+                .with_runtime_config(runtime_config(Some(endpoint))),
             consent_permit(),
         )
         .expect("opted-in exporter is constructed");
@@ -255,11 +213,7 @@ async fn export_once_pushes_otlp_metrics_over_http() {
             count
         );
         assert_eq!(captured.authorization.as_deref(), Some("Bearer test-token"));
-        assert_eq!(
-            captured.content_type.as_deref(),
-            Some("application/x-protobuf")
-        );
-        assert!(captured.body_len > 0, "OTLP protobuf body is non-empty");
+        captured.assert_protobuf();
 
         server.await.unwrap();
     }
@@ -278,7 +232,7 @@ async fn export_retries_transient_collector_failures_within_interval() {
         &relay_plane,
         RelayTelemetryExportConfig::enabled(endpoint.clone())
             .with_interval(Duration::from_secs(1))
-            .with_runtime_config(runtime_config(endpoint)),
+            .with_runtime_config(runtime_config(Some(endpoint))),
         consent_permit(),
     )
     .expect("opted-in exporter is constructed");
@@ -322,27 +276,14 @@ async fn running_runtime_pushes_after_telemetry_settings_toggle() {
     runtime.start().await.expect("runtime starts");
 
     runtime
-        .set_relay_telemetry_runtime_config(runtime_config(format!("http://{addr}/v1/metrics")))
+        .set_relay_telemetry_runtime_config(runtime_config(Some(format!(
+            "http://{addr}/v1/metrics"
+        ))))
         .expect("runtime telemetry metadata is accepted");
-    runtime.set_usage_diagnostics_consent(true).unwrap();
-    runtime
-        .set_relay_telemetry_settings(RelayTelemetrySettings {
-            export_enabled: true,
-            export_interval_seconds: 10,
-        })
-        .expect("telemetry settings persist");
+    enable_telemetry(&runtime);
 
-    let captured = tokio::time::timeout(Duration::from_secs(5), rx)
-        .await
-        .expect("runtime exporter pushed in time")
-        .expect("captured request");
-    assert_eq!(captured.method, "POST");
-    assert_eq!(captured.path, "/v1/metrics");
-    assert_eq!(
-        captured.content_type.as_deref(),
-        Some("application/x-protobuf")
-    );
-    assert!(captured.body_len > 0, "OTLP protobuf body is non-empty");
+    let captured = captured_metrics(rx).await;
+    captured.assert_protobuf();
 
     runtime.shutdown().await;
     server.await.unwrap();
@@ -370,28 +311,13 @@ async fn running_runtime_pushes_to_default_telemetry_endpoint_when_runtime_endpo
     runtime.start().await.expect("runtime starts");
 
     runtime
-        .set_relay_telemetry_runtime_config(runtime_config_without_endpoint())
+        .set_relay_telemetry_runtime_config(runtime_config(None))
         .expect("runtime telemetry metadata is accepted");
-    runtime.set_usage_diagnostics_consent(true).unwrap();
-    runtime
-        .set_relay_telemetry_settings(RelayTelemetrySettings {
-            export_enabled: true,
-            export_interval_seconds: 10,
-        })
-        .expect("telemetry settings persist");
+    enable_telemetry(&runtime);
 
-    let captured = tokio::time::timeout(Duration::from_secs(5), rx)
-        .await
-        .expect("runtime exporter pushed in time")
-        .expect("captured request");
-    assert_eq!(captured.method, "POST");
-    assert_eq!(captured.path, "/v1/metrics");
+    let captured = captured_metrics(rx).await;
     assert_eq!(captured.authorization.as_deref(), Some("Bearer test-token"));
-    assert_eq!(
-        captured.content_type.as_deref(),
-        Some("application/x-protobuf")
-    );
-    assert!(captured.body_len > 0, "OTLP protobuf body is non-empty");
+    captured.assert_protobuf();
 
     runtime.shutdown().await;
     server.await.unwrap();
@@ -416,22 +342,15 @@ async fn runtime_start_pushes_from_persisted_telemetry_settings() {
 
     let runtime = MarmotAppRuntime::new(app);
     runtime
-        .set_relay_telemetry_runtime_config(runtime_config(format!("http://{addr}/v1/metrics")))
+        .set_relay_telemetry_runtime_config(runtime_config(Some(format!(
+            "http://{addr}/v1/metrics"
+        ))))
         .expect("runtime telemetry metadata is accepted");
     runtime.set_usage_diagnostics_consent(true).unwrap();
     runtime.start().await.expect("runtime starts");
 
-    let captured = tokio::time::timeout(Duration::from_secs(5), rx)
-        .await
-        .expect("runtime exporter pushed in time")
-        .expect("captured request");
-    assert_eq!(captured.method, "POST");
-    assert_eq!(captured.path, "/v1/metrics");
-    assert_eq!(
-        captured.content_type.as_deref(),
-        Some("application/x-protobuf")
-    );
-    assert!(captured.body_len > 0, "OTLP protobuf body is non-empty");
+    let captured = captured_metrics(rx).await;
+    captured.assert_protobuf();
 
     runtime.shutdown().await;
     server.await.unwrap();
@@ -457,7 +376,7 @@ async fn relay_telemetry_host_safety_redirect_never_reaches_target() {
     let exporter = marmot_app::RelayTelemetryExporter::new(
         &MarmotRelayPlane::full_history(),
         RelayTelemetryExportConfig::enabled(endpoint.clone())
-            .with_runtime_config(runtime_config(endpoint)),
+            .with_runtime_config(runtime_config(Some(endpoint))),
         consent_permit(),
     )
     .unwrap();
@@ -490,7 +409,7 @@ async fn relay_telemetry_host_safety_stalled_push_keeps_export_window_deadline()
         &MarmotRelayPlane::full_history(),
         RelayTelemetryExportConfig::enabled(endpoint.clone())
             .with_interval(Duration::from_millis(250))
-            .with_runtime_config(runtime_config(endpoint)),
+            .with_runtime_config(runtime_config(Some(endpoint))),
         consent_permit(),
     )
     .unwrap();
