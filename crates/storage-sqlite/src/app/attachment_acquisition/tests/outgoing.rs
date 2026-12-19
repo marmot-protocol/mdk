@@ -17,7 +17,7 @@ fn bound(store: &SqliteAppStorage, message: &str) -> Vec<u8> {
     store
         .bind_attachment_uploads(&tokens, &[(selected(message).slot, digest())])
         .unwrap();
-    tokens[0].clone()
+    tokens.into_iter().next().unwrap()
 }
 
 /// Attach an accepted source owner to the staged fixture.
@@ -717,7 +717,7 @@ fn outgoing_retention_waits_for_outer_commit_and_preserves_source_on_fault() {
     bound(&app, "projection");
     let mut event = source("projection");
     event.direction = "sent".into();
-    let rolled_back: StorageResult<()> = store.connection.with_transaction(|| {
+    let retain_in_transaction = || -> StorageResult<()> {
         app.record_app_event(&event)?;
         app.retain_attachment_uploads_after_commit(GROUP, "projection", 12, 10000);
         assert_eq!(
@@ -731,6 +731,10 @@ fn outgoing_retention_waits_for_outer_commit_and_preserves_source_on_fault() {
                 .storage()?,
             0
         );
+        Ok(())
+    };
+    let rolled_back: StorageResult<()> = store.connection.with_transaction(|| {
+        retain_in_transaction()?;
         Err(invalid("generated outer rollback"))
     });
     assert_failed_with(rolled_back, "generated outer rollback");
@@ -752,22 +756,7 @@ fn outgoing_retention_waits_for_outer_commit_and_preserves_source_on_fault() {
     );
     store
         .connection
-        .with_transaction(|| {
-            app.record_app_event(&event)?;
-            app.retain_attachment_uploads_after_commit(GROUP, "projection", 12, 10000);
-            assert_eq!(
-                store
-                    .lock()?
-                    .query_row(
-                        "SELECT count(*) FROM outgoing_attachment_upload_owners",
-                        [],
-                        |r| r.get::<_, i64>(0)
-                    )
-                    .storage()?,
-                0
-            );
-            Ok::<_, StorageError>(())
-        })
+        .with_transaction(retain_in_transaction)
         .unwrap();
     assert_eq!(
         store
@@ -862,14 +851,11 @@ fn corrupt_shared_upload_is_quarantined_without_reacquisition() {
     );
 }
 
-/// Accepted pending and confirmed sources survive cleanup when optional owner INSERT fails.
-#[test]
-fn ownerless_committed_sources_survive_both_abandonment_paths() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("ownerless.sqlite");
-    let key = SqlCipherKey::raw([0x39; 32]);
-    let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
-    seed(&store, "seed");
+pub(super) fn abandon_after_owner_fault(
+    store: &SqliteAccountStorage,
+    stage: impl Fn(&SqliteAppStorage, &str) -> Vec<u8>,
+) {
+    seed(store, "seed");
     for (id, pending) in [("pending-ownerless", true), ("confirmed-ownerless", false)] {
         let mut event = source(id);
         event.direction = "sent".into();
@@ -878,9 +864,9 @@ fn ownerless_committed_sources_survive_both_abandonment_paths() {
             event.source_epoch = None;
         }
         store.app_storage().record_app_event(&event).unwrap();
-        let token = bound(&store.app_storage(), id);
+        let token = stage(&store.app_storage(), id);
         sql(
-            &store,
+            store,
             "CREATE TRIGGER fail_owner BEFORE INSERT ON outgoing_attachment_upload_owners BEGIN SELECT RAISE(ABORT,'generated owner fault'); END;",
         );
         assert_failed_with(
@@ -889,7 +875,7 @@ fn ownerless_committed_sources_survive_both_abandonment_paths() {
                 .protect_attachment_uploads(GROUP, id, &event.tags),
             "generated owner fault",
         );
-        sql(&store, "DROP TRIGGER fail_owner");
+        sql(store, "DROP TRIGGER fail_owner");
         store
             .app_storage()
             .abandon_attachment_uploads(&[token])
@@ -899,6 +885,16 @@ fn ownerless_committed_sources_survive_both_abandonment_paths() {
             .abandon_bound_attachment_uploads(GROUP, &[selected(id).slot])
             .unwrap();
     }
+}
+
+/// Accepted pending and confirmed sources survive cleanup when optional owner INSERT fails.
+#[test]
+fn ownerless_committed_sources_survive_both_abandonment_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ownerless.sqlite");
+    let key = SqlCipherKey::raw([0x39; 32]);
+    let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+    abandon_after_owner_fault(&store, bound);
     assert_eq!(usage(&store), 2 * BODY.len() as u64);
     store.close().unwrap();
     let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
@@ -1077,6 +1073,31 @@ fn a_legacy_upload_keeps_legacy_attachment_work_owed() {
     assert!(!app.has_file_backed_uploads().unwrap());
 }
 
+fn assert_bad_rebind_rejected(app: &SqliteAppStorage, tokens: &[Vec<u8>], slot: serde_json::Value) {
+    assert!(
+        app.rebind_attachment_uploads(
+            tokens,
+            GROUP,
+            3,
+            &[(slot.clone(), digest()), (slot, [0; 32])]
+        )
+        .is_err()
+    );
+}
+
+fn rebind_and_check_source(
+    app: &SqliteAppStorage,
+    tokens: &[Vec<u8>],
+    slots: &[(serde_json::Value, [u8; 32])],
+) {
+    app.rebind_attachment_uploads(tokens, GROUP, 3, slots)
+        .unwrap();
+    assert!(
+        app.attachment_source_has_upload(GROUP, "rebound", 0)
+            .unwrap()
+    );
+}
+
 /// A rebind moves staged uploads to a newer epoch together with their
 /// descriptors, so the message sent at that epoch finds its upload. A plain
 /// bind keeps the staged epoch, and a batch with a body that does not match
@@ -1098,25 +1119,12 @@ fn outgoing_rebind_moves_the_epoch_with_the_descriptor() {
         !app.attachment_source_has_upload(GROUP, "rebound", 0)
             .unwrap()
     );
-    assert!(
-        app.rebind_attachment_uploads(
-            &tokens,
-            GROUP,
-            3,
-            &[(slot.clone(), digest()), (slot, [0; 32])]
-        )
-        .is_err()
-    );
+    assert_bad_rebind_rejected(&app, &tokens, slot);
     assert!(
         !app.attachment_source_has_upload(GROUP, "rebound", 0)
             .unwrap()
     );
-    app.rebind_attachment_uploads(&tokens, GROUP, 3, &slots)
-        .unwrap();
-    assert!(
-        app.attachment_source_has_upload(GROUP, "rebound", 0)
-            .unwrap()
-    );
+    rebind_and_check_source(&app, &tokens, &slots);
 }
 
 /// A rebind for the `ReInit` successor that replaced the staged group moves
@@ -1143,12 +1151,7 @@ fn outgoing_rebind_moves_the_upload_to_the_successor_group() {
         !app.attachment_source_has_upload(GROUP, "rebound", 0)
             .unwrap()
     );
-    app.rebind_attachment_uploads(&tokens, GROUP, 3, &slots)
-        .unwrap();
-    assert!(
-        app.attachment_source_has_upload(GROUP, "rebound", 0)
-            .unwrap()
-    );
+    rebind_and_check_source(&app, &tokens, &slots);
 }
 
 /// A rebind that fails on its second row inside a caller's transaction leaves
@@ -1166,15 +1169,7 @@ fn a_failed_rebind_inside_a_committed_transaction_moves_no_row() {
     let slots = [(slot.clone(), digest()), (slot.clone(), digest())];
     app.bind_attachment_uploads(&tokens, &slots).unwrap();
     let committed: StorageResult<()> = app.connection.with_transaction(|| {
-        assert!(
-            app.rebind_attachment_uploads(
-                &tokens,
-                GROUP,
-                3,
-                &[(slot.clone(), digest()), (slot, [0; 32])]
-            )
-            .is_err()
-        );
+        assert_bad_rebind_rejected(&app, &tokens, slot);
         Ok(())
     });
     committed.unwrap();
@@ -1183,10 +1178,5 @@ fn a_failed_rebind_inside_a_committed_transaction_moves_no_row() {
             .unwrap(),
         "the first row kept its staged epoch"
     );
-    app.rebind_attachment_uploads(&tokens, GROUP, 3, &slots)
-        .unwrap();
-    assert!(
-        app.attachment_source_has_upload(GROUP, "rebound", 0)
-            .unwrap()
-    );
+    rebind_and_check_source(&app, &tokens, &slots);
 }

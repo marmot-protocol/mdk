@@ -22,6 +22,31 @@ fn in_group(group: &str, action: ScenarioStep) -> ScenarioStep {
     }
 }
 
+async fn launch_processes(spec: &ScenarioSpec) -> (tempfile::TempDir, ProcessOrchestrator) {
+    let artifacts = tempfile::tempdir().unwrap();
+    let orchestrator = ProcessOrchestrator::launch(
+        env!("CARGO_BIN_EXE_cgka-conformance-node"),
+        spec,
+        artifacts.path(),
+    )
+    .await
+    .unwrap();
+    (artifacts, orchestrator)
+}
+
+fn assert_expected_process_refusal(report: &ProcessScenarioReportV1) {
+    let failed = report
+        .actions
+        .iter()
+        .find(|action| action.status == ProcessActionStatusV1::Failed)
+        .unwrap_or_else(|| panic!("process report has no failed action: {report:#?}"));
+    assert_eq!(
+        failed.action_type, "expect_update_admin_policy_error",
+        "failed action {} ({}) was not the expected process refusal: {report:#?}",
+        failed.action_id, failed.action_type
+    );
+}
+
 fn process_scenario(name: &str, lifecycle: bool) -> ScenarioSpec {
     let clients = vec!["alice".to_owned(), "bob".to_owned()];
     let mut steps = vec![
@@ -324,14 +349,7 @@ async fn run_app_and_process_adapters(
 ) {
     let (_, app_observations) = run_app_runtime_adapter(spec).await;
 
-    let process_artifacts = tempfile::tempdir().unwrap();
-    let mut process = ProcessOrchestrator::launch(
-        env!("CARGO_BIN_EXE_cgka-conformance-node"),
-        spec,
-        process_artifacts.path(),
-    )
-    .await
-    .unwrap();
+    let (_process_artifacts, mut process) = launch_processes(spec).await;
     let process_report = process.run().await.unwrap();
     assert!(process_report.completed, "{process_report:#?}");
     let process_observations = process_report
@@ -350,14 +368,7 @@ async fn run_app_and_process_adapters(
 async fn orchestrator_runs_canonical_schedule_with_isolated_process_roots() {
     let spec = process_scenario("app-process-canonical-schedule", false);
     let expected_schedule = compile_scenario(&spec).unwrap().expanded_schedule();
-    let artifacts = tempfile::tempdir().unwrap();
-    let mut orchestrator = ProcessOrchestrator::launch(
-        env!("CARGO_BIN_EXE_cgka-conformance-node"),
-        &spec,
-        artifacts.path(),
-    )
-    .await
-    .unwrap();
+    let (_orchestrator_artifacts, mut orchestrator) = launch_processes(&spec).await;
     let roots = orchestrator.participant_roots();
     assert_eq!(roots.values().collect::<BTreeSet<_>>().len(), 2);
     #[cfg(unix)]
@@ -1135,14 +1146,7 @@ async fn process_adapter_executes_the_ir_embedded_in_a_saved_generated_input() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn process_kill_disconnect_reconnect_and_restart_agree_with_uninterrupted_execution() {
     let uninterrupted_spec = process_scenario("uninterrupted-app-process", false);
-    let uninterrupted_artifacts = tempfile::tempdir().unwrap();
-    let mut uninterrupted = ProcessOrchestrator::launch(
-        env!("CARGO_BIN_EXE_cgka-conformance-node"),
-        &uninterrupted_spec,
-        uninterrupted_artifacts.path(),
-    )
-    .await
-    .unwrap();
+    let (_uninterrupted_artifacts, mut uninterrupted) = launch_processes(&uninterrupted_spec).await;
     let uninterrupted_report = uninterrupted.run().await.unwrap();
     assert!(uninterrupted_report.completed, "{uninterrupted_report:#?}");
     let uninterrupted_final =
@@ -1150,14 +1154,7 @@ async fn process_kill_disconnect_reconnect_and_restart_agree_with_uninterrupted_
     uninterrupted.shutdown().await;
 
     let recovered_spec = process_scenario("recovered-app-process", true);
-    let recovered_artifacts = tempfile::tempdir().unwrap();
-    let mut recovered = ProcessOrchestrator::launch(
-        env!("CARGO_BIN_EXE_cgka-conformance-node"),
-        &recovered_spec,
-        recovered_artifacts.path(),
-    )
-    .await
-    .unwrap();
+    let (_recovered_artifacts, mut recovered) = launch_processes(&recovered_spec).await;
     let recovered_report = recovered.run().await.unwrap();
     assert!(recovered_report.completed, "{recovered_report:#?}");
     let recovered_final = &recovered_report.observations[recovered_report.observations.len() - 2..];
@@ -1219,27 +1216,11 @@ async fn process_failures_write_replayable_privacy_safe_capsules() {
             error: marker.into(),
         },
     ));
-    let artifacts = tempfile::tempdir().unwrap();
-    let mut orchestrator = ProcessOrchestrator::launch(
-        env!("CARGO_BIN_EXE_cgka-conformance-node"),
-        &spec,
-        artifacts.path(),
-    )
-    .await
-    .unwrap();
+    let (_orchestrator_artifacts, mut orchestrator) = launch_processes(&spec).await;
     let report = orchestrator.run().await.unwrap_or_else(|error| {
         panic!("orchestrator-level failure before the expected process capsule: {error}");
     });
-    let failed = report
-        .actions
-        .iter()
-        .find(|action| action.status == ProcessActionStatusV1::Failed)
-        .unwrap_or_else(|| panic!("process report has no failed action: {report:#?}"));
-    assert_eq!(
-        failed.action_type, "expect_update_admin_policy_error",
-        "failed action {} ({}) was not the expected process refusal: {report:#?}",
-        failed.action_id, failed.action_type
-    );
+    assert_expected_process_refusal(&report);
     assert!(!report.completed, "{report:#?}");
     assert_eq!(report.failure_capsules.len(), 1, "{report:#?}");
     let capsule_path = &report.failure_capsules[0];
@@ -1442,16 +1423,7 @@ fn process_cli_failure_report_keeps_capsules_after_exit() {
     let report: cgka_conformance_simulator::process_orchestrator::ProcessScenarioReportV1 =
         serde_json::from_slice(&report_bytes).unwrap();
     assert!(!report.completed, "{report:#?}");
-    let failed = report
-        .actions
-        .iter()
-        .find(|action| action.status == ProcessActionStatusV1::Failed)
-        .unwrap_or_else(|| panic!("process report has no failed action: {report:#?}"));
-    assert_eq!(
-        failed.action_type, "expect_update_admin_policy_error",
-        "failed action {} ({}) was not the expected process refusal: {report:#?}",
-        failed.action_id, failed.action_type
-    );
+    assert_expected_process_refusal(&report);
     assert_eq!(report.failure_capsules.len(), 1, "{report:#?}");
     assert!(report.failure_capsules[0].is_file());
     let capsule: cgka_conformance_simulator::node_protocol::NodeFailureCapsuleV1 =
@@ -1488,14 +1460,7 @@ async fn process_client_state_assertion_exhaustion_stops_before_next_action() {
         },
     });
     spec.steps.push(ScenarioStep::DeliverAll);
-    let artifacts = tempfile::tempdir().unwrap();
-    let mut orchestrator = ProcessOrchestrator::launch(
-        env!("CARGO_BIN_EXE_cgka-conformance-node"),
-        &spec,
-        artifacts.path(),
-    )
-    .await
-    .unwrap();
+    let (_orchestrator_artifacts, mut orchestrator) = launch_processes(&spec).await;
     let report = orchestrator.run().await.unwrap();
     orchestrator.shutdown().await;
     assert!(!report.completed);
@@ -1684,14 +1649,7 @@ async fn multi_device_process_orchestrator_pairs_pq_device_group_and_removes_sib
         ],
     };
 
-    let artifacts = tempfile::tempdir().unwrap();
-    let mut orchestrator = ProcessOrchestrator::launch(
-        env!("CARGO_BIN_EXE_cgka-conformance-node"),
-        &spec,
-        artifacts.path(),
-    )
-    .await
-    .unwrap();
+    let (_orchestrator_artifacts, mut orchestrator) = launch_processes(&spec).await;
 
     // Separate OS roots sharing Alice's account identity.
     let roots = orchestrator.participant_roots();
@@ -1762,19 +1720,15 @@ async fn multi_device_process_orchestrator_pairs_pq_device_group_and_removes_sib
                 s.published && s.account_pq_key_hash_hex.as_deref() == Some(phone_key.as_str())
             })
         {
-            // Give alice:laptop one maintenance/catch-up round after adopting
-            // the seed so its private KeyPackage reaches alice:phone before
-            // CreateGroup runs.
-            orchestrator.run_due_maintenance(&alice_pair).await.unwrap();
-            orchestrator
-                .catch_up_participants(&alice_pair)
-                .await
-                .unwrap();
-            orchestrator.run_due_maintenance(&alice_pair).await.unwrap();
-            orchestrator
-                .catch_up_participants(&alice_pair)
-                .await
-                .unwrap();
+            // Run two maintenance rounds so the laptop's private KeyPackage
+            // reaches the phone before CreateGroup.
+            for _ in 0..2 {
+                orchestrator.run_due_maintenance(&alice_pair).await.unwrap();
+                orchestrator
+                    .catch_up_participants(&alice_pair)
+                    .await
+                    .unwrap();
+            }
             break;
         }
         assert!(

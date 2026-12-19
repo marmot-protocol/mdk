@@ -150,39 +150,24 @@ pub(crate) fn read_marker_origin_hop_tx(
         return Ok(exists.then_some(0));
     }
     let placeholders = crate::in_placeholders(chain.len());
-    let mut values: Vec<rusqlite::types::Value> = chain
-        .iter()
-        .cloned()
-        .map(rusqlite::types::Value::Text)
-        .collect();
-    values.push(rusqlite::types::Value::Text(message_id_hex.to_owned()));
-    let timeline_origins = conn
-        .prepare_cached(&format!(
-            "SELECT group_id_hex FROM message_timeline
-             WHERE group_id_hex IN ({placeholders}) AND message_id_hex = ?"
-        ))
-        .storage()?
-        .query_map(rusqlite::params_from_iter(values.iter()), |row| {
-            row.get::<_, String>(0)
-        })
-        .storage()?
-        .collect::<Result<Vec<_>, _>>()
-        .storage()?;
-    let origins = if timeline_origins.is_empty() {
+    let origins_in = |table: &str| -> StorageResult<Vec<String>> {
+        let values = chain
+            .iter()
+            .map(String::as_str)
+            .chain(std::iter::once(message_id_hex));
         conn.prepare_cached(&format!(
-            "SELECT group_id_hex FROM app_events
-             WHERE group_id_hex IN ({placeholders}) AND message_id_hex = ?"
+            "SELECT group_id_hex FROM {table} WHERE group_id_hex IN ({placeholders}) AND message_id_hex = ?"
         ))
         .storage()?
-        .query_map(rusqlite::params_from_iter(values.iter()), |row| {
-            row.get::<_, String>(0)
-        })
+        .query_map(rusqlite::params_from_iter(values), |row| row.get(0))
         .storage()?
         .collect::<Result<Vec<_>, _>>()
-        .storage()?
-    } else {
-        timeline_origins
+        .storage()
     };
+    let mut origins = origins_in("message_timeline")?;
+    if origins.is_empty() {
+        origins = origins_in("app_events")?;
+    }
     Ok(origins
         .into_iter()
         .filter_map(|origin| chain.iter().position(|hop| hop == &origin))
@@ -274,6 +259,15 @@ pub(crate) fn continuity_predecessor_hex_tx(
     .storage()
 }
 
+fn visit_hop(visited: &mut HashSet<String>, hop: &str) -> StorageResult<()> {
+    if !visited.insert(hop.to_owned()) {
+        return Err(StorageError::Corruption(
+            "cycle detected in app_group_reinit_continuity".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn resolve_reinit_head_hex_tx(
     conn: &Connection,
     group_id_hex: &str,
@@ -286,11 +280,7 @@ pub(crate) fn resolve_reinit_head_hex_tx(
     let mut cursor = canonical;
     visited.insert(cursor.clone());
     while let Some(next) = continuity_successor_hex_tx(conn, &cursor)? {
-        if !visited.insert(next.clone()) {
-            return Err(StorageError::Corruption(
-                "cycle detected in app_group_reinit_continuity".into(),
-            ));
-        }
+        visit_hop(&mut visited, &next)?;
         cursor = next;
     }
     Ok(cursor)
@@ -303,45 +293,7 @@ pub(crate) fn reinit_lineage_chain_hex_tx(
     conn: &Connection,
     group_id_hex: &str,
 ) -> StorageResult<Vec<String>> {
-    let canonical = canonical_group_id_hex(group_id_hex).into_owned();
-    if !has_any_continuity_tx(conn)? {
-        return Ok(vec![canonical]);
-    }
-    let mut prefix = Vec::new();
-    let mut visited = HashSet::new();
-    visited.insert(canonical.clone());
-
-    let mut cursor = canonical.clone();
-    while let Some(prev) = continuity_predecessor_hex_tx(conn, &cursor)? {
-        if !visited.insert(prev.clone()) {
-            return Err(StorageError::Corruption(
-                "cycle detected in app_group_reinit_continuity".into(),
-            ));
-        }
-        prefix.push(prev.clone());
-        cursor = prev;
-    }
-
-    let mut suffix = Vec::new();
-    let mut cursor = canonical.clone();
-    while let Some(next) = continuity_successor_hex_tx(conn, &cursor)? {
-        if !visited.insert(next.clone()) {
-            return Err(StorageError::Corruption(
-                "cycle detected in app_group_reinit_continuity".into(),
-            ));
-        }
-        suffix.push(next.clone());
-        cursor = next;
-    }
-
-    if prefix.is_empty() && suffix.is_empty() {
-        return Ok(vec![canonical]);
-    }
-
-    prefix.reverse();
-    prefix.push(canonical);
-    prefix.extend(suffix);
-    Ok(prefix)
+    lineage_chain_tx(conn, group_id_hex, true)
 }
 
 /// Return `[G1, ..., group_id_hex]` walking backward only through predecessors.
@@ -349,29 +301,35 @@ pub(crate) fn reinit_predecessors_up_to_hex_tx(
     conn: &Connection,
     group_id_hex: &str,
 ) -> StorageResult<Vec<String>> {
+    lineage_chain_tx(conn, group_id_hex, false)
+}
+
+fn lineage_chain_tx(
+    conn: &Connection,
+    group_id_hex: &str,
+    include_successors: bool,
+) -> StorageResult<Vec<String>> {
     let canonical = canonical_group_id_hex(group_id_hex).into_owned();
     if !has_any_continuity_tx(conn)? {
         return Ok(vec![canonical]);
     }
-    let mut chain = Vec::new();
-    let mut visited = HashSet::new();
-    visited.insert(canonical.clone());
-
-    let mut cursor = canonical.clone();
-    while let Some(prev) = continuity_predecessor_hex_tx(conn, &cursor)? {
-        if !visited.insert(prev.clone()) {
-            return Err(StorageError::Corruption(
-                "cycle detected in app_group_reinit_continuity".into(),
-            ));
-        }
-        chain.push(prev.clone());
-        cursor = prev;
-    }
-    if chain.is_empty() {
-        return Ok(vec![canonical]);
+    let mut visited = HashSet::from([canonical.clone()]);
+    let mut chain = vec![canonical];
+    while let Some(prev) =
+        continuity_predecessor_hex_tx(conn, chain.last().expect("chain contains group"))?
+    {
+        visit_hop(&mut visited, &prev)?;
+        chain.push(prev);
     }
     chain.reverse();
-    chain.push(canonical);
+    if include_successors {
+        while let Some(next) =
+            continuity_successor_hex_tx(conn, chain.last().expect("chain contains group"))?
+        {
+            visit_hop(&mut visited, &next)?;
+            chain.push(next);
+        }
+    }
     Ok(chain)
 }
 
@@ -455,20 +413,23 @@ mod tests {
         assert_ne!(g1.to_ascii_uppercase(), g1);
         assert_ne!(g2.to_ascii_uppercase(), g2);
 
-        {
-            let conn = store.lock().unwrap();
+        let assert_isolated = |conn: &Connection| {
             assert_eq!(
-                resolve_reinit_head_hex_tx(&conn, &other_upper).unwrap(),
+                resolve_reinit_head_hex_tx(conn, &other_upper).unwrap(),
                 other
             );
             assert_eq!(
-                reinit_lineage_chain_hex_tx(&conn, &other_upper).unwrap(),
+                reinit_lineage_chain_hex_tx(conn, &other_upper).unwrap(),
                 vec![other.clone()]
             );
             assert_eq!(
-                reinit_predecessors_up_to_hex_tx(&conn, &other_upper).unwrap(),
+                reinit_predecessors_up_to_hex_tx(conn, &other_upper).unwrap(),
                 vec![other.clone()]
             );
+        };
+        {
+            let conn = store.lock().unwrap();
+            assert_isolated(&conn);
         }
 
         store
@@ -490,21 +451,10 @@ mod tests {
         );
         assert_eq!(resolve_reinit_head_hex_tx(&conn, &g2).unwrap(), g3);
         assert_eq!(resolve_reinit_head_hex_tx(&conn, &g3).unwrap(), g3);
-        assert_eq!(
-            resolve_reinit_head_hex_tx(&conn, &other_upper).unwrap(),
-            other
-        );
+        assert_isolated(&conn);
         assert_eq!(
             reinit_lineage_chain_hex_tx(&conn, &g2.to_ascii_uppercase()).unwrap(),
             vec![g1.clone(), g2.clone(), g3.clone()]
-        );
-        assert_eq!(
-            reinit_lineage_chain_hex_tx(&conn, &other_upper).unwrap(),
-            vec![other.clone()]
-        );
-        assert_eq!(
-            reinit_predecessors_up_to_hex_tx(&conn, &other_upper).unwrap(),
-            vec![other.clone()]
         );
         assert_eq!(
             reinit_predecessors_up_to_hex_tx(&conn, &g2.to_ascii_uppercase()).unwrap(),

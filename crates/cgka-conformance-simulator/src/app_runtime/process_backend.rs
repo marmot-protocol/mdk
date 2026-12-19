@@ -970,32 +970,8 @@ impl ParticipantServer {
             runtime.start().await?;
             let account = if init.create_identity {
                 let endpoints = super::relay_endpoints(&relay_urls);
-                if let Some(nsec) = init.import_nsec.clone() {
-                    runtime
-                        .create_or_import_account(marmot_app::AccountSetupRequest {
-                            import_nsec: Some(nsec.into()),
-                            default_relays: endpoints.clone(),
-                            bootstrap_relays: endpoints,
-                            publish_missing_relay_lists: true,
-                            publish_initial_key_package: true,
-                            ..Default::default()
-                        })
-                        .await?
-                        .account
-                        .account_id_hex
-                } else {
-                    runtime
-                        .create_identity(marmot_app::AccountSetupRequest {
-                            default_relays: endpoints.clone(),
-                            bootstrap_relays: endpoints,
-                            publish_missing_relay_lists: true,
-                            publish_initial_key_package: true,
-                            ..Default::default()
-                        })
-                        .await?
-                        .account
-                        .account_id_hex
-                }
+                crate::node_protocol::setup_runtime_identity(&runtime, endpoints, init.import_nsec)
+                    .await?
             } else {
                 let accounts = runtime.accounts().managed_accounts()?;
                 if accounts.len() != 1 {

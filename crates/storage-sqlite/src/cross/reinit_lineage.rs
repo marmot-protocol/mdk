@@ -240,24 +240,11 @@ impl SqliteAccountStorage {
                 &succ_hex,
                 "invalid reinit predecessor/successor pair for import",
             )?;
-            let succ_exists: bool = conn
-                .query_row_cached(
-                    "SELECT EXISTS(SELECT 1 FROM account_groups WHERE group_id_hex = ?1)",
-                    params![&succ_hex],
-                    |row| row.get(0),
-                )
-                .storage()?;
-            if !succ_exists {
+            if !account_group_exists_tx(&conn, &succ_hex)? {
                 return Err(StorageError::NotFound);
             }
 
-            let pred_existed: bool = conn
-                .query_row_cached(
-                    "SELECT EXISTS(SELECT 1 FROM account_groups WHERE group_id_hex = ?1)",
-                    params![&pred_hex],
-                    |row| row.get(0),
-                )
-                .storage()?;
+            let pred_existed = account_group_exists_tx(&conn, &pred_hex)?;
 
             let source_chain_before = capture_source_chain_before_tx(&conn, &pred_hex, &succ_hex)?;
 
@@ -402,14 +389,7 @@ fn suppress_predecessor_chat_list_row_tx(conn: &Connection, pred_hex: &str) -> S
         params![pred_hex],
     )
     .storage()?;
-    let pred_exists: bool = conn
-        .query_row_cached(
-            "SELECT EXISTS(SELECT 1 FROM account_groups WHERE group_id_hex = ?1)",
-            params![pred_hex],
-            |row| row.get(0),
-        )
-        .storage()?;
-    if !pred_exists {
+    if !account_group_exists_tx(conn, pred_hex)? {
         return Ok(());
     }
     conn.execute_cached(
@@ -561,6 +541,15 @@ fn list_stitch_candidate_edges_tx(conn: &Connection) -> StorageResult<Vec<GroupR
         .storage()
 }
 
+fn account_group_exists_tx(conn: &Connection, group_id_hex: &str) -> StorageResult<bool> {
+    conn.query_row_cached(
+        "SELECT EXISTS(SELECT 1 FROM account_groups WHERE group_id_hex = ?1)",
+        params![group_id_hex],
+        |row| row.get(0),
+    )
+    .storage()
+}
+
 fn edge_needs_stitch_tx(conn: &Connection, edge: &GroupReInitLineageEdge) -> StorageResult<bool> {
     let pred_hex = hex::encode(edge.predecessor_group_id.as_slice());
     let succ_hex = hex::encode(edge.successor_group_id.as_slice());
@@ -575,14 +564,7 @@ fn edge_needs_stitch_tx(conn: &Connection, edge: &GroupReInitLineageEdge) -> Sto
     {
         return Ok(false);
     }
-    let succ_projected: bool = conn
-        .query_row_cached(
-            "SELECT EXISTS(SELECT 1 FROM account_groups WHERE group_id_hex = ?1)",
-            params![&succ_hex],
-            |row| row.get(0),
-        )
-        .storage()?;
-    if !succ_projected {
+    if !account_group_exists_tx(conn, &succ_hex)? {
         return Ok(false);
     }
     let Ok(old_epoch_i64) = i64::try_from(edge.old_group_epoch.0) else {
@@ -643,25 +625,12 @@ fn stitch_single_edge_tx(
     if is_reinit_predecessor_detached_tx(conn, &pred_hex)? {
         return Ok(None);
     }
-    let succ_projected: bool = conn
-        .query_row_cached(
-            "SELECT EXISTS(SELECT 1 FROM account_groups WHERE group_id_hex = ?1)",
-            params![&succ_hex],
-            |row| row.get(0),
-        )
-        .storage()?;
-    if !succ_projected {
+    if !account_group_exists_tx(conn, &succ_hex)? {
         return Ok(None);
     }
 
     let source_chain_before = capture_source_chain_before_tx(conn, &pred_hex, &succ_hex)?;
-    let pred_projected: bool = conn
-        .query_row_cached(
-            "SELECT EXISTS(SELECT 1 FROM account_groups WHERE group_id_hex = ?1)",
-            params![&pred_hex],
-            |row| row.get(0),
-        )
-        .storage()?;
+    let pred_projected = account_group_exists_tx(conn, &pred_hex)?;
     let updated_pred_flag = if pred_projected {
         conn.execute_cached(
             "UPDATE account_groups SET reinitialized = 1 WHERE group_id_hex = ?1 AND reinitialized = 0",
@@ -1007,18 +976,7 @@ fn carry_over_conversation_state_tx(
         )
         .optional()
         .storage()?;
-    if let Some(PredReadState {
-        last_read_msg,
-        last_read_at,
-        initialized_at,
-        updated_at,
-        manually_marked_unread,
-        order_class,
-        order_primary,
-        order_phase,
-        order_at,
-    }) = pred_read
-    {
+    if let Some(read) = pred_read {
         conn.execute_cached(
             "INSERT INTO conversation_read_state (
                 group_id_hex, last_read_message_id_hex, last_read_timeline_at,
@@ -1065,19 +1023,19 @@ fn carry_over_conversation_state_tx(
                 updated_at = MAX(conversation_read_state.updated_at, excluded.updated_at)",
             params![
                 succ_hex,
-                last_read_msg,
-                last_read_at,
-                initialized_at,
-                updated_at,
-                manually_marked_unread,
-                order_class,
-                order_primary,
-                order_phase,
-                order_at
+                read.last_read_msg,
+                read.last_read_at,
+                read.initialized_at,
+                read.updated_at,
+                read.manually_marked_unread,
+                read.order_class,
+                read.order_primary,
+                read.order_phase,
+                read.order_at
             ],
         )
         .storage()?;
-        if manually_marked_unread != 0 {
+        if read.manually_marked_unread != 0 {
             conn.execute_cached(
                 "UPDATE chat_list_rows SET manually_marked_unread = 1
                  WHERE group_id_hex = ?1 AND manually_marked_unread = 0",
@@ -1125,7 +1083,6 @@ fn carry_over_conversation_state_tx(
     Ok(())
 }
 
-#[derive(Clone, Debug)]
 struct StoredVersionedSmallState {
     version: i64,
     change_id: Vec<u8>,
@@ -1168,7 +1125,6 @@ fn upsert_versioned_small_state_tx(
     item: &str,
     value: &StoredVersionedSmallState,
     observed: Option<&str>,
-    updated_at: i64,
 ) -> StorageResult<()> {
     conn.execute_cached(
         "INSERT INTO small_state_items (
@@ -1193,16 +1149,42 @@ fn upsert_versioned_small_state_tx(
             value.mute_until,
             observed,
             value.unsent,
-            updated_at,
+            value.updated_at,
         ],
     )
     .storage()?;
     Ok(())
 }
 
-fn pred_wins_versioned(pred: &StoredVersionedSmallState, head: &StoredVersionedSmallState) -> bool {
-    (pred.version, std::cmp::Reverse(pred.change_id.as_slice()))
-        > (head.version, std::cmp::Reverse(head.change_id.as_slice()))
+enum SmallStateWinner {
+    Unversioned,
+    Head(StoredVersionedSmallState),
+    Predecessor(StoredVersionedSmallState),
+}
+
+fn small_state_winner_tx(
+    conn: &Connection,
+    pred_hex: &str,
+    head_hex: &str,
+    item: &str,
+) -> StorageResult<SmallStateWinner> {
+    let pred = load_versioned_small_state_tx(conn, pred_hex, item)?;
+    let head = load_versioned_small_state_tx(conn, head_hex, item)?;
+    Ok(match (pred, head) {
+        (None, None) => SmallStateWinner::Unversioned,
+        (None, Some(head)) => SmallStateWinner::Head(head),
+        (Some(pred), None) => SmallStateWinner::Predecessor(pred),
+        (Some(mut pred), Some(head)) => {
+            if (pred.version, std::cmp::Reverse(pred.change_id.as_slice()))
+                > (head.version, std::cmp::Reverse(head.change_id.as_slice()))
+            {
+                pred.updated_at = pred.updated_at.max(head.updated_at);
+                SmallStateWinner::Predecessor(pred)
+            } else {
+                SmallStateWinner::Head(head)
+            }
+        }
+    })
 }
 
 fn set_head_archived_tx(conn: &Connection, head_hex: &str, archived: bool) -> StorageResult<()> {
@@ -1249,12 +1231,9 @@ fn carry_over_versioned_settings_and_small_state_tx(
     head_hex: &str,
     pred_existed: bool,
 ) -> StorageResult<()> {
-    let pred_archive_item = load_versioned_small_state_tx(conn, pred_hex, "archive")?;
-    let head_archive_item = load_versioned_small_state_tx(conn, head_hex, "archive")?;
-    let pred_mute_item = load_versioned_small_state_tx(conn, pred_hex, "mute")?;
-    let head_mute_item = load_versioned_small_state_tx(conn, head_hex, "mute")?;
-    let pred_pin_item = load_versioned_small_state_tx(conn, pred_hex, "pin")?;
-    let head_pin_item = load_versioned_small_state_tx(conn, head_hex, "pin")?;
+    let archive = small_state_winner_tx(conn, pred_hex, head_hex, "archive")?;
+    let mute = small_state_winner_tx(conn, pred_hex, head_hex, "mute")?;
+    let pin = small_state_winner_tx(conn, pred_hex, head_hex, "pin")?;
 
     let initial_head_archived: bool = conn
         .query_row_cached(
@@ -1313,49 +1292,38 @@ fn carry_over_versioned_settings_and_small_state_tx(
 
     // 1. Archive: decide winner and target `account_groups.archived` first because Pin depends on it.
     let mut final_head_archived = initial_head_archived;
-    match (pred_archive_item.as_ref(), head_archive_item.as_ref()) {
-        (None, None) => {
+    match archive {
+        SmallStateWinner::Unversioned => {
             if pred_existed && pred_archived && !initial_head_archived {
                 final_head_archived = true;
                 set_head_archived_tx(conn, head_hex, true)?;
             }
         }
-        (None, Some(_)) => {}
-        (Some(p), Some(h)) if !pred_wins_versioned(p, h) => {}
-        (Some(p), maybe_h) => {
-            let updated_at = maybe_h.map_or(p.updated_at, |h| h.updated_at.max(p.updated_at));
+        SmallStateWinner::Head(_) => {}
+        SmallStateWinner::Predecessor(p) => {
             let new_obs = if p.observed.is_none() || !pred_existed {
                 None
             } else {
                 let pred_flag_str = if pred_archived { "1" } else { "0" };
-                if p.observed.as_deref() == Some(pred_flag_str) {
+                let observed = if p.observed.as_deref() == Some(pred_flag_str) {
                     final_head_archived = p.flag != 0;
-                    if final_head_archived != initial_head_archived {
-                        set_head_archived_tx(conn, head_hex, final_head_archived)?;
-                    }
-                    Some(if p.flag != 0 { "1" } else { "0" }.to_owned())
+                    Some(if final_head_archived { "1" } else { "0" })
                 } else {
                     final_head_archived = pred_archived;
-                    if final_head_archived != initial_head_archived {
-                        set_head_archived_tx(conn, head_hex, final_head_archived)?;
-                    }
-                    p.observed.clone()
+                    p.observed.as_deref()
+                };
+                if final_head_archived != initial_head_archived {
+                    set_head_archived_tx(conn, head_hex, final_head_archived)?;
                 }
+                observed
             };
-            upsert_versioned_small_state_tx(
-                conn,
-                head_hex,
-                "archive",
-                p,
-                new_obs.as_deref(),
-                updated_at,
-            )?;
+            upsert_versioned_small_state_tx(conn, head_hex, "archive", &p, new_obs)?;
         }
     }
 
     // 2. Mute: keep local `chat_notification_settings` synchronized with winning item.
-    match (pred_mute_item.as_ref(), head_mute_item.as_ref()) {
-        (None, None) => {
+    match mute {
+        SmallStateWinner::Unversioned => {
             if pred_existed && let Some((muted_until_ms, updated_at_ms)) = pred_mute {
                 conn.execute_cached(
                     "INSERT INTO chat_notification_settings (group_id_hex, muted_until_ms, updated_at_ms)
@@ -1366,24 +1334,15 @@ fn carry_over_versioned_settings_and_small_state_tx(
                 .storage()?;
             }
         }
-        (None, Some(_)) => {}
-        (Some(p), Some(h)) if !pred_wins_versioned(p, h) => {}
-        (Some(p), maybe_h) => {
-            let updated_at = maybe_h.map_or(p.updated_at, |h| h.updated_at.max(p.updated_at));
+        SmallStateWinner::Head(_) => {}
+        SmallStateWinner::Predecessor(p) => {
             let new_obs = if p.observed.is_none() || !pred_existed {
                 None
             } else {
                 apply_mute_row_to_head_tx(conn, head_hex, pred_mute)?;
-                p.observed.clone()
+                p.observed.as_deref()
             };
-            upsert_versioned_small_state_tx(
-                conn,
-                head_hex,
-                "mute",
-                p,
-                new_obs.as_deref(),
-                updated_at,
-            )?;
+            upsert_versioned_small_state_tx(conn, head_hex, "mute", &p, new_obs)?;
         }
     }
 
@@ -1395,8 +1354,8 @@ fn carry_over_versioned_settings_and_small_state_tx(
         )
         .storage()?;
     }
-    match (pred_pin_item.as_ref(), head_pin_item.as_ref()) {
-        (None, None) => {
+    match pin {
+        SmallStateWinner::Unversioned => {
             if pred_existed && pred_pinned && !final_head_archived && !head_pinned {
                 conn.execute_cached(
                     "UPDATE chat_pin_positions SET group_id_hex = ?2 WHERE group_id_hex = ?1",
@@ -1405,7 +1364,7 @@ fn carry_over_versioned_settings_and_small_state_tx(
                 .storage()?;
             }
         }
-        (None, Some(h)) => {
+        SmallStateWinner::Head(h) => {
             if final_head_archived && h.flag != 0 && h.observed.is_some() {
                 conn.execute_cached(
                     "UPDATE small_state_items SET observed = NULL
@@ -1415,26 +1374,9 @@ fn carry_over_versioned_settings_and_small_state_tx(
                 .storage()?;
             }
         }
-        (Some(p), Some(h)) if !pred_wins_versioned(p, h) => {
-            if final_head_archived && h.flag != 0 && h.observed.is_some() {
-                conn.execute_cached(
-                    "UPDATE small_state_items SET observed = NULL
-                     WHERE group_id_hex = ?1 AND item = 'pin'",
-                    params![head_hex],
-                )
-                .storage()?;
-            }
-        }
-        (Some(p), maybe_h) => {
-            let updated_at = maybe_h.map_or(p.updated_at, |h| h.updated_at.max(p.updated_at));
-            let new_obs: Option<String> = if final_head_archived {
-                if p.flag != 0 {
-                    None
-                } else if p.observed.is_some() {
-                    Some("0".to_owned())
-                } else {
-                    None
-                }
+        SmallStateWinner::Predecessor(p) => {
+            let new_obs = if final_head_archived {
+                (p.flag == 0 && p.observed.is_some()).then_some("0")
             } else if p.observed.is_none() || !pred_existed {
                 None
             } else {
@@ -1453,16 +1395,9 @@ fn carry_over_versioned_settings_and_small_state_tx(
                     )
                     .storage()?;
                 }
-                p.observed.clone()
+                p.observed.as_deref()
             };
-            upsert_versioned_small_state_tx(
-                conn,
-                head_hex,
-                "pin",
-                p,
-                new_obs.as_deref(),
-                updated_at,
-            )?;
+            upsert_versioned_small_state_tx(conn, head_hex, "pin", &p, new_obs)?;
         }
     }
     conn.execute_cached(
@@ -1511,8 +1446,39 @@ mod tests {
     use cgka_traits::group::GroupReInitLineageEdge;
     use cgka_traits::storage::{GroupStorage, StorageError};
     use cgka_traits::transport::Timestamp;
-    use cgka_traits::types::EpochId;
+    use cgka_traits::types::{EpochId, GroupId};
     use rusqlite::{OptionalExtension, params};
+
+    fn record_edge(
+        store: &SqliteAccountStorage,
+        predecessor_group_id: GroupId,
+        successor_group_id: GroupId,
+        old_epoch: u64,
+        new_ciphersuite: u16,
+        authenticated_at: u64,
+    ) {
+        store
+            .record_group_reinit_lineage(&GroupReInitLineageEdge {
+                predecessor_group_id,
+                successor_group_id,
+                old_group_epoch: EpochId(old_epoch),
+                new_ciphersuite,
+                authenticated_at: Timestamp(authenticated_at),
+            })
+            .unwrap();
+    }
+
+    fn continuity_count(store: &SqliteAccountStorage) -> i64 {
+        store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM app_group_reinit_continuity",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
 
     #[test]
     fn stitch_reinit_continuity_carries_state_and_preserves_file_backed_drafts() {
@@ -1552,15 +1518,7 @@ mod tests {
             .unwrap();
         }
 
-        store
-            .record_group_reinit_lineage(&GroupReInitLineageEdge {
-                predecessor_group_id: g1.clone(),
-                successor_group_id: g2.clone(),
-                old_group_epoch: EpochId(4),
-                new_ciphersuite: 0x0021,
-                authenticated_at: Timestamp(300),
-            })
-            .unwrap();
+        record_edge(&store, g1.clone(), g2.clone(), 4, 0x0021, 300);
 
         let stitched = store.stitch_all_pending_reinit_continuity(500).unwrap();
         assert_eq!(stitched.len(), 1);
@@ -1650,27 +1608,17 @@ mod tests {
             ))
             .unwrap();
         }
-        store
-            .record_group_reinit_lineage(&GroupReInitLineageEdge {
-                predecessor_group_id: unproj_pred.clone(),
-                successor_group_id: unproj_succ.clone(),
-                old_group_epoch: EpochId(1),
-                new_ciphersuite: 0x0021,
-                authenticated_at: Timestamp(200),
-            })
-            .unwrap();
+        record_edge(
+            &store,
+            unproj_pred.clone(),
+            unproj_succ.clone(),
+            1,
+            0x0021,
+            200,
+        );
         let stitched = store.stitch_all_pending_reinit_continuity(250).unwrap();
         assert_eq!(stitched.len(), 1);
-        let continuity_count: i64 = store
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT count(*) FROM app_group_reinit_continuity",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(continuity_count, 1);
+        assert_eq!(continuity_count(&store), 1);
 
         // 2. When successor already holds a draft, predecessor's superseded draft and its
         //    orphaned `media_files` attachment are cleaned up instead of leaking.
@@ -1696,15 +1644,7 @@ mod tests {
             ))
             .unwrap();
         }
-        store
-            .record_group_reinit_lineage(&GroupReInitLineageEdge {
-                predecessor_group_id: g1,
-                successor_group_id: g2,
-                old_group_epoch: EpochId(2),
-                new_ciphersuite: 0x0021,
-                authenticated_at: Timestamp(300),
-            })
-            .unwrap();
+        record_edge(&store, g1, g2, 2, 0x0021, 300);
         assert_eq!(
             store
                 .stitch_all_pending_reinit_continuity(350)
@@ -1750,15 +1690,7 @@ mod tests {
         let g1_hex = hex::encode(g1.as_slice());
         let g2_hex = hex::encode(g2.as_slice());
 
-        store
-            .record_group_reinit_lineage(&GroupReInitLineageEdge {
-                predecessor_group_id: g1.clone(),
-                successor_group_id: g2.clone(),
-                old_group_epoch: EpochId(2),
-                new_ciphersuite: 0x0021,
-                authenticated_at: Timestamp(100),
-            })
-            .unwrap();
+        record_edge(&store, g1.clone(), g2.clone(), 2, 0x0021, 100);
         {
             let conn = store.lock().unwrap();
             conn.execute_batch(&format!(
@@ -1774,15 +1706,7 @@ mod tests {
         let dg1 = gid(20);
         let dg2 = gid(21);
         let dg1_hex = hex::encode(dg1.as_slice());
-        store
-            .record_group_reinit_lineage(&GroupReInitLineageEdge {
-                predecessor_group_id: dg1.clone(),
-                successor_group_id: dg2.clone(),
-                old_group_epoch: EpochId(1),
-                new_ciphersuite: 0x0021,
-                authenticated_at: Timestamp(300),
-            })
-            .unwrap();
+        record_edge(&store, dg1.clone(), dg2.clone(), 1, 0x0021, 300);
         store
             .lock()
             .unwrap()
@@ -1851,15 +1775,7 @@ mod tests {
             .unwrap();
         assert_eq!(shifted_class, 5);
 
-        store
-            .record_group_reinit_lineage(&GroupReInitLineageEdge {
-                predecessor_group_id: g1.clone(),
-                successor_group_id: g2.clone(),
-                old_group_epoch: EpochId(4),
-                new_ciphersuite: 0x0021,
-                authenticated_at: Timestamp(300),
-            })
-            .unwrap();
+        record_edge(&store, g1.clone(), g2.clone(), 4, 0x0021, 300);
         let state = store
             .app_storage()
             .account_group_state(&g1_hex)
@@ -1882,22 +1798,12 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        let remaining_continuity: i64 = store
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT count(*) FROM app_group_reinit_continuity",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(remaining_continuity, 0);
+        assert_eq!(continuity_count(&store), 0);
     }
 
     #[test]
     fn forget_on_head_forgets_and_clears_full_multihop_chain() {
         use crate::base::test_support::sample_group;
-        use cgka_traits::storage::GroupStorage as _;
 
         let store = SqliteAccountStorage::in_memory().unwrap();
         let g1 = gid(40);
@@ -1922,24 +1828,8 @@ mod tests {
             ))
             .unwrap();
         }
-        store
-            .record_group_reinit_lineage(&GroupReInitLineageEdge {
-                predecessor_group_id: g1.clone(),
-                successor_group_id: g2.clone(),
-                old_group_epoch: EpochId(1),
-                new_ciphersuite: 0x0020,
-                authenticated_at: Timestamp(200),
-            })
-            .unwrap();
-        store
-            .record_group_reinit_lineage(&GroupReInitLineageEdge {
-                predecessor_group_id: g2.clone(),
-                successor_group_id: g3.clone(),
-                old_group_epoch: EpochId(2),
-                new_ciphersuite: 0x0021,
-                authenticated_at: Timestamp(300),
-            })
-            .unwrap();
+        record_edge(&store, g1.clone(), g2.clone(), 1, 0x0020, 200);
+        record_edge(&store, g2.clone(), g3.clone(), 2, 0x0021, 300);
         store.stitch_all_pending_reinit_continuity(400).unwrap();
 
         assert!(store.forget_group_local(&g3, Timestamp(500)).unwrap());
@@ -1955,25 +1845,16 @@ mod tests {
             );
         }
         assert!(store.list_group_reinit_lineage().unwrap().is_empty());
-        let remaining_continuity: i64 = store
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT count(*) FROM app_group_reinit_continuity",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(remaining_continuity, 0);
+        assert_eq!(continuity_count(&store), 0);
     }
 
     #[test]
     fn stitch_all_pending_orders_multihop_topologically_even_with_equal_timestamps_and_reversed_ids()
      {
         let store = SqliteAccountStorage::in_memory().unwrap();
-        let g1 = cgka_traits::types::GroupId::new(vec![0xff; 16]);
-        let g2 = cgka_traits::types::GroupId::new(vec![0x02; 16]);
-        let g3 = cgka_traits::types::GroupId::new(vec![0x01; 16]);
+        let g1 = GroupId::new(vec![0xff; 16]);
+        let g2 = GroupId::new(vec![0x02; 16]);
+        let g3 = GroupId::new(vec![0x01; 16]);
         let g1_hex = hex::encode(g1.as_slice());
         let g2_hex = hex::encode(g2.as_slice());
         let g3_hex = hex::encode(g3.as_slice());
@@ -2009,24 +1890,8 @@ mod tests {
             ))
             .unwrap();
         }
-        store
-            .record_group_reinit_lineage(&GroupReInitLineageEdge {
-                predecessor_group_id: g2.clone(),
-                successor_group_id: g3.clone(),
-                old_group_epoch: EpochId(2),
-                new_ciphersuite: 0x0021,
-                authenticated_at: Timestamp(1000),
-            })
-            .unwrap();
-        store
-            .record_group_reinit_lineage(&GroupReInitLineageEdge {
-                predecessor_group_id: g1.clone(),
-                successor_group_id: g2.clone(),
-                old_group_epoch: EpochId(1),
-                new_ciphersuite: 0x0020,
-                authenticated_at: Timestamp(1000),
-            })
-            .unwrap();
+        record_edge(&store, g2.clone(), g3.clone(), 2, 0x0021, 1000);
+        record_edge(&store, g1.clone(), g2.clone(), 1, 0x0020, 1000);
 
         let stitched = store.stitch_all_pending_reinit_continuity(1500).unwrap();
         assert_eq!(stitched.len(), 2);
@@ -2123,24 +1988,8 @@ mod tests {
             ))
             .unwrap();
         }
-        store
-            .record_group_reinit_lineage(&GroupReInitLineageEdge {
-                predecessor_group_id: ug2.clone(),
-                successor_group_id: ug3.clone(),
-                old_group_epoch: EpochId(2),
-                new_ciphersuite: 0x0021,
-                authenticated_at: Timestamp(1100),
-            })
-            .unwrap();
-        store
-            .record_group_reinit_lineage(&GroupReInitLineageEdge {
-                predecessor_group_id: ug1,
-                successor_group_id: ug2,
-                old_group_epoch: EpochId(1),
-                new_ciphersuite: 0x0020,
-                authenticated_at: Timestamp(1100),
-            })
-            .unwrap();
+        record_edge(&store, ug2.clone(), ug3.clone(), 2, 0x0021, 1100);
+        record_edge(&store, ug1, ug2, 1, 0x0020, 1100);
         let ug_stitched = store.stitch_all_pending_reinit_continuity(1600).unwrap();
         assert_eq!(ug_stitched.len(), 2);
         let ug3_pin: Option<i64> = store
@@ -2181,15 +2030,7 @@ mod tests {
             ))
             .unwrap();
         }
-        store
-            .record_group_reinit_lineage(&GroupReInitLineageEdge {
-                predecessor_group_id: g1.clone(),
-                successor_group_id: g2.clone(),
-                old_group_epoch: EpochId(2),
-                new_ciphersuite: 0x0021,
-                authenticated_at: Timestamp(250),
-            })
-            .unwrap();
+        record_edge(&store, g1.clone(), g2.clone(), 2, 0x0021, 250);
         let stitched = store.stitch_all_pending_reinit_continuity(300).unwrap();
         assert_eq!(stitched.len(), 1);
         // Deleting local data on G1 detaches G1 from continuity and reanchors G2's read order class from stale m-g1.
@@ -2222,16 +2063,7 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        let continuity_count: i64 = store
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT count(*) FROM app_group_reinit_continuity",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(continuity_count, 0);
+        assert_eq!(continuity_count(&store), 0);
     }
 
     #[test]
@@ -2266,24 +2098,8 @@ mod tests {
             .unwrap();
         }
 
-        store
-            .record_group_reinit_lineage(&GroupReInitLineageEdge {
-                predecessor_group_id: bad_pred,
-                successor_group_id: bad_succ,
-                old_group_epoch: EpochId(1),
-                new_ciphersuite: 0x0020,
-                authenticated_at: Timestamp(200),
-            })
-            .unwrap();
-        store
-            .record_group_reinit_lineage(&GroupReInitLineageEdge {
-                predecessor_group_id: good_pred.clone(),
-                successor_group_id: good_succ.clone(),
-                old_group_epoch: EpochId(1),
-                new_ciphersuite: 0x0020,
-                authenticated_at: Timestamp(201),
-            })
-            .unwrap();
+        record_edge(&store, bad_pred, bad_succ, 1, 0x0020, 200);
+        record_edge(&store, good_pred.clone(), good_succ.clone(), 1, 0x0020, 201);
 
         let stitched = store.stitch_all_pending_reinit_continuity(300).unwrap();
         assert_eq!(stitched.len(), 1);
@@ -2405,15 +2221,7 @@ mod tests {
             )
             .unwrap();
         }
-        store
-            .record_group_reinit_lineage(&GroupReInitLineageEdge {
-                predecessor_group_id: g2.clone(),
-                successor_group_id: g3.clone(),
-                old_group_epoch: EpochId(2),
-                new_ciphersuite: 0x0021,
-                authenticated_at: Timestamp(700),
-            })
-            .unwrap();
+        record_edge(&store, g2.clone(), g3.clone(), 2, 0x0021, 700);
         assert_eq!(
             store
                 .stitch_all_pending_reinit_continuity(700)
@@ -2608,15 +2416,7 @@ mod tests {
                 .deleted
         );
 
-        store
-            .record_group_reinit_lineage(&GroupReInitLineageEdge {
-                predecessor_group_id: g1,
-                successor_group_id: g2,
-                old_group_epoch: EpochId(2),
-                new_ciphersuite: 0x0021,
-                authenticated_at: Timestamp(300),
-            })
-            .unwrap();
+        record_edge(&store, g1, g2, 2, 0x0021, 300);
         assert_eq!(
             store
                 .stitch_all_pending_reinit_continuity(300)

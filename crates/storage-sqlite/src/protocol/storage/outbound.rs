@@ -9,6 +9,34 @@ use cgka_traits::storage::{
 use cgka_traits::types::{GroupId, MessageId};
 use rusqlite::{OptionalExtension, params};
 
+impl SqliteAccountStorage {
+    fn retry_outbound_write<T>(
+        &self,
+        mut write: impl FnMut() -> StorageResult<T>,
+    ) -> StorageResult<T> {
+        if self.connection.is_current_thread_transaction_owner() {
+            write()
+        } else {
+            retry_on_busy(write)
+        }
+    }
+
+    fn list_outbound_records<T: serde::de::DeserializeOwned>(
+        &self,
+        sql: &str,
+        params: impl rusqlite::Params,
+    ) -> StorageResult<Vec<T>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare_cached(sql).storage()?;
+        let records = stmt
+            .query_map(params, |row| row.get::<_, Vec<u8>>(0))
+            .storage()?
+            .collect::<Result<Vec<_>, _>>()
+            .storage()?;
+        records.iter().map(|record| deserialize(record)).collect()
+    }
+}
+
 impl OutboundIntentStorage for SqliteAccountStorage {
     fn put_queued_outbound_intent(&self, record: &QueuedOutboundIntent) -> StorageResult<()> {
         // #484: the queued-outbound path is taken by `Engine::do_send` when
@@ -61,20 +89,12 @@ impl OutboundIntentStorage for SqliteAccountStorage {
         &self,
         group_id: &GroupId,
     ) -> StorageResult<Vec<QueuedOutboundIntent>> {
-        let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT record FROM cgka_queued_outbound
+        self.list_outbound_records(
+            "SELECT record FROM cgka_queued_outbound
                  WHERE group_id = ?1
                  ORDER BY insert_order",
-            )
-            .storage()?;
-        let records = stmt
-            .query_map(params![group_id.as_slice()], |row| row.get::<_, Vec<u8>>(0))
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?;
-        records.iter().map(|record| deserialize(record)).collect()
+            params![group_id.as_slice()],
+        )
     }
 
     fn retire_refused_queued_outbound_intent(
@@ -107,19 +127,14 @@ impl OutboundIntentStorage for SqliteAccountStorage {
         // #484: delete is also on the queued send path (the intent is removed
         // once it is published), and is a single autocommit statement, so the
         // whole statement is safe to retry on transient lock contention.
-        let delete = || {
+        let changed = self.retry_outbound_write(|| {
             self.lock()?
                 .execute_cached(
                     "DELETE FROM cgka_queued_outbound WHERE id = ?1",
                     params![id.as_slice()],
                 )
                 .storage()
-        };
-        let changed = if self.connection.is_current_thread_transaction_owner() {
-            delete()?
-        } else {
-            retry_on_busy(delete)?
-        };
+        })?;
         if changed == 0 {
             return Err(StorageError::NotFound);
         }
@@ -131,7 +146,7 @@ impl OutboundIntentStorage for SqliteAccountStorage {
         // read only by supersession reconcilers, so a single autocommit upsert
         // is safe to retry on transient lock contention.
         let serialized = serialize(record)?;
-        let write = || {
+        self.retry_outbound_write(|| {
             let conn = self.lock()?;
             conn.execute_cached(
                 "INSERT INTO cgka_own_commit_intents (commit_id, group_id, insert_order, record)
@@ -152,12 +167,7 @@ impl OutboundIntentStorage for SqliteAccountStorage {
             )
             .storage()?;
             Ok(())
-        };
-        if self.connection.is_current_thread_transaction_owner() {
-            write()
-        } else {
-            retry_on_busy(write)
-        }
+        })
     }
 
     fn own_commit_intent(&self, commit_id: &MessageId) -> StorageResult<Option<OwnCommitIntent>> {
@@ -177,50 +187,29 @@ impl OutboundIntentStorage for SqliteAccountStorage {
         &self,
         group_id: Option<&GroupId>,
     ) -> StorageResult<Vec<OwnCommitIntent>> {
-        let conn = self.lock()?;
-        let records = match group_id {
-            Some(group_id) => {
-                let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT record FROM cgka_own_commit_intents
+        match group_id {
+            Some(group_id) => self.list_outbound_records(
+                "SELECT record FROM cgka_own_commit_intents
                          WHERE group_id = ?1
                          ORDER BY insert_order",
-                    )
-                    .storage()?;
-                stmt.query_map(params![group_id.as_slice()], |row| row.get::<_, Vec<u8>>(0))
-                    .storage()?
-                    .collect::<Result<Vec<_>, _>>()
-                    .storage()?
-            }
-            None => {
-                let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT record FROM cgka_own_commit_intents ORDER BY insert_order",
-                    )
-                    .storage()?;
-                stmt.query_map([], |row| row.get::<_, Vec<u8>>(0))
-                    .storage()?
-                    .collect::<Result<Vec<_>, _>>()
-                    .storage()?
-            }
-        };
-        records.iter().map(|record| deserialize(record)).collect()
+                params![group_id.as_slice()],
+            ),
+            None => self.list_outbound_records(
+                "SELECT record FROM cgka_own_commit_intents ORDER BY insert_order",
+                [],
+            ),
+        }
     }
 
     fn delete_own_commit_intent(&self, commit_id: &MessageId) -> StorageResult<()> {
-        let delete = || {
+        self.retry_outbound_write(|| {
             self.lock()?
                 .execute_cached(
                     "DELETE FROM cgka_own_commit_intents WHERE commit_id = ?1",
                     params![commit_id.as_slice()],
                 )
                 .storage()
-        };
-        if self.connection.is_current_thread_transaction_owner() {
-            delete()?;
-        } else {
-            retry_on_busy(delete)?;
-        }
+        })?;
         Ok(())
     }
 
@@ -229,7 +218,7 @@ impl OutboundIntentStorage for SqliteAccountStorage {
     /// `cgka_groups` row.
     fn put_change_not_delivered(&self, record: &ChangeNotDelivered) -> StorageResult<()> {
         let serialized = serialize(record)?;
-        let write = || {
+        self.retry_outbound_write(|| {
             self.lock()?
                 .execute_cached(
                     "INSERT INTO cgka_changes_not_delivered (commit_id, group_id, record)
@@ -242,30 +231,17 @@ impl OutboundIntentStorage for SqliteAccountStorage {
                     ],
                 )
                 .storage()
-        };
-        if self.connection.is_current_thread_transaction_owner() {
-            write()?;
-        } else {
-            retry_on_busy(write)?;
-        }
+        })?;
         Ok(())
     }
 
     fn changes_not_delivered(&self, group_id: &GroupId) -> StorageResult<Vec<ChangeNotDelivered>> {
-        let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT record FROM cgka_changes_not_delivered
+        self.list_outbound_records(
+            "SELECT record FROM cgka_changes_not_delivered
                  WHERE group_id = ?1
                  ORDER BY rowid",
-            )
-            .storage()?;
-        let records = stmt
-            .query_map(params![group_id.as_slice()], |row| row.get::<_, Vec<u8>>(0))
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?;
-        records.iter().map(|record| deserialize(record)).collect()
+            params![group_id.as_slice()],
+        )
     }
 
     fn delete_change_not_delivered(
@@ -273,7 +249,7 @@ impl OutboundIntentStorage for SqliteAccountStorage {
         group_id: &GroupId,
         commit_id: &MessageId,
     ) -> StorageResult<bool> {
-        let delete = || {
+        let deleted = self.retry_outbound_write(|| {
             self.lock()?
                 .execute_cached(
                     "DELETE FROM cgka_changes_not_delivered
@@ -281,12 +257,7 @@ impl OutboundIntentStorage for SqliteAccountStorage {
                     params![group_id.as_slice(), commit_id.as_slice()],
                 )
                 .storage()
-        };
-        let deleted = if self.connection.is_current_thread_transaction_owner() {
-            delete()?
-        } else {
-            retry_on_busy(delete)?
-        };
+        })?;
         Ok(deleted > 0)
     }
 }
@@ -395,61 +366,39 @@ impl OutboundFanoutStorage for SqliteAccountStorage {
     }
 
     fn list_outbound_fanouts(&self) -> StorageResult<Vec<OutboundFanout>> {
-        let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT record FROM cgka_outbound_fanout
+        self.list_outbound_records(
+            "SELECT record FROM cgka_outbound_fanout
                  ORDER BY insert_order",
-            )
-            .storage()?;
-        let records = stmt
-            .query_map([], |row| row.get::<_, Vec<u8>>(0))
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?;
-        records.iter().map(|record| deserialize(record)).collect()
+            [],
+        )
     }
 
     fn outbound_fanouts_for_app_event(
         &self,
         app_event_id: &str,
     ) -> StorageResult<Vec<OutboundFanout>> {
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare_cached(
+        self.list_outbound_records(
             "SELECT record FROM cgka_outbound_fanout
              WHERE lower(json_extract(CAST(record AS TEXT), '$.application_message.app_event_id')) = lower(?1)
-             ORDER BY insert_order"
-        ).storage()?;
-        let records = stmt
-            .query_map(params![app_event_id], |row| row.get::<_, Vec<u8>>(0))
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?;
-        records.iter().map(|record| deserialize(record)).collect()
+             ORDER BY insert_order",
+            params![app_event_id],
+        )
     }
 
     fn list_outbound_fanouts_for_group(
         &self,
         group_id: &GroupId,
     ) -> StorageResult<Vec<OutboundFanout>> {
-        let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT record FROM cgka_outbound_fanout
+        self.list_outbound_records(
+            "SELECT record FROM cgka_outbound_fanout
                  WHERE group_id = ?1
                  ORDER BY insert_order",
-            )
-            .storage()?;
-        let records = stmt
-            .query_map(params![group_id.as_slice()], |row| row.get::<_, Vec<u8>>(0))
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?;
-        records.iter().map(|record| deserialize(record)).collect()
+            params![group_id.as_slice()],
+        )
     }
 
     fn delete_outbound_fanout(&self, message_id: &MessageId) -> StorageResult<()> {
-        let delete = || {
+        self.retry_outbound_write(|| {
             self.connection.with_transaction(|| {
                 let mut connection = self.lock()?;
                 let conn = connection.savepoint().storage()?;
@@ -480,12 +429,7 @@ impl OutboundFanoutStorage for SqliteAccountStorage {
                 conn.commit().storage()?;
                 Ok(())
             })
-        };
-        if self.connection.is_current_thread_transaction_owner() {
-            delete()?;
-        } else {
-            retry_on_busy(delete)?;
-        }
+        })?;
         Ok(())
     }
 }

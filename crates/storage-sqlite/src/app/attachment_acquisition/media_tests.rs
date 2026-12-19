@@ -89,18 +89,24 @@ impl Fixture {
     /// A recorded message with one attachment whose download is claimed.
     fn claimed(&self, message: &str, plaintext: &[u8]) -> AttachmentAcquisition {
         let (event, entry) = Self::entry(message, plaintext);
-        self.store.app_storage().record_app_event(&event).unwrap();
-        let AttachmentDemand::Requested(reference) = self
-            .store
-            .app_storage()
-            .request_attachment_acquisition(GROUP, &entry, digest(plaintext), NOW)
+        self.record_and_claim(&event, &entry, plaintext)
+    }
+
+    fn record_and_claim(
+        &self,
+        event: &StoredAppEvent,
+        entry: &AttachmentHistoryEntry,
+        plaintext: &[u8],
+    ) -> AttachmentAcquisition {
+        let app = self.store.app_storage();
+        app.record_app_event(event).unwrap();
+        let AttachmentDemand::Requested(reference) = app
+            .request_attachment_acquisition(&event.group_id_hex, entry, digest(plaintext), NOW)
             .unwrap()
         else {
             panic!("attachment was not requested");
         };
-        self.store
-            .app_storage()
-            .claim_attachment_acquisition(&reference, NOW, LEASE)
+        app.claim_attachment_acquisition(&reference, NOW, LEASE)
             .unwrap()
             .unwrap()
     }
@@ -491,20 +497,7 @@ impl Fixture {
         event.group_id_hex = group.into();
         event.received_at = received;
         entry.received_at = received;
-        self.store.app_storage().record_app_event(&event).unwrap();
-        let AttachmentDemand::Requested(reference) = self
-            .store
-            .app_storage()
-            .request_attachment_acquisition(group, &entry, digest(plaintext), NOW)
-            .unwrap()
-        else {
-            panic!("attachment was not requested");
-        };
-        self.store
-            .app_storage()
-            .claim_attachment_acquisition(&reference, NOW, LEASE)
-            .unwrap()
-            .unwrap()
+        self.record_and_claim(&event, &entry, plaintext)
     }
 
     /// Retains `plaintext` in the legacy database layout.
