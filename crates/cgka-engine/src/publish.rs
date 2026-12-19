@@ -27,19 +27,24 @@
 //! paths. The temporary explicit-legacy path still does: a solo legacy create
 //! has no pending commit, so confirm + fail are state-machine-only at epoch 0.
 
+use crate::capability_manager::required_capabilities_from_group;
 use crate::engine::Engine;
+use crate::epoch_manager::PreparedPendingPublish;
 use crate::provider::EngineOpenMlsProvider;
 use crate::queued_intent_refusal::QueuedIntentRetirement;
 use cgka_traits::OutboundFanout;
 use cgka_traits::engine::GroupEvent;
-use cgka_traits::engine_state::PendingStateRef;
+use cgka_traits::engine_state::{EpochState, PendingStateRef, StagedCommitHandle};
 use cgka_traits::error::EngineError;
+use cgka_traits::group_context::GroupContextSnapshot;
 use cgka_traits::message::{MessageState, StoredMessagePayload, UnsealedWelcomeOrigin};
 use cgka_traits::storage::{
     ChangeNotDelivered, ChangeOrigin, QueuedOutboundIntent, StorageProvider,
 };
+use cgka_traits::transport::{EncryptedPayload, TransportEnvelope, TransportMessage};
 use cgka_traits::types::{EpochId, GroupId};
 use openmls::group::MlsGroup;
+use openmls_traits::OpenMlsProvider as _;
 
 /// Which pass of a commit's publication rolls it back (mdk#2332).
 ///
@@ -63,9 +68,119 @@ pub(crate) struct DirectChangeRollback {
     /// Stable name of why, which the record and event carry.
     pub(crate) reason: &'static str,
 }
-use openmls_traits::OpenMlsProvider as _;
+
+pub(crate) enum EvolutionCommit {
+    AppData,
+    Upgrade,
+    SelfUpdate,
+}
 
 impl<S: StorageProvider> Engine<S> {
+    pub(crate) fn require_stable_epoch(
+        &self,
+        group_id: &GroupId,
+        to: &'static str,
+        reason: &'static str,
+    ) -> Result<(), EngineError> {
+        if let Some(state) = self.epoch_manager.state(group_id)
+            && !matches!(state, EpochState::Stable { .. })
+        {
+            return Err(EngineError::InvalidTransition(
+                cgka_traits::engine_state::InvalidTransition {
+                    from: state.name(),
+                    to,
+                    reason,
+                },
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn prepare_commit_publication(
+        &mut self,
+        group_id: &GroupId,
+        source_epoch: EpochId,
+        kind: crate::epoch_manager::PendingKind,
+    ) -> Result<PreparedPendingPublish, EngineError> {
+        self.epoch_manager.prepare_pending(
+            group_id.clone(),
+            source_epoch,
+            EpochId(source_epoch.0.saturating_add(1)),
+            StagedCommitHandle::from_bytes(group_id.as_slice().to_vec()),
+            kind,
+            self.current_audit_context.clone(),
+        )
+    }
+
+    pub(crate) fn wrap_commit_bytes(
+        &self,
+        ciphertext: Vec<u8>,
+        ctx: &GroupContextSnapshot,
+    ) -> Result<(TransportMessage, Vec<u8>), EngineError> {
+        let payload = EncryptedPayload {
+            ciphertext,
+            aad: Vec::new(),
+        };
+        let wrapped = self
+            .peeler
+            .wrap_group_message(&payload, ctx)
+            .map_err(EngineError::Peeler)?;
+        Ok((wrapped, payload.ciphertext))
+    }
+
+    pub(crate) fn wrap_evolution_commit(
+        &self,
+        group: &MlsGroup,
+        group_id: &GroupId,
+        commit: &impl tls_codec::Serialize,
+        ctx: &GroupContextSnapshot,
+        kind: EvolutionCommit,
+    ) -> Result<(TransportMessage, Vec<u8>), EngineError> {
+        let staged = group.pending_commit().ok_or_else(|| {
+            EngineError::Backend(
+                match kind {
+                    EvolutionCommit::Upgrade => "upgrade produced no pending commit",
+                    EvolutionCommit::AppData => "app data update produced no pending commit",
+                    EvolutionCommit::SelfUpdate => "self update produced no pending commit",
+                }
+                .into(),
+            )
+        })?;
+        let own_id = self.identity.self_id();
+        crate::commit_class::authorize_own_staged_commit(group, group_id, own_id, staged)?;
+        if matches!(kind, EvolutionCommit::Upgrade) {
+            crate::app_components::validate_app_component_integrity_for_staged_commit(
+                group, group_id, staged,
+            )?;
+        }
+        crate::account_identity_proof::validate_staged_commit_account_identity_proofs(
+            staged,
+            group,
+            own_id,
+            group.ciphersuite(),
+        )?;
+        crate::app_components::validate_current_profile_invariants_for_staged_commit(
+            group,
+            staged,
+            group.own_leaf_index(),
+        )?;
+        let bytes = commit
+            .tls_serialize_detached()
+            .map_err(|e| EngineError::Serialize(format!("{e:?}")))?;
+        let (mut wrapped, bytes) = self.wrap_commit_bytes(bytes, ctx)?;
+        if matches!(kind, EvolutionCommit::SelfUpdate) {
+            wrapped = crate::message_processor::route_wrapped_group_message(wrapped, ctx);
+        } else {
+            wrapped.envelope = TransportEnvelope::GroupMessage {
+                transport_group_id: ctx
+                    .transport_group_id()
+                    .unwrap_or(group_id.as_slice())
+                    .to_vec(),
+            };
+        }
+        Ok((wrapped, bytes))
+    }
+
     pub(crate) fn do_confirm_published(
         &mut self,
         pending: PendingStateRef,
@@ -961,28 +1076,4 @@ impl<S: StorageProvider> Engine<S> {
             }
         }
     }
-}
-
-/// Read the `RequiredCapabilities` extension off the (post-merge) MLS
-/// group context and translate it into the Marmot-side
-/// `GroupCapabilities` shape used in the `Group` record.
-fn required_capabilities_from_group(
-    mls_group: &MlsGroup,
-) -> cgka_traits::capabilities::GroupCapabilities {
-    use openmls::extensions::Extension;
-    let mut caps = cgka_traits::capabilities::GroupCapabilities::default();
-    for ext in mls_group.extensions().iter() {
-        if let Extension::RequiredCapabilities(rc) = ext {
-            for t in rc.extension_types() {
-                caps.extensions.insert(u16::from(*t));
-            }
-            for t in rc.proposal_types() {
-                caps.proposals.insert(u16::from(*t));
-            }
-        }
-    }
-    if let Ok(components) = crate::app_components::required_app_components_of_group(mls_group) {
-        caps.app_components = components;
-    }
-    caps
 }

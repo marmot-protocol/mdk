@@ -426,7 +426,9 @@ mod tests {
     use super::*;
     use crate::provider::new_crypto;
     use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+    use cgka_traits::engine::{CgkaEngine as _, CreateGroupRequest};
     use cgka_traits::push_notifications::PUSH_PLATFORM_APNS_BYTE;
+    use storage_sqlite::SqliteAccountStorage;
 
     #[test]
     fn canonical_ed25519_removal_signing_vector_matches_spec() {
@@ -550,19 +552,53 @@ mod tests {
         ));
     }
 
+    fn push_builder(seed: &[u8]) -> crate::EngineBuilder<SqliteAccountStorage> {
+        use crate::EngineBuilder;
+        use cgka_traits::capabilities::{CapabilityRequirement, RequirementLevel};
+        use cgka_traits::group::ProtocolProfile;
+        use cgka_traits::push_notifications::PUSH_NOTIFICATIONS_V2_FEATURE;
+        let key = crate::engine::test_support::signing_key(seed);
+        let mut reg = crate::feature_registry::FeatureRegistry::new();
+        reg.register(
+            PUSH_NOTIFICATIONS_V2_FEATURE,
+            CapabilityRequirement {
+                requires: PUSH_NOTIFICATIONS_V2_CAPABILITY,
+                level: RequirementLevel::Optional,
+                description: "marmot-push-v2",
+            },
+        );
+        let mut comps: Vec<u16> = cgka_traits::app_components::default_group_components()
+            .into_iter()
+            .collect();
+        comps.push(LEAF_INSTANCE_COMPONENT_ID);
+        EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
+            .identity(key.verifying_key().to_bytes().to_vec())
+            .account_identity_proof_signer(std::sync::Arc::new(
+                crate::engine::test_support::SeedProofSigner(key),
+            ))
+            .protocol_profile(ProtocolProfile::Current)
+            .feature_registry(reg)
+            .supported_app_components(comps)
+            .peeler(Box::new(crate::engine::test_support::PassthroughPeeler))
+    }
+
+    fn push_group(name: &str) -> CreateGroupRequest {
+        CreateGroupRequest {
+            name: name.into(),
+            description: String::new(),
+            members: vec![],
+            required_features: vec![],
+            app_components: vec![],
+            initial_admins: vec![],
+        }
+    }
+
     #[test]
     fn group_push_v2_context_tracks_0x8011_and_0xf2e3_capabilities() {
-        use crate::EngineBuilder;
         use cgka_traits::app_components::{
             APP_COMPONENTS_COMPONENT_ID, encode_components_list, encode_leaf_instance_v1,
         };
-        use cgka_traits::capabilities::{CapabilityRequirement, RequirementLevel};
-        use cgka_traits::engine::{CgkaEngine as _, CreateGroupRequest};
-        use cgka_traits::group::ProtocolProfile;
-        use cgka_traits::push_notifications::{
-            PUSH_NOTIFICATIONS_V2_CAPABILITY, PUSH_NOTIFICATIONS_V2_EXTENSION_TYPE,
-            PUSH_NOTIFICATIONS_V2_FEATURE,
-        };
+        use cgka_traits::push_notifications::PUSH_NOTIFICATIONS_V2_EXTENSION_TYPE;
         use cgka_traits::storage::StorageProvider as _;
         use openmls::prelude::{
             AppDataDictionary, AppDataDictionaryExtension, Capabilities, CredentialType,
@@ -570,7 +606,6 @@ mod tests {
         };
         use openmls_traits::OpenMlsProvider as _;
         use std::collections::BTreeSet;
-        use storage_sqlite::SqliteAccountStorage;
 
         // 1. Direct GroupContext with 0x8011 requirement (and toggleable 0xf2e3 capability).
         for advertises_v2 in [true, false] {
@@ -643,41 +678,8 @@ mod tests {
         }
 
         // 2. Engine-level group without 0x8011 but advertising 0xf2e3.
-        let key = crate::engine::test_support::signing_key(b"push-v2-ctx-classical");
-        let mut reg = crate::feature_registry::FeatureRegistry::new();
-        reg.register(
-            PUSH_NOTIFICATIONS_V2_FEATURE,
-            CapabilityRequirement {
-                requires: PUSH_NOTIFICATIONS_V2_CAPABILITY,
-                level: RequirementLevel::Optional,
-                description: "marmot-push-v2",
-            },
-        );
-        let mut comps: Vec<u16> = cgka_traits::app_components::default_group_components()
-            .into_iter()
-            .collect();
-        comps.push(LEAF_INSTANCE_COMPONENT_ID);
-        let mut engine = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
-            .identity(key.verifying_key().to_bytes().to_vec())
-            .account_identity_proof_signer(std::sync::Arc::new(
-                crate::engine::test_support::SeedProofSigner(key),
-            ))
-            .protocol_profile(ProtocolProfile::Current)
-            .feature_registry(reg)
-            .supported_app_components(comps)
-            .peeler(Box::new(crate::engine::test_support::PassthroughPeeler))
-            .build()
-            .unwrap();
-        let (gid, _) = engine
-            .create_group(CreateGroupRequest {
-                name: "classical ctx".into(),
-                description: String::new(),
-                members: vec![],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            })
-            .unwrap();
+        let mut engine = push_builder(b"push-v2-ctx-classical").build().unwrap();
+        let (gid, _) = engine.create_group(push_group("classical ctx")).unwrap();
         let ctx = engine.group_push_v2_context(&gid).unwrap();
         assert!(!ctx.requires_account_identity_proof_v3);
         assert!(!ctx.is_pq_ciphersuite);
@@ -689,55 +691,15 @@ mod tests {
     #[cfg(feature = "pq-ciphersuites-experimental")]
     #[test]
     fn pq_ciphersuite_reports_pq_context_and_signs_with_mldsa44() {
-        use crate::EngineBuilder;
-        use cgka_traits::capabilities::{CapabilityRequirement, RequirementLevel};
-        use cgka_traits::engine::{CgkaEngine as _, CreateGroupRequest};
-        use cgka_traits::group::ProtocolProfile;
-        use cgka_traits::push_notifications::{
-            PUSH_NOTIFICATIONS_V2_CAPABILITY, PUSH_NOTIFICATIONS_V2_FEATURE,
-        };
         use openmls::prelude::Ciphersuite;
-        use storage_sqlite::SqliteAccountStorage;
 
         let pq_suite = Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
-        let key = crate::engine::test_support::signing_key(b"push-v2-ctx-pq");
-        let mut reg = crate::feature_registry::FeatureRegistry::new();
-        reg.register(
-            PUSH_NOTIFICATIONS_V2_FEATURE,
-            CapabilityRequirement {
-                requires: PUSH_NOTIFICATIONS_V2_CAPABILITY,
-                level: RequirementLevel::Optional,
-                description: "marmot-push-v2",
-            },
-        );
-        let mut comps: Vec<u16> = cgka_traits::app_components::default_group_components()
-            .into_iter()
-            .collect();
-        comps.push(LEAF_INSTANCE_COMPONENT_ID);
-        let mut engine = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
-            .identity(key.verifying_key().to_bytes().to_vec())
-            .account_identity_proof_signer(std::sync::Arc::new(
-                crate::engine::test_support::SeedProofSigner(key),
-            ))
-            .protocol_profile(ProtocolProfile::Current)
+        let mut engine = push_builder(b"push-v2-ctx-pq")
             .ciphersuite(pq_suite)
-            .feature_registry(reg)
-            .supported_app_components(comps)
-            .peeler(Box::new(crate::engine::test_support::PassthroughPeeler))
             .build()
             .unwrap();
         let (gid, _) = engine
-            .create_group_with_ciphersuite(
-                CreateGroupRequest {
-                    name: "pq push ctx".into(),
-                    description: String::new(),
-                    members: vec![],
-                    required_features: vec![],
-                    app_components: vec![],
-                    initial_admins: vec![],
-                },
-                pq_suite,
-            )
+            .create_group_with_ciphersuite(push_group("pq push ctx"), pq_suite)
             .unwrap();
         let ctx = engine.group_push_v2_context(&gid).unwrap();
         assert_eq!(ctx.ciphersuite_id, u16::from(pq_suite));

@@ -93,10 +93,6 @@ fn with_tag_entry(device: &Device, gid: &GroupId, entry: Vec<u8>) -> Extensions<
     extensions
 }
 
-fn leaf_index(device: &Device, gid: &GroupId) -> u32 {
-    load_group(device, gid).own_leaf_index().u32()
-}
-
 fn claim(
     reader: &Device,
     gid: &GroupId,
@@ -110,6 +106,31 @@ fn claim(
         .unwrap()
 }
 
+fn current_claim(
+    reader: &Device,
+    gid: &GroupId,
+    member: &Device,
+    roster: &DeviceRosterV1,
+) -> Option<DeviceTagClaim> {
+    claim(
+        reader,
+        gid,
+        reader.engine.epoch(gid).unwrap(),
+        leaf(member, gid),
+        roster,
+    )
+}
+
+fn tagged_commit(sender: &Device, gid: &GroupId, entry: Vec<u8>) -> TransportMessage {
+    crafted_commit(
+        sender,
+        gid,
+        vec![],
+        vec![],
+        Some(with_tag_entry(sender, gid, entry)),
+    )
+}
+
 #[test]
 fn a_member_leaf_reads_as_the_device_its_tag_names() {
     let (mut phone, laptop, gid) = phone_and_laptop();
@@ -120,7 +141,7 @@ fn a_member_leaf_reads_as_the_device_its_tag_names() {
         tag_signature_key: tagged.devices[&slot(2)].tag_signature_key.clone().unwrap(),
         held_as_removed: true,
     };
-    let laptop_leaf = leaf_index(&laptop, &gid);
+    let laptop_leaf = leaf(&laptop, &gid);
     let before = phone.engine.epoch(&gid).unwrap();
     assert_eq!(
         claim(&phone, &gid, before, laptop_leaf, &tagged),
@@ -140,13 +161,7 @@ fn a_member_leaf_reads_as_the_device_its_tag_names() {
     );
 
     let entry = tag_for(&laptop, &tagged, &slot(2), &signer);
-    let commit = crafted_commit(
-        &laptop,
-        &gid,
-        vec![],
-        vec![],
-        Some(with_tag_entry(&laptop, &gid, entry)),
-    );
+    let commit = tagged_commit(&laptop, &gid, entry);
     assert_accepted(&mut phone, &commit, &gid);
     let after = phone.engine.epoch(&gid).unwrap();
     assert_eq!(
@@ -226,13 +241,7 @@ fn a_member_leaf_reads_as_the_device_its_tag_names() {
 
     // After a later commit, the tagged epoch still reads as the laptop, from
     // its own anchor, again writing nothing.
-    send_commit(
-        &mut phone,
-        SendIntent::SelfUpdate {
-            group_id: gid.clone(),
-        },
-        &gid,
-    );
+    send_commit(&mut phone, self_update(&gid), &gid);
     let state = phone.storage.group_replay_state_fingerprint(&gid).unwrap();
     let snapshots = phone.storage.list_group_snapshots(&gid).unwrap();
     assert_eq!(
@@ -248,13 +257,7 @@ fn a_member_leaf_reads_as_the_device_its_tag_names() {
     // Once later commits have pruned an epoch's anchor, it reads nothing,
     // never the current tree's tag.
     for _ in 0..5 {
-        send_commit(
-            &mut phone,
-            SendIntent::SelfUpdate {
-                group_id: gid.clone(),
-            },
-            &gid,
-        );
+        send_commit(&mut phone, self_update(&gid), &gid);
     }
     assert_eq!(
         claim(
@@ -275,22 +278,10 @@ fn a_member_leaf_reads_as_the_device_its_tag_names() {
 fn a_tag_that_does_not_open_never_makes_a_commit_invalid() {
     let (mut phone, laptop, gid) = phone_and_laptop();
     let (_, public_key) = tag_key_pair();
-    let commit = crafted_commit(
-        &laptop,
-        &gid,
-        vec![],
-        vec![],
-        Some(with_tag_entry(&laptop, &gid, vec![0xff; 3])),
-    );
+    let commit = tagged_commit(&laptop, &gid, vec![0xff; 3]);
     assert_accepted(&mut phone, &commit, &gid);
     assert_eq!(
-        claim(
-            &phone,
-            &gid,
-            phone.engine.epoch(&gid).unwrap(),
-            leaf_index(&laptop, &gid),
-            &roster_with_laptop_key(public_key),
-        ),
+        current_claim(&phone, &gid, &laptop, &roster_with_laptop_key(public_key)),
         Some(DeviceTagClaim::Unclaimed)
     );
 }
@@ -299,30 +290,15 @@ fn a_tag_that_does_not_open_never_makes_a_commit_invalid() {
 /// read as one of Alice's devices names nothing when Bob's leaf carries it.
 #[test]
 fn another_accounts_leaf_reads_as_unclaimed() {
-    let mut alice = roster_device(b"alice");
-    let mut bob = roster_device(b"bob");
-    let bob_kp = bob.engine.fresh_key_package().unwrap();
-    let gid = found_group(&mut alice, vec![bob_kp], true, &mut [&mut bob]);
+    let (mut alice, bob, gid) = device_roster::roster_chat();
     let (signer, public_key) = tag_key_pair();
     let alices_roster = roster_with_laptop_key(public_key);
 
     let entry = tag_for(&bob, &alices_roster, &slot(2), &signer);
-    let commit = crafted_commit(
-        &bob,
-        &gid,
-        vec![],
-        vec![],
-        Some(with_tag_entry(&bob, &gid, entry)),
-    );
+    let commit = tagged_commit(&bob, &gid, entry);
     assert_accepted(&mut alice, &commit, &gid);
     assert_eq!(
-        claim(
-            &alice,
-            &gid,
-            alice.engine.epoch(&gid).unwrap(),
-            leaf_index(&bob, &gid),
-            &alices_roster,
-        ),
+        current_claim(&alice, &gid, &bob, &alices_roster),
         Some(DeviceTagClaim::Unclaimed)
     );
 }
@@ -332,10 +308,7 @@ fn another_accounts_leaf_reads_as_unclaimed() {
 /// requirement fails as unsupported rather than for missing state.
 #[test]
 fn no_group_may_require_the_device_tag() {
-    let mut alice = roster_device(b"alice");
-    let mut bob = roster_device(b"bob");
-    let bob_kp = bob.engine.fresh_key_package().unwrap();
-    let gid = found_group(&mut alice, vec![bob_kp], true, &mut [&mut bob]);
+    let (alice, mut bob, gid) = device_roster::roster_chat();
     let mut ids = required(&alice.engine, &gid);
     ids.insert(DEVICE_TAG_COMPONENT_ID);
     let requiring = || {
@@ -349,12 +322,7 @@ fn no_group_may_require_the_device_tag() {
     assert_rejected_on_replay(&mut bob, &commit, &gid);
 
     for proposal in [
-        standalone_app_data_update(
-            &alice,
-            &gid,
-            APP_COMPONENTS_COMPONENT_ID,
-            AppDataUpdateOperation::Update(encode_components_list(&ids.ids).into()),
-        ),
+        standalone_required_list(&alice, &gid, &ids),
         standalone_required_list_extensions(&alice, &gid, &ids),
     ] {
         assert_rejected_at_ingest(&mut bob, &proposal);
@@ -382,19 +350,12 @@ fn no_group_may_require_the_device_tag() {
 /// writes one, and accepts one another client wrote.
 #[test]
 fn a_group_context_device_tag_entry_is_unknown_data() {
-    let mut alice = roster_device(b"alice");
-    let mut bob = roster_device(b"bob");
-    let bob_kp = bob.engine.fresh_key_package().unwrap();
-    let gid = found_group(&mut alice, vec![bob_kp], true, &mut [&mut bob]);
+    let (mut alice, mut bob, gid) = device_roster::roster_chat();
 
     assert_refused(
-        alice.engine.send(SendIntent::UpdateAppComponents {
-            group_id: gid.clone(),
-            updates: vec![AppComponentData {
-                component_id: DEVICE_TAG_COMPONENT_ID,
-                data: vec![1],
-            }],
-        }),
+        alice
+            .engine
+            .send(component_update(&gid, DEVICE_TAG_COMPONENT_ID, vec![1])),
         "lives only in LeafNodes",
     );
 
@@ -438,18 +399,10 @@ pub(super) fn set_own_key(
         Some(device.engine.own_signature_key()),
         "the entry carries the device's key before its first Commit"
     );
-    let update = SendIntent::SelfUpdate {
-        group_id: gid.clone(),
-    };
-    let commit = send_commit(device, update, gid);
+    let commit = send_commit(device, self_update(gid), gid);
     for other in others.iter_mut() {
         assert_accepted(other, &commit, gid);
     }
-}
-
-/// What `device`'s own leaf in `gid` reads as against `roster`.
-fn own_leaf_claim(device: &Device, gid: &GroupId, roster: &DeviceRosterV1) -> DeviceTagClaim {
-    device_tag_claim(load_group(device, gid).own_leaf_node().unwrap(), roster)
 }
 
 fn key_package_claim(key_package: &KeyPackage, roster: &DeviceRosterV1) -> DeviceTagClaim {
@@ -475,6 +428,13 @@ fn key_package_tag(key_package: &KeyPackage) -> (Option<Vec<u8>>, bool) {
     )
 }
 
+fn advertises_current(device: &Device, key_package: &KeyPackage) -> bool {
+    device
+        .engine
+        .key_package_advertises_current_capabilities(key_package)
+        .unwrap()
+}
+
 fn tag_is_due(device: &Device, gid: &GroupId) -> bool {
     device
         .engine
@@ -493,31 +453,16 @@ fn tag_is_due(device: &Device, gid: &GroupId) -> bool {
 #[test]
 fn a_joined_device_tags_from_its_first_device_group_commit() {
     let (mut phone, mut laptop, gid) = phone_and_laptop();
-    hold_slot(&laptop, slot(2));
-    laptop
-        .engine
-        .set_device_tag_group(Some(gid.clone()))
-        .unwrap();
+    select_tag_slot(&mut laptop, &gid, 2);
     let untagged = laptop.engine.fresh_key_package().unwrap();
     assert_eq!(key_package_tag(&untagged), (None, false));
-    assert!(
-        laptop
-            .engine
-            .key_package_advertises_current_capabilities(&untagged)
-            .unwrap()
-    );
+    assert!(advertises_current(&laptop, &untagged));
     assert!(
         tag_is_due(&laptop, &gid),
         "its first Commit tags the leaf the Add bound"
     );
 
-    let first_commit = send_commit(
-        &mut laptop,
-        SendIntent::SelfUpdate {
-            group_id: gid.clone(),
-        },
-        &gid,
-    );
+    let first_commit = send_commit(&mut laptop, self_update(&gid), &gid);
     assert_accepted(&mut phone, &first_commit, &gid);
     let tagged = roster_of(&phone, &gid);
     assert_eq!(
@@ -525,13 +470,7 @@ fn a_joined_device_tags_from_its_first_device_group_commit() {
         Some(laptop.engine.own_signature_key())
     );
     assert_eq!(
-        claim(
-            &phone,
-            &gid,
-            phone.engine.epoch(&gid).unwrap(),
-            leaf_index(&laptop, &gid),
-            &tagged,
-        ),
+        current_claim(&phone, &gid, &laptop, &tagged),
         Some(DeviceTagClaim::Device(slot(2)))
     );
     assert_eq!(
@@ -551,12 +490,7 @@ fn a_joined_device_tags_from_its_first_device_group_commit() {
             key_package_claim(key_package, &tagged),
             DeviceTagClaim::Device(slot(2))
         );
-        assert!(
-            laptop
-                .engine
-                .key_package_advertises_current_capabilities(key_package)
-                .unwrap()
-        );
+        assert!(advertises_current(&laptop, key_package));
     }
     assert_ne!(
         key_package_tag(&first).0,
@@ -564,22 +498,14 @@ fn a_joined_device_tags_from_its_first_device_group_commit() {
         "every tag draws a fresh nonce"
     );
     assert!(
-        !laptop
-            .engine
-            .key_package_advertises_current_capabilities(&untagged)
-            .unwrap(),
+        !advertises_current(&laptop, &untagged),
         "a KeyPackage from before the key is due for replacement"
     );
 
     laptop.engine.set_device_tag_group(None).unwrap();
     let after = laptop.engine.fresh_key_package().unwrap();
     assert_eq!(key_package_tag(&after), (None, false));
-    assert!(
-        !laptop
-            .engine
-            .key_package_advertises_current_capabilities(&first)
-            .unwrap()
-    );
+    assert!(!advertises_current(&laptop, &first));
     assert!(!tag_is_due(&laptop, &gid));
 }
 
@@ -590,11 +516,7 @@ fn a_joined_device_tags_from_its_first_device_group_commit() {
 #[test]
 fn only_the_entry_at_its_own_slot_tags() {
     let (mut phone, mut laptop, gid) = phone_and_laptop();
-    hold_slot(&laptop, slot(2));
-    laptop
-        .engine
-        .set_device_tag_group(Some(gid.clone()))
-        .unwrap();
+    select_tag_slot(&mut laptop, &gid, 2);
     set_own_key(&mut laptop, slot(2), &gid, &mut [&mut phone]);
     let tagged = laptop.engine.fresh_key_package().unwrap();
     assert_eq!(
@@ -603,12 +525,7 @@ fn only_the_entry_at_its_own_slot_tags() {
     );
 
     hold_slot(&laptop, slot(1));
-    assert!(
-        !laptop
-            .engine
-            .key_package_advertises_current_capabilities(&tagged)
-            .unwrap()
-    );
+    assert!(!advertises_current(&laptop, &tagged));
     assert!(!tag_is_due(&laptop, &gid));
     assert_eq!(
         key_package_tag(&laptop.engine.fresh_key_package().unwrap()),
@@ -633,13 +550,7 @@ fn a_founder_tags_its_founding_leaf_from_the_roster_it_founds() {
         DeviceTagClaim::Device(slot(1))
     );
     assert_eq!(
-        claim(
-            &laptop,
-            &gid,
-            laptop.engine.epoch(&gid).unwrap(),
-            leaf_index(&phone, &gid),
-            &initial,
-        ),
+        current_claim(&laptop, &gid, &phone, &initial),
         Some(DeviceTagClaim::Device(slot(1)))
     );
 
@@ -685,18 +596,10 @@ fn every_kind_of_own_commit_tags_a_leaf_that_needs_a_tag() {
         };
         groups.push(gid);
     }
-    hold_slot(&laptop, slot(2));
-    laptop
-        .engine
-        .set_device_tag_group(Some(device_gid.clone()))
-        .unwrap();
+    select_tag_slot(&mut laptop, &device_gid, 2);
     set_own_key(&mut laptop, slot(2), &device_gid, &mut [&mut phone]);
     // The phone, tagged too, hands the laptop the KeyPackage it adds.
-    hold_slot(&phone, slot(1));
-    phone
-        .engine
-        .set_device_tag_group(Some(device_gid.clone()))
-        .unwrap();
+    select_tag_slot(&mut phone, &device_gid, 1);
     set_own_key(&mut phone, slot(1), &device_gid, &mut [&mut laptop]);
     let tagged = roster_of(&laptop, &device_gid);
     let mut carol = roster_device(b"carol");
@@ -774,11 +677,7 @@ fn every_kind_of_own_commit_tags_a_leaf_that_needs_a_tag() {
 #[test]
 fn a_leaf_whose_tag_reads_as_its_own_keeps_it() {
     let (mut phone, mut laptop, gid) = phone_and_laptop();
-    hold_slot(&phone, slot(1));
-    phone
-        .engine
-        .set_device_tag_group(Some(gid.clone()))
-        .unwrap();
+    select_tag_slot(&mut phone, &gid, 1);
     set_own_key(&mut phone, slot(1), &gid, &mut [&mut laptop]);
     let leaf_before = load_group(&phone, &gid).own_leaf_node().unwrap().clone();
     let tagged = roster_of(&phone, &gid);
@@ -815,11 +714,7 @@ fn a_leaf_whose_tag_reads_as_its_own_keeps_it() {
 #[test]
 fn only_a_live_device_group_tags() {
     let (mut phone, mut laptop, gid) = phone_and_laptop();
-    hold_slot(&laptop, slot(2));
-    laptop
-        .engine
-        .set_device_tag_group(Some(gid.clone()))
-        .unwrap();
+    select_tag_slot(&mut laptop, &gid, 2);
     set_own_key(&mut laptop, slot(2), &gid, &mut [&mut phone]);
     let tagged = laptop.engine.fresh_key_package().unwrap();
     let storage = laptop.storage.clone();
@@ -833,12 +728,7 @@ fn only_a_live_device_group_tags() {
         .set_device_tag_group(Some(gid.clone()))
         .unwrap();
     assert!(seeded.engine.unhydrated_group_ids().is_empty());
-    assert!(
-        seeded
-            .engine
-            .key_package_advertises_current_capabilities(&tagged)
-            .unwrap()
-    );
+    assert!(advertises_current(&seeded, &tagged));
     assert!(key_package_tag(&seeded.engine.fresh_key_package().unwrap()).1);
 
     // A named group with no MLS state behind it can't say either.
