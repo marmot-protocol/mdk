@@ -2,7 +2,6 @@ use super::record_codec::{
     decode_transport_fanout, encode_compacted_transport_fanout, encode_transport_fanout,
 };
 use crate::base::connection::CachedSql;
-use crate::base::connection::retry_on_busy;
 use crate::{SqliteAccountStorage, SqliteResultExt, deserialize, message_state_to_i64, serialize};
 use cgka_traits::maintenance::{
     DurableGroupEvolution, DurableTransportFanout, GroupMaintenanceState, KeyPackageLifecycleState,
@@ -20,16 +19,12 @@ impl MaintenanceStorage for SqliteAccountStorage {
         &self,
         ciphersuite: u16,
     ) -> StorageResult<Option<KeyPackageLifecycleState>> {
-        self.lock()?
-            .query_row_cached(
-                "SELECT record FROM cgka_key_package_lifecycle WHERE ciphersuite = ?1",
-                params![ciphersuite],
-                |row| row.get::<_, Vec<u8>>(0),
-            )
-            .optional()
-            .storage()?
-            .map(|bytes| deserialize(&bytes))
-            .transpose()
+        super::read_record(
+            &*self.lock()?,
+            "SELECT record FROM cgka_key_package_lifecycle WHERE ciphersuite = ?1",
+            params![ciphersuite],
+            deserialize,
+        )
     }
 
     fn list_key_package_lifecycles(&self) -> StorageResult<Vec<(u16, KeyPackageLifecycleState)>> {
@@ -63,7 +58,7 @@ impl MaintenanceStorage for SqliteAccountStorage {
         state: &KeyPackageLifecycleState,
     ) -> StorageResult<()> {
         let serialized = serialize(state)?;
-        write(self, || {
+        self.retry_write(|| {
             self.lock()?
                 .execute_cached(
                     "INSERT INTO cgka_key_package_lifecycle (ciphersuite, record)
@@ -80,7 +75,12 @@ impl MaintenanceStorage for SqliteAccountStorage {
         &self,
         group_id: &GroupId,
     ) -> StorageResult<Option<GroupMaintenanceState>> {
-        read_group_record(self, "cgka_group_maintenance", group_id)
+        super::read_record(
+            &*self.lock()?,
+            "SELECT record FROM cgka_group_maintenance WHERE group_id = ?1",
+            params![group_id.as_slice()],
+            deserialize,
+        )
     }
 
     fn put_group_maintenance(&self, state: &GroupMaintenanceState) -> StorageResult<()> {
@@ -122,7 +122,7 @@ impl MaintenanceStorage for SqliteAccountStorage {
             self,
             "cgka_maintenance_obligations",
             &record.id,
-            Some(&record.group_id),
+            &record.group_id,
             record,
         )
     }
@@ -159,7 +159,7 @@ impl MaintenanceStorage for SqliteAccountStorage {
                 self,
                 "cgka_group_evolutions",
                 &record.id,
-                Some(&record.group_id),
+                &record.group_id,
                 record,
             )
         })
@@ -206,26 +206,22 @@ impl MaintenanceStorage for SqliteAccountStorage {
                     Ok(())
                 })
             };
-            return write(self, op);
+            return self.retry_write(op);
         }
         let serialized = encode_transport_fanout(record)?;
-        write(self, || {
+        self.retry_write(|| {
             let conn = self.lock()?;
             upsert_transport_fanout_on_connection(&conn, record, &serialized, &schedule)
         })
     }
 
     fn transport_fanout(&self, id: &MessageId) -> StorageResult<Option<DurableTransportFanout>> {
-        self.lock()?
-            .query_row_cached(
-                "SELECT record FROM cgka_transport_fanout WHERE id = ?1",
-                params![id.as_slice()],
-                |row| row.get::<_, Vec<u8>>(0),
-            )
-            .optional()
-            .storage()?
-            .map(|bytes| decode_transport_fanout(&bytes))
-            .transpose()
+        super::read_record(
+            &*self.lock()?,
+            "SELECT record FROM cgka_transport_fanout WHERE id = ?1",
+            params![id.as_slice()],
+            decode_transport_fanout,
+        )
     }
 
     fn transport_fanouts_by_ids(
@@ -260,44 +256,27 @@ impl MaintenanceStorage for SqliteAccountStorage {
     }
 
     fn list_transport_fanouts(&self) -> StorageResult<Vec<DurableTransportFanout>> {
-        let connection = self.lock()?;
-        let mut statement = connection
-            .prepare_cached("SELECT record FROM cgka_transport_fanout ORDER BY insert_order")
-            .storage()?;
-        let records = statement
-            .query_map([], |row| row.get::<_, Vec<u8>>(0))
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?;
-        records
-            .iter()
-            .map(|bytes| decode_transport_fanout(bytes))
-            .collect()
+        self.list_records(
+            "SELECT record FROM cgka_transport_fanout ORDER BY insert_order",
+            [],
+            decode_transport_fanout,
+        )
     }
 
     fn list_group_transport_fanouts(&self) -> StorageResult<Vec<DurableTransportFanout>> {
-        let connection = self.lock()?;
-        let mut statement = connection
-            .prepare_cached(
-                "SELECT record FROM cgka_transport_fanout
+        self.list_records(
+            "SELECT record FROM cgka_transport_fanout
                  WHERE group_id IS NOT NULL ORDER BY insert_order",
-            )
-            .storage()?;
-        let records = statement
-            .query_map([], |row| row.get::<_, Vec<u8>>(0))
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?;
-        records
-            .iter()
-            .map(|bytes| decode_transport_fanout(bytes))
-            .collect()
+            [],
+            decode_transport_fanout,
+        )
     }
 
     fn list_transport_fanout_schedules(&self) -> StorageResult<Vec<TransportFanoutSchedule>> {
-        list_ordered_column(
-            self,
+        self.list_records(
             "SELECT schedule FROM cgka_transport_fanout ORDER BY insert_order",
+            [],
+            deserialize,
         )
     }
 
@@ -306,7 +285,7 @@ impl MaintenanceStorage for SqliteAccountStorage {
         // (e.g. a secondary inbox relay stayed down for the full retention
         // window), also strip dead `rewrap_material` from its `cgka_messages`
         // row in the same transaction.
-        write(self, || {
+        self.retry_write(|| {
             self.connection.with_transaction(|| {
                 let conn = self.lock()?;
                 conn.execute_cached(
@@ -348,7 +327,7 @@ impl MaintenanceStorage for SqliteAccountStorage {
             PeriodicMaintenancePolicy::Disabled => 0_i64,
             PeriodicMaintenancePolicy::EnabledForNewGroups => 1_i64,
         };
-        write(self, || {
+        self.retry_write(|| {
             self.lock()?
                 .execute_cached(
                     "UPDATE cgka_maintenance_settings
@@ -542,14 +521,6 @@ pub(super) fn compact_completed_welcome_fanout_on_connection(
     strip_dead_welcome_rewrap_material_on_connection(conn, id)
 }
 
-fn write<T>(store: &SqliteAccountStorage, op: impl Fn() -> StorageResult<T>) -> StorageResult<T> {
-    if store.connection.is_current_thread_transaction_owner() {
-        op()
-    } else {
-        retry_on_busy(op)
-    }
-}
-
 impl SqliteAccountStorage {
     /// Whether any group owes post-join work: a post-join history fetch with
     /// no completion, or a post-join obligation still in catch-up or its EOSE
@@ -575,23 +546,6 @@ impl SqliteAccountStorage {
     }
 }
 
-fn read_group_record<T: serde::de::DeserializeOwned>(
-    store: &SqliteAccountStorage,
-    table: &str,
-    group_id: &GroupId,
-) -> StorageResult<Option<T>> {
-    let sql = format!("SELECT record FROM {table} WHERE group_id = ?1");
-    store
-        .lock()?
-        .query_row_cached(&sql, params![group_id.as_slice()], |row| {
-            row.get::<_, Vec<u8>>(0)
-        })
-        .optional()
-        .storage()?
-        .map(|bytes| deserialize(&bytes))
-        .transpose()
-}
-
 fn write_group_record<T: serde::Serialize>(
     store: &SqliteAccountStorage,
     table: &str,
@@ -603,7 +557,7 @@ fn write_group_record<T: serde::Serialize>(
         "INSERT INTO {table} (group_id, record) VALUES (?1, ?2)
          ON CONFLICT(group_id) DO UPDATE SET record = excluded.record"
     );
-    write(store, || {
+    store.retry_write(|| {
         store
             .lock()?
             .execute_cached(&sql, params![group_id.as_slice(), serialized])
@@ -616,7 +570,7 @@ fn write_ordered_record<T: serde::Serialize>(
     store: &SqliteAccountStorage,
     table: &str,
     id: &MessageId,
-    group_id: Option<&GroupId>,
+    group_id: &GroupId,
     record: &T,
 ) -> StorageResult<()> {
     let serialized = serialize(record)?;
@@ -632,12 +586,12 @@ fn write_ordered_record<T: serde::Serialize>(
             group_id = excluded.group_id,
             record = excluded.record"
     );
-    write(store, || {
+    store.retry_write(|| {
         store
             .lock()?
             .execute_cached(
                 &sql,
-                params![id.as_slice(), group_id.map(GroupId::as_slice), serialized],
+                params![id.as_slice(), group_id.as_slice(), serialized],
             )
             .storage()?;
         Ok(())
@@ -650,38 +604,18 @@ fn read_id_record<T: serde::de::DeserializeOwned>(
     id: &MessageId,
 ) -> StorageResult<Option<T>> {
     let sql = format!("SELECT record FROM {table} WHERE id = ?1");
-    store
-        .lock()?
-        .query_row_cached(&sql, params![id.as_slice()], |row| row.get::<_, Vec<u8>>(0))
-        .optional()
-        .storage()?
-        .map(|bytes| deserialize(&bytes))
-        .transpose()
+    super::read_record(&*store.lock()?, &sql, params![id.as_slice()], deserialize)
 }
 
 fn list_ordered_records<T: serde::de::DeserializeOwned>(
     store: &SqliteAccountStorage,
     table: &str,
 ) -> StorageResult<Vec<T>> {
-    list_ordered_column(
-        store,
+    store.list_records(
         &format!("SELECT record FROM {table} ORDER BY insert_order"),
+        [],
+        deserialize,
     )
-}
-
-/// Decode the one JSON column `sql` selects, row by row.
-fn list_ordered_column<T: serde::de::DeserializeOwned>(
-    store: &SqliteAccountStorage,
-    sql: &str,
-) -> StorageResult<Vec<T>> {
-    let connection = store.lock()?;
-    let mut statement = connection.prepare_cached(sql).storage()?;
-    let records = statement
-        .query_map([], |row| row.get::<_, Vec<u8>>(0))
-        .storage()?
-        .collect::<Result<Vec<_>, _>>()
-        .storage()?;
-    records.iter().map(|bytes| deserialize(bytes)).collect()
 }
 
 fn list_ordered_records_for_group<T: serde::de::DeserializeOwned>(
@@ -690,14 +624,7 @@ fn list_ordered_records_for_group<T: serde::de::DeserializeOwned>(
     group_id: &GroupId,
 ) -> StorageResult<Vec<T>> {
     let sql = format!("SELECT record FROM {table} WHERE group_id = ?1 ORDER BY insert_order");
-    let connection = store.lock()?;
-    let mut statement = connection.prepare_cached(&sql).storage()?;
-    let records = statement
-        .query_map(params![group_id.as_slice()], |row| row.get::<_, Vec<u8>>(0))
-        .storage()?
-        .collect::<Result<Vec<_>, _>>()
-        .storage()?;
-    records.iter().map(|bytes| deserialize(bytes)).collect()
+    store.list_records(&sql, params![group_id.as_slice()], deserialize)
 }
 
 fn delete_by_id(
@@ -707,7 +634,7 @@ fn delete_by_id(
     id: &[u8],
 ) -> StorageResult<()> {
     let sql = format!("DELETE FROM {table} WHERE {column} = ?1");
-    write(store, || {
+    store.retry_write(|| {
         store.lock()?.execute_cached(&sql, params![id]).storage()?;
         Ok(())
     })
@@ -720,6 +647,48 @@ mod tests {
     use cgka_traits::Timestamp;
     use cgka_traits::maintenance::{GroupMaintenanceState, MaintenancePhase, MaintenanceTrigger};
     use cgka_traits::storage::GroupStorage;
+
+    use cgka_traits::maintenance::TransportFanoutAttemptState::{
+        Accepted, AttemptedFailed, PolicyProhibited, Unattempted,
+    };
+    use cgka_traits::maintenance::{
+        PostJoinHistoryFetch, PostJoinHistoryFetchCompletion, PostJoinHistoryFetchOutcome,
+        TransportFanoutTarget,
+    };
+    use cgka_traits::message::MessageRecord;
+    use cgka_traits::storage::{MessageStorage, OutboundFanoutStorage};
+    use cgka_traits::transport::{TransportMessage, TransportSource};
+    use cgka_traits::types::{EpochId, MemberId};
+    use cgka_traits::{
+        FanoutPendingKind, OutboundFanout, TransportEndpoint, TransportPublishRequest,
+        TransportPublishTarget,
+    };
+
+    fn enrolled(group_id: GroupId) -> GroupMaintenanceState {
+        GroupMaintenanceState {
+            group_id,
+            enrolled_at: Some(Timestamp(10)),
+            periodic_enrolled: true,
+            last_own_leaf_rotation_at: None,
+            next_periodic_rotation_at: None,
+            leaf_refresh_due_at: None,
+            post_join_history: None,
+            reinit_request: None,
+            reinit_candidates: Vec::new(),
+            reinit_auto_upgrade: None,
+        }
+    }
+
+    fn completed_fetch() -> PostJoinHistoryFetch {
+        PostJoinHistoryFetch {
+            obligation_id: mid(9),
+            deadline_at: Some(Timestamp(14)),
+            completion: Some(PostJoinHistoryFetchCompletion {
+                outcome: PostJoinHistoryFetchOutcome::Fetched,
+                completed_at_ms: 15_000,
+            }),
+        }
+    }
 
     fn obligation(id: MessageId) -> MaintenanceObligation {
         MaintenanceObligation {
@@ -747,38 +716,17 @@ mod tests {
     /// timeout, and not otherwise (mdk#2923).
     #[test]
     fn post_join_work_is_owed_only_while_a_fetch_or_catch_up_is_open() {
-        use cgka_traits::maintenance::{
-            PostJoinHistoryFetch, PostJoinHistoryFetchCompletion, PostJoinHistoryFetchOutcome,
-        };
         let store = SqliteAccountStorage::in_memory().unwrap();
         store.put_group(&sample_group(gid(1), 0, 0)).unwrap();
         assert!(!store.post_join_work_owed().unwrap());
 
-        let mut state = GroupMaintenanceState {
-            group_id: gid(1),
-            enrolled_at: Some(Timestamp(10)),
-            periodic_enrolled: true,
-            last_own_leaf_rotation_at: None,
-            next_periodic_rotation_at: None,
-            leaf_refresh_due_at: None,
-            post_join_history: None,
-            reinit_request: None,
-            reinit_candidates: Vec::new(),
-            reinit_auto_upgrade: None,
-        };
+        let mut state = enrolled(gid(1));
         store.put_group_maintenance(&state).unwrap();
         assert!(!store.post_join_work_owed().unwrap(), "no fetch");
         state.post_join_history = Some(PostJoinHistoryFetch::new(mid(9)));
         store.put_group_maintenance(&state).unwrap();
         assert!(store.post_join_work_owed().unwrap(), "an owed fetch");
-        state.post_join_history = Some(PostJoinHistoryFetch {
-            obligation_id: mid(9),
-            deadline_at: Some(Timestamp(14)),
-            completion: Some(PostJoinHistoryFetchCompletion {
-                outcome: PostJoinHistoryFetchOutcome::Fetched,
-                completed_at_ms: 15_000,
-            }),
-        });
+        state.post_join_history = Some(completed_fetch());
         store.put_group_maintenance(&state).unwrap();
         assert!(!store.post_join_work_owed().unwrap(), "a completed fetch");
 
@@ -869,18 +817,6 @@ mod tests {
             vec![obligation(mid(2))]
         );
 
-        let enrolled = |group_id| GroupMaintenanceState {
-            group_id,
-            enrolled_at: Some(Timestamp(10)),
-            periodic_enrolled: true,
-            last_own_leaf_rotation_at: None,
-            next_periodic_rotation_at: None,
-            leaf_refresh_due_at: None,
-            post_join_history: None,
-            reinit_request: None,
-            reinit_candidates: Vec::new(),
-            reinit_auto_upgrade: None,
-        };
         store.put_group_maintenance(&enrolled(gid(1))).unwrap();
         store.put_group_maintenance(&enrolled(gid(2))).unwrap();
         store.delete_group_maintenance(&gid(1)).unwrap();
@@ -897,42 +833,21 @@ mod tests {
         store.put_group(&sample_group(gid(1), 0, 0)).unwrap();
 
         let state = GroupMaintenanceState {
-            group_id: gid(1),
-            enrolled_at: Some(Timestamp(10)),
-            periodic_enrolled: true,
             last_own_leaf_rotation_at: Some(Timestamp(11)),
             next_periodic_rotation_at: Some(Timestamp(12)),
             leaf_refresh_due_at: Some(Timestamp(13)),
-            post_join_history: Some(cgka_traits::maintenance::PostJoinHistoryFetch {
-                obligation_id: mid(9),
-                deadline_at: Some(Timestamp(14)),
-                completion: Some(cgka_traits::maintenance::PostJoinHistoryFetchCompletion {
-                    outcome: cgka_traits::maintenance::PostJoinHistoryFetchOutcome::Fetched,
-                    completed_at_ms: 15_000,
-                }),
-            }),
-            reinit_request: None,
-            reinit_candidates: Vec::new(),
-            reinit_auto_upgrade: None,
+            post_join_history: Some(completed_fetch()),
+            ..enrolled(gid(1))
         };
         store.put_group_maintenance(&state).unwrap();
         let obligation = MaintenanceObligation {
-            id: mid(9),
-            group_id: gid(1),
             trigger: MaintenanceTrigger::PostJoin,
-            phase: MaintenancePhase::Quiet,
-            created_at: Timestamp(10),
             operational_target_at: Some(Timestamp(20)),
-            overdue: false,
-            eose_deadline_at: None,
-            grace_until: None,
             quiet_since: Some(Timestamp(11)),
             own_leaf_baseline_hash: Some(vec![4, 5, 6]),
             sampled_jitter_ms: 7,
             not_before: Some(Timestamp(12)),
-            attempt_count: 0,
-            semantic_rearm_count: 0,
-            last_failure_code: None,
+            ..obligation(mid(9))
         };
         store.put_maintenance_obligation(&obligation).unwrap();
 
@@ -953,78 +868,164 @@ mod tests {
         assert!(store.list_maintenance_obligations().unwrap().is_empty());
     }
 
+    enum Destination {
+        Group(u8),
+        Inbox(u8),
+    }
+
+    fn fanout(
+        id: u8,
+        destination: Destination,
+        payload: Vec<u8>,
+        created_at: u64,
+        bounded_until: u64,
+        targets: Vec<TransportFanoutTarget>,
+    ) -> DurableTransportFanout {
+        let endpoints = targets
+            .iter()
+            .map(|target| target.endpoint.clone())
+            .collect();
+        let (group_id, envelope, target) = match destination {
+            Destination::Group(route) => (
+                Some(gid(1)),
+                TransportEnvelope::GroupMessage {
+                    transport_group_id: vec![route; 32],
+                },
+                TransportPublishTarget::Group {
+                    group_id: gid(1),
+                    transport_group_id: vec![route; 32],
+                    endpoints,
+                },
+            ),
+            Destination::Inbox(recipient) => {
+                let recipient = MemberId::new(vec![recipient; 32]);
+                (
+                    None,
+                    TransportEnvelope::Welcome {
+                        recipient: recipient.clone(),
+                    },
+                    TransportPublishTarget::Inbox {
+                        recipient,
+                        endpoints,
+                    },
+                )
+            }
+        };
+        DurableTransportFanout {
+            id: mid(id),
+            group_id,
+            evolution_id: None,
+            exact_message: TransportMessage {
+                id: mid(id),
+                payload,
+                timestamp: Timestamp(created_at),
+                causal_deps: Vec::new(),
+                source: TransportSource("nostr".into()),
+                envelope,
+            },
+            pow_message: None,
+            target,
+            targets,
+            required_acks: 1,
+            evolution_confirmed: false,
+            possible_exposure: false,
+            created_at: Timestamp(created_at),
+            bounded_until: Some(Timestamp(bounded_until)),
+        }
+    }
+
+    fn target(url: &str, state: TransportFanoutAttemptState) -> TransportFanoutTarget {
+        TransportFanoutTarget {
+            endpoint: TransportEndpoint(url.into()),
+            state,
+            attempt_count: 1,
+            last_attempt_at: Some(Timestamp(105)),
+            failure_code: None,
+        }
+    }
+
+    fn sent_welcome(message: &TransportMessage, rewrap: Vec<u8>) -> MessageRecord {
+        MessageRecord {
+            id: message.id.clone(),
+            group_id: gid(1),
+            epoch: EpochId(0),
+            state: MessageState::Sent,
+            payload: StoredMessagePayload::outbound_welcome(message.clone(), None, None, None)
+                .with_rewrap_material(Some(rewrap))
+                .encode()
+                .unwrap(),
+            deferred_peel: None,
+        }
+    }
+
+    fn has_rewrap_material(store: &SqliteAccountStorage, id: u8) -> bool {
+        StoredMessagePayload::decode(&store.get_message(&mid(id)).unwrap().payload)
+            .unwrap()
+            .welcome_rewrap_material()
+            .is_some()
+    }
+
+    fn stage_commit(id: u8, welcome_msgs: Vec<TransportMessage>) -> OutboundFanout {
+        OutboundFanout::stage_with_post_confirmation_welcomes(
+            TransportPublishRequest {
+                account_id: MemberId::new(vec![0xA1; 32]),
+                message: TransportMessage {
+                    id: mid(id),
+                    payload: vec![0xCC; 128],
+                    timestamp: Timestamp(100),
+                    causal_deps: Vec::new(),
+                    source: TransportSource("nostr".into()),
+                    envelope: TransportEnvelope::GroupMessage {
+                        transport_group_id: vec![0x33; 32],
+                    },
+                },
+                target: TransportPublishTarget::Group {
+                    group_id: gid(1),
+                    transport_group_id: vec![0x33; 32],
+                    endpoints: vec![TransportEndpoint("wss://group.example".into())],
+                },
+                required_acks: 1,
+            },
+            Some(cgka_traits::engine_state::PendingStateRef::new(9)),
+            Some(gid(1)),
+            100,
+            None,
+            Some(FanoutPendingKind::CreateGroup),
+            welcome_msgs,
+        )
+        .unwrap()
+    }
+
     /// The group listing leaves out fanouts that belong to no group (a
     /// Welcome's), and the schedule listing gives every fanout's retry facts
     /// as last written, both in the full listing's order (mdk#3952).
     #[test]
     fn group_and_schedule_listings_follow_the_stored_fanouts() {
-        use cgka_traits::maintenance::{
-            TransportFanoutAttemptState, TransportFanoutSchedule, TransportFanoutTarget,
-        };
-        use cgka_traits::transport::{TransportEnvelope, TransportMessage, TransportSource};
-        use cgka_traits::types::MemberId;
-        use cgka_traits::{TransportEndpoint, TransportPublishTarget};
-
         let store = SqliteAccountStorage::in_memory().unwrap();
         store.put_group(&sample_group(gid(1), 0, 0)).unwrap();
         let endpoint = TransportEndpoint("wss://relay.example".into());
-        let target = |state, attempt_count| TransportFanoutTarget {
+        let schedule_target = |state, attempt_count| TransportFanoutTarget {
             endpoint: endpoint.clone(),
             state,
             attempt_count,
             last_attempt_at: Some(Timestamp(20)),
             failure_code: None,
         };
-        let fanout = |id: MessageId, group_id: Option<GroupId>| {
-            let recipient = MemberId::new(vec![7; 32]);
-            let (envelope, publish_target) = match &group_id {
-                Some(group_id) => (
-                    TransportEnvelope::GroupMessage {
-                        transport_group_id: vec![3; 32],
-                    },
-                    TransportPublishTarget::Group {
-                        group_id: group_id.clone(),
-                        transport_group_id: vec![3; 32],
-                        endpoints: vec![endpoint.clone()],
-                    },
-                ),
-                None => (
-                    TransportEnvelope::Welcome {
-                        recipient: recipient.clone(),
-                    },
-                    TransportPublishTarget::Inbox {
-                        recipient,
-                        endpoints: vec![endpoint.clone()],
-                    },
-                ),
-            };
-            DurableTransportFanout {
-                id: id.clone(),
-                group_id,
-                evolution_id: None,
-                exact_message: TransportMessage {
-                    id,
-                    payload: vec![9; 1_024],
-                    timestamp: Timestamp(10),
-                    causal_deps: Vec::new(),
-                    source: TransportSource("nostr".into()),
-                    envelope,
-                },
-                pow_message: None,
-                target: publish_target,
-                targets: vec![target(TransportFanoutAttemptState::Unattempted, 0)],
-                required_acks: 1,
-                evolution_confirmed: false,
-                possible_exposure: false,
-                created_at: Timestamp(10),
-                bounded_until: Some(Timestamp(100)),
-            }
+        let make_fanout = |id, destination| {
+            fanout(
+                id,
+                destination,
+                vec![9; 1_024],
+                10,
+                100,
+                vec![schedule_target(Unattempted, 0)],
+            )
         };
-        let mut welcome = fanout(mid(1), None);
-        let message = fanout(mid(2), Some(gid(1)));
+        let mut welcome = make_fanout(1, Destination::Inbox(7));
+        let message = make_fanout(2, Destination::Group(3));
         store.put_transport_fanout(&welcome).unwrap();
         store.put_transport_fanout(&message).unwrap();
-        welcome.targets = vec![target(TransportFanoutAttemptState::AttemptedFailed, 1)];
+        welcome.targets = vec![schedule_target(AttemptedFailed, 1)];
         welcome.bounded_until = Some(Timestamp(200));
         store.put_transport_fanout(&welcome).unwrap();
 
@@ -1039,14 +1040,20 @@ mod tests {
                     id: mid(1),
                     evolution_id: None,
                     evolution_confirmed: false,
-                    targets: vec![target(TransportFanoutAttemptState::AttemptedFailed, 1)],
+                    targets: vec![schedule_target(AttemptedFailed, 1)],
                     bounded_until: Some(Timestamp(200)),
                 },
                 TransportFanoutSchedule {
                     id: mid(2),
                     evolution_id: None,
                     evolution_confirmed: false,
-                    targets: vec![target(TransportFanoutAttemptState::Unattempted, 0)],
+                    targets: vec![TransportFanoutTarget {
+                        endpoint,
+                        state: Unattempted,
+                        attempt_count: 0,
+                        last_attempt_at: Some(Timestamp(20)),
+                        failure_code: None,
+                    }],
                     bounded_until: Some(Timestamp(100)),
                 },
             ]
@@ -1138,7 +1145,6 @@ mod tests {
     #[test]
     fn list_reinit_guard_group_ids_filters_maintenance_rows_and_skips_corrupt_bytes() {
         use cgka_traits::maintenance::{ReInitCandidate, ReInitRequest};
-        use cgka_traits::types::{EpochId, MemberId};
         use std::collections::HashSet;
 
         let store = SqliteAccountStorage::in_memory().unwrap();
@@ -1147,18 +1153,7 @@ mod tests {
         }
 
         // Row 1: normal maintenance row (no ReInit staging).
-        let base_state = |id: u8| GroupMaintenanceState {
-            group_id: gid(id),
-            enrolled_at: Some(Timestamp(10)),
-            periodic_enrolled: true,
-            last_own_leaf_rotation_at: None,
-            next_periodic_rotation_at: None,
-            leaf_refresh_due_at: None,
-            post_join_history: None,
-            reinit_request: None,
-            reinit_candidates: Vec::new(),
-            reinit_auto_upgrade: None,
-        };
+        let base_state = |id| enrolled(gid(id));
         store.put_group_maintenance(&base_state(1)).unwrap();
 
         // Row 2: active `reinit_request`.
@@ -1217,46 +1212,25 @@ mod tests {
 
     #[test]
     fn legacy_json_and_binary_transport_fanouts_coexist_across_all_read_paths() {
-        use cgka_traits::maintenance::{TransportFanoutAttemptState, TransportFanoutTarget};
-        use cgka_traits::transport::{TransportEnvelope, TransportMessage, TransportSource};
-        use cgka_traits::types::MemberId;
-        use cgka_traits::{TransportEndpoint, TransportPublishTarget};
-
         let store = SqliteAccountStorage::in_memory().unwrap();
         store.put_group(&sample_group(gid(1), 0, 0)).unwrap();
 
         let legacy_group_fanout = DurableTransportFanout {
-            id: mid(1),
-            group_id: Some(gid(1)),
             evolution_id: Some(mid(10)),
-            exact_message: TransportMessage {
-                id: mid(1),
-                payload: vec![0x41; 2_048],
-                timestamp: Timestamp(10),
-                causal_deps: Vec::new(),
-                source: TransportSource("nostr".into()),
-                envelope: TransportEnvelope::GroupMessage {
-                    transport_group_id: vec![0x33; 32],
-                },
-            },
-            pow_message: None,
-            target: TransportPublishTarget::Group {
-                group_id: gid(1),
-                transport_group_id: vec![0x33; 32],
-                endpoints: vec![TransportEndpoint("wss://group.example".into())],
-            },
-            targets: vec![TransportFanoutTarget {
-                endpoint: TransportEndpoint("wss://group.example".into()),
-                state: TransportFanoutAttemptState::Unattempted,
-                attempt_count: 0,
-                last_attempt_at: None,
-                failure_code: None,
-            }],
-            required_acks: 1,
-            evolution_confirmed: false,
-            possible_exposure: false,
-            created_at: Timestamp(10),
-            bounded_until: Some(Timestamp(100)),
+            ..fanout(
+                1,
+                Destination::Group(0x33),
+                vec![0x41; 2_048],
+                10,
+                100,
+                vec![TransportFanoutTarget {
+                    endpoint: TransportEndpoint("wss://group.example".into()),
+                    state: Unattempted,
+                    attempt_count: 0,
+                    last_attempt_at: None,
+                    failure_code: None,
+                }],
+            )
         };
         store
             .lock()
@@ -1273,39 +1247,18 @@ mod tests {
             )
             .unwrap();
 
-        let recipient = MemberId::new(vec![0x77; 32]);
-        let binary_welcome_fanout = DurableTransportFanout {
-            id: mid(2),
-            group_id: None,
-            evolution_id: None,
-            exact_message: TransportMessage {
-                id: mid(2),
-                payload: vec![0x42; 4_096],
-                timestamp: Timestamp(20),
-                causal_deps: Vec::new(),
-                source: TransportSource("nostr".into()),
-                envelope: TransportEnvelope::Welcome {
-                    recipient: recipient.clone(),
-                },
-            },
-            pow_message: None,
-            target: TransportPublishTarget::Inbox {
-                recipient,
-                endpoints: vec![TransportEndpoint("wss://inbox.example".into())],
-            },
-            targets: vec![TransportFanoutTarget {
-                endpoint: TransportEndpoint("wss://inbox.example".into()),
-                state: TransportFanoutAttemptState::AttemptedFailed,
-                attempt_count: 1,
+        let binary_welcome_fanout = fanout(
+            2,
+            Destination::Inbox(0x77),
+            vec![0x42; 4_096],
+            20,
+            200,
+            vec![TransportFanoutTarget {
                 last_attempt_at: Some(Timestamp(25)),
                 failure_code: Some("timeout".into()),
+                ..target("wss://inbox.example", AttemptedFailed)
             }],
-            required_acks: 1,
-            evolution_confirmed: false,
-            possible_exposure: false,
-            created_at: Timestamp(20),
-            bounded_until: Some(Timestamp(200)),
-        };
+        );
         store.put_transport_fanout(&binary_welcome_fanout).unwrap();
 
         // New write emits MDKTF v1 binary envelope while legacy row stays readable as JSON.
@@ -1350,70 +1303,25 @@ mod tests {
 
     #[test]
     fn completed_welcome_fanout_compacts_atomically_and_preserves_owed_and_secondary_invariants() {
-        use cgka_traits::maintenance::{TransportFanoutAttemptState, TransportFanoutTarget};
-        use cgka_traits::message::{MessageRecord, MessageState, StoredMessagePayload};
-        use cgka_traits::storage::MessageStorage;
-        use cgka_traits::transport::{TransportEnvelope, TransportMessage, TransportSource};
-        use cgka_traits::types::{EpochId, MemberId};
-        use cgka_traits::{TransportEndpoint, TransportPublishTarget};
-
         let store = SqliteAccountStorage::in_memory().unwrap();
         store.put_group(&sample_group(gid(1), 0, 0)).unwrap();
 
-        let make_welcome =
-            |id_byte: u8, payload_len: usize, targets: Vec<TransportFanoutTarget>| {
-                let recipient = MemberId::new(vec![0xAA; 32]);
-                let msg = TransportMessage {
-                    id: mid(id_byte),
-                    payload: vec![b'W'; payload_len],
-                    timestamp: Timestamp(100),
-                    causal_deps: Vec::new(),
-                    source: TransportSource("nostr".into()),
-                    envelope: TransportEnvelope::Welcome {
-                        recipient: recipient.clone(),
-                    },
-                };
-                let endpoints = targets.iter().map(|t| t.endpoint.clone()).collect();
-                let fanout = DurableTransportFanout {
-                    id: mid(id_byte),
-                    group_id: None,
-                    evolution_id: None,
-                    exact_message: msg.clone(),
-                    pow_message: Some(TransportMessage {
-                        id: mid(id_byte.wrapping_add(100)),
-                        payload: vec![b'P'; payload_len],
-                        ..msg.clone()
-                    }),
-                    target: TransportPublishTarget::Inbox {
-                        recipient,
-                        endpoints,
-                    },
-                    targets,
-                    required_acks: 1,
-                    evolution_confirmed: false,
-                    possible_exposure: false,
-                    created_at: Timestamp(100),
-                    bounded_until: Some(Timestamp(86_500)),
-                };
-                let message_record = MessageRecord {
-                    id: mid(id_byte),
-                    group_id: gid(1),
-                    epoch: EpochId(0),
-                    state: MessageState::Sent,
-                    payload: StoredMessagePayload::outbound_welcome(msg, None, None, None)
-                        .with_rewrap_material(Some(vec![0xCC; payload_len]))
-                        .encode()
-                        .unwrap(),
-                    deferred_peel: None,
-                };
-                (fanout, message_record)
-            };
-        let target = |url: &str, state: TransportFanoutAttemptState| TransportFanoutTarget {
-            endpoint: TransportEndpoint(url.into()),
-            state,
-            attempt_count: 1,
-            last_attempt_at: Some(Timestamp(105)),
-            failure_code: None,
+        let make_welcome = |id: u8, len: usize, targets| {
+            let mut welcome = fanout(
+                id,
+                Destination::Inbox(0xAA),
+                vec![b'W'; len],
+                100,
+                86_500,
+                targets,
+            );
+            welcome.pow_message = Some(TransportMessage {
+                id: mid(id.wrapping_add(100)),
+                payload: vec![b'P'; len],
+                ..welcome.exact_message.clone()
+            });
+            let record = sent_welcome(&welcome.exact_message, vec![0xCC; len]);
+            (welcome, record)
         };
         let raw_fanout_len = |id: &MessageId| -> usize {
             store
@@ -1429,14 +1337,8 @@ mod tests {
 
         // 1. Crash-recovery invariant: all targets Accepted while cgka_messages is STILL Sent
         //    must retain full payload + pow_message + rewrap_material until Processed commits.
-        let (fanout_one, msg_one) = make_welcome(
-            1,
-            64_000,
-            vec![target(
-                "wss://inbox-1.example",
-                TransportFanoutAttemptState::Accepted,
-            )],
-        );
+        let (fanout_one, msg_one) =
+            make_welcome(1, 64_000, vec![target("wss://inbox-1.example", Accepted)]);
         store.put_message(&msg_one).unwrap();
         store.put_transport_fanout(&fanout_one).unwrap();
         assert_eq!(
@@ -1444,10 +1346,7 @@ mod tests {
             Some(fanout_one.clone())
         );
         assert!(
-            StoredMessagePayload::decode(&store.get_message(&mid(1)).unwrap().payload)
-                .unwrap()
-                .welcome_rewrap_material()
-                .is_some(),
+            has_rewrap_material(&store, 1),
             "owed Welcome keeps rewrap_material until settled"
         );
 
@@ -1510,14 +1409,8 @@ mod tests {
             2,
             64_000,
             vec![
-                target(
-                    "wss://primary.example",
-                    TransportFanoutAttemptState::Accepted,
-                ),
-                target(
-                    "wss://secondary.example",
-                    TransportFanoutAttemptState::AttemptedFailed,
-                ),
+                target("wss://primary.example", Accepted),
+                target("wss://secondary.example", AttemptedFailed),
             ],
         );
         store.put_message(&msg_two).unwrap();
@@ -1531,38 +1424,27 @@ mod tests {
             "secondary catch-up must keep full exact_message and pow_message"
         );
         assert!(
-            StoredMessagePayload::decode(&store.get_message(&mid(2)).unwrap().payload)
-                .unwrap()
-                .welcome_rewrap_material()
-                .is_some(),
+            has_rewrap_material(&store, 2),
             "secondary catch-up must keep rewrap_material for PoW retries"
         );
 
         // Pass 2: secondary accepts -> put_transport_fanout sees Processed and compacts immediately.
-        fanout_two.targets[1].state = TransportFanoutAttemptState::Accepted;
+        fanout_two.targets[1].state = Accepted;
         store.put_transport_fanout(&fanout_two).unwrap();
         assert!(raw_fanout_len(&mid(2)) < 512);
         let compacted_two = store.transport_fanout(&mid(2)).unwrap().unwrap();
         assert!(compacted_two.exact_message.payload.is_empty());
         assert!(compacted_two.pow_message.is_none());
         assert_eq!(compacted_two.targets, fanout_two.targets);
-        assert!(
-            StoredMessagePayload::decode(&store.get_message(&mid(2)).unwrap().payload)
-                .unwrap()
-                .welcome_rewrap_material()
-                .is_none()
-        );
+        assert!(!has_rewrap_material(&store, 2));
 
         // 3. PolicyProhibited is terminal alongside Accepted when required_acks is met.
         let (fanout_three, msg_three) = make_welcome(
             3,
             32_000,
             vec![
-                target("wss://ok.example", TransportFanoutAttemptState::Accepted),
-                target(
-                    "wss://prohibited.example",
-                    TransportFanoutAttemptState::PolicyProhibited,
-                ),
+                target("wss://ok.example", Accepted),
+                target("wss://prohibited.example", PolicyProhibited),
             ],
         );
         store.put_message(&msg_three).unwrap();
@@ -1579,11 +1461,8 @@ mod tests {
             8,
             32_000,
             vec![
-                target("wss://ok.example", TransportFanoutAttemptState::Accepted),
-                target(
-                    "wss://down-forever.example",
-                    TransportFanoutAttemptState::AttemptedFailed,
-                ),
+                target("wss://ok.example", Accepted),
+                target("wss://down-forever.example", AttemptedFailed),
             ],
         );
         store.put_message(&msg_expired_sec).unwrap();
@@ -1592,31 +1471,19 @@ mod tests {
             .update_message_state(&mid(8), MessageState::Processed)
             .unwrap();
         assert!(
-            StoredMessagePayload::decode(&store.get_message(&mid(8)).unwrap().payload)
-                .unwrap()
-                .welcome_rewrap_material()
-                .is_some(),
+            has_rewrap_material(&store, 8),
             "secondary retry window keeps rewrap_material until fanout settles or expires"
         );
         store.delete_transport_fanout(&mid(8)).unwrap();
         assert!(store.transport_fanout(&mid(8)).unwrap().is_none());
         assert!(
-            StoredMessagePayload::decode(&store.get_message(&mid(8)).unwrap().payload)
-                .unwrap()
-                .welcome_rewrap_material()
-                .is_none(),
+            !has_rewrap_material(&store, 8),
             "deleting an expired Processed Welcome fanout strips dead rewrap_material"
         );
 
         // 4. Unmet Welcome, standalone fanout (no message row), and evolution commits never compact.
-        let (fanout_standalone, _) = make_welcome(
-            4,
-            16_000,
-            vec![target(
-                "wss://inbox-4.example",
-                TransportFanoutAttemptState::Accepted,
-            )],
-        );
+        let (fanout_standalone, _) =
+            make_welcome(4, 16_000, vec![target("wss://inbox-4.example", Accepted)]);
         store.put_transport_fanout(&fanout_standalone).unwrap();
         assert_eq!(
             store.transport_fanout(&mid(4)).unwrap(),
@@ -1624,34 +1491,16 @@ mod tests {
         );
 
         let evolution_fanout = DurableTransportFanout {
-            id: mid(5),
-            group_id: Some(gid(1)),
             evolution_id: Some(mid(50)),
-            exact_message: TransportMessage {
-                id: mid(5),
-                payload: vec![0xEE; 16_000],
-                timestamp: Timestamp(100),
-                causal_deps: Vec::new(),
-                source: TransportSource("nostr".into()),
-                envelope: TransportEnvelope::GroupMessage {
-                    transport_group_id: vec![0x33; 32],
-                },
-            },
-            pow_message: None,
-            target: TransportPublishTarget::Group {
-                group_id: gid(1),
-                transport_group_id: vec![0x33; 32],
-                endpoints: vec![TransportEndpoint("wss://group.example".into())],
-            },
-            targets: vec![target(
-                "wss://group.example",
-                TransportFanoutAttemptState::Accepted,
-            )],
-            required_acks: 1,
             evolution_confirmed: true,
-            possible_exposure: false,
-            created_at: Timestamp(100),
-            bounded_until: Some(Timestamp(86_500)),
+            ..fanout(
+                5,
+                Destination::Group(0x33),
+                vec![0xEE; 16_000],
+                100,
+                86_500,
+                vec![target("wss://group.example", Accepted)],
+            )
         };
         store.put_transport_fanout(&evolution_fanout).unwrap();
         assert_eq!(
@@ -1662,51 +1511,19 @@ mod tests {
         // 5. While an `OutboundFanout` in `cgka_outbound_fanout` still lists a Welcome in
         //    `pending_post_confirmation_welcomes`, marking that Welcome Processed must keep its
         //    full `exact_message` until the parent commit clears or deletes the reference.
-        use cgka_traits::storage::OutboundFanoutStorage;
-        use cgka_traits::{FanoutPendingKind, OutboundFanout, TransportPublishRequest};
-
         for release_via_delete in [false, true] {
             let welcome_id_byte = if release_via_delete { 7 } else { 6 };
             let commit_id_byte = if release_via_delete { 61 } else { 60 };
             let (welcome_fanout, welcome_msg) = make_welcome(
                 welcome_id_byte,
                 32_000,
-                vec![target(
-                    "wss://inbox-ref.example",
-                    TransportFanoutAttemptState::Accepted,
-                )],
+                vec![target("wss://inbox-ref.example", Accepted)],
             );
             store.put_message(&welcome_msg).unwrap();
             store.put_transport_fanout(&welcome_fanout).unwrap();
 
-            let mut commit_outbound = OutboundFanout::stage_with_post_confirmation_welcomes(
-                TransportPublishRequest {
-                    account_id: MemberId::new(vec![0xA1; 32]),
-                    message: TransportMessage {
-                        id: mid(commit_id_byte),
-                        payload: vec![0xCC; 128],
-                        timestamp: Timestamp(100),
-                        causal_deps: Vec::new(),
-                        source: TransportSource("nostr".into()),
-                        envelope: TransportEnvelope::GroupMessage {
-                            transport_group_id: vec![0x33; 32],
-                        },
-                    },
-                    target: TransportPublishTarget::Group {
-                        group_id: gid(1),
-                        transport_group_id: vec![0x33; 32],
-                        endpoints: vec![TransportEndpoint("wss://group.example".into())],
-                    },
-                    required_acks: 1,
-                },
-                Some(cgka_traits::engine_state::PendingStateRef::new(9)),
-                Some(gid(1)),
-                100,
-                None,
-                Some(FanoutPendingKind::CreateGroup),
-                vec![welcome_fanout.exact_message.clone()],
-            )
-            .unwrap();
+            let mut commit_outbound =
+                stage_commit(commit_id_byte, vec![welcome_fanout.exact_message.clone()]);
             store.put_outbound_fanout(&commit_outbound).unwrap();
 
             // Marking the Welcome Processed while referenced must NOT compact it.
@@ -1740,28 +1557,12 @@ mod tests {
                 .unwrap();
             assert!(compacted.exact_message.payload.is_empty());
             assert!(compacted.pow_message.is_none());
-            assert!(
-                StoredMessagePayload::decode(
-                    &store.get_message(&mid(welcome_id_byte)).unwrap().payload
-                )
-                .unwrap()
-                .welcome_rewrap_material()
-                .is_none()
-            );
+            assert!(!has_rewrap_material(&store, welcome_id_byte));
         }
     }
 
     #[test]
     fn settled_and_released_50_post_confirmation_welcomes_never_scan_outbound_fanout_records() {
-        use cgka_traits::maintenance::{TransportFanoutAttemptState, TransportFanoutTarget};
-        use cgka_traits::message::{MessageRecord, MessageState, StoredMessagePayload};
-        use cgka_traits::storage::{MessageStorage, OutboundFanoutStorage};
-        use cgka_traits::transport::{TransportEnvelope, TransportMessage, TransportSource};
-        use cgka_traits::types::{EpochId, MemberId};
-        use cgka_traits::{
-            FanoutPendingKind, OutboundFanout, TransportEndpoint, TransportPublishRequest,
-            TransportPublishTarget,
-        };
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1770,83 +1571,21 @@ mod tests {
         let welcome_count = 50_u8;
         let mut welcome_msgs = Vec::with_capacity(usize::from(welcome_count));
         for i in 1..=welcome_count {
-            let msg = TransportMessage {
-                id: mid(i),
-                payload: vec![i; 4_096],
-                timestamp: Timestamp(100),
-                causal_deps: Vec::new(),
-                source: TransportSource("nostr".into()),
-                envelope: TransportEnvelope::Welcome {
-                    recipient: MemberId::new(vec![i; 32]),
-                },
-            };
-            let fanout = DurableTransportFanout {
-                id: mid(i),
-                group_id: None,
-                evolution_id: None,
-                exact_message: msg.clone(),
-                pow_message: None,
-                target: TransportPublishTarget::Inbox {
-                    recipient: MemberId::new(vec![i; 32]),
-                    endpoints: vec![TransportEndpoint("wss://inbox.example".into())],
-                },
-                targets: vec![TransportFanoutTarget {
-                    endpoint: TransportEndpoint("wss://inbox.example".into()),
-                    state: TransportFanoutAttemptState::Accepted,
-                    attempt_count: 1,
-                    last_attempt_at: Some(Timestamp(105)),
-                    failure_code: None,
-                }],
-                required_acks: 1,
-                evolution_confirmed: false,
-                possible_exposure: false,
-                created_at: Timestamp(100),
-                bounded_until: Some(Timestamp(86_500)),
-            };
-            let record = MessageRecord {
-                id: mid(i),
-                group_id: gid(1),
-                epoch: EpochId(0),
-                state: MessageState::Sent,
-                payload: StoredMessagePayload::outbound_welcome(msg.clone(), None, None, None)
-                    .with_rewrap_material(Some(vec![0xBB; 2_048]))
-                    .encode()
-                    .unwrap(),
-                deferred_peel: None,
-            };
+            let fanout = fanout(
+                i,
+                Destination::Inbox(i),
+                vec![i; 4_096],
+                100,
+                86_500,
+                vec![target("wss://inbox.example", Accepted)],
+            );
+            let record = sent_welcome(&fanout.exact_message, vec![0xBB; 2_048]);
             store.put_message(&record).unwrap();
             store.put_transport_fanout(&fanout).unwrap();
-            welcome_msgs.push(msg);
+            welcome_msgs.push(fanout.exact_message);
         }
 
-        let mut commit = OutboundFanout::stage_with_post_confirmation_welcomes(
-            TransportPublishRequest {
-                account_id: MemberId::new(vec![0xA1; 32]),
-                message: TransportMessage {
-                    id: mid(200),
-                    payload: vec![0xCC; 128],
-                    timestamp: Timestamp(100),
-                    causal_deps: Vec::new(),
-                    source: TransportSource("nostr".into()),
-                    envelope: TransportEnvelope::GroupMessage {
-                        transport_group_id: vec![0x33; 32],
-                    },
-                },
-                target: TransportPublishTarget::Group {
-                    group_id: gid(1),
-                    transport_group_id: vec![0x33; 32],
-                    endpoints: vec![TransportEndpoint("wss://group.example".into())],
-                },
-                required_acks: 1,
-            },
-            Some(cgka_traits::engine_state::PendingStateRef::new(9)),
-            Some(gid(1)),
-            100,
-            None,
-            Some(FanoutPendingKind::CreateGroup),
-            welcome_msgs,
-        )
-        .unwrap();
+        let mut commit = stage_commit(200, welcome_msgs);
         store.put_outbound_fanout(&commit).unwrap();
 
         // Trace across ALL 50 Processed transitions AND the final batch release
@@ -1925,12 +1664,7 @@ mod tests {
         for i in 1..=welcome_count {
             let fanout = store.transport_fanout(&mid(i)).unwrap().unwrap();
             assert!(fanout.exact_message.payload.is_empty());
-            assert!(
-                StoredMessagePayload::decode(&store.get_message(&mid(i)).unwrap().payload)
-                    .unwrap()
-                    .welcome_rewrap_material()
-                    .is_none()
-            );
+            assert!(!has_rewrap_material(&store, i));
         }
     }
 }

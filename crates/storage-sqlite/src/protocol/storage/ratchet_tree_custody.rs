@@ -824,6 +824,13 @@ mod tests {
     use super::*;
     use crate::SqliteAccountStorage;
 
+    fn stored_blob(store: &SqliteAccountStorage, sha: u8) -> OutboundRatchetTreeBlob {
+        store
+            .get_outbound_ratchet_tree_blob(&[sha; 32])
+            .unwrap()
+            .unwrap()
+    }
+
     fn sample_blob(sha: u8) -> OutboundRatchetTreeBlob {
         OutboundRatchetTreeBlob {
             blob_sha256: [sha; 32],
@@ -894,10 +901,7 @@ mod tests {
                 &[loc.clone(), attempted_only.clone()],
             )
             .unwrap();
-        let pre_attach = store
-            .get_outbound_ratchet_tree_blob(&[0x31; 32])
-            .unwrap()
-            .unwrap();
+        let pre_attach = stored_blob(&store, 0x31);
         assert!(pre_attach.locators.is_empty());
         assert_eq!(
             pre_attach.attempted_locators,
@@ -911,10 +915,7 @@ mod tests {
                 1_700_000_010,
             )
             .unwrap();
-        let uploaded = store
-            .get_outbound_ratchet_tree_blob(&[0x31; 32])
-            .unwrap()
-            .unwrap();
+        let uploaded = stored_blob(&store, 0x31);
         assert_eq!(uploaded.state, OutboundRatchetTreeBlobState::Uploaded);
         assert_eq!(uploaded.locators, vec![loc.clone()]);
 
@@ -925,10 +926,7 @@ mod tests {
         store
             .release_ratchet_tree_blob(&[0x31; 32], 1_700_000_025, 1_702_592_000)
             .unwrap();
-        let released = store
-            .get_outbound_ratchet_tree_blob(&[0x31; 32])
-            .unwrap()
-            .unwrap();
+        let released = stored_blob(&store, 0x31);
         assert_eq!(released.state, OutboundRatchetTreeBlobState::Released);
         assert_eq!(released.available_until, Some(1_702_592_020));
 
@@ -952,10 +950,7 @@ mod tests {
         store
             .record_ratchet_tree_blob_verification(&[0x31; 32], 1_700_000_080)
             .unwrap();
-        let verified = store
-            .get_outbound_ratchet_tree_blob(&[0x31; 32])
-            .unwrap()
-            .unwrap();
+        let verified = stored_blob(&store, 0x31);
         assert_eq!(verified.repair_attempts, 0);
         assert_eq!(verified.next_retry_at, None);
 
@@ -975,10 +970,7 @@ mod tests {
         store
             .condemn_ratchet_tree_blob(&[0x31; 32], "expired", false, 1_702_592_030)
             .unwrap();
-        let condemned = store
-            .get_outbound_ratchet_tree_blob(&[0x31; 32])
-            .unwrap()
-            .unwrap();
+        let condemned = stored_blob(&store, 0x31);
         assert_eq!(condemned.state, OutboundRatchetTreeBlobState::Condemned);
         assert!(condemned.ciphertext.is_empty());
         assert_eq!(condemned.upload_secret_key, [0x55; 32]);
@@ -1029,20 +1021,14 @@ mod tests {
         store
             .condemn_group_ratchet_tree_blobs(&released.group_id, "group_wiped", 1_700_000_500)
             .unwrap();
-        let condemned = store
-            .get_outbound_ratchet_tree_blob(&[0x43; 32])
-            .unwrap()
-            .unwrap();
+        let condemned = stored_blob(&store, 0x43);
         assert_eq!(condemned.state, OutboundRatchetTreeBlobState::Condemned);
         assert!(condemned.ciphertext.is_empty());
         assert_eq!(condemned.locators, vec![attempted]);
         assert!(condemned.attempted_locators.is_empty());
 
         // Released blobs retain their 30-day R8 custody even across group forget/wipe.
-        let still_released = store
-            .get_outbound_ratchet_tree_blob(&[0x44; 32])
-            .unwrap()
-            .unwrap();
+        let still_released = stored_blob(&store, 0x44);
         assert_eq!(still_released.state, OutboundRatchetTreeBlobState::Released);
         assert_eq!(still_released.locators, vec![loc]);
         assert!(

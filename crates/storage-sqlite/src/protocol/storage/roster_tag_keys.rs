@@ -168,6 +168,17 @@ mod tests {
         }
     }
 
+    fn record(store: &SqliteAccountStorage, group: u8, keys: &[RosterTagKey], at: u64) {
+        store.record_roster_tag_keys(&gid(group), keys, at).unwrap();
+    }
+
+    fn held(slot: u8, n: u8) -> RosterTagKey {
+        RosterTagKey {
+            held_as_removed: true,
+            ..key(slot, n)
+        }
+    }
+
     /// A key keeps its latest sighting time, and a slot's keys read in the
     /// order they were last seen: the order of the keys in a call and of the
     /// calls, not the clock, which can give one second to several.
@@ -176,33 +187,23 @@ mod tests {
         let store = SqliteAccountStorage::in_memory().unwrap();
         store.put_group(&sample_group(gid(1), 0, 1)).unwrap();
         store.put_group(&sample_group(gid(2), 0, 1)).unwrap();
-        store
-            .record_roster_tag_keys(&gid(1), &[key(2, 1), key(1, 2)], 100)
-            .unwrap();
-        store
-            .record_roster_tag_keys(&gid(1), &[key(1, 1)], 200)
-            .unwrap();
-        store
-            .record_roster_tag_keys(&gid(2), &[key(1, 3)], 200)
-            .unwrap();
+        record(&store, 1, &[key(2, 1), key(1, 2)], 100);
+        record(&store, 1, &[key(1, 1)], 200);
+        record(&store, 2, &[key(1, 3)], 200);
         assert_eq!(
             store.roster_tag_keys(&gid(1), 0).unwrap(),
             vec![key(1, 1), key(1, 2), key(2, 1)]
         );
         // One pass lists slot 1's key 3 and then its key 2 again, in the
         // second key 1 was last seen in.
-        store
-            .record_roster_tag_keys(&gid(1), &[key(1, 3), key(1, 2)], 200)
-            .unwrap();
+        record(&store, 1, &[key(1, 3), key(1, 2)], 200);
         assert_eq!(
             store.roster_tag_keys(&gid(1), 0).unwrap(),
             vec![key(1, 2), key(1, 3), key(1, 1), key(2, 1)]
         );
         // A sighting at an earlier time is the latest seen, but never takes
         // the later time back.
-        store
-            .record_roster_tag_keys(&gid(1), &[key(1, 1)], 50)
-            .unwrap();
+        record(&store, 1, &[key(1, 1)], 50);
         assert_eq!(
             store.roster_tag_keys(&gid(1), 150).unwrap(),
             vec![key(1, 1), key(1, 2), key(1, 3)]
@@ -210,16 +211,9 @@ mod tests {
         assert_eq!(store.roster_tag_keys(&gid(2), 0).unwrap(), vec![key(1, 3)]);
         // A key once listed in a `removed` record stays held as removed when
         // a later state lists it in a device entry.
-        let held = RosterTagKey {
-            held_as_removed: true,
-            ..key(2, 1)
-        };
-        store
-            .record_roster_tag_keys(&gid(1), std::slice::from_ref(&held), 300)
-            .unwrap();
-        store
-            .record_roster_tag_keys(&gid(1), &[key(2, 1)], 300)
-            .unwrap();
+        let held = held(2, 1);
+        record(&store, 1, std::slice::from_ref(&held), 300);
+        record(&store, 1, &[key(2, 1)], 300);
         assert_eq!(store.roster_tag_keys(&gid(1), 250).unwrap(), vec![held]);
     }
 
@@ -228,9 +222,7 @@ mod tests {
         let store = SqliteAccountStorage::in_memory().unwrap();
         store.put_group(&sample_group(gid(1), 0, 1)).unwrap();
         for n in 1..=4 {
-            store
-                .record_roster_tag_keys(&gid(1), &[key(1, n), key(2, 10 + n)], u64::from(n) * 100)
-                .unwrap();
+            record(&store, 1, &[key(1, n), key(2, 10 + n)], u64::from(n) * 100);
         }
         store.prune_roster_tag_keys(200, 2).unwrap();
         assert_eq!(
@@ -244,12 +236,8 @@ mod tests {
         );
         // Within one second, the key seen again outranks the ones recorded
         // after it first.
-        store
-            .record_roster_tag_keys(&gid(1), &[key(3, 1), key(3, 2), key(3, 3)], 500)
-            .unwrap();
-        store
-            .record_roster_tag_keys(&gid(1), &[key(3, 1)], 500)
-            .unwrap();
+        record(&store, 1, &[key(3, 1), key(3, 2), key(3, 3)], 500);
+        record(&store, 1, &[key(3, 1)], 500);
         store.prune_roster_tag_keys(400, 2).unwrap();
         assert_eq!(
             store.roster_tag_keys(&gid(1), 0).unwrap(),
@@ -258,17 +246,12 @@ mod tests {
         // A slot's newest key held as removed outlasts newer keys past the
         // cap, so the slot stays known to have held its `removed` record; an
         // older one does not, and neither outlasts the time bound.
-        let held = |n| RosterTagKey {
-            held_as_removed: true,
-            ..key(4, n)
-        };
-        store
-            .record_roster_tag_keys(
-                &gid(1),
-                &[held(1), held(2), key(4, 3), key(4, 4), key(4, 5)],
-                500,
-            )
-            .unwrap();
+        record(
+            &store,
+            1,
+            &[held(4, 1), held(4, 2), key(4, 3), key(4, 4), key(4, 5)],
+            500,
+        );
         store.prune_roster_tag_keys(400, 2).unwrap();
         assert_eq!(
             store.roster_tag_keys(&gid(1), 0).unwrap(),
@@ -279,7 +262,7 @@ mod tests {
                 key(3, 3),
                 key(4, 5),
                 key(4, 4),
-                held(2)
+                held(4, 2)
             ]
         );
         store.prune_roster_tag_keys(600, 2).unwrap();
@@ -297,26 +280,16 @@ mod tests {
         let store = SqliteAccountStorage::in_memory().unwrap();
         store.put_group(&sample_group(gid(1), 0, 1)).unwrap();
         store.put_group(&sample_group(gid(2), 0, 1)).unwrap();
-        let held = RosterTagKey {
-            held_as_removed: true,
-            ..key(1, 1)
-        };
-        store
-            .record_roster_tag_keys(
-                &gid(1),
-                &[held.clone(), key(1, 2), key(1, 3), key(1, 4), key(1, 5)],
-                100,
-            )
-            .unwrap();
-        store
-            .record_roster_tag_keys(&gid(1), &[key(2, 1)], 100)
-            .unwrap();
-        store
-            .record_roster_tag_keys(&gid(2), &[key(1, 6)], 10)
-            .unwrap();
-        store
-            .record_roster_tag_keys(&gid(2), &[key(1, 7)], 100)
-            .unwrap();
+        let held = held(1, 1);
+        record(
+            &store,
+            1,
+            &[held.clone(), key(1, 2), key(1, 3), key(1, 4), key(1, 5)],
+            100,
+        );
+        record(&store, 1, &[key(2, 1)], 100);
+        record(&store, 2, &[key(1, 6)], 10);
+        record(&store, 2, &[key(1, 7)], 100);
         let slot_1 = vec![key(1, 5), key(1, 4), key(1, 3), key(1, 2), held];
 
         store
@@ -346,24 +319,14 @@ mod tests {
         let store = SqliteAccountStorage::in_memory().unwrap();
         store.put_group(&sample_group(gid(1), 0, 1)).unwrap();
         store.put_group(&sample_group(gid(2), 0, 1)).unwrap();
-        store
-            .record_roster_tag_keys(&gid(1), &[key(1, 1)], 50)
-            .unwrap();
-        store
-            .record_roster_tag_keys(&gid(1), &[key(1, 2), key(1, 3), key(2, 1)], 100)
-            .unwrap();
-        store
-            .record_roster_tag_keys(&gid(2), &[key(1, 3)], 100)
-            .unwrap();
+        record(&store, 1, &[key(1, 1)], 50);
+        record(&store, 1, &[key(1, 2), key(1, 3), key(2, 1)], 100);
+        record(&store, 2, &[key(1, 3)], 100);
 
         store
             .hold_roster_tag_keys_as_removed(&gid(1), &[1; 32], 100)
             .unwrap();
 
-        let held = |slot, n| RosterTagKey {
-            held_as_removed: true,
-            ..key(slot, n)
-        };
         assert_eq!(
             store.roster_tag_keys(&gid(1), 0).unwrap(),
             vec![held(1, 3), held(1, 2), key(1, 1), key(2, 1)]
@@ -372,10 +335,8 @@ mod tests {
         assert_eq!(store.roster_tag_keys(&gid(2), 0).unwrap(), vec![key(1, 3)]);
 
         let newer = [key(3, 2), key(3, 3), key(3, 4), key(3, 5)];
-        store
-            .record_roster_tag_keys(&gid(1), &[held(3, 1)], 100)
-            .unwrap();
-        store.record_roster_tag_keys(&gid(1), &newer, 100).unwrap();
+        record(&store, 1, &[held(3, 1)], 100);
+        record(&store, 1, &newer, 100);
         store
             .hold_roster_tag_keys_as_removed(&gid(1), &[3; 32], 100)
             .unwrap();
@@ -404,9 +365,7 @@ mod tests {
             .create_group_state_snapshot(&gid(1), "anchor")
             .unwrap();
         store.put_group(&sample_group(gid(1), 1, 2)).unwrap();
-        store
-            .record_roster_tag_keys(&gid(1), &[key(1, 1)], 100)
-            .unwrap();
+        record(&store, 1, &[key(1, 1)], 100);
         store
             .rollback_group_state_keeping_live_records(&gid(1), "anchor")
             .unwrap();

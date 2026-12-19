@@ -6,7 +6,7 @@ use cgka_traits::storage::{
     DisbandRequestStorage, DisbandTombstoneStorage, StorageResult,
 };
 use cgka_traits::types::{GroupId, MessageId};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 use std::collections::{HashMap, HashSet};
 
 /// Every durable disband request keyed by lowercase hex MLS group id.
@@ -17,19 +17,7 @@ use std::collections::{HashMap, HashSet};
 pub(crate) fn disband_requests_by_group_hex_tx(
     tx: &Connection,
 ) -> StorageResult<HashMap<String, DisbandRequest>> {
-    let mut statement = tx
-        .prepare_cached("SELECT group_id, record FROM cgka_disband_requests")
-        .storage()?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
-        })
-        .storage()?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .storage()?;
-    rows.into_iter()
-        .map(|(group_id, record)| Ok((hex::encode(group_id), deserialize(&record)?)))
-        .collect()
+    super::requests_by_group_hex(tx, "SELECT group_id, record FROM cgka_disband_requests")
 }
 
 /// Groups whose ordinary outbound work is currently gated by either a local
@@ -65,15 +53,12 @@ pub(crate) fn disband_request_tx(
     conn: &Connection,
     group_id: &GroupId,
 ) -> StorageResult<Option<DisbandRequest>> {
-    conn.query_row_cached(
+    super::read_record(
+        conn,
         "SELECT record FROM cgka_disband_requests WHERE group_id = ?1",
         params![group_id.as_slice()],
-        |row| row.get::<_, Vec<u8>>(0),
+        deserialize,
     )
-    .optional()
-    .storage()?
-    .map(|bytes| deserialize(&bytes))
-    .transpose()
 }
 
 pub(crate) fn has_disband_candidates_tx(
@@ -168,36 +153,22 @@ impl DisbandCandidateStorage for SqliteAccountStorage {
         group_id: &GroupId,
         commit_id: &MessageId,
     ) -> StorageResult<Option<DisbandCandidate>> {
-        self.lock()?
-            .query_row_cached(
-                "SELECT record FROM cgka_disband_candidates
+        super::read_record(
+            &*self.lock()?,
+            "SELECT record FROM cgka_disband_candidates
                  WHERE group_id = ?1 AND commit_id = ?2",
-                params![group_id.as_slice(), commit_id.as_slice()],
-                |row| row.get::<_, Vec<u8>>(0),
-            )
-            .optional()
-            .storage()?
-            .map(|bytes| deserialize(&bytes))
-            .transpose()
+            params![group_id.as_slice(), commit_id.as_slice()],
+            deserialize,
+        )
     }
 
     fn list_disband_candidates(&self, group_id: &GroupId) -> StorageResult<Vec<DisbandCandidate>> {
-        let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT record FROM cgka_disband_candidates
+        self.list_records(
+            "SELECT record FROM cgka_disband_candidates
                  WHERE group_id = ?1 ORDER BY rowid",
-            )
-            .storage()?;
-        let records = stmt
-            .query_map(params![group_id.as_slice()], |row| row.get::<_, Vec<u8>>(0))
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?;
-        records
-            .into_iter()
-            .map(|record| deserialize(&record))
-            .collect()
+            params![group_id.as_slice()],
+            deserialize,
+        )
     }
 
     fn clear_disband_candidates(&self, group_id: &GroupId) -> StorageResult<()> {
@@ -209,6 +180,18 @@ impl DisbandCandidateStorage for SqliteAccountStorage {
             .storage()?;
         Ok(())
     }
+}
+
+fn read_tombstone(
+    conn: &Connection,
+    group_id: &GroupId,
+) -> StorageResult<Option<DisbandTombstone>> {
+    super::read_record(
+        conn,
+        "SELECT record FROM cgka_disband_tombstones WHERE group_id = ?1",
+        params![group_id.as_slice()],
+        deserialize,
+    )
 }
 
 impl DisbandTombstoneStorage for SqliteAccountStorage {
@@ -224,17 +207,8 @@ impl DisbandTombstoneStorage for SqliteAccountStorage {
         // `mark_disband_tombstone_announced`, never by the writer of the guard,
         // so OR it forward from any row already present.
         let conn = self.lock()?;
-        let previously_announced = conn
-            .query_row_cached(
-                "SELECT record FROM cgka_disband_tombstones WHERE group_id = ?1",
-                params![group_id.as_slice()],
-                |row| row.get::<_, Vec<u8>>(0),
-            )
-            .optional()
-            .storage()?
-            .map(|record| deserialize::<DisbandTombstone>(&record))
-            .transpose()?
-            .is_some_and(|existing| existing.announced);
+        let previously_announced =
+            read_tombstone(&conn, group_id)?.is_some_and(|existing| existing.announced);
         let record = if previously_announced && !tombstone.announced {
             serialize(&DisbandTombstone {
                 announced: true,
@@ -253,16 +227,7 @@ impl DisbandTombstoneStorage for SqliteAccountStorage {
     }
 
     fn disband_tombstone(&self, group_id: &GroupId) -> StorageResult<Option<DisbandTombstone>> {
-        self.lock()?
-            .query_row_cached(
-                "SELECT record FROM cgka_disband_tombstones WHERE group_id = ?1",
-                params![group_id.as_slice()],
-                |row| row.get::<_, Vec<u8>>(0),
-            )
-            .optional()
-            .storage()?
-            .map(|bytes| deserialize(&bytes))
-            .transpose()
+        read_tombstone(&*self.lock()?, group_id)
     }
 
     fn list_disband_tombstones(&self) -> StorageResult<Vec<(GroupId, DisbandTombstone)>> {
@@ -288,18 +253,9 @@ impl DisbandTombstoneStorage for SqliteAccountStorage {
         // One connection guard spans the read and the write, so the
         // read-modify-write cannot interleave with a concurrent caller.
         let conn = self.lock()?;
-        let Some(record) = conn
-            .query_row_cached(
-                "SELECT record FROM cgka_disband_tombstones WHERE group_id = ?1",
-                params![group_id.as_slice()],
-                |row| row.get::<_, Vec<u8>>(0),
-            )
-            .optional()
-            .storage()?
-        else {
+        let Some(mut tombstone) = read_tombstone(&conn, group_id)? else {
             return Ok(());
         };
-        let mut tombstone: DisbandTombstone = deserialize(&record)?;
         if tombstone.announced {
             return Ok(());
         }

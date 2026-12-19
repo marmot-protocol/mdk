@@ -11,13 +11,15 @@ use crate::protocol::openmls_storage::mls_group_key;
 use crate::protocol::storage::messages::put_message_on_connection;
 use crate::protocol::storage::record_codec::encode_group;
 use crate::{
-    SqliteAccountStorage, SqliteResultExt, base::codec::SensitiveBytes,
-    base::connection::retry_on_busy, created_at_to_i64, epoch_to_i64, serialize,
+    SqliteAccountStorage, SqliteResultExt, base::connection::retry_on_busy, created_at_to_i64,
+    epoch_to_i64, serialize,
 };
 use cgka_traits::group::Group;
-use cgka_traits::storage::{StorageError, StorageResult};
+#[cfg(feature = "test-conformance-replay")]
+use cgka_traits::storage::StorageError;
+use cgka_traits::storage::StorageResult;
 use cgka_traits::types::GroupId;
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use rusqlite::{TransactionBehavior, params};
 
 #[derive(Clone, Copy)]
 enum RestoreScope {
@@ -25,7 +27,7 @@ enum RestoreScope {
     GroupState,
 }
 
-pub(super) fn rollback(
+pub(in crate::protocol::storage) fn rollback(
     store: &SqliteAccountStorage,
     group_id: &GroupId,
     name: &str,
@@ -33,7 +35,7 @@ pub(super) fn rollback(
     rollback_with_scope(store, group_id, name, RestoreScope::Full)
 }
 
-pub(super) fn rollback_group_state(
+pub(in crate::protocol::storage) fn rollback_group_state(
     store: &SqliteAccountStorage,
     group_id: &GroupId,
     name: &str,
@@ -41,10 +43,13 @@ pub(super) fn rollback_group_state(
     rollback_with_scope(store, group_id, name, RestoreScope::GroupState)
 }
 
+const READ_SNAPSHOT: &str = "SELECT snapshot FROM cgka_group_snapshots
+                 WHERE group_id = ?1 AND name = ?2";
+
 /// Load a named snapshot's canonical group state into an isolated, ephemeral
 /// in-memory `SqliteOpenMlsStorage` without mutating `store` or taking a
 /// SQLite write lock.
-pub(super) fn load_group_state_readonly(
+pub(crate) fn load_group_state_readonly(
     store: &SqliteAccountStorage,
     group_id: &GroupId,
     name: &str,
@@ -53,20 +58,7 @@ pub(super) fn load_group_state_readonly(
 > {
     #[cfg(any(test, feature = "test-support"))]
     store.connection.snapshot_restore_fault(group_id, name)?;
-    let snapshot_blob = {
-        let conn = store.lock()?;
-        SensitiveBytes::new(
-            conn.query_row_cached(
-                "SELECT snapshot FROM cgka_group_snapshots
-                 WHERE group_id = ?1 AND name = ?2",
-                params![group_id.as_slice(), name],
-                |row| row.get::<_, Vec<u8>>(0),
-            )
-            .optional()
-            .storage()?
-            .ok_or_else(|| StorageError::SnapshotMissing(name.to_string()))?,
-        )
-    };
+    let snapshot_blob = super::read_blob(&*store.lock()?, READ_SNAPSHOT, group_id, name)?;
     let snapshot = snapshot_format::decode(snapshot_blob.as_slice())?;
     let openmls = build_ephemeral_openmls_storage(&snapshot.openmls_values)?;
     Ok(cgka_traits::storage::GroupStateImage {
@@ -159,23 +151,13 @@ fn rollback_snapshot(
     mls_group_key: &[u8],
     scope: RestoreScope,
 ) -> StorageResult<()> {
-    let snapshot_blob = SensitiveBytes::new(
-        conn.query_row_cached(
-            "SELECT snapshot FROM cgka_group_snapshots
-                 WHERE group_id = ?1 AND name = ?2",
-            params![group_id.as_slice(), name],
-            |row| row.get::<_, Vec<u8>>(0),
-        )
-        .optional()
-        .storage()?
-        .ok_or_else(|| StorageError::SnapshotMissing(name.to_string()))?,
-    );
+    let snapshot_blob = super::read_blob(conn, READ_SNAPSHOT, group_id, name)?;
     let snapshot = snapshot_format::decode(snapshot_blob.as_slice())?;
     restore_snapshot(conn, group_id, &snapshot, mls_group_key, scope)
 }
 
 #[cfg(feature = "test-conformance-replay")]
-pub(super) fn import(
+pub(crate) fn import_replay(
     store: &SqliteAccountStorage,
     group_id: &GroupId,
     snapshot_blob: &[u8],
