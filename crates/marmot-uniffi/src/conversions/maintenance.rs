@@ -256,9 +256,9 @@ impl From<GroupMaintenanceStatus> for GroupMaintenanceStatusFfi {
                 .as_ref()
                 .and_then(|state| state.next_periodic_rotation_at)
                 .map(|value| value.0),
-            obligations: value.obligations.into_iter().map(Into::into).collect(),
-            evolutions: value.evolutions.into_iter().map(Into::into).collect(),
-            fanouts: value.fanouts.into_iter().map(Into::into).collect(),
+            obligations: super::convert_vec(value.obligations),
+            evolutions: super::convert_vec(value.evolutions),
+            fanouts: super::convert_vec(value.fanouts),
             paused: value.paused,
         }
     }

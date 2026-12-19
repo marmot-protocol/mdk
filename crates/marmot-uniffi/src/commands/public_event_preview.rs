@@ -1,4 +1,5 @@
 //! Cached previews of public Nostr events referenced from message content.
+use crate::conversions::convert_vec;
 use crate::{Marmot, MarmotKitError};
 
 /// Local state of one referenced public event.
@@ -72,12 +73,10 @@ impl Marmot {
         account_ref: String,
         references: Vec<String>,
     ) -> Result<Vec<PublicEventPreviewFfi>, MarmotKitError> {
-        Ok(self
-            .runtime
-            .cached_public_event_previews(&account_ref, &references)?
-            .into_iter()
-            .map(Into::into)
-            .collect())
+        Ok(convert_vec(
+            self.runtime
+                .cached_public_event_previews(&account_ref, &references)?,
+        ))
     }
 
     /// Fetch one referenced event from relays when it is missing or stale,

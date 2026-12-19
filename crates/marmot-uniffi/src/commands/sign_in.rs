@@ -1,7 +1,7 @@
 //! Sign-ins of this account that this device does not recognize.
 
 use crate::Marmot;
-use crate::conversions::{SignInResponseFfi, UnrecognizedSignInFfi};
+use crate::conversions::{SignInResponseFfi, UnrecognizedSignInFfi, convert_vec};
 use crate::errors::MarmotKitError;
 
 #[marmot_uniffi_macros::on_tokio_runtime]
@@ -16,13 +16,9 @@ impl Marmot {
         &self,
         account_ref: String,
     ) -> Result<Vec<UnrecognizedSignInFfi>, MarmotKitError> {
-        Ok(self
-            .runtime
-            .unrecognized_sign_ins(&account_ref)
-            .await?
-            .into_iter()
-            .map(Into::into)
-            .collect())
+        Ok(convert_vec(
+            self.runtime.unrecognized_sign_ins(&account_ref).await?,
+        ))
     }
 
     /// Answer the unrecognized sign-in in `slot_id_hex`. `Reject` records it
@@ -46,13 +42,9 @@ impl Marmot {
         &self,
         account_ref: String,
     ) -> Result<Vec<UnrecognizedSignInFfi>, MarmotKitError> {
-        Ok(self
-            .runtime
-            .check_sign_ins(&account_ref)
-            .await?
-            .into_iter()
-            .map(Into::into)
-            .collect())
+        Ok(convert_vec(
+            self.runtime.check_sign_ins(&account_ref).await?,
+        ))
     }
 
     /// Start this device without the devices its first check found ("No,

@@ -3,7 +3,7 @@
 //! device group.
 
 use crate::Marmot;
-use crate::conversions::{ChatClosedToLinkedDevicesFfi, LinkedDeviceFfi};
+use crate::conversions::{ChatClosedToLinkedDevicesFfi, LinkedDeviceFfi, convert_vec};
 use crate::errors::MarmotKitError;
 
 #[marmot_uniffi_macros::on_tokio_runtime]
@@ -16,13 +16,9 @@ impl Marmot {
         &self,
         account_ref: String,
     ) -> Result<Vec<LinkedDeviceFfi>, MarmotKitError> {
-        Ok(self
-            .runtime
-            .linked_devices(&account_ref)
-            .await?
-            .into_iter()
-            .map(Into::into)
-            .collect())
+        Ok(convert_vec(
+            self.runtime.linked_devices(&account_ref).await?,
+        ))
     }
 
     /// Whether this device's KeyPackage refresh is overdue because its
@@ -146,12 +142,10 @@ impl Marmot {
         &self,
         account_ref: String,
     ) -> Result<Vec<ChatClosedToLinkedDevicesFfi>, MarmotKitError> {
-        Ok(self
-            .runtime
-            .chats_closed_to_linked_devices(&account_ref)
-            .await?
-            .into_iter()
-            .map(Into::into)
-            .collect())
+        Ok(convert_vec(
+            self.runtime
+                .chats_closed_to_linked_devices(&account_ref)
+                .await?,
+        ))
     }
 }

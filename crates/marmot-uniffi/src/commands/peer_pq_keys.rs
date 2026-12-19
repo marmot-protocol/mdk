@@ -1,7 +1,7 @@
 //! The account's peer post-quantum key alerts (mdk#4157).
 
 use crate::Marmot;
-use crate::conversions::PeerPqKeyAlertFfi;
+use crate::conversions::{PeerPqKeyAlertFfi, convert_vec};
 use crate::errors::MarmotKitError;
 
 #[marmot_uniffi_macros::on_tokio_runtime]
@@ -20,13 +20,9 @@ impl Marmot {
         &self,
         account_ref: String,
     ) -> Result<Vec<PeerPqKeyAlertFfi>, MarmotKitError> {
-        Ok(self
-            .runtime
-            .peer_pq_key_alerts(&account_ref)
-            .await?
-            .into_iter()
-            .map(Into::into)
-            .collect())
+        Ok(convert_vec(
+            self.runtime.peer_pq_key_alerts(&account_ref).await?,
+        ))
     }
 
     /// Accept the key an alert observed for `peer_account_id_hex`

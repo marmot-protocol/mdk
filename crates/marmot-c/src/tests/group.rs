@@ -16,6 +16,13 @@ use marmot_uniffi::conversions::{
 };
 use marmot_uniffi::conversions::{EncryptedMediaVersionFfi, SendAcceptDispositionFfi};
 
+unsafe fn text(ptr: *const std::ffi::c_char) -> String {
+    unsafe { std::ffi::CStr::from_ptr(ptr) }
+        .to_str()
+        .unwrap()
+        .to_owned()
+}
+
 /// Each invite delivery state maps to its own kind, with its problem or
 /// reason, and an invite delivery list and its change event free deeply.
 #[test]
@@ -352,9 +359,6 @@ fn pending_commit_maps_its_state_and_optional_fields_and_frees_deeply() {
     };
     let stuck: MarmotGroupPendingCommit = commit(Some("56"), Some(9)).into();
     let sending: MarmotGroupPendingCommit = commit(None, None).into();
-    let text = |ptr: *const std::ffi::c_char| unsafe {
-        std::ffi::CStr::from_ptr(ptr).to_str().unwrap().to_owned()
-    };
     unsafe {
         assert_eq!(text(stuck.group_id_hex), "12".repeat(16));
         assert_eq!(text(stuck.commit_id_hex), "34".repeat(32));
@@ -664,10 +668,6 @@ fn durable_invite_plan_preserves_variants_and_frees_deeply() {
     #[cfg(feature = "alloc-audit")]
     let start = crate::memory::audit::live_allocations();
 
-    let text = |ptr: *const std::ffi::c_char| unsafe {
-        std::ffi::CStr::from_ptr(ptr).to_str().unwrap().to_owned()
-    };
-
     let sample_plan = AppInvitePlanFfi {
         plan_id: "plan-1".into(),
         group_id_hex: "01".repeat(16),
@@ -902,10 +902,6 @@ fn pending_external_tree_invite_and_accept_outcome_roundtrip_and_free_deeply() {
     #[cfg(feature = "alloc-audit")]
     let start = crate::memory::audit::live_allocations();
 
-    let text = |ptr: *const std::ffi::c_char| unsafe {
-        std::ffi::CStr::from_ptr(ptr).to_str().unwrap().to_owned()
-    };
-
     let list: MarmotPendingExternalTreeInviteList = vec![PendingExternalTreeInviteFfi {
         delivery_id_hex: "11".repeat(32),
         transport_sender_hex: Some("22".repeat(32)),
@@ -922,19 +918,21 @@ fn pending_external_tree_invite_and_accept_outcome_roundtrip_and_free_deeply() {
     }]
     .into();
     assert_eq!(list.len, 1);
-    let item = unsafe { &*list.items };
-    assert_eq!(text(item.delivery_id_hex), "11".repeat(32));
-    assert_eq!(text(item.transport_sender_hex), "22".repeat(32));
-    assert_eq!(text(item.unverified_group_id_hex), "33".repeat(16));
-    assert_eq!(text(item.unverified_group_name), "External Group");
-    assert_eq!(text(item.unverified_group_description), "Hosted elsewhere");
-    assert_eq!(item.external_hosts_len, 1);
-    let host = unsafe { &*item.external_hosts };
-    assert_eq!(text(host.ascii), "xn--pple-43d.example");
-    assert_eq!(text(host.unicode), "аpple.example");
-    assert_eq!(item.blob_size, 4096);
-    assert_eq!(item.received_at, 1_700_000_000);
-    assert_eq!(item.available_until, 1_700_086_400);
+    unsafe {
+        let item = &*list.items;
+        assert_eq!(text(item.delivery_id_hex), "11".repeat(32));
+        assert_eq!(text(item.transport_sender_hex), "22".repeat(32));
+        assert_eq!(text(item.unverified_group_id_hex), "33".repeat(16));
+        assert_eq!(text(item.unverified_group_name), "External Group");
+        assert_eq!(text(item.unverified_group_description), "Hosted elsewhere");
+        assert_eq!(item.external_hosts_len, 1);
+        let host = &*item.external_hosts;
+        assert_eq!(text(host.ascii), "xn--pple-43d.example");
+        assert_eq!(text(host.unicode), "аpple.example");
+        assert_eq!(item.blob_size, 4096);
+        assert_eq!(item.received_at, 1_700_000_000);
+        assert_eq!(item.available_until, 1_700_086_400);
+    }
     let list_root = boxed(list);
     unsafe { marmot_pending_external_tree_invite_list_free(list_root) };
 
@@ -945,7 +943,7 @@ fn pending_external_tree_invite_and_accept_outcome_roundtrip_and_free_deeply() {
         .into();
     match &joined {
         MarmotExternalTreeInviteAcceptOutcome::Joined { group_id_hex } => {
-            assert_eq!(text(*group_id_hex), "aa".repeat(16));
+            assert_eq!(unsafe { text(*group_id_hex) }, "aa".repeat(16));
         }
         _ => panic!("expected Joined variant"),
     }
@@ -958,7 +956,7 @@ fn pending_external_tree_invite_and_accept_outcome_roundtrip_and_free_deeply() {
         .into();
     match &rejoin {
         MarmotExternalTreeInviteAcceptOutcome::RejoinOfferCreated { group_id_hex } => {
-            assert_eq!(text(*group_id_hex), "bb".repeat(16));
+            assert_eq!(unsafe { text(*group_id_hex) }, "bb".repeat(16));
         }
         _ => panic!("expected RejoinOfferCreated variant"),
     }

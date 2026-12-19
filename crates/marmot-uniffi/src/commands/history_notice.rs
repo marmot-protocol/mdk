@@ -2,7 +2,7 @@
 //! account's recovery status.
 
 use crate::Marmot;
-use crate::conversions::{AccountRecoveryStatusFfi, HistoryNoticeFfi};
+use crate::conversions::{AccountRecoveryStatusFfi, HistoryNoticeFfi, convert_vec};
 use crate::errors::MarmotKitError;
 
 #[marmot_uniffi_macros::on_tokio_runtime]
@@ -15,13 +15,9 @@ impl Marmot {
         &self,
         account_ref: String,
     ) -> Result<Vec<HistoryNoticeFfi>, MarmotKitError> {
-        Ok(self
-            .runtime
-            .history_notices(&account_ref)
-            .await?
-            .into_iter()
-            .map(Into::into)
-            .collect())
+        Ok(convert_vec(
+            self.runtime.history_notices(&account_ref).await?,
+        ))
     }
 
     /// The account's recovery status: the groups whose history is still

@@ -203,7 +203,7 @@ impl From<marmot_app::BackgroundNotificationCollection> for BackgroundNotificati
     fn from(value: marmot_app::BackgroundNotificationCollection) -> Self {
         Self {
             status: value.status.into(),
-            notifications: value.notifications.into_iter().map(Into::into).collect(),
+            notifications: super::convert_vec(value.notifications),
             error: value.error,
         }
     }

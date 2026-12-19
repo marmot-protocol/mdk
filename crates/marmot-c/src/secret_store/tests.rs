@@ -21,6 +21,13 @@ unsafe fn state<'a>(user_data: *mut c_void) -> &'a HostState {
     unsafe { &*(user_data as *const HostState) }
 }
 
+unsafe fn input_text(value: *const c_char) -> String {
+    unsafe { CStr::from_ptr(value) }
+        .to_str()
+        .unwrap()
+        .to_owned()
+}
+
 unsafe extern "C" fn has_label(
     user_data: *mut c_void,
     key: *const c_char,
@@ -30,7 +37,7 @@ unsafe extern "C" fn has_label(
     if let Some(status) = *host.forced_status.lock().unwrap() {
         return status;
     }
-    let key = unsafe { CStr::from_ptr(key) }.to_str().unwrap().to_owned();
+    let key = unsafe { input_text(key) };
     let present = host.entries.lock().unwrap().iter().any(|(k, _)| *k == key);
     unsafe { out_present.write(u8::from(present)) };
     MarmotSecretStoreStatus::Ok as u32
@@ -55,14 +62,8 @@ unsafe extern "C" fn write_secret(
     if let Some(status) = *host.forced_status.lock().unwrap() {
         return status;
     }
-    let label = unsafe { CStr::from_ptr(label) }
-        .to_str()
-        .unwrap()
-        .to_owned();
-    let secret = unsafe { CStr::from_ptr(secret) }
-        .to_str()
-        .unwrap()
-        .to_owned();
+    let label = unsafe { input_text(label) };
+    let secret = unsafe { input_text(secret) };
     host.entries.lock().unwrap().push((label, secret));
     MarmotSecretStoreStatus::Ok as u32
 }
@@ -77,10 +78,7 @@ unsafe extern "C" fn load_secret(
     if let Some(status) = *host.forced_status.lock().unwrap() {
         return status;
     }
-    let label = unsafe { CStr::from_ptr(label) }
-        .to_str()
-        .unwrap()
-        .to_owned();
+    let label = unsafe { input_text(label) };
     let found = host
         .entries
         .lock()
@@ -102,10 +100,7 @@ unsafe extern "C" fn remove_secret(
     _account: *const c_char,
 ) -> u32 {
     let host = unsafe { state(user_data) };
-    let label = unsafe { CStr::from_ptr(label) }
-        .to_str()
-        .unwrap()
-        .to_owned();
+    let label = unsafe { input_text(label) };
     host.entries.lock().unwrap().retain(|(k, _)| *k != label);
     MarmotSecretStoreStatus::Ok as u32
 }

@@ -31,9 +31,13 @@ mod relay_liveness;
 use crate::conversions::{
     AppGroupRecordFfi, AppMessageRecordFfi, ChatListRowFfi, ChatListSubscriptionUpdateFfi,
     MarmotEventFfi, MessageUpdateFfi, NotificationUpdateFfi, TimelineMessageRecordFfi,
-    TimelinePageFfi, TimelineSubscriptionUpdateFfi, UserSearchUpdateFfi,
+    TimelinePageFfi, TimelineSubscriptionUpdateFfi, UserSearchUpdateFfi, convert_vec,
 };
 pub use relay_liveness::RelayLivenessSubscription;
+
+fn initial_rows<T: Into<U>, U>(rows: &mut Vec<T>) -> StdMutex<Option<Vec<U>>> {
+    StdMutex::new(Some(convert_vec(std::mem::take(rows))))
+}
 
 #[derive(uniffi::Object)]
 pub struct ChatsSubscription {
@@ -43,12 +47,8 @@ pub struct ChatsSubscription {
 
 impl ChatsSubscription {
     pub(crate) fn new(mut inner: RuntimeChatsSubscription) -> Arc<Self> {
-        let snapshot: Vec<AppGroupRecordFfi> = std::mem::take(&mut inner.snapshot)
-            .into_iter()
-            .map(Into::into)
-            .collect();
         Arc::new(Self {
-            snapshot: StdMutex::new(Some(snapshot)),
+            snapshot: initial_rows(&mut inner.snapshot),
             inner: Mutex::new(inner),
         })
     }
@@ -81,12 +81,8 @@ struct ChatListSubscriptionState {
 
 impl ChatListSubscription {
     pub(crate) fn new(mut inner: RuntimeChatListSubscription) -> Arc<Self> {
-        let snapshot: Vec<ChatListRowFfi> = std::mem::take(&mut inner.snapshot)
-            .into_iter()
-            .map(Into::into)
-            .collect();
         Arc::new(Self {
-            snapshot: StdMutex::new(Some(snapshot)),
+            snapshot: initial_rows(&mut inner.snapshot),
             state: Mutex::new(ChatListSubscriptionState {
                 inner,
                 pending_rows: VecDeque::new(),
@@ -152,12 +148,8 @@ pub struct MessagesSubscription {
 
 impl MessagesSubscription {
     pub(crate) fn new(mut inner: RuntimeMessagesSubscription) -> Arc<Self> {
-        let snapshot: Vec<AppMessageRecordFfi> = std::mem::take(&mut inner.snapshot)
-            .into_iter()
-            .map(Into::into)
-            .collect();
         Arc::new(Self {
-            snapshot: StdMutex::new(Some(snapshot)),
+            snapshot: initial_rows(&mut inner.snapshot),
             inner: Mutex::new(inner),
         })
     }

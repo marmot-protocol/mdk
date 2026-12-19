@@ -103,7 +103,7 @@ impl From<NewDeviceLinkState> for NewDeviceLinkStateFfi {
         match value {
             NewDeviceLinkState::WaitingForAnswer => Self::WaitingForAnswer,
             NewDeviceLinkState::Comparing { code } => Self::Comparing {
-                code: code.into_iter().map(Into::into).collect(),
+                code: super::convert_vec(code),
             },
             NewDeviceLinkState::WaitingForOtherDevice => Self::WaitingForOtherDevice,
             NewDeviceLinkState::Joining => Self::Joining,
@@ -168,7 +168,7 @@ impl From<DeviceLinkPromptState> for DeviceLinkPromptStateFfi {
         match value {
             DeviceLinkPromptState::Preparing => Self::Preparing,
             DeviceLinkPromptState::Comparing { code } => Self::Comparing {
-                code: code.into_iter().map(Into::into).collect(),
+                code: super::convert_vec(code),
             },
             DeviceLinkPromptState::CompetingRequests => Self::CompetingRequests,
             DeviceLinkPromptState::RateLimited { retry_at } => Self::RateLimited { retry_at },
@@ -314,7 +314,7 @@ impl From<DeviceGroupMoveView> for DeviceGroupMoveViewFfi {
         Self {
             move_id: value.move_id,
             state: value.state.into(),
-            old_siblings: value.old_siblings.into_iter().map(Into::into).collect(),
+            old_siblings: super::convert_vec(value.old_siblings),
             overridden_rejection_slots: value.overridden_rejection_slots,
         }
     }
@@ -410,10 +410,10 @@ impl From<DeviceLinkSnapshot> for DeviceLinkSnapshotFfi {
     fn from(value: DeviceLinkSnapshot) -> Self {
         Self {
             new_device: value.new_device.map(Into::into),
-            prompts: value.prompts.into_iter().map(Into::into).collect(),
-            moves: value.moves.into_iter().map(Into::into).collect(),
+            prompts: super::convert_vec(value.prompts),
+            moves: super::convert_vec(value.moves),
             device_group_stalled: value.device_group_stalled,
-            chat_progress: value.chat_progress.into_iter().map(Into::into).collect(),
+            chat_progress: super::convert_vec(value.chat_progress),
         }
     }
 }

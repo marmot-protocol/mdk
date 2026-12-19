@@ -132,15 +132,7 @@ fn file_upload_inputs_validate_counts_and_preserve_borrowed_metadata() {
     assert!(decoded.message_tags.is_empty());
     // Even an upper-bound mutation must see a real array of this size.
     let overflow_items: Vec<_> = (0..65)
-        .map(|_| MarmotMediaFileUploadAttachmentRequest {
-            source_path: item.source_path,
-            has_expected_size: item.has_expected_size,
-            expected_size: item.expected_size,
-            file_name: item.file_name,
-            media_type: item.media_type,
-            dim: item.dim,
-            thumbhash: item.thumbhash,
-        })
+        .map(|_| MarmotMediaFileUploadAttachmentRequest { ..item })
         .collect();
     request.attachments = overflow_items.as_ptr();
     for count in [0, 65] {
@@ -171,15 +163,7 @@ fn file_upload_inputs_validate_counts_and_preserve_borrowed_metadata() {
     ));
     item.file_name = c"sample.png".as_ptr();
     let items: Vec<_> = (0..64)
-        .map(|_| MarmotMediaFileUploadAttachmentRequest {
-            source_path: item.source_path,
-            has_expected_size: item.has_expected_size,
-            expected_size: item.expected_size,
-            file_name: item.file_name,
-            media_type: item.media_type,
-            dim: item.dim,
-            thumbhash: item.thumbhash,
-        })
+        .map(|_| MarmotMediaFileUploadAttachmentRequest { ..item })
         .collect();
     request.attachments = items.as_ptr();
     request.attachments_len = items.len();

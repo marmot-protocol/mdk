@@ -103,7 +103,7 @@ impl From<AccountRecoveryStatus> for AccountRecoveryStatusFfi {
         Self {
             catching_up_group_ids_hex: value.catching_up_group_ids_hex,
             inbox_catching_up: value.inbox_catching_up,
-            notices: value.notices.into_iter().map(Into::into).collect(),
+            notices: super::convert_vec(value.notices),
         }
     }
 }

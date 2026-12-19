@@ -67,7 +67,7 @@ pub struct FollowAvailabilityPageFfi {
 impl From<FollowAvailabilityPage> for FollowAvailabilityPageFfi {
     fn from(value: FollowAvailabilityPage) -> Self {
         Self {
-            rows: value.rows.into_iter().map(Into::into).collect(),
+            rows: super::convert_vec(value.rows),
             next_cursor: value.next_cursor,
         }
     }

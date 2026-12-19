@@ -199,6 +199,31 @@ impl ExternalAccountSignerAdapter {
             )),
         }
     }
+
+    fn call_for_peer(
+        &self,
+        public_key: &PublicKey,
+        payload: &str,
+        callback: impl FnOnce(
+            &dyn ExternalAccountSignerFfi,
+            String,
+            String,
+        ) -> Result<String, MarmotKitError>
+        + Send
+        + 'static,
+    ) -> SignerFuture<'_, Result<String, MarmotSignerError>> {
+        let public_key = public_key.to_hex();
+        let payload = payload.to_owned();
+        Box::pin(self.call(false, move |signer| callback(signer, public_key, payload)))
+    }
+
+    fn sign_proof_event(&self, unsigned_event_json: String) -> Result<Event, String> {
+        let signed_event_json = self
+            .signer
+            .sign_event(unsigned_event_json)
+            .map_err(callback_proof_signer_error)?;
+        Event::from_json(signed_event_json).map_err(|err| err.to_string())
+    }
 }
 
 impl fmt::Debug for ExternalAccountSignerAdapter {
@@ -245,13 +270,8 @@ impl MarmotNostrSigner for ExternalAccountSignerAdapter {
         public_key: &'a PublicKey,
         content: &'a str,
     ) -> SignerFuture<'a, Result<String, MarmotSignerError>> {
-        let public_key = public_key.to_hex();
-        let content = content.to_owned();
-        Box::pin(async move {
-            self.call(false, move |signer| {
-                signer.nip04_encrypt(public_key, content)
-            })
-            .await
+        self.call_for_peer(public_key, content, |signer, peer, payload| {
+            signer.nip04_encrypt(peer, payload)
         })
     }
 
@@ -260,13 +280,8 @@ impl MarmotNostrSigner for ExternalAccountSignerAdapter {
         public_key: &'a PublicKey,
         encrypted_content: &'a str,
     ) -> SignerFuture<'a, Result<String, MarmotSignerError>> {
-        let public_key = public_key.to_hex();
-        let encrypted_content = encrypted_content.to_owned();
-        Box::pin(async move {
-            self.call(false, move |signer| {
-                signer.nip04_decrypt(public_key, encrypted_content)
-            })
-            .await
+        self.call_for_peer(public_key, encrypted_content, |signer, peer, payload| {
+            signer.nip04_decrypt(peer, payload)
         })
     }
 
@@ -275,13 +290,8 @@ impl MarmotNostrSigner for ExternalAccountSignerAdapter {
         public_key: &'a PublicKey,
         content: &'a str,
     ) -> SignerFuture<'a, Result<String, MarmotSignerError>> {
-        let public_key = public_key.to_hex();
-        let content = content.to_owned();
-        Box::pin(async move {
-            self.call(false, move |signer| {
-                signer.nip44_encrypt(public_key, content)
-            })
-            .await
+        self.call_for_peer(public_key, content, |signer, peer, payload| {
+            signer.nip44_encrypt(peer, payload)
         })
     }
 
@@ -290,13 +300,8 @@ impl MarmotNostrSigner for ExternalAccountSignerAdapter {
         public_key: &'a PublicKey,
         payload: &'a str,
     ) -> SignerFuture<'a, Result<String, MarmotSignerError>> {
-        let public_key = public_key.to_hex();
-        let payload = payload.to_owned();
-        Box::pin(async move {
-            self.call(false, move |signer| {
-                signer.nip44_decrypt(public_key, payload)
-            })
-            .await
+        self.call_for_peer(public_key, payload, |signer, peer, payload| {
+            signer.nip44_decrypt(peer, payload)
         })
     }
 }
@@ -318,12 +323,7 @@ impl AccountIdentityProofSigner for ExternalAccountSignerAdapter {
         // map it to the `EXTERNAL_SIGNER_REJECTED` sentinel — mirroring
         // `callback_signer_error` — so the app layer can recover
         // `AppError::ExternalSignerRejected` end to end.
-        let unsigned_event_json = request.proof_event_json()?;
-        let signed_event_json = self
-            .signer
-            .sign_event(unsigned_event_json)
-            .map_err(callback_proof_signer_error)?;
-        let signed_event = Event::from_json(signed_event_json).map_err(|err| err.to_string())?;
+        let signed_event = self.sign_proof_event(request.proof_event_json()?)?;
         request.signature_from_signed_event(signed_event)
     }
 }
@@ -333,12 +333,7 @@ impl AccountIdentityProofV3ClassicalSigner for ExternalAccountSignerAdapter {
         &self,
         request: &AccountIdentityProofV3Request,
     ) -> Result<[u8; 64], String> {
-        let unsigned_event_json = request.proof_event_json()?;
-        let signed_event_json = self
-            .signer
-            .sign_event(unsigned_event_json)
-            .map_err(callback_proof_signer_error)?;
-        let signed_event = Event::from_json(signed_event_json).map_err(|err| err.to_string())?;
+        let signed_event = self.sign_proof_event(request.proof_event_json()?)?;
         request.signature_from_signed_event(signed_event)
     }
 }
@@ -649,6 +644,17 @@ mod tests {
         releases: Mutex<std::sync::mpsc::Receiver<()>>,
     }
 
+    fn stuck_host() -> (std::sync::mpsc::Sender<()>, Arc<StuckHost>) {
+        let (release, releases) = std::sync::mpsc::channel();
+        let host = Arc::new(StuckHost {
+            prompts: std::sync::atomic::AtomicUsize::new(0),
+            other_signatures: std::sync::atomic::AtomicUsize::new(0),
+            decrypted: std::sync::atomic::AtomicUsize::new(0),
+            releases: Mutex::new(releases),
+        });
+        (release, host)
+    }
+
     impl ExternalAccountSignerFfi for StuckHost {
         fn public_key(&self) -> Result<String, MarmotKitError> {
             Err(MarmotKitError::ExternalSignerRejected)
@@ -706,13 +712,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stuck_prompts_neither_block_other_calls_nor_pile_up() {
         use std::sync::atomic::Ordering::SeqCst;
-        let (release, releases) = std::sync::mpsc::channel();
-        let host = Arc::new(StuckHost {
-            prompts: std::sync::atomic::AtomicUsize::new(0),
-            other_signatures: std::sync::atomic::AtomicUsize::new(0),
-            decrypted: std::sync::atomic::AtomicUsize::new(0),
-            releases: Mutex::new(releases),
-        });
+        let (release, host) = stuck_host();
         let adapter = ExternalAccountSignerAdapter::new(host.clone());
         let keys = Keys::generate();
         let peer = Keys::generate().public_key();
@@ -803,13 +803,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let (release, releases) = std::sync::mpsc::channel();
-        let host = Arc::new(StuckHost {
-            prompts: std::sync::atomic::AtomicUsize::new(0),
-            other_signatures: std::sync::atomic::AtomicUsize::new(0),
-            decrypted: std::sync::atomic::AtomicUsize::new(0),
-            releases: Mutex::new(releases),
-        });
+        let (release, host) = stuck_host();
         let adapter = ExternalAccountSignerAdapter::new(host.clone());
         let keys = Keys::generate();
         let sign = || {

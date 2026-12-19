@@ -43,6 +43,10 @@ pub struct MessageTagFfi {
     pub values: Vec<String>,
 }
 
+pub(crate) fn convert_vec<T: Into<U>, U>(values: impl IntoIterator<Item = T>) -> Vec<U> {
+    values.into_iter().map(Into::into).collect()
+}
+
 pub(crate) fn message_tags_ffi(tags: Vec<Vec<String>>) -> Vec<MessageTagFfi> {
     tags.into_iter()
         .map(|values| MessageTagFfi { values })
@@ -131,41 +135,8 @@ mod tests {
             custom.blocks.is_empty(),
             "kind 1111 without a parent stays custom"
         );
-        let fallback = markdown_content_tokens(
-            MARMOT_APP_EVENT_KIND_CHAT,
-            &[],
-            "<details>\n<summary>KEEP_THIS_SUMMARY</summary>\nbody",
-        );
-        assert!(
-            !fallback
-                .blocks
-                .iter()
-                .any(|block| matches!(block, MarkdownBlockFfi::Details { .. }))
-        );
-        assert!(fallback.blocks.iter().any(|block| match block {
-            MarkdownBlockFfi::Paragraph { inlines } => inlines.iter().any(|inline| matches!(
-                inline,
-                MarkdownInlineFfi::Text { content } if content.contains("KEEP_THIS_SUMMARY")
-            )),
-            _ => false,
-        }));
-        let later = markdown_content_tokens(
-            MARMOT_APP_EVENT_KIND_CHAT,
-            &[],
-            "<details>\n    code\n<summary>ordinary later text</summary>\nbody\n</details>",
-        );
-        let MarkdownBlockFfi::Details { summary, body, .. } = &later.blocks[0] else {
-            panic!("expected details");
-        };
-        assert!(summary.is_empty());
-        assert!(body.iter().any(|block| match block {
-            MarkdownBlockFfi::Paragraph { inlines } => inlines.iter().any(|inline| matches!(
-                inline,
-                MarkdownInlineFfi::Text { content }
-                    if content.contains("<summary>ordinary later text</summary>")
-            )),
-            _ => false,
-        }));
+        let parse = |text: &str| markdown_content_tokens(MARMOT_APP_EVENT_KIND_CHAT, &[], text);
+        crate::markdown::assert_details_fallbacks(parse);
         let protected = markdown_content_tokens(
             MARMOT_APP_EVENT_KIND_CHAT,
             &[],
@@ -180,31 +151,6 @@ mod tests {
                 .any(|inline| matches!(inline, MarkdownInlineFfi::Code { content } if content.contains("</details>")))
         );
         assert_eq!(protected.blocks.len(), 1);
-        let tokens = markdown_content_tokens(
-            MARMOT_APP_EVENT_KIND_CHAT,
-            &[],
-            "<details>\n<summary>`one\n</summary>\ntwo`</summary>\nbody\n</details>",
-        );
-        let MarkdownBlockFfi::Details { summary, .. } = &tokens.blocks[0] else {
-            panic!("expected details tokens");
-        };
-        assert!(
-            summary
-                .iter()
-                .any(|inline| matches!(inline, MarkdownInlineFfi::Code { .. }))
-        );
-        let hard = markdown_content_tokens(
-            MARMOT_APP_EVENT_KIND_CHAT,
-            &[],
-            "<details>\n<summary>one  \ntwo</summary>\nbody\n</details>",
-        );
-        let MarkdownBlockFfi::Details { summary, .. } = &hard.blocks[0] else {
-            panic!("expected hard-break tokens");
-        };
-        assert!(
-            summary
-                .iter()
-                .any(|inline| matches!(inline, MarkdownInlineFfi::HardBreak))
-        );
+        crate::markdown::assert_summary_code_and_break(parse);
     }
 }

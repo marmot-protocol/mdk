@@ -1081,6 +1081,25 @@ mod tests {
     use marmot_account::AccountHomeError;
     use marmot_app::{AccountError, AppError};
 
+    type Expected = fn(&MarmotKitError) -> bool;
+
+    #[track_caller]
+    fn assert_refusals(cases: impl IntoIterator<Item = (AppError, Expected)>, message: &str) {
+        for (native, expected) in cases {
+            let ffi = MarmotKitError::from(native);
+            assert!(expected(&ffi), "{message}: {ffi:?}");
+        }
+    }
+
+    #[track_caller]
+    fn assert_error_mappings(cases: impl IntoIterator<Item = (AppError, Expected)>) {
+        for (app_err, expected) in cases {
+            let label = format!("{app_err:?}");
+            let ffi = MarmotKitError::from(app_err);
+            assert!(expected(&ffi), "{label} mapped to {ffi:?}");
+        }
+    }
+
     #[test]
     fn incompatible_recipient_key_package_stays_typed() {
         use marmot_app::DirectoryError;
@@ -1116,7 +1135,6 @@ mod tests {
 
     #[test]
     fn block_and_follow_refusals_keep_distinct_host_choices() {
-        type Expected = fn(&MarmotKitError) -> bool;
         let cases: [(AppError, Expected); 4] = [
             (AppError::UserBlocked, |e| {
                 matches!(e, MarmotKitError::UserBlocked)
@@ -1131,18 +1149,11 @@ mod tests {
                 matches!(e, MarmotKitError::FollowListTooLarge)
             }),
         ];
-        for (native, expected) in cases {
-            let ffi = MarmotKitError::from(native);
-            assert!(
-                expected(&ffi),
-                "block/follow refusal lost its host choice: {ffi:?}"
-            );
-        }
+        assert_refusals(cases, "block/follow refusal lost its host choice");
     }
 
     #[test]
     fn account_and_runtime_refusals_keep_distinct_host_actions() {
-        type Expected = fn(&MarmotKitError) -> bool;
         let cases: [(AppError, Expected); 10] = [
             (
                 AppError::AccountHome(AccountHomeError::AccountUnlinked("alice".into())),
@@ -1191,13 +1202,7 @@ mod tests {
                 |e| matches!(e, MarmotKitError::InvalidProductAnalyticsConfiguration),
             ),
         ];
-        for (native, expected) in cases {
-            let ffi = MarmotKitError::from(native);
-            assert!(
-                expected(&ffi),
-                "account/runtime refusal lost its host action: {ffi:?}"
-            );
-        }
+        assert_refusals(cases, "account/runtime refusal lost its host action");
     }
 
     #[test]
@@ -1228,7 +1233,6 @@ mod tests {
 
     #[test]
     fn media_and_publication_refusals_keep_distinct_host_choices() {
-        type Expected = fn(&MarmotKitError) -> bool;
         let cases: [(AppError, Expected); 4] = [
             (
                 AppError::MediaUnfetchable("no usable file media locator".into()),
@@ -1246,13 +1250,7 @@ mod tests {
                 |e| matches!(e, MarmotKitError::Publish { .. }),
             ),
         ];
-        for (native, expected) in cases {
-            let ffi = MarmotKitError::from(native);
-            assert!(
-                expected(&ffi),
-                "media/publication refusal lost its host choice: {ffi:?}"
-            );
-        }
+        assert_refusals(cases, "media/publication refusal lost its host choice");
     }
 
     #[test]
@@ -1557,7 +1555,6 @@ mod tests {
 
     #[test]
     fn group_access_errors_keep_typed_actions_and_distinct_identity_payloads() {
-        type Expected = fn(&MarmotKitError) -> bool;
         let group = cgka_traits::GroupId::new(vec![0x11; 16]);
         let member = cgka_traits::MemberId::new(vec![0x22; 32]);
         let cases: [(EngineError, Expected); 7] = [
@@ -1610,7 +1607,6 @@ mod tests {
 
     #[test]
     fn app_group_gates_preserve_the_host_recovery_action() {
-        type Expected = fn(&MarmotKitError) -> bool;
         let cases: [(AppError, Expected); 5] = [
             (
                 AppError::GroupDisbanding("ab".repeat(16)),
@@ -1883,8 +1879,7 @@ mod tests {
     /// fall through to the generic `Runtime` arm.
     #[test]
     fn sticker_errors_map_to_their_typed_variants() {
-        type Expected = fn(&MarmotKitError) -> bool;
-        let cases: Vec<(AppError, Expected)> = vec![
+        let cases: [(AppError, Expected); 5] = [
             (
                 AppError::InvalidSticker("bad hash".into()),
                 |e| matches!(e, MarmotKitError::InvalidSticker { details } if details == "bad hash"),
@@ -1904,19 +1899,14 @@ mod tests {
                 matches!(e, MarmotKitError::StickerImportUnsupported)
             }),
         ];
-        for (app_err, expected) in cases {
-            let label = format!("{app_err:?}");
-            let ffi = MarmotKitError::from(app_err);
-            assert!(expected(&ffi), "{label} mapped to {ffi:?}");
-        }
+        assert_error_mappings(cases);
     }
 
     /// Each emoji set failure crosses the FFI as its own variant so hosts
     /// can tell bad sets, image limits, network failures and caps apart.
     #[test]
     fn emoji_set_errors_map_to_their_typed_variants() {
-        type Expected = fn(&MarmotKitError) -> bool;
-        let cases: Vec<(AppError, Expected)> = vec![
+        let cases: [(AppError, Expected); 8] = [
             (
                 AppError::InvalidEmojiSet("no emoji".into()),
                 |e| matches!(e, MarmotKitError::InvalidEmojiSet { details } if details == "no emoji"),
@@ -1950,11 +1940,7 @@ mod tests {
                 matches!(e, MarmotKitError::EmojiSetInstallCancelled)
             }),
         ];
-        for (app_err, expected) in cases {
-            let label = format!("{app_err:?}");
-            let ffi = MarmotKitError::from(app_err);
-            assert!(expected(&ffi), "{label} mapped to {ffi:?}");
-        }
+        assert_error_mappings(cases);
     }
 
     #[test]

@@ -101,7 +101,7 @@ impl From<AppStickerPack> for StickerPackFfi {
             title: value.title,
             description: value.description,
             cover: value.cover.map(Into::into),
-            stickers: value.stickers.into_iter().map(Into::into).collect(),
+            stickers: super::convert_vec(value.stickers),
             license: value.license,
             installed: value.installed,
         }

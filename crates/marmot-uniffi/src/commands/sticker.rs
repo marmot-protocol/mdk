@@ -3,6 +3,7 @@
 use crate::Marmot;
 use crate::conversions::{
     StickerAssetFfi, StickerImportResultFfi, StickerPackFfi, StickerRefFfi, StickerSyncResultFfi,
+    convert_vec,
 };
 use crate::errors::MarmotKitError;
 
@@ -24,7 +25,7 @@ impl Marmot {
                 search.as_deref(),
                 limit.map(|value| value as usize),
             )
-            .map(|packs| packs.into_iter().map(Into::into).collect())
+            .map(convert_vec)
             .map_err(Into::into)
     }
 

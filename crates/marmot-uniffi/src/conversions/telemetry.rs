@@ -91,18 +91,7 @@ impl From<marmot_app::RuntimePerformanceSnapshot> for RuntimePerformanceSnapshot
             in_flight,
             oldest_tracked_in_flight_ms,
             untracked_in_flight,
-            duration_ms: DurationHistogramSnapshotFfi {
-                buckets: duration_ms
-                    .buckets
-                    .into_iter()
-                    .map(|b| DurationHistogramBucketFfi {
-                        upper_bound_ms: b.upper_bound_ms,
-                        count: b.count,
-                    })
-                    .collect(),
-                overflow_count: duration_ms.overflow_count,
-                sum_ms: duration_ms.sum_ms,
-            },
+            duration_ms: duration_histogram_ffi(duration_ms),
         }
     }
 }
@@ -128,6 +117,23 @@ pub struct DurationHistogramSnapshotFfi {
     pub sum_ms: u64,
 }
 
+fn duration_histogram_ffi(
+    duration_ms: marmot_app::DurationHistogramSnapshot,
+) -> DurationHistogramSnapshotFfi {
+    DurationHistogramSnapshotFfi {
+        buckets: duration_ms
+            .buckets
+            .into_iter()
+            .map(|b| DurationHistogramBucketFfi {
+                upper_bound_ms: b.upper_bound_ms,
+                count: b.count,
+            })
+            .collect(),
+        overflow_count: duration_ms.overflow_count,
+        sum_ms: duration_ms.sum_ms,
+    }
+}
+
 /// Cumulative counters and duration histogram for one reviewed operation.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct AppPerformanceOperationSnapshotFfi {
@@ -147,19 +153,7 @@ impl From<marmot_app::AppPerformanceOperationSnapshot> for AppPerformanceOperati
             attempts: value.attempts,
             successes: value.successes,
             failures: value.failures,
-            duration_ms: DurationHistogramSnapshotFfi {
-                buckets: value
-                    .duration_ms
-                    .buckets
-                    .iter()
-                    .map(|bucket| DurationHistogramBucketFfi {
-                        upper_bound_ms: bucket.upper_bound_ms,
-                        count: bucket.count,
-                    })
-                    .collect(),
-                overflow_count: value.duration_ms.overflow_count,
-                sum_ms: value.duration_ms.sum_ms,
-            },
+            duration_ms: duration_histogram_ffi(value.duration_ms),
         }
     }
 }
@@ -357,7 +351,7 @@ impl From<marmot_app::AppPerformanceSnapshot> for AppPerformanceSnapshotFfi {
             host_foreground_local_ready,
         } = value;
         Self {
-            runtime_operations: runtime_operations.into_iter().map(Into::into).collect(),
+            runtime_operations: super::convert_vec(runtime_operations),
             app_start: app_start.into(),
             directory_subscription_sync: directory_subscription_sync.into(),
             account_reconcile: account_reconcile.into(),

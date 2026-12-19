@@ -1,7 +1,7 @@
 //! Chat history from another of this account's devices (mdk#2628 4.2d).
 
 use crate::Marmot;
-use crate::conversions::ChatHistoryImportFfi;
+use crate::conversions::{ChatHistoryImportFfi, convert_vec};
 use crate::errors::MarmotKitError;
 
 #[marmot_uniffi_macros::on_tokio_runtime]
@@ -19,12 +19,8 @@ impl Marmot {
         &self,
         account_ref: String,
     ) -> Result<Vec<ChatHistoryImportFfi>, MarmotKitError> {
-        Ok(self
-            .runtime
-            .chat_history_imports(&account_ref)
-            .await?
-            .into_iter()
-            .map(Into::into)
-            .collect())
+        Ok(convert_vec(
+            self.runtime.chat_history_imports(&account_ref).await?,
+        ))
     }
 }

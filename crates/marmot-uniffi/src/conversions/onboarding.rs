@@ -294,7 +294,7 @@ impl From<marmot_app::OnboardingFinding> for OnboardingFindingFfi {
             purpose: value.purpose.into(),
             outcome: value.outcome.into(),
             declared_capability: value.declared_capability.into(),
-            actions: value.actions.into_iter().map(Into::into).collect(),
+            actions: super::convert_vec(value.actions),
             observed_revision: value.observed_revision,
         }
     }
@@ -312,8 +312,8 @@ impl From<marmot_app::OnboardingStepState> for OnboardingStepStateFfi {
         Self {
             step: value.step.into(),
             status: value.status.into(),
-            findings: value.findings.into_iter().map(Into::into).collect(),
-            actions: value.actions.into_iter().map(Into::into).collect(),
+            findings: super::convert_vec(value.findings),
+            actions: super::convert_vec(value.actions),
             checked_at: value.checked_at,
         }
     }
@@ -471,9 +471,9 @@ impl From<marmot_app::OnboardingRelayRepair> for OnboardingRelayRepairFfi {
             original_event_id: value.original_event_id,
             original_content: value.original_content,
             proposed_content: value.proposed_content,
-            before_tags: value.before_tags.into_iter().map(Into::into).collect(),
-            after_tags: value.after_tags.into_iter().map(Into::into).collect(),
-            changes: value.changes.into_iter().map(Into::into).collect(),
+            before_tags: super::convert_vec(value.before_tags),
+            after_tags: super::convert_vec(value.after_tags),
+            changes: super::convert_vec(value.changes),
         }
     }
 }
@@ -543,7 +543,7 @@ impl From<marmot_app::OnboardingSnapshot> for OnboardingSnapshotFfi {
             recovery_epoch: value.recovery_epoch,
             revision: value.revision,
             ready: value.ready,
-            steps: value.steps.into_iter().map(Into::into).collect(),
+            steps: super::convert_vec(value.steps),
             single_device_notice: value.single_device_notice.map(Into::into),
             created_inbox_list: value.created_inbox_list.map(Into::into),
             cancellation_pending: value.cancellation_pending,
@@ -647,7 +647,7 @@ impl From<marmot_app::OnboardingSingleDeviceNotice> for OnboardingSingleDeviceNo
     fn from(value: marmot_app::OnboardingSingleDeviceNotice) -> Self {
         Self {
             discovery: value.discovery.into(),
-            other_packages: value.other_packages.into_iter().map(Into::into).collect(),
+            other_packages: super::convert_vec(value.other_packages),
             discovery_complete: value.discovery_complete,
             acknowledged_at: value.acknowledged_at,
         }
