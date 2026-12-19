@@ -1508,10 +1508,9 @@ fn prune_superseded_chain_read_items_tx(conn: &Connection, head_hex: &str) -> St
 mod tests {
     use crate::SqliteAccountStorage;
     use crate::base::test_support::gid;
-    use cgka_traits::group::GroupReInitLineageEdge;
+    use crate::cross::tests::{continuity_count, gid16, read_class, received_chat, record_edge};
     use cgka_traits::storage::{GroupStorage, StorageError};
     use cgka_traits::transport::Timestamp;
-    use cgka_traits::types::EpochId;
     use rusqlite::{OptionalExtension, params};
 
     #[test]
@@ -1552,15 +1551,7 @@ mod tests {
             .unwrap();
         }
 
-        store
-            .record_group_reinit_lineage(&GroupReInitLineageEdge {
-                predecessor_group_id: g1.clone(),
-                successor_group_id: g2.clone(),
-                old_group_epoch: EpochId(4),
-                new_ciphersuite: 0x0021,
-                authenticated_at: Timestamp(300),
-            })
-            .unwrap();
+        record_edge(&store, g1, g2, 4, 0x0021, 300);
 
         let stitched = store.stitch_all_pending_reinit_continuity(500).unwrap();
         assert_eq!(stitched.len(), 1);
@@ -1650,27 +1641,10 @@ mod tests {
             ))
             .unwrap();
         }
-        store
-            .record_group_reinit_lineage(&GroupReInitLineageEdge {
-                predecessor_group_id: unproj_pred.clone(),
-                successor_group_id: unproj_succ.clone(),
-                old_group_epoch: EpochId(1),
-                new_ciphersuite: 0x0021,
-                authenticated_at: Timestamp(200),
-            })
-            .unwrap();
+        record_edge(&store, unproj_pred, unproj_succ, 1, 0x0021, 200);
         let stitched = store.stitch_all_pending_reinit_continuity(250).unwrap();
         assert_eq!(stitched.len(), 1);
-        let continuity_count: i64 = store
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT count(*) FROM app_group_reinit_continuity",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(continuity_count, 1);
+        assert_eq!(continuity_count(&store), 1);
 
         // 2. When successor already holds a draft, predecessor's superseded draft and its
         //    orphaned `media_files` attachment are cleaned up instead of leaking.
@@ -1696,15 +1670,7 @@ mod tests {
             ))
             .unwrap();
         }
-        store
-            .record_group_reinit_lineage(&GroupReInitLineageEdge {
-                predecessor_group_id: g1,
-                successor_group_id: g2,
-                old_group_epoch: EpochId(2),
-                new_ciphersuite: 0x0021,
-                authenticated_at: Timestamp(300),
-            })
-            .unwrap();
+        record_edge(&store, g1, g2, 2, 0x0021, 300);
         assert_eq!(
             store
                 .stitch_all_pending_reinit_continuity(350)
@@ -1750,15 +1716,7 @@ mod tests {
         let g1_hex = hex::encode(g1.as_slice());
         let g2_hex = hex::encode(g2.as_slice());
 
-        store
-            .record_group_reinit_lineage(&GroupReInitLineageEdge {
-                predecessor_group_id: g1.clone(),
-                successor_group_id: g2.clone(),
-                old_group_epoch: EpochId(2),
-                new_ciphersuite: 0x0021,
-                authenticated_at: Timestamp(100),
-            })
-            .unwrap();
+        record_edge(&store, g1, g2, 2, 0x0021, 100);
         {
             let conn = store.lock().unwrap();
             conn.execute_batch(&format!(
@@ -1774,15 +1732,7 @@ mod tests {
         let dg1 = gid(20);
         let dg2 = gid(21);
         let dg1_hex = hex::encode(dg1.as_slice());
-        store
-            .record_group_reinit_lineage(&GroupReInitLineageEdge {
-                predecessor_group_id: dg1.clone(),
-                successor_group_id: dg2.clone(),
-                old_group_epoch: EpochId(1),
-                new_ciphersuite: 0x0021,
-                authenticated_at: Timestamp(300),
-            })
-            .unwrap();
+        record_edge(&store, dg1, dg2.clone(), 1, 0x0021, 300);
         store
             .lock()
             .unwrap()
@@ -1840,26 +1790,9 @@ mod tests {
             .ensure_hidden_reinit_predecessor_for_import(&g1_hex, &g2_hex, 4, 0x0021, 600)
             .unwrap();
 
-        let shifted_class: i64 = store
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT last_read_order_class FROM conversation_read_state WHERE group_id_hex = ?1",
-                params![&g2_hex],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(shifted_class, 5);
+        assert_eq!(read_class(&store, &g2_hex), 5);
 
-        store
-            .record_group_reinit_lineage(&GroupReInitLineageEdge {
-                predecessor_group_id: g1.clone(),
-                successor_group_id: g2.clone(),
-                old_group_epoch: EpochId(4),
-                new_ciphersuite: 0x0021,
-                authenticated_at: Timestamp(300),
-            })
-            .unwrap();
+        record_edge(&store, g1, g2, 4, 0x0021, 300);
         let state = store
             .app_storage()
             .account_group_state(&g1_hex)
@@ -1882,22 +1815,12 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        let remaining_continuity: i64 = store
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT count(*) FROM app_group_reinit_continuity",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(remaining_continuity, 0);
+        assert_eq!(continuity_count(&store), 0);
     }
 
     #[test]
     fn forget_on_head_forgets_and_clears_full_multihop_chain() {
         use crate::base::test_support::sample_group;
-        use cgka_traits::storage::GroupStorage as _;
 
         let store = SqliteAccountStorage::in_memory().unwrap();
         let g1 = gid(40);
@@ -1922,24 +1845,8 @@ mod tests {
             ))
             .unwrap();
         }
-        store
-            .record_group_reinit_lineage(&GroupReInitLineageEdge {
-                predecessor_group_id: g1.clone(),
-                successor_group_id: g2.clone(),
-                old_group_epoch: EpochId(1),
-                new_ciphersuite: 0x0020,
-                authenticated_at: Timestamp(200),
-            })
-            .unwrap();
-        store
-            .record_group_reinit_lineage(&GroupReInitLineageEdge {
-                predecessor_group_id: g2.clone(),
-                successor_group_id: g3.clone(),
-                old_group_epoch: EpochId(2),
-                new_ciphersuite: 0x0021,
-                authenticated_at: Timestamp(300),
-            })
-            .unwrap();
+        record_edge(&store, g1.clone(), g2.clone(), 1, 0x0020, 200);
+        record_edge(&store, g2.clone(), g3.clone(), 2, 0x0021, 300);
         store.stitch_all_pending_reinit_continuity(400).unwrap();
 
         assert!(store.forget_group_local(&g3, Timestamp(500)).unwrap());
@@ -1955,25 +1862,16 @@ mod tests {
             );
         }
         assert!(store.list_group_reinit_lineage().unwrap().is_empty());
-        let remaining_continuity: i64 = store
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT count(*) FROM app_group_reinit_continuity",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(remaining_continuity, 0);
+        assert_eq!(continuity_count(&store), 0);
     }
 
     #[test]
     fn stitch_all_pending_orders_multihop_topologically_even_with_equal_timestamps_and_reversed_ids()
      {
         let store = SqliteAccountStorage::in_memory().unwrap();
-        let g1 = cgka_traits::types::GroupId::new(vec![0xff; 16]);
-        let g2 = cgka_traits::types::GroupId::new(vec![0x02; 16]);
-        let g3 = cgka_traits::types::GroupId::new(vec![0x01; 16]);
+        let g1 = gid16(0xff);
+        let g2 = gid16(0x02);
+        let g3 = gid16(0x01);
         let g1_hex = hex::encode(g1.as_slice());
         let g2_hex = hex::encode(g2.as_slice());
         let g3_hex = hex::encode(g3.as_slice());
@@ -2009,24 +1907,8 @@ mod tests {
             ))
             .unwrap();
         }
-        store
-            .record_group_reinit_lineage(&GroupReInitLineageEdge {
-                predecessor_group_id: g2.clone(),
-                successor_group_id: g3.clone(),
-                old_group_epoch: EpochId(2),
-                new_ciphersuite: 0x0021,
-                authenticated_at: Timestamp(1000),
-            })
-            .unwrap();
-        store
-            .record_group_reinit_lineage(&GroupReInitLineageEdge {
-                predecessor_group_id: g1.clone(),
-                successor_group_id: g2.clone(),
-                old_group_epoch: EpochId(1),
-                new_ciphersuite: 0x0020,
-                authenticated_at: Timestamp(1000),
-            })
-            .unwrap();
+        record_edge(&store, g2.clone(), g3, 2, 0x0021, 1000);
+        record_edge(&store, g1, g2, 1, 0x0020, 1000);
 
         let stitched = store.stitch_all_pending_reinit_continuity(1500).unwrap();
         assert_eq!(stitched.len(), 2);
@@ -2123,24 +2005,8 @@ mod tests {
             ))
             .unwrap();
         }
-        store
-            .record_group_reinit_lineage(&GroupReInitLineageEdge {
-                predecessor_group_id: ug2.clone(),
-                successor_group_id: ug3.clone(),
-                old_group_epoch: EpochId(2),
-                new_ciphersuite: 0x0021,
-                authenticated_at: Timestamp(1100),
-            })
-            .unwrap();
-        store
-            .record_group_reinit_lineage(&GroupReInitLineageEdge {
-                predecessor_group_id: ug1,
-                successor_group_id: ug2,
-                old_group_epoch: EpochId(1),
-                new_ciphersuite: 0x0020,
-                authenticated_at: Timestamp(1100),
-            })
-            .unwrap();
+        record_edge(&store, ug2.clone(), ug3, 2, 0x0021, 1100);
+        record_edge(&store, ug1, ug2, 1, 0x0020, 1100);
         let ug_stitched = store.stitch_all_pending_reinit_continuity(1600).unwrap();
         assert_eq!(ug_stitched.len(), 2);
         let ug3_pin: Option<i64> = store
@@ -2181,15 +2047,7 @@ mod tests {
             ))
             .unwrap();
         }
-        store
-            .record_group_reinit_lineage(&GroupReInitLineageEdge {
-                predecessor_group_id: g1.clone(),
-                successor_group_id: g2.clone(),
-                old_group_epoch: EpochId(2),
-                new_ciphersuite: 0x0021,
-                authenticated_at: Timestamp(250),
-            })
-            .unwrap();
+        record_edge(&store, g1, g2, 2, 0x0021, 250);
         let stitched = store.stitch_all_pending_reinit_continuity(300).unwrap();
         assert_eq!(stitched.len(), 1);
         // Deleting local data on G1 detaches G1 from continuity and reanchors G2's read order class from stale m-g1.
@@ -2222,16 +2080,7 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        let continuity_count: i64 = store
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT count(*) FROM app_group_reinit_continuity",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(continuity_count, 0);
+        assert_eq!(continuity_count(&store), 0);
     }
 
     #[test]
@@ -2266,24 +2115,8 @@ mod tests {
             .unwrap();
         }
 
-        store
-            .record_group_reinit_lineage(&GroupReInitLineageEdge {
-                predecessor_group_id: bad_pred,
-                successor_group_id: bad_succ,
-                old_group_epoch: EpochId(1),
-                new_ciphersuite: 0x0020,
-                authenticated_at: Timestamp(200),
-            })
-            .unwrap();
-        store
-            .record_group_reinit_lineage(&GroupReInitLineageEdge {
-                predecessor_group_id: good_pred.clone(),
-                successor_group_id: good_succ.clone(),
-                old_group_epoch: EpochId(1),
-                new_ciphersuite: 0x0020,
-                authenticated_at: Timestamp(201),
-            })
-            .unwrap();
+        record_edge(&store, bad_pred, bad_succ, 1, 0x0020, 200);
+        record_edge(&store, good_pred.clone(), good_succ.clone(), 1, 0x0020, 201);
 
         let stitched = store.stitch_all_pending_reinit_continuity(300).unwrap();
         assert_eq!(stitched.len(), 1);
@@ -2338,18 +2171,7 @@ mod tests {
                 .unwrap(),
             "the first admission links G1 to G2"
         );
-        let read_class = |head_hex: &str| -> i64 {
-            store
-                .lock()
-                .unwrap()
-                .query_row(
-                    "SELECT last_read_order_class FROM conversation_read_state WHERE group_id_hex = ?1",
-                    params![head_hex],
-                    |r| r.get(0),
-                )
-                .unwrap()
-        };
-        assert_eq!(read_class(&g2_hex), 5);
+        assert_eq!(read_class(&store, &g2_hex), 5);
 
         // Repeat admission of G1 -> G2 is idempotent and must NOT advance 5 -> 9 -> 13.
         for stitched_at in [601, 602] {
@@ -2366,32 +2188,22 @@ mod tests {
                 "a repeated admission links nothing new"
             );
         }
-        assert_eq!(read_class(&g2_hex), 5);
+        assert_eq!(read_class(&store, &g2_hex), 5);
 
         // Newer message arriving in G2 (`hop 1 -> order_class = 5`, `epoch 3 > 2`) counts as unread.
-        store
-            .app_storage()
-            .record_app_event(&crate::StoredAppEvent {
-                group_id_hex: g2_hex.clone(),
-                message_id_hex: "22".repeat(32),
-                source_message_id_hex: Some("22".repeat(32)),
-                source_epoch: Some(3),
-                direction: "received".to_owned(),
-                sender: "peer".to_owned(),
-                plaintext: "new in g2".to_owned(),
-                kind: cgka_traits::app_event::MARMOT_APP_EVENT_KIND_CHAT,
-                tags: Vec::new(),
-                recorded_at: 200,
-                received_at: 200,
-                origin_commit_id: None,
-                moderation_grant: false,
+        let app = store.app_storage();
+        let record = |group: &str, id: &str, epoch, text: &str, at| {
+            app.record_app_event(&crate::StoredAppEvent {
+                source_message_id_hex: Some(id.to_owned()),
+                source_epoch: Some(epoch),
+                ..received_chat(group, id, "peer", text, at)
             })
             .unwrap();
-        store
-            .app_storage()
-            .refresh_chat_list_row("local", &g2_hex, &|_, _| false)
-            .unwrap();
-        let row_g2 = store.app_storage().chat_list_row(&g2_hex).unwrap().unwrap();
+            app.refresh_chat_list_row("local", group, &|_, _| false)
+                .unwrap();
+        };
+        record(&g2_hex, &"22".repeat(32), 3, "new in g2", 200);
+        let row_g2 = app.chat_list_row(&g2_hex).unwrap().unwrap();
         assert_eq!(row_g2.unread_count, 1);
 
         // 2. Appending G2 -> G3 carries G2's pruned marker at hop 1 (`class = 5`),
@@ -2405,15 +2217,7 @@ mod tests {
             )
             .unwrap();
         }
-        store
-            .record_group_reinit_lineage(&GroupReInitLineageEdge {
-                predecessor_group_id: g2.clone(),
-                successor_group_id: g3.clone(),
-                old_group_epoch: EpochId(2),
-                new_ciphersuite: 0x0021,
-                authenticated_at: Timestamp(700),
-            })
-            .unwrap();
+        record_edge(&store, g2, g3, 2, 0x0021, 700);
         assert_eq!(
             store
                 .stitch_all_pending_reinit_continuity(700)
@@ -2421,30 +2225,9 @@ mod tests {
                 .len(),
             1
         );
-        assert_eq!(read_class(&g3_hex), 5);
-        store
-            .app_storage()
-            .record_app_event(&crate::StoredAppEvent {
-                group_id_hex: g3_hex.clone(),
-                message_id_hex: "33".repeat(32),
-                source_message_id_hex: Some("33".repeat(32)),
-                source_epoch: Some(1),
-                direction: "received".to_owned(),
-                sender: "peer".to_owned(),
-                plaintext: "new in g3".to_owned(),
-                kind: cgka_traits::app_event::MARMOT_APP_EVENT_KIND_CHAT,
-                tags: Vec::new(),
-                recorded_at: 250,
-                received_at: 250,
-                origin_commit_id: None,
-                moderation_grant: false,
-            })
-            .unwrap();
-        store
-            .app_storage()
-            .refresh_chat_list_row("local", &g3_hex, &|_, _| false)
-            .unwrap();
-        let row_g3 = store.app_storage().chat_list_row(&g3_hex).unwrap().unwrap();
+        assert_eq!(read_class(&store, &g3_hex), 5);
+        record(&g3_hex, &"33".repeat(32), 1, "new in g3", 250);
+        let row_g3 = app.chat_list_row(&g3_hex).unwrap().unwrap();
         assert_eq!(row_g3.unread_count, 2);
 
         // 3. Prepending G0 -> G1 shifts the pruned marker (`5 -> 9`), and repeating
@@ -2452,43 +2235,24 @@ mod tests {
         store
             .ensure_hidden_reinit_predecessor_for_import(&g0_hex, &g1_hex, 1, 0x0020, 800)
             .unwrap();
-        assert_eq!(read_class(&g3_hex), 9);
+        assert_eq!(read_class(&store, &g3_hex), 9);
         store
             .ensure_hidden_reinit_predecessor_for_import(&g0_hex, &g1_hex, 1, 0x0020, 801)
             .unwrap();
-        assert_eq!(read_class(&g3_hex), 9);
+        assert_eq!(read_class(&store, &g3_hex), 9);
     }
 
     #[test]
     fn stitch_and_recovery_reproject_preexisting_cross_hop_modifiers_immediately() {
-        use cgka_traits::app_event::{
-            MARMOT_APP_EVENT_KIND_CHAT, MARMOT_APP_EVENT_KIND_EDIT, MARMOT_APP_EVENT_KIND_REACTION,
-        };
+        use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_EDIT, MARMOT_APP_EVENT_KIND_REACTION};
 
         let store = SqliteAccountStorage::in_memory().unwrap();
         let app = store.app_storage();
 
-        let make_event = |group_hex: &str,
-                          msg_hex: &str,
-                          kind: u64,
-                          sender: &str,
-                          plaintext: &str,
-                          tags: Vec<Vec<String>>,
-                          recorded_at: u64,
-                          moderation_grant: bool| crate::StoredAppEvent {
-            group_id_hex: group_hex.to_owned(),
-            message_id_hex: msg_hex.to_owned(),
-            source_message_id_hex: Some(format!("src-{msg_hex}")),
+        let chat = |group: &str, id: &str, sender: &str, text: &str, at| crate::StoredAppEvent {
+            source_message_id_hex: Some(format!("src-{id}")),
             source_epoch: Some(1),
-            direction: "received".to_owned(),
-            sender: sender.to_owned(),
-            plaintext: plaintext.to_owned(),
-            kind,
-            tags,
-            recorded_at,
-            received_at: recorded_at,
-            origin_commit_id: None,
-            moderation_grant,
+            ..received_chat(group, id, sender, text, at)
         };
 
         // Part A: Ordinary continuity stitch reprojects pre-existing G2 modifiers over G1 targets.
@@ -2510,74 +2274,39 @@ mod tests {
             ))
             .unwrap();
         }
-        app.record_app_event(&make_event(
-            &g1_hex,
-            &m_edit,
-            MARMOT_APP_EVENT_KIND_CHAT,
-            &author,
-            "before edit",
-            Vec::new(),
-            10,
-            false,
-        ))
-        .unwrap();
-        app.record_app_event(&make_event(
-            &g1_hex,
-            &m_react,
-            MARMOT_APP_EVENT_KIND_CHAT,
-            &author,
-            "react target",
-            Vec::new(),
-            11,
-            false,
-        ))
-        .unwrap();
-        app.record_app_event(&make_event(
-            &g1_hex,
-            &m_del,
-            MARMOT_APP_EVENT_KIND_CHAT,
-            &author,
-            "delete target",
-            Vec::new(),
-            12,
-            false,
-        ))
-        .unwrap();
+        app.record_app_event(&chat(&g1_hex, &m_edit, &author, "before edit", 10))
+            .unwrap();
+        app.record_app_event(&chat(&g1_hex, &m_react, &author, "react target", 11))
+            .unwrap();
+        app.record_app_event(&chat(&g1_hex, &m_del, &author, "delete target", 12))
+            .unwrap();
 
         // Store cross-hop edit, reaction, and moderator removal on G2 BEFORE continuity exists.
-        app.record_app_event(&make_event(
-            &g2_hex,
-            &"e1".repeat(32),
-            MARMOT_APP_EVENT_KIND_EDIT,
-            &author,
-            "after edit",
-            vec![vec!["e".into(), m_edit.clone()]],
-            20,
-            false,
-        ))
+        app.record_app_event(&crate::StoredAppEvent {
+            kind: MARMOT_APP_EVENT_KIND_EDIT,
+            tags: vec![vec!["e".into(), m_edit.clone()]],
+            ..chat(&g2_hex, &"e1".repeat(32), &author, "after edit", 20)
+        })
         .unwrap();
-        app.record_app_event(&make_event(
-            &g2_hex,
-            &"r1".repeat(32),
-            MARMOT_APP_EVENT_KIND_REACTION,
-            &reactor,
-            "🔥",
-            vec![vec!["e".into(), m_react.clone()]],
-            21,
-            false,
-        ))
+        app.record_app_event(&crate::StoredAppEvent {
+            kind: MARMOT_APP_EVENT_KIND_REACTION,
+            tags: vec![vec!["e".into(), m_react.clone()]],
+            ..chat(&g2_hex, &"r1".repeat(32), &reactor, "🔥", 21)
+        })
         .unwrap();
         app.record_app_event_with_source(
-            &make_event(
-                &g2_hex,
-                &"d1".repeat(32),
-                4891,
-                &moderator,
-                r#"{"v":1,"action":"remove"}"#,
-                vec![vec!["e".into(), m_del.clone()]],
-                22,
-                true,
-            ),
+            &crate::StoredAppEvent {
+                kind: 4891,
+                tags: vec![vec!["e".into(), m_del.clone()]],
+                moderation_grant: true,
+                ..chat(
+                    &g2_hex,
+                    &"d1".repeat(32),
+                    &moderator,
+                    r#"{"v":1,"action":"remove"}"#,
+                    22,
+                )
+            },
             None,
             Some(cgka_traits::app_event::AppMessageAuthority {
                 source_context: [42; 32],
@@ -2608,15 +2337,7 @@ mod tests {
                 .deleted
         );
 
-        store
-            .record_group_reinit_lineage(&GroupReInitLineageEdge {
-                predecessor_group_id: g1,
-                successor_group_id: g2,
-                old_group_epoch: EpochId(2),
-                new_ciphersuite: 0x0021,
-                authenticated_at: Timestamp(300),
-            })
-            .unwrap();
+        record_edge(&store, g1, g2, 2, 0x0021, 300);
         assert_eq!(
             store
                 .stitch_all_pending_reinit_continuity(300)
@@ -2651,38 +2372,25 @@ mod tests {
             ))
             .unwrap();
         }
-        app.record_app_event(&make_event(
-            &g3_hex,
-            &m3,
-            MARMOT_APP_EVENT_KIND_CHAT,
-            &author,
-            "recovery before edit",
-            Vec::new(),
-            10,
-            false,
-        ))
+        app.record_app_event(&chat(&g3_hex, &m3, &author, "recovery before edit", 10))
+            .unwrap();
+        app.record_app_event(&crate::StoredAppEvent {
+            kind: MARMOT_APP_EVENT_KIND_EDIT,
+            tags: vec![vec!["e".into(), m3.clone()]],
+            ..chat(
+                &g4_hex,
+                &"e3".repeat(32),
+                &author,
+                "recovery after edit",
+                20,
+            )
+        })
         .unwrap();
-        app.record_app_event(&make_event(
-            &g4_hex,
-            &"e3".repeat(32),
-            MARMOT_APP_EVENT_KIND_EDIT,
-            &author,
-            "recovery after edit",
-            vec![vec!["e".into(), m3.clone()]],
-            20,
-            false,
-        ))
-        .unwrap();
-        app.record_app_event(&make_event(
-            &g4_hex,
-            &"r3".repeat(32),
-            MARMOT_APP_EVENT_KIND_REACTION,
-            &reactor,
-            "✅",
-            vec![vec!["e".into(), m3.clone()]],
-            21,
-            false,
-        ))
+        app.record_app_event(&crate::StoredAppEvent {
+            kind: MARMOT_APP_EVENT_KIND_REACTION,
+            tags: vec![vec!["e".into(), m3.clone()]],
+            ..chat(&g4_hex, &"r3".repeat(32), &reactor, "✅", 21)
+        })
         .unwrap();
         assert!(
             app.chat_list_row(&g4_hex)
