@@ -67,7 +67,8 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{AccountError, AccountResult};
 use crate::key_package::{
-    KeyPackagePublication, KeyPackagePublisher, KeyPackageSlotWithdrawal, NoopKeyPackagePublisher,
+    KeyPackagePublication, KeyPackagePublishError, KeyPackagePublishReceipt, KeyPackagePublisher,
+    KeyPackageSlotWithdrawal, NoopKeyPackagePublisher,
 };
 use crate::routing::{
     StaticTransportRouting, TransportRoutingPolicy, publish_target_group_id, publish_target_kind,
@@ -331,6 +332,19 @@ fn effective_contention_jitter_ms(
     sampled_jitter_ms.min(configured_max_ms)
 }
 
+fn obligation_open(obligation: &MaintenanceObligation) -> bool {
+    !matches!(
+        obligation.phase,
+        MaintenancePhase::Complete | MaintenancePhase::Failed
+    )
+}
+
+fn has_open_obligation(obligations: &[MaintenanceObligation], group_id: &GroupId) -> bool {
+    obligations
+        .iter()
+        .any(|o| &o.group_id == group_id && obligation_open(o))
+}
+
 fn obligation_owns_in_flight_self_update(
     evolutions: &[DurableGroupEvolution],
     obligation_id: &cgka_traits::MessageId,
@@ -365,6 +379,28 @@ struct PublishStatus {
 }
 
 impl PublishStatus {
+    fn from_legacy_fanout(
+        fanout: &DurableTransportFanout,
+        accepted: usize,
+        required_acks: usize,
+    ) -> Self {
+        let met_required_acks = accepted >= required_acks.max(1);
+        Self {
+            met_required_acks,
+            accepted_by_any_endpoint: accepted > 0,
+            possible_ambiguous_exposure: fanout.possible_exposure,
+            retry_deferred: !met_required_acks
+                && fanout.targets.iter().any(|target| {
+                    matches!(
+                        target.state,
+                        TransportFanoutAttemptState::Unattempted
+                            | TransportFanoutAttemptState::AttemptedFailed
+                    )
+                }),
+            ..Self::default()
+        }
+    }
+
     /// Whether the publish staged no fanout: nothing accepted, nothing
     /// refused for good, and nothing left to retry. A staged fanout always
     /// ends in one of those.
@@ -1393,20 +1429,14 @@ where
                 .iter()
                 .cloned(),
         );
-        candidate_welcomes.extend(
-            self.v5_withdrawn_welcomes
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .iter()
-                .cloned(),
-        );
-        candidate_welcomes.extend(
-            self.v5_expired_welcomes
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .iter()
-                .cloned(),
-        );
+        for ids in [&self.v5_withdrawn_welcomes, &self.v5_expired_welcomes] {
+            candidate_welcomes.extend(
+                ids.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .iter()
+                    .cloned(),
+            );
+        }
         let mut welcome_ids: HashSet<cgka_traits::MessageId> = HashSet::new();
         for id in candidate_welcomes {
             match self.session.storage.get_message(&id) {
@@ -1444,14 +1474,11 @@ where
         self.watched_welcomes.retain(|id| !welcome_ids.contains(id));
         self.v5_prepared_welcomes
             .retain(|id| !welcome_ids.contains(id));
-        self.v5_withdrawn_welcomes
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .retain(|id| !welcome_ids.contains(id));
-        self.v5_expired_welcomes
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .retain(|id| !welcome_ids.contains(id));
+        for ids in [&self.v5_withdrawn_welcomes, &self.v5_expired_welcomes] {
+            ids.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .retain(|id| !welcome_ids.contains(id));
+        }
         self.expiries_to_record
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2330,23 +2357,11 @@ where
         peeled: cgka_traits::ingest::PeeledMessage,
         ratchet_tree: Option<&[u8]>,
     ) -> AccountResult<AccountIngestEffects> {
-        let IngestEffects {
-            outcome,
-            left_object_unpersisted,
-            effects,
-            valid_proposal_groups: _,
-            deferred_ratchet_tree_welcome,
-        } = self
+        let ingested = self
             .session
             .ingest_unsealed_welcome_with_ratchet_tree(msg, peeled, ratchet_tree)
             .await?;
-        let effects = self.publish_session_effects(effects).await?;
-        Ok(AccountIngestEffects {
-            outcome,
-            left_object_unpersisted,
-            effects,
-            deferred_ratchet_tree_welcome,
-        })
+        self.publish_welcome_ingest(ingested).await
     }
 
     pub async fn settle_rejected_welcome_delivery(
@@ -2355,22 +2370,22 @@ where
         peeled: Option<&cgka_traits::ingest::PeeledMessage>,
         error: EngineError,
     ) -> AccountResult<AccountIngestEffects> {
-        let IngestEffects {
-            outcome,
-            left_object_unpersisted,
-            effects,
-            valid_proposal_groups: _,
-            deferred_ratchet_tree_welcome,
-        } = self
+        let ingested = self
             .session
             .settle_rejected_welcome_delivery(msg, peeled, error)
             .await?;
-        let effects = self.publish_session_effects(effects).await?;
+        self.publish_welcome_ingest(ingested).await
+    }
+
+    async fn publish_welcome_ingest(
+        &mut self,
+        ingested: IngestEffects,
+    ) -> AccountResult<AccountIngestEffects> {
         Ok(AccountIngestEffects {
-            outcome,
-            left_object_unpersisted,
-            effects,
-            deferred_ratchet_tree_welcome,
+            outcome: ingested.outcome,
+            left_object_unpersisted: ingested.left_object_unpersisted,
+            effects: self.publish_session_effects(ingested.effects).await?,
+            deferred_ratchet_tree_welcome: ingested.deferred_ratchet_tree_welcome,
         })
     }
 
@@ -2457,7 +2472,7 @@ where
             .ok()
             .filter(|bytes| bytes.len() == 32 && primary_slot_hex == hex::encode(bytes.as_slice()));
         let Some(slot_id) = bytes.and_then(|bytes| DeviceSlotId::try_from(bytes).ok()) else {
-            return Err(crate::key_package::KeyPackagePublishError::unexposed(
+            return Err(KeyPackagePublishError::unexposed(
                 "primary key package slot is unavailable or not canonical hex",
             )
             .into());
@@ -2598,7 +2613,7 @@ where
             return Err(AccountError::KeyPackageRotationInProgress);
         }
         if lifecycle.stable_slot_id.is_empty() {
-            return Err(crate::key_package::KeyPackagePublishError::unexposed(
+            return Err(KeyPackagePublishError::unexposed(
                 "key package lifecycle is migration-blocked because the stable replaceable-event slot is unavailable",
             )
             .into());
@@ -2624,92 +2639,68 @@ where
             "republishing current key package"
         );
 
-        let current_endpoints = self.routing.key_package_endpoints();
-        merge_republish_publication_targets(&mut lifecycle.publication_targets, &current_endpoints);
-        let endpoints = current_endpoints.to_vec();
+        let endpoints = self.routing.key_package_endpoints();
+        merge_republish_publication_targets(&mut lifecycle.publication_targets, &endpoints);
         if endpoints.is_empty() {
             self.session
                 .put_key_package_lifecycle_for(ciphersuite, &lifecycle)?;
-            return Err(crate::key_package::KeyPackagePublishError::unexposed(
+            return Err(KeyPackagePublishError::unexposed(
                 "no KeyPackage publication endpoints are configured",
             )
             .into());
         }
 
-        let Some(artifact) = lifecycle.authored_signed_event.clone() else {
-            tracing::debug!(
-                target: TRACE_TARGET,
-                method = "republish_key_package",
-                ciphersuite,
-                fallback_reason = "missing_authored_signed_event",
-                "no republishable current key package artifact; falling back to fresh publication"
-            );
-            return self.publish_fresh_key_package_for(ciphersuite).await;
-        };
-        let Some(key_package) = lifecycle.current_key_package.clone() else {
-            tracing::debug!(
-                target: TRACE_TARGET,
-                method = "republish_key_package",
-                ciphersuite,
-                fallback_reason = "missing_current_key_package",
-                "no republishable current key package artifact; falling back to fresh publication"
-            );
-            return self.publish_fresh_key_package_for(ciphersuite).await;
-        };
+        let artifact = lifecycle
+            .authored_signed_event
+            .as_ref()
+            .expect("checked by republish blocker");
+        let key_package = lifecycle
+            .current_key_package
+            .as_ref()
+            .expect("checked by republish blocker");
         self.ensure_key_package_slot_ready_for_publish(
             ciphersuite,
             lifecycle
                 .current_key_package_ref
                 .as_deref()
-                .unwrap_or_default(),
+                .expect("checked by republish blocker"),
         )?;
 
         lifecycle.phase = cgka_traits::MaintenancePhase::Fanout;
         self.session
             .put_key_package_lifecycle_for(ciphersuite, &lifecycle)?;
         let publication = KeyPackagePublication {
-            account_id: self.session.self_id().clone(),
+            account_id: self.session.self_id(),
             key_package: key_package.clone(),
             slot_id: lifecycle.stable_slot_id.clone(),
             created_at: artifact.created_at,
-            endpoints: endpoints.clone(),
+            endpoints,
         };
         match self
             .key_packages
-            .publish_prepared_key_package(&publication, &artifact)
+            .publish_prepared_key_package(&publication, artifact)
             .await
         {
             Ok(receipt) => {
                 note_key_package_attempt(
                     &mut lifecycle.publication_targets,
                     &publication.endpoints,
-                    &receipt.accepted,
-                    &receipt.failed,
+                    Some(&receipt),
                     self.wall_clock.now(),
                 );
                 if receipt.accepted.is_empty() {
                     lifecycle.phase = cgka_traits::MaintenancePhase::Retry;
                     self.session
                         .put_key_package_lifecycle_for(ciphersuite, &lifecycle)?;
-                    return Err(crate::key_package::KeyPackagePublishError::exposed(
+                    return Err(KeyPackagePublishError::exposed(
                         "no KeyPackage relay acknowledged the republication",
                     )
                     .into());
                 }
-                lifecycle.phase = if lifecycle.publication_targets.iter().all(|target| {
-                    matches!(
-                        target.state,
-                        TransportFanoutAttemptState::Accepted
-                            | TransportFanoutAttemptState::PolicyProhibited
-                    )
-                }) {
-                    cgka_traits::MaintenancePhase::Complete
-                } else {
-                    cgka_traits::MaintenancePhase::Fanout
-                };
+                lifecycle.phase = publication_phase(&lifecycle.publication_targets);
                 self.session
                     .put_key_package_lifecycle_for(ciphersuite, &lifecycle)?;
-                Ok(key_package)
+                Ok(publication.key_package)
             }
             Err(error) if error.artifact_unusable && may_replace_unusable_artifact(&lifecycle) => {
                 self.replace_unusable_current_artifact_for(ciphersuite, &mut lifecycle)?;
@@ -2719,8 +2710,7 @@ where
                 note_key_package_attempt(
                     &mut lifecycle.publication_targets,
                     &publication.endpoints,
-                    &[],
-                    &[],
+                    None,
                     self.wall_clock.now(),
                 );
                 lifecycle.phase = if error.externally_exposed {
@@ -2826,26 +2816,10 @@ where
         );
         self.ensure_key_package_slot_not_withdrawn()?;
         let now = self.wall_clock.now();
-        if mode == KeyPackagePreparationMode::PreparedOnly {
-            let usable = self
-                .session
-                .key_package_lifecycle_for(ciphersuite)?
-                .is_some_and(|lifecycle| {
-                    lifecycle
-                        .pending_replacement
-                        .as_ref()
-                        .is_some_and(|pending| {
-                            !self.pending_replacement_obsolete_for(
-                                ciphersuite,
-                                &lifecycle,
-                                pending,
-                                now,
-                            )
-                        })
-                });
-            if !usable {
-                return Ok(None);
-            }
+        if mode == KeyPackagePreparationMode::PreparedOnly
+            && !self.has_prepared_replacement_at(ciphersuite, now)?
+        {
+            return Ok(None);
         }
         // A KeyPackage staged while this device's tag signature key is due
         // would go out untagged once the key is set (mdk#2628 3.1d), so it
@@ -2861,7 +2835,7 @@ where
                         .key_packages
                         .legacy_slot_id(&self.session.self_id())?
                         .ok_or_else(|| {
-                            crate::key_package::KeyPackagePublishError::unexposed(
+                            KeyPackagePublishError::unexposed(
                                 "key package slot is uninitialized; provision a durable slot before publication",
                             )
                         })?;
@@ -2883,7 +2857,7 @@ where
                     if state.stable_slot_id.is_empty() {
                         state.stable_slot_id = expected_slot;
                     } else if state.stable_slot_id != expected_slot {
-                        return Err(crate::key_package::KeyPackagePublishError::unexposed(
+                        return Err(KeyPackagePublishError::unexposed(
                             "secondary key package lifecycle slot does not match derived slot",
                         )
                         .into());
@@ -2895,7 +2869,7 @@ where
             (lifecycle, effective_slot_withdrawn_at(&primary))
         };
         if lifecycle.stable_slot_id.is_empty() {
-            return Err(crate::key_package::KeyPackagePublishError::unexposed(
+            return Err(KeyPackagePublishError::unexposed(
                 "key package lifecycle is migration-blocked because the stable replaceable-event slot is unavailable",
             )
             .into());
@@ -2913,7 +2887,7 @@ where
                 return Ok(None);
             }
             if endpoints.is_empty() {
-                return Err(crate::key_package::KeyPackagePublishError::unexposed(
+                return Err(KeyPackagePublishError::unexposed(
                     "no KeyPackage publication endpoints are configured",
                 )
                 .into());
@@ -2923,16 +2897,8 @@ where
             // that.
             let superseded_through = self.slot_superseded_through_signable_for(ciphersuite, now);
             let created_at = Timestamp(
-                lifecycle
-                    .authored_event_created_at
+                slot_authorship_floor(&lifecycle)
                     .into_iter()
-                    .chain(
-                        lifecycle
-                            .pending_replacement
-                            .as_ref()
-                            .map(|pending| pending.authored_created_at),
-                    )
-                    .chain(effective_slot_withdrawn_at(&lifecycle))
                     .chain(primary_slot_withdrawn_at)
                     .chain(superseded_through)
                     .max()
@@ -2959,16 +2925,7 @@ where
                 &mut lifecycle,
                 created_at,
                 refresh_after,
-                endpoints
-                    .into_iter()
-                    .map(|endpoint| TransportFanoutTarget {
-                        endpoint,
-                        state: TransportFanoutAttemptState::Unattempted,
-                        attempt_count: 0,
-                        last_attempt_at: None,
-                        failure_code: None,
-                    })
-                    .collect(),
+                endpoints.into_iter().map(new_fanout_target).collect(),
             )?;
         } else if let Some(pending) = lifecycle.pending_replacement.as_mut()
             && merge_republish_publication_targets(&mut pending.targets, &endpoints)
@@ -2979,29 +2936,18 @@ where
                 .put_key_package_lifecycle_for(ciphersuite, &lifecycle)?;
         }
 
-        if lifecycle
-            .pending_replacement
-            .as_ref()
-            .is_some_and(|pending| pending.signed_event.is_none())
+        if let Some(pending) = lifecycle.pending_replacement.as_mut()
+            && pending.signed_event.is_none()
         {
-            let pending = lifecycle
-                .pending_replacement
-                .as_ref()
-                .expect("unsigned pending replacement exists");
             let active_endpoints = active_pending_endpoints(&pending.targets)?;
             let publication = KeyPackagePublication {
-                account_id: self.session.self_id().clone(),
+                account_id: self.session.self_id(),
                 key_package: pending.key_package.clone(),
                 slot_id: lifecycle.stable_slot_id.clone(),
                 created_at: pending.authored_created_at,
                 endpoints: active_endpoints,
             };
-            let artifact = self.key_packages.prepare_key_package(publication).await?;
-            lifecycle
-                .pending_replacement
-                .as_mut()
-                .expect("unsigned pending replacement exists")
-                .signed_event = Some(artifact);
+            pending.signed_event = Some(self.key_packages.prepare_key_package(publication).await?);
             // Exact signed bytes are durable before the first network call.
             self.session
                 .put_key_package_lifecycle_for(ciphersuite, &lifecycle)?;
@@ -3010,10 +2956,8 @@ where
         Ok(Some(
             lifecycle
                 .pending_replacement
-                .as_ref()
                 .expect("prepared replacement exists")
-                .key_package
-                .clone(),
+                .key_package,
         ))
     }
 
@@ -3065,9 +3009,9 @@ where
             endpoint_count = self.routing.key_package_endpoints().len(),
             "publishing fresh key package"
         );
-        let endpoints = self.routing.key_package_endpoints().to_vec();
+        let endpoints = self.routing.key_package_endpoints();
         let mut supersede_pending = false;
-        let (mut lifecycle, artifact, publication, receipt) = loop {
+        let mut lifecycle = loop {
             if self
                 .prepare_key_package_replacement_for(
                     ciphersuite,
@@ -3089,12 +3033,12 @@ where
 
             let pending = lifecycle
                 .pending_replacement
-                .as_ref()
+                .as_mut()
                 .expect("pending replacement exists");
             // An asynchronous signer may have returned after the package expired.
             // The next preparation replaces it and runs the announcement gate again.
             if pending.not_after <= self.wall_clock.now() {
-                return Err(crate::key_package::KeyPackagePublishError::unexposed(
+                return Err(KeyPackagePublishError::unexposed(
                     "the prepared KeyPackage expired before publication",
                 )
                 .into());
@@ -3105,24 +3049,19 @@ where
             let artifact = pending
                 .signed_event
                 .as_ref()
-                .expect("prepared replacement has an exact signed event")
-                .clone();
+                .expect("prepared replacement has an exact signed event");
             let attempt_endpoints = active_pending_endpoints(&pending.targets)?;
             let publication = KeyPackagePublication {
-                account_id: self.session.self_id().clone(),
+                account_id: self.session.self_id(),
                 key_package: pending.key_package.clone(),
                 slot_id: lifecycle.stable_slot_id.clone(),
                 created_at: artifact.created_at,
                 endpoints: attempt_endpoints,
             };
-            let error = match self
+            let result = self
                 .key_packages
-                .publish_prepared_key_package(&publication, &artifact)
-                .await
-            {
-                Ok(receipt) => break (lifecycle, artifact, publication, receipt),
-                Err(error) => error,
-            };
+                .publish_prepared_key_package(&publication, artifact)
+                .await;
             // The publisher will never send these signed bytes, for example
             // because an earlier build signed them under rules this one no
             // longer accepts (D8). Supersede the replacement with one signed
@@ -3131,7 +3070,7 @@ where
             // so a publisher that refuses its own artifacts cannot mint a
             // bundle per attempt. Paused maintenance only finishes prepared
             // work, so it leaves the replacement for resume.
-            if error.artifact_unusable
+            if result.as_ref().is_err_and(|error| error.artifact_unusable)
                 && mode == KeyPackagePreparationMode::PrepareIfNeeded
                 && !self.maintenance_paused
                 && may_replace_unusable_artifact(&lifecycle)
@@ -3145,63 +3084,50 @@ where
                 supersede_pending = true;
                 continue;
             }
-            if let Some(pending) = lifecycle.pending_replacement.as_mut() {
+            let failure = match &result {
+                Ok(receipt) if receipt.accepted.is_empty() => Some("ambiguous_exposure"),
+                Ok(_) => None,
+                Err(error) if error.artifact_unusable => Some(KEY_PACKAGE_ARTIFACT_UNUSABLE),
+                Err(error) if error.externally_exposed => Some("ambiguous_exposure"),
+                Err(_) => Some("publish_failed"),
+            };
+            let pending = lifecycle
+                .pending_replacement
+                .as_mut()
+                .expect("pending replacement exists");
+            if let Some(code) = failure {
                 pending.attempt_count = pending.attempt_count.saturating_add(1);
-                pending.last_failure_code = Some(
-                    if error.artifact_unusable {
-                        KEY_PACKAGE_ARTIFACT_UNUSABLE
-                    } else if error.externally_exposed {
-                        "ambiguous_exposure"
-                    } else {
-                        "publish_failed"
-                    }
-                    .into(),
-                );
-                note_key_package_attempt(
-                    &mut pending.targets,
-                    &publication.endpoints,
-                    &[],
-                    &[],
-                    self.wall_clock.now(),
-                );
+                pending.last_failure_code = Some(code.into());
             }
-            lifecycle.phase = cgka_traits::MaintenancePhase::Retry;
+            note_key_package_attempt(
+                &mut pending.targets,
+                &publication.endpoints,
+                result.as_ref().ok(),
+                self.wall_clock.now(),
+            );
+            if failure.is_none() {
+                break lifecycle;
+            }
+            lifecycle.phase = MaintenancePhase::Retry;
             self.session
                 .put_key_package_lifecycle_for(ciphersuite, &lifecycle)?;
-            return Err(error.into());
+            return Err(result
+                .err()
+                .unwrap_or_else(|| {
+                    KeyPackagePublishError::exposed(
+                        "no KeyPackage relay acknowledged the replacement",
+                    )
+                })
+                .into());
         };
-        if receipt.accepted.is_empty() {
-            if let Some(pending) = lifecycle.pending_replacement.as_mut() {
-                pending.attempt_count = pending.attempt_count.saturating_add(1);
-                pending.last_failure_code = Some("ambiguous_exposure".into());
-                note_key_package_attempt(
-                    &mut pending.targets,
-                    &publication.endpoints,
-                    &receipt.accepted,
-                    &receipt.failed,
-                    self.wall_clock.now(),
-                );
-            }
-            lifecycle.phase = cgka_traits::MaintenancePhase::Retry;
-            self.session
-                .put_key_package_lifecycle_for(ciphersuite, &lifecycle)?;
-            return Err(crate::key_package::KeyPackagePublishError::exposed(
-                "no KeyPackage relay acknowledged the replacement",
-            )
-            .into());
-        }
 
-        let mut replacement = lifecycle
+        let replacement = lifecycle
             .pending_replacement
             .take()
             .expect("published replacement exists");
-        note_key_package_attempt(
-            &mut replacement.targets,
-            &publication.endpoints,
-            &receipt.accepted,
-            &receipt.failed,
-            self.wall_clock.now(),
-        );
+        let artifact = replacement
+            .signed_event
+            .expect("published replacement has an exact signed event");
         let previous_was_consumed = lifecycle.current_key_package_ref.is_some()
             && lifecycle.current_key_package_ref == lifecycle.last_consumed_key_package_ref;
         // Inviters may still hold a replaced publication, so its private
@@ -3224,9 +3150,9 @@ where
             }
             true
         });
-        if let Some(key_package) = lifecycle.current_key_package.clone() {
+        if let Some(key_package) = lifecycle.current_key_package.take() {
             match (
-                lifecycle.current_key_package_ref.clone(),
+                lifecycle.current_key_package_ref.take(),
                 lifecycle.current_not_after,
             ) {
                 (_, Some(not_after)) if not_after <= confirmed_at => retired.push(key_package),
@@ -3238,7 +3164,7 @@ where
                         not_after,
                         replaced_at: confirmed_at,
                         consumed: previous_was_consumed,
-                        authored_event_id: lifecycle.authored_event_id.clone(),
+                        authored_event_id: lifecycle.authored_event_id.take(),
                         awaiting_confirmed_replacement: false,
                     }),
                 // Without a lifetime there is no deletion bound to retain it
@@ -3261,25 +3187,14 @@ where
         lifecycle.authored_signed_event = Some(artifact);
         lifecycle.publication_targets = replacement.targets;
         lifecycle.refresh_at = Some(replacement.refresh_at);
-        lifecycle.phase = if lifecycle.publication_targets.iter().all(|target| {
-            matches!(
-                target.state,
-                TransportFanoutAttemptState::Accepted
-                    | TransportFanoutAttemptState::PolicyProhibited
-            )
-        }) {
-            cgka_traits::MaintenancePhase::Complete
-        } else {
-            cgka_traits::MaintenancePhase::Fanout
-        };
+        lifecycle.phase = publication_phase(&lifecycle.publication_targets);
         lifecycle.upgrade_rotation_recorded = true;
         lifecycle.generation_revision = replacement.generation_revision;
         // A Welcome can consume the replacement before its acknowledgement,
         // which makes the new current package due for replacement in turn.
-        lifecycle.last_consumed_key_package_ref = lifecycle
-            .current_key_package_ref
-            .clone()
-            .filter(|_| replacement.consumed_at.is_some());
+        lifecycle.last_consumed_key_package_ref = replacement
+            .consumed_at
+            .and_then(|_| lifecycle.current_key_package_ref.clone());
         lifecycle.last_consumed_at = replacement.consumed_at;
         self.session
             .promote_key_package_lifecycle_for(ciphersuite, &retired, &lifecycle)?;
@@ -3322,7 +3237,10 @@ where
         &self,
         ciphersuite: u16,
     ) -> AccountResult<bool> {
-        let now = self.wall_clock.now();
+        self.has_prepared_replacement_at(ciphersuite, self.wall_clock.now())
+    }
+
+    fn has_prepared_replacement_at(&self, ciphersuite: u16, now: Timestamp) -> AccountResult<bool> {
         Ok(self
             .session
             .key_package_lifecycle_for(ciphersuite)?
@@ -3465,9 +3383,7 @@ where
     /// announced or published, regardless of whether writable routes are
     /// currently configured.
     pub(super) fn key_package_preparation_due_for(&self, ciphersuite: u16) -> AccountResult<bool> {
-        if ciphersuite != DEFAULT_CIPHERSUITE_ID
-            && !self.primary_advertises_ciphersuite(ciphersuite)?
-        {
+        if !self.primary_advertises_ciphersuite(ciphersuite)? {
             return Ok(false);
         }
         let now = self.wall_clock.now();
@@ -3488,9 +3404,7 @@ where
         if self.key_package_slot_withdrawn {
             return Ok(false);
         }
-        if ciphersuite != DEFAULT_CIPHERSUITE_ID
-            && !self.primary_advertises_ciphersuite(ciphersuite)?
-        {
+        if !self.primary_advertises_ciphersuite(ciphersuite)? {
             return Ok(false);
         }
         let current_endpoints = self.routing.key_package_endpoints();
@@ -3659,9 +3573,7 @@ where
         if self.key_package_slot_withdrawn {
             return Ok(false);
         }
-        if ciphersuite != DEFAULT_CIPHERSUITE_ID
-            && !self.primary_advertises_ciphersuite(ciphersuite)?
-        {
+        if !self.primary_advertises_ciphersuite(ciphersuite)? {
             return Ok(false);
         }
         let now = self.wall_clock.now();
@@ -3709,7 +3621,7 @@ where
         &self,
         state: &KeyPackageLifecycleState,
     ) -> Vec<TransportEndpoint> {
-        let mut endpoints = self.routing.key_package_endpoints().to_vec();
+        let mut endpoints = self.routing.key_package_endpoints();
         for target in state.publication_targets.iter().chain(
             state
                 .pending_replacement
@@ -3778,24 +3690,14 @@ where
             if endpoints.is_empty() {
                 continue;
             }
-            let created_at = previous
-                .authored_event_created_at
-                .into_iter()
-                .chain(
-                    previous
-                        .pending_replacement
-                        .as_ref()
-                        .map(|pending| pending.authored_created_at),
-                )
-                .chain(effective_slot_withdrawn_at(&previous))
-                .fold(now, Timestamp::max);
-            let mut pending = previous.clone();
+            let created_at = slot_authorship_floor(&previous).map_or(now, |at| now.max(at));
+            let mut pending = previous;
             pending.slot_withdrawal_pending_at = Some(created_at);
             self.session
                 .put_key_package_lifecycle_for(ciphersuite, &pending)?;
             let withdrawal = KeyPackageSlotWithdrawal {
-                account_id: self.session.self_id().clone(),
-                slot_id: previous.stable_slot_id.clone(),
+                account_id: self.session.self_id(),
+                slot_id: pending.stable_slot_id.clone(),
                 created_at,
                 endpoints,
             };
@@ -3806,11 +3708,10 @@ where
                 .await
             {
                 Ok(receipt) if !receipt.accepted.is_empty() => {
-                    let mut confirmed = pending;
-                    confirmed.slot_withdrawn_at = Some(created_at);
-                    confirmed.slot_withdrawal_pending_at = None;
+                    pending.slot_withdrawn_at = Some(created_at);
+                    pending.slot_withdrawal_pending_at = None;
                     self.session
-                        .put_key_package_lifecycle_for(ciphersuite, &confirmed)?;
+                        .put_key_package_lifecycle_for(ciphersuite, &pending)?;
                     self.disabled_secondary_withdrawal_retry
                         .remove(&ciphersuite);
                     tracing::info!(
@@ -3870,26 +3771,16 @@ where
             {
                 continue;
             }
-            let pending = previous.pending_replacement.as_ref();
-            let created_at = previous
-                .authored_event_created_at
-                .into_iter()
-                .chain(pending.map(|pending| pending.authored_created_at))
-                .chain(effective_slot_withdrawn_at(&previous))
-                .fold(now, Timestamp::max);
+            let created_at = slot_authorship_floor(&previous).map_or(now, |at| now.max(at));
             let endpoints = self.collect_slot_withdrawal_endpoints(&previous);
             if endpoints.is_empty() {
-                return Err(crate::key_package::KeyPackagePublishError::unexposed(
+                return Err(KeyPackagePublishError::unexposed(
                     "no KeyPackage publication endpoints are configured",
                 )
                 .into());
             }
             work.push((ciphersuite, previous, created_at, endpoints));
         }
-        if work.is_empty() {
-            return Ok(0);
-        }
-
         let mut total_accepted = 0usize;
         let mut first_error = None;
         for (ciphersuite, previous, created_at, endpoints) in work {
@@ -3899,7 +3790,7 @@ where
             self.session
                 .put_key_package_lifecycle_for(ciphersuite, &withdrawn)?;
             let withdrawal = KeyPackageSlotWithdrawal {
-                account_id: self.session.self_id().clone(),
+                account_id: self.session.self_id(),
                 slot_id: previous.stable_slot_id.clone(),
                 created_at,
                 endpoints,
@@ -3922,7 +3813,7 @@ where
                     total_accepted += receipt.accepted.len();
                     continue;
                 }
-                Ok(_) => crate::key_package::KeyPackagePublishError::unexposed(
+                Ok(_) => KeyPackagePublishError::unexposed(
                     "no KeyPackage relay accepted the slot withdrawal",
                 ),
                 Err(error) => error,
@@ -3948,7 +3839,7 @@ where
 
     fn ensure_key_package_slot_not_withdrawn(&self) -> AccountResult<()> {
         if self.key_package_slot_withdrawn {
-            return Err(crate::key_package::KeyPackagePublishError::unexposed(
+            return Err(KeyPackagePublishError::unexposed(
                 "this device's KeyPackage slot was withdrawn for sign-out",
             )
             .into());
@@ -3966,7 +3857,7 @@ where
         {
             return Ok(());
         }
-        let Some(artifact) = lifecycle.authored_signed_event.clone() else {
+        let Some(artifact) = lifecycle.authored_signed_event.as_ref() else {
             return Ok(());
         };
         let now = self.wall_clock.now();
@@ -3990,7 +3881,7 @@ where
             .filter(|target| {
                 current_endpoints.contains(&target.endpoint)
                     && !(replacement_due && is_stale_key_package_replay(target))
-                    && key_package_target_retry_due(target, now)
+                    && transport_fanout_target_retry_due(target, now)
             })
             .map(|target| target.endpoint.clone())
             .collect::<Vec<_>>();
@@ -4013,25 +3904,26 @@ where
         self.session
             .put_key_package_lifecycle_for(ciphersuite, &lifecycle)?;
         let publication = KeyPackagePublication {
-            account_id: self.session.self_id().clone(),
+            account_id: self.session.self_id(),
             key_package,
             slot_id: lifecycle.stable_slot_id.clone(),
             created_at: artifact.created_at,
             endpoints,
         };
-        match self
+        let result = self
             .key_packages
-            .publish_prepared_key_package(&publication, &artifact)
-            .await
-        {
-            Ok(receipt) => {
-                note_key_package_attempt(
-                    &mut lifecycle.publication_targets,
-                    &publication.endpoints,
-                    &receipt.accepted,
-                    &receipt.failed,
-                    self.wall_clock.now(),
-                );
+            .publish_prepared_key_package(&publication, artifact)
+            .await;
+        // Back off as for any failure in case the replacement cannot
+        // be staged, so this does not repeat every tick.
+        note_key_package_attempt(
+            &mut lifecycle.publication_targets,
+            &publication.endpoints,
+            result.as_ref().ok(),
+            self.wall_clock.now(),
+        );
+        match result {
+            Ok(_) => {
                 lifecycle.phase = if lifecycle.publication_targets.iter().all(|target| {
                     !current_endpoints.contains(&target.endpoint)
                         || target.state == TransportFanoutAttemptState::Accepted
@@ -4051,27 +3943,10 @@ where
                     && !self.maintenance_paused
                     && may_replace_unusable_artifact(&lifecycle) =>
             {
-                // Back off as for any failure in case the replacement cannot
-                // be staged, so this does not repeat every tick.
-                note_key_package_attempt(
-                    &mut lifecycle.publication_targets,
-                    &publication.endpoints,
-                    &[],
-                    &[],
-                    self.wall_clock.now(),
-                );
                 self.replace_unusable_current_artifact_for(ciphersuite, &mut lifecycle)?;
                 Err(error.into())
             }
             Err(error) => {
-                note_key_package_attempt(
-                    &mut lifecycle.publication_targets,
-                    &publication.endpoints,
-                    &[],
-                    &[],
-                    self.wall_clock.now(),
-                );
-                lifecycle.phase = cgka_traits::MaintenancePhase::Fanout;
                 self.session
                     .put_key_package_lifecycle_for(ciphersuite, &lifecycle)?;
                 Err(error.into())
@@ -4175,15 +4050,12 @@ where
                 retired.push((Some(expired.key_package_ref), expired.key_package));
             }
             let marker_migrated = lifecycle.migrate_legacy_consumption_marker();
-            let mut retained = Vec::with_capacity(lifecycle.retained_private_material.len());
-            for material in lifecycle.retained_private_material.drain(..) {
-                if material.delete_at() <= now {
-                    retired.push((Some(material.key_package_ref), material.key_package));
-                } else {
-                    retained.push(material);
-                }
-            }
-            lifecycle.retained_private_material = retained;
+            retired.extend(
+                lifecycle
+                    .retained_private_material
+                    .extract_if(.., |material| material.delete_at() <= now)
+                    .map(|material| (Some(material.key_package_ref), material.key_package)),
+            );
             let deleted = retired.len();
             if deleted > 0 || marker_migrated {
                 self.session.retire_key_package_lifecycle_material(
@@ -4195,10 +4067,7 @@ where
             }
         }
         if total_deleted > 0 {
-            let mut activity = self
-                .maintenance_activity
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut activity = self.activity();
             activity.retired_key_packages = activity
                 .retired_key_packages
                 .saturating_add(total_deleted as u64);
@@ -4298,12 +4167,7 @@ where
             .session
             .maintenance_obligations_for_group(group_id)?
             .into_iter()
-            .find(|obligation| {
-                !matches!(
-                    obligation.phase,
-                    MaintenancePhase::Complete | MaintenancePhase::Failed
-                )
-            })
+            .find(obligation_open)
         {
             // Coalesce onto an open obligation so we never stage competing
             // self-updates for one group, but do not let a manual request
@@ -4339,10 +4203,23 @@ where
         hasher.update(now.0.to_be_bytes());
         hasher.update(self.entropy.next_u64().to_be_bytes());
         let id = cgka_traits::MessageId::new(hasher.finalize().to_vec());
+        self.persist_quiet_obligation(group_id, &id, MaintenanceTrigger::Manual, now)?;
+        self.maintenance_quiet_monotonic
+            .insert(id.clone(), self.monotonic_clock.elapsed());
+        Ok(id)
+    }
+
+    fn persist_quiet_obligation(
+        &self,
+        group_id: &GroupId,
+        id: &cgka_traits::MessageId,
+        trigger: MaintenanceTrigger,
+        now: Timestamp,
+    ) -> AccountResult<MaintenanceObligation> {
         let obligation = MaintenanceObligation {
             id: id.clone(),
             group_id: group_id.clone(),
-            trigger: MaintenanceTrigger::Manual,
+            trigger,
             phase: MaintenancePhase::Quiet,
             created_at: now,
             operational_target_at: None,
@@ -4351,18 +4228,20 @@ where
             grace_until: None,
             quiet_since: Some(now),
             own_leaf_baseline_hash: Some(self.session.own_leaf_hash(group_id)?),
-            sampled_jitter_ms: self
-                .entropy
-                .sample_inclusive(0, self.maintenance_timing.contention_jitter_max_ms()),
+            sampled_jitter_ms: self.entropy.sample_inclusive(
+                0,
+                match trigger {
+                    MaintenanceTrigger::Periodic => 15 * 60 * 1_000,
+                    _ => self.maintenance_timing.contention_jitter_max_ms(),
+                },
+            ),
             not_before: None,
             attempt_count: 0,
             semantic_rearm_count: 0,
             last_failure_code: None,
         };
         self.persist_maintenance_obligation(&obligation)?;
-        self.maintenance_quiet_monotonic
-            .insert(id.clone(), self.monotonic_clock.elapsed());
-        Ok(id)
+        Ok(obligation)
     }
 
     /// Record successful installation of the temporary post-join history
@@ -4744,14 +4623,7 @@ where
             if !state.periodic_enrolled {
                 continue;
             }
-            let has_active = active_obligations.iter().any(|obligation| {
-                obligation.group_id == *group_id
-                    && !matches!(
-                        obligation.phase,
-                        MaintenancePhase::Complete | MaintenancePhase::Failed
-                    )
-            });
-            if has_active {
+            if has_open_obligation(&active_obligations, group_id) {
                 continue;
             }
             if state.next_periodic_rotation_at.is_none() {
@@ -4760,42 +4632,19 @@ where
                     Some(self.fresh_periodic_deadline(group_id, baseline)?);
                 self.session.put_group_maintenance(&state)?;
             }
-            if state
-                .next_periodic_rotation_at
-                .is_some_and(|deadline| deadline <= now)
-            {
+            if let Some(deadline) = state.next_periodic_rotation_at.filter(|at| *at <= now) {
                 let mut hasher = Sha256::new();
                 hasher.update(b"marmot-periodic-self-update-v1");
                 hasher.update((group_id.as_slice().len() as u64).to_be_bytes());
                 hasher.update(group_id.as_slice());
-                hasher.update(
-                    state
-                        .next_periodic_rotation_at
-                        .expect("checked above")
-                        .0
-                        .to_be_bytes(),
-                );
+                hasher.update(deadline.0.to_be_bytes());
                 let id = cgka_traits::MessageId::new(hasher.finalize().to_vec());
-                let obligation = MaintenanceObligation {
-                    id: id.clone(),
-                    group_id: group_id.clone(),
-                    trigger: MaintenanceTrigger::Periodic,
-                    phase: MaintenancePhase::Quiet,
-                    created_at: now,
-                    operational_target_at: None,
-                    overdue: false,
-                    eose_deadline_at: None,
-                    grace_until: None,
-                    quiet_since: Some(now),
-                    own_leaf_baseline_hash: Some(self.session.own_leaf_hash(group_id)?),
-                    sampled_jitter_ms: self.entropy.sample_inclusive(0, 15 * 60 * 1_000),
-                    not_before: None,
-                    attempt_count: 0,
-                    semantic_rearm_count: 0,
-                    last_failure_code: None,
-                };
-                self.persist_maintenance_obligation(&obligation)?;
-                active_obligations.push(obligation);
+                active_obligations.push(self.persist_quiet_obligation(
+                    group_id,
+                    &id,
+                    MaintenanceTrigger::Periodic,
+                    now,
+                )?);
                 self.maintenance_quiet_monotonic
                     .insert(id, self.monotonic_clock.elapsed());
             }
@@ -4828,10 +4677,7 @@ where
             {
                 continue;
             }
-            if matches!(
-                obligation.phase,
-                MaintenancePhase::Complete | MaintenancePhase::Failed
-            ) {
+            if !obligation_open(&obligation) {
                 continue;
             }
             // An obligation outlives the membership it was minted under:
@@ -4875,7 +4721,7 @@ where
                 self.reconcile_confirmed_own_leaf_rotations(&[]);
                 continue;
             }
-            let original_obligation = obligation.clone();
+            let original = obligation.clone();
             if obligation
                 .operational_target_at
                 .is_some_and(|target| target <= now)
@@ -4892,7 +4738,7 @@ where
                     continue;
                 };
                 if !obligation_owns_in_flight_self_update(&evolutions, &obligation.id) {
-                    self.put_maintenance_obligation_if_changed(&original_obligation, &obligation)?;
+                    self.persist_if_changed(&original, &obligation)?;
                     continue;
                 }
             }
@@ -4909,22 +4755,20 @@ where
                                 .saturating_add(self.maintenance_timing.post_eose_grace.as_secs()),
                         ));
                     }
-                    self.put_maintenance_obligation_if_changed(&original_obligation, &obligation)?;
+                    self.persist_if_changed(&original, &obligation)?;
                     continue;
                 }
                 MaintenancePhase::EoseTimeout | MaintenancePhase::Grace => {
-                    if obligation.grace_until.is_none_or(|deadline| deadline > now) {
-                        self.put_maintenance_obligation_if_changed(
-                            &original_obligation,
-                            &obligation,
-                        )?;
-                        continue;
+                    if obligation
+                        .grace_until
+                        .is_some_and(|deadline| deadline <= now)
+                    {
+                        obligation.phase = MaintenancePhase::Quiet;
+                        obligation.quiet_since = Some(now);
+                        self.maintenance_quiet_monotonic
+                            .insert(obligation.id.clone(), self.monotonic_clock.elapsed());
                     }
-                    obligation.phase = MaintenancePhase::Quiet;
-                    obligation.quiet_since = Some(now);
-                    self.maintenance_quiet_monotonic
-                        .insert(obligation.id.clone(), self.monotonic_clock.elapsed());
-                    self.put_maintenance_obligation_if_changed(&original_obligation, &obligation)?;
+                    self.persist_if_changed(&original, &obligation)?;
                     continue;
                 }
                 MaintenancePhase::Quiet => {
@@ -4941,35 +4785,22 @@ where
                                     >= self.maintenance_timing.quiet.as_secs()
                             })
                         });
-                    if !quiet_long_enough {
-                        self.put_maintenance_obligation_if_changed(
-                            &original_obligation,
-                            &obligation,
-                        )?;
-                        continue;
+                    if quiet_long_enough {
+                        // Periodic rotations keep their own wide spread; post-join
+                        // contention jitter scales with large group size while
+                        // respecting smaller configured windows such as immediate
+                        // test timings (mdk#2102).
+                        let jitter_secs =
+                            self.contention_jitter_secs(&obligation, group.members.len());
+                        obligation.phase = MaintenancePhase::Jitter;
+                        obligation.not_before = Some(Timestamp(now.0.saturating_add(jitter_secs)));
                     }
-                    // Periodic rotations keep their own wide spread; post-join
-                    // contention jitter scales with large group size while
-                    // respecting smaller configured windows such as immediate
-                    // test timings (mdk#2102).
-                    let jitter_ms = effective_contention_jitter_ms(
-                        obligation.sampled_jitter_ms,
-                        self.maintenance_timing.contention_jitter_max_ms(),
-                        obligation.trigger,
-                        group.members.len(),
-                    );
-                    let jitter_secs = jitter_ms.saturating_add(999) / 1_000;
-                    obligation.phase = MaintenancePhase::Jitter;
-                    obligation.not_before = Some(Timestamp(now.0.saturating_add(jitter_secs)));
-                    self.put_maintenance_obligation_if_changed(&original_obligation, &obligation)?;
+                    self.persist_if_changed(&original, &obligation)?;
                     continue;
                 }
                 MaintenancePhase::Jitter => {
                     if obligation.not_before.is_none_or(|deadline| deadline > now) {
-                        self.put_maintenance_obligation_if_changed(
-                            &original_obligation,
-                            &obligation,
-                        )?;
+                        self.persist_if_changed(&original, &obligation)?;
                         continue;
                     }
                     if obligation.trigger == MaintenanceTrigger::PostJoin
@@ -4979,20 +4810,12 @@ where
                         && now.0.saturating_sub(deadline.0) > POST_JOIN_STALE_JITTER_GRACE_SECS
                         && self.rearmed_stale_jitter.insert(obligation.id.clone())
                     {
-                        let jitter_ms = effective_contention_jitter_ms(
-                            obligation.sampled_jitter_ms,
-                            self.maintenance_timing.contention_jitter_max_ms(),
-                            obligation.trigger,
-                            group.members.len(),
-                        );
-                        let jitter_secs = jitter_ms.saturating_add(999) / 1_000;
+                        let jitter_secs =
+                            self.contention_jitter_secs(&obligation, group.members.len());
                         if jitter_secs > 0 {
                             obligation.not_before =
                                 Some(Timestamp(now.0.saturating_add(jitter_secs)));
-                            self.put_maintenance_obligation_if_changed(
-                                &original_obligation,
-                                &obligation,
-                            )?;
+                            self.persist_if_changed(&original, &obligation)?;
                             continue;
                         }
                     }
@@ -5031,53 +4854,21 @@ where
                                         && matches!(fanout.mls_state(), FanoutMlsState::Pending(_))
                                 })
                         {
-                            self.maintenance_activity
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .self_update_attempts += 1;
-                            let started = self.monotonic_clock.elapsed();
+                            let started = self.start_self_update_attempt();
                             delivery_rows = None;
                             let resumed = boxed(|| {
                                 self.resume_outbound_fanouts_for_group(Some(&obligation.group_id))
                             })
                             .await
                             .map(|(effects, _blocked_groups)| effects);
-                            let confirmed = resumed.as_ref().is_ok_and(|effects| {
-                                effects
-                                    .pending
-                                    .iter()
-                                    .any(|r| matches!(r, PendingResolution::Confirmed { .. }))
-                            });
-                            self.note_maintenance_duration(
-                                started,
-                                false,
-                                resumed
-                                    .as_ref()
-                                    .map_or(true, |e| !e.failures.is_empty() && !confirmed),
-                            );
-                            let resumed = resumed.inspect_err(|_error| {
-                                self.maintenance_activity
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .failed_attempts += 1;
-                            })?;
-                            if !confirmed && !resumed.failures.is_empty() {
-                                let mut activity = self
-                                    .maintenance_activity
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner());
-                                activity.failed_attempts =
-                                    activity.failed_attempts.saturating_add(1);
-                            }
+                            let (resumed, confirmed) =
+                                self.finish_self_update_attempt(started, resumed, None)?;
                             output.absorb_account_effects(resumed);
                             if confirmed {
                                 self.complete_maintenance_obligation(&mut obligation, now)?;
                             } else {
                                 obligation.phase = MaintenancePhase::PendingPublication;
-                                self.put_maintenance_obligation_if_changed(
-                                    &original_obligation,
-                                    &obligation,
-                                )?;
+                                self.persist_if_changed(&original, &obligation)?;
                             }
                             continue;
                         }
@@ -5095,53 +4886,17 @@ where
                                 queued: Vec::new(),
                                 pending_convergence: Vec::new(),
                             };
-                            self.maintenance_activity
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .self_update_attempts += 1;
-                            let started = self.monotonic_clock.elapsed();
+                            let started = self.start_self_update_attempt();
                             delivery_rows = None;
                             let retried = boxed(|| self.publish_session_effects(retry)).await;
-                            self.note_maintenance_duration(
-                                started,
-                                false,
-                                retried.as_ref().map_or(true, |e| {
-                                    !e.failures.is_empty()
-                                        && !e.pending.iter().any(|r| {
-                                            matches!(r, PendingResolution::Confirmed { .. })
-                                        })
-                                }),
-                            );
-                            let retried = retried.inspect_err(|_error| {
-                                self.maintenance_activity
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .failed_attempts += 1;
-                            })?;
-                            let confirmed = retried.pending.iter().any(|resolution| {
-                                matches!(
-                                    resolution,
-                                    PendingResolution::Confirmed { pending: resolved }
-                                        if *resolved == pending
-                                )
-                            });
-                            if !confirmed && !retried.failures.is_empty() {
-                                let mut activity = self
-                                    .maintenance_activity
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner());
-                                activity.failed_attempts =
-                                    activity.failed_attempts.saturating_add(1);
-                            }
+                            let (retried, confirmed) =
+                                self.finish_self_update_attempt(started, retried, Some(pending))?;
                             output.absorb_account_effects(retried);
                             if !confirmed {
                                 obligation.phase = MaintenancePhase::PendingPublication;
                                 obligation.attempt_count =
                                     obligation.attempt_count.saturating_add(1);
-                                self.put_maintenance_obligation_if_changed(
-                                    &original_obligation,
-                                    &obligation,
-                                )?;
+                                self.persist_if_changed(&original, &obligation)?;
                             }
                             continue;
                         }
@@ -5159,7 +4914,7 @@ where
             }
 
             if self_updates_started >= MAX_SELF_UPDATES_PER_PASS {
-                self.put_maintenance_obligation_if_changed(&original_obligation, &obligation)?;
+                self.persist_if_changed(&original, &obligation)?;
                 continue;
             }
 
@@ -5174,13 +4929,13 @@ where
             {
                 obligation.phase = MaintenancePhase::Retry;
                 obligation.last_failure_code = Some("safety_gate".into());
-                self.put_maintenance_obligation_if_changed(&original_obligation, &obligation)?;
+                self.persist_if_changed(&original, &obligation)?;
                 continue;
             }
             if held.contains(&obligation.group_id) {
                 obligation.phase = MaintenancePhase::Retry;
                 obligation.last_failure_code = Some("epoch_gap_hold".into());
-                self.put_maintenance_obligation_if_changed(&original_obligation, &obligation)?;
+                self.persist_if_changed(&original, &obligation)?;
                 continue;
             }
             // Each owed or refused commit holds on its own `since`: an old
@@ -5199,83 +4954,45 @@ where
             {
                 obligation.phase = MaintenancePhase::Retry;
                 obligation.last_failure_code = Some("commit_delivery_hold".into());
-                self.put_maintenance_obligation_if_changed(&original_obligation, &obligation)?;
+                self.persist_if_changed(&original, &obligation)?;
                 continue;
             }
 
-            let group_id = obligation.group_id.clone();
             self_updates_started += 1;
-            self.maintenance_activity
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .self_update_attempts += 1;
-            let started = self.monotonic_clock.elapsed();
+            let started = self.start_self_update_attempt();
             // Publication can confirm/retire fanouts, evolutions and refusals.
             // Later obligations must see those writes in this same pass.
             delivery_rows = None;
             let sent = boxed(|| {
                 self.send(SendIntent::SelfUpdate {
-                    group_id: group_id.clone(),
+                    group_id: obligation.group_id.clone(),
                 })
             })
             .await;
-            self.note_maintenance_duration(
-                started,
-                false,
-                sent.as_ref().map_or(true, |e| {
-                    !e.failures.is_empty()
-                        && !e
-                            .pending
-                            .iter()
-                            .any(|r| matches!(r, PendingResolution::Confirmed { .. }))
-                }),
-            );
-            match sent {
-                Ok(effects) => {
-                    let confirmed = effects.pending.iter().any(|resolution| {
-                        matches!(resolution, PendingResolution::Confirmed { .. })
-                    });
-                    if !confirmed && !effects.failures.is_empty() {
-                        let mut activity = self
-                            .maintenance_activity
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        activity.failed_attempts = activity.failed_attempts.saturating_add(1);
-                    }
+            match self.finish_self_update_attempt(started, sent, None) {
+                Ok((effects, confirmed)) => {
                     let refused_for_size = effects
                         .failures
                         .iter()
                         .any(|failure| failure.oversized.is_some());
                     output.absorb_account_effects(effects);
-                    if !confirmed && refused_for_size {
+                    if confirmed {
+                        continue;
+                    }
+                    if refused_for_size {
                         // The same tree builds the same oversized commit:
                         // wait for a peer's commit or the backoff (mdk#4282).
                         obligation.phase = MaintenancePhase::Jitter;
                         obligation.not_before = Some(Timestamp(
                             now.0.saturating_add(OVERSIZED_SELF_UPDATE_RETRY_SECS),
                         ));
-                        obligation.attempt_count = obligation.attempt_count.saturating_add(1);
                         obligation.last_failure_code = Some("event_too_large".into());
-                        self.put_maintenance_obligation_if_changed(
-                            &original_obligation,
-                            &obligation,
-                        )?;
-                    } else if !confirmed {
+                    } else {
                         obligation.phase = MaintenancePhase::PendingPublication;
-                        obligation.attempt_count = obligation.attempt_count.saturating_add(1);
-                        self.put_maintenance_obligation_if_changed(
-                            &original_obligation,
-                            &obligation,
-                        )?;
                     }
                 }
                 Err(error) => {
-                    self.maintenance_activity
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .failed_attempts += 1;
                     obligation.phase = MaintenancePhase::Retry;
-                    obligation.attempt_count = obligation.attempt_count.saturating_add(1);
                     obligation.last_failure_code = Some(
                         match error {
                             AccountError::Transport(_) => "maintenance_transport_failed",
@@ -5283,9 +5000,10 @@ where
                         }
                         .into(),
                     );
-                    self.put_maintenance_obligation_if_changed(&original_obligation, &obligation)?;
                 }
             }
+            obligation.attempt_count = obligation.attempt_count.saturating_add(1);
+            self.persist_if_changed(&original, &obligation)?;
         }
         boxed(|| self.activate_due_account_devices(held, &mut output)).await?;
         if !self.maintenance_paused {
@@ -5376,14 +5094,9 @@ where
             return Ok(());
         };
         // Any self-update already in flight refreshes the leaf too.
-        let has_active = active_obligations.iter().any(|obligation| {
-            obligation.group_id == *group_id
-                && !matches!(
-                    obligation.phase,
-                    MaintenancePhase::Complete | MaintenancePhase::Failed
-                )
-        });
-        if (!missing.is_empty() || ciphersuites_stale) && !has_active {
+        if (!missing.is_empty() || ciphersuites_stale)
+            && !has_open_obligation(active_obligations, group_id)
+        {
             let mut hasher = Sha256::new();
             hasher.update(b"marmot-leaf-refresh-self-update-v1");
             hasher.update((group_id.as_slice().len() as u64).to_be_bytes());
@@ -5391,26 +5104,12 @@ where
             hasher.update(now.0.to_be_bytes());
             let id = cgka_traits::MessageId::new(hasher.finalize().to_vec());
             if self.session.maintenance_obligation(&id)?.is_none() {
-                let obligation = MaintenanceObligation {
-                    id: id.clone(),
-                    group_id: group_id.clone(),
-                    trigger: MaintenanceTrigger::Periodic,
-                    phase: MaintenancePhase::Quiet,
-                    created_at: now,
-                    operational_target_at: None,
-                    overdue: false,
-                    eose_deadline_at: None,
-                    grace_until: None,
-                    quiet_since: Some(now),
-                    own_leaf_baseline_hash: Some(self.session.own_leaf_hash(group_id)?),
-                    sampled_jitter_ms: self.entropy.sample_inclusive(0, 15 * 60 * 1_000),
-                    not_before: None,
-                    attempt_count: 0,
-                    semantic_rearm_count: 0,
-                    last_failure_code: None,
-                };
-                self.persist_maintenance_obligation(&obligation)?;
-                active_obligations.push(obligation);
+                active_obligations.push(self.persist_quiet_obligation(
+                    group_id,
+                    &id,
+                    MaintenanceTrigger::Periodic,
+                    now,
+                )?);
                 self.maintenance_quiet_monotonic.insert(id, elapsed);
             }
         }
@@ -5425,6 +5124,60 @@ where
         Ok(())
     }
 
+    fn contention_jitter_secs(&self, obligation: &MaintenanceObligation, members: usize) -> u64 {
+        effective_contention_jitter_ms(
+            obligation.sampled_jitter_ms,
+            self.maintenance_timing.contention_jitter_max_ms(),
+            obligation.trigger,
+            members,
+        )
+        .saturating_add(999)
+            / 1_000
+    }
+
+    fn activity(&self) -> std::sync::MutexGuard<'_, MaintenanceActivity> {
+        self.maintenance_activity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn start_self_update_attempt(&self) -> Duration {
+        self.activity().self_update_attempts += 1;
+        self.monotonic_clock.elapsed()
+    }
+
+    fn finish_self_update_attempt(
+        &self,
+        started: Duration,
+        result: AccountResult<AccountDeviceEffects>,
+        expected: Option<PendingStateRef>,
+    ) -> AccountResult<(AccountDeviceEffects, bool)> {
+        let effects = result.inspect_err(|_| {
+            self.note_maintenance_duration(started, false, true);
+            self.activity().failed_attempts += 1;
+        })?;
+        let any_confirmed = effects
+            .pending
+            .iter()
+            .any(|r| matches!(r, PendingResolution::Confirmed { .. }));
+        self.note_maintenance_duration(
+            started,
+            false,
+            !effects.failures.is_empty() && !any_confirmed,
+        );
+        let confirmed = expected.map_or(any_confirmed, |id| {
+            effects
+                .pending
+                .iter()
+                .any(|r| matches!(r, PendingResolution::Confirmed { pending } if *pending == id))
+        });
+        if !confirmed && !effects.failures.is_empty() {
+            let mut activity = self.activity();
+            activity.failed_attempts = activity.failed_attempts.saturating_add(1);
+        }
+        Ok((effects, confirmed))
+    }
+
     fn note_maintenance_duration(
         &self,
         started: std::time::Duration,
@@ -5432,10 +5185,7 @@ where
         failed: bool,
     ) {
         let duration = self.monotonic_clock.elapsed().saturating_sub(started);
-        let mut activity = self
-            .maintenance_activity
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut activity = self.activity();
         if activity.attempt_durations.len() < 256 {
             activity.attempt_durations.push(MaintenanceAttemptDuration {
                 key_package,
@@ -5446,10 +5196,7 @@ where
     }
 
     fn note_key_package_maintenance_attempt(&self, failed: bool) {
-        let mut activity = self
-            .maintenance_activity
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut activity = self.activity();
         activity.key_package_attempts = activity.key_package_attempts.saturating_add(1);
         if failed {
             activity.key_package_failed_attempts =
@@ -5458,12 +5205,7 @@ where
     }
 
     pub fn take_maintenance_activity(&self) -> MaintenanceActivity {
-        std::mem::take(
-            &mut *self
-                .maintenance_activity
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()),
-        )
+        std::mem::take(&mut *self.activity())
     }
     fn persist_maintenance_obligation(&self, after: &MaintenanceObligation) -> AccountResult<()> {
         let before = self
@@ -5472,10 +5214,7 @@ where
             .map(|v| v.phase);
         self.session.put_maintenance_obligation(after)?;
         if before.as_ref() != Some(&after.phase) {
-            let mut activity = self
-                .maintenance_activity
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut activity = self.activity();
             let count = match after.phase {
                 MaintenancePhase::Complete => &mut activity.completed_transitions,
                 MaintenancePhase::Failed => &mut activity.failed_transitions,
@@ -5490,7 +5229,7 @@ where
         Ok(())
     }
 
-    fn put_maintenance_obligation_if_changed(
+    fn persist_if_changed(
         &self,
         before: &MaintenanceObligation,
         after: &MaintenanceObligation,
@@ -5512,16 +5251,8 @@ where
             .values()
             .filter(|state| state.pending_replacement.is_some())
             .count();
-        let deferred = obligations
-            .iter()
-            .filter(|obligation| {
-                !matches!(
-                    obligation.phase,
-                    MaintenancePhase::Complete | MaintenancePhase::Failed
-                )
-            })
-            .count()
-            + pending_replacements;
+        let deferred =
+            obligations.iter().filter(|o| obligation_open(o)).count() + pending_replacements;
         // Self-update commits publish through frozen fanouts (mdk#2255);
         // legacy records only finish rotations staged before that change.
         let evolution_commits = self
@@ -5734,7 +5465,7 @@ where
     ) -> AccountResult<CreateGroupEffects> {
         let mut recipients = key_package_recipients(&request.members);
         if !siblings.is_empty() {
-            recipients.push(self.session.self_id().clone());
+            recipients.push(self.session.self_id());
         }
         self.warm_size_check_limits(None, &recipients).await;
         let welcome_pow =
@@ -5923,19 +5654,8 @@ where
         let accept_started = Instant::now();
         self.record_commit_refusals_before_disband(&intent)?;
         let effects = self.session.send(intent).await?;
-        let local_accept_duration = accept_started.elapsed();
-        let publish_started = Instant::now();
-        let mut output = self.publish_session_effects(effects).await?;
-        output.local_accept_duration =
-            Some(local_accept_duration + output.local_accept_duration.unwrap_or_default());
-        output.publish_duration = Some(publish_started.elapsed());
-        if let Some(group_id) = disposition_group
-            && self.post_join_rotation_pending(&group_id)?
-        {
-            output.maintenance_disposition =
-                SendMaintenanceDisposition::PostJoinRotationPendingRetryable;
-        }
-        Ok(output)
+        self.publish_accepted(effects, None, accept_started, disposition_group)
+            .await
     }
 
     pub async fn send_with_audit_context(
@@ -5998,21 +5718,8 @@ where
         let effects = self
             .send_session_intent(intent, context.clone(), origin, ratchet_tree_mode)
             .await?;
-        let local_accept_duration = accept_started.elapsed();
-        let publish_started = Instant::now();
-        let mut output = self
-            .publish_session_effects_with_audit_context(effects, Some(context))
-            .await?;
-        output.local_accept_duration =
-            Some(local_accept_duration + output.local_accept_duration.unwrap_or_default());
-        output.publish_duration = Some(publish_started.elapsed());
-        if let Some(group_id) = disposition_group
-            && self.post_join_rotation_pending(&group_id)?
-        {
-            output.maintenance_disposition =
-                SendMaintenanceDisposition::PostJoinRotationPendingRetryable;
-        }
-        Ok(output)
+        self.publish_accepted(effects, Some(context), accept_started, disposition_group)
+            .await
     }
 
     /// Activate `marmot.member.account-identity-proof.v3` (`0x8011`) on an
@@ -6033,15 +5740,8 @@ where
                 Some(context.clone()),
             )
             .await?;
-        let local_accept_duration = accept_started.elapsed();
-        let publish_started = Instant::now();
-        let mut output = self
-            .publish_session_effects_with_audit_context(effects, Some(context))
-            .await?;
-        output.local_accept_duration =
-            Some(local_accept_duration + output.local_accept_duration.unwrap_or_default());
-        output.publish_duration = Some(publish_started.elapsed());
-        Ok(output)
+        self.publish_accepted(effects, Some(context), accept_started, None)
+            .await
     }
 
     /// Accept an outbound commit intent without publishing it.
@@ -6615,15 +6315,28 @@ where
                 context.clone(),
             )
             .await?;
+        self.publish_accepted(effects, Some(context), accept_started, Some(group_id))
+            .await
+    }
+
+    async fn publish_accepted(
+        &mut self,
+        effects: SessionEffects,
+        context: Option<AuditEventContext>,
+        accept_started: Instant,
+        disposition_group: Option<GroupId>,
+    ) -> AccountResult<AccountDeviceEffects> {
         let local_accept_duration = accept_started.elapsed();
         let publish_started = Instant::now();
         let mut output = self
-            .publish_session_effects_with_audit_context(effects, Some(context))
+            .publish_session_effects_with_audit_context(effects, context)
             .await?;
         output.local_accept_duration =
             Some(local_accept_duration + output.local_accept_duration.unwrap_or_default());
         output.publish_duration = Some(publish_started.elapsed());
-        if self.post_join_rotation_pending(&group_id)? {
+        if let Some(group_id) = disposition_group
+            && self.post_join_rotation_pending(&group_id)?
+        {
             output.maintenance_disposition =
                 SendMaintenanceDisposition::PostJoinRotationPendingRetryable;
         }
@@ -6636,11 +6349,7 @@ where
             .maintenance_obligations_for_group(group_id)?
             .into_iter()
             .any(|obligation| {
-                obligation.trigger == MaintenanceTrigger::PostJoin
-                    && !matches!(
-                        obligation.phase,
-                        MaintenancePhase::Complete | MaintenancePhase::Failed
-                    )
+                obligation.trigger == MaintenanceTrigger::PostJoin && obligation_open(&obligation)
             }))
     }
 
@@ -7005,13 +6714,7 @@ where
             let owed_endpoints = fanout
                 .targets
                 .iter()
-                .filter(|target| {
-                    !matches!(
-                        target.state,
-                        TransportFanoutAttemptState::Accepted
-                            | TransportFanoutAttemptState::PolicyProhibited
-                    )
-                })
+                .filter(|target| !fanout_target_settled(target))
                 .map(|target| target.endpoint.clone())
                 .collect::<Vec<_>>();
             if !owed_endpoints.is_empty() {
@@ -7256,7 +6959,6 @@ where
             // only secondary replication is not a barrier: the fanouts behind
             // it are driven in the same pass, so their clocks count too
             // (mdk#2762).
-            let outcome = fanout.outcome();
             if matches!(fanout.mls_state(), FanoutMlsState::Pending(_))
                 || outcome.accepted_targets < fanout.request().required_acks.max(1)
             {
@@ -7799,7 +7501,7 @@ where
                     .await?;
                 }
                 PublishWork::FoundingGroupCreated { welcomes } => {
-                    self.publish_founding_group_created(welcomes, output, queue, context.clone())
+                    self.publish_founding_group_created(welcomes, output, context.clone())
                         .await?;
                 }
                 PublishWork::AutoPublish {
@@ -7807,7 +7509,7 @@ where
                     pending,
                     welcomes,
                 } if welcomes.is_empty() => {
-                    self.publish_pending(vec![msg], pending, output, queue, context.clone())
+                    self.publish_pending(msg, pending, output, queue, context.clone())
                         .await?;
                 }
                 PublishWork::GroupEvolution {
@@ -8171,27 +7873,12 @@ where
         &mut self,
         f: impl FnOnce(&mut Self) -> AccountResult<T>,
     ) -> AccountResult<T> {
-        use cgka_traits::storage::StorageProvider as _;
-        enum TxErr {
-            Account(AccountError),
-            Storage(StorageError),
-        }
-        impl From<StorageError> for TxErr {
-            fn from(error: StorageError) -> Self {
-                Self::Storage(error)
-            }
-        }
-        let tx_storage = self.session.storage.clone();
-        match tx_storage.with_transaction(|_| f(self).map_err(TxErr::Account)) {
-            Ok(value) => Ok(value),
-            Err(TxErr::Account(error)) => Err(error),
-            Err(TxErr::Storage(error)) => Err(SessionError::from(error).into()),
-        }
+        Self::session_transaction(&self.session.storage.clone(), || f(self))
     }
 
-    fn with_session_tx_ref<T>(
-        &self,
-        f: impl FnOnce(&Self) -> AccountResult<T>,
+    fn session_transaction<T>(
+        storage: &storage_sqlite::SqliteAccountStorage,
+        f: impl FnOnce() -> AccountResult<T>,
     ) -> AccountResult<T> {
         use cgka_traits::storage::StorageProvider as _;
         enum TxErr {
@@ -8203,8 +7890,7 @@ where
                 Self::Storage(error)
             }
         }
-        let tx_storage = self.session.storage.clone();
-        match tx_storage.with_transaction(|_| f(self).map_err(TxErr::Account)) {
+        match storage.with_transaction(|_| f().map_err(TxErr::Account)) {
             Ok(value) => Ok(value),
             Err(TxErr::Account(error)) => Err(error),
             Err(TxErr::Storage(error)) => Err(SessionError::from(error).into()),
@@ -8226,13 +7912,8 @@ where
                 .local_leaf_active;
         let obligations = self.session.maintenance_obligations_for_group(group_id)?;
         let state = self.session.group_maintenance(group_id)?;
+        let has_open_obligations = obligations.iter().any(obligation_open);
         if !local_member_present {
-            let has_open_obligations = obligations.iter().any(|obligation| {
-                !matches!(
-                    obligation.phase,
-                    MaintenancePhase::Complete | MaintenancePhase::Failed
-                )
-            });
             let clear_deadline = state
                 .as_ref()
                 .is_some_and(|state| state.next_periodic_rotation_at.is_some());
@@ -8241,13 +7922,7 @@ where
             }
             let failed_ids = self.with_session_tx(|this| {
                 let mut failed_ids = Vec::new();
-                for mut obligation in obligations {
-                    if matches!(
-                        obligation.phase,
-                        MaintenancePhase::Complete | MaintenancePhase::Failed
-                    ) {
-                        continue;
-                    }
+                for mut obligation in obligations.into_iter().filter(obligation_open) {
                     obligation.phase = MaintenancePhase::Failed;
                     obligation.last_failure_code = Some("local_member_removed".into());
                     this.persist_maintenance_obligation(&obligation)?;
@@ -8271,12 +7946,6 @@ where
         let needs_deadline = state.as_ref().is_some_and(|state| {
             state.periodic_enrolled && state.next_periodic_rotation_at.is_none()
         });
-        let has_open_obligations = obligations.iter().any(|obligation| {
-            !matches!(
-                obligation.phase,
-                MaintenancePhase::Complete | MaintenancePhase::Failed
-            )
-        });
         if !needs_deadline && !has_open_obligations {
             return Ok(());
         }
@@ -8291,13 +7960,7 @@ where
                     Some(this.fresh_periodic_deadline(group_id, baseline)?);
                 this.session.put_group_maintenance(&state)?;
             }
-            for mut obligation in obligations {
-                if matches!(
-                    obligation.phase,
-                    MaintenancePhase::Complete | MaintenancePhase::Failed
-                ) {
-                    continue;
-                }
+            for mut obligation in obligations.into_iter().filter(obligation_open) {
                 if obligation
                     .own_leaf_baseline_hash
                     .as_ref()
@@ -8460,13 +8123,10 @@ where
             if evolution.phase == GroupEvolutionPhase::SupersededByConvergence {
                 continue;
             }
-            let Some(commit_id) = evolution.signed_message_id.clone() else {
+            let Some(commit_id) = &evolution.signed_message_id else {
                 continue;
             };
-            if !matches!(
-                self.session.stored_message_state(&commit_id)?,
-                Some(MessageState::ConvergenceDeferred | MessageState::EpochInvalidated)
-            ) {
+            if !self.commit_withdrawn(commit_id)? {
                 continue;
             }
             self.mark_evolution_superseded(evolution, now)?;
@@ -8682,89 +8342,78 @@ where
 
     async fn publish_pending(
         &mut self,
-        messages: Vec<TransportMessage>,
+        message: TransportMessage,
         pending: PendingStateRef,
         output: &mut AccountDeviceEffects,
         queue: &mut VecDeque<PublishWork>,
         context: Option<AuditEventContext>,
     ) -> AccountResult<()> {
-        let maintenance_evolution = match messages.as_slice() {
-            [message] => self.has_legacy_evolution_fanout(&message.id)?,
-            _ => false,
-        };
-        if maintenance_evolution {
+        if self.has_legacy_evolution_fanout(&message.id)? {
             // A crash can land after the first relay acknowledgement and its
             // durable maintenance-fanout write but before local MLS
             // confirmation. The accepted target is sufficient evidence to
             // apply the original staged evolution without another exposure.
-            if let [message] = messages.as_slice()
-                && let Some(fanout) = self.session.transport_fanout(&message.id)?
+            if let Some(fanout) = self.session.transport_fanout(&message.id)?
                 && fanout
                     .targets
                     .iter()
                     .any(|target| target.state == TransportFanoutAttemptState::Accepted)
             {
-                let effects = self.confirm_published_retrying(pending).await?;
-                output
-                    .pending
-                    .push(PendingResolution::Confirmed { pending });
-                output.absorb_session_effects(effects, queue);
-                self.mark_transport_fanout_evolution_confirmed(&message.id);
-                self.finish_transport_fanout(&message.id, output).await?;
-                return Ok(());
+                return self
+                    .confirm_legacy_evolution(&message.id, pending, output, queue)
+                    .await;
             }
-
-            let mut all_published = true;
-            let mut any_accepted = false;
-            let mut ambiguous_exposure = false;
-            let mut retry_deferred = false;
-            let mut message_ids = Vec::with_capacity(messages.len());
-            for message in messages {
-                message_ids.push(message.id.clone());
-                let status = self
-                    .publish_legacy_one(message, output, context.clone())
-                    .await?;
-                any_accepted |= status.accepted_by_any_endpoint;
-                all_published &= status.met_required_acks;
-                ambiguous_exposure |= status.possible_ambiguous_exposure;
-                retry_deferred |= status.retry_deferred;
-            }
-
-            if all_published || any_accepted {
-                let effects = self.confirm_published_retrying(pending).await?;
-                output
-                    .pending
-                    .push(PendingResolution::Confirmed { pending });
-                output.absorb_session_effects(effects, queue);
-                for message_id in message_ids {
-                    self.mark_transport_fanout_evolution_confirmed(&message_id);
-                    self.finish_transport_fanout(&message_id, output).await?;
-                }
-            } else if !ambiguous_exposure && !retry_deferred {
-                let effects = self.session.publish_failed(pending).await?;
-                output
-                    .pending
-                    .push(PendingResolution::RolledBack { pending });
-                output.absorb_session_effects(effects, queue);
-            }
+            self.publish_legacy_evolution(message, pending, output, queue, context)
+                .await?;
             return Ok(());
         }
 
         // A pending MLS state has one frozen group-message artifact. Its first
         // relay acknowledgement releases MLS inside `drive_outbound_fanout`;
         // remaining targets continue as an independent durable obligation.
-        let mut messages = messages.into_iter();
-        let Some(message) = messages.next() else {
+        Box::pin(self.publish_one(message, Some(pending), None, output, queue, context)).await?;
+        Ok(())
+    }
+
+    async fn publish_legacy_evolution(
+        &mut self,
+        message: TransportMessage,
+        pending: PendingStateRef,
+        output: &mut AccountDeviceEffects,
+        queue: &mut VecDeque<PublishWork>,
+        context: Option<AuditEventContext>,
+    ) -> AccountResult<bool> {
+        let id = message.id.clone();
+        let status = self.publish_legacy_one(message, output, context).await?;
+        if status.met_required_acks || status.accepted_by_any_endpoint {
+            self.confirm_legacy_evolution(&id, pending, output, queue)
+                .await?;
+            return Ok(true);
+        }
+        if !status.possible_ambiguous_exposure && !status.retry_deferred {
             let effects = self.session.publish_failed(pending).await?;
             output
                 .pending
                 .push(PendingResolution::RolledBack { pending });
             output.absorb_session_effects(effects, queue);
-            return Ok(());
-        };
-        debug_assert!(messages.next().is_none());
-        Box::pin(self.publish_one(message, Some(pending), None, output, queue, context)).await?;
-        Ok(())
+        }
+        Ok(false)
+    }
+
+    async fn confirm_legacy_evolution(
+        &mut self,
+        id: &cgka_traits::MessageId,
+        pending: PendingStateRef,
+        output: &mut AccountDeviceEffects,
+        queue: &mut VecDeque<PublishWork>,
+    ) -> AccountResult<()> {
+        let effects = self.confirm_published_retrying(pending).await?;
+        output
+            .pending
+            .push(PendingResolution::Confirmed { pending });
+        output.absorb_session_effects(effects, queue);
+        self.mark_transport_fanout_evolution_confirmed(id);
+        self.finish_transport_fanout(id, output).await
     }
 
     async fn publish_group_created(
@@ -8820,7 +8469,6 @@ where
         &mut self,
         welcomes: Vec<TransportMessage>,
         output: &mut AccountDeviceEffects,
-        _queue: &mut VecDeque<PublishWork>,
         context: Option<AuditEventContext>,
     ) -> AccountResult<()> {
         let group_id = output.events.iter().find_map(|event| match event {
@@ -8840,28 +8488,12 @@ where
         queue: &mut VecDeque<PublishWork>,
         context: Option<AuditEventContext>,
     ) -> AccountResult<()> {
-        let commit_id = commit.id.clone();
-        if self.has_legacy_evolution_fanout(&commit_id)? {
-            let commit_status = self
-                .publish_legacy_one(commit, output, context.clone())
-                .await?;
-            if commit_status.met_required_acks || commit_status.accepted_by_any_endpoint {
-                let effects = self.confirm_published_retrying(pending).await?;
-                output
-                    .pending
-                    .push(PendingResolution::Confirmed { pending });
-                output.absorb_session_effects(effects, queue);
-                self.mark_transport_fanout_evolution_confirmed(&commit_id);
-                self.finish_transport_fanout(&commit_id, output).await?;
+        if self.has_legacy_evolution_fanout(&commit.id)? {
+            if self
+                .publish_legacy_evolution(commit, pending, output, queue, context)
+                .await?
+            {
                 debug_assert!(welcomes.is_empty());
-                return Ok(());
-            }
-            if !commit_status.possible_ambiguous_exposure && !commit_status.retry_deferred {
-                let effects = self.session.publish_failed(pending).await?;
-                output
-                    .pending
-                    .push(PendingResolution::RolledBack { pending });
-                output.absorb_session_effects(effects, queue);
             }
             return Ok(());
         }
@@ -9116,15 +8748,11 @@ where
                         .collect::<HashMap<_, _>>();
                     let mut refreshed = Vec::with_capacity(current_target.endpoints().len());
                     for endpoint in current_target.endpoints() {
-                        refreshed.push(existing_by_endpoint.remove(endpoint).unwrap_or_else(
-                            || TransportFanoutTarget {
-                                endpoint: endpoint.clone(),
-                                state: TransportFanoutAttemptState::Unattempted,
-                                attempt_count: 0,
-                                last_attempt_at: None,
-                                failure_code: None,
-                            },
-                        ));
+                        refreshed.push(
+                            existing_by_endpoint
+                                .remove(endpoint)
+                                .unwrap_or_else(|| new_fanout_target(endpoint.clone())),
+                        );
                     }
                     for (_, target) in existing_by_endpoint {
                         if target.state == TransportFanoutAttemptState::Accepted {
@@ -9239,10 +8867,11 @@ where
             // that never received the exact event is visible (mdk#2255).
             let msg_id_hex = hex::encode(message_id.as_slice());
             let wire = publish_wire_metadata(&fanout.exact_message);
-            let artifact_kind = match &fanout.exact_message.envelope {
-                TransportEnvelope::Welcome { .. } => Some(MessageArtifactKind::Welcome),
-                TransportEnvelope::GroupMessage { .. } => None,
-            };
+            let is_welcome = matches!(
+                fanout.exact_message.envelope,
+                TransportEnvelope::Welcome { .. }
+            );
+            let artifact_kind = is_welcome.then_some(MessageArtifactKind::Welcome);
             let target_kind = publish_target_kind(&fanout.target).to_string();
             let publish_context = AuditEventContext {
                 operation_id: Some(format!("publish-{msg_id_hex}")),
@@ -9253,13 +8882,10 @@ where
                 .group_id
                 .clone()
                 .or_else(|| welcome_facts.as_ref().map(|facts| facts.group_id.clone()));
-            let send_message = fanout
-                .pow_message
-                .clone()
-                .unwrap_or_else(|| fanout.exact_message.clone());
+            let send_message = fanout.pow_message.as_ref().unwrap_or(&fanout.exact_message);
             let mut v5_welcome = self.v5_welcome_pass(
                 welcome_facts,
-                &send_message,
+                send_message,
                 &remaining,
                 required_acks,
                 accepted_before,
@@ -9269,11 +8895,7 @@ where
             // and a Welcome's delivery record: each report, and the endpoint
             // failures an adapter error names. One that names none leaves the
             // row's results incomplete.
-            let collects_pass_report = v5_welcome.is_some()
-                || matches!(
-                    fanout.exact_message.envelope,
-                    TransportEnvelope::Welcome { .. }
-                );
+            let collects_pass_report = v5_welcome.is_some() || is_welcome;
             let mut pass_report = TransportPublishReport {
                 message_id: message_id.clone(),
                 accepted: Vec::new(),
@@ -9297,11 +8919,7 @@ where
                 },
             );
             // The audit writes above may have waited past the deadline.
-            if matches!(
-                fanout.exact_message.envelope,
-                TransportEnvelope::Welcome { .. }
-            ) && self.welcome_past_deadline(message_id)?
-            {
+            if is_welcome && self.welcome_past_deadline(message_id)? {
                 return Ok(());
             }
             let mut pass_accepted = Vec::new();
@@ -9314,10 +8932,6 @@ where
             let sealer = self.session.sealer.as_ref();
             let wall_clock = self.wall_clock.as_ref();
             let account_id = self.session.self_id();
-            let is_welcome = matches!(
-                fanout.exact_message.envelope,
-                TransportEnvelope::Welcome { .. }
-            );
             let rewrap_material = if is_welcome {
                 self.session
                     .outbound_welcome_rewrap_material(message_id)?
@@ -9339,7 +8953,6 @@ where
                 holds: None,
                 selection: None,
             };
-            let send_message = &send_message;
             let attempts = remaining.iter().map(|endpoint| {
                 let request = TransportPublishRequest {
                     account_id: account_id.clone(),
@@ -9523,15 +9136,7 @@ where
         context: Option<AuditEventContext>,
     ) -> AccountResult<PublishStatus> {
         let stage_started = application_message.as_ref().map(|_| Instant::now());
-        let (pending, pending_kind, post_confirmation_welcomes, bind) = match continuation {
-            Some(continuation) => (
-                Some(continuation.pending),
-                Some(continuation.kind),
-                continuation.post_confirmation_welcomes,
-                continuation.bind,
-            ),
-            None => (None, None, Vec::new(), CommitWelcomeSeals::default()),
-        };
+        let pending = continuation.as_ref().map(|next| next.pending);
         if matches!(message.envelope, TransportEnvelope::GroupMessage { .. }) || pending.is_some() {
             let target = match self.routing.publish_target(&message) {
                 Ok(target) => target,
@@ -9547,162 +9152,19 @@ where
                     return Ok(PublishStatus::default());
                 }
             };
-            let required_acks = self.routing.required_acks(&target);
-            let pending_group_id = match pending
-                .map(|pending| self.session.pending_group_id(pending))
-                .transpose()
-            {
-                Ok(group_id) => group_id,
-                Err(error) => {
-                    self.rollback_unstaged_pending(pending, output, queue)
-                        .await?;
-                    return Err(error.into());
-                }
-            };
-            let pending_origin_message_id = if pending_kind == Some(FanoutPendingKind::CreateGroup)
-            {
-                None
-            } else {
-                match pending
-                    .map(|pending| self.session.pending_origin_message_id(pending))
-                    .transpose()
-                {
-                    Ok(message_id) => message_id,
-                    Err(error) => {
-                        self.rollback_unstaged_pending(pending, output, queue)
-                            .await?;
-                        return Err(error.into());
-                    }
-                }
-            };
-            let mut fanout = match OutboundFanout::stage_with_post_confirmation_welcomes(
-                TransportPublishRequest {
-                    account_id: self.session.self_id(),
-                    message,
-                    target,
-                    required_acks,
-                },
-                pending,
-                pending_group_id,
-                self.wall_clock.now_ms(),
-                pending_origin_message_id,
-                pending_kind,
-                post_confirmation_welcomes,
+            let (fanout, pre_marked_due) = match self.stage_outbound_fanout(
+                message,
+                target,
+                continuation,
+                application_message,
             ) {
-                Ok(fanout) => fanout,
+                Ok(staged) => staged,
                 Err(error) => {
                     self.rollback_unstaged_pending(pending, output, queue)
                         .await?;
-                    return Err(error.into());
+                    return Err(error);
                 }
             };
-            // A drained commit names its queued intent in the same record, so
-            // a restart still retires the intent with the commit (mdk#2332).
-            // So does a drained application message or proposal: its intent
-            // retires when the event resolves, on whichever pass that is, and
-            // no drain prepares the intent again meanwhile.
-            let drained_intent = match pending {
-                Some(pending) => self.session.drained_queued_intent_id(pending),
-                None => self
-                    .session
-                    .regenerated_queued_intent_id(fanout.message_id()),
-            };
-            if let Some(intent_id) = drained_intent
-                && let Err(error) = fanout.set_queued_intent(intent_id)
-            {
-                self.rollback_unstaged_pending(pending, output, queue)
-                    .await?;
-                return Err(error.into());
-            }
-            // A host's direct change is named on the same record, so a
-            // rollback after this call returns is recorded (mdk#2332).
-            if let Some(intent_kind) =
-                pending.and_then(|pending| self.session.host_change_kind(pending))
-                && let Err(error) = fanout.set_host_change(intent_kind)
-            {
-                self.rollback_unstaged_pending(pending, output, queue)
-                    .await?;
-                return Err(error.into());
-            }
-            if let Some(application_message) = application_message
-                && let Err(error) = fanout.set_application_message(application_message)
-            {
-                self.rollback_unstaged_pending(pending, output, queue)
-                    .await?;
-                return Err(error.into());
-            }
-            // Non-commits (e.g. application messages) do not run per-relay
-            // size checks and start sending immediately after freezing, so mark
-            // their initial due targets `Attempting` before the first durable
-            // write to avoid an immediate back-to-back rewrite of the same row.
-            let mut pre_marked_due: Option<Vec<usize>> = None;
-            if bind.sealed.is_empty() && pending.is_none() && !is_group_commit(&fanout) {
-                let now_ms = self.wall_clock.now_ms();
-                if !is_secondary_retention_expired(&fanout, now_ms)
-                    && !is_secondary_retention_eligible(&fanout)
-                {
-                    let due = due_fanout_targets(&fanout, now_ms)
-                        .filter(|&index| {
-                            !self.outbound_fanout_target_detached(fanout.message_id(), index)
-                        })
-                        .collect::<Vec<_>>();
-                    if !due.is_empty() {
-                        for &index in &due {
-                            if let Err(error) = fanout.mark_attempt_started_at(index, now_ms) {
-                                self.rollback_unstaged_pending(pending, output, queue)
-                                    .await?;
-                                return Err(error.into());
-                            }
-                        }
-                        pre_marked_due = Some(due);
-                    }
-                }
-            }
-            // The first fanout write binds its sealed Welcomes and records
-            // their delivery ledger rows in the same transaction, so a restart
-            // finds both or neither.
-            let (frozen, inserted_welcome_records) = if bind.sealed.is_empty() {
-                (
-                    self.session
-                        .put_outbound_fanout(&fanout)
-                        .map_err(AccountError::from),
-                    Vec::new(),
-                )
-            } else {
-                let welcome_ids = bind
-                    .sealed
-                    .iter()
-                    .map(|seal| seal.message.id.clone())
-                    .collect::<Vec<_>>();
-                match self.with_session_tx(|this| {
-                    this.session
-                        .bind_sealed_welcomes(&bind.sealed, Some(&fanout))?;
-                    Ok(this.insert_new_welcome_delivery_records(&welcome_ids))
-                }) {
-                    Ok(records) => (Ok(()), records),
-                    Err(error) => (Err(error), Vec::new()),
-                }
-            };
-            if let Err(error) = frozen {
-                self.rollback_unstaged_pending(pending, output, queue)
-                    .await?;
-                return Err(error);
-            }
-            for record in &inserted_welcome_records {
-                self.queue_welcome_delivery_change(record);
-            }
-            if let Some(pending) = pending {
-                self.forget_sealing_commit(pending);
-            }
-            // Welcomes of a create or commit first reach the runtime here,
-            // once their sealed rows exist.
-            if !bind.sealed.is_empty() {
-                self.note_retained_welcomes_already_recorded(
-                    bind.sealed.iter().map(|seal| &seal.message),
-                    Some(&bind.audited),
-                );
-            }
-            drop(bind);
             if let Some(started) = stage_started {
                 // Sum only local application-message preparation, before relay I/O.
                 output.local_accept_duration =
@@ -9720,6 +9182,128 @@ where
         } else {
             self.publish_legacy_one(message, output, context).await
         }
+    }
+
+    fn stage_outbound_fanout(
+        &mut self,
+        message: TransportMessage,
+        target: TransportPublishTarget,
+        continuation: Option<PendingFanoutContinuation>,
+        application_message: Option<OutboundApplicationMessage>,
+    ) -> AccountResult<(OutboundFanout, Option<Vec<usize>>)> {
+        let (pending, pending_kind, post_confirmation_welcomes, bind) = match continuation {
+            Some(continuation) => (
+                Some(continuation.pending),
+                Some(continuation.kind),
+                continuation.post_confirmation_welcomes,
+                continuation.bind,
+            ),
+            None => (None, None, Vec::new(), CommitWelcomeSeals::default()),
+        };
+        let required_acks = self.routing.required_acks(&target);
+        let pending_group_id = pending
+            .map(|id| self.session.pending_group_id(id))
+            .transpose()?;
+        let pending_origin_message_id = if pending_kind == Some(FanoutPendingKind::CreateGroup) {
+            None
+        } else {
+            pending
+                .map(|id| self.session.pending_origin_message_id(id))
+                .transpose()?
+        };
+        let mut fanout = OutboundFanout::stage_with_post_confirmation_welcomes(
+            TransportPublishRequest {
+                account_id: self.session.self_id(),
+                message,
+                target,
+                required_acks,
+            },
+            pending,
+            pending_group_id,
+            self.wall_clock.now_ms(),
+            pending_origin_message_id,
+            pending_kind,
+            post_confirmation_welcomes,
+        )?;
+        // A drained commit names its queued intent in the same record, so
+        // a restart still retires the intent with the commit (mdk#2332).
+        // So does a drained application message or proposal: its intent
+        // retires when the event resolves, on whichever pass that is, and
+        // no drain prepares the intent again meanwhile.
+        let drained_intent = match pending {
+            Some(pending) => self.session.drained_queued_intent_id(pending),
+            None => self
+                .session
+                .regenerated_queued_intent_id(fanout.message_id()),
+        };
+        if let Some(intent_id) = drained_intent {
+            fanout.set_queued_intent(intent_id)?;
+        }
+        // A host's direct change is named on the same record, so a
+        // rollback after this call returns is recorded (mdk#2332).
+        if let Some(intent_kind) =
+            pending.and_then(|pending| self.session.host_change_kind(pending))
+        {
+            fanout.set_host_change(intent_kind)?;
+        }
+        if let Some(application_message) = application_message {
+            fanout.set_application_message(application_message)?;
+        }
+        // Non-commits (e.g. application messages) do not run per-relay
+        // size checks and start sending immediately after freezing, so mark
+        // their initial due targets `Attempting` before the first durable
+        // write to avoid an immediate back-to-back rewrite of the same row.
+        let mut pre_marked_due: Option<Vec<usize>> = None;
+        if bind.sealed.is_empty() && pending.is_none() && !is_group_commit(&fanout) {
+            let now_ms = self.wall_clock.now_ms();
+            if !is_secondary_retention_expired(&fanout, now_ms)
+                && !is_secondary_retention_eligible(&fanout)
+            {
+                let due = due_fanout_targets(&fanout, now_ms)
+                    .filter(|&index| {
+                        !self.outbound_fanout_target_detached(fanout.message_id(), index)
+                    })
+                    .collect::<Vec<_>>();
+                if !due.is_empty() {
+                    for &index in &due {
+                        fanout.mark_attempt_started_at(index, now_ms)?;
+                    }
+                    pre_marked_due = Some(due);
+                }
+            }
+        }
+        // The first fanout write binds its sealed Welcomes and records
+        // their delivery ledger rows in the same transaction, so a restart
+        // finds both or neither.
+        if bind.sealed.is_empty() {
+            self.session.put_outbound_fanout(&fanout)?;
+        } else {
+            let welcome_ids = bind
+                .sealed
+                .iter()
+                .map(|seal| seal.message.id.clone())
+                .collect::<Vec<_>>();
+            let records = self.with_session_tx(|this| {
+                this.session
+                    .bind_sealed_welcomes(&bind.sealed, Some(&fanout))?;
+                Ok(this.insert_new_welcome_delivery_records(&welcome_ids))
+            })?;
+            for record in &records {
+                self.queue_welcome_delivery_change(record);
+            }
+        }
+        if let Some(pending) = pending {
+            self.forget_sealing_commit(pending);
+        }
+        // Welcomes of a create or commit first reach the runtime here,
+        // once their sealed rows exist.
+        if !bind.sealed.is_empty() {
+            self.note_retained_welcomes_already_recorded(
+                bind.sealed.iter().map(|seal| &seal.message),
+                Some(&bind.audited),
+            );
+        }
+        Ok((fanout, pre_marked_due))
     }
 
     async fn rollback_unstaged_pending(
@@ -10837,26 +10421,18 @@ where
                 && fanout.exact_message.source == message.source
                 && fanout.exact_message.envelope == message.envelope
                 && !fanout.targets.is_empty()
-                && fanout.targets.iter().all(|target| {
-                    matches!(
-                        target.state,
-                        TransportFanoutAttemptState::Accepted
-                            | TransportFanoutAttemptState::PolicyProhibited
-                    )
-                })
+                && fanout.targets.iter().all(fanout_target_settled)
                 && accepted_fanout_targets(fanout) >= fanout.required_acks.max(1);
             if compacted_settled_welcome {
                 let accepted_before = accepted_fanout_targets(fanout);
                 self.settle_met_welcome(&message, accepted_before, fanout.required_acks);
-                return Ok(PreparedLegacyPublish::Complete(PublishStatus {
-                    met_required_acks: true,
-                    accepted_by_any_endpoint: accepted_before > 0,
-                    possible_ambiguous_exposure: fanout.possible_exposure,
-                    retry_deferred: false,
-                    terminal_failure: false,
-                    withdrawn: false,
-                    awaits_commit: false,
-                }));
+                return Ok(PreparedLegacyPublish::Complete(
+                    PublishStatus::from_legacy_fanout(
+                        fanout,
+                        accepted_before,
+                        fanout.required_acks,
+                    ),
+                ));
             }
             if fanout.exact_message != message {
                 return Err(AccountError::Transport(TransportAdapterError::Publish(
@@ -10940,35 +10516,15 @@ where
                     .endpoints()
                     .iter()
                     .cloned()
-                    .map(|endpoint| TransportFanoutTarget {
-                        endpoint,
-                        state: TransportFanoutAttemptState::Unattempted,
-                        attempt_count: 0,
-                        last_attempt_at: None,
-                        failure_code: None,
-                    })
+                    .map(new_fanout_target)
                     .collect(),
                 required_acks,
                 evolution_confirmed: false,
                 possible_exposure: false,
                 created_at: self.wall_clock.now(),
-                bounded_until: if matches!(message.envelope, TransportEnvelope::Welcome { .. }) {
-                    deliver_until.or_else(|| {
-                        Some(Timestamp(
-                            self.wall_clock
-                                .now()
-                                .0
-                                .saturating_add(TRANSPORT_FANOUT_RETENTION_SECS),
-                        ))
-                    })
-                } else {
-                    Some(Timestamp(
-                        self.wall_clock
-                            .now()
-                            .0
-                            .saturating_add(TRANSPORT_FANOUT_RETENTION_SECS),
-                    ))
-                },
+                bounded_until: Some(
+                    deliver_until.unwrap_or_else(|| self.fanout_retention_deadline()),
+                ),
             }
         };
         // Exact signed bytes and the endpoint snapshot are durable before the
@@ -10996,30 +10552,11 @@ where
             })
             .map(|target| target.endpoint.clone())
             .collect::<Vec<_>>();
-        let accepted_before = fanout
-            .targets
-            .iter()
-            .filter(|target| target.state == TransportFanoutAttemptState::Accepted)
-            .count();
+        let accepted_before = accepted_fanout_targets(&fanout);
         if retry_endpoints.is_empty() {
-            let retry_deferred = accepted_before < required_acks.max(1)
-                && fanout.targets.iter().any(|target| {
-                    matches!(
-                        target.state,
-                        TransportFanoutAttemptState::Unattempted
-                            | TransportFanoutAttemptState::AttemptedFailed
-                    )
-                });
+            let status = PublishStatus::from_legacy_fanout(&fanout, accepted_before, required_acks);
             self.settle_met_welcome(&message, accepted_before, required_acks);
-            return Ok(PreparedLegacyPublish::Complete(PublishStatus {
-                met_required_acks: accepted_before >= required_acks.max(1),
-                accepted_by_any_endpoint: accepted_before > 0,
-                possible_ambiguous_exposure: fanout.possible_exposure,
-                retry_deferred,
-                terminal_failure: false,
-                withdrawn: false,
-                awaits_commit: false,
-            }));
+            return Ok(PreparedLegacyPublish::Complete(status));
         }
         // Recorded only for a pass that asks a relay: one whose every relay is
         // still inside its backoff asks none.
@@ -11341,23 +10878,11 @@ where
                     message_id,
                     reason: error.to_string(),
                 });
-                let retry_deferred = accepted_before < required_acks.max(1)
-                    && fanout.targets.iter().any(|target| {
-                        matches!(
-                            target.state,
-                            TransportFanoutAttemptState::Unattempted
-                                | TransportFanoutAttemptState::AttemptedFailed
-                        )
-                    });
-                return Ok(PublishStatus {
-                    met_required_acks: accepted_before >= required_acks.max(1),
-                    accepted_by_any_endpoint: accepted_before > 0,
-                    possible_ambiguous_exposure: fanout.possible_exposure,
-                    retry_deferred,
-                    terminal_failure: false,
-                    withdrawn: false,
-                    awaits_commit: false,
-                });
+                return Ok(PublishStatus::from_legacy_fanout(
+                    &fanout,
+                    accepted_before,
+                    required_acks,
+                ));
             }
         };
         apply_report_to_fanout(
@@ -11366,51 +10891,22 @@ where
             &report,
             self.wall_clock.now(),
         );
-        let accepted_total = fanout
-            .targets
-            .iter()
-            .filter(|target| target.state == TransportFanoutAttemptState::Accepted)
-            .count();
+        let accepted_total = accepted_fanout_targets(&fanout);
         let published = accepted_total >= required_acks.max(1);
-        if matches!(
+        let is_welcome = matches!(
             fanout.exact_message.envelope,
             TransportEnvelope::Welcome { .. }
-        ) && published
-            && accepted_before < required_acks.max(1)
-        {
-            let secondary_until = Timestamp(
-                self.wall_clock
-                    .now()
-                    .0
-                    .saturating_add(TRANSPORT_FANOUT_RETENTION_SECS),
-            );
+        );
+        let settle_welcome = is_welcome && published;
+        if settle_welcome && accepted_before < required_acks.max(1) {
+            let secondary_until = self.fanout_retention_deadline();
             fanout.bounded_until = Some(
                 fanout
                     .bounded_until
                     .map_or(secondary_until, |existing| existing.min(secondary_until)),
             );
         }
-        let settle_welcome = matches!(
-            fanout.exact_message.envelope,
-            TransportEnvelope::Welcome { .. }
-        ) && accepted_total >= required_acks.max(1);
-        if settle_welcome {
-            self.with_session_tx_ref(|this| {
-                this.put_pass_fanout(
-                    &fanout,
-                    &v5_welcome,
-                    Some(&report),
-                    &retry_endpoints,
-                    Some(&pow_wraps),
-                    owned_endpoints,
-                )?;
-                // Whichever attempt meets a Welcome's policy marks it
-                // delivered in the same transaction; the finished row then
-                // reports what the mark left stored.
-                this.settle_met_welcome(&fanout.exact_message, accepted_total, required_acks);
-                Ok(())
-            })?;
-        } else {
+        let persist = || -> AccountResult<()> {
             self.put_pass_fanout(
                 &fanout,
                 &v5_welcome,
@@ -11419,7 +10915,16 @@ where
                 Some(&pow_wraps),
                 owned_endpoints,
             )?;
+            // Whichever attempt meets a Welcome's policy marks it
+            // delivered in the same transaction; the finished row then
+            // reports what the mark left stored.
             self.settle_met_welcome(&fanout.exact_message, accepted_total, required_acks);
+            Ok(())
+        };
+        if settle_welcome {
+            Self::session_transaction(&self.session.storage, persist)?;
+        } else {
+            persist()?;
         }
         self.record_v5_welcome_publish_finished(
             &v5_welcome,
@@ -11487,11 +10992,7 @@ where
         }
         output.reports.push(report);
         if !defers_remaining_fanout_until_confirmation
-            && (self.detached_welcome_adapter.is_none()
-                || !matches!(
-                    fanout.exact_message.envelope,
-                    TransportEnvelope::Welcome { .. }
-                ))
+            && (self.detached_welcome_adapter.is_none() || !is_welcome)
         {
             self.finish_transport_fanout(&message_id, output).await?;
         }
@@ -11499,11 +11000,18 @@ where
             met_required_acks: published,
             accepted_by_any_endpoint,
             possible_ambiguous_exposure: fanout.possible_exposure,
-            retry_deferred: false,
             terminal_failure: !published && !accepted_by_any_endpoint && !fanout.possible_exposure,
-            withdrawn: false,
-            awaits_commit: false,
+            ..PublishStatus::default()
         })
+    }
+
+    fn fanout_retention_deadline(&self) -> Timestamp {
+        Timestamp(
+            self.wall_clock
+                .now()
+                .0
+                .saturating_add(TRANSPORT_FANOUT_RETENTION_SECS),
+        )
     }
 }
 
@@ -12134,6 +11642,20 @@ pub(super) fn effective_slot_withdrawn_at(
         .max()
 }
 
+fn slot_authorship_floor(lifecycle: &KeyPackageLifecycleState) -> Option<Timestamp> {
+    lifecycle
+        .authored_event_created_at
+        .into_iter()
+        .chain(
+            lifecycle
+                .pending_replacement
+                .as_ref()
+                .map(|pending| pending.authored_created_at),
+        )
+        .chain(effective_slot_withdrawn_at(lifecycle))
+        .max()
+}
+
 /// Whether a publication authored at `created_at` went with the slot's
 /// withdrawal (either confirmed or pending intent): relays or newer replacements
 /// must clear that floor.
@@ -12195,6 +11717,31 @@ fn current_key_package_republish_blocker(
     }
 }
 
+fn new_fanout_target(endpoint: TransportEndpoint) -> TransportFanoutTarget {
+    TransportFanoutTarget {
+        endpoint,
+        state: TransportFanoutAttemptState::Unattempted,
+        attempt_count: 0,
+        last_attempt_at: None,
+        failure_code: None,
+    }
+}
+
+fn fanout_target_settled(target: &TransportFanoutTarget) -> bool {
+    matches!(
+        target.state,
+        TransportFanoutAttemptState::Accepted | TransportFanoutAttemptState::PolicyProhibited
+    )
+}
+
+fn publication_phase(targets: &[TransportFanoutTarget]) -> MaintenancePhase {
+    if targets.iter().all(fanout_target_settled) {
+        MaintenancePhase::Complete
+    } else {
+        MaintenancePhase::Fanout
+    }
+}
+
 fn reauthorize_fanout_target(target: &mut TransportFanoutTarget) -> bool {
     if target.state != TransportFanoutAttemptState::PolicyProhibited {
         return false;
@@ -12219,13 +11766,7 @@ fn merge_republish_publication_targets(
             changed |= reauthorize_fanout_target(target);
             continue;
         }
-        targets.push(TransportFanoutTarget {
-            endpoint: endpoint.clone(),
-            state: TransportFanoutAttemptState::Unattempted,
-            attempt_count: 0,
-            last_attempt_at: None,
-            failure_code: None,
-        });
+        targets.push(new_fanout_target(endpoint.clone()));
         changed = true;
     }
     for target in targets.iter_mut() {
@@ -12251,7 +11792,7 @@ fn active_pending_endpoints(
         .map(|target| target.endpoint.clone())
         .collect();
     if endpoints.is_empty() {
-        return Err(crate::key_package::KeyPackagePublishError::unexposed(
+        return Err(KeyPackagePublishError::unexposed(
             "no KeyPackage publication endpoints are configured",
         )
         .into());
@@ -12279,15 +11820,14 @@ fn pending_targets_need_publish(
     has_newly_authorized_pending_target(targets, current_endpoints)
         || targets.iter().any(|target| {
             current_endpoints.contains(&target.endpoint)
-                && key_package_target_retry_due(target, now)
+                && transport_fanout_target_retry_due(target, now)
         })
 }
 
 fn note_key_package_attempt(
     targets: &mut [TransportFanoutTarget],
     attempted: &[TransportEndpoint],
-    accepted: &[TransportEndpoint],
-    failed: &[TransportEndpoint],
+    receipt: Option<&KeyPackagePublishReceipt>,
     attempted_at: Timestamp,
 ) {
     for target in targets {
@@ -12298,7 +11838,7 @@ fn note_key_package_attempt(
         }
         target.attempt_count = target.attempt_count.saturating_add(1);
         target.last_attempt_at = Some(attempted_at);
-        if accepted.contains(&target.endpoint) {
+        if receipt.is_some_and(|r| r.accepted.contains(&target.endpoint)) {
             target.state = TransportFanoutAttemptState::Accepted;
             target.failure_code = None;
         } else {
@@ -12307,7 +11847,7 @@ fn note_key_package_attempt(
             // that acknowledged the event before the failed replay.
             if target.failure_code.as_deref() != Some(own_slot::STALE_KEY_PACKAGE_READBACK) {
                 target.failure_code = Some(
-                    if failed.contains(&target.endpoint) {
+                    if receipt.is_some_and(|r| r.failed.contains(&target.endpoint)) {
                         "transport_rejected"
                     } else {
                         "publish_failed"
@@ -12323,10 +11863,6 @@ fn is_stale_key_package_replay(target: &TransportFanoutTarget) -> bool {
     target.failure_code.as_deref() == Some(own_slot::STALE_KEY_PACKAGE_READBACK)
 }
 
-fn key_package_target_retry_due(target: &TransportFanoutTarget, now: Timestamp) -> bool {
-    transport_fanout_target_retry_due(target, now)
-}
-
 fn accepted_fanout_targets(fanout: &DurableTransportFanout) -> usize {
     fanout
         .targets
@@ -12340,10 +11876,7 @@ fn transport_fanout_target_retry_due(target: &TransportFanoutTarget, now: Timest
 }
 
 fn transport_retry_delay_ms(target: &TransportFanoutTarget, now_ms: u64) -> Option<u64> {
-    if matches!(
-        target.state,
-        TransportFanoutAttemptState::Accepted | TransportFanoutAttemptState::PolicyProhibited
-    ) {
+    if fanout_target_settled(target) {
         return None;
     }
     let backoff_ms = exponential_retry_delay_ms(
@@ -13414,13 +12947,7 @@ mod tests {
             exact_message: request.message.clone(),
             pow_message: None,
             target: request.target,
-            targets: vec![TransportFanoutTarget {
-                endpoint: endpoint.clone(),
-                state: TransportFanoutAttemptState::Unattempted,
-                attempt_count: 0,
-                last_attempt_at: None,
-                failure_code: None,
-            }],
+            targets: vec![new_fanout_target(endpoint.clone())],
             required_acks: 1,
             evolution_confirmed: false,
             possible_exposure: false,
@@ -13470,13 +12997,7 @@ mod tests {
             unreachable!()
         };
         endpoints.push(other.clone());
-        fanout.targets.push(TransportFanoutTarget {
-            endpoint: other,
-            state: TransportFanoutAttemptState::Unattempted,
-            attempt_count: 0,
-            last_attempt_at: None,
-            failure_code: None,
-        });
+        fanout.targets.push(new_fanout_target(other));
         assert_eq!(
             OversizedEvent::of_first_legacy_welcome_attempt(&fanout, &result),
             None,
@@ -13731,13 +13252,15 @@ mod tests {
         }
     }
 
+    type UnitRuntime = AccountDeviceRuntime<DummyRuntimeAdapter>;
+
     fn unit_test_runtime_with_db(
         dir: &std::path::Path,
         name: &str,
     ) -> (
         std::path::PathBuf,
         storage_sqlite::SqlCipherKey,
-        AccountDeviceRuntime<DummyRuntimeAdapter, StaticTransportRouting, NoopKeyPackagePublisher>,
+        UnitRuntime,
     ) {
         use storage_sqlite::SqlCipherKey;
         let path = dir.join(format!("{name}.sqlite"));
@@ -13763,11 +13286,7 @@ mod tests {
         (path, key, runtime)
     }
 
-    fn unit_test_runtime(
-        dir: &std::path::Path,
-        name: &str,
-    ) -> AccountDeviceRuntime<DummyRuntimeAdapter, StaticTransportRouting, NoopKeyPackagePublisher>
-    {
+    fn unit_test_runtime(dir: &std::path::Path, name: &str) -> UnitRuntime {
         unit_test_runtime_with_db(dir, name).2
     }
 
@@ -13789,46 +13308,28 @@ mod tests {
             .unwrap()
     }
 
-    #[tokio::test]
-    async fn forget_group_local_clears_all_group_scoped_runtime_maps() {
-        use cgka_traits::storage::OutboundFanoutStorage;
-
-        let dir = tempfile::tempdir().unwrap();
-        let mut bob = unit_test_runtime(dir.path(), "bob");
-        let kp_forgotten = bob.session.fresh_key_package().await.unwrap();
-        let kp_kept = bob.session.fresh_key_package().await.unwrap();
-
-        let mut runtime = unit_test_runtime(dir.path(), "alice");
-        let forgotten_created =
-            unit_create_group_with_member(&mut runtime.session, "forgotten", kp_forgotten).await;
-        let kept_created =
-            unit_create_group_with_member(&mut runtime.session, "kept", kp_kept).await;
-        let forgotten = forgotten_created.group_id;
-        let kept = kept_created.group_id;
-
-        let extract_welcome_id = |effects: &SessionEffects| match &effects.publish[..] {
+    fn welcome_id(effects: &SessionEffects) -> cgka_traits::MessageId {
+        match &effects.publish[..] {
             [PublishWork::GroupCreated { welcomes, .. }] => welcomes[0].local_id.clone(),
             [PublishWork::FoundingGroupCreated { welcomes }] => welcomes[0].id.clone(),
             other => panic!("unexpected create work: {other:?}"),
-        };
-        let confirm_create = |effects: &SessionEffects| match &effects.publish[..] {
-            [PublishWork::GroupCreated { pending, .. }] => Some(*pending),
-            _ => None,
-        };
-        let w_forgotten = extract_welcome_id(&forgotten_created.effects);
-        let w_kept = extract_welcome_id(&kept_created.effects);
-        if let Some(pending) = confirm_create(&forgotten_created.effects) {
-            runtime.session.confirm_published(pending).await.unwrap();
         }
-        if let Some(pending) = confirm_create(&kept_created.effects) {
-            runtime.session.confirm_published(pending).await.unwrap();
+    }
+
+    async fn confirm_creates(session: &mut AccountDeviceSession, creates: &[&SessionEffects]) {
+        for effects in creates {
+            if let [PublishWork::GroupCreated { pending, .. }] = &effects.publish[..] {
+                session.confirm_published(*pending).await.unwrap();
+            }
         }
+    }
 
-        // Seed obligations + fanouts in SQLite for both groups before forgetting.
-        let ob_forgotten = runtime.schedule_manual_self_update(&forgotten).unwrap();
-        let ob_kept = runtime.schedule_manual_self_update(&kept).unwrap();
-
-        let mk_fanout = |gid: &GroupId, byte: u8| {
+    fn seed_group_fanouts<const N: usize>(
+        runtime: &UnitRuntime,
+        groups: [(&GroupId, u8); N],
+    ) -> [cgka_traits::MessageId; N] {
+        use cgka_traits::storage::OutboundFanoutStorage;
+        let fanouts = groups.map(|(gid, byte)| {
             OutboundFanout::stage(
                 TransportPublishRequest {
                     account_id: runtime.session.self_id(),
@@ -13854,45 +13355,98 @@ mod tests {
                 1_000,
             )
             .unwrap()
-        };
-        let f_forgotten = mk_fanout(&forgotten, 0xA1);
-        let f_kept = mk_fanout(&kept, 0xB2);
-        let f_forgotten_id = f_forgotten.message_id().clone();
-        let f_kept_id = f_kept.message_id().clone();
-        runtime
-            .session
-            .storage
-            .put_outbound_fanout(&f_forgotten)
-            .unwrap();
-        runtime
-            .session
-            .storage
-            .put_outbound_fanout(&f_kept)
-            .unwrap();
+        });
+        for fanout in &fanouts {
+            runtime.session.storage.put_outbound_fanout(fanout).unwrap();
+        }
+        fanouts.map(|fanout| fanout.message_id().clone())
+    }
+
+    fn seed_group_maps(runtime: &mut UnitRuntime, groups: &[&GroupId]) {
+        for &gid in groups {
+            runtime
+                .pending_leaf_reconciliations
+                .insert(gid.clone(), None);
+            runtime
+                .component_migration_checked_at
+                .insert(gid.clone(), Duration::from_secs(1));
+            runtime
+                .account_devices_activation_due
+                .insert(gid.clone(), cgka_traits::Timestamp(50));
+            runtime.unread_welcome_groups.push(gid.clone());
+            runtime.unread_expiry_groups.push(gid.clone());
+        }
+    }
+
+    fn seed_tails(runtime: &mut UnitRuntime, tails: &[(&GroupId, &cgka_traits::MessageId, usize)]) {
+        for &(group_id, id, _) in tails {
+            runtime
+                .prepared_outbound_fanout_tails
+                .push(PreparedOutboundFanoutTail::new(
+                    id.clone(),
+                    Some(group_id.clone()),
+                    None,
+                    Vec::new(),
+                ));
+        }
+        for &(_, id, index) in tails {
+            runtime
+                .detached_outbound_fanout_tails
+                .insert(id.clone(), vec![index]);
+        }
+    }
+
+    fn assert_tails(
+        runtime: &UnitRuntime,
+        forgotten: &[&cgka_traits::MessageId],
+        kept: &cgka_traits::MessageId,
+    ) {
+        assert_eq!(
+            runtime
+                .prepared_outbound_fanout_tails
+                .iter()
+                .map(|t| t.message_id())
+                .collect::<Vec<_>>(),
+            vec![kept]
+        );
+        for id in forgotten {
+            assert!(!runtime.detached_outbound_fanout_tails.contains_key(*id));
+        }
+        assert!(runtime.detached_outbound_fanout_tails.contains_key(kept));
+    }
+
+    #[tokio::test]
+    async fn forget_group_local_clears_all_group_scoped_runtime_maps() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bob = unit_test_runtime(dir.path(), "bob");
+        let kp_forgotten = bob.session.fresh_key_package().await.unwrap();
+        let kp_kept = bob.session.fresh_key_package().await.unwrap();
+
+        let mut runtime = unit_test_runtime(dir.path(), "alice");
+        let forgotten_created =
+            unit_create_group_with_member(&mut runtime.session, "forgotten", kp_forgotten).await;
+        let kept_created =
+            unit_create_group_with_member(&mut runtime.session, "kept", kp_kept).await;
+        let forgotten = forgotten_created.group_id;
+        let kept = kept_created.group_id;
+
+        let w_forgotten = welcome_id(&forgotten_created.effects);
+        let w_kept = welcome_id(&kept_created.effects);
+        confirm_creates(
+            &mut runtime.session,
+            &[&forgotten_created.effects, &kept_created.effects],
+        )
+        .await;
+
+        // Seed obligations + fanouts in SQLite for both groups before forgetting.
+        let ob_forgotten = runtime.schedule_manual_self_update(&forgotten).unwrap();
+        let ob_kept = runtime.schedule_manual_self_update(&kept).unwrap();
+
+        let [f_forgotten_id, f_kept_id] =
+            seed_group_fanouts(&runtime, [(&forgotten, 0xA1), (&kept, 0xB2)]);
 
         // Populate every group-scoped runtime map/vec for both `forgotten` and `kept`.
-        runtime
-            .pending_leaf_reconciliations
-            .insert(forgotten.clone(), None);
-        runtime
-            .pending_leaf_reconciliations
-            .insert(kept.clone(), None);
-        runtime
-            .component_migration_checked_at
-            .insert(forgotten.clone(), Duration::from_secs(1));
-        runtime
-            .component_migration_checked_at
-            .insert(kept.clone(), Duration::from_secs(1));
-        runtime
-            .account_devices_activation_due
-            .insert(forgotten.clone(), cgka_traits::Timestamp(50));
-        runtime
-            .account_devices_activation_due
-            .insert(kept.clone(), cgka_traits::Timestamp(50));
-        runtime.unread_welcome_groups.push(forgotten.clone());
-        runtime.unread_welcome_groups.push(kept.clone());
-        runtime.unread_expiry_groups.push(forgotten.clone());
-        runtime.unread_expiry_groups.push(kept.clone());
+        seed_group_maps(&mut runtime, &[&forgotten, &kept]);
 
         let mk_recovery = |gid: &GroupId, byte: u8| storage_sqlite::GroupRecoveryRecord {
             group_id: gid.clone(),
@@ -13933,43 +13487,20 @@ mod tests {
         runtime.recovery_turn.push(r_forgotten);
         runtime.recovery_turn.push(r_kept);
 
-        runtime
-            .prepared_outbound_fanout_tails
-            .push(fanout_tails::PreparedOutboundFanoutTail::new(
-                f_forgotten_id.clone(),
-                Some(forgotten.clone()),
-                None,
-                Vec::new(),
-            ));
-        runtime
-            .prepared_outbound_fanout_tails
-            .push(fanout_tails::PreparedOutboundFanoutTail::new(
-                f_kept_id.clone(),
-                Some(kept.clone()),
-                None,
-                Vec::new(),
-            ));
-        runtime
-            .detached_outbound_fanout_tails
-            .insert(f_forgotten_id.clone(), vec![0]);
-        runtime
-            .detached_outbound_fanout_tails
-            .insert(f_kept_id.clone(), vec![0]);
+        seed_tails(
+            &mut runtime,
+            &[(&forgotten, &f_forgotten_id, 0), (&kept, &f_kept_id, 0)],
+        );
 
         runtime.watched_welcomes.push(w_forgotten.clone());
         runtime.watched_welcomes.push(w_kept.clone());
         runtime.v5_prepared_welcomes.insert(w_forgotten.clone());
         runtime.v5_prepared_welcomes.insert(w_kept.clone());
-        runtime
-            .v5_withdrawn_welcomes
-            .lock()
-            .unwrap()
-            .extend([w_forgotten.clone(), w_kept.clone()]);
-        runtime
-            .v5_expired_welcomes
-            .lock()
-            .unwrap()
-            .extend([w_forgotten.clone(), w_kept.clone()]);
+        for ids in [&runtime.v5_withdrawn_welcomes, &runtime.v5_expired_welcomes] {
+            ids.lock()
+                .unwrap()
+                .extend([w_forgotten.clone(), w_kept.clone()]);
+        }
         runtime
             .expiries_to_record
             .lock()
@@ -14016,55 +13547,14 @@ mod tests {
                 .contains_key(&ob_forgotten)
         );
         assert!(runtime.maintenance_quiet_monotonic.contains_key(&ob_kept));
-        assert_eq!(
-            runtime
-                .prepared_outbound_fanout_tails
-                .iter()
-                .map(|t| t.message_id().clone())
-                .collect::<Vec<_>>(),
-            vec![f_kept_id.clone()]
-        );
-        assert!(
-            !runtime
-                .detached_outbound_fanout_tails
-                .contains_key(&f_forgotten_id)
-        );
-        assert!(
-            runtime
-                .detached_outbound_fanout_tails
-                .contains_key(&f_kept_id)
-        );
+        assert_tails(&runtime, &[&f_forgotten_id], &f_kept_id);
         assert_eq!(runtime.watched_welcomes, vec![w_kept.clone()]);
         assert!(!runtime.v5_prepared_welcomes.contains(&w_forgotten));
         assert!(runtime.v5_prepared_welcomes.contains(&w_kept));
-        assert!(
-            !runtime
-                .v5_withdrawn_welcomes
-                .lock()
-                .unwrap()
-                .contains(&w_forgotten)
-        );
-        assert!(
-            runtime
-                .v5_withdrawn_welcomes
-                .lock()
-                .unwrap()
-                .contains(&w_kept)
-        );
-        assert!(
-            !runtime
-                .v5_expired_welcomes
-                .lock()
-                .unwrap()
-                .contains(&w_forgotten)
-        );
-        assert!(
-            runtime
-                .v5_expired_welcomes
-                .lock()
-                .unwrap()
-                .contains(&w_kept)
-        );
+        for ids in [&runtime.v5_withdrawn_welcomes, &runtime.v5_expired_welcomes] {
+            assert!(!ids.lock().unwrap().contains(&w_forgotten));
+            assert!(ids.lock().unwrap().contains(&w_kept));
+        }
         assert_eq!(*runtime.expiries_to_record.lock().unwrap(), vec![w_kept]);
         assert_eq!(
             *runtime.welcome_delivery_changes.lock().unwrap(),
@@ -14074,8 +13564,6 @@ mod tests {
 
     #[tokio::test]
     async fn forget_group_chain_local_scrubs_predecessor_and_head_in_one_wipe() {
-        use cgka_traits::storage::OutboundFanoutStorage;
-
         let dir = tempfile::tempdir().unwrap();
         let mut bob = unit_test_runtime(dir.path(), "bob-chain");
         let kp_g1 = bob.session.fresh_key_package().await.unwrap();
@@ -14090,111 +13578,30 @@ mod tests {
         let g2 = c_g2.group_id;
         let kept = c_kept.group_id;
 
-        let extract_welcome_id = |effects: &SessionEffects| match &effects.publish[..] {
-            [PublishWork::GroupCreated { welcomes, .. }] => welcomes[0].local_id.clone(),
-            [PublishWork::FoundingGroupCreated { welcomes }] => welcomes[0].id.clone(),
-            other => panic!("unexpected create work: {other:?}"),
-        };
-        let confirm_create = |effects: &SessionEffects| match &effects.publish[..] {
-            [PublishWork::GroupCreated { pending, .. }] => Some(*pending),
-            _ => None,
-        };
-        let w_g1 = extract_welcome_id(&c_g1.effects);
-        let w_g2 = extract_welcome_id(&c_g2.effects);
-        let w_kept = extract_welcome_id(&c_kept.effects);
-        for effects in [&c_g1.effects, &c_g2.effects, &c_kept.effects] {
-            if let Some(pending) = confirm_create(effects) {
-                runtime.session.confirm_published(pending).await.unwrap();
-            }
-        }
+        let w_g1 = welcome_id(&c_g1.effects);
+        let w_g2 = welcome_id(&c_g2.effects);
+        let w_kept = welcome_id(&c_kept.effects);
+        confirm_creates(
+            &mut runtime.session,
+            &[&c_g1.effects, &c_g2.effects, &c_kept.effects],
+        )
+        .await;
 
         let ob_g1 = runtime.schedule_manual_self_update(&g1).unwrap();
         let ob_g2 = runtime.schedule_manual_self_update(&g2).unwrap();
         let ob_kept = runtime.schedule_manual_self_update(&kept).unwrap();
 
-        let mk_fanout = |gid: &GroupId, byte: u8| {
-            OutboundFanout::stage(
-                TransportPublishRequest {
-                    account_id: runtime.session.self_id(),
-                    message: TransportMessage {
-                        id: cgka_traits::MessageId::new(vec![byte; 32]),
-                        envelope: TransportEnvelope::GroupMessage {
-                            transport_group_id: vec![byte; 32],
-                        },
-                        payload: vec![byte],
-                        timestamp: Timestamp(10),
-                        causal_deps: Vec::new(),
-                        source: cgka_traits::TransportSource("unit-test".into()),
-                    },
-                    target: TransportPublishTarget::Group {
-                        group_id: gid.clone(),
-                        transport_group_id: vec![byte; 32],
-                        endpoints: vec![TransportEndpoint("wss://f.example".into())],
-                    },
-                    required_acks: 1,
-                },
-                None,
-                Some(gid.clone()),
-                1_000,
-            )
-            .unwrap()
-        };
-        let f_g1 = mk_fanout(&g1, 0x91);
-        let f_g2 = mk_fanout(&g2, 0x92);
-        let f_kept = mk_fanout(&kept, 0x93);
-        let f_g1_id = f_g1.message_id().clone();
-        let f_g2_id = f_g2.message_id().clone();
-        let f_kept_id = f_kept.message_id().clone();
-        for fanout in [&f_g1, &f_g2, &f_kept] {
-            runtime.session.storage.put_outbound_fanout(fanout).unwrap();
-        }
-
-        for gid in [&g1, &g2, &kept] {
-            runtime
-                .pending_leaf_reconciliations
-                .insert(gid.clone(), None);
-            runtime
-                .component_migration_checked_at
-                .insert(gid.clone(), Duration::from_secs(1));
-            runtime
-                .account_devices_activation_due
-                .insert(gid.clone(), cgka_traits::Timestamp(50));
-            runtime.unread_welcome_groups.push(gid.clone());
-            runtime.unread_expiry_groups.push(gid.clone());
-        }
-        runtime
-            .prepared_outbound_fanout_tails
-            .push(fanout_tails::PreparedOutboundFanoutTail::new(
-                f_g1_id.clone(),
-                Some(g1.clone()),
-                None,
-                Vec::new(),
-            ));
-        runtime
-            .prepared_outbound_fanout_tails
-            .push(fanout_tails::PreparedOutboundFanoutTail::new(
-                f_g2_id.clone(),
-                Some(g2.clone()),
-                None,
-                Vec::new(),
-            ));
-        runtime
-            .prepared_outbound_fanout_tails
-            .push(fanout_tails::PreparedOutboundFanoutTail::new(
-                f_kept_id.clone(),
-                Some(kept.clone()),
-                None,
-                Vec::new(),
-            ));
-        runtime
-            .detached_outbound_fanout_tails
-            .insert(f_g1_id.clone(), vec![1]);
-        runtime
-            .detached_outbound_fanout_tails
-            .insert(f_g2_id.clone(), vec![2]);
-        runtime
-            .detached_outbound_fanout_tails
-            .insert(f_kept_id.clone(), vec![3]);
+        let [f_g1_id, f_g2_id, f_kept_id] =
+            seed_group_fanouts(&runtime, [(&g1, 0x91), (&g2, 0x92), (&kept, 0x93)]);
+        seed_group_maps(&mut runtime, &[&g1, &g2, &kept]);
+        seed_tails(
+            &mut runtime,
+            &[
+                (&g1, &f_g1_id, 1),
+                (&g2, &f_g2_id, 2),
+                (&kept, &f_kept_id, 3),
+            ],
+        );
         runtime.session.detached_welcome_publishes.extend([
             w_g1.clone(),
             w_g2.clone(),
@@ -14291,29 +13698,7 @@ mod tests {
         assert!(!runtime.maintenance_quiet_monotonic.contains_key(&ob_g1));
         assert!(!runtime.maintenance_quiet_monotonic.contains_key(&ob_g2));
         assert!(runtime.maintenance_quiet_monotonic.contains_key(&ob_kept));
-        assert_eq!(
-            runtime
-                .prepared_outbound_fanout_tails
-                .iter()
-                .map(|t| t.message_id().clone())
-                .collect::<Vec<_>>(),
-            vec![f_kept_id.clone()]
-        );
-        assert!(
-            !runtime
-                .detached_outbound_fanout_tails
-                .contains_key(&f_g1_id)
-        );
-        assert!(
-            !runtime
-                .detached_outbound_fanout_tails
-                .contains_key(&f_g2_id)
-        );
-        assert!(
-            runtime
-                .detached_outbound_fanout_tails
-                .contains_key(&f_kept_id)
-        );
+        assert_tails(&runtime, &[&f_g1_id, &f_g2_id], &f_kept_id);
         assert_eq!(runtime.watched_welcomes, vec![w_kept.clone()]);
         assert!(!runtime.v5_prepared_welcomes.contains(&w_g1));
         assert!(!runtime.v5_prepared_welcomes.contains(&w_g2));
@@ -14324,14 +13709,12 @@ mod tests {
             vec![(kept, bob.self_id())]
         );
         let holds = runtime.session.detached_welcome_holds.lock().unwrap();
-        assert_eq!(
-            holds.get(&w_g1),
-            Some(&Some(crate::session::WelcomeHold::Withdrawn))
-        );
-        assert_eq!(
-            holds.get(&w_g2),
-            Some(&Some(crate::session::WelcomeHold::Withdrawn))
-        );
+        for welcome in [&w_g1, &w_g2] {
+            assert_eq!(
+                holds.get(welcome),
+                Some(&Some(crate::session::WelcomeHold::Withdrawn))
+            );
+        }
     }
 
     #[tokio::test]
@@ -14345,28 +13728,17 @@ mod tests {
 
         let c1 = unit_create_group_with_member(&mut runtime.session, "g1", kp1).await;
         let c2 = unit_create_group_with_member(&mut runtime.session, "g2", kp2).await;
-        let extract = |created: crate::session::CreateGroupEffects| match &created.effects.publish[..]
-        {
-            [PublishWork::FoundingGroupCreated { welcomes }] => welcomes[0].id.clone(),
-            [PublishWork::GroupCreated { welcomes, .. }] => welcomes[0].local_id.clone(),
-            other => panic!("unexpected create work: {other:?}"),
-        };
-        let w1 = extract(c1);
-        let w2 = extract(c2);
-        assert!(matches!(
-            runtime
-                .session
-                .expire_sent_welcome(&w1, Timestamp(u64::MAX))
-                .unwrap(),
-            Some(crate::session::WelcomeExpiry::Unrecorded)
-        ));
-        assert!(matches!(
-            runtime
-                .session
-                .expire_sent_welcome(&w2, Timestamp(u64::MAX))
-                .unwrap(),
-            Some(crate::session::WelcomeExpiry::Unrecorded)
-        ));
+        let w1 = welcome_id(&c1.effects);
+        let w2 = welcome_id(&c2.effects);
+        for id in [&w1, &w2] {
+            assert!(matches!(
+                runtime
+                    .session
+                    .expire_sent_welcome(id, Timestamp(u64::MAX))
+                    .unwrap(),
+                Some(crate::session::WelcomeExpiry::Unrecorded)
+            ));
+        }
 
         // Fail `record_sent_welcome_expiry` on UPDATE so both `v5_expired_welcomes`
         // and `expiries_to_record` retain failed retries across the real code path.
