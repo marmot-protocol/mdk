@@ -222,24 +222,15 @@ fn openmls_listing_leaves_out_only_rows_the_filter_excludes() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     let labels = seed_listing_rows(&store);
 
+    let graph = |filter| listed(&store, &labels, &GRAPH_STATES, 0, filter);
     assert_eq!(
-        listed(
-            &store,
-            &labels,
-            &GRAPH_STATES,
-            0,
-            OpenMlsContentFilter::Commits
-        ),
+        graph(OpenMlsContentFilter::Commits),
         ["commit@2", "fresh commit@3", "unreadable", "pending app@1"]
     );
     assert_eq!(
-        listed(
-            &store,
-            &labels,
-            &GRAPH_STATES,
-            0,
-            OpenMlsContentFilter::WithoutProcessedApplicationsThrough(EpochId(2)),
-        ),
+        graph(OpenMlsContentFilter::WithoutProcessedApplicationsThrough(
+            EpochId(2)
+        )),
         [
             "commit@2",
             "proposal@3",
@@ -252,13 +243,7 @@ fn openmls_listing_leaves_out_only_rows_the_filter_excludes() {
         ]
     );
     assert_eq!(
-        listed(
-            &store,
-            &labels,
-            &GRAPH_STATES,
-            0,
-            OpenMlsContentFilter::WithoutProcessedApplications,
-        ),
+        graph(OpenMlsContentFilter::WithoutProcessedApplications),
         [
             "commit@2",
             "proposal@3",
@@ -283,44 +268,20 @@ fn openmls_listing_leaves_out_only_rows_the_filter_excludes() {
     // Rows with no OpenMLS message, as retained outbound Welcomes are, and
     // the rows only the engine can judge.
     assert_eq!(
-        listed(
-            &store,
-            &labels,
-            &GRAPH_STATES,
-            0,
-            OpenMlsContentFilter::NoOpenMlsMessage,
-        ),
+        graph(OpenMlsContentFilter::NoOpenMlsMessage),
         ["own-echo marker", "unreadable", "pending app@1"]
     );
     assert_eq!(
-        listed(
-            &store,
-            &labels,
-            &GRAPH_STATES,
-            0,
-            OpenMlsContentFilter::ApplicationsAt(EpochId(3)),
-        ),
+        graph(OpenMlsContentFilter::ApplicationsAt(EpochId(3))),
         ["app@3", "unreadable", "pending app@1"]
     );
     assert_eq!(
-        listed(
-            &store,
-            &labels,
-            &GRAPH_STATES,
-            0,
-            OpenMlsContentFilter::ApplicationsAt(EpochId(1)),
-        ),
+        graph(OpenMlsContentFilter::ApplicationsAt(EpochId(1))),
         ["app@1", "fresh app@1", "unreadable", "pending app@1"]
     );
     // No classified application holds an epoch beyond SQLite's INTEGER range.
     assert_eq!(
-        listed(
-            &store,
-            &labels,
-            &GRAPH_STATES,
-            0,
-            OpenMlsContentFilter::ApplicationsAt(EpochId(u64::MAX)),
-        ),
+        graph(OpenMlsContentFilter::ApplicationsAt(EpochId(u64::MAX))),
         ["unreadable", "pending app@1"]
     );
     // An epoch bound beyond SQLite's INTEGER range keeps no classified
@@ -349,9 +310,10 @@ fn horizon_listing_returns_commits_and_proposals_in_an_epoch_range() {
         through: EpochId(through),
     };
 
+    let horizon = |from, through| listed(&store, &labels, &GRAPH_STATES, 0, between(from, through));
     // Rows the backend cannot classify come back for the caller to judge.
     assert_eq!(
-        listed(&store, &labels, &GRAPH_STATES, 0, between(0, 9)),
+        horizon(0, 9),
         [
             "commit@2",
             "proposal@3",
@@ -360,40 +322,18 @@ fn horizon_listing_returns_commits_and_proposals_in_an_epoch_range() {
             "pending app@1"
         ]
     );
-    assert_eq!(
-        listed(&store, &labels, &GRAPH_STATES, 0, between(3, 3)),
-        [
-            "proposal@3",
-            "fresh commit@3",
-            "unreadable",
-            "pending app@1"
-        ]
-    );
-    assert_eq!(
-        listed(&store, &labels, &GRAPH_STATES, 0, between(0, 2)),
-        ["commit@2", "unreadable", "pending app@1"]
-    );
+    let epoch_three = [
+        "proposal@3",
+        "fresh commit@3",
+        "unreadable",
+        "pending app@1",
+    ];
+    assert_eq!(horizon(3, 3), epoch_three);
+    assert_eq!(horizon(0, 2), ["commit@2", "unreadable", "pending app@1"]);
     // No classified row holds an epoch beyond SQLite's INTEGER range, and a
     // bound beyond it keeps every one below.
-    assert_eq!(
-        listed(
-            &store,
-            &labels,
-            &GRAPH_STATES,
-            0,
-            between(u64::MAX, u64::MAX)
-        ),
-        ["unreadable", "pending app@1"]
-    );
-    assert_eq!(
-        listed(&store, &labels, &GRAPH_STATES, 0, between(3, u64::MAX)),
-        [
-            "proposal@3",
-            "fresh commit@3",
-            "unreadable",
-            "pending app@1"
-        ]
-    );
+    assert_eq!(horizon(u64::MAX, u64::MAX), ["unreadable", "pending app@1"]);
+    assert_eq!(horizon(3, u64::MAX), epoch_three);
     // The row epoch floor and the state list still apply.
     assert_eq!(
         listed(&store, &labels, &GRAPH_STATES, 3, between(0, 9)),

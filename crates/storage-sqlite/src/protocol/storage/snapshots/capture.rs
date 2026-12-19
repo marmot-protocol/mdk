@@ -10,10 +10,7 @@ use crate::protocol::storage::messages::ordered_messages_on_connection;
 use crate::protocol::storage::record_codec::decode_group;
 #[cfg(feature = "test-conformance-replay")]
 use crate::serialize;
-use crate::{
-    SqliteAccountStorage, SqliteResultExt, base::codec::SensitiveBytes,
-    base::connection::retry_on_busy, deserialize,
-};
+use crate::{SqliteAccountStorage, SqliteResultExt, base::codec::SensitiveBytes, deserialize};
 use cgka_traits::storage::{StorageError, StorageResult};
 use cgka_traits::types::GroupId;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
@@ -98,21 +95,9 @@ pub(super) fn create(
     name: &str,
     scope: SnapshotScope,
 ) -> StorageResult<()> {
-    if store.connection.is_current_thread_transaction_owner() {
-        let conn = store.lock()?;
+    store.with_immediate_write(|conn| {
         store.connection.note_openmls_write_keeping_group_state();
-        return create_on_connection(&conn, group_id, name, scope);
-    }
-
-    retry_on_busy(|| {
-        let mut conn = store.lock()?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .storage()?;
-        store.connection.note_openmls_write_keeping_group_state();
-        create_on_connection(&tx, group_id, name, scope)?;
-        tx.commit().storage()?;
-        Ok(())
+        create_on_connection(conn, group_id, name, scope)
     })
 }
 
@@ -205,18 +190,17 @@ pub(super) fn capture_group_state(
 }
 
 #[cfg(feature = "test-conformance-replay")]
-pub(super) fn export(store: &SqliteAccountStorage, group_id: &GroupId) -> StorageResult<Vec<u8>> {
+pub(crate) fn export_replay(
+    store: &SqliteAccountStorage,
+    group_id: &GroupId,
+) -> StorageResult<Vec<u8>> {
     let conn = store.lock()?;
-    let convergence_pass = conn
-        .query_row_cached(
-            "SELECT record FROM cgka_convergence_passes WHERE group_id = ?1",
-            params![group_id.as_slice()],
-            |row| row.get::<_, Vec<u8>>(0),
-        )
-        .optional()
-        .storage()?
-        .map(|record| deserialize(&record))
-        .transpose()?;
+    let convergence_pass = super::super::read_record(
+        &conn,
+        "SELECT record FROM cgka_convergence_passes WHERE group_id = ?1",
+        params![group_id.as_slice()],
+        deserialize,
+    )?;
     serialize(&ReplaySnapshot {
         version: REPLAY_SNAPSHOT_VERSION,
         group: capture_snapshot(&conn, group_id, SnapshotScope::Full)?,

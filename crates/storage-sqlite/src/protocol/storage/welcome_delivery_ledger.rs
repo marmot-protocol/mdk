@@ -6,18 +6,18 @@
 //! Inherent methods for the session's own storage handle, not a storage
 //! trait: the engine never reads or writes these records.
 
-use crate::base::connection::{CachedSql, retry_on_busy};
+use crate::base::connection::CachedSql;
 use crate::{SqliteAccountStorage, SqliteResultExt, deserialize, serialize};
 use cgka_traits::maintenance::{DurableTransportFanout, WelcomeDeliveryRecord};
 use cgka_traits::storage::{MaintenanceStorage, StorageResult};
 use cgka_traits::types::{GroupId, MessageId};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::params;
 
 impl SqliteAccountStorage {
     /// Write one Welcome's record, replacing any stored for it.
     pub fn put_welcome_delivery_record(&self, record: &WelcomeDeliveryRecord) -> StorageResult<()> {
         let bytes = serialize(record)?;
-        self.write_welcome_delivery_ledger(|| {
+        self.retry_write(|| {
             self.lock()?
                 .execute_cached(
                     "INSERT INTO cgka_welcome_delivery_ledger (welcome_id, group_id, record)
@@ -30,7 +30,8 @@ impl SqliteAccountStorage {
                     ],
                 )
                 .storage()
-        })
+        })?;
+        Ok(())
     }
 
     /// The record of the Welcome `welcome_id`, if one is stored.
@@ -38,16 +39,12 @@ impl SqliteAccountStorage {
         &self,
         welcome_id: &MessageId,
     ) -> StorageResult<Option<WelcomeDeliveryRecord>> {
-        self.lock()?
-            .query_row_cached(
-                "SELECT record FROM cgka_welcome_delivery_ledger WHERE welcome_id = ?1",
-                params![welcome_id.as_slice()],
-                |row| row.get::<_, Vec<u8>>(0),
-            )
-            .optional()
-            .storage()?
-            .map(|bytes| deserialize(&bytes))
-            .transpose()
+        super::read_record(
+            &*self.lock()?,
+            "SELECT record FROM cgka_welcome_delivery_ledger WHERE welcome_id = ?1",
+            params![welcome_id.as_slice()],
+            deserialize,
+        )
     }
 
     /// Every stored record, or only `group_id`'s, in the order they were
@@ -56,26 +53,19 @@ impl SqliteAccountStorage {
         &self,
         group_id: Option<&GroupId>,
     ) -> StorageResult<Vec<WelcomeDeliveryRecord>> {
-        let connection = self.lock()?;
-        let records = match group_id {
-            Some(group_id) => connection
-                .prepare_cached(
-                    "SELECT record FROM cgka_welcome_delivery_ledger
+        match group_id {
+            Some(group_id) => self.list_records(
+                "SELECT record FROM cgka_welcome_delivery_ledger
                      WHERE group_id = ?1 ORDER BY rowid",
-                )
-                .storage()?
-                .query_map(params![group_id.as_slice()], |row| row.get::<_, Vec<u8>>(0))
-                .storage()?
-                .collect::<Result<Vec<_>, _>>(),
-            None => connection
-                .prepare_cached("SELECT record FROM cgka_welcome_delivery_ledger ORDER BY rowid")
-                .storage()?
-                .query_map([], |row| row.get::<_, Vec<u8>>(0))
-                .storage()?
-                .collect::<Result<Vec<_>, _>>(),
+                params![group_id.as_slice()],
+                deserialize,
+            ),
+            None => self.list_records(
+                "SELECT record FROM cgka_welcome_delivery_ledger ORDER BY rowid",
+                [],
+                deserialize,
+            ),
         }
-        .storage()?;
-        records.iter().map(|bytes| deserialize(bytes)).collect()
     }
 
     /// Save a Welcome's retry record and the change to its delivery record in
@@ -128,18 +118,6 @@ impl SqliteAccountStorage {
             }
             Ok(())
         })
-    }
-
-    fn write_welcome_delivery_ledger(
-        &self,
-        write: impl Fn() -> StorageResult<usize>,
-    ) -> StorageResult<()> {
-        if self.connection.is_current_thread_transaction_owner() {
-            write()?;
-        } else {
-            retry_on_busy(write)?;
-        }
-        Ok(())
     }
 }
 

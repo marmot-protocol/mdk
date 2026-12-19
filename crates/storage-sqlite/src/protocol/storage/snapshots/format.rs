@@ -2,7 +2,9 @@ use super::rows::{
     GroupStateCheckpoint, OpenMlsValueSnapshot, OrderedMessage, OrderedQueuedOutbound, Snapshot,
 };
 use crate::base::codec::{SensitiveBytes, serialize_sensitive};
-use crate::protocol::storage::record_codec::{decode_group_binary, encode_group};
+use crate::protocol::storage::record_codec::{
+    Decoder, MAX_FIELD_LEN, MAX_LIST_ITEMS, decode_group_binary, encode_group,
+};
 use crate::{deserialize, i64_to_u64, message_state_from_i64, message_state_to_i64, serialize};
 use cgka_traits::message::MessageRecord;
 use cgka_traits::storage::{StorageError, StorageResult};
@@ -12,8 +14,6 @@ use serde::de::DeserializeOwned;
 const SNAPSHOT_MAGIC: &[u8; 4] = b"MDKS";
 const SNAPSHOT_VERSION_V2: u16 = 2;
 const SNAPSHOT_VERSION: u16 = 3;
-const MAX_FIELD_LEN: usize = 1 << 30;
-const MAX_LIST_ITEMS: usize = 1 << 20;
 
 // Borrow captured state so checkpoint encoding copies each OpenMLS value only
 // into the final zeroizing envelope, never into an intermediate Snapshot.
@@ -360,8 +360,7 @@ impl Encoder {
         for (index, value) in values.iter().enumerate() {
             encode(value, index, &mut body)?;
         }
-        let body = body.finish_unchecked()?;
-        self.var(body.as_slice())
+        self.var(body.out.as_slice())
     }
 
     fn option_list<T>(
@@ -378,10 +377,6 @@ impl Encoder {
         }
     }
 
-    fn finish_unchecked(self) -> StorageResult<SensitiveBytes> {
-        Ok(self.out)
-    }
-
     fn finish(self) -> StorageResult<SensitiveBytes> {
         if self.out.len() != self.expected_len || self.out.capacity() != self.expected_len {
             return Err(serialization(format!(
@@ -394,62 +389,10 @@ impl Encoder {
     }
 }
 
-struct Decoder<'a> {
-    remaining: &'a [u8],
-}
-
-impl<'a> Decoder<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { remaining: bytes }
-    }
-
-    fn expect(&mut self, expected: &[u8], label: &str) -> StorageResult<()> {
-        if !self.remaining.starts_with(expected) {
-            return Err(serialization(format!("invalid {label}")));
-        }
-        self.remaining = &self.remaining[expected.len()..];
-        Ok(())
-    }
-
-    fn take(&mut self, len: usize, label: &str) -> StorageResult<&'a [u8]> {
-        if self.remaining.len() < len {
-            return Err(serialization(format!("truncated {label}")));
-        }
-        let value = &self.remaining[..len];
-        self.remaining = &self.remaining[len..];
-        Ok(value)
-    }
-
-    fn u8(&mut self, label: &str) -> StorageResult<u8> {
-        Ok(self.take(1, label)?[0])
-    }
-
-    fn u16(&mut self, label: &str) -> StorageResult<u16> {
-        let bytes = self.take(2, label)?;
-        Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
-    }
-
-    fn u64(&mut self, label: &str) -> StorageResult<u64> {
-        let bytes = self.take(8, label)?;
-        let mut value = [0_u8; 8];
-        value.copy_from_slice(bytes);
-        Ok(u64::from_be_bytes(value))
-    }
-
+impl Decoder<'_> {
     fn i64_from_u64(&mut self, label: &str) -> StorageResult<i64> {
         i64::try_from(self.u64(label)?)
             .map_err(|_| serialization(format!("{label} exceeds SQLite integer range")))
-    }
-
-    fn var(&mut self, label: &str) -> StorageResult<&'a [u8]> {
-        let (len, prefix_len) = cgka_traits::app_components::decode_quic_varint(self.remaining)
-            .map_err(|error| serialization(format!("{label} length: {error}")))?;
-        let len = usize::try_from(len).map_err(|_| serialization(format!("{label} too large")))?;
-        if len > MAX_FIELD_LEN {
-            return Err(serialization(format!("{label} exceeds format limit")));
-        }
-        self.take(prefix_len, label)?;
-        self.take(len, label)
     }
 
     fn json<T: DeserializeOwned>(&mut self, label: &str) -> StorageResult<T> {
@@ -473,23 +416,6 @@ impl<'a> Decoder<'a> {
             .transpose()
     }
 
-    fn list<T>(
-        &mut self,
-        label: &str,
-        mut decode: impl FnMut(&mut Decoder<'_>) -> StorageResult<T>,
-    ) -> StorageResult<Vec<T>> {
-        let body = self.var(label)?;
-        let mut decoder = Decoder::new(body);
-        let mut values = Vec::new();
-        while !decoder.remaining.is_empty() {
-            if values.len() == MAX_LIST_ITEMS {
-                return Err(serialization(format!("{label} exceeds item limit")));
-            }
-            values.push(decode(&mut decoder)?);
-        }
-        Ok(values)
-    }
-
     fn option_list<T>(
         &mut self,
         label: &str,
@@ -501,14 +427,6 @@ impl<'a> Decoder<'a> {
             value => Err(serialization(format!(
                 "invalid option discriminant {value}"
             ))),
-        }
-    }
-
-    fn finish(self, label: &str) -> StorageResult<()> {
-        if self.remaining.is_empty() {
-            Ok(())
-        } else {
-            Err(serialization(format!("{label} has trailing bytes")))
         }
     }
 }

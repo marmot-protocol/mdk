@@ -3,23 +3,19 @@ use crate::{SqliteAccountStorage, SqliteResultExt, deserialize, serialize};
 use cgka_traits::convergence_pass::DurableConvergencePass;
 use cgka_traits::storage::{ConvergencePassStorage, StorageResult};
 use cgka_traits::types::GroupId;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::params;
 
 impl ConvergencePassStorage for SqliteAccountStorage {
     fn convergence_pass(
         &self,
         group_id: &GroupId,
     ) -> StorageResult<Option<DurableConvergencePass>> {
-        let encoded: Option<Vec<u8>> = self
-            .lock()?
-            .query_row_cached(
-                "SELECT record FROM cgka_convergence_passes WHERE group_id = ?1",
-                params![group_id.as_slice()],
-                |row| row.get(0),
-            )
-            .optional()
-            .storage()?;
-        encoded.map(|record| deserialize(&record)).transpose()
+        super::read_record(
+            &*self.lock()?,
+            "SELECT record FROM cgka_convergence_passes WHERE group_id = ?1",
+            params![group_id.as_slice()],
+            deserialize,
+        )
     }
 
     fn put_convergence_pass(&self, pass: &DurableConvergencePass) -> StorageResult<()> {
