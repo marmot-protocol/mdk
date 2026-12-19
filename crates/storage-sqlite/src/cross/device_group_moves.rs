@@ -161,65 +161,40 @@ mod tests {
             "CREATE TRIGGER fail_move_expectation_consume BEFORE DELETE ON cgka_device_group_welcome_expectations
             BEGIN SELECT RAISE(FAIL, 'move expectation consume failed'); END;"
         ).unwrap();
-        let error = store
-            .accept_device_group_welcome(&expected, Timestamp(3))
-            .unwrap_err();
+        let accept = || store.accept_device_group_welcome(&expected, Timestamp(3));
+        let movement = || app.device_group_move(&expected.group_id).unwrap().unwrap();
+        let expectation = || {
+            store
+                .device_group_welcome_expectation(&expected.group_id)
+                .unwrap()
+        };
+        let error = accept().unwrap_err();
         assert!(
             matches!(error, StorageError::Backend(ref message) if message.contains("move expectation consume failed")),
             "{error:?}"
         );
-        assert_eq!(
-            app.device_group_move(&expected.group_id)
-                .unwrap()
-                .unwrap()
-                .phase,
-            DeviceGroupMovePhase::Waiting
-        );
+        assert_eq!(movement().phase, DeviceGroupMovePhase::Waiting);
         assert!(app.device_group_joins().unwrap().is_empty());
-        assert_eq!(
-            store
-                .device_group_welcome_expectation(&expected.group_id)
-                .unwrap(),
-            Some(expected.clone())
-        );
+        assert_eq!(expectation().as_ref(), Some(&expected));
         store
             .lock()
             .unwrap()
             .execute_batch("DROP TRIGGER fail_move_expectation_consume")
             .unwrap();
-        assert!(
-            store
-                .accept_device_group_welcome(&expected, Timestamp(3))
-                .unwrap()
-        );
-        assert_eq!(
-            app.device_group_move(&expected.group_id)
-                .unwrap()
-                .unwrap()
-                .phase,
-            DeviceGroupMovePhase::Joined
-        );
+        assert!(accept().unwrap());
+        assert_eq!(movement().phase, DeviceGroupMovePhase::Joined);
         assert_eq!(
             app.device_group_joins().unwrap(),
             vec![(hex::encode(expected.group_id.as_slice()), 3)]
         );
-        assert!(
-            store
-                .device_group_welcome_expectation(&expected.group_id)
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(
-            app.device_group(&original_hex).unwrap().unwrap().trust,
-            DeviceGroupTrust::Created
-        );
-        assert_eq!(
-            app.device_group(&hex::encode(expected.group_id.as_slice()))
-                .unwrap()
-                .unwrap()
-                .trust,
-            DeviceGroupTrust::AwaitingWelcome
-        );
+        assert!(expectation().is_none());
+        let expected_hex = hex::encode(expected.group_id.as_slice());
+        let trust = |id: &str| app.device_group(id).unwrap().unwrap().trust;
+        let assert_previous_trust = || {
+            assert_eq!(trust(&original_hex), DeviceGroupTrust::Created);
+            assert_eq!(trust(&expected_hex), DeviceGroupTrust::AwaitingWelcome);
+        };
+        assert_previous_trust();
         // The caller's selected-proof boundary is owned by the native/app
         // move owner. Here a late bootstrap failure must roll back the trust
         // cut, capture and old debt retirement together.
@@ -261,56 +236,34 @@ mod tests {
         app.owe_history_delivery("ab", &need.issuer_slot_hex, 4)
             .unwrap();
         let owed = app.unsent_history_deliveries().unwrap();
-        let movement = app.device_group_move(&expected.group_id).unwrap().unwrap();
+        let movement = movement();
+        let commit = || store.commit_device_group_move_made(&movement, &source, &target, 5);
         store.lock().unwrap().execute_batch("CREATE TRIGGER fail_move_bootstrap BEFORE UPDATE OF request_owed ON small_state_sync WHEN NEW.request_owed = 1 BEGIN SELECT RAISE(ABORT, 'move bootstrap failed'); END;").unwrap();
-        let error = store
-            .commit_device_group_move_made(&movement, &source, &target, 5)
-            .unwrap_err();
+        let error = commit().unwrap_err();
         assert!(
             matches!(error, StorageError::Backend(ref message) if message.contains("move bootstrap failed")),
             "{error:?}"
         );
+        assert_previous_trust();
         assert_eq!(
-            app.device_group(&original_hex).unwrap().unwrap().trust,
-            DeviceGroupTrust::Created
-        );
-        assert_eq!(
-            app.device_group(&hex::encode(expected.group_id.as_slice()))
+            app.private_key_package_need(&need.issuer_slot_hex)
                 .unwrap()
-                .unwrap()
-                .trust,
-            DeviceGroupTrust::AwaitingWelcome
-        );
-        assert_eq!(
-            app.private_key_package_need(&need.issuer_slot_hex).unwrap(),
-            Some(need.clone())
+                .as_ref(),
+            Some(&need)
         );
         assert_eq!(app.unsent_history_deliveries().unwrap(), owed);
         assert_eq!(
-            app.device_group_move(&expected.group_id).unwrap(),
-            Some(movement.clone())
+            app.device_group_move(&expected.group_id).unwrap().as_ref(),
+            Some(&movement)
         );
         store
             .lock()
             .unwrap()
             .execute_batch("DROP TRIGGER fail_move_bootstrap")
             .unwrap();
-        assert!(
-            store
-                .commit_device_group_move_made(&movement, &source, &target, 5)
-                .unwrap()
-        );
-        assert_eq!(
-            app.device_group(&original_hex).unwrap().unwrap().trust,
-            DeviceGroupTrust::Untrusted
-        );
-        assert_eq!(
-            app.device_group(&hex::encode(expected.group_id.as_slice()))
-                .unwrap()
-                .unwrap()
-                .trust,
-            DeviceGroupTrust::Linked
-        );
+        assert!(commit().unwrap());
+        assert_eq!(trust(&original_hex), DeviceGroupTrust::Untrusted);
+        assert_eq!(trust(&expected_hex), DeviceGroupTrust::Linked);
         assert!(
             app.private_key_package_need(&need.issuer_slot_hex)
                 .unwrap()
@@ -338,9 +291,7 @@ mod tests {
             ([7; 32], 4, false)
         );
         assert!(
-            !store
-                .commit_device_group_move_made(&movement, &source, &target, 5)
-                .unwrap(),
+            !commit().unwrap(),
             "stale Made cannot cut another current trust"
         );
     }
