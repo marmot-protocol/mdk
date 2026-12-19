@@ -4,8 +4,29 @@ use cgka_conformance_simulator::convergence::{
 };
 use cgka_traits::CommitOrderingPriority;
 
-fn digest(byte: u8) -> [u8; 32] {
-    [byte; 32]
+const POLICY: ConvergencePolicy = ConvergencePolicy {
+    max_rewind_commits: 5,
+    witness_quorum_senders_per_epoch: 10,
+    witness_quorum_epochs: 2,
+    max_witness_override_depth: 2,
+};
+
+fn branch(
+    id: &str,
+    fork_epoch: u64,
+    tip_epoch: u64,
+    committer: &[u8],
+    digest: u8,
+) -> BranchCandidate {
+    BranchCandidate {
+        id: id.into(),
+        fork_epoch,
+        tip_epoch,
+        tip_priority: CommitOrderingPriority::Ordinary,
+        tip_committer: committer.to_vec(),
+        tip_digest: [digest; 32],
+        app_witnesses: vec![],
+    }
 }
 
 fn witness(epoch: u64, sender: &str) -> AppWitness {
@@ -15,61 +36,8 @@ fn witness(epoch: u64, sender: &str) -> AppWitness {
     }
 }
 
-#[test]
-fn equal_depth_fork_uses_app_witnesses_before_digest_tiebreak() {
-    let policy = ConvergencePolicy {
-        max_rewind_commits: 5,
-        witness_quorum_senders_per_epoch: 10,
-        witness_quorum_epochs: 2,
-        max_witness_override_depth: 2,
-    };
-    let heavily_witnessed = BranchCandidate {
-        id: "heavily-witnessed".into(),
-        fork_epoch: 1,
-        tip_epoch: 3,
-        tip_priority: CommitOrderingPriority::Ordinary,
-        tip_committer: b"a".to_vec(),
-        tip_digest: digest(0xff),
-        app_witnesses: vec![
-            witness(2, "alice"),
-            witness(2, "bob"),
-            witness(2, "bob"),
-            witness(3, "carol"),
-        ],
-    };
-    let lower_digest = BranchCandidate {
-        id: "lower-digest".into(),
-        fork_epoch: 1,
-        tip_epoch: 3,
-        tip_priority: CommitOrderingPriority::Ordinary,
-        tip_committer: b"a".to_vec(),
-        tip_digest: digest(0x00),
-        app_witnesses: vec![witness(2, "alice")],
-    };
-
-    let candidates = [heavily_witnessed.clone(), lower_digest];
-    let winner = select_canonical_branch(3, &candidates, &policy).expect("one branch should win");
-
-    assert_eq!(winner.id, heavily_witnessed.id);
-    assert_eq!(heavily_witnessed.score(&policy).valid_commit_depth, 2);
-    assert_eq!(heavily_witnessed.score(&policy).app_witness_score, 3);
-}
-
-#[test]
-fn witness_quorum_can_override_small_commit_depth_lead() {
-    let policy = ConvergencePolicy {
-        max_rewind_commits: 5,
-        witness_quorum_senders_per_epoch: 3,
-        witness_quorum_epochs: 2,
-        max_witness_override_depth: 2,
-    };
-    let live_branch = BranchCandidate {
-        id: "live".into(),
-        fork_epoch: 1,
-        tip_epoch: 4,
-        tip_priority: CommitOrderingPriority::Ordinary,
-        tip_committer: b"a".to_vec(),
-        tip_digest: digest(0xff),
+fn live_branch() -> BranchCandidate {
+    BranchCandidate {
         app_witnesses: vec![
             witness(2, "alice"),
             witness(2, "bob"),
@@ -78,22 +46,53 @@ fn witness_quorum_can_override_small_commit_depth_lead() {
             witness(3, "bob"),
             witness(3, "carol"),
         ],
+        ..branch("live", 1, 4, b"a", 0xff)
+    }
+}
+
+#[test]
+fn equal_depth_fork_uses_app_witnesses_before_digest_tiebreak() {
+    let policy = POLICY;
+    let heavily_witnessed = BranchCandidate {
+        app_witnesses: vec![
+            witness(2, "alice"),
+            witness(2, "bob"),
+            witness(2, "bob"),
+            witness(3, "carol"),
+        ],
+        ..branch("heavily-witnessed", 1, 3, b"a", 0xff)
     };
+    let lower_digest = BranchCandidate {
+        app_witnesses: vec![witness(2, "alice")],
+        ..branch("lower-digest", 1, 3, b"a", 0x00)
+    };
+
+    let candidates = [heavily_witnessed, lower_digest];
+    let winner = select_canonical_branch(3, &candidates, &policy).expect("one branch should win");
+
+    assert_eq!(winner.id, "heavily-witnessed");
+    let score = winner.score(&policy);
+    assert_eq!(score.valid_commit_depth, 2);
+    assert_eq!(score.app_witness_score, 3);
+}
+
+#[test]
+fn witness_quorum_can_override_small_commit_depth_lead() {
+    let policy = ConvergencePolicy {
+        witness_quorum_senders_per_epoch: 3,
+        ..POLICY
+    };
+    let live_branch = live_branch();
     let withheld_branch = BranchCandidate {
-        id: "withheld".into(),
-        fork_epoch: 1,
-        tip_epoch: 6,
-        tip_priority: CommitOrderingPriority::Ordinary,
-        tip_committer: b"a".to_vec(),
-        tip_digest: digest(0x00),
         app_witnesses: vec![witness(2, "mallory")],
+        ..branch("withheld", 1, 6, b"a", 0x00)
     };
-    let candidates = [live_branch.clone(), withheld_branch];
+    let candidates = [live_branch, withheld_branch];
 
     let winner = select_canonical_branch(6, &candidates, &policy).expect("one branch should win");
 
-    assert_eq!(winner.id, live_branch.id);
-    assert!(live_branch.score(&policy).witness_quorum_met);
+    assert_eq!(winner.id, "live");
+    assert!(winner.score(&policy).witness_quorum_met);
 }
 
 #[test]
@@ -101,56 +100,24 @@ fn witness_quorum_does_not_override_large_commit_depth_lead() {
     let policy = ConvergencePolicy {
         max_rewind_commits: 8,
         witness_quorum_senders_per_epoch: 3,
-        witness_quorum_epochs: 2,
-        max_witness_override_depth: 2,
+        ..POLICY
     };
-    let live_branch = BranchCandidate {
-        id: "live".into(),
-        fork_epoch: 1,
-        tip_epoch: 4,
-        tip_priority: CommitOrderingPriority::Ordinary,
-        tip_committer: b"a".to_vec(),
-        tip_digest: digest(0xff),
-        app_witnesses: vec![
-            witness(2, "alice"),
-            witness(2, "bob"),
-            witness(2, "carol"),
-            witness(3, "alice"),
-            witness(3, "bob"),
-            witness(3, "carol"),
-        ],
-    };
-    let much_longer_branch = BranchCandidate {
-        id: "much-longer".into(),
-        fork_epoch: 1,
-        tip_epoch: 7,
-        tip_priority: CommitOrderingPriority::Ordinary,
-        tip_committer: b"a".to_vec(),
-        tip_digest: digest(0x00),
-        app_witnesses: vec![],
-    };
-    let candidates = [live_branch, much_longer_branch.clone()];
+    let live_branch = live_branch();
+    let much_longer_branch = branch("much-longer", 1, 7, b"a", 0x00);
+    let candidates = [live_branch, much_longer_branch];
 
     let winner = select_canonical_branch(7, &candidates, &policy).expect("one branch should win");
 
-    assert_eq!(winner.id, much_longer_branch.id);
+    assert_eq!(winner.id, "much-longer");
 }
 
 #[test]
 fn app_witnesses_count_distinct_senders_per_epoch() {
     let policy = ConvergencePolicy {
-        max_rewind_commits: 5,
         witness_quorum_senders_per_epoch: 2,
-        witness_quorum_epochs: 2,
-        max_witness_override_depth: 2,
+        ..POLICY
     };
     let branch = BranchCandidate {
-        id: "witnessed".into(),
-        fork_epoch: 1,
-        tip_epoch: 3,
-        tip_priority: CommitOrderingPriority::Ordinary,
-        tip_committer: b"a".to_vec(),
-        tip_digest: digest(0x01),
         app_witnesses: vec![
             witness(2, "alice"),
             witness(2, "alice"),
@@ -159,109 +126,62 @@ fn app_witnesses_count_distinct_senders_per_epoch() {
             witness(3, "alice"),
             witness(3, "bob"),
         ],
+        ..branch("witnessed", 1, 3, b"a", 0x01)
     };
 
-    assert_eq!(branch.score(&policy).app_witness_score, 4);
-    assert!(branch.score(&policy).witness_quorum_met);
+    let score = branch.score(&policy);
+    assert_eq!(score.app_witness_score, 4);
+    assert!(score.witness_quorum_met);
 }
 
 #[test]
 fn stale_branch_is_ineligible_beyond_rewind_horizon() {
-    let policy = ConvergencePolicy {
-        max_rewind_commits: 5,
-        witness_quorum_senders_per_epoch: 10,
-        witness_quorum_epochs: 2,
-        max_witness_override_depth: 2,
-    };
+    let policy = POLICY;
     let stale = BranchCandidate {
-        id: "stale".into(),
-        fork_epoch: 4,
-        tip_epoch: 7,
-        tip_priority: CommitOrderingPriority::Ordinary,
-        tip_committer: b"a".to_vec(),
-        tip_digest: digest(0x00),
         app_witnesses: vec![witness(5, "alice")],
+        ..branch("stale", 4, 7, b"a", 0x00)
     };
-    let fresh = BranchCandidate {
-        id: "fresh".into(),
-        fork_epoch: 6,
-        tip_epoch: 8,
-        tip_priority: CommitOrderingPriority::Ordinary,
-        tip_committer: b"a".to_vec(),
-        tip_digest: digest(0xff),
-        app_witnesses: vec![],
-    };
-    let candidates = [stale.clone(), fresh.clone()];
-
+    let fresh = branch("fresh", 6, 8, b"a", 0xff);
     assert!(!is_branch_eligible(10, &stale, &policy));
     assert!(is_branch_eligible(10, &fresh, &policy));
+    let candidates = [stale, fresh];
     let winner =
         select_canonical_branch(10, &candidates, &policy).expect("fresh branch should win");
-    assert_eq!(winner.id, fresh.id);
+    assert_eq!(winner.id, "fresh");
 }
 
 #[test]
 fn digest_tiebreak_picks_lower_digest_after_commit_and_witness_ties() {
-    let policy = ConvergencePolicy {
-        max_rewind_commits: 5,
-        witness_quorum_senders_per_epoch: 10,
-        witness_quorum_epochs: 2,
-        max_witness_override_depth: 2,
-    };
+    let policy = POLICY;
     let higher_digest = BranchCandidate {
-        id: "higher-digest".into(),
-        fork_epoch: 1,
-        tip_epoch: 3,
-        tip_priority: CommitOrderingPriority::Ordinary,
-        tip_committer: b"a".to_vec(),
-        tip_digest: digest(0xff),
         app_witnesses: vec![witness(2, "alice")],
+        ..branch("higher-digest", 1, 3, b"a", 0xff)
     };
     let lower_digest = BranchCandidate {
-        id: "lower-digest".into(),
-        fork_epoch: 1,
-        tip_epoch: 3,
-        tip_priority: CommitOrderingPriority::Ordinary,
-        tip_committer: b"a".to_vec(),
-        tip_digest: digest(0x00),
         app_witnesses: vec![witness(2, "alice")],
+        ..branch("lower-digest", 1, 3, b"a", 0x00)
     };
-    let candidates = [higher_digest, lower_digest.clone()];
+    let candidates = [higher_digest, lower_digest];
 
     let winner = select_canonical_branch(3, &candidates, &policy).expect("one branch should win");
 
-    assert_eq!(winner.id, lower_digest.id);
+    assert_eq!(winner.id, "lower-digest");
 }
 
 #[test]
 fn app_witness_score_beats_priority_after_depth_and_quorum_ties() {
-    let policy = ConvergencePolicy {
-        max_rewind_commits: 5,
-        witness_quorum_senders_per_epoch: 10,
-        witness_quorum_epochs: 2,
-        max_witness_override_depth: 2,
-    };
+    let policy = POLICY;
     let witnessed_ordinary = BranchCandidate {
-        id: "witnessed-ordinary".into(),
-        fork_epoch: 1,
-        tip_epoch: 3,
-        tip_priority: CommitOrderingPriority::Ordinary,
-        tip_committer: b"z".to_vec(),
-        tip_digest: digest(0xff),
         app_witnesses: vec![witness(2, "alice"), witness(2, "bob")],
+        ..branch("witnessed-ordinary", 1, 3, b"z", 0xff)
     };
     let unwitnessed_privileged = BranchCandidate {
-        id: "unwitnessed-privileged".into(),
-        fork_epoch: 1,
-        tip_epoch: 3,
         tip_priority: CommitOrderingPriority::Privileged,
-        tip_committer: b"a".to_vec(),
-        tip_digest: digest(0x00),
-        app_witnesses: vec![],
+        ..branch("unwitnessed-privileged", 1, 3, b"a", 0x00)
     };
     let witnessed_score = witnessed_ordinary.score(&policy);
     let privileged_score = unwitnessed_privileged.score(&policy);
-    let candidates = [witnessed_ordinary.clone(), unwitnessed_privileged];
+    let candidates = [witnessed_ordinary, unwitnessed_privileged];
 
     assert_eq!(witnessed_score.effective_commit_depth, 2);
     assert_eq!(
@@ -274,76 +194,44 @@ fn app_witness_score_beats_priority_after_depth_and_quorum_ties() {
     assert_eq!(privileged_score.app_witness_score, 0);
 
     let winner = select_canonical_branch(3, &candidates, &policy).expect("one branch should win");
-    assert_eq!(winner.id, witnessed_ordinary.id);
+    assert_eq!(winner.id, "witnessed-ordinary");
 }
 
 #[test]
 fn privileged_tiebreak_beats_digest_after_depth_and_witness_ties() {
-    let policy = ConvergencePolicy {
-        max_rewind_commits: 5,
-        witness_quorum_senders_per_epoch: 10,
-        witness_quorum_epochs: 2,
-        max_witness_override_depth: 2,
-    };
+    let policy = POLICY;
     let ordinary_lower_digest = BranchCandidate {
-        id: "ordinary".into(),
-        fork_epoch: 1,
-        tip_epoch: 3,
-        tip_priority: CommitOrderingPriority::Ordinary,
-        tip_committer: b"a".to_vec(),
-        tip_digest: digest(0x00),
         app_witnesses: vec![witness(2, "alice")],
+        ..branch("ordinary", 1, 3, b"a", 0x00)
     };
     let privileged_higher_digest = BranchCandidate {
-        id: "privileged".into(),
-        fork_epoch: 1,
-        tip_epoch: 3,
         tip_priority: CommitOrderingPriority::Privileged,
-        tip_committer: b"z".to_vec(),
-        tip_digest: digest(0xff),
         app_witnesses: vec![witness(2, "alice")],
+        ..branch("privileged", 1, 3, b"z", 0xff)
     };
-    let candidates = [ordinary_lower_digest, privileged_higher_digest.clone()];
+    let candidates = [ordinary_lower_digest, privileged_higher_digest];
 
     let winner = select_canonical_branch(3, &candidates, &policy).expect("one branch should win");
 
-    assert_eq!(winner.id, privileged_higher_digest.id);
+    assert_eq!(winner.id, "privileged");
 }
 
 #[test]
 fn committer_tiebreak_beats_digest_after_priority_tie() {
-    let policy = ConvergencePolicy {
-        max_rewind_commits: 5,
-        witness_quorum_senders_per_epoch: 10,
-        witness_quorum_epochs: 2,
-        max_witness_override_depth: 2,
-    };
+    let policy = POLICY;
     let higher_committer_lower_digest = BranchCandidate {
-        id: "higher-committer".into(),
-        fork_epoch: 1,
-        tip_epoch: 3,
-        tip_priority: CommitOrderingPriority::Ordinary,
-        tip_committer: b"z".to_vec(),
-        tip_digest: digest(0x00),
         app_witnesses: vec![witness(2, "alice")],
+        ..branch("higher-committer", 1, 3, b"z", 0x00)
     };
     let lower_committer_higher_digest = BranchCandidate {
-        id: "lower-committer".into(),
-        fork_epoch: 1,
-        tip_epoch: 3,
-        tip_priority: CommitOrderingPriority::Ordinary,
-        tip_committer: b"a".to_vec(),
-        tip_digest: digest(0xff),
         app_witnesses: vec![witness(2, "alice")],
+        ..branch("lower-committer", 1, 3, b"a", 0xff)
     };
-    let candidates = [
-        higher_committer_lower_digest,
-        lower_committer_higher_digest.clone(),
-    ];
+    let candidates = [higher_committer_lower_digest, lower_committer_higher_digest];
 
     let winner = select_canonical_branch(3, &candidates, &policy).expect("one branch should win");
 
-    assert_eq!(winner.id, lower_committer_higher_digest.id);
+    assert_eq!(winner.id, "lower-committer");
 }
 
 #[test]
@@ -352,35 +240,11 @@ fn traced_selection_records_decisive_rule_candidates_and_losers() {
     // Two eligible branches differing only in commit depth: the deeper branch
     // wins, decided by the first rule (effective_commit_depth). A third branch
     // forks too far back and is ineligible.
-    let deeper = BranchCandidate {
-        id: "deeper".into(),
-        fork_epoch: 4,
-        tip_epoch: 7,
-        tip_priority: CommitOrderingPriority::Ordinary,
-        tip_committer: b"a".to_vec(),
-        tip_digest: digest(0x11),
-        app_witnesses: vec![],
-    };
-    let shallower = BranchCandidate {
-        id: "shallower".into(),
-        fork_epoch: 6,
-        tip_epoch: 7,
-        tip_priority: CommitOrderingPriority::Ordinary,
-        tip_committer: b"a".to_vec(),
-        tip_digest: digest(0x22),
-        app_witnesses: vec![],
-    };
-    let too_old = BranchCandidate {
-        id: "too-old".into(),
-        fork_epoch: 0,
-        tip_epoch: 7,
-        tip_priority: CommitOrderingPriority::Ordinary,
-        tip_committer: b"a".to_vec(),
-        tip_digest: digest(0x33),
-        app_witnesses: vec![],
-    };
+    let deeper = branch("deeper", 4, 7, b"a", 0x11);
+    let shallower = branch("shallower", 6, 7, b"a", 0x22);
+    let too_old = branch("too-old", 0, 7, b"a", 0x33);
 
-    let candidates = [deeper.clone(), shallower.clone(), too_old.clone()];
+    let candidates = [deeper, shallower, too_old];
     let trace = select_canonical_branch_traced(7, &candidates, &policy);
 
     // The selection matches the untraced selector.
