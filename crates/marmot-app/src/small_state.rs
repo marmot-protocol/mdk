@@ -76,7 +76,9 @@ fn tie_break(
     (incoming_change, incoming_value): (&[u8; 16], &SmallStateValue),
     (held_change, held_value): (&[u8; 16], &SmallStateValue),
 ) -> bool {
-    (incoming_change, encode_value(incoming_value)) < (held_change, encode_value(held_value))
+    incoming_change < held_change
+        || (incoming_change == held_change
+            && encode_value(incoming_value) < encode_value(held_value))
 }
 
 /// Where a chat pinned through small state goes among this device's pinned
@@ -99,32 +101,11 @@ pub(crate) fn random_id() -> [u8; 16] {
 pub(crate) fn encode_small_state_update(
     items: &[SmallStateItem],
 ) -> Vec<(String, Vec<SmallStateItem>)> {
-    let room = MAX_SMALL_STATE_CONTENT_BYTES - UPDATE_START.len() - UPDATE_END.len();
-    let mut pages = Vec::new();
-    let mut body = String::new();
-    let mut carried = Vec::new();
-    for item in items.iter().filter(|item| item.is_valid()) {
-        let encoded = encode_item(item);
-        if encoded.len() > room {
-            continue;
-        }
-        let separator = usize::from(!body.is_empty());
-        if body.len() + separator + encoded.len() > room {
-            pages.push((std::mem::take(&mut body), std::mem::take(&mut carried)));
-        }
-        if !body.is_empty() {
-            body.push(',');
-        }
-        body.push_str(&encoded);
-        carried.push(item.clone());
-    }
-    if !body.is_empty() {
-        pages.push((body, carried));
-    }
-    pages
-        .into_iter()
-        .map(|(body, carried)| (format!("{UPDATE_START}{body}{UPDATE_END}"), carried))
-        .collect()
+    encode_pages(
+        items.iter().filter(|item| item.is_valid()),
+        encode_item,
+        |_| None,
+    )
 }
 
 /// Invitation generations use the same bounded update envelope, with no
@@ -132,15 +113,31 @@ pub(crate) fn encode_small_state_update(
 pub(crate) fn encode_invitation_decision_updates(
     items: &[storage_sqlite::InvitationDecision],
 ) -> Vec<(String, Vec<storage_sqlite::InvitationDecision>)> {
+    encode_pages(
+        items.iter().filter(|item| item.is_valid()),
+        encode_invitation_decision,
+        |item| Some(item.group_id_hex.as_str()),
+    )
+}
+
+fn encode_pages<'a, T: Clone + 'a>(
+    items: impl Iterator<Item = &'a T>,
+    encode: impl Fn(&T) -> String,
+    unique_chat: impl Fn(&'a T) -> Option<&'a str>,
+) -> Vec<(String, Vec<T>)> {
     let room = MAX_SMALL_STATE_CONTENT_BYTES - UPDATE_START.len() - UPDATE_END.len();
     let mut pages = Vec::new();
     let mut body = String::new();
     let mut carried = Vec::new();
     let mut chats = BTreeSet::new();
-    for item in items.iter().filter(|item| item.is_valid()) {
-        let encoded = encode_invitation_decision(item);
+    for item in items {
+        let encoded = encode(item);
+        if encoded.len() > room {
+            continue;
+        }
+        let chat = unique_chat(item);
         if !body.is_empty()
-            && (chats.contains(&item.group_id_hex) || body.len() + 1 + encoded.len() > room)
+            && (body.len() + 1 + encoded.len() > room || chat.is_some_and(|id| chats.contains(id)))
         {
             pages.push((
                 format!("{UPDATE_START}{body}{UPDATE_END}"),
@@ -153,7 +150,9 @@ pub(crate) fn encode_invitation_decision_updates(
             body.push(',');
         }
         body.push_str(&encoded);
-        chats.insert(item.group_id_hex.clone());
+        if let Some(id) = chat {
+            chats.insert(id);
+        }
         carried.push(item.clone());
     }
     if !body.is_empty() {
@@ -184,25 +183,12 @@ pub(crate) fn decode_invitation_decisions(
         .iter()
         .filter_map(|item| {
             let item = item.as_object()?;
-            if item.get("item")?.as_str()? != "invite"
-                || item.len() != 5
-                || !["chat", "item", "generation", "value", "version"]
-                    .iter()
-                    .all(|field| item.contains_key(*field))
-            {
-                return None;
-            }
-            let generation = item.get("generation")?.as_str()?;
-            if generation.len() != 64
-                || !generation
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-            {
+            if item.get("item")?.as_str()? != "invite" || item.len() != 5 {
                 return None;
             }
             let decision = storage_sqlite::InvitationDecision {
                 group_id_hex: item.get("chat")?.as_str()?.to_owned(),
-                generation: hex::decode(generation).ok()?.try_into().ok()?,
+                generation: lowercase_hex(item.get("generation")?.as_str()?)?,
                 version: number(item.get("version")?)?,
                 declined: match item.get("value")?.as_str()? {
                     "accept" => false,
@@ -313,11 +299,12 @@ fn decode_items(object: &Map<String, Value>) -> Result<&Vec<Value>, AppError> {
 fn decode_item(item: &Value) -> Option<SmallStateItem> {
     let item = item.as_object()?;
     let name = SmallStateItemName::parse(item.get("item")?.as_str()?)?;
-    let members: &[&str] = match name {
-        SmallStateItemName::Read => &["chat", "item", "value"],
-        _ => &["chat", "item", "value", "version", "change"],
+    let fields = if name == SmallStateItemName::Read {
+        3
+    } else {
+        5
     };
-    if item.len() != members.len() || !members.iter().all(|member| item.contains_key(*member)) {
+    if item.len() != fields {
         return None;
     }
     let group_id_hex = item.get("chat")?.as_str()?.to_owned();
@@ -346,7 +333,7 @@ fn decode_item(item: &Value) -> Option<SmallStateItem> {
         SmallStateItemName::Read => None,
         _ => Some(SmallStateVersion {
             version: number(item.get("version")?)?,
-            change_id: sixteen_bytes(item.get("change")?.as_str()?)?,
+            change_id: lowercase_hex(item.get("change")?.as_str()?)?,
         }),
     };
     let decoded = SmallStateItem {
@@ -363,12 +350,14 @@ fn number(value: &Value) -> Option<u64> {
         .filter(|number| *number <= MAX_SMALL_STATE_NUMBER)
 }
 
-/// 16 bytes written as 32 lowercase hexadecimal characters.
-fn sixteen_bytes(text: &str) -> Option<[u8; 16]> {
+/// Exactly `N` bytes written in lowercase hexadecimal.
+fn lowercase_hex<const N: usize>(text: &str) -> Option<[u8; N]> {
     if text.bytes().any(|byte| byte.is_ascii_uppercase()) {
         return None;
     }
-    hex::decode(text).ok()?.try_into().ok()
+    let mut bytes = [0; N];
+    hex::decode_to_slice(text, &mut bytes).ok()?;
+    Some(bytes)
 }
 
 /// Refuse content that is not a broadcast request.

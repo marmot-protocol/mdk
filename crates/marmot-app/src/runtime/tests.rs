@@ -13,29 +13,78 @@ use crate::AppMessageProjection;
 use crate::publish_endpoints_from_bootstrap;
 use crate::tests::{ScriptedPushRelayClient, remember_test_member_inbox};
 
+pub(super) fn relayless_alice(root: &std::path::Path) -> (MarmotApp, AccountSummary) {
+    let app = MarmotApp::with_relays(root, vec![]);
+    let account = app.account_home().create_account("alice").unwrap();
+    (app, account)
+}
+
+pub(super) fn scripted_group<'a>(
+    root: &'a std::path::Path,
+    relay: &'a str,
+    name: &'a str,
+    other_accounts: &'a [&'a str],
+) -> impl std::future::Future<Output = (MarmotApp, AccountSummary, crate::AppClient, GroupId)> + 'a
+{
+    crate::client::boxed(|| async move {
+        let account = AccountHome::open(root).create_account("alice").unwrap();
+        for label in other_accounts {
+            AccountHome::open(root).create_account(label).unwrap();
+        }
+        let app = MarmotApp::with_relay(root, relay)
+            .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+        let mut client = app.client("alice").await.unwrap();
+        let group = client_group(&mut client, name, &[]).await;
+        (app, account, client, group)
+    })
+}
+
+fn test_worker(
+    handle: JoinHandle<()>,
+    commands: WorkerCommands,
+    shutdown: oneshot::Sender<()>,
+) -> ManagedAccountWorker {
+    ManagedAccountWorker {
+        ready: true,
+        handle,
+        commands,
+        media_admission: Arc::new(Semaphore::new(MEDIA_COMMAND_QUEUE_LIMIT)),
+        shutdown,
+        unit: Default::default(),
+        read_state: Default::default(),
+        relay_checks: watch::channel(Default::default()).1,
+        tasks: Default::default(),
+    }
+}
+
+fn listed_group(id: String, route: u8, name: &str) -> AppGroupRecord {
+    AppGroupRecord::new(
+        id,
+        crate::groups::AppGroupNostrRoutingComponent::new(cgka_traits::NostrRoutingV1 {
+            nostr_group_id: [route; 32],
+            relays: vec!["wss://relay.example".into()],
+        })
+        .unwrap(),
+        name.into(),
+        String::new(),
+        crate::AppGroupImageInput::default(),
+        crate::groups::AppGroupAdminPolicyComponent::new(Vec::new()),
+        crate::groups::AppGroupMessageRetentionComponent::disabled(),
+    )
+}
+
 mod live_notifications {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn fixture() -> (tempfile::TempDir, MarmotApp, AccountSummary, GroupId) {
         let root = tempfile::tempdir().unwrap();
-        let app = MarmotApp::with_relays(root.path(), vec![]);
-        let account = app.account_home().create_account("alice").unwrap();
+        let (app, account) = relayless_alice(root.path());
         let group = GroupId::new(vec![0xEE; 16]);
         let mut state = app.load_state("alice").unwrap();
-        state.groups.push(AppGroupRecord::new(
-            hex::encode(group.as_slice()),
-            crate::groups::AppGroupNostrRoutingComponent::new(cgka_traits::NostrRoutingV1 {
-                nostr_group_id: [0xDD; 32],
-                relays: vec!["wss://relay.example".into()],
-            })
-            .unwrap(),
-            "Before".into(),
-            String::new(),
-            crate::AppGroupImageInput::default(),
-            crate::groups::AppGroupAdminPolicyComponent::new(Vec::new()),
-            crate::groups::AppGroupMessageRetentionComponent::disabled(),
-        ));
+        state
+            .groups
+            .push(listed_group(hex::encode(group.as_slice()), 0xDD, "Before"));
         app.save_state(&state).unwrap();
         (root, app, account, group)
     }
@@ -546,12 +595,7 @@ mod live_notifications {
         let account = app.account_home().create_account("alice").unwrap();
         let runtime = app.runtime();
         runtime.reconcile_accounts().await.unwrap();
-        let group = runtime
-            .create_group("alice", "Before", &[], None)
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let group = runtime_group(&runtime, "Before").await;
         let mut resolver = crate::notifications::NotificationResolver::default();
         let warm = crate::notifications::notification_update_from_event_cached(
             &app,
@@ -577,6 +621,35 @@ mod live_notifications {
     }
 }
 
+fn client_group<'a>(
+    client: &'a mut crate::AppClient,
+    name: &'a str,
+    members: &'a [&'a str],
+) -> impl std::future::Future<Output = GroupId> + 'a {
+    crate::client::boxed(|| async move {
+        client
+            .create_group(name, members)
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members")
+    })
+}
+
+fn runtime_group<'a>(
+    runtime: &'a MarmotAppRuntime,
+    name: &'a str,
+) -> impl std::future::Future<Output = GroupId> + 'a {
+    crate::client::boxed(|| async move {
+        runtime
+            .create_group("alice", name, &[], None)
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members")
+    })
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn device_link_activity_reads_only_the_selected_workers_published_view() {
     let root = tempfile::tempdir().unwrap();
@@ -595,17 +668,14 @@ async fn device_link_activity_reads_only_the_selected_workers_published_view() {
     manager.workers.lock().await.insert(
         account.account_id_hex.clone(),
         ManagedAccountWorker {
-            ready: true,
-            handle: tokio::spawn(async move {
-                let _ = stopped.await;
-            }),
-            commands,
-            media_admission: Arc::new(Semaphore::new(MEDIA_COMMAND_QUEUE_LIMIT)),
-            shutdown,
-            unit: Default::default(),
             read_state,
-            relay_checks: tokio::sync::watch::channel(Default::default()).1,
-            tasks: Default::default(),
+            ..test_worker(
+                tokio::spawn(async move {
+                    let _ = stopped.await;
+                }),
+                commands,
+                shutdown,
+            )
         },
     );
 
@@ -658,27 +728,20 @@ async fn device_link_activity_reads_only_the_selected_workers_published_view() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn worker_lookup_skips_reconcile() {
     let root = tempfile::tempdir().unwrap();
-    let app = MarmotApp::with_relays(root.path(), vec![]);
-    let account = app.account_home().create_account("alice").unwrap();
+    let (app, account) = relayless_alice(root.path());
     let runtime = app.runtime();
     let manager = runtime.accounts();
     let (commands, received) = crate::runtime::test_worker_channel(1);
     let (shutdown, stopped) = oneshot::channel();
     manager.workers.lock().await.insert(
         account.account_id_hex.clone(),
-        ManagedAccountWorker {
-            ready: true,
-            handle: tokio::spawn(async move {
+        test_worker(
+            tokio::spawn(async move {
                 let _ = stopped.await;
             }),
-            commands: commands.clone(),
-            media_admission: Arc::new(Semaphore::new(MEDIA_COMMAND_QUEUE_LIMIT)),
+            commands.clone(),
             shutdown,
-            unit: Default::default(),
-            read_state: Default::default(),
-            relay_checks: tokio::sync::watch::channel(Default::default()).1,
-            tasks: Default::default(),
-        },
+        ),
     );
     // A lifecycle transaction for another account must not hold up this worker.
     let transaction = manager.worker_transactions.lock().await;
@@ -787,8 +850,7 @@ async fn message_journey_early_errors() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cast_poll_vote_rejects_unknown_closed_and_invalid_selections_before_send() {
     let root = tempfile::tempdir().unwrap();
-    let app = MarmotApp::with_relays(root.path(), vec![]);
-    let account = app.account_home().create_account("alice").unwrap();
+    let (app, account) = relayless_alice(root.path());
     let runtime = app.runtime();
     let group = GroupId::new(vec![1; 16]);
     let group_id_hex = hex::encode(group.as_slice());
@@ -896,42 +958,32 @@ async fn polls_can_be_created_and_voted_in_direct_and_group_conversations() {
     }
     let (direct, named_pair, group) = {
         let mut alice = app.client("alice").await.unwrap();
-        let direct = alice
-            .create_group("", &[bob.account_id_hex.as_str()])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
-        let named_pair = alice
-            .create_group("Design", &[erin.account_id_hex.as_str()])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
-        let group = alice
-            .create_group(
-                "Poll group",
-                &[carol.account_id_hex.as_str(), dave.account_id_hex.as_str()],
-            )
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let direct = client_group(&mut alice, "", &[bob.account_id_hex.as_str()]).await;
+        let named_pair = client_group(&mut alice, "Design", &[erin.account_id_hex.as_str()]).await;
+        let group = client_group(
+            &mut alice,
+            "Poll group",
+            &[carol.account_id_hex.as_str(), dave.account_id_hex.as_str()],
+        )
+        .await;
         (direct, named_pair, group)
     };
 
     let runtime = app.runtime();
-    let direct_poll = runtime
-        .create_poll(
-            "alice",
-            &direct,
-            "Tea?".into(),
-            vec!["Yes".into(), "No".into()],
-            cgka_traits::PollType::SingleChoice,
-            None,
-        )
-        .await
-        .unwrap();
+    let create_poll = async |group: &GroupId, options| {
+        runtime
+            .create_poll(
+                "alice",
+                group,
+                "Tea?".into(),
+                options,
+                cgka_traits::PollType::SingleChoice,
+                None,
+            )
+            .await
+    };
+    let choices = || vec!["Yes".into(), "No".into()];
+    let direct_poll = create_poll(&direct, choices()).await.unwrap();
     assert_eq!(direct_poll.message_ids.len(), 1);
     let created_direct_poll_id = direct_poll.message_ids[0].clone();
     runtime
@@ -943,34 +995,24 @@ async fn polls_can_be_created_and_voted_in_direct_and_group_conversations() {
         )
         .await
         .unwrap();
-    let projected_direct = runtime
-        .timeline_message(
-            "alice",
-            &hex::encode(direct.as_slice()),
-            &created_direct_poll_id,
-        )
-        .unwrap()
-        .unwrap()
-        .poll
-        .unwrap();
-    assert_eq!(projected_direct.local_selection, ["1"]);
-    assert_eq!(projected_direct.participants, 1);
-    assert_eq!(projected_direct.options[0].votes, 0);
-    assert_eq!(projected_direct.options[1].votes, 1);
-    // Direct conversations retain the ordinary poll validation and target scope.
-    assert!(
+    let projected_poll = |group: &GroupId, id: &str| {
         runtime
-            .create_poll(
-                "alice",
-                &direct,
-                "Tea?".into(),
-                vec!["Yes".into()],
-                cgka_traits::PollType::SingleChoice,
-                None,
-            )
-            .await
-            .is_err()
-    );
+            .timeline_message("alice", &hex::encode(group.as_slice()), id)
+            .unwrap()
+            .unwrap()
+            .poll
+            .unwrap()
+    };
+    let assert_second_choice = |group: &GroupId, id: &str| {
+        let poll = projected_poll(group, id);
+        assert_eq!(poll.local_selection, ["1"]);
+        assert_eq!(poll.participants, 1);
+        assert_eq!(poll.options[0].votes, 0);
+        assert_eq!(poll.options[1].votes, 1);
+    };
+    assert_second_choice(&direct, &created_direct_poll_id);
+    // Direct conversations retain the ordinary poll validation and target scope.
+    assert!(create_poll(&direct, vec!["Yes".into()]).await.is_err());
     assert!(
         runtime
             .cast_poll_vote(
@@ -986,30 +1028,11 @@ async fn polls_can_be_created_and_voted_in_direct_and_group_conversations() {
         .withdraw_poll_vote("alice", &direct, created_direct_poll_id.clone())
         .await
         .unwrap();
-    let cleared = runtime
-        .timeline_message(
-            "alice",
-            &hex::encode(direct.as_slice()),
-            &created_direct_poll_id,
-        )
-        .unwrap()
-        .unwrap()
-        .poll
-        .unwrap();
+    let cleared = projected_poll(&direct, &created_direct_poll_id);
     assert!(cleared.local_selection.is_empty());
     assert_eq!(cleared.participants, 0);
     assert_eq!(cleared.options[1].votes, 0);
-    let named_pair_poll = runtime
-        .create_poll(
-            "alice",
-            &named_pair,
-            "Tea?".into(),
-            vec!["Yes".into(), "No".into()],
-            cgka_traits::PollType::SingleChoice,
-            None,
-        )
-        .await
-        .unwrap();
+    let named_pair_poll = create_poll(&named_pair, choices()).await.unwrap();
     assert_eq!(named_pair_poll.message_ids.len(), 1);
     let direct_poll_id = "88".repeat(32);
     let now = crate::unix_now_seconds();
@@ -1046,33 +1069,14 @@ async fn polls_can_be_created_and_voted_in_direct_and_group_conversations() {
         .unwrap();
     assert_eq!(direct_vote.message_ids.len(), 1);
 
-    let poll = runtime
-        .create_poll(
-            "alice",
-            &group,
-            "Tea?".into(),
-            vec!["Yes".into(), "No".into()],
-            cgka_traits::PollType::SingleChoice,
-            None,
-        )
-        .await
-        .unwrap();
+    let poll = create_poll(&group, choices()).await.unwrap();
     let poll_id = poll.message_ids[0].clone();
     runtime
         .cast_poll_vote("alice", &group, poll_id.clone(), vec!["1".into()])
         .await
         .unwrap();
 
-    let projected = runtime
-        .timeline_message("alice", &hex::encode(group.as_slice()), &poll_id)
-        .unwrap()
-        .unwrap()
-        .poll
-        .unwrap();
-    assert_eq!(projected.local_selection, ["1"]);
-    assert_eq!(projected.participants, 1);
-    assert_eq!(projected.options[0].votes, 0);
-    assert_eq!(projected.options[1].votes, 1);
+    assert_second_choice(&group, &poll_id);
     assert_eq!(
         runtime
             .poll_votes("alice", &hex::encode(group.as_slice()), &poll_id, None, 100)
@@ -1403,6 +1407,17 @@ async fn an_unlinked_device_stops_its_account_for_good() {
 
     // The account's publish stop went with it: linked again here, it
     // publishes.
+    relink_and_wait_for_publish(&app, &runtime, &relay, &keys, attempted).await;
+    runtime.shutdown().await;
+}
+
+async fn relink_and_wait_for_publish(
+    app: &MarmotApp,
+    runtime: &MarmotAppRuntime,
+    relay: &ScriptedPushRelayClient,
+    keys: &nostr::prelude::Keys,
+    attempted: usize,
+) {
     app.account_home()
         .import_nostr_account_idempotent(&keys.secret_key().to_secret_hex())
         .unwrap();
@@ -1414,7 +1429,6 @@ async fn an_unlinked_device_stops_its_account_for_good() {
     })
     .await
     .expect("the account linked again publishes");
-    runtime.shutdown().await;
 }
 
 /// The wipe of an unlinked account commits its removal, then fails to remove
@@ -1495,17 +1509,7 @@ async fn an_unlinked_wipe_that_keeps_its_secret_still_lets_a_new_link_publish() 
     assert!(app.account_home().accounts().unwrap().is_empty());
 
     let attempted = relay.attempted_events().len();
-    app.account_home()
-        .import_nostr_account_idempotent(&keys.secret_key().to_secret_hex())
-        .unwrap();
-    runtime.reconcile_accounts().await.unwrap();
-    timeout(Duration::from_secs(10), async {
-        while relay.attempted_events().len() == attempted {
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the account linked again publishes");
+    relink_and_wait_for_publish(&app, &runtime, &relay, &keys, attempted).await;
     runtime.shutdown().await;
 }
 
@@ -1524,12 +1528,7 @@ async fn a_wipe_keeps_a_chat_its_account_is_the_last_admin_of() {
         .with_test_relay_client(relay.clone());
     let runtime = app.runtime();
     runtime.reconcile_accounts().await.unwrap();
-    let group = runtime
-        .create_group("alice", "sole admin", &[], None)
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group = runtime_group(&runtime, "sole admin").await;
     let attempted = relay.attempted_events().len();
 
     let outcome = runtime.sign_out_and_wipe("alice").await.unwrap();
@@ -1783,19 +1782,7 @@ async fn managed_account_worker_shutdown_aborts_unresponsive_task_after_timeout(
         let _drop_signal = drop_signal;
         std::future::pending::<()>().await;
     });
-    let worker = ManagedAccountWorker {
-        ready: true,
-        media_admission: std::sync::Arc::new(tokio::sync::Semaphore::new(
-            crate::runtime::MEDIA_COMMAND_QUEUE_LIMIT,
-        )),
-        handle,
-        commands,
-        shutdown,
-        unit: Default::default(),
-        read_state: Default::default(),
-        relay_checks: tokio::sync::watch::channel(Default::default()).1,
-        tasks: Default::default(),
-    };
+    let worker = test_worker(handle, commands, shutdown);
 
     let started = std::time::Instant::now();
     worker
@@ -1862,18 +1849,25 @@ fn timeline_test_record(message_id_hex: &str, timeline_at: u64) -> TimelineMessa
     }
 }
 
-#[test]
-fn group_system_projection_advances_the_chat_list_like_a_new_message() {
-    let mut record = timeline_test_record("role-change", 10);
+fn group_system_change(id: &str, kind: &str) -> TimelineMessageChange {
+    let mut record = timeline_test_record(id, 10);
     record.kind = cgka_traits::app_event::MARMOT_APP_EVENT_KIND_GROUP_SYSTEM;
     record.tags = vec![vec![
         cgka_traits::app_event::GROUP_SYSTEM_TYPE_TAG.to_owned(),
-        cgka_traits::app_event::GROUP_SYSTEM_TYPE_ADMIN_ADDED.to_owned(),
+        kind.to_owned(),
     ]];
-    let change = TimelineMessageChange::Upsert {
+    TimelineMessageChange::Upsert {
         trigger: crate::TimelineUpdateTrigger::GroupSystem,
         message: Box::new(record),
-    };
+    }
+}
+
+#[test]
+fn group_system_projection_advances_the_chat_list_like_a_new_message() {
+    let change = group_system_change(
+        "role-change",
+        cgka_traits::app_event::GROUP_SYSTEM_TYPE_ADMIN_ADDED,
+    );
 
     assert_eq!(
         ChatListUpdateTrigger::from_timeline_changes(&[change], true),
@@ -1883,16 +1877,10 @@ fn group_system_projection_advances_the_chat_list_like_a_new_message() {
 
 #[test]
 fn direct_conversation_group_system_projection_does_not_claim_new_chat_list_activity() {
-    let mut record = timeline_test_record("role-change", 10);
-    record.kind = cgka_traits::app_event::MARMOT_APP_EVENT_KIND_GROUP_SYSTEM;
-    record.tags = vec![vec![
-        cgka_traits::app_event::GROUP_SYSTEM_TYPE_TAG.to_owned(),
-        cgka_traits::app_event::GROUP_SYSTEM_TYPE_ADMIN_ADDED.to_owned(),
-    ]];
-    let change = TimelineMessageChange::Upsert {
-        trigger: crate::TimelineUpdateTrigger::GroupSystem,
-        message: Box::new(record),
-    };
+    let change = group_system_change(
+        "role-change",
+        cgka_traits::app_event::GROUP_SYSTEM_TYPE_ADMIN_ADDED,
+    );
 
     assert_eq!(
         ChatListUpdateTrigger::from_timeline_changes(&[change], false),
@@ -1902,16 +1890,10 @@ fn direct_conversation_group_system_projection_does_not_claim_new_chat_list_acti
 
 #[test]
 fn unrelated_group_system_projection_does_not_claim_new_chat_list_activity() {
-    let mut record = timeline_test_record("rename", 10);
-    record.kind = cgka_traits::app_event::MARMOT_APP_EVENT_KIND_GROUP_SYSTEM;
-    record.tags = vec![vec![
-        cgka_traits::app_event::GROUP_SYSTEM_TYPE_TAG.to_owned(),
-        cgka_traits::app_event::GROUP_SYSTEM_TYPE_GROUP_RENAMED.to_owned(),
-    ]];
-    let change = TimelineMessageChange::Upsert {
-        trigger: crate::TimelineUpdateTrigger::GroupSystem,
-        message: Box::new(record),
-    };
+    let change = group_system_change(
+        "rename",
+        cgka_traits::app_event::GROUP_SYSTEM_TYPE_GROUP_RENAMED,
+    );
 
     assert_eq!(
         ChatListUpdateTrigger::from_timeline_changes(&[change], true),
@@ -1919,27 +1901,35 @@ fn unrelated_group_system_projection_does_not_claim_new_chat_list_activity() {
     );
 }
 
-fn timeline_test_page(
-    records: &[(&str, u64)],
+fn page_with(
+    messages: Vec<TimelineMessageRecord>,
     has_more_before: bool,
     has_more_after: bool,
 ) -> TimelinePage {
     TimelinePage {
-        messages: records
-            .iter()
-            .map(|(id, at)| timeline_test_record(id, *at))
-            .collect(),
+        messages,
         has_more_before,
         has_more_after,
     }
 }
 
+fn timeline_test_page(
+    records: &[(&str, u64)],
+    has_more_before: bool,
+    has_more_after: bool,
+) -> TimelinePage {
+    page_with(
+        records
+            .iter()
+            .map(|(id, at)| timeline_test_record(id, *at))
+            .collect(),
+        has_more_before,
+        has_more_after,
+    )
+}
+
 fn empty_timeline_page() -> TimelinePage {
-    TimelinePage {
-        messages: Vec::new(),
-        has_more_before: false,
-        has_more_after: false,
-    }
+    timeline_test_page(&[], false, false)
 }
 
 #[test]
@@ -1984,10 +1974,10 @@ fn timeline_delta_filters() {
     }
 }
 
-fn timeline_ids(page: &TimelinePage) -> Vec<String> {
+fn timeline_ids(page: &TimelinePage) -> Vec<&str> {
     page.messages
         .iter()
-        .map(|message| message.message_id_hex.clone())
+        .map(|message| message.message_id_hex.as_str())
         .collect()
 }
 
@@ -2002,13 +1992,13 @@ struct ScriptedTimelineStore {
 
 impl ScriptedTimelineStore {
     fn new(responses: Vec<TimelinePage>) -> Self {
-        Self::new_results(responses.into_iter().map(Ok).collect())
+        Self::new_results(responses.into_iter().map(Ok))
     }
 
-    fn new_results(responses: Vec<Result<TimelinePage, AppError>>) -> Self {
+    fn new_results(responses: impl IntoIterator<Item = Result<TimelinePage, AppError>>) -> Self {
         Self {
             responses: Arc::new(StdMutex::new(responses.into_iter().collect())),
-            queries: Arc::new(StdMutex::new(Vec::new())),
+            ..Default::default()
         }
     }
 
@@ -2109,6 +2099,30 @@ fn timeline_subscription_with(
     (block_policy, subscription)
 }
 
+fn alice_projection(group: &str, message: TimelineMessageRecord) -> TimelineSubscriptionSignal {
+    TimelineSubscriptionSignal::Projection(Box::new(RuntimeProjectionUpdate {
+        account_id_hex: "alice".into(),
+        account_label: "alice".into(),
+        update: AppProjectionUpdate {
+            group_id_hex: group.into(),
+            ..projection_for(vec![message])
+        },
+    }))
+}
+
+async fn block_timeline_commits(
+    subscription: &RuntimeTimelineMessagesSubscription,
+) -> tokio::sync::OwnedMutexGuard<()> {
+    subscription
+        .window
+        .source
+        .policy
+        .block_commit
+        .clone()
+        .lock_owned()
+        .await
+}
+
 #[test]
 fn timeline_subscription_receive_timeout() {
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2132,13 +2146,7 @@ fn timeline_subscription_receive_timeout() {
         .build()
         .unwrap()
         .block_on(async {
-            let projection = || {
-                TimelineSubscriptionSignal::Projection(Box::new(RuntimeProjectionUpdate {
-                    account_id_hex: "alice".into(),
-                    account_label: "alice".into(),
-                    update: projection_for(vec![timeline_test_record("new", 2)]),
-                }))
-            };
+            let projection = || alice_projection("group-1", timeline_test_record("new", 2));
             for (signal, after_timeout) in [
                 (projection(), AfterTimeout::Deliver),
                 (TimelineSubscriptionSignal::Refresh, AfterTimeout::Deliver),
@@ -2316,14 +2324,7 @@ fn timeline_subscription_receive_timeout() {
                         } else {
                             "sender-2"
                         };
-                        let commit = subscription
-                            .window
-                            .source
-                            .policy
-                            .block_commit
-                            .clone()
-                            .lock_owned()
-                            .await;
+                        let commit = block_timeline_commits(&subscription).await;
                         assert!(
                             storage
                                 .adopt_block_list(
@@ -2433,23 +2434,12 @@ fn timeline_subscription_receive_timeout() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn timeline_subscription_does_not_deliver_a_retained_pruned_row() {
     let root = tempfile::tempdir().unwrap();
-    let app = MarmotApp::with_relays(root.path(), vec![]);
-    let account = app.account_home().create_account("alice").unwrap();
+    let (app, account) = relayless_alice(root.path());
     let mut state = app.load_state("alice").unwrap();
     for (group, route) in [("aa", 0xaa), ("bb", 0xbb)] {
-        state.groups.push(AppGroupRecord::new(
-            group.into(),
-            crate::groups::AppGroupNostrRoutingComponent::new(cgka_traits::NostrRoutingV1 {
-                nostr_group_id: [route; 32],
-                relays: vec!["wss://relay.example".into()],
-            })
-            .unwrap(),
-            "Timeline".into(),
-            String::new(),
-            crate::AppGroupImageInput::default(),
-            crate::groups::AppGroupAdminPolicyComponent::new(Vec::new()),
-            crate::groups::AppGroupMessageRetentionComponent::disabled(),
-        ));
+        state
+            .groups
+            .push(listed_group(group.into(), route, "Timeline"));
     }
     app.save_state(&state).unwrap();
     let runtime = app.runtime();
@@ -2591,14 +2581,7 @@ async fn timeline_subscription_does_not_deliver_a_retained_pruned_row() {
     tx.send(signal(expired)).await.unwrap();
     drop(tx);
 
-    let commit = subscription
-        .window
-        .source
-        .policy
-        .block_commit
-        .clone()
-        .lock_owned()
-        .await;
+    let commit = block_timeline_commits(&subscription).await;
     let mut receive = Box::pin(subscription.recv());
     assert!(futures::poll!(&mut receive).is_pending());
     drop(receive);
@@ -2610,7 +2593,7 @@ async fn timeline_subscription_does_not_deliver_a_retained_pruned_row() {
     let Some(RuntimeTimelineMessageUpdate::Page { page }) = idle_receive.await else {
         panic!("a committed prune must wake a parked receiver");
     };
-    assert!(!timeline_ids(&page).contains(&"expired".into()));
+    assert!(!timeline_ids(&page).contains(&"expired"));
 
     let window = paginated.window_handle();
     let real_query = window.inner.lock().unwrap().query.clone();
@@ -2759,18 +2742,9 @@ async fn timeline_subscription_closes_when_lineage_refresh_fails() {
         .base_query
         .group_id_hex = Some("bb".into());
     tx.send(TimelineSubscriptionSignal::Refresh).await.unwrap();
-    tx.send(TimelineSubscriptionSignal::Projection(Box::new(
-        RuntimeProjectionUpdate {
-            account_id_hex: "alice".into(),
-            account_label: "alice".into(),
-            update: AppProjectionUpdate {
-                group_id_hex: "bb".into(),
-                ..projection_for(vec![timeline_test_record("new", 2)])
-            },
-        },
-    )))
-    .await
-    .unwrap();
+    tx.send(alice_projection("bb", timeline_test_record("new", 2)))
+        .await
+        .unwrap();
     assert!(subscription.recv().await.is_none());
     assert!(tx.is_closed());
     assert!(subscription.recv().await.is_none());
@@ -2820,27 +2794,9 @@ async fn timeline_subscription_rehydrates_queued_projections_after_lineage_remap
     queued.group_id_hex = "aa".into();
     queued.lineage_hop_index = 1;
     queued.plaintext = "old contents".into();
-    tx.send(TimelineSubscriptionSignal::Projection(Box::new(
-        RuntimeProjectionUpdate {
-            account_id_hex: "alice".into(),
-            account_label: "alice".into(),
-            update: AppProjectionUpdate {
-                group_id_hex: "aa".into(),
-                ..projection_for(vec![queued])
-            },
-        },
-    )))
-    .await
-    .unwrap();
+    tx.send(alice_projection("aa", queued)).await.unwrap();
     drop(tx);
-    let commit = subscription
-        .window
-        .source
-        .policy
-        .block_commit
-        .clone()
-        .lock_owned()
-        .await;
+    let commit = block_timeline_commits(&subscription).await;
     let mut receive = Box::pin(subscription.recv());
     assert!(futures::poll!(&mut receive).is_pending());
     drop(receive);
@@ -2906,7 +2862,7 @@ fn timeline_subscription_take_snapshot_retains_window_for_pagination() {
     // The window is retained (cloned, not drained) so pagination can extend
     // it; a second read returns the same window.
     let again = subscription.take_snapshot();
-    assert_eq!(timeline_ids(&again), vec!["message-1".to_owned()]);
+    assert_eq!(timeline_ids(&again), ["message-1"]);
     assert!(again.has_more_before);
 }
 
@@ -2922,16 +2878,8 @@ fn merge_timeline_window_orders_epoch_boundaries_canonically() {
     system_eight.kind = 1210;
     let mut message_eight = timeline_test_record("message-8", 150);
     message_eight.source_epoch = Some(8);
-    let mut window = TimelinePage {
-        messages: vec![message_eight, system_seven],
-        has_more_before: false,
-        has_more_after: false,
-    };
-    let incoming = TimelinePage {
-        messages: vec![system_eight, message_seven],
-        has_more_before: false,
-        has_more_after: false,
-    };
+    let mut window = page_with(vec![message_eight, system_seven], false, false);
+    let incoming = page_with(vec![system_eight, message_seven], false, false);
 
     merge_timeline_window_with_order(
         &mut window,
@@ -2949,8 +2897,8 @@ fn merge_timeline_window_orders_epoch_boundaries_canonically() {
 
 #[test]
 fn merge_timeline_window_newer_caps_by_dropping_oldest() {
-    let mut window = timeline_test_page(&[("a", 10), ("b", 20)], true, true);
-    let newer = timeline_test_page(&[("c", 30), ("d", 40)], true, false);
+    let mut window = ab_page(true, true);
+    let newer = cd_head();
 
     merge_timeline_window_with_order(
         &mut window,
@@ -2960,7 +2908,7 @@ fn merge_timeline_window_newer_caps_by_dropping_oldest() {
         TimelineOrder::GroupCanonical,
     );
 
-    assert_eq!(timeline_ids(&window), vec!["b", "c", "d"]);
+    assert_eq!(timeline_ids(&window), ["b", "c", "d"]);
     assert!(window.has_more_before);
     // The store reported the head was reached.
     assert!(!window.has_more_after);
@@ -2969,7 +2917,7 @@ fn merge_timeline_window_newer_caps_by_dropping_oldest() {
 #[test]
 fn merge_timeline_window_dedupes_overlap() {
     let mut window = timeline_test_page(&[("b", 20), ("c", 30)], true, false);
-    let older = timeline_test_page(&[("a", 10), ("b", 20)], false, true);
+    let older = ab_page(false, true);
 
     merge_timeline_window_with_order(
         &mut window,
@@ -2979,7 +2927,7 @@ fn merge_timeline_window_dedupes_overlap() {
         TimelineOrder::GroupCanonical,
     );
 
-    assert_eq!(timeline_ids(&window), vec!["a", "b", "c"]);
+    assert_eq!(timeline_ids(&window), ["a", "b", "c"]);
 }
 
 fn projection_for(messages: Vec<TimelineMessageRecord>) -> AppProjectionUpdate {
@@ -2992,28 +2940,41 @@ fn projection_for(messages: Vec<TimelineMessageRecord>) -> AppProjectionUpdate {
     }
 }
 
+fn removal(group: &str, id: &str) -> AppProjectionUpdate {
+    AppProjectionUpdate {
+        group_id_hex: group.to_owned(),
+        timeline_messages: Vec::new(),
+        timeline_changes: vec![TimelineMessageChange::Remove {
+            message_id_hex: id.to_owned(),
+            reason: crate::TimelineRemoveReason::Invalidated,
+        }],
+        chat_list_row: None,
+        chat_list_trigger: Default::default(),
+    }
+}
+
 #[test]
 fn apply_projection_suppresses_new_head_message_when_detached() {
-    let mut window = timeline_test_page(&[("a", 10), ("b", 20)], true, true);
+    let mut window = ab_page(true, true);
     let update = projection_for(vec![timeline_test_record("c", 30)]);
 
     apply_projection_to_window(&mut window, &update, 300, TimelineOrder::GroupCanonical);
 
     // Detached window stays put; the new head message is dropped.
-    assert_eq!(timeline_ids(&window), vec!["a", "b"]);
+    assert_eq!(timeline_ids(&window), ["a", "b"]);
     assert!(window.has_more_after);
 }
 
 #[test]
 fn apply_projection_applies_in_window_edit_when_detached() {
-    let mut window = timeline_test_page(&[("a", 10), ("b", 20)], true, true);
+    let mut window = ab_page(true, true);
     let mut edited = timeline_test_record("b", 20);
     edited.plaintext = "edited".to_owned();
     let update = projection_for(vec![edited]);
 
     apply_projection_to_window(&mut window, &update, 300, TimelineOrder::GroupCanonical);
 
-    assert_eq!(timeline_ids(&window), vec!["a", "b"]);
+    assert_eq!(timeline_ids(&window), ["a", "b"]);
     assert_eq!(window.messages[1].plaintext, "edited");
 }
 
@@ -3022,12 +2983,12 @@ fn apply_projection_suppresses_same_second_head_when_detached() {
     // Newest is ("b", 20); a brand-new message shares the second but sorts
     // after it by id. Timestamp-only comparison would admit it; canonical
     // `(timeline_at, message_id_hex)` comparison correctly suppresses it.
-    let mut window = timeline_test_page(&[("a", 10), ("b", 20)], true, true);
+    let mut window = ab_page(true, true);
     let update = projection_for(vec![timeline_test_record("c", 20)]);
 
     apply_projection_to_window(&mut window, &update, 300, TimelineOrder::GroupCanonical);
 
-    assert_eq!(timeline_ids(&window), vec!["a", "b"]);
+    assert_eq!(timeline_ids(&window), ["a", "b"]);
     assert!(window.has_more_after);
 }
 
@@ -3040,7 +3001,7 @@ fn apply_projection_applies_same_second_in_range_message_when_detached() {
 
     apply_projection_to_window(&mut window, &update, 300, TimelineOrder::GroupCanonical);
 
-    assert_eq!(timeline_ids(&window), vec!["a", "b", "c"]);
+    assert_eq!(timeline_ids(&window), ["a", "b", "c"]);
 }
 
 #[test]
@@ -3058,21 +3019,12 @@ fn apply_projection_suppresses_new_message_when_detached_window_empty() {
 
 #[test]
 fn apply_projection_removes_message() {
-    let mut window = timeline_test_page(&[("a", 10), ("b", 20)], false, false);
-    let update = AppProjectionUpdate {
-        group_id_hex: "group-1".to_owned(),
-        timeline_messages: Vec::new(),
-        timeline_changes: vec![TimelineMessageChange::Remove {
-            message_id_hex: "a".to_owned(),
-            reason: crate::TimelineRemoveReason::Invalidated,
-        }],
-        chat_list_row: None,
-        chat_list_trigger: Default::default(),
-    };
+    let mut window = ab_page(false, false);
+    let update = removal("group-1", "a");
 
     apply_projection_to_window(&mut window, &update, 300, TimelineOrder::GroupCanonical);
 
-    assert_eq!(timeline_ids(&window), vec!["b"]);
+    assert_eq!(timeline_ids(&window), ["b"]);
 }
 
 #[test]
@@ -3082,7 +3034,7 @@ fn apply_projection_caps_anchored_window_by_dropping_oldest() {
 
     apply_projection_to_window(&mut window, &update, 3, TimelineOrder::GroupCanonical);
 
-    assert_eq!(timeline_ids(&window), vec!["b", "c", "d"]);
+    assert_eq!(timeline_ids(&window), ["b", "c", "d"]);
     assert!(window.has_more_before);
     assert!(!window.has_more_after);
 }
@@ -3093,11 +3045,7 @@ fn apply_projection_preserves_wall_clock_order_for_global_windows() {
     older_epoch.source_epoch = Some(7);
     let mut newer_epoch = timeline_test_record("newer-epoch", 100);
     newer_epoch.source_epoch = Some(8);
-    let mut window = TimelinePage {
-        messages: vec![older_epoch, newer_epoch],
-        has_more_before: false,
-        has_more_after: false,
-    };
+    let mut window = page_with(vec![older_epoch, newer_epoch], false, false);
 
     apply_projection_to_window(
         &mut window,
@@ -3116,11 +3064,7 @@ fn timeline_legacy_group_ties() {
         loaded.group_id_hex = existing.into();
         let mut tied = loaded.clone();
         tied.group_id_hex = incoming.into();
-        let mut window = TimelinePage {
-            messages: vec![loaded],
-            has_more_before: true,
-            has_more_after: true,
-        };
+        let mut window = page_with(vec![loaded], true, true);
         apply_projection_to_window(
             &mut window,
             &projection_for(vec![tied]),
@@ -3144,11 +3088,7 @@ fn apply_projection_scopes_global_window_changes_by_group() {
     group_a.group_id_hex = "group-a".to_owned();
     let mut group_b = timeline_test_record("shared-id", 20);
     group_b.group_id_hex = "group-b".to_owned();
-    let mut window = TimelinePage {
-        messages: vec![group_a, group_b],
-        has_more_before: false,
-        has_more_after: false,
-    };
+    let mut window = page_with(vec![group_a, group_b], false, false);
 
     let mut edited_group_a = timeline_test_record("shared-id", 30);
     edited_group_a.group_id_hex = "group-a".to_owned();
@@ -3167,35 +3107,19 @@ fn apply_projection_scopes_global_window_changes_by_group() {
     apply_projection_to_window(&mut window, &edit, 300, TimelineOrder::WallClock);
 
     assert_eq!(window.messages.len(), 2);
-    assert_eq!(
+    let plaintext = |group: &str| {
         window
             .messages
             .iter()
-            .find(|message| message.group_id_hex == "group-a")
-            .expect("group A row")
-            .plaintext,
-        "edited group A"
-    );
-    assert_eq!(
-        window
-            .messages
-            .iter()
-            .find(|message| message.group_id_hex == "group-b")
-            .expect("group B row")
-            .plaintext,
-        "shared-id"
-    );
-
-    let remove = AppProjectionUpdate {
-        group_id_hex: "group-a".to_owned(),
-        timeline_messages: Vec::new(),
-        timeline_changes: vec![TimelineMessageChange::Remove {
-            message_id_hex: "shared-id".to_owned(),
-            reason: crate::TimelineRemoveReason::Invalidated,
-        }],
-        chat_list_row: None,
-        chat_list_trigger: Default::default(),
+            .find(|row| row.group_id_hex == group)
+            .unwrap()
+            .plaintext
+            .as_str()
     };
+    assert_eq!(plaintext("group-a"), "edited group A");
+    assert_eq!(plaintext("group-b"), "shared-id");
+
+    let remove = removal("group-a", "shared-id");
 
     apply_projection_to_window(&mut window, &remove, 300, TimelineOrder::WallClock);
 
@@ -3204,22 +3128,22 @@ fn apply_projection_scopes_global_window_changes_by_group() {
     assert_eq!(window.messages[0].message_id_hex, "shared-id");
 }
 
+fn ab_page(before: bool, after: bool) -> TimelinePage {
+    timeline_test_page(&[("a", 10), ("b", 20)], before, after)
+}
+
+fn cd_head() -> TimelinePage {
+    timeline_test_page(&[("c", 30), ("d", 40)], true, false)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn paginate_backwards_extends_window_and_clears_more_before() {
-    let store = ScriptedTimelineStore::new(vec![timeline_test_page(
-        &[("a", 10), ("b", 20)],
-        false,
-        true,
-    )]);
-    let handle = timeline_window_handle(
-        &store,
-        timeline_test_page(&[("c", 30), ("d", 40)], true, false),
-        300,
-    );
+    let store = ScriptedTimelineStore::new(vec![ab_page(false, true)]);
+    let handle = timeline_window_handle(&store, cd_head(), 300);
 
     let page = handle.paginate_backwards(2).await.expect("paginate");
 
-    assert_eq!(timeline_ids(&page), vec!["a", "b", "c", "d"]);
+    assert_eq!(timeline_ids(&page), ["a", "b", "c", "d"]);
     assert!(!page.has_more_before);
     assert!(!page.has_more_after);
     // The cursor was anchored at the previous oldest message.
@@ -3242,26 +3166,10 @@ async fn timeline_tied_group_window() {
     let mut group_c = group_a.clone();
     group_c.group_id_hex = "cc".into();
     let store = ScriptedTimelineStore::new(vec![
-        TimelinePage {
-            messages: vec![group_a.clone()],
-            has_more_before: false,
-            has_more_after: true,
-        },
-        TimelinePage {
-            messages: vec![group_c.clone(), group_b.clone()],
-            has_more_before: true,
-            has_more_after: false,
-        },
+        page_with(vec![group_a], false, true),
+        page_with(vec![group_c, group_b.clone()], true, false),
     ]);
-    let handle = timeline_window_handle(
-        &store,
-        TimelinePage {
-            messages: vec![group_b.clone()],
-            has_more_before: true,
-            has_more_after: true,
-        },
-        3,
-    );
+    let handle = timeline_window_handle(&store, page_with(vec![group_b.clone()], true, true), 3);
     handle.inner.lock().unwrap().base_query.search_wall_clock = true;
     handle.paginate_backwards(1).await.unwrap();
     let page = handle.paginate_forwards(1).await.unwrap();
@@ -3292,18 +3200,8 @@ async fn timeline_tied_group_window() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn timeline_search_window() {
     let root = tempfile::tempdir().unwrap();
-    let account = AccountHome::open(root.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(root.path(), "wss://test.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("search", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (app, account, _client, group) =
+        scripted_group(root.path(), "wss://test.example", "search", &[]).await;
     let group_hex = hex::encode(group.as_slice());
     let storage = app.account_storage("alice").unwrap().app_storage();
     let sender = "ee".repeat(32);
@@ -3416,26 +3314,18 @@ async fn paginate_backwards_is_noop_without_more_before() {
 
     let page = handle.paginate_backwards(10).await.expect("paginate");
 
-    assert_eq!(timeline_ids(&page), vec!["a"]);
+    assert_eq!(timeline_ids(&page), ["a"]);
     assert!(store.recorded_queries().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn paginate_forwards_reaching_head_reanchors() {
-    let store = ScriptedTimelineStore::new(vec![timeline_test_page(
-        &[("c", 30), ("d", 40)],
-        true,
-        false,
-    )]);
-    let handle = timeline_window_handle(
-        &store,
-        timeline_test_page(&[("a", 10), ("b", 20)], true, true),
-        300,
-    );
+    let store = ScriptedTimelineStore::new(vec![cd_head()]);
+    let handle = timeline_window_handle(&store, ab_page(true, true), 300);
 
     let page = handle.paginate_forwards(2).await.expect("paginate");
 
-    assert_eq!(timeline_ids(&page), vec!["a", "b", "c", "d"]);
+    assert_eq!(timeline_ids(&page), ["a", "b", "c", "d"]);
     assert!(page.has_more_before);
     // Head reached: the window is now anchored again.
     assert!(!page.has_more_after);
@@ -3448,20 +3338,12 @@ async fn paginate_forwards_reaching_head_reanchors() {
 async fn paginate_backwards_caps_window_and_opens_head_gap() {
     // A small window cap forces trimming the newest rows when older history
     // is loaded, opening a gap to the head (has_more_after).
-    let store = ScriptedTimelineStore::new(vec![timeline_test_page(
-        &[("a", 10), ("b", 20)],
-        true,
-        true,
-    )]);
-    let handle = timeline_window_handle(
-        &store,
-        timeline_test_page(&[("c", 30), ("d", 40)], true, false),
-        3,
-    );
+    let store = ScriptedTimelineStore::new(vec![ab_page(true, true)]);
+    let handle = timeline_window_handle(&store, cd_head(), 3);
 
     let page = handle.paginate_backwards(2).await.expect("paginate");
 
-    assert_eq!(timeline_ids(&page), vec!["a", "b", "c"]);
+    assert_eq!(timeline_ids(&page), ["a", "b", "c"]);
     assert!(page.has_more_before);
     assert!(page.has_more_after);
 }
@@ -3471,15 +3353,11 @@ async fn paginate_does_not_block_on_a_parked_receiver() {
     // Regression for the FFI-equivalent contention: a subscription parked in
     // recv() (no live updates) must not block pagination through the handle.
     let lifecycle = RuntimeLifecycle::new();
-    let store = ScriptedTimelineStore::new(vec![timeline_test_page(
-        &[("a", 10), ("b", 20)],
-        false,
-        true,
-    )]);
+    let store = ScriptedTimelineStore::new(vec![ab_page(false, true)]);
     let (tx, updates) = mpsc::channel(1);
     let (_block_policy, mut subscription) = timeline_subscription_with(
         &store,
-        timeline_test_page(&[("c", 30), ("d", 40)], true, false),
+        cd_head(),
         300,
         updates,
         lifecycle.subscribe_shutdown(),
@@ -3493,7 +3371,7 @@ async fn paginate_does_not_block_on_a_parked_receiver() {
         .await
         .expect("pagination must not block on the parked receiver")
         .expect("paginate");
-    assert_eq!(timeline_ids(&page), vec!["a", "b", "c", "d"]);
+    assert_eq!(timeline_ids(&page), ["a", "b", "c", "d"]);
 
     // Unblock and join the parked receiver.
     drop(tx);
@@ -3529,18 +3407,27 @@ async fn recv_projection_applies_to_window() {
         RuntimeTimelineMessageUpdate::Projection(_)
     ));
     let snapshot = subscription.take_snapshot();
-    assert_eq!(timeline_ids(&snapshot), vec!["a", "b"]);
+    assert_eq!(timeline_ids(&snapshot), ["a", "b"]);
     assert!(!snapshot.has_more_after);
+}
+
+async fn assert_ab_refresh(
+    tx: &mpsc::Sender<TimelineSubscriptionSignal>,
+    subscription: &mut RuntimeTimelineMessagesSubscription,
+) {
+    tx.send(TimelineSubscriptionSignal::Refresh)
+        .await
+        .expect("send refresh");
+    match subscription.recv().await.expect("recv") {
+        RuntimeTimelineMessageUpdate::Page { page } => assert_eq!(timeline_ids(&page), ["a", "b"]),
+        other => panic!("expected refreshed page, got {other:?}"),
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recv_refresh_rematerializes_anchored_head() {
     let lifecycle = RuntimeLifecycle::new();
-    let store = ScriptedTimelineStore::new(vec![timeline_test_page(
-        &[("a", 10), ("b", 20)],
-        true,
-        false,
-    )]);
+    let store = ScriptedTimelineStore::new(vec![ab_page(true, false)]);
     let (tx, updates) = mpsc::channel(1);
     let (_block_policy, mut subscription) = timeline_subscription_with(
         &store,
@@ -3549,18 +3436,7 @@ async fn recv_refresh_rematerializes_anchored_head() {
         updates,
         lifecycle.subscribe_shutdown(),
     );
-    tx.send(TimelineSubscriptionSignal::Refresh)
-        .await
-        .expect("send refresh");
-
-    let update = subscription.recv().await.expect("recv");
-
-    match update {
-        RuntimeTimelineMessageUpdate::Page { page } => {
-            assert_eq!(timeline_ids(&page), vec!["a", "b"]);
-        }
-        other => panic!("expected refreshed page, got {other:?}"),
-    }
+    assert_ab_refresh(&tx, &mut subscription).await;
     // Anchored refresh queries the head (no cursor).
     let queries = store.recorded_queries();
     assert_eq!(queries.len(), 1);
@@ -3577,31 +3453,16 @@ async fn recv_refresh_detached_issues_inclusive_upper_cursor() {
     // `before_inclusive_cursor_keeps_window_rows_over_newer_same_second_rows`);
     // here we assert the runtime issues that inclusive cursor and installs
     // the returned page verbatim (no post-fetch trimming).
-    let store = ScriptedTimelineStore::new(vec![timeline_test_page(
-        &[("a", 10), ("b", 20)],
-        true,
-        true,
-    )]);
+    let store = ScriptedTimelineStore::new(vec![ab_page(true, true)]);
     let (tx, updates) = mpsc::channel(1);
     let (_block_policy, mut subscription) = timeline_subscription_with(
         &store,
-        timeline_test_page(&[("a", 10), ("b", 20)], true, true),
+        ab_page(true, true),
         300,
         updates,
         lifecycle.subscribe_shutdown(),
     );
-    tx.send(TimelineSubscriptionSignal::Refresh)
-        .await
-        .expect("send refresh");
-
-    let update = subscription.recv().await.expect("recv");
-
-    match update {
-        RuntimeTimelineMessageUpdate::Page { page } => {
-            assert_eq!(timeline_ids(&page), vec!["a", "b"]);
-        }
-        other => panic!("expected refreshed page, got {other:?}"),
-    }
+    assert_ab_refresh(&tx, &mut subscription).await;
     let queries = store.recorded_queries();
     assert_eq!(queries[0].pagination.before, Some(20));
     assert_eq!(
@@ -3620,11 +3481,7 @@ async fn pagination_refreshes_head_when_canonical_cursor_was_pruned() {
         )),
         Ok(timeline_test_page(&[("x", 40), ("y", 50)], true, false)),
     ]);
-    let mut handle = timeline_window_handle(
-        &store,
-        timeline_test_page(&[("a", 10), ("b", 20)], true, true),
-        300,
-    );
+    let mut handle = timeline_window_handle(&store, ab_page(true, true), 300);
     Arc::get_mut(&mut handle.inner)
         .expect("exclusive window")
         .get_mut()
@@ -3637,7 +3494,7 @@ async fn pagination_refreshes_head_when_canonical_cursor_was_pruned() {
         .await
         .expect("expired cursor refreshes the window");
 
-    assert_eq!(timeline_ids(&page), vec!["x", "y"]);
+    assert_eq!(timeline_ids(&page), ["x", "y"]);
     let queries = store.recorded_queries();
     assert_eq!(queries.len(), 2);
     assert_eq!(queries[0].group_id_hex.as_deref(), Some("group-a"));
@@ -3658,16 +3515,8 @@ async fn refresh_install_is_dropped_when_window_paginated_during_query() {
     // generation before its store read; a pagination completes during that
     // read (bumping the generation); installing the now-stale refresh must
     // be a no-op so the paginated expansion is preserved.
-    let store = ScriptedTimelineStore::new(vec![timeline_test_page(
-        &[("a", 10), ("b", 20)],
-        false,
-        true,
-    )]);
-    let handle = timeline_window_handle(
-        &store,
-        timeline_test_page(&[("c", 30), ("d", 40)], true, false),
-        300,
-    );
+    let store = ScriptedTimelineStore::new(vec![ab_page(false, true)]);
+    let handle = timeline_window_handle(&store, cd_head(), 300);
 
     // recv() captures the refresh request (a generation snapshot) before
     // awaiting the store.
@@ -3675,16 +3524,12 @@ async fn refresh_install_is_dropped_when_window_paginated_during_query() {
 
     // A concurrent pagination lands while the refresh query is "in flight".
     let paginated = handle.paginate_backwards(2).await.expect("paginate");
-    assert_eq!(timeline_ids(&paginated), vec!["a", "b", "c", "d"]);
+    assert_eq!(timeline_ids(&paginated), ["a", "b", "c", "d"]);
 
     // Installing the stale refresh is rejected; the paginated window stands.
-    let installed = handle.install_refresh(
-        timeline_test_page(&[("c", 30), ("d", 40)], true, false),
-        generation,
-        Default::default(),
-    );
+    let installed = handle.install_refresh(cd_head(), generation, Default::default());
     assert!(installed.is_none());
-    assert_eq!(timeline_ids(&handle.snapshot()), vec!["a", "b", "c", "d"]);
+    assert_eq!(timeline_ids(&handle.snapshot()), ["a", "b", "c", "d"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3741,15 +3586,12 @@ async fn chat_list_snapshot_reconciliation_updates_changed_rows_and_removes_miss
         ),
     ]);
 
-    assert!(
-        reconcile_chat_list_snapshot(
-            &updates_tx,
-            &mut row_fingerprints,
-            ChatListUpdateTrigger::SnapshotRefresh,
-            vec![chat_list_test_row("group", "after")],
-        )
-        .await
-    );
+    refresh_chat_row(
+        &updates_tx,
+        &mut row_fingerprints,
+        chat_list_test_row("group", "after"),
+    )
+    .await;
 
     assert!(matches!(
         updates_rx.recv().await,
@@ -3809,6 +3651,27 @@ async fn pin_order_changes_are_sent_as_one_atomic_snapshot() {
     );
 }
 
+fn message_preview(sender: &str, text: &str) -> crate::ChatListMessagePreview {
+    crate::ChatListMessagePreview {
+        retention_seconds: None,
+        retention_expires_at: None,
+        group_system: None,
+        message_id_hex: "message".to_owned(),
+        sender: sender.to_owned(),
+        sender_display_name: None,
+        plaintext: text.to_owned(),
+        tags: Vec::new(),
+        kind: 9,
+        timeline_at: 1,
+        deleted: false,
+        deletion_source: Default::default(),
+        attachment_kind: None,
+        attachment_count: 0,
+        delivery_state: crate::ChatListMessageDeliveryState::NotApplicable,
+        media_json: None,
+    }
+}
+
 #[test]
 fn chat_list_fingerprint_preserves_serialized_deduplication_semantics() {
     let base = chat_list_test_row("group", "title");
@@ -3821,24 +3684,7 @@ fn chat_list_fingerprint_preserves_serialized_deduplication_semantics() {
     );
 
     let mut internal_media_changed = base.clone();
-    internal_media_changed.last_message = Some(crate::ChatListMessagePreview {
-        retention_seconds: None,
-        retention_expires_at: None,
-        group_system: None,
-        message_id_hex: "message".to_owned(),
-        sender: "sender".to_owned(),
-        sender_display_name: None,
-        plaintext: "hello".to_owned(),
-        tags: Vec::new(),
-        kind: 9,
-        timeline_at: 1,
-        deleted: false,
-        deletion_source: Default::default(),
-        attachment_kind: None,
-        attachment_count: 0,
-        delivery_state: crate::ChatListMessageDeliveryState::NotApplicable,
-        media_json: None,
-    });
+    internal_media_changed.last_message = Some(message_preview("sender", "hello"));
     let internal_media_baseline = internal_media_changed.clone();
     internal_media_changed
         .last_message
@@ -4182,19 +4028,7 @@ async fn account_manager_shutdown_drains_worker_inserted_by_in_flight_catch_up()
         });
         workers.lock().await.insert(
             "replacement".to_owned(),
-            ManagedAccountWorker {
-                ready: true,
-                media_admission: std::sync::Arc::new(tokio::sync::Semaphore::new(
-                    crate::runtime::MEDIA_COMMAND_QUEUE_LIMIT,
-                )),
-                handle,
-                commands,
-                shutdown: shutdown_tx,
-                unit: Default::default(),
-                read_state: Default::default(),
-                relay_checks: tokio::sync::watch::channel(Default::default()).1,
-                tasks: Default::default(),
-            },
+            test_worker(handle, commands, shutdown_tx),
         );
     });
     manager
@@ -4262,23 +4096,10 @@ fn invite_catch_up_is_not_spawned_after_shutdown_stops_accepting_tasks() {
 /// group cannot answer for its membership at all.
 mod co_member_eligibility {
     use super::*;
-    use crate::groups::{AppGroupAdminPolicyComponent, AppGroupMessageRetentionComponent};
-    use crate::{AppGroupImageInput, SelfMembership};
+    use crate::SelfMembership;
 
     fn group() -> AppGroupRecord {
-        AppGroupRecord::new(
-            hex::encode([1u8; 16]),
-            crate::groups::AppGroupNostrRoutingComponent::new(cgka_traits::NostrRoutingV1 {
-                nostr_group_id: [2u8; 32],
-                relays: vec!["wss://relay.example".to_owned()],
-            })
-            .expect("routing component"),
-            "group".to_owned(),
-            String::new(),
-            AppGroupImageInput::default(),
-            AppGroupAdminPolicyComponent::new(Vec::new()),
-            AppGroupMessageRetentionComponent::disabled(),
-        )
+        listed_group(hex::encode([1u8; 16]), 2, "group")
     }
 
     #[test]
@@ -4536,8 +4357,7 @@ async fn audit_recording_follows_the_stored_switch_when_applies_land_out_of_orde
     use marmot_forensics::ForensicRecorder as _;
 
     let dir = tempfile::tempdir().unwrap();
-    let app = MarmotApp::with_relays(dir.path(), vec![]);
-    app.account_home().create_account("alice").unwrap();
+    let (app, _) = relayless_alice(dir.path());
     let runtime = app.runtime();
     let manager = runtime.accounts();
     manager.worker_commands("alice").await.unwrap();
@@ -4569,8 +4389,7 @@ async fn audit_recording_follows_the_stored_switch_when_applies_land_out_of_orde
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_startup_is_reaped() {
     let dir = tempfile::tempdir().unwrap();
-    let app = MarmotApp::with_relays(dir.path(), vec![]);
-    let account = app.account_home().create_account("alice").unwrap();
+    let (app, account) = relayless_alice(dir.path());
     let runtime = app.runtime();
     let manager = runtime.accounts();
     let (reached, proceed) = install_local_open_gate(&app, "alice");
@@ -4602,13 +4421,7 @@ async fn cancelled_startup_is_reaped() {
     runtime.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn finished_worker_is_replaced_on_first_requested_lookup() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let app = MarmotApp::with_relays(dir.path(), vec![]);
-    let account = app.account_home().create_account("alice").expect("account");
-    let runtime = app.runtime();
-    let manager = runtime.accounts();
+async fn finished_worker_handle() -> JoinHandle<()> {
     let handle = tokio::spawn(async {});
     timeout(Duration::from_secs(2), async {
         while !handle.is_finished() {
@@ -4617,21 +4430,21 @@ async fn finished_worker_is_replaced_on_first_requested_lookup() {
     })
     .await
     .expect("stand-in worker finishes");
+    handle
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn finished_worker_is_replaced_on_first_requested_lookup() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (app, account) = relayless_alice(dir.path());
+    let runtime = app.runtime();
+    let manager = runtime.accounts();
+    let handle = finished_worker_handle().await;
     let (shutdown, _shutdown_rx) = oneshot::channel();
     let (old_commands, _old_receiver) = crate::runtime::test_worker_channel(1);
     manager.workers.lock().await.insert(
         account.account_id_hex.clone(),
-        ManagedAccountWorker {
-            ready: true,
-            handle,
-            commands: old_commands.clone(),
-            media_admission: Arc::new(Semaphore::new(MEDIA_COMMAND_QUEUE_LIMIT)),
-            shutdown,
-            unit: Default::default(),
-            read_state: Default::default(),
-            relay_checks: tokio::sync::watch::channel(Default::default()).1,
-            tasks: Default::default(),
-        },
+        test_worker(handle, old_commands.clone(), shutdown),
     );
 
     let replacement = timeout(ACCOUNT_OPEN_TEST_DEADLINE, manager.worker_commands("alice"))
@@ -4646,33 +4459,15 @@ async fn finished_worker_is_replaced_on_first_requested_lookup() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn finished_worker_is_replaced_on_first_batch_reconcile() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let app = MarmotApp::with_relays(dir.path(), vec![]);
-    let account = app.account_home().create_account("alice").expect("account");
+    let (app, account) = relayless_alice(dir.path());
     let runtime = app.runtime();
     let manager = runtime.accounts();
-    let handle = tokio::spawn(async {});
-    timeout(Duration::from_secs(2), async {
-        while !handle.is_finished() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("stand-in worker finishes");
+    let handle = finished_worker_handle().await;
     let (shutdown, _shutdown_rx) = oneshot::channel();
     let (old_commands, _old_receiver) = crate::runtime::test_worker_channel(1);
     manager.workers.lock().await.insert(
         account.account_id_hex.clone(),
-        ManagedAccountWorker {
-            ready: true,
-            handle,
-            commands: old_commands.clone(),
-            media_admission: Arc::new(Semaphore::new(MEDIA_COMMAND_QUEUE_LIMIT)),
-            shutdown,
-            unit: Default::default(),
-            read_state: Default::default(),
-            relay_checks: tokio::sync::watch::channel(Default::default()).1,
-            tasks: Default::default(),
-        },
+        test_worker(handle, old_commands.clone(), shutdown),
     );
 
     timeout(ACCOUNT_OPEN_TEST_DEADLINE, runtime.reconcile_accounts())
@@ -4779,10 +4574,7 @@ async fn wait_for_startup_stages_to_settle(runtime: &MarmotAppRuntime) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_ready_worker_completes_one_span_per_startup_stage() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let app = MarmotApp::with_relays(dir.path(), vec![]);
-    app.account_home()
-        .create_account("alice")
-        .expect("create alice");
+    let (app, _) = relayless_alice(dir.path());
     let runtime = MarmotAppRuntime::new(app.clone());
 
     runtime.accounts().reconcile().await.expect("alice starts");
@@ -4807,10 +4599,7 @@ async fn a_ready_worker_completes_one_span_per_startup_stage() {
 #[tokio::test(flavor = "current_thread")]
 async fn account_startup_observation_tracks_active_and_cancelled_opens() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let app = MarmotApp::with_relays(dir.path(), vec![]);
-    app.account_home()
-        .create_account("alice")
-        .expect("create alice");
+    let (app, _) = relayless_alice(dir.path());
     let runtime = MarmotAppRuntime::new(app.clone());
     let (reached, proceed) = install_local_open_gate(&app, "alice");
     let manager = runtime.accounts();
@@ -4880,10 +4669,7 @@ const SESSION_MAINTENANCE_PHASES: [RuntimeOp; 3] = [
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_maintenance_tick_records_one_span_per_phase() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let app = MarmotApp::with_relays(dir.path(), vec![]);
-    app.account_home()
-        .create_account("alice")
-        .expect("create alice");
+    let (app, _) = relayless_alice(dir.path());
     let runtime = MarmotAppRuntime::new(app.clone());
     runtime.accounts().reconcile().await.expect("alice starts");
 
@@ -4953,12 +4739,7 @@ async fn the_worker_samples_push_timing_only_while_owed() {
     let app = crate::tests::push_v1_app(dir.path()).with_test_relay_client(relay.clone());
     let group = {
         let mut client = app.client(&account.label).await.expect("client");
-        client
-            .create_group("push timing", &[])
-            .await
-            .expect("group")
-            .operation
-            .expect("no members to resolve")
+        client_group(&mut client, "push timing", &[]).await
     };
     let group_hex = hex::encode(group.as_slice());
     let mut push_now_ms = crate::notifications::unix_now_ms();
@@ -5352,12 +5133,7 @@ async fn staged_upload_wakes_attachment_pass_without_watchdog_missed_wake() {
         .create_account("alice")
         .expect("create alice");
     let mut client = app.client("alice").await.expect("open alice");
-    let group = client
-        .create_group("upload wake", &[])
-        .await
-        .expect("create group")
-        .operation
-        .expect("eligible fixture members");
+    let group = client_group(&mut client, "upload wake", &[]).await;
     drop(client);
 
     let runtime = MarmotAppRuntime::new(app.clone());
@@ -5513,12 +5289,12 @@ async fn native_admission_rereads_session_maintenance_due_without_watchdog() {
         .client_with_relay_plane("alice", &plane, None)
         .await
         .expect("open alice");
-    let group = alice_client
-        .create_group("native due", &[bob_account.account_id_hex.as_str()])
-        .await
-        .expect("alice creates group")
-        .operation
-        .expect("eligible fixture members");
+    let group = client_group(
+        &mut alice_client,
+        "native due",
+        &[bob_account.account_id_hex.as_str()],
+    )
+    .await;
     let joined = bob_client.sync().await.expect("bob joins group");
     assert!(
         joined.joined_groups.contains(&group),
@@ -5613,10 +5389,7 @@ async fn native_admission_rereads_session_maintenance_due_without_watchdog() {
 #[tokio::test(start_paused = true)]
 async fn another_accounts_wake_runs_no_pass_here() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let app = MarmotApp::with_relays(dir.path(), vec![]);
-    app.account_home()
-        .create_account("alice")
-        .expect("create alice");
+    let (app, _) = relayless_alice(dir.path());
     let runtime = MarmotAppRuntime::new(app.clone());
     runtime.accounts().reconcile().await.expect("alice starts");
     crate::worker_fences::worker_startup_finished(&runtime, "alice")
@@ -5658,10 +5431,7 @@ async fn another_accounts_wake_runs_no_pass_here() {
 #[tokio::test(start_paused = true)]
 async fn work_created_without_a_wake_is_counted_and_run_by_the_watchdog() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let app = MarmotApp::with_relays(dir.path(), vec![]);
-    app.account_home()
-        .create_account("alice")
-        .expect("create alice");
+    let (app, _) = relayless_alice(dir.path());
     let runtime = MarmotAppRuntime::new(app.clone());
     runtime.accounts().reconcile().await.expect("alice starts");
     crate::worker_fences::worker_startup_finished(&runtime, "alice")
@@ -6093,10 +5863,7 @@ async fn sustained_higher_priority_wakes_do_not_starve_scheduled_jobs() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_non_worker_open_records_no_startup_stage_spans() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let app = MarmotApp::with_relays(dir.path(), vec![]);
-    app.account_home()
-        .create_account("alice")
-        .expect("create alice");
+    let (app, _) = relayless_alice(dir.path());
     let runtime = MarmotAppRuntime::new(app.clone());
 
     let client = open_runtime_local_test_client(&app, &runtime, "alice").await;
@@ -6117,10 +5884,7 @@ async fn a_non_worker_open_records_no_startup_stage_spans() {
 #[tokio::test(flavor = "current_thread")]
 async fn startup_timeout_reports_the_stage_the_worker_was_blocked_in() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let app = MarmotApp::with_relays(dir.path(), vec![]);
-    app.account_home()
-        .create_account("alice")
-        .expect("create alice");
+    let (app, _) = relayless_alice(dir.path());
     let runtime = MarmotAppRuntime::new(app.clone());
     let (reached, proceed) = install_local_open_gate(&app, "alice");
     let manager = runtime.accounts();
@@ -6174,10 +5938,7 @@ async fn a_startup_that_keeps_progressing_outlives_the_ready_wait() {
     // follows the open is where the stage is held after them.
     let hold = APP_RUNTIME_ACCOUNT_READY_WAIT * 2 / 3;
     let dir = tempfile::tempdir().expect("tempdir");
-    let app = MarmotApp::with_relays(dir.path(), vec![]);
-    app.account_home()
-        .create_account("alice")
-        .expect("create alice");
+    let (app, _) = relayless_alice(dir.path());
     let keys = app
         .account_home()
         .load_signing_keys("alice")
@@ -6245,11 +6006,7 @@ async fn a_startup_that_keeps_progressing_outlives_the_ready_wait() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_timed_out_open_stays_in_flight_beside_its_replacement() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let app = MarmotApp::with_relays(dir.path(), vec![]);
-    let account = app
-        .account_home()
-        .create_account("alice")
-        .expect("create alice");
+    let (app, account) = relayless_alice(dir.path());
     let runtime = MarmotAppRuntime::new(app.clone());
     let manager = runtime.accounts();
     let (reached, proceed) =
@@ -6371,11 +6128,7 @@ async fn failed_account_startup_preserves_ready_sibling() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_worker_startup_is_suppressed_until_explicit_restart() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let app = MarmotApp::with_relays(dir.path(), vec![]);
-    let alice = app
-        .account_home()
-        .create_account("alice")
-        .expect("create alice");
+    let (app, alice) = relayless_alice(dir.path());
     let runtime = MarmotAppRuntime::new(app.clone());
     let manager = runtime.accounts();
     let alice_client = open_runtime_local_test_client(&app, &runtime, "alice").await;
@@ -6442,11 +6195,7 @@ async fn failed_worker_startup_is_suppressed_until_explicit_restart() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explicit_retry_keeps_backoff_reset_and_reconcile_in_one_transaction() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let app = MarmotApp::with_relays(dir.path(), vec![]);
-    let alice = app
-        .account_home()
-        .create_account("alice")
-        .expect("create alice");
+    let (app, alice) = relayless_alice(dir.path());
     let runtime = MarmotAppRuntime::new(app.clone());
     let manager = runtime.accounts();
     let alice_client = open_runtime_local_test_client(&app, &runtime, "alice").await;
@@ -6483,11 +6232,7 @@ async fn explicit_retry_keeps_backoff_reset_and_reconcile_in_one_transaction() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn signed_out_account_stays_gated_until_explicit_sign_in() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let app = MarmotApp::with_relays(dir.path(), vec![]);
-    let alice = app
-        .account_home()
-        .create_account("alice")
-        .expect("create alice");
+    let (app, alice) = relayless_alice(dir.path());
     let runtime = MarmotAppRuntime::new(app.clone());
     let manager = runtime.accounts();
     let alice_client = open_runtime_local_test_client(&app, &runtime, "alice").await;
@@ -6522,11 +6267,7 @@ async fn signed_out_account_stays_gated_until_explicit_sign_in() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stuck_worker_reap_does_not_block_a_healthy_account() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let app = MarmotApp::with_relays(dir.path(), vec![]);
-    let alice = app
-        .account_home()
-        .create_account("alice")
-        .expect("create alice");
+    let (app, alice) = relayless_alice(dir.path());
     let bob = app
         .account_home()
         .create_account("bob")
@@ -6540,16 +6281,13 @@ async fn stuck_worker_reap_does_not_block_a_healthy_account() {
         alice.account_id_hex.clone(),
         ManagedAccountWorker {
             ready: false,
-            handle: tokio::task::spawn_blocking(move || {
-                let _ = release_rx.recv();
-            }),
-            commands,
-            media_admission: Arc::new(Semaphore::new(MEDIA_COMMAND_QUEUE_LIMIT)),
-            shutdown,
-            unit: Default::default(),
-            read_state: Default::default(),
-            relay_checks: tokio::sync::watch::channel(Default::default()).1,
-            tasks: Default::default(),
+            ..test_worker(
+                tokio::task::spawn_blocking(move || {
+                    let _ = release_rx.recv();
+                }),
+                commands,
+                shutdown,
+            )
         },
     );
 
@@ -6686,8 +6424,7 @@ async fn interrupted_worker_reap_keeps_sign_out_durable() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sign_out_returns_an_error_if_shutdown_preempts_the_intent_write() {
     let dir = tempfile::tempdir().unwrap();
-    let app = MarmotApp::with_relays(dir.path(), vec![]);
-    app.account_home().create_account("alice").unwrap();
+    let (app, _) = relayless_alice(dir.path());
     let runtime = MarmotAppRuntime::new(app.clone());
     let manager = runtime.accounts();
 
@@ -6711,30 +6448,14 @@ async fn sign_out_returns_an_error_if_shutdown_preempts_the_intent_write() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deactivation_completes_cleanup_after_worker_abort() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let app = MarmotApp::with_relays(dir.path(), vec![]);
-    let alice = app
-        .account_home()
-        .create_account("alice")
-        .expect("create alice");
+    let (app, alice) = relayless_alice(dir.path());
     let runtime = MarmotAppRuntime::new(app);
     let manager = runtime.accounts();
     let (shutdown, _shutdown_rx) = oneshot::channel();
     let (commands, _commands_rx) = crate::runtime::test_worker_channel(1);
     manager.workers.lock().await.insert(
         alice.account_id_hex.clone(),
-        ManagedAccountWorker {
-            ready: true,
-            handle: tokio::spawn(async {
-                std::future::pending::<()>().await;
-            }),
-            commands,
-            media_admission: Arc::new(Semaphore::new(MEDIA_COMMAND_QUEUE_LIMIT)),
-            shutdown,
-            unit: Default::default(),
-            read_state: Default::default(),
-            relay_checks: tokio::sync::watch::channel(Default::default()).1,
-            tasks: Default::default(),
-        },
+        test_worker(tokio::spawn(std::future::pending()), commands, shutdown),
     );
 
     timeout(Duration::from_secs(8), manager.deactivate_account("alice"))
@@ -6949,11 +6670,7 @@ async fn catch_up_does_not_retry_a_closed_worker_response() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn catch_up_error_from_ready_account_takes_precedence_over_sibling_backoff() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let app = MarmotApp::with_relays(dir.path(), vec![]);
-    let alice = app
-        .account_home()
-        .create_account("alice")
-        .expect("create alice");
+    let (app, alice) = relayless_alice(dir.path());
     let bob = app
         .account_home()
         .create_account("bob")
@@ -6980,20 +6697,11 @@ async fn catch_up_error_from_ready_account_takes_precedence_over_sibling_backoff
             }
         }
     });
-    manager.workers.lock().await.insert(
-        bob.account_id_hex,
-        ManagedAccountWorker {
-            ready: true,
-            handle,
-            commands,
-            media_admission: Arc::new(Semaphore::new(MEDIA_COMMAND_QUEUE_LIMIT)),
-            shutdown,
-            unit: Default::default(),
-            read_state: Default::default(),
-            relay_checks: tokio::sync::watch::channel(Default::default()).1,
-            tasks: Default::default(),
-        },
-    );
+    manager
+        .workers
+        .lock()
+        .await
+        .insert(bob.account_id_hex, test_worker(handle, commands, shutdown));
 
     let error = manager
         .catch_up_accounts()
@@ -7007,28 +6715,21 @@ async fn catch_up_error_from_ready_account_takes_precedence_over_sibling_backoff
 fn key_package_deletion_relay_failures_dedupe_privacy_safe_publish_endpoint_categories() {
     let hostile_summary = "publish failed: https://evil.example/nip42";
     let hostile_reason = "blocked: attacker-controlled suffix at wss://leak.example";
+    let blocked = |url: &str| TransportEndpointFailure {
+        pre_send: false,
+        size_class: None,
+        required_pow_difficulty: None,
+        endpoint: TransportEndpoint(url.into()),
+        reason: hostile_reason.to_owned(),
+        kind: TransportEndpointFailureKind::TerminalRejected,
+        rejection_category: Some(TransportEndpointRejectionCategory::Blocked),
+    };
     let transport_error =
         TransportAdapterError::PublishEndpoints(TransportPublishFailure::with_endpoint_failures(
             hostile_summary,
             vec![
-                TransportEndpointFailure {
-                    pre_send: false,
-                    size_class: None,
-                    required_pow_difficulty: None,
-                    endpoint: TransportEndpoint("wss://relay-a.example".into()),
-                    reason: hostile_reason.to_owned(),
-                    kind: TransportEndpointFailureKind::TerminalRejected,
-                    rejection_category: Some(TransportEndpointRejectionCategory::Blocked),
-                },
-                TransportEndpointFailure {
-                    pre_send: false,
-                    size_class: None,
-                    required_pow_difficulty: None,
-                    endpoint: TransportEndpoint("wss://relay-b.example".into()),
-                    reason: hostile_reason.to_owned(),
-                    kind: TransportEndpointFailureKind::TerminalRejected,
-                    rejection_category: Some(TransportEndpointRejectionCategory::Blocked),
-                },
+                blocked("wss://relay-a.example"),
+                blocked("wss://relay-b.example"),
             ],
         ));
     let err = AppError::Transport(transport_error);
@@ -7052,12 +6753,7 @@ async fn message_journey_overflow() {
     let app =
         MarmotApp::with_relay(root.path(), "wss://journey.example").with_test_relay_client(relay);
     let mut client = app.client("sender").await.unwrap();
-    let group = client
-        .create_group("journey", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group = client_group(&mut client, "journey", &[]).await;
     let runtime = app.runtime();
     let mut timeline = runtime
         .subscribe_timeline_messages(
@@ -7114,18 +6810,8 @@ async fn message_journey_overflow() {
 #[tokio::test(flavor = "current_thread")]
 async fn accepted_edit_emits_content_row_and_recovered_snapshot_without_activity() {
     let root = tempfile::tempdir().unwrap();
-    let account = AccountHome::open(root.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(root.path(), "wss://test.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("edits", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (app, account, _client, group) =
+        scripted_group(root.path(), "wss://test.example", "edits", &[]).await;
     let group_hex = hex::encode(group.as_slice());
     let storage = app.account_storage("alice").unwrap().app_storage();
     let original = storage_sqlite::StoredAppEvent {
@@ -7406,18 +7092,8 @@ async fn system_reactions_update_live_timeline_through_existing_commands() {
     use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_GROUP_SYSTEM, group_system_event_material};
     use cgka_traits::engine::{GroupEvent, GroupStateChange};
     let root = tempfile::tempdir().unwrap();
-    let account = AccountHome::open(root.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(root.path(), "wss://test.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("system reactions", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (app, account, client, group) =
+        scripted_group(root.path(), "wss://test.example", "system reactions", &[]).await;
     let actor = cgka_traits::MemberId::new(hex::decode(&account.account_id_hex).unwrap());
     let change = GroupStateChange::GroupRenamed {
         name: "renamed".into(),
@@ -7529,52 +7205,39 @@ async fn system_reactions_update_live_timeline_through_existing_commands() {
     runtime.shutdown_and_close().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn deletion_provenance_only_change_wakes_chat_list_subscribers() {
-    let (tx, mut rx) = mpsc::channel(2);
-    let mut row = chat_list_test_row("group", "title");
-    row.last_message = Some(crate::ChatListMessagePreview {
-        retention_seconds: None,
-        retention_expires_at: None,
-        group_system: None,
-        message_id_hex: "message".into(),
-        sender: "author".into(),
-        sender_display_name: None,
-        plaintext: String::new(),
-        tags: Vec::new(),
-        kind: 9,
-        timeline_at: 1,
-        deleted: true,
-        deletion_source: crate::DeletionSource::Author,
-        attachment_kind: None,
-        attachment_count: 0,
-        delivery_state: crate::ChatListMessageDeliveryState::NotApplicable,
-        media_json: None,
-    });
-    let mut fingerprints =
-        HashMap::from([(row.group_id_hex.clone(), chat_list_row_fingerprint(&row))]);
-    row.last_message.as_mut().unwrap().deletion_source = crate::DeletionSource::Admin;
+async fn refresh_chat_row(
+    tx: &mpsc::Sender<RuntimeChatListUpdate>,
+    fingerprints: &mut HashMap<String, super::subscriptions::ChatListRowFingerprint>,
+    row: ChatListRow,
+) {
     assert!(
         reconcile_chat_list_snapshot(
-            &tx,
-            &mut fingerprints,
-            ChatListUpdateTrigger::SnapshotRefresh,
-            vec![row.clone()]
-        )
-        .await
-    );
-    assert!(
-        matches!(rx.recv().await, Some(RuntimeChatListUpdate::Row { row, .. }) if row.last_message.as_ref().unwrap().deletion_source == crate::DeletionSource::Admin)
-    );
-    assert!(
-        reconcile_chat_list_snapshot(
-            &tx,
-            &mut fingerprints,
+            tx,
+            fingerprints,
             ChatListUpdateTrigger::SnapshotRefresh,
             vec![row]
         )
         .await
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deletion_provenance_only_change_wakes_chat_list_subscribers() {
+    let (tx, mut rx) = mpsc::channel(2);
+    let mut row = chat_list_test_row("group", "title");
+    row.last_message = Some(crate::ChatListMessagePreview {
+        deleted: true,
+        deletion_source: crate::DeletionSource::Author,
+        ..message_preview("author", "")
+    });
+    let mut fingerprints =
+        HashMap::from([(row.group_id_hex.clone(), chat_list_row_fingerprint(&row))]);
+    row.last_message.as_mut().unwrap().deletion_source = crate::DeletionSource::Admin;
+    refresh_chat_row(&tx, &mut fingerprints, row.clone()).await;
+    assert!(
+        matches!(rx.recv().await, Some(RuntimeChatListUpdate::Row { row, .. }) if row.last_message.as_ref().unwrap().deletion_source == crate::DeletionSource::Admin)
+    );
+    refresh_chat_row(&tx, &mut fingerprints, row).await;
     assert!(rx.try_recv().is_err());
 }
 
@@ -7583,52 +7246,23 @@ async fn chat_preview_retention_only_change_wakes_subscribers() {
     let (tx, mut rx) = mpsc::channel(2);
     let mut row = chat_list_test_row("group", "title");
     row.last_message = Some(crate::ChatListMessagePreview {
-        group_system: None,
-        message_id_hex: "message".to_owned(),
-        sender: "author".to_owned(),
-        sender_display_name: None,
-        plaintext: "hello".to_owned(),
-        tags: Vec::new(),
-        kind: 9,
         timeline_at: 10,
-        retention_seconds: None,
-        retention_expires_at: None,
-        deleted: false,
-        deletion_source: Default::default(),
-        attachment_kind: None,
-        attachment_count: 0,
         delivery_state: crate::ChatListMessageDeliveryState::Pending,
-        media_json: None,
+        ..message_preview("author", "hello")
     });
     let mut fingerprints =
         HashMap::from([(row.group_id_hex.clone(), chat_list_row_fingerprint(&row))]);
     let preview = row.last_message.as_mut().unwrap();
     preview.retention_seconds = Some(300);
     preview.retention_expires_at = Some(310);
-    assert!(
-        reconcile_chat_list_snapshot(
-            &tx,
-            &mut fingerprints,
-            ChatListUpdateTrigger::SnapshotRefresh,
-            vec![row.clone()]
-        )
-        .await
-    );
+    refresh_chat_row(&tx, &mut fingerprints, row.clone()).await;
     let Some(RuntimeChatListUpdate::Row { row: updated, .. }) = rx.recv().await else {
         panic!("expected a row update for finalized retention");
     };
     let preview = updated.last_message.as_ref().unwrap();
     assert_eq!(preview.retention_seconds, Some(300));
     assert_eq!(preview.retention_expires_at, Some(310));
-    assert!(
-        reconcile_chat_list_snapshot(
-            &tx,
-            &mut fingerprints,
-            ChatListUpdateTrigger::SnapshotRefresh,
-            vec![row]
-        )
-        .await
-    );
+    refresh_chat_row(&tx, &mut fingerprints, row).await;
     assert!(rx.try_recv().is_err());
 }
 
@@ -7830,12 +7464,7 @@ async fn abandoned_invite_decline_does_not_leave_the_group() {
             .await
             .unwrap();
         bob_client.sync().await.unwrap();
-        let group = alice
-            .create_group("Invite", &[&bob.account_id_hex])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let group = client_group(&mut alice, "Invite", &[&bob.account_id_hex]).await;
         assert!(
             bob_client
                 .sync()
@@ -7888,12 +7517,7 @@ async fn dropping_each_subscription_terminates_its_background_task() {
         MarmotApp::with_relay(dir.path(), "wss://relay.example").with_test_relay_client(relay);
     let runtime = MarmotAppRuntime::new(app);
     runtime.reconcile_accounts().await.unwrap();
-    let group_id = runtime
-        .create_group("alice", "sub leak check", &[], None)
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = runtime_group(&runtime, "sub leak check").await;
     let group_id_hex = hex::encode(group_id.as_slice());
 
     async fn wait_for_receiver_count(runtime: &MarmotAppRuntime, expected: usize, label: &str) {
@@ -8038,6 +7662,27 @@ async fn create_catch_up_is_tracked_and_wired_for_prepared_initial_image() {
     runtime.shutdown_and_close().await.unwrap();
 }
 
+fn incomplete_setup(root: &std::path::Path) -> (AccountHome, String, AccountSummary, MarmotApp) {
+    let home = AccountHome::open(root);
+    let secret = nostr::prelude::Keys::generate()
+        .secret_key()
+        .to_secret_hex();
+    let account = home.import_nostr_account(&secret).unwrap();
+    let app = MarmotApp::with_relay(root, "wss://relay.example");
+    crate::tests::account_database_from_an_older_build(&app, &account.label);
+    app.ensure_strict_cutover_replacement_intent_before_session_open(&account.label)
+        .unwrap();
+    (home, secret, account, app)
+}
+
+fn storage_cached(app: &MarmotApp, label: &str) -> bool {
+    app.inner
+        .account_storages
+        .lock()
+        .unwrap()
+        .contains_key(label)
+}
+
 /// `reset_incomplete_account_setup` must acquire the same canonical teardown
 /// fences (generated setup + onboarding transaction + moderation reports +
 /// generated removal) as `remove_account` before taking `worker_transactions`
@@ -8045,15 +7690,7 @@ async fn create_catch_up_is_tracked_and_wired_for_prepared_initial_image() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reset_incomplete_account_setup_acquires_teardown_fences() {
     let directory = tempfile::tempdir().unwrap();
-    let home = marmot_account::AccountHome::open(directory.path());
-    let keys = nostr::prelude::Keys::generate();
-    let secret = keys.secret_key().to_secret_hex();
-    let account = home.import_nostr_account(&secret).unwrap();
-    let app = MarmotApp::with_relay(directory.path(), "wss://relay.example");
-
-    crate::tests::account_database_from_an_older_build(&app, &account.label);
-    app.ensure_strict_cutover_replacement_intent_before_session_open(&account.label)
-        .unwrap();
+    let (home, secret, account, app) = incomplete_setup(directory.path());
     let runtime = MarmotAppRuntime::new(app.clone());
 
     let transaction = app.onboarding_transaction(&account.account_id_hex);
@@ -8089,28 +7726,14 @@ async fn reset_incomplete_account_setup_acquires_teardown_fences() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reset_incomplete_account_setup_does_not_repopulate_evicted_cache_during_removal() {
     let directory = tempfile::tempdir().unwrap();
-    let home = marmot_account::AccountHome::open(directory.path());
-    let keys = nostr::prelude::Keys::generate();
-    let secret = keys.secret_key().to_secret_hex();
-    let account = home.import_nostr_account(&secret).unwrap();
-    let app = MarmotApp::with_relay(directory.path(), "wss://relay.example");
-
-    crate::tests::account_database_from_an_older_build(&app, &account.label);
-    app.ensure_strict_cutover_replacement_intent_before_session_open(&account.label)
-        .unwrap();
+    let (home, secret, account, app) = incomplete_setup(directory.path());
     let runtime = MarmotAppRuntime::new(app.clone());
 
     // Simulate `remove_account` holding `worker_transactions` right after
     // `drop_account_caches` and before `account_home().remove_account`.
     let tx_guard = runtime.accounts.worker_transactions.lock().await;
     app.drop_account_caches(&account.label);
-    assert!(
-        !app.inner
-            .account_storages
-            .lock()
-            .unwrap()
-            .contains_key(&account.label)
-    );
+    assert!(!storage_cached(&app, &account.label));
 
     let reset = tokio::spawn({
         let runtime = runtime.clone();
@@ -8130,11 +7753,7 @@ async fn reset_incomplete_account_setup_does_not_repopulate_evicted_cache_during
     .await
     .expect("reset reaches lifecycle fences and waits on worker_transactions");
     assert!(
-        !app.inner
-            .account_storages
-            .lock()
-            .unwrap()
-            .contains_key(&account.label),
+        !storage_cached(&app, &account.label),
         "reset preflight must not reopen account_storage before acquiring worker_transactions"
     );
 
@@ -8154,11 +7773,7 @@ async fn reset_incomplete_account_setup_does_not_repopulate_evicted_cache_during
         "expected UnknownAccount after concurrent removal, got {err:?}"
     );
     assert!(
-        !app.inner
-            .account_storages
-            .lock()
-            .unwrap()
-            .contains_key(&account.label),
+        !storage_cached(&app, &account.label),
         "account storage cache must remain empty after removal"
     );
     runtime.shutdown_and_close().await.unwrap();
@@ -8182,12 +7797,7 @@ async fn broadcast_traffic_does_not_starve_block_list_refresh_or_mute_expiry() {
         .with_virtual_chat_list_clock(base_ms);
     let runtime = MarmotAppRuntime::new(app.clone());
     runtime.reconcile_accounts().await.unwrap();
-    let group_id = runtime
-        .create_group("alice", "unbiased select", &[], None)
-        .await
-        .unwrap()
-        .operation
-        .expect("group created");
+    let group_id = runtime_group(&runtime, "unbiased select").await;
     let group_id_hex = hex::encode(group_id.as_slice());
 
     let mute_until = base_ms + 60_000;
@@ -8411,11 +8021,7 @@ async fn teardown_waits_for_in_flight_reconnect_open_before_evicting_caches() {
     // Fence behind the blocking pool to verify no late reopen repopulates caches.
     tokio::task::spawn_blocking(|| ()).await.unwrap();
     assert!(
-        !app.inner
-            .account_storages
-            .lock()
-            .unwrap()
-            .contains_key("alice"),
+        !storage_cached(&app, "alice"),
         "abandoned reconnect open must not repopulate evicted account storage cache"
     );
     runtime.shutdown_and_close().await.unwrap();
@@ -8435,62 +8041,41 @@ async fn subscriptions_refuse_tearing_down_account_without_caching_storage() {
     let runtime = MarmotAppRuntime::new(app.clone());
 
     app.drop_account_caches("alice");
-    assert!(
-        !app.inner
-            .account_storages
-            .lock()
-            .unwrap()
-            .contains_key("alice")
-    );
+    assert!(!storage_cached(&app, "alice"));
 
     runtime
         .accounts
         .set_account_tearing_down(&alice.account_id_hex, true);
 
-    let msg_err = match runtime
-        .subscribe_messages("alice", AppMessageQuery::default())
-        .await
-    {
-        Ok(_) => panic!("subscribe_messages must refuse an account tearing down"),
-        Err(err) => err,
-    };
-    assert!(
-        matches!(
-            msg_err,
-            AppError::AccountHome(AccountHomeError::UnknownAccount(_))
-        ),
-        "expected UnknownAccount from subscribe_messages, got {msg_err:?}"
+    fn assert_refused<T>(app: &MarmotApp, method: &str, result: Result<T, AppError>) {
+        let Err(err) = result else {
+            panic!("{method} must refuse an account tearing down");
+        };
+        assert!(
+            matches!(
+                err,
+                AppError::AccountHome(AccountHomeError::UnknownAccount(_))
+            ),
+            "expected UnknownAccount from {method}, got {err:?}"
+        );
+        assert!(
+            !storage_cached(app, "alice"),
+            "rejected {method} must not repopulate account_storages"
+        );
+    }
+    assert_refused(
+        &app,
+        "subscribe_messages",
+        runtime
+            .subscribe_messages("alice", AppMessageQuery::default())
+            .await,
     );
-    assert!(
-        !app.inner
-            .account_storages
-            .lock()
-            .unwrap()
-            .contains_key("alice"),
-        "rejected subscribe_messages must not repopulate account_storages"
-    );
-
-    let timeline_err = match runtime
-        .subscribe_timeline_messages("alice", TimelineMessageQuery::default())
-        .await
-    {
-        Ok(_) => panic!("subscribe_timeline_messages must refuse an account tearing down"),
-        Err(err) => err,
-    };
-    assert!(
-        matches!(
-            timeline_err,
-            AppError::AccountHome(AccountHomeError::UnknownAccount(_))
-        ),
-        "expected UnknownAccount from subscribe_timeline_messages, got {timeline_err:?}"
-    );
-    assert!(
-        !app.inner
-            .account_storages
-            .lock()
-            .unwrap()
-            .contains_key("alice"),
-        "rejected subscribe_timeline_messages must not repopulate account_storages"
+    assert_refused(
+        &app,
+        "subscribe_timeline_messages",
+        runtime
+            .subscribe_timeline_messages("alice", TimelineMessageQuery::default())
+            .await,
     );
 
     runtime
@@ -8583,33 +8168,21 @@ async fn pause_maintenance_survives_worker_reconnect_and_resumes_cleanly() {
     )
     .with_test_relay_client(relay);
     let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("pause reconnect", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group = client_group(&mut client, "pause reconnect", &[]).await;
     drop(client);
 
     let runtime = MarmotAppRuntime::new(app.clone());
     runtime.reconcile_accounts().await.unwrap();
     runtime.pause_maintenance("alice").await.unwrap();
+    let status = || runtime.maintenance_status("alice", &group);
     assert!(
-        runtime
-            .maintenance_status("alice", &group)
-            .await
-            .unwrap()
-            .paused,
+        status().await.unwrap().paused,
         "maintenance is paused before reconnect"
     );
 
     trigger_worker_reconnect(&runtime, &alice.account_id_hex).await;
     assert!(
-        runtime
-            .maintenance_status("alice", &group)
-            .await
-            .unwrap()
-            .paused,
+        status().await.unwrap().paused,
         "pause_maintenance must survive worker reconnect"
     );
 
@@ -8619,7 +8192,7 @@ async fn pause_maintenance_survives_worker_reconnect_and_resumes_cleanly() {
         .schedule_manual_self_update("alice", &group)
         .await
         .unwrap();
-    let after_schedule = runtime.maintenance_status("alice", &group).await.unwrap();
+    let after_schedule = status().await.unwrap();
     assert!(after_schedule.paused);
     assert!(
         !after_schedule.obligations.is_empty(),
@@ -8628,22 +8201,14 @@ async fn pause_maintenance_survives_worker_reconnect_and_resumes_cleanly() {
 
     runtime.resume_maintenance("alice").await.unwrap();
     assert!(
-        !runtime
-            .maintenance_status("alice", &group)
-            .await
-            .unwrap()
-            .paused,
+        !status().await.unwrap().paused,
         "maintenance resumes cleanly"
     );
 
     // A later reconnect after resume keeps maintenance unpaused.
     trigger_worker_reconnect(&runtime, &alice.account_id_hex).await;
     assert!(
-        !runtime
-            .maintenance_status("alice", &group)
-            .await
-            .unwrap()
-            .paused,
+        !status().await.unwrap().paused,
         "resumed state must stay unpaused across a later reconnect"
     );
     runtime.shutdown_and_close().await.unwrap();
