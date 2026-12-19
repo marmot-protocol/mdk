@@ -118,6 +118,10 @@ fn request_validation_rejects_invalid_inputs() {
         |r| r.limits.max_duration = Duration::ZERO,
         |r| r.scope = NostrAcquisitionScope::KnownEventIds(vec![]),
         |r| r.scope = NostrAcquisitionScope::KnownEventIds(vec![[1; 32], [1; 32]]),
+        |r| r.limits.max_received_items_per_endpoint = 0,
+        |r| r.limits.max_requested_event_ids = 0,
+        |r| r.scope = NostrAcquisitionScope::KnownEventIds(vec![[1; 32], [2; 32], [3; 32]]),
+        |r| r.endpoints[1] = r.endpoints[0].clone(),
     ] {
         let mut invalid = request();
         invalidate(&mut invalid);
@@ -126,30 +130,6 @@ fn request_validation_rejects_invalid_inputs() {
             Err(NostrAcquisitionError::InvalidRequest)
         );
     }
-    let mut invalid = request();
-    invalid.limits.max_received_items_per_endpoint = 0;
-    assert_eq!(
-        invalid.validate(),
-        Err(NostrAcquisitionError::InvalidRequest)
-    );
-    let mut invalid = request();
-    invalid.limits.max_requested_event_ids = 0;
-    assert_eq!(
-        invalid.validate(),
-        Err(NostrAcquisitionError::InvalidRequest)
-    );
-    let mut invalid = request();
-    invalid.scope = NostrAcquisitionScope::KnownEventIds(vec![[1; 32], [2; 32], [3; 32]]);
-    assert_eq!(
-        invalid.validate(),
-        Err(NostrAcquisitionError::InvalidRequest)
-    );
-    let mut invalid = request();
-    invalid.endpoints[1] = invalid.endpoints[0].clone();
-    assert_eq!(
-        invalid.validate(),
-        Err(NostrAcquisitionError::InvalidRequest)
-    );
     assert_eq!(request().validate(), Ok(()));
 }
 

@@ -112,7 +112,7 @@ impl NostrRelayClient for CountingClient {
     }
 }
 
-fn group_event(content: &str, transport_group_id: &[u8]) -> NostrTransportEvent {
+fn group_message(content: &str, transport_group_id: &[u8]) -> TransportMessage {
     let mut event = NostrTransportEvent {
         id: String::new(),
         pubkey: "22".repeat(32),
@@ -123,7 +123,7 @@ fn group_event(content: &str, transport_group_id: &[u8]) -> NostrTransportEvent 
         sig: None,
     };
     event.id = event.computed_id();
-    event
+    event.to_transport_message().expect("event maps")
 }
 
 fn request(
@@ -184,17 +184,10 @@ async fn counts(adapter: &NostrTransportAdapter) -> (usize, usize, usize, usize)
 async fn direct_publish_classifies_success_threshold_and_errors() {
     let client = CountingClient::new(Mode::Accept);
     let (adapter, account_id, transport_group_id, endpoint) = activated(client.clone()).await;
-    let message = group_event("accepted", &transport_group_id)
-        .to_transport_message()
-        .expect("event maps");
+    let message = group_message("accepted", &transport_group_id);
+    let request = request(account_id.clone(), message, transport_group_id, endpoint, 1);
     let report = adapter
-        .publish(request(
-            account_id.clone(),
-            message.clone(),
-            transport_group_id.clone(),
-            endpoint.clone(),
-            1,
-        ))
+        .publish(request.clone())
         .await
         .expect("accepted publish");
     assert!(report.met_required_acks());
@@ -202,13 +195,10 @@ async fn direct_publish_classifies_success_threshold_and_errors() {
 
     *client.mode.lock().expect("mode") = Mode::Empty;
     let empty = adapter
-        .publish(request(
-            account_id.clone(),
-            message.clone(),
-            transport_group_id.clone(),
-            endpoint.clone(),
-            0,
-        ))
+        .publish(TransportPublishRequest {
+            required_acks: 0,
+            ..request.clone()
+        })
         .await
         .expect("empty outcome still returns Ok");
     assert!(!empty.met_required_acks());
@@ -216,13 +206,10 @@ async fn direct_publish_classifies_success_threshold_and_errors() {
 
     *client.mode.lock().expect("mode") = Mode::Accept;
     let below = adapter
-        .publish(request(
-            account_id.clone(),
-            message.clone(),
-            transport_group_id.clone(),
-            endpoint.clone(),
-            2,
-        ))
+        .publish(TransportPublishRequest {
+            required_acks: 2,
+            ..request.clone()
+        })
         .await
         .expect("one acceptance is still Ok");
     assert_eq!(below.accepted.len(), 1);
@@ -231,13 +218,7 @@ async fn direct_publish_classifies_success_threshold_and_errors() {
 
     *client.mode.lock().expect("mode") = Mode::Error;
     let error = adapter
-        .publish(request(
-            account_id.clone(),
-            message,
-            transport_group_id,
-            endpoint,
-            1,
-        ))
+        .publish(request)
         .await
         .expect_err("client error is preserved");
     assert!(matches!(error, TransportAdapterError::Publish(message) if message == "scripted"));
@@ -255,17 +236,16 @@ async fn direct_publish_admission_and_unpolled_future_do_not_count() {
     let account_id = MemberId::new(vec![0xA1; 32]);
     let transport_group_id = vec![0xC3; 32];
     let endpoint = TransportEndpoint("wss://group.example".into());
-    let message = group_event("inactive", &transport_group_id)
-        .to_transport_message()
-        .expect("event maps");
+    let message = group_message("inactive", &transport_group_id);
+    let request = request(
+        account_id.clone(),
+        message,
+        transport_group_id,
+        endpoint.clone(),
+        1,
+    );
     let inactive = adapter
-        .publish(request(
-            account_id.clone(),
-            message.clone(),
-            transport_group_id.clone(),
-            endpoint.clone(),
-            1,
-        ))
+        .publish(request.clone())
         .await
         .expect_err("inactive account");
     assert!(matches!(
@@ -282,18 +262,12 @@ async fn direct_publish_admission_and_unpolled_future_do_not_count() {
         })
         .await
         .expect("activation");
-    let mut mismatched = message.clone();
-    mismatched.envelope = TransportEnvelope::GroupMessage {
+    let mut mismatched = request.clone();
+    mismatched.message.envelope = TransportEnvelope::GroupMessage {
         transport_group_id: vec![0xEE; 32],
     };
     let mismatch = adapter
-        .publish(request(
-            account_id.clone(),
-            mismatched,
-            transport_group_id.clone(),
-            endpoint.clone(),
-            1,
-        ))
+        .publish(mismatched)
         .await
         .expect_err("envelope mismatch");
     assert!(matches!(
@@ -301,30 +275,18 @@ async fn direct_publish_admission_and_unpolled_future_do_not_count() {
         TransportAdapterError::PublishTargetMismatch { .. }
     ));
 
-    let mut malformed = message.clone();
-    malformed.payload = b"not-json".to_vec();
-    malformed.timestamp = Timestamp(1);
-    malformed.source = TransportSource(NOSTR_SOURCE.into());
+    let mut malformed = request.clone();
+    malformed.message.payload = b"not-json".to_vec();
+    malformed.message.timestamp = Timestamp(1);
+    malformed.message.source = TransportSource(NOSTR_SOURCE.into());
     let malformed = adapter
-        .publish(request(
-            account_id.clone(),
-            malformed,
-            transport_group_id.clone(),
-            endpoint.clone(),
-            1,
-        ))
+        .publish(malformed)
         .await
         .expect_err("malformed payload");
     assert!(matches!(malformed, TransportAdapterError::Publish(reason)
         if reason.starts_with("Nostr payload: malformed Nostr event:")));
 
-    let pending = adapter.publish(request(
-        account_id,
-        message,
-        transport_group_id,
-        endpoint,
-        1,
-    ));
+    let pending = adapter.publish(request);
     drop(pending);
     assert_eq!(client.calls.load(Ordering::SeqCst), 0);
     assert_eq!(counts(&adapter).await, (0, 0, 0, 0));
@@ -335,21 +297,10 @@ async fn direct_publish_drop_after_client_entry_counts_one_cancellation() {
     let client = CountingClient::new(Mode::Wait);
     let (adapter, account_id, transport_group_id, endpoint) = activated(client.clone()).await;
     let (entered, _release) = client.arm_wait();
-    let message = group_event("cancel", &transport_group_id)
-        .to_transport_message()
-        .expect("event maps");
+    let message = group_message("cancel", &transport_group_id);
     let adapter_task = adapter.clone();
-    let task = tokio::spawn(async move {
-        adapter_task
-            .publish(request(
-                account_id,
-                message,
-                transport_group_id,
-                endpoint,
-                1,
-            ))
-            .await
-    });
+    let request = request(account_id, message, transport_group_id, endpoint, 1);
+    let task = tokio::spawn(async move { adapter_task.publish(request).await });
     entered.await.expect("client entered");
     assert_eq!(counts(&adapter).await, (1, 0, 0, 0));
     task.abort();
@@ -362,24 +313,11 @@ async fn direct_publish_drop_after_client_entry_counts_one_cancellation() {
 async fn cloned_adapters_share_publish_counters() {
     let client = CountingClient::new(Mode::Accept);
     let (adapter, account_id, transport_group_id, endpoint) = activated(client).await;
-    let message = group_event("clone", &transport_group_id)
-        .to_transport_message()
-        .expect("event maps");
+    let message = group_message("clone", &transport_group_id);
     let clone = adapter.clone();
-    let first = adapter.publish(request(
-        account_id.clone(),
-        message.clone(),
-        transport_group_id.clone(),
-        endpoint.clone(),
-        1,
-    ));
-    let second = clone.publish(request(
-        account_id,
-        message,
-        transport_group_id,
-        endpoint,
-        1,
-    ));
+    let request = request(account_id, message, transport_group_id, endpoint, 1);
+    let first = adapter.publish(request.clone());
+    let second = clone.publish(request);
     let (left, right) = tokio::join!(first, second);
     left.expect("first publish");
     right.expect("second publish");
