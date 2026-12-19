@@ -466,6 +466,29 @@ struct DirectoryRelayPlaneState {
 }
 
 impl DirectoryRelayPlaneState {
+    fn finish_subscription_sync(
+        &mut self,
+        desired: HashMap<String, DirectorySubscriptionFilter>,
+        subscriptions_created: usize,
+    ) -> DirectorySubscriptionSyncSummary {
+        let removed = self
+            .active_subscriptions
+            .keys()
+            .filter(|id| !desired.contains_key(*id))
+            .count();
+        self.completed_subscription_syncs += 1;
+        self.subscriptions_removed += removed;
+        self.auth_required
+            .retain(|(id, _)| desired.contains_key(id));
+        self.pending_rebuild.retain(|id| desired.contains_key(id));
+        self.active_subscriptions = desired;
+        DirectorySubscriptionSyncSummary {
+            active_subscriptions: self.active_subscriptions.len(),
+            subscriptions_created,
+            subscriptions_removed: removed,
+        }
+    }
+
     fn alloc_id(&mut self) -> u64 {
         self.next_id = self.next_id.wrapping_add(1);
         self.next_id
@@ -1441,29 +1464,9 @@ impl DirectoryRelayPlane {
         desired: HashMap<String, DirectorySubscriptionFilter>,
         subscriptions_created: usize,
     ) -> Result<DirectorySubscriptionSyncSummary, String> {
-        let mut state = self.lock_state();
-        let removed = state
-            .active_subscriptions
-            .keys()
-            .filter(|id| !desired.contains_key(*id))
-            .count();
-        state.completed_subscription_syncs += 1;
-        state.subscriptions_removed += removed;
-        state.active_subscriptions = desired;
-        let active_ids = state
-            .active_subscriptions
-            .keys()
-            .cloned()
-            .collect::<HashSet<_>>();
-        state
-            .auth_required
-            .retain(|(id, _)| active_ids.contains(id));
-        state.pending_rebuild.retain(|id| active_ids.contains(id));
-        Ok(DirectorySubscriptionSyncSummary {
-            active_subscriptions: state.active_subscriptions.len(),
-            subscriptions_created,
-            subscriptions_removed: removed,
-        })
+        Ok(self
+            .lock_state()
+            .finish_subscription_sync(desired, subscriptions_created))
     }
 
     /// Replace the active directory subscriptions with the supplied
@@ -1481,29 +1484,8 @@ impl DirectoryRelayPlane {
             .keys()
             .filter(|id| !state.active_subscriptions.contains_key(*id))
             .count();
-        let removed = state
-            .active_subscriptions
-            .keys()
-            .filter(|id| !desired.contains_key(*id))
-            .count();
-        state.completed_subscription_syncs += 1;
         state.subscriptions_created += created;
-        state.subscriptions_removed += removed;
-        state.active_subscriptions = desired;
-        let active_ids = state
-            .active_subscriptions
-            .keys()
-            .cloned()
-            .collect::<HashSet<_>>();
-        state
-            .auth_required
-            .retain(|(id, _)| active_ids.contains(id));
-        state.pending_rebuild.retain(|id| active_ids.contains(id));
-        Ok(DirectorySubscriptionSyncSummary {
-            active_subscriptions: state.active_subscriptions.len(),
-            subscriptions_created: created,
-            subscriptions_removed: removed,
-        })
+        Ok(state.finish_subscription_sync(desired, created))
     }
 
     /// Decide whether a live SDK relay event may be forwarded into the
@@ -3217,7 +3199,101 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use super::*;
-    use nostr_sdk::prelude::FinalizeEvent;
+    use futures::SinkExt;
+    use nostr_sdk::prelude::{EventBuilder, FinalizeEvent, Keys, Tag};
+    use serde_json::{Value, json};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_tungstenite::{
+        WebSocketStream, accept_async,
+        tungstenite::{self, Message},
+    };
+
+    type RelaySocket = WebSocketStream<TcpStream>;
+
+    async fn bind_relay() -> (TcpListener, TransportEndpoint) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        (listener, TransportEndpoint(format!("ws://{addr}")))
+    }
+
+    async fn next_frame(socket: &mut RelaySocket) -> Option<Value> {
+        while let Some(Ok(message)) = socket.next().await {
+            if let Message::Text(text) = message {
+                return Some(serde_json::from_str(&text).unwrap());
+            }
+        }
+        None
+    }
+
+    async fn next_request(socket: &mut RelaySocket) -> Option<Value> {
+        while let Some(frame) = next_frame(socket).await {
+            if frame[0] == "REQ" {
+                return Some(frame);
+            }
+        }
+        None
+    }
+
+    async fn send_frame(socket: &mut RelaySocket, frame: Value) -> tungstenite::Result<()> {
+        socket.send(Message::Text(frame.to_string().into())).await
+    }
+
+    async fn send_frames(
+        socket: &mut RelaySocket,
+        replies: impl IntoIterator<Item = Value>,
+    ) -> tungstenite::Result<()> {
+        for reply in replies {
+            send_frame(socket, reply).await?;
+        }
+        Ok(())
+    }
+
+    fn directory_request(
+        endpoints: Vec<TransportEndpoint>,
+        keys: &Keys,
+        kinds: &[u16],
+        limit: usize,
+    ) -> DirectoryFetchRequest {
+        let queries = kinds
+            .iter()
+            .map(|&kind| {
+                DirectoryEventQuery::new(kind.into(), vec![keys.public_key().to_hex()], limit)
+            })
+            .collect();
+        DirectoryFetchRequest::new(endpoints, queries).unwrap()
+    }
+
+    fn signed_event(keys: &Keys, kind: Kind, content: &str) -> Event {
+        EventBuilder::new(kind, content).finalize(keys).unwrap()
+    }
+
+    async fn strict_fetch(request: DirectoryFetchRequest, seconds: u64) -> DirectoryFetchOutcome {
+        timeout(
+            Duration::from_secs(seconds),
+            NostrSdkDirectoryRelayFetcher::standalone()
+                .fetch_directory_events_with_completion(request),
+        )
+        .await
+        .expect("strict fetch completes")
+        .unwrap()
+    }
+
+    fn assert_only_complete(outcome: &DirectoryFetchOutcome, finished: &TransportEndpoint) {
+        assert!(!outcome.complete);
+        let [named] = outcome.complete_endpoints.as_slice() else {
+            panic!("{:?}", outcome.complete_endpoints);
+        };
+        assert!(crate::same_relay(named.as_str(), finished.as_str()));
+    }
+
+    fn replay_page(keys: &Keys) -> Vec<Value> {
+        (0..RELAY_REPLAY_PAGE_LIMIT)
+            .map(|index| {
+                let event = signed_event(keys, Kind::TextNote, &format!("note {index}"));
+                serde_json::to_value(event).unwrap()
+            })
+            .collect()
+    }
 
     enum QueryRelayEnd {
         Eose,
@@ -3234,12 +3310,7 @@ mod tests {
         stored: Vec<Event>,
         completion: QueryRelayEnd,
     ) -> (TransportEndpoint, tokio::task::JoinHandle<()>) {
-        use futures::SinkExt;
-        use tokio::net::TcpListener;
-        use tokio_tungstenite::{accept_async, tungstenite::Message};
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = TransportEndpoint(format!("ws://{}", listener.local_addr().unwrap()));
+        let (listener, endpoint) = bind_relay().await;
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             if matches!(completion, QueryRelayEnd::DelayedHandshakeThenStalled) {
@@ -3251,7 +3322,7 @@ mod tests {
             let mut socket = accept_async(stream).await.unwrap();
             let mut answered = false;
             while let Some(Ok(message)) = socket.next().await {
-                let request: serde_json::Value = match message {
+                let request: Value = match message {
                     Message::Text(text) => serde_json::from_str(&text).unwrap(),
                     Message::Binary(bytes) => serde_json::from_slice(&bytes).unwrap(),
                     Message::Ping(payload) => {
@@ -3270,30 +3341,24 @@ mod tests {
                 let mut replies = stored
                     .iter()
                     .filter(|event| u64::from(event.kind.as_u16()) == kind)
-                    .map(|event| serde_json::json!(["EVENT", request[1], event]))
+                    .map(|event| json!(["EVENT", request[1], event]))
                     .collect::<Vec<_>>();
                 match completion {
-                    QueryRelayEnd::Eose => replies.push(serde_json::json!(["EOSE", request[1]])),
+                    QueryRelayEnd::Eose => replies.push(json!(["EOSE", request[1]])),
                     QueryRelayEnd::DelayedHandshakeThenStalled if !answered => {
-                        replies.push(serde_json::json!(["EOSE", request[1]]));
+                        replies.push(json!(["EOSE", request[1]]));
                     }
                     QueryRelayEnd::DelayedHandshakeThenStalled => {}
                     QueryRelayEnd::More => {
-                        replies.push(serde_json::json!(["EOSE", request[1], ["more"]]));
+                        replies.push(json!(["EOSE", request[1], ["more"]]));
                     }
                     QueryRelayEnd::Auth => {
-                        replies.push(serde_json::json!(["EOSE", request[1], ["auth", "finish"]]));
+                        replies.push(json!(["EOSE", request[1], ["auth", "finish"]]));
                     }
                     QueryRelayEnd::Stalled => {}
                 }
-                for reply in replies {
-                    if socket
-                        .send(Message::Text(reply.to_string().into()))
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
+                if send_frames(&mut socket, replies).await.is_err() {
+                    return;
                 }
                 answered = true;
             }
@@ -3305,8 +3370,6 @@ mod tests {
     // retaining delayed events instead of returning the first relay's answer.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn query_waits_overlap() {
-        use nostr_sdk::prelude::{EventBuilder, Keys};
-
         let keys = Keys::generate();
         let events = ["healthy", "stalled"]
             .into_iter()
@@ -3356,12 +3419,8 @@ mod tests {
     // The relay advances Tokio time during the dial, which requires one worker.
     #[tokio::test]
     async fn a_brief_read_shares_its_deadline_with_dial_and_later_queries() {
-        use nostr_sdk::prelude::{EventBuilder, Keys};
-
         let keys = Keys::generate();
-        let note = EventBuilder::new(Kind::from(4_u16), "second request")
-            .finalize(&keys)
-            .unwrap();
+        let note = signed_event(&keys, Kind::from(4_u16), "second request");
         let (endpoint, server) = spawn_query_relay(
             vec![note.clone()],
             QueryRelayEnd::DelayedHandshakeThenStalled,
@@ -3401,12 +3460,8 @@ mod tests {
     // finished. An empty answer starts no grace, so absence still waits.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_settling_read_stops_waiting_for_a_stalled_relay_after_an_answer() {
-        use nostr_sdk::prelude::{EventBuilder, Keys};
-
         let keys = Keys::generate();
-        let note = EventBuilder::new(Kind::from(1_u16), "healthy")
-            .finalize(&keys)
-            .unwrap();
+        let note = signed_event(&keys, Kind::from(1_u16), "healthy");
         for (stored, settles) in [(vec![note.clone()], true), (Vec::new(), false)] {
             let (healthy, healthy_server) = spawn_query_relay(stored, QueryRelayEnd::Eose).await;
             let (stalled, stalled_server) =
@@ -3466,8 +3521,6 @@ mod tests {
     // the genuine one another relay sent.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn public_fetch_names_the_relays_behind_each_verified_event() {
-        use nostr_sdk::prelude::{EventBuilder, Keys};
-
         let keys = Keys::generate();
         let [only_a, shared, only_b] = ["a", "shared", "b"].map(|content| {
             EventBuilder::new(Kind::from(1), content)
@@ -3534,8 +3587,6 @@ mod tests {
     // names sources only for what it kept, and is not complete.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_public_fetch_past_its_bound_is_incomplete() {
-        use nostr_sdk::prelude::{EventBuilder, Keys};
-
         let keys = Keys::generate();
         let events = (0..3)
             .map(|n| {
@@ -3581,8 +3632,6 @@ mod tests {
     // toward no cap.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_public_fetch_finds_its_event_behind_ones_it_did_not_ask_for() {
-        use nostr_sdk::prelude::{EventBuilder, Keys};
-
         let (other, keys) = (Keys::generate(), Keys::generate());
         let mut stored = (0..2)
             .map(|n| {
@@ -3591,9 +3640,7 @@ mod tests {
                     .unwrap()
             })
             .collect::<Vec<_>>();
-        let wanted = EventBuilder::new(Kind::from(1), "wanted")
-            .finalize(&keys)
-            .unwrap();
+        let wanted = signed_event(&keys, Kind::from(1), "wanted");
         stored.push(wanted.clone());
         let (relay, server) = spawn_query_relay(stored, QueryRelayEnd::Eose).await;
         let fetched = timeout(
@@ -3622,8 +3669,6 @@ mod tests {
     // than an even share while the others send nothing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_public_fetch_lets_one_relay_use_the_read_budget() {
-        use nostr_sdk::prelude::{EventBuilder, Keys};
-
         let keys = Keys::generate();
         let page = (0..30)
             .map(|n| {
@@ -3666,12 +3711,8 @@ mod tests {
     // and the read does not prove it has nothing else.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_public_fetch_a_relay_cut_short_is_incomplete() {
-        use nostr_sdk::prelude::{EventBuilder, Keys};
-
         let keys = Keys::generate();
-        let event = EventBuilder::new(Kind::from(1), "kept")
-            .finalize(&keys)
-            .unwrap();
+        let event = signed_event(&keys, Kind::from(1), "kept");
         // `auth` too: the relay may hold events back from an anonymous read.
         for end in [QueryRelayEnd::More, QueryRelayEnd::Auth] {
             let (relay, server) = spawn_query_relay(vec![event.clone()], end).await;
@@ -3704,60 +3745,32 @@ mod tests {
     }
 
     async fn assert_anonymous_profiles_after_optional_auth_challenge(with_completion: bool) {
-        use futures::{SinkExt, StreamExt};
-        use nostr_sdk::prelude::{EventBuilder, Keys};
-        use tokio::net::TcpListener;
-        use tokio_tungstenite::{accept_async, tungstenite::Message};
-
         let keys = Keys::generate();
-        let profile = EventBuilder::new(Kind::Metadata, r#"{"name":"jack"}"#)
-            .finalize(&keys)
-            .unwrap();
+        let profile = signed_event(&keys, Kind::Metadata, r#"{"name":"jack"}"#);
         let expected_id = profile.id.to_hex();
         let fetcher = NostrSdkDirectoryRelayFetcher::standalone();
         // Pin the anonymous policy independently of AUTH/event scheduling.
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = TransportEndpoint(format!("ws://{}", listener.local_addr().unwrap()));
+        let (listener, endpoint) = bind_relay().await;
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut socket = accept_async(stream).await.unwrap();
-            while let Some(Ok(message)) = socket.next().await {
-                let Message::Text(text) = message else {
-                    continue;
-                };
-                let request: serde_json::Value = serde_json::from_str(&text).unwrap();
-                if request[0] != "REQ" {
-                    continue;
-                }
+            while let Some(request) = next_request(&mut socket).await {
                 let subscription = request[1].as_str().unwrap();
                 socket
                     .send(Message::Text(r#"["AUTH","optional-challenge"]"#.into()))
                     .await
                     .unwrap();
-                for response in [
-                    serde_json::json!(["EVENT", subscription, profile]),
-                    serde_json::json!(["EOSE", subscription]),
-                ] {
-                    if socket
-                        .send(Message::Text(response.to_string().into()))
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
+                let replies = [
+                    json!(["EVENT", subscription, profile]),
+                    json!(["EOSE", subscription]),
+                ];
+                if send_frames(&mut socket, replies).await.is_err() {
+                    return;
                 }
                 // Keep the connection alive until the bounded fetch shuts down.
             }
         });
-        let request = DirectoryFetchRequest::new(
-            vec![endpoint],
-            vec![DirectoryEventQuery::new(
-                0,
-                vec![keys.public_key().to_hex()],
-                4,
-            )],
-        )
-        .unwrap();
+        let request = directory_request(vec![endpoint], &keys, &[0], 4);
         let result = timeout(Duration::from_secs(5), async {
             if with_completion {
                 let outcome = fetcher
@@ -3779,20 +3792,12 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn lookup_reuses_only_its_socket() {
-        use futures::SinkExt;
-        use nostr_sdk::prelude::{EventBuilder, Keys};
-        use tokio::{net::TcpListener, sync::mpsc};
-        use tokio_tungstenite::{accept_async, tungstenite::Message};
+        use tokio::sync::mpsc;
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = TransportEndpoint(format!("ws://{}", listener.local_addr().unwrap()));
+        let (listener, endpoint) = bind_relay().await;
         let keys = Keys::generate();
-        let newer = EventBuilder::new(Kind::Metadata, r#"{"name":"new"}"#)
-            .finalize(&keys)
-            .unwrap();
-        let older = EventBuilder::new(Kind::Metadata, r#"{"name":"old"}"#)
-            .finalize(&keys)
-            .unwrap();
+        let newer = signed_event(&keys, Kind::Metadata, r#"{"name":"new"}"#);
+        let older = signed_event(&keys, Kind::Metadata, r#"{"name":"old"}"#);
         let expected = [older.id.to_hex(), newer.id.to_hex()];
         let (seen, mut requests) = mpsc::unbounded_channel();
         let (closed, mut disconnects) = mpsc::unbounded_channel();
@@ -3805,14 +3810,7 @@ mod tests {
                 sockets.spawn(async move {
                     let mut socket = accept_async(stream).await.unwrap();
                     let mut round = 0;
-                    while let Some(Ok(message)) = socket.next().await {
-                        let Message::Text(text) = message else {
-                            continue;
-                        };
-                        let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
-                        if frame[0] != "REQ" {
-                            continue;
-                        }
+                    while let Some(frame) = next_request(&mut socket).await {
                         let id = frame[1].as_str().unwrap();
                         seen.send((connection, id.to_owned())).unwrap();
                         round += 1;
@@ -3827,15 +3825,12 @@ mod tests {
                         } else {
                             &newer
                         };
-                        for reply in [
-                            serde_json::json!(["EVENT", id, event]),
-                            serde_json::json!(["EOSE", id]),
-                        ] {
-                            socket
-                                .send(Message::Text(reply.to_string().into()))
-                                .await
-                                .unwrap();
-                        }
+                        send_frames(
+                            &mut socket,
+                            [json!(["EVENT", id, event]), json!(["EOSE", id])],
+                        )
+                        .await
+                        .unwrap();
                     }
                     closed.send(connection).unwrap();
                 });
@@ -3846,15 +3841,7 @@ mod tests {
         });
 
         let plane = DirectoryRelayPlane::new(Arc::new(NostrSdkDirectoryRelayFetcher));
-        let request = DirectoryFetchRequest::new(
-            vec![endpoint],
-            vec![DirectoryEventQuery::new(
-                0,
-                vec![keys.public_key().to_hex()],
-                4,
-            )],
-        )
-        .unwrap();
+        let request = directory_request(vec![endpoint], &keys, &[0], 4);
         let fetch = || plane.fetch_events_with_completion(request.clone());
         let result = timeout(Duration::from_secs(8), async {
             tokio::select! {
@@ -3921,18 +3908,13 @@ mod tests {
     }
 
     async fn spawn_plain_pool_relay(
-        events_by_kind: HashMap<u64, nostr_sdk::prelude::Event>,
+        events_by_kind: HashMap<u64, Event>,
         drop_conn0_after_reqs: Option<(usize, oneshot::Receiver<()>)>,
         on_req: impl Fn(usize, usize) -> PlainPoolRelayAction + Send + Sync + 'static,
     ) -> PlainPoolTestRelay {
-        use futures::SinkExt;
-        use tokio::net::TcpListener;
         use tokio::sync::mpsc::unbounded_channel;
-        use tokio_tungstenite::accept_async;
-        use tokio_tungstenite::tungstenite::Message;
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = TransportEndpoint(format!("ws://{}", listener.local_addr().unwrap()));
+        let (listener, endpoint) = bind_relay().await;
         let (req_tx, req_rx) = unbounded_channel::<usize>();
         let (closed_tx, closed_rx) = unbounded_channel::<usize>();
         let events_by_kind = Arc::new(events_by_kind);
@@ -3976,7 +3958,7 @@ mod tests {
                         let Message::Text(text) = message else {
                             continue;
                         };
-                        let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        let frame: Value = serde_json::from_str(&text).unwrap();
                         if frame[0] != "REQ" {
                             continue;
                         }
@@ -3992,21 +3974,13 @@ mod tests {
                         let id = frame[1].as_str().unwrap();
                         let kind = frame[2]["kinds"][0].as_u64().unwrap();
                         let event = events_by_kind.get(&kind).expect("event fixture for kind");
-                        socket
-                            .send(Message::Text(
-                                serde_json::json!(["EVENT", id, event]).to_string().into(),
-                            ))
+                        send_frame(&mut socket, json!(["EVENT", id, event]))
                             .await
                             .unwrap();
                         if matches!(action, PlainPoolRelayAction::SendEventThenDrop) {
                             break;
                         }
-                        socket
-                            .send(Message::Text(
-                                serde_json::json!(["EOSE", id]).to_string().into(),
-                            ))
-                            .await
-                            .unwrap();
+                        send_frame(&mut socket, json!(["EOSE", id])).await.unwrap();
                     }
                     let _ = closed_tx.send(connection);
                 });
@@ -4026,10 +4000,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn plain_directory_fetch_reuses_idle_socket_redials_on_close_and_closes_on_shutdown() {
-        let keys = nostr_sdk::prelude::Keys::generate();
-        let profile = nostr_sdk::prelude::EventBuilder::new(Kind::Metadata, r#"{"name":"alice"}"#)
-            .finalize(&keys)
-            .unwrap();
+        let keys = Keys::generate();
+        let profile = signed_event(&keys, Kind::Metadata, r#"{"name":"alice"}"#);
         let expected_id = profile.id.to_hex();
         let (drop_conn0_tx, drop_conn0_rx) = oneshot::channel::<()>();
         let mut relay = spawn_plain_pool_relay(
@@ -4040,15 +4012,7 @@ mod tests {
         .await;
 
         let plane = DirectoryRelayPlane::new(Arc::new(NostrSdkDirectoryRelayFetcher));
-        let request = DirectoryFetchRequest::new(
-            vec![relay.endpoint.clone()],
-            vec![DirectoryEventQuery::new(
-                0,
-                vec![keys.public_key().to_hex()],
-                4,
-            )],
-        )
-        .unwrap();
+        let request = directory_request(vec![relay.endpoint.clone()], &keys, &[0], 4);
 
         let result = timeout(Duration::from_secs(8), async {
             // First two sequential fetches share TCP connection 0.
@@ -4098,25 +4062,15 @@ mod tests {
 
     #[tokio::test]
     async fn plain_directory_fetch_idle_reaper_closes_socket_after_ttl() {
-        let keys = nostr_sdk::prelude::Keys::generate();
-        let profile = nostr_sdk::prelude::EventBuilder::new(Kind::Metadata, r#"{"name":"ttl"}"#)
-            .finalize(&keys)
-            .unwrap();
+        let keys = Keys::generate();
+        let profile = signed_event(&keys, Kind::Metadata, r#"{"name":"ttl"}"#);
         let mut relay = spawn_plain_pool_relay(HashMap::from([(0, profile)]), None, |_, _| {
             PlainPoolRelayAction::Answer
         })
         .await;
 
         let plane = DirectoryRelayPlane::new(Arc::new(NostrSdkDirectoryRelayFetcher));
-        let request = DirectoryFetchRequest::new(
-            vec![relay.endpoint.clone()],
-            vec![DirectoryEventQuery::new(
-                0,
-                vec![keys.public_key().to_hex()],
-                4,
-            )],
-        )
-        .unwrap();
+        let request = directory_request(vec![relay.endpoint.clone()], &keys, &[0], 4);
 
         let fetched = timeout(Duration::from_secs(4), plane.fetch_events(request))
             .await
@@ -4145,14 +4099,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn plain_directory_fetch_redials_all_sibling_queries_on_stale_pooled_socket() {
-        let keys = nostr_sdk::prelude::Keys::generate();
-        let pubkey_hex = keys.public_key().to_hex();
-        let nip65 = nostr_sdk::prelude::EventBuilder::new(Kind::from(10002_u16), "")
-            .finalize(&keys)
-            .unwrap();
-        let inbox = nostr_sdk::prelude::EventBuilder::new(Kind::from(10050_u16), "")
-            .finalize(&keys)
-            .unwrap();
+        let keys = Keys::generate();
+        let nip65 = signed_event(&keys, Kind::from(10002_u16), "");
+        let inbox = signed_event(&keys, Kind::from(10050_u16), "");
         let mut expected_ids = vec![nip65.id.to_hex(), inbox.id.to_hex()];
         expected_ids.sort();
 
@@ -4171,19 +4120,8 @@ mod tests {
         .await;
 
         let plane = DirectoryRelayPlane::new(Arc::new(NostrSdkDirectoryRelayFetcher));
-        let warmup = DirectoryFetchRequest::new(
-            vec![relay.endpoint.clone()],
-            vec![DirectoryEventQuery::new(10002, vec![pubkey_hex.clone()], 4)],
-        )
-        .unwrap();
-        let multi = DirectoryFetchRequest::new(
-            vec![relay.endpoint.clone()],
-            vec![
-                DirectoryEventQuery::new(10002, vec![pubkey_hex.clone()], 4),
-                DirectoryEventQuery::new(10050, vec![pubkey_hex], 4),
-            ],
-        )
-        .unwrap();
+        let warmup = directory_request(vec![relay.endpoint.clone()], &keys, &[10002], 4);
+        let multi = directory_request(vec![relay.endpoint.clone()], &keys, &[10002, 10050], 4);
 
         let result = timeout(Duration::from_secs(8), async {
             assert_eq!(plane.fetch_events(warmup).await.unwrap().len(), 1);
@@ -4216,11 +4154,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn plain_directory_fetch_does_not_redial_after_mid_stream_disconnect() {
-        let keys = nostr_sdk::prelude::Keys::generate();
-        let pubkey_hex = keys.public_key().to_hex();
-        let event = nostr_sdk::prelude::EventBuilder::new(Kind::from(10002_u16), "")
-            .finalize(&keys)
-            .unwrap();
+        let keys = Keys::generate();
+        let event = signed_event(&keys, Kind::from(10002_u16), "");
         let expected_id = event.id.to_hex();
         let mut relay =
             spawn_plain_pool_relay(HashMap::from([(10002, event)]), None, |connection, reqs| {
@@ -4233,13 +4168,7 @@ mod tests {
             .await;
 
         let plane = DirectoryRelayPlane::new(Arc::new(NostrSdkDirectoryRelayFetcher));
-        let make_request = || {
-            DirectoryFetchRequest::new(
-                vec![relay.endpoint.clone()],
-                vec![DirectoryEventQuery::new(10002, vec![pubkey_hex.clone()], 4)],
-            )
-            .unwrap()
-        };
+        let make_request = || directory_request(vec![relay.endpoint.clone()], &keys, &[10002], 4);
 
         let result = timeout(Duration::from_secs(8), async {
             assert_eq!(plane.fetch_events(make_request()).await.unwrap().len(), 1);
@@ -4270,15 +4199,12 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn plain_directory_fetch_sibling_redial_restores_health_and_preserves_partial_reply() {
-        let keys = nostr_sdk::prelude::Keys::generate();
-        let pubkey_hex = keys.public_key().to_hex();
+        let keys = Keys::generate();
         let kinds = [10002_u16, 10050, 10000, 10001, 10003];
         let mut events_by_kind = HashMap::new();
         let mut expected_ids = Vec::new();
         for kind in kinds {
-            let ev = nostr_sdk::prelude::EventBuilder::new(Kind::from(kind), "")
-                .finalize(&keys)
-                .unwrap();
+            let ev = signed_event(&keys, Kind::from(kind), "");
             expected_ids.push(ev.id.to_hex());
             events_by_kind.insert(u64::from(kind), ev);
         }
@@ -4298,19 +4224,8 @@ mod tests {
         .await;
 
         let plane = DirectoryRelayPlane::new(Arc::new(NostrSdkDirectoryRelayFetcher));
-        let warmup = DirectoryFetchRequest::new(
-            vec![relay.endpoint.clone()],
-            vec![DirectoryEventQuery::new(10002, vec![pubkey_hex.clone()], 4)],
-        )
-        .unwrap();
-        let five_queries = DirectoryFetchRequest::new(
-            vec![relay.endpoint.clone()],
-            kinds
-                .iter()
-                .map(|&k| DirectoryEventQuery::new(u64::from(k), vec![pubkey_hex.clone()], 4))
-                .collect(),
-        )
-        .unwrap();
+        let warmup = directory_request(vec![relay.endpoint.clone()], &keys, &[10002], 4);
+        let five_queries = directory_request(vec![relay.endpoint.clone()], &keys, &kinds, 4);
 
         let result = timeout(Duration::from_secs(8), async {
             assert_eq!(plane.fetch_events(warmup.clone()).await.unwrap().len(), 1);
@@ -4352,26 +4267,13 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn plain_directory_fetch_failed_redial_preserves_sibling_records() {
-        use futures::SinkExt;
-        use tokio::net::TcpListener;
-        use tokio_tungstenite::accept_async;
-        use tokio_tungstenite::tungstenite::Message;
-
-        let keys = nostr_sdk::prelude::Keys::generate();
-        let pubkey_hex = keys.public_key().to_hex();
-        let nip65 = nostr_sdk::prelude::EventBuilder::new(Kind::from(10002_u16), "")
-            .finalize(&keys)
-            .unwrap();
-        let inbox = nostr_sdk::prelude::EventBuilder::new(Kind::from(10050_u16), "")
-            .finalize(&keys)
-            .unwrap();
+        let keys = Keys::generate();
+        let nip65 = signed_event(&keys, Kind::from(10002_u16), "");
+        let inbox = signed_event(&keys, Kind::from(10050_u16), "");
         let expected_ids: HashSet<String> = [nip65.id.to_hex(), inbox.id.to_hex()].into();
-        let mut events_by_kind = HashMap::new();
-        events_by_kind.insert(10002_u64, nip65);
-        events_by_kind.insert(10050_u64, inbox);
+        let events_by_kind = HashMap::from([(10002_u64, nip65), (10050_u64, inbox)]);
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = TransportEndpoint(format!("ws://{}", listener.local_addr().unwrap()));
+        let (listener, endpoint) = bind_relay().await;
 
         // Accept ONLY connection 0 and drop the listener immediately after so
         // any replacement dial fails with ECONNREFUSED. Connection 0 answers
@@ -4383,30 +4285,17 @@ mod tests {
             drop(listener);
             let mut socket = accept_async(stream).await.unwrap();
             let mut reqs = 0usize;
-            while let Some(Ok(message)) = socket.next().await {
-                let Message::Text(text) = message else {
-                    continue;
-                };
-                let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
-                if frame[0] != "REQ" {
-                    continue;
-                }
+            while let Some(frame) = next_request(&mut socket).await {
                 reqs += 1;
                 let id = frame[1].as_str().unwrap();
                 let kind = frame[2]["kinds"][0].as_u64().unwrap();
                 let event = events_by_kind.get(&kind).unwrap();
-                socket
-                    .send(Message::Text(
-                        serde_json::json!(["EVENT", id, event]).to_string().into(),
-                    ))
-                    .await
-                    .unwrap();
-                socket
-                    .send(Message::Text(
-                        serde_json::json!(["EOSE", id]).to_string().into(),
-                    ))
-                    .await
-                    .unwrap();
+                send_frames(
+                    &mut socket,
+                    [json!(["EVENT", id, event]), json!(["EOSE", id])],
+                )
+                .await
+                .unwrap();
                 if reqs == 2 {
                     let _ = socket.close(None).await;
                     break;
@@ -4415,19 +4304,8 @@ mod tests {
         });
 
         let plane = DirectoryRelayPlane::new(Arc::new(NostrSdkDirectoryRelayFetcher));
-        let warmup = DirectoryFetchRequest::new(
-            vec![endpoint.clone()],
-            vec![DirectoryEventQuery::new(10002, vec![pubkey_hex.clone()], 4)],
-        )
-        .unwrap();
-        let two_queries = DirectoryFetchRequest::new(
-            vec![endpoint],
-            vec![
-                DirectoryEventQuery::new(10002, vec![pubkey_hex.clone()], 4),
-                DirectoryEventQuery::new(10050, vec![pubkey_hex], 4),
-            ],
-        )
-        .unwrap();
+        let warmup = directory_request(vec![endpoint.clone()], &keys, &[10002], 4);
+        let two_queries = directory_request(vec![endpoint], &keys, &[10002, 10050], 4);
 
         let result = timeout(Duration::from_secs(8), async {
             assert_eq!(plane.fetch_events(warmup).await.unwrap().len(), 1);
@@ -4446,12 +4324,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn plain_directory_fetch_silent_reused_relay_does_not_redial() {
-        let keys = nostr_sdk::prelude::Keys::generate();
-        let profile = nostr_sdk::prelude::EventBuilder::new(Kind::Metadata, r#"{"name":"silent"}"#)
-            .finalize(&keys)
-            .unwrap();
-        let mut events_by_kind = HashMap::new();
-        events_by_kind.insert(0, profile);
+        let keys = Keys::generate();
+        let profile = signed_event(&keys, Kind::Metadata, r#"{"name":"silent"}"#);
+        let events_by_kind = HashMap::from([(0, profile)]);
 
         // Connection 0 answers warmup (reqs == 1), then stays open and silent
         // on reqs == 2. Connection 1 answers normally.
@@ -4465,15 +4340,7 @@ mod tests {
         .await;
 
         let plane = DirectoryRelayPlane::new(Arc::new(NostrSdkDirectoryRelayFetcher));
-        let request = DirectoryFetchRequest::new(
-            vec![relay.endpoint.clone()],
-            vec![DirectoryEventQuery::new(
-                0,
-                vec![keys.public_key().to_hex()],
-                4,
-            )],
-        )
-        .unwrap();
+        let request = directory_request(vec![relay.endpoint.clone()], &keys, &[0], 4);
 
         let result = timeout(Duration::from_secs(10), async {
             assert_eq!(plane.fetch_events(request.clone()).await.unwrap().len(), 1);
@@ -4559,69 +4426,43 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn plain_directory_fetch_warm_relay_reads_while_cold_relay_handshake_stalls() {
-        use tokio::net::TcpListener;
-
-        let keys = nostr_sdk::prelude::Keys::generate();
-        let pubkey_hex = keys.public_key().to_hex();
-        let profile = nostr_sdk::prelude::EventBuilder::new(Kind::Metadata, r#"{"name":"warm"}"#)
-            .finalize(&keys)
-            .unwrap();
+        let keys = Keys::generate();
+        let profile = signed_event(&keys, Kind::Metadata, r#"{"name":"warm"}"#);
         let expected_id = profile.id.to_hex();
 
-        let mut warm_relay =
-            spawn_plain_pool_relay(HashMap::from([(0, profile.clone())]), None, |_, _| {
-                PlainPoolRelayAction::Answer
-            })
-            .await;
+        let mut warm_relay = spawn_plain_pool_relay(HashMap::from([(0, profile)]), None, |_, _| {
+            PlainPoolRelayAction::Answer
+        })
+        .await;
 
         // Cold relay accepts TCP and holds its WebSocket handshake until
         // released so the test verifies BOTH that the warm relay receives its
         // REQ immediately AND that a slow cold handshake still gets its full
         // `DIRECTORY_RELAY_CONNECT_WAIT` + `DIRECTORY_RELAY_FETCH_WAIT` window.
-        let cold_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let cold_endpoint =
-            TransportEndpoint(format!("ws://{}", cold_listener.local_addr().unwrap()));
+        let (cold_listener, cold_endpoint) = bind_relay().await;
         let (accepted_tx, accepted_rx) = oneshot::channel::<()>();
         let (release_tx, release_rx) = oneshot::channel::<()>();
         let cold_server = tokio::spawn(async move {
-            use futures::SinkExt;
-            use tokio_tungstenite::accept_async;
-            use tokio_tungstenite::tungstenite::Message;
-
             let (stream, _) = cold_listener.accept().await.unwrap();
             let _ = accepted_tx.send(());
             let _ = release_rx.await;
             let Ok(mut socket) = accept_async(stream).await else {
                 return;
             };
-            while let Some(Ok(message)) = socket.next().await {
-                let Message::Text(text) = message else {
-                    continue;
-                };
-                let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
-                if frame[0] != "REQ" {
-                    continue;
-                }
+            while let Some(frame) = next_request(&mut socket).await {
                 let id = frame[1].as_str().unwrap();
-                let _ = socket
-                    .send(Message::Text(
-                        serde_json::json!(["EOSE", id]).to_string().into(),
-                    ))
-                    .await;
+                let _ = send_frame(&mut socket, json!(["EOSE", id])).await;
             }
         });
 
         let plane = DirectoryRelayPlane::new(Arc::new(NostrSdkDirectoryRelayFetcher));
-        let warmup = DirectoryFetchRequest::new(
-            vec![warm_relay.endpoint.clone()],
-            vec![DirectoryEventQuery::new(0, vec![pubkey_hex.clone()], 4)],
-        )
-        .unwrap();
-        let mixed = DirectoryFetchRequest::new(
+        let warmup = directory_request(vec![warm_relay.endpoint.clone()], &keys, &[0], 4);
+        let mixed = directory_request(
             vec![warm_relay.endpoint.clone(), cold_endpoint],
-            vec![DirectoryEventQuery::new(0, vec![pubkey_hex], 4)],
-        )
-        .unwrap();
+            &keys,
+            &[0],
+            4,
+        );
 
         let result = timeout(Duration::from_secs(8), async {
             assert_eq!(plane.fetch_events(warmup).await.unwrap().len(), 1);
@@ -4656,20 +4497,12 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn plain_directory_fetch_stalled_redial_respects_query_deadline() {
-        use futures::SinkExt;
-        use tokio::net::TcpListener;
-        use tokio_tungstenite::accept_async;
-        use tokio_tungstenite::tungstenite::Message;
-
-        let keys = nostr_sdk::prelude::Keys::generate();
-        let pubkey_hex = keys.public_key().to_hex();
-        let profile = nostr_sdk::prelude::EventBuilder::new(Kind::Metadata, r#"{"name":"fast"}"#)
-            .finalize(&keys)
-            .unwrap();
+        let keys = Keys::generate();
+        let profile = signed_event(&keys, Kind::Metadata, r#"{"name":"fast"}"#);
         let expected_id = profile.id.to_hex();
 
         let mut healthy_relay =
-            spawn_plain_pool_relay(HashMap::from([(0, profile.clone())]), None, |_, _| {
+            spawn_plain_pool_relay(HashMap::from([(0, profile)]), None, |_, _| {
                 PlainPoolRelayAction::Answer
             })
             .await;
@@ -4677,31 +4510,17 @@ mod tests {
         // Second relay answers warmup on connection 0, drops connection 0
         // without replying on the next REQ, and stalls connection 1's
         // replacement WebSocket handshake indefinitely.
-        let redial_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let redial_endpoint =
-            TransportEndpoint(format!("ws://{}", redial_listener.local_addr().unwrap()));
+        let (redial_listener, redial_endpoint) = bind_relay().await;
         let (redial_accepted_tx, redial_accepted_rx) = oneshot::channel::<()>();
         let redial_server = tokio::spawn(async move {
             let (stream0, _) = redial_listener.accept().await.unwrap();
             let mut socket0 = accept_async(stream0).await.unwrap();
             let mut reqs = 0usize;
-            while let Some(Ok(message)) = socket0.next().await {
-                let Message::Text(text) = message else {
-                    continue;
-                };
-                let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
-                if frame[0] != "REQ" {
-                    continue;
-                }
+            while let Some(frame) = next_request(&mut socket0).await {
                 reqs += 1;
                 if reqs == 1 {
                     let id = frame[1].as_str().unwrap();
-                    socket0
-                        .send(Message::Text(
-                            serde_json::json!(["EOSE", id]).to_string().into(),
-                        ))
-                        .await
-                        .unwrap();
+                    send_frame(&mut socket0, json!(["EOSE", id])).await.unwrap();
                 } else {
                     // Drop reused connection 0 with zero bytes so the client
                     // attempts a replacement dial onto connection 1.
@@ -4718,16 +4537,13 @@ mod tests {
         });
 
         let plane = DirectoryRelayPlane::new(Arc::new(NostrSdkDirectoryRelayFetcher));
-        let warmup = DirectoryFetchRequest::new(
-            vec![healthy_relay.endpoint.clone(), redial_endpoint.clone()],
-            vec![DirectoryEventQuery::new(0, vec![pubkey_hex.clone()], 4)],
-        )
-        .unwrap();
-        let second = DirectoryFetchRequest::new(
+        let second = directory_request(
             vec![healthy_relay.endpoint.clone(), redial_endpoint],
-            vec![DirectoryEventQuery::new(0, vec![pubkey_hex], 4)],
-        )
-        .unwrap();
+            &keys,
+            &[0],
+            4,
+        );
+        let warmup = second.clone();
 
         let result = timeout(Duration::from_secs(8), async {
             assert_eq!(plane.fetch_events(warmup).await.unwrap().len(), 1);
@@ -4760,7 +4576,7 @@ mod tests {
 
     #[tokio::test]
     async fn plain_directory_fetch_slot_lock_wait_subtracts_from_query_deadline() {
-        let keys = nostr_sdk::prelude::Keys::generate();
+        let keys = Keys::generate();
         let pubkey = keys.public_key();
         // Live relay that accepts REQ and stays completely silent so the finite
         // read is bounded solely by `remaining` computed after `slot.read()`.
@@ -4847,22 +4663,14 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn plain_directory_fetch_all_empty_disconnects_return_error() {
-        let keys = nostr_sdk::prelude::Keys::generate();
+        let keys = Keys::generate();
         let mut relay = spawn_plain_pool_relay(HashMap::new(), None, |_, _| {
             PlainPoolRelayAction::DropBeforeReply
         })
         .await;
 
         let plane = DirectoryRelayPlane::new(Arc::new(NostrSdkDirectoryRelayFetcher));
-        let request = DirectoryFetchRequest::new(
-            vec![relay.endpoint.clone()],
-            vec![DirectoryEventQuery::new(
-                10002,
-                vec![keys.public_key().to_hex()],
-                4,
-            )],
-        )
-        .unwrap();
+        let request = directory_request(vec![relay.endpoint.clone()], &keys, &[10002], 4);
 
         let result = timeout(Duration::from_secs(6), async {
             let err = plane
@@ -4979,7 +4787,7 @@ mod tests {
         let relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
         let endpoint = TransportEndpoint(relay.url().await.to_string());
         let fetcher = NostrSdkDirectoryRelayFetcher::standalone();
-        let author = nostr::prelude::Keys::generate().public_key().to_hex();
+        let author = Keys::generate().public_key().to_hex();
         for (author, succeeds) in [(author, true), ("invalid-author".into(), false)] {
             let result = fetcher
                 .inspect_directory_events(
@@ -4997,10 +4805,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn inspection_preserves_auth_and_payment_closed_reasons() {
-        use futures::{SinkExt, StreamExt};
-        use tokio::net::TcpListener;
-        use tokio_tungstenite::{accept_async, tungstenite::Message};
-
         for (reason, expected) in [
             (
                 "auth-required: sign in",
@@ -5062,26 +4866,17 @@ mod tests {
                 DirectoryInspectionError::Restricted,
             ),
         ] {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let endpoint = TransportEndpoint(format!("ws://{}", listener.local_addr().unwrap()));
+            let (listener, endpoint) = bind_relay().await;
             let server = tokio::spawn(async move {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut socket = accept_async(stream).await.unwrap();
-                while let Some(Ok(message)) = socket.next().await {
-                    let Message::Text(text) = message else {
-                        continue;
-                    };
-                    let request: serde_json::Value = serde_json::from_str(&text).unwrap();
-                    if request[0] == "REQ" {
-                        let closed = serde_json::json!(["CLOSED", request[1], reason]);
-                        socket
-                            .send(Message::Text(closed.to_string().into()))
-                            .await
-                            .unwrap();
-                    }
+                while let Some(request) = next_request(&mut socket).await {
+                    send_frame(&mut socket, json!(["CLOSED", request[1], reason]))
+                        .await
+                        .unwrap();
                 }
             });
-            let author = nostr::prelude::Keys::generate().public_key().to_hex();
+            let author = Keys::generate().public_key().to_hex();
             let request = DirectoryFetchRequest::new(
                 vec![endpoint],
                 vec![DirectoryEventQuery::new(0, vec![author], 1)],
@@ -5129,13 +4924,7 @@ mod tests {
         Arc<std::sync::atomic::AtomicUsize>,
         tokio::task::JoinHandle<()>,
     ) {
-        use futures::{SinkExt, StreamExt};
-        use std::sync::atomic::Ordering;
-        use tokio::net::TcpListener;
-        use tokio_tungstenite::{accept_async, tungstenite::Message};
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = TransportEndpoint(format!("ws://{}", listener.local_addr().unwrap()));
+        let (listener, endpoint) = bind_relay().await;
         let reqs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = reqs.clone();
         let server = tokio::spawn(async move {
@@ -5147,108 +4936,84 @@ mod tests {
             let mut authenticated = false;
             let (mut refused, mut held) = (false, Vec::new());
             if matches!(script, InspectionRelay::RefusesAuthOnConnect { .. }) {
-                let challenge = serde_json::json!(["AUTH", "connect-challenge"]);
-                let _ = socket
-                    .send(Message::Text(challenge.to_string().into()))
-                    .await;
+                let _ = send_frame(&mut socket, json!(["AUTH", "connect-challenge"])).await;
             }
-            while let Some(Ok(message)) = socket.next().await {
-                let Message::Text(text) = message else {
-                    continue;
-                };
-                let request: serde_json::Value = serde_json::from_str(&text).unwrap();
+            while let Some(request) = next_frame(&mut socket).await {
+                if request[0].as_str() == Some("REQ") {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                }
                 let replies = match (request[0].as_str(), script) {
                     (Some("AUTH"), InspectionRelay::RefusesAuthOnConnect { .. }) => {
                         refused = true;
-                        let mut replies = vec![serde_json::json!([
-                            "OK",
-                            request[1]["id"],
-                            false,
-                            "restricted: no"
-                        ])];
+                        let mut replies =
+                            vec![json!(["OK", request[1]["id"], false, "restricted: no"])];
                         replies.append(&mut held);
                         replies
                     }
                     (Some("REQ"), InspectionRelay::RefusesAuthOnConnect { closes_inbox }) => {
-                        counted.fetch_add(1, Ordering::SeqCst);
                         if request[2]["kinds"][0] == 1059 {
                             if !closes_inbox {
                                 continue;
                             }
-                            vec![serde_json::json!([
-                                "CLOSED",
-                                request[1],
-                                "auth-required: sign in"
-                            ])]
+                            vec![json!(["CLOSED", request[1], "auth-required: sign in"])]
                         } else if refused {
-                            vec![serde_json::json!(["EOSE", request[1]])]
+                            vec![json!(["EOSE", request[1]])]
                         } else {
-                            held.push(serde_json::json!(["EOSE", request[1]]));
+                            held.push(json!(["EOSE", request[1]]));
                             continue;
                         }
                     }
                     (Some("AUTH"), _) => {
                         authenticated = true;
-                        vec![serde_json::json!(["OK", request[1]["id"], true, ""])]
+                        vec![json!(["OK", request[1]["id"], true, ""])]
                     }
                     (Some("REQ"), InspectionRelay::AuthHintAfterAuthentication) => {
-                        counted.fetch_add(1, Ordering::SeqCst);
                         if authenticated {
-                            vec![serde_json::json!(["EOSE", request[1], ["auth"]])]
+                            vec![json!(["EOSE", request[1], ["auth"]])]
                         } else {
                             vec![
-                                serde_json::json!(["CLOSED", request[1], "auth-required: sign in"]),
-                                serde_json::json!(["AUTH", "inspection-challenge"]),
-                                serde_json::json!(["AUTH", "inspection-challenge"]),
+                                json!(["CLOSED", request[1], "auth-required: sign in"]),
+                                json!(["AUTH", "inspection-challenge"]),
+                                json!(["AUTH", "inspection-challenge"]),
                             ]
                         }
                     }
                     (Some("REQ"), InspectionRelay::RepeatsChallenge) => {
-                        counted.fetch_add(1, Ordering::SeqCst);
                         if authenticated {
-                            vec![serde_json::json!(["AUTH", "second-challenge"])]
+                            vec![json!(["AUTH", "second-challenge"])]
                         } else {
                             vec![
-                                serde_json::json!(["CLOSED", request[1], "auth-required: sign in"]),
-                                serde_json::json!(["AUTH", "first-challenge"]),
+                                json!(["CLOSED", request[1], "auth-required: sign in"]),
+                                json!(["AUTH", "first-challenge"]),
                             ]
                         }
                     }
                     (Some("REQ"), InspectionRelay::WrappedAuthRequired { challenge })
                         if !authenticated =>
                     {
-                        counted.fetch_add(1, Ordering::SeqCst);
-                        let mut replies = vec![serde_json::json!([
+                        let mut replies = vec![json!([
                             "CLOSED",
                             request[1],
                             "ERROR: auth-required: requested filter requires auth"
                         ])];
                         if challenge {
-                            replies.push(serde_json::json!(["AUTH", "inspection-challenge"]));
+                            replies.push(json!(["AUTH", "inspection-challenge"]));
                         }
                         replies
                     }
                     (Some("REQ"), InspectionRelay::SaysHint(hint)) => {
-                        counted.fetch_add(1, Ordering::SeqCst);
-                        vec![serde_json::json!(["EOSE", request[1], [hint]])]
+                        vec![json!(["EOSE", request[1], [hint]])]
                     }
                     (Some("REQ"), script) => {
-                        counted.fetch_add(1, Ordering::SeqCst);
                         if let InspectionRelay::Slow { eose, .. } = script {
                             tokio::time::sleep(eose).await;
                         }
-                        vec![serde_json::json!(["EOSE", request[1]])]
+                        vec![json!(["EOSE", request[1]])]
                     }
                     _ => continue,
                 };
-                for reply in replies {
-                    if socket
-                        .send(Message::Text(reply.to_string().into()))
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
+                if send_frames(&mut socket, replies).await.is_err() {
+                    return;
                 }
             }
         });
@@ -5260,7 +5025,7 @@ mod tests {
         signer: Option<Arc<dyn transport_nostr_peeler::MarmotNostrSigner>>,
         external_inbox_auth: bool,
     ) -> Result<Vec<DirectoryRelayEventRecord>, DirectoryInspectionError> {
-        let recipient = nostr::prelude::Keys::generate().public_key().to_hex();
+        let recipient = Keys::generate().public_key().to_hex();
         let mut query = DirectoryEventQuery::new(1059, vec![recipient], 32);
         if external_inbox_auth {
             query = query.with_external_inbox_auth();
@@ -5281,8 +5046,7 @@ mod tests {
     async fn signed_inspection_retries_a_wrapped_auth_required_close_after_authenticating() {
         let (endpoint, reqs, server) =
             spawn_inspection_relay(InspectionRelay::WrappedAuthRequired { challenge: true }).await;
-        let signer: Arc<dyn transport_nostr_peeler::MarmotNostrSigner> =
-            Arc::new(nostr::prelude::Keys::generate());
+        let signer: Arc<dyn transport_nostr_peeler::MarmotNostrSigner> = Arc::new(Keys::generate());
         let result = inspect_inbox(endpoint.clone(), Some(signer), false).await;
         server.abort();
         assert_eq!(result, Ok(Vec::new()));
@@ -5307,8 +5071,7 @@ mod tests {
     async fn signed_inspection_refuses_quickly_when_no_auth_challenge_arrives() {
         let (endpoint, reqs, server) =
             spawn_inspection_relay(InspectionRelay::WrappedAuthRequired { challenge: false }).await;
-        let signer: Arc<dyn transport_nostr_peeler::MarmotNostrSigner> =
-            Arc::new(nostr::prelude::Keys::generate());
+        let signer: Arc<dyn transport_nostr_peeler::MarmotNostrSigner> = Arc::new(Keys::generate());
         let started = tokio::time::Instant::now();
         let result = inspect_inbox(endpoint, Some(signer), true).await;
         server.abort();
@@ -5328,11 +5091,6 @@ mod tests {
     // NIP-67 hint or CLOSED end are preserved in `Partial { records, cause }`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn inspection_preserves_verified_records_returned_before_incomplete_or_closed_end() {
-        use futures::{SinkExt, StreamExt};
-        use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Tag};
-        use tokio::net::TcpListener;
-        use tokio_tungstenite::{accept_async, tungstenite::Message};
-
         let keys = Keys::generate();
         let author = keys.public_key().to_hex();
         let event = EventBuilder::new(Kind::from(10002u16), "")
@@ -5343,21 +5101,17 @@ mod tests {
 
         for (end_frame, budget, expected_cause) in [
             (
-                Some(serde_json::json!(["EOSE", "SUB", ["more"]])),
+                Some(json!(["EOSE", "SUB", ["more"]])),
                 None,
                 DirectoryInspectionError::Incomplete,
             ),
             (
-                Some(serde_json::json!(["EOSE", "SUB", ["auth"]])),
+                Some(json!(["EOSE", "SUB", ["auth"]])),
                 None,
                 DirectoryInspectionError::AuthenticationRequired,
             ),
             (
-                Some(serde_json::json!([
-                    "CLOSED",
-                    "SUB",
-                    "rate-limited: slow down"
-                ])),
+                Some(json!(["CLOSED", "SUB", "rate-limited: slow down"])),
                 None,
                 DirectoryInspectionError::RateLimited,
             ),
@@ -5367,31 +5121,18 @@ mod tests {
                 DirectoryInspectionError::TimedOut,
             ),
         ] {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let endpoint = TransportEndpoint(format!("ws://{}", listener.local_addr().unwrap()));
+            let (listener, endpoint) = bind_relay().await;
             let event_json = serde_json::to_value(&event).unwrap();
             let server = tokio::spawn(async move {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut socket = accept_async(stream).await.unwrap();
-                while let Some(Ok(message)) = socket.next().await {
-                    let Message::Text(text) = message else {
-                        continue;
-                    };
-                    let request: serde_json::Value = serde_json::from_str(&text).unwrap();
-                    if request[0] == "REQ" {
-                        let sub_id = request[1].clone();
-                        let ev = serde_json::json!(["EVENT", sub_id, event_json]);
-                        socket
-                            .send(Message::Text(ev.to_string().into()))
-                            .await
-                            .unwrap();
-                        if let Some(mut end) = end_frame.clone() {
-                            end[1] = sub_id;
-                            socket
-                                .send(Message::Text(end.to_string().into()))
-                                .await
-                                .unwrap();
-                        }
+                while let Some(request) = next_request(&mut socket).await {
+                    send_frame(&mut socket, json!(["EVENT", request[1], event_json]))
+                        .await
+                        .unwrap();
+                    if let Some(mut end) = end_frame.clone() {
+                        end[1] = request[1].clone();
+                        send_frame(&mut socket, end).await.unwrap();
                     }
                 }
             });
@@ -5422,7 +5163,7 @@ mod tests {
     // authentication refusal. The inbox probe needs only an answer.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn inspection_of_a_relay_that_withholds_events_is_incomplete() {
-        let author = nostr::prelude::Keys::generate().public_key().to_hex();
+        let author = Keys::generate().public_key().to_hex();
         for (hint, expected) in [
             ("more", DirectoryInspectionError::Incomplete),
             ("auth", DirectoryInspectionError::AuthenticationRequired),
@@ -5458,7 +5199,7 @@ mod tests {
 
     #[derive(Debug)]
     struct InspectionTestSigner {
-        keys: nostr::prelude::Keys,
+        keys: Keys,
         calls: std::sync::atomic::AtomicUsize,
         rejects: bool,
     }
@@ -5505,7 +5246,7 @@ mod tests {
         ] {
             let (endpoint, requests, server) = spawn_inspection_relay(relay).await;
             let signer = InspectionTestSigner {
-                keys: nostr::prelude::Keys::generate(),
+                keys: Keys::generate(),
                 calls: Default::default(),
                 rejects: true,
             };
@@ -5526,7 +5267,7 @@ mod tests {
                 closes_inbox: false,
             })
             .await;
-        let signer = Arc::new(nostr::prelude::Keys::generate());
+        let signer = Arc::new(Keys::generate());
         let result = inspect_inbox(endpoint, Some(signer), true).await;
         server.abort();
         assert_eq!(
@@ -5538,12 +5279,10 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn signed_inspection_requests_one_signature_when_the_relay_challenges_again() {
-        use std::sync::atomic::Ordering;
-
         let (endpoint, requests, server) =
             spawn_inspection_relay(InspectionRelay::RepeatsChallenge).await;
         let signer = Arc::new(InspectionTestSigner {
-            keys: nostr::prelude::Keys::generate(),
+            keys: Keys::generate(),
             calls: Default::default(),
             rejects: false,
         });
@@ -5556,15 +5295,13 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn inbox_inspection_checks_auth_hints_for_external_signers_only() {
-        use std::sync::atomic::Ordering;
-
         for (external, expected) in [
             (false, Ok(Vec::new())),
             (true, Err(DirectoryInspectionError::AuthenticationRequired)),
         ] {
             let (endpoint, requests, server) =
                 spawn_inspection_relay(InspectionRelay::AuthHintAfterAuthentication).await;
-            let signer = Arc::new(nostr::prelude::Keys::generate());
+            let signer = Arc::new(Keys::generate());
             let result = inspect_inbox(endpoint, Some(signer), external).await;
             server.abort();
             assert_eq!(result, expected);
@@ -5580,7 +5317,7 @@ mod tests {
         let (endpoint, reqs, server) =
             spawn_inspection_relay(InspectionRelay::RefusesAuthOnConnect { closes_inbox: true })
                 .await;
-        let keys = nostr::prelude::Keys::generate();
+        let keys = Keys::generate();
         let request = DirectoryFetchRequest::new(
             vec![endpoint],
             vec![
@@ -5630,54 +5367,32 @@ mod tests {
     /// filter count of every REQ it received.
     async fn spawn_filter_limited_relay(
         max_filters: usize,
-        stored: Vec<serde_json::Value>,
+        stored: Vec<Value>,
     ) -> (
         TransportEndpoint,
         std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
         tokio::task::JoinHandle<()>,
     ) {
-        use futures::{SinkExt, StreamExt};
-        use tokio::net::TcpListener;
-        use tokio_tungstenite::{accept_async, tungstenite::Message};
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = TransportEndpoint(format!("ws://{}", listener.local_addr().unwrap()));
+        let (listener, endpoint) = bind_relay().await;
         let filter_counts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = filter_counts.clone();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut socket = accept_async(stream).await.unwrap();
-            while let Some(Ok(message)) = socket.next().await {
-                let Message::Text(text) = message else {
-                    continue;
-                };
-                let request: serde_json::Value = serde_json::from_str(&text).unwrap();
-                if request[0] != "REQ" {
-                    continue;
-                }
+            while let Some(request) = next_request(&mut socket).await {
                 let filters = request.as_array().unwrap().len() - 2;
                 seen.lock().unwrap().push(filters);
                 let mut replies = Vec::new();
                 if filters > max_filters {
-                    replies.push(serde_json::json!([
-                        "CLOSED",
-                        request[1],
-                        "invalid: too many filters"
-                    ]));
+                    replies.push(json!(["CLOSED", request[1], "invalid: too many filters"]));
                 } else {
                     for event in &stored {
-                        replies.push(serde_json::json!(["EVENT", request[1], event]));
+                        replies.push(json!(["EVENT", request[1], event]));
                     }
-                    replies.push(serde_json::json!(["EOSE", request[1]]));
+                    replies.push(json!(["EOSE", request[1]]));
                 }
-                for reply in replies {
-                    if socket
-                        .send(Message::Text(reply.to_string().into()))
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
+                if send_frames(&mut socket, replies).await.is_err() {
+                    return;
                 }
             }
         });
@@ -5688,8 +5403,6 @@ mod tests {
     /// return what fit: a record past the cut would read as absent.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_directory_read_past_its_byte_budget_fails() {
-        use nostr_sdk::prelude::{EventBuilder, Keys};
-
         let keys = Keys::generate();
         let filler = "x".repeat(1024 * 1024);
         let stored = (0..17)
@@ -5702,15 +5415,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let (endpoint, _, server) = spawn_filter_limited_relay(3, stored).await;
-        let request = DirectoryFetchRequest::new(
-            vec![endpoint],
-            vec![DirectoryEventQuery::new(
-                0,
-                vec![keys.public_key().to_hex()],
-                1,
-            )],
-        )
-        .unwrap();
+        let request = directory_request(vec![endpoint], &keys, &[0], 1);
         let result = timeout(
             Duration::from_secs(10),
             NostrSdkDirectoryRelayFetcher::standalone().fetch_directory_events(request),
@@ -5725,26 +5430,14 @@ mod tests {
     /// fails the lookup: the record would otherwise read as absent.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_directory_read_stopped_by_an_unreadable_frame_fails() {
-        use nostr_sdk::prelude::{EventBuilder, Keys};
-
         let keys = Keys::generate();
-        let relays = EventBuilder::new(Kind::RelayList, "")
-            .finalize(&keys)
-            .unwrap();
+        let relays = signed_event(&keys, Kind::RelayList, "");
         let stored = vec![
-            serde_json::json!({"id": "not an event"}),
+            json!({"id": "not an event"}),
             serde_json::to_value(&relays).unwrap(),
         ];
         let (endpoint, _, server) = spawn_filter_limited_relay(3, stored).await;
-        let request = DirectoryFetchRequest::new(
-            vec![endpoint],
-            vec![DirectoryEventQuery::new(
-                10002,
-                vec![keys.public_key().to_hex()],
-                1,
-            )],
-        )
-        .unwrap();
+        let request = directory_request(vec![endpoint], &keys, &[10002], 1);
         let result = timeout(
             Duration::from_secs(5),
             NostrSdkDirectoryRelayFetcher::standalone().fetch_directory_events(request),
@@ -5759,8 +5452,6 @@ mod tests {
     /// delivers the event asked for: they count toward no cap of the read.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_directory_read_finds_its_event_behind_ones_it_did_not_ask_for() {
-        use nostr_sdk::prelude::{EventBuilder, Keys};
-
         let keys = Keys::generate();
         let mut stored = (0..12)
             .map(|n| {
@@ -5768,20 +5459,10 @@ mod tests {
                 serde_json::to_value(note.finalize(&keys).unwrap()).unwrap()
             })
             .collect::<Vec<_>>();
-        let relays = EventBuilder::new(Kind::RelayList, "")
-            .finalize(&keys)
-            .unwrap();
+        let relays = signed_event(&keys, Kind::RelayList, "");
         stored.push(serde_json::to_value(&relays).unwrap());
         let (endpoint, _, server) = spawn_filter_limited_relay(3, stored).await;
-        let request = DirectoryFetchRequest::new(
-            vec![endpoint],
-            vec![DirectoryEventQuery::new(
-                10002,
-                vec![keys.public_key().to_hex()],
-                1,
-            )],
-        )
-        .unwrap();
+        let request = directory_request(vec![endpoint], &keys, &[10002], 1);
         let records = timeout(
             Duration::from_secs(5),
             NostrSdkDirectoryRelayFetcher::standalone().fetch_directory_events(request),
@@ -5800,7 +5481,7 @@ mod tests {
     /// a request with more queries still completes (mdk#2269).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn strict_directory_fetch_splits_queries_into_reqs_of_three_filters() {
-        let author = nostr::prelude::Keys::generate().public_key().to_hex();
+        let author = Keys::generate().public_key().to_hex();
         for (query_count, expected_reqs) in [
             (2_usize, vec![2_usize]),
             (4, vec![3, 1]),
@@ -5813,14 +5494,7 @@ mod tests {
                 .map(|kind| DirectoryEventQuery::new(kind, vec![author.clone()], 4))
                 .collect();
             let request = DirectoryFetchRequest::new(vec![endpoint], queries).unwrap();
-            let outcome = timeout(
-                Duration::from_secs(20),
-                NostrSdkDirectoryRelayFetcher::standalone()
-                    .fetch_directory_events_with_completion(request),
-            )
-            .await
-            .expect("strict fetch completes")
-            .unwrap();
+            let outcome = strict_fetch(request, 20).await;
             server.abort();
             assert_eq!(*filter_counts.lock().unwrap(), expected_reqs);
             assert!(
@@ -5837,8 +5511,6 @@ mod tests {
     /// absence (mdk#2269).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn strict_directory_fetch_counts_events_shared_across_reqs_per_req() {
-        use nostr_sdk::prelude::{EventBuilder, FinalizeEvent, Keys};
-
         let author = Keys::generate();
         let author_hex = author.public_key().to_hex();
         // Authors are sorted inside a query, so `other` must sort after
@@ -5850,9 +5522,7 @@ mod tests {
                 break candidate;
             }
         };
-        let event = EventBuilder::new(Kind::TextNote, "shared")
-            .finalize(&author)
-            .unwrap();
+        let event = signed_event(&author, Kind::TextNote, "shared");
         let (endpoint, filter_counts, server) =
             spawn_filter_limited_relay(3, vec![serde_json::to_value(&event).unwrap()]).await;
         let author = author_hex;
@@ -5866,14 +5536,7 @@ mod tests {
             request.queries[3].limit, 1,
             "the limit-1 query sorts into the second REQ"
         );
-        let outcome = timeout(
-            Duration::from_secs(20),
-            NostrSdkDirectoryRelayFetcher::standalone()
-                .fetch_directory_events_with_completion(request),
-        )
-        .await
-        .expect("strict fetch completes")
-        .unwrap();
+        let outcome = strict_fetch(request, 20).await;
         server.abort();
         assert_eq!(*filter_counts.lock().unwrap(), vec![3, 1]);
         assert_eq!(outcome.records.len(), 1, "records stay deduplicated");
@@ -5889,17 +5552,8 @@ mod tests {
     /// establish absence; one event fewer can (mdk#2269).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn strict_directory_fetch_treats_a_clamp_sized_answer_as_incomplete() {
-        use nostr_sdk::prelude::{EventBuilder, FinalizeEvent, Keys};
-
         let keys = Keys::generate();
-        let events = (0..RELAY_REPLAY_PAGE_LIMIT)
-            .map(|index| {
-                let event = EventBuilder::new(Kind::TextNote, format!("note {index}"))
-                    .finalize(&keys)
-                    .unwrap();
-                serde_json::to_value(&event).unwrap()
-            })
-            .collect::<Vec<_>>();
+        let events = replay_page(&keys);
         for (stored, expect_complete) in [
             (RELAY_REPLAY_PAGE_LIMIT, false),
             (RELAY_REPLAY_PAGE_LIMIT - 1, true),
@@ -5912,14 +5566,7 @@ mod tests {
                 RELAY_REPLAY_PAGE_LIMIT + 100,
             );
             let request = DirectoryFetchRequest::new(vec![endpoint], vec![query]).unwrap();
-            let outcome = timeout(
-                Duration::from_secs(20),
-                NostrSdkDirectoryRelayFetcher::standalone()
-                    .fetch_directory_events_with_completion(request),
-            )
-            .await
-            .expect("strict fetch completes")
-            .unwrap();
+            let outcome = strict_fetch(request, 20).await;
             server.abort();
             assert_eq!(outcome.records.len(), stored);
             assert_eq!(outcome.complete, expect_complete, "{stored} stored events");
@@ -5931,17 +5578,8 @@ mod tests {
     /// can tell what the finished relay does not serve (mdk#2628 3.4).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn strict_directory_fetch_names_each_relay_that_finished() {
-        use nostr_sdk::prelude::{EventBuilder, FinalizeEvent, Keys};
-
         let keys = Keys::generate();
-        let events = (0..RELAY_REPLAY_PAGE_LIMIT)
-            .map(|index| {
-                let event = EventBuilder::new(Kind::TextNote, format!("note {index}"))
-                    .finalize(&keys)
-                    .unwrap();
-                serde_json::to_value(&event).unwrap()
-            })
-            .collect::<Vec<_>>();
+        let events = replay_page(&keys);
         let (cut_short, _, cut_short_server) = spawn_filter_limited_relay(3, events.clone()).await;
         let (finished, _, finished_server) =
             spawn_filter_limited_relay(3, events[..1].to_vec()).await;
@@ -5952,33 +5590,18 @@ mod tests {
         );
         let request =
             DirectoryFetchRequest::new(vec![cut_short, finished.clone()], vec![query]).unwrap();
-        let outcome = timeout(
-            Duration::from_secs(20),
-            NostrSdkDirectoryRelayFetcher::standalone()
-                .fetch_directory_events_with_completion(request),
-        )
-        .await
-        .expect("strict fetch completes")
-        .unwrap();
+        let outcome = strict_fetch(request, 20).await;
         cut_short_server.abort();
         finished_server.abort();
-        assert!(!outcome.complete);
-        let [named] = outcome.complete_endpoints.as_slice() else {
-            panic!("{:?}", outcome.complete_endpoints);
-        };
-        assert!(crate::same_relay(named.as_str(), finished.as_str()));
+        assert_only_complete(&outcome, &finished);
     }
 
     /// A relay whose EOSE says NIP-67 `more` or `auth` may not have sent all
     /// it holds: its records are kept, but it does not establish absence.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn strict_directory_fetch_does_not_count_a_relay_that_withholds_events() {
-        use nostr_sdk::prelude::{EventBuilder, FinalizeEvent, Keys};
-
         let keys = Keys::generate();
-        let note = EventBuilder::new(Kind::TextNote, "kept")
-            .finalize(&keys)
-            .unwrap();
+        let note = signed_event(&keys, Kind::TextNote, "kept");
         for end in [QueryRelayEnd::More, QueryRelayEnd::Auth] {
             // Only the withholding relay holds the note, so it survives only if
             // that relay's partial page is kept.
@@ -5989,21 +5612,10 @@ mod tests {
             let request =
                 DirectoryFetchRequest::new(vec![partial.clone(), finished.clone()], vec![query])
                     .unwrap();
-            let outcome = timeout(
-                Duration::from_secs(20),
-                NostrSdkDirectoryRelayFetcher::standalone()
-                    .fetch_directory_events_with_completion(request),
-            )
-            .await
-            .expect("strict fetch completes")
-            .unwrap();
+            let outcome = strict_fetch(request, 20).await;
             partial_server.abort();
             finished_server.abort();
-            assert!(!outcome.complete);
-            let [named] = outcome.complete_endpoints.as_slice() else {
-                panic!("{:?}", outcome.complete_endpoints);
-            };
-            assert!(crate::same_relay(named.as_str(), finished.as_str()));
+            assert_only_complete(&outcome, &finished);
             let [record] = outcome.records.as_slice() else {
                 panic!("{} records", outcome.records.len());
             };
@@ -6017,23 +5629,17 @@ mod tests {
 
     #[test]
     fn directory_event_validation_rejects_invalid_signatures_and_wrong_authors() {
-        use nostr_sdk::prelude::{Event, EventBuilder, FinalizeEvent, Keys};
-
         let expected = Keys::generate();
         let wrong = Keys::generate();
         let query = DirectoryEventQuery::new(0, vec![expected.public_key().to_hex()], 1);
-        let valid = EventBuilder::new(Kind::Metadata, r#"{"name":"agent"}"#)
-            .finalize(&expected)
-            .unwrap();
+        let valid = signed_event(&expected, Kind::Metadata, r#"{"name":"agent"}"#);
         assert!(validated_directory_event(&valid, &query).is_some());
 
-        let wrong_author = EventBuilder::new(Kind::Metadata, r#"{"name":"other"}"#)
-            .finalize(&wrong)
-            .unwrap();
+        let wrong_author = signed_event(&wrong, Kind::Metadata, r#"{"name":"other"}"#);
         assert!(validated_directory_event(&wrong_author, &query).is_none());
 
         let mut tampered = serde_json::to_value(&valid).unwrap();
-        tampered["content"] = serde_json::Value::String(r#"{"name":"tampered"}"#.to_owned());
+        tampered["content"] = Value::String(r#"{"name":"tampered"}"#.to_owned());
         let tampered = Event::from_json(tampered.to_string()).unwrap();
         assert!(tampered.verify().is_err());
         assert!(validated_directory_event(&tampered, &query).is_none());
@@ -6042,7 +5648,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn strict_directory_exact_filter_limit_keeps_records_but_not_absence_proof() {
         use nostr_sdk::local_relay::MockRelay;
-        use nostr_sdk::prelude::{EventBuilder, FinalizeEvent, Keys};
 
         let relay = MockRelay::run().await.unwrap();
         let url = relay.url().await;
@@ -6051,11 +5656,7 @@ mod tests {
         client.add_relay(url.clone()).await.unwrap();
         client.connect_relay(url.clone()).await.unwrap();
         client
-            .send_event(
-                &EventBuilder::new(Kind::Metadata, "{}")
-                    .finalize(&keys)
-                    .unwrap(),
-            )
+            .send_event(&signed_event(&keys, Kind::Metadata, "{}"))
             .await
             .unwrap();
         let request = DirectoryFetchRequest::new(
@@ -6078,25 +5679,11 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn strict_directory_sdk_tag_drop_cannot_certify_deletion_absence() {
-        use futures::{SinkExt, StreamExt};
-        use nostr_sdk::prelude::{EventBuilder, FinalizeEvent, Keys, Tag};
-        use tokio::net::TcpListener;
-        use tokio_tungstenite::{accept_async, tungstenite::Message};
-
-        let keys = Keys::generate();
-        let target = "ab".repeat(32);
-        let mut tags = vec![Tag::custom("e", [target.clone()])];
-        tags.extend((0..2000).map(|_| Tag::custom("x", ["padding"])));
-        let deletion = EventBuilder::new(Kind::from(5), "")
-            .tags(tags)
-            .finalize(&keys)
-            .unwrap();
-        assert!(deletion.verify().is_ok());
-        assert_eq!(deletion.tags.len(), 2001);
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = TransportEndpoint(format!("ws://{}", listener.local_addr().unwrap()));
+    async fn strict_frame_read<const N: usize>(
+        query: DirectoryEventQuery,
+        events: [Value; N],
+    ) -> (DirectoryFetchOutcome, JoinHandle<()>) {
+        let (listener, endpoint) = bind_relay().await;
         let reqs_seen = Arc::new(AtomicUsize::new(0));
         let reqs_seen_server = reqs_seen.clone();
         let server = tokio::spawn(async move {
@@ -6111,44 +5698,47 @@ mod tests {
                     }
                     _ => continue,
                 };
-                let request: serde_json::Value = serde_json::from_str(&text).unwrap();
+                let request: Value = serde_json::from_str(&text).unwrap();
                 if request[0] != "REQ" {
                     continue;
                 }
                 reqs_seen_server.fetch_add(1, Ordering::Relaxed);
-                for response in [
-                    serde_json::json!(["EVENT", request[1], deletion]),
-                    serde_json::json!(["EOSE", request[1]]),
-                ] {
-                    if socket
-                        .send(Message::Text(response.to_string().into()))
-                        .await
-                        .is_err()
-                    {
+                for event in &events {
+                    let frame = json!(["EVENT", request[1], event]);
+                    if send_frame(&mut socket, frame).await.is_err() {
                         return;
                     }
                 }
+                if send_frame(&mut socket, json!(["EOSE", request[1]]))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
             }
         });
-        let request = DirectoryFetchRequest::new(
-            vec![endpoint],
-            vec![DirectoryEventQuery::deletion_reference(
-                &keys.public_key().to_hex(),
-                'e',
-                target,
-                None,
-            )],
-        )
-        .unwrap();
-        let outcome = timeout(
-            Duration::from_secs(8),
-            NostrSdkDirectoryRelayFetcher::standalone()
-                .fetch_directory_events_with_completion(request),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let request = DirectoryFetchRequest::new(vec![endpoint], vec![query]).unwrap();
+        let outcome = strict_fetch(request, 8).await;
         assert_eq!(reqs_seen.load(Ordering::Relaxed), 1);
+        (outcome, server)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn strict_directory_sdk_tag_drop_cannot_certify_deletion_absence() {
+        let keys = Keys::generate();
+        let target = "ab".repeat(32);
+        let mut tags = vec![Tag::custom("e", [target.clone()])];
+        tags.extend((0..2000).map(|_| Tag::custom("x", ["padding"])));
+        let deletion = EventBuilder::new(Kind::from(5), "")
+            .tags(tags)
+            .finalize(&keys)
+            .unwrap();
+        assert!(deletion.verify().is_ok());
+        assert_eq!(deletion.tags.len(), 2001);
+        let query =
+            DirectoryEventQuery::deletion_reference(&keys.public_key().to_hex(), 'e', target, None);
+        let (outcome, server) =
+            strict_frame_read(query, [serde_json::to_value(deletion).unwrap()]).await;
         assert!(
             outcome.records.is_empty(),
             "SDK tag admission limit stays enabled"
@@ -6163,77 +5753,16 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn strict_directory_invalid_signature_frame_keeps_valid_records_but_not_absence_proof() {
-        use futures::{SinkExt, StreamExt};
-        use nostr_sdk::prelude::{EventBuilder, FinalizeEvent, Keys};
-        use tokio::net::TcpListener;
-        use tokio_tungstenite::{accept_async, tungstenite::Message};
-
         let keys = Keys::generate();
-        let valid = EventBuilder::new(Kind::Metadata, r#"{"name":"ok"}"#)
-            .finalize(&keys)
-            .unwrap();
-        let mut forged = serde_json::to_value(
-            EventBuilder::new(Kind::Metadata, r#"{"name":"forged"}"#)
-                .finalize(&keys)
-                .unwrap(),
-        )
-        .unwrap();
-        forged["content"] = serde_json::Value::String(r#"{"name":"tampered"}"#.to_owned());
+        let valid = signed_event(&keys, Kind::Metadata, r#"{"name":"ok"}"#);
+        let mut forged =
+            serde_json::to_value(signed_event(&keys, Kind::Metadata, r#"{"name":"forged"}"#))
+                .unwrap();
+        forged["content"] = Value::String(r#"{"name":"tampered"}"#.to_owned());
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = TransportEndpoint(format!("ws://{}", listener.local_addr().unwrap()));
-        let reqs_seen = Arc::new(AtomicUsize::new(0));
-        let reqs_seen_server = reqs_seen.clone();
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut socket = accept_async(stream).await.unwrap();
-            while let Some(Ok(message)) = socket.next().await {
-                let text = match message {
-                    Message::Text(text) => text,
-                    Message::Ping(payload) => {
-                        let _ = socket.send(Message::Pong(payload)).await;
-                        continue;
-                    }
-                    _ => continue,
-                };
-                let request: serde_json::Value = serde_json::from_str(&text).unwrap();
-                if request[0] != "REQ" {
-                    continue;
-                }
-                reqs_seen_server.fetch_add(1, Ordering::Relaxed);
-                for response in [
-                    serde_json::json!(["EVENT", request[1], valid]),
-                    serde_json::json!(["EVENT", request[1], forged]),
-                    serde_json::json!(["EOSE", request[1]]),
-                ] {
-                    if socket
-                        .send(Message::Text(response.to_string().into()))
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-            }
-        });
-        let request = DirectoryFetchRequest::new(
-            vec![endpoint],
-            vec![DirectoryEventQuery::new(
-                0,
-                vec![keys.public_key().to_hex()],
-                4,
-            )],
-        )
-        .unwrap();
-        let outcome = timeout(
-            Duration::from_secs(8),
-            NostrSdkDirectoryRelayFetcher::standalone()
-                .fetch_directory_events_with_completion(request),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(reqs_seen.load(Ordering::Relaxed), 1);
+        let query = DirectoryEventQuery::new(0, vec![keys.public_key().to_hex()], 4);
+        let (outcome, server) =
+            strict_frame_read(query, [serde_json::to_value(valid).unwrap(), forged]).await;
         assert_eq!(outcome.records.len(), 1);
         assert!(
             !outcome.complete,
@@ -6275,7 +5804,6 @@ mod tests {
 
     #[test]
     fn scoped_deletion_queries_match_full_predicate_and_keep_distinct_keys() {
-        use nostr_sdk::prelude::{EventBuilder, Keys, Tag, Timestamp};
         let keys = Keys::generate();
         let author = keys.public_key().to_hex();
         let id = "12".repeat(32);
@@ -6346,7 +5874,6 @@ mod tests {
 
     #[test]
     fn an_address_query_matches_only_its_author_kind_and_address() {
-        use nostr_sdk::prelude::{EventBuilder, Keys, Tag};
         let (alice, bob) = (Keys::generate(), Keys::generate());
         let author = alice.public_key().to_hex();
         let slot = "ab".repeat(32);
@@ -6383,7 +5910,6 @@ mod tests {
 
     #[test]
     fn key_package_deletion_query_spans_authors_and_matches_only_kind_tagged_requests() {
-        use nostr_sdk::prelude::{EventBuilder, Keys, Tag};
         let (alice, bob) = (Keys::generate(), Keys::generate());
         let authors = vec![alice.public_key().to_hex(), bob.public_key().to_hex()];
         let query = DirectoryEventQuery::key_package_deletions(authors, 8);
@@ -6414,10 +5940,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn scoped_deletion_filters_reach_all_sdk_fetch_paths() {
-        use futures::{SinkExt, StreamExt};
-        use nostr_sdk::prelude::{EventBuilder, Keys, Tag, Timestamp};
-        use tokio::net::TcpListener;
-        use tokio_tungstenite::{accept_async, tungstenite::Message};
         // Fresh clients for each single filter avoid satisfying a second read
         // from the SDK's local copy instead of inspecting its actual wire REQ.
         for (mode, scope) in [
@@ -6457,34 +5979,20 @@ mod tests {
                 .finalize(&keys)
                 .unwrap();
             let expected_id = deletion.id.to_hex();
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let endpoint = TransportEndpoint(format!("ws://{}", listener.local_addr().unwrap()));
+            let (listener, endpoint) = bind_relay().await;
             let (sender, mut received) = tokio::sync::mpsc::channel(4);
             let server = tokio::spawn(async move {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut socket = accept_async(stream).await.unwrap();
-                while let Some(Ok(message)) = socket.next().await {
-                    let Message::Text(text) = message else {
-                        continue;
-                    };
-                    let request: serde_json::Value = serde_json::from_str(&text).unwrap();
-                    if request[0] != "REQ" {
-                        continue;
-                    }
+                while let Some(request) = next_request(&mut socket).await {
                     sender.send(request.clone()).await.unwrap();
-                    let mut responses = vec![serde_json::json!(["EVENT", request[1], deletion])];
+                    let mut responses = vec![json!(["EVENT", request[1], deletion])];
                     if mode >= 2 {
-                        responses.push(serde_json::json!(["EVENT", request[1], deletion]));
+                        responses.push(json!(["EVENT", request[1], deletion]));
                     }
-                    responses.push(serde_json::json!(["EOSE", request[1]]));
-                    for response in responses {
-                        if socket
-                            .send(Message::Text(response.to_string().into()))
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
+                    responses.push(json!(["EOSE", request[1]]));
+                    if send_frames(&mut socket, responses).await.is_err() {
+                        return;
                     }
                 }
             });
@@ -6539,12 +6047,12 @@ mod tests {
             assert_eq!(filters.len(), if scope == 'b' { 2 } else { 1 });
             for filter in filters {
                 assert_eq!(filter["limit"], 1);
-                assert_eq!(filter["authors"], serde_json::json!([author]));
+                assert_eq!(filter["authors"], json!([author]));
                 if let Some(value) = filter.get("#e") {
-                    assert_eq!(*value, serde_json::json!([target]));
+                    assert_eq!(*value, json!([target]));
                     assert!(filter.get("#a").is_none() && filter.get("since").is_none());
                 } else {
-                    assert_eq!(filter["#a"], serde_json::json!([coordinate]));
+                    assert_eq!(filter["#a"], json!([coordinate]));
                     assert_eq!(filter["since"], 100);
                 }
             }
@@ -6569,51 +6077,36 @@ mod tests {
     async fn spawn_inbox_relay(
         script: InboxRelay,
     ) -> (TransportEndpoint, tokio::task::JoinHandle<()>) {
-        use futures::{SinkExt, StreamExt};
-        use tokio::net::TcpListener;
-        use tokio_tungstenite::{accept_async, tungstenite::Message};
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = TransportEndpoint(format!("ws://{}", listener.local_addr().unwrap()));
+        let (listener, endpoint) = bind_relay().await;
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut socket = accept_async(stream).await.unwrap();
-            while let Some(Ok(message)) = socket.next().await {
-                let Message::Text(text) = message else {
-                    continue;
-                };
-                let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+            while let Some(frame) = next_frame(&mut socket).await {
                 let mut replies = Vec::new();
                 match frame[0].as_str() {
                     Some("REQ") => {
                         replies.push(match script.req {
-                            Some(reason) => serde_json::json!(["CLOSED", frame[1], reason]),
-                            None => serde_json::json!(["EOSE", frame[1], ["auth"]]),
+                            Some(reason) => json!(["CLOSED", frame[1], reason]),
+                            None => json!(["EOSE", frame[1], ["auth"]]),
                         });
                         if script.challenge {
-                            replies.push(serde_json::json!(["AUTH", "inbox-challenge"]));
+                            replies.push(json!(["AUTH", "inbox-challenge"]));
                         }
                     }
                     Some("AUTH") => {
-                        let other = serde_json::json!("0".repeat(64));
+                        let other = json!("0".repeat(64));
                         for (names_auth, refusal) in script.auth_replies {
                             let id = if *names_auth { &frame[1]["id"] } else { &other };
                             replies.push(match refusal {
-                                None => serde_json::json!(["OK", id, true, ""]),
-                                Some(reason) => serde_json::json!(["OK", id, false, reason]),
+                                None => json!(["OK", id, true, ""]),
+                                Some(reason) => json!(["OK", id, false, reason]),
                             });
                         }
                     }
                     _ => {}
                 }
-                for reply in replies {
-                    if socket
-                        .send(Message::Text(reply.to_string().into()))
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
+                if send_frames(&mut socket, replies).await.is_err() {
+                    return;
                 }
             }
         });
@@ -6623,7 +6116,7 @@ mod tests {
     async fn inspect_inbox_strictly(
         endpoint: TransportEndpoint,
     ) -> Result<Vec<DirectoryRelayEventRecord>, DirectoryInspectionError> {
-        let keys = nostr::prelude::Keys::generate();
+        let keys = Keys::generate();
         let request = DirectoryFetchRequest::new(
             vec![endpoint],
             vec![DirectoryEventQuery::new(
