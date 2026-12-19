@@ -17,13 +17,12 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_tuple, query_value, schema_at};
     use crate::base::migrations::run_through;
-    use rusqlite::Connection;
 
     #[test]
     fn upgrade_bounds_an_unfinished_epoch_gap_without_spending_its_budget() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 212).unwrap();
+        let mut conn = schema_at(212);
         conn.execute_batch(
             "INSERT INTO cgka_groups (id,epoch,record) VALUES (x'0a',1,x'00');
              INSERT INTO account_recovery_obligations
@@ -34,14 +33,12 @@ mod tests {
              SELECT id,1,3,1,0,0 FROM account_recovery_obligations WHERE demand_key='gap';",
         )
         .unwrap();
-        let before: i64 = conn
-            .query_row("SELECT unixepoch()", [], |r| r.get(0))
-            .unwrap();
+        let before: i64 = query_value(&conn, "SELECT unixepoch()");
         run_through(&mut conn, 213).unwrap();
-        let (until, now, visits, active): (i64,i64,u32,bool) = conn.query_row(
+        let (until, now, visits, active): (i64, i64, u32, bool) = query_tuple(
+            &conn,
             "SELECT visit_until_seconds,unixepoch(),visits,in_progress FROM account_recovery_epoch_gap_retries",
-            [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
-        ).unwrap();
+        );
         assert!((before..=now).contains(&until));
         assert_eq!((visits, active), (3, true));
     }

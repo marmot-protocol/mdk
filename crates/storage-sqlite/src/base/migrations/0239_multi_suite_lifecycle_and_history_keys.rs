@@ -42,15 +42,14 @@ ALTER TABLE cgka_account_device_history_keys_next
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_tuple, query_value, schema_at_fk};
     use crate::base::migrations::run_through;
     use cgka_traits::maintenance::KeyPackageLifecycleState;
-    use rusqlite::{Connection, params};
+    use rusqlite::params;
 
     #[test]
     fn migration_0239_rekeys_key_package_lifecycle_and_history_keys_losslessly() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        run_through(&mut conn, 238).unwrap();
+        let mut conn = schema_at_fk(238);
 
         let lifecycle = KeyPackageLifecycleState::slot_only("legacy-slot".into());
         let lifecycle_bytes = serde_json::to_vec(&lifecycle).unwrap();
@@ -76,13 +75,10 @@ mod tests {
 
         run_through(&mut conn, 239).unwrap();
 
-        let (suite, stored_record): (u16, Vec<u8>) = conn
-            .query_row(
-                "SELECT ciphersuite, record FROM cgka_key_package_lifecycle",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
+        let (suite, stored_record): (u16, Vec<u8>) = query_tuple(
+            &conn,
+            "SELECT ciphersuite, record FROM cgka_key_package_lifecycle",
+        );
         assert_eq!(suite, 1);
         assert_eq!(stored_record, lifecycle_bytes);
 
@@ -94,12 +90,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            conn.query_row(
-                "SELECT COUNT(*) FROM cgka_key_package_lifecycle",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap(),
+            query_value::<i64>(&conn, "SELECT COUNT(*) FROM cgka_key_package_lifecycle"),
             2
         );
 
@@ -123,9 +114,7 @@ mod tests {
             )
             .unwrap();
         let rows: Vec<HistoryKeyRow> = stmt
-            .query_map([], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-            })
+            .query_map([], |row| row.try_into())
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
@@ -178,27 +167,18 @@ mod tests {
 
     #[test]
     fn migration_0239_succeeds_when_both_tables_are_empty() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        run_through(&mut conn, 238).unwrap();
+        let mut conn = schema_at_fk(238);
         run_through(&mut conn, 239).unwrap();
 
         assert_eq!(
-            conn.query_row(
-                "SELECT COUNT(*) FROM cgka_key_package_lifecycle",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap(),
+            query_value::<i64>(&conn, "SELECT COUNT(*) FROM cgka_key_package_lifecycle"),
             0
         );
         assert_eq!(
-            conn.query_row(
-                "SELECT COUNT(*) FROM cgka_account_device_history_keys",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap(),
+            query_value::<i64>(
+                &conn,
+                "SELECT COUNT(*) FROM cgka_account_device_history_keys"
+            ),
             0
         );
     }

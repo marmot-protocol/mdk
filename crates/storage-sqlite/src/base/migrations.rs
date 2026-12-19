@@ -585,11 +585,16 @@ pub(crate) fn run(connection: &mut Connection, migrations: &[Migration]) -> Stor
 /// Leave the schema as a build whose last migration was `version` did.
 #[cfg(test)]
 pub(crate) fn run_through(connection: &mut Connection, version: i64) -> StorageResult<()> {
+    run(connection, migrations_through(version))
+}
+
+#[cfg(test)]
+fn migrations_through(version: i64) -> &'static [Migration] {
     let applied = MIGRATIONS
         .iter()
         .take_while(|migration| migration.version <= version)
         .count();
-    run(connection, &MIGRATIONS[..applied])
+    &MIGRATIONS[..applied]
 }
 
 /// Run a registry with the same validation and transaction rules but no progress callback.
@@ -966,6 +971,90 @@ impl Drop for MigrationForeignKeys<'_> {
 }
 
 #[cfg(test)]
+mod fixtures {
+    use super::{Connection, StorageError, run_through};
+    use rusqlite::{Error, Row, types::FromSql};
+
+    #[track_caller]
+    pub(super) fn schema_at(version: i64) -> Connection {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_through(&mut conn, version).unwrap();
+        conn
+    }
+
+    #[track_caller]
+    pub(super) fn schema_at_fk(version: i64) -> Connection {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        run_through(&mut conn, version).unwrap();
+        conn
+    }
+
+    #[track_caller]
+    pub(super) fn assert_downgrade_refused(found: i64, latest_supported: i64) {
+        let mut connection = schema_at(found);
+        let before = connection.total_changes();
+        assert!(matches!(
+            run_through(&mut connection, latest_supported),
+            Err(StorageError::UnsupportedSchemaVersion { found: actual, latest_supported: supported })
+                if actual == found && supported == latest_supported
+        ));
+        assert_eq!(connection.total_changes(), before);
+    }
+
+    #[track_caller]
+    pub(super) fn table_exists(conn: &Connection, name: &str) -> bool {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            [name],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    #[track_caller]
+    pub(super) fn count(conn: &Connection, query: &str) -> i64 {
+        query_value(conn, query)
+    }
+
+    #[track_caller]
+    pub(super) fn query_value<T: FromSql>(conn: &Connection, sql: &str) -> T {
+        conn.query_row(sql, [], |row| row.get(0)).unwrap()
+    }
+
+    #[track_caller]
+    pub(super) fn query_tuple<T>(conn: &Connection, sql: &str) -> T
+    where
+        T: for<'a> TryFrom<&'a Row<'a>, Error = Error>,
+    {
+        conn.query_row(sql, [], |row| row.try_into()).unwrap()
+    }
+
+    #[track_caller]
+    pub(super) fn query_tuples<T>(conn: &Connection, sql: &str) -> Vec<T>
+    where
+        T: for<'a> TryFrom<&'a Row<'a>, Error = Error>,
+    {
+        conn.prepare(sql)
+            .unwrap()
+            .query_map([], |row| row.try_into())
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    #[track_caller]
+    pub(super) fn query_column<T: FromSql>(conn: &Connection, sql: &str) -> Vec<T> {
+        conn.prepare(sql)
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+}
+
+#[cfg(test)]
 #[expect(
     clippy::disallowed_methods,
     reason = "test fixtures create files, directories and sockets under temporary directories"
@@ -994,6 +1083,9 @@ fn migration_crash_pause(version: i64) {
     reason = "test fixtures create files, directories and sockets under temporary directories"
 )]
 mod tests {
+    use super::fixtures::{
+        query_column, query_tuple, query_tuples, query_value, schema_at, schema_at_fk,
+    };
     use super::*;
     use crate::base::test_support::{gid, mid, sample_group, sample_message};
     use crate::{
@@ -1156,21 +1248,17 @@ mod tests {
     /// intention and must never be synthesized by upgrading a database.
     #[test]
     fn migration_0171_keeps_legacy_renames_label_only() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 166).unwrap();
+        let mut conn = schema_at(166);
         conn.execute(
             "INSERT INTO device_renames VALUES ('aa', 'Laptop', ?1, ?2)",
             params![vec![3_u8; 16], vec![0_u8; 17]],
         )
         .unwrap();
         run_through(&mut conn, 171).unwrap();
-        let row: (String, Vec<u8>, Vec<u8>, Option<u8>) = conn
-            .query_row(
-                "SELECT label, written, replaced, settings FROM device_renames WHERE slot_id_hex = 'aa'",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .unwrap();
+        let row: (String, Vec<u8>, Vec<u8>, Option<u8>) = query_tuple(
+            &conn,
+            "SELECT label, written, replaced, settings FROM device_renames WHERE slot_id_hex = 'aa'",
+        );
         assert_eq!(row, ("Laptop".into(), vec![3; 16], vec![0; 17], None));
         conn.execute("UPDATE device_renames SET settings = 5", [])
             .unwrap();
@@ -1188,8 +1276,7 @@ mod tests {
     /// epoch, while a freshly installed local group qualifies immediately.
     #[test]
     fn migration_0169_freezes_existing_group_activity_floor_without_changing_initial_delivery() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 166).unwrap();
+        let mut conn = schema_at(166);
         conn.execute_batch(
             "INSERT INTO cgka_groups(id, epoch, record) VALUES(x'aa', 7, x'00');
             INSERT INTO cgka_processed_transport_ids(id, group_id) VALUES(x'bb', x'aa');",
@@ -1201,18 +1288,15 @@ mod tests {
             INSERT INTO cgka_groups(id, epoch, record) VALUES(x'cc', 0, x'00');",
         )
         .unwrap();
-        let floors: Vec<i64> = conn
-            .prepare("SELECT sibling_resend_after_epoch FROM cgka_groups ORDER BY id")
-            .unwrap()
-            .query_map([], |r| r.get(0))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
+        let floors: Vec<i64> = query_column(
+            &conn,
+            "SELECT sibling_resend_after_epoch FROM cgka_groups ORDER BY id",
+        );
         assert_eq!(floors, vec![7, -1]);
-        let legacy: (Option<Vec<u8>>, Option<i64>) = conn.query_row(
-            "SELECT content_id, source_observed_order FROM cgka_processed_transport_ids WHERE id = x'bb'", [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        ).unwrap();
+        let legacy: (Option<Vec<u8>>, Option<i64>) = query_tuple(
+            &conn,
+            "SELECT content_id, source_observed_order FROM cgka_processed_transport_ids WHERE id = x'bb'",
+        );
         assert_eq!(legacy, (None, None));
     }
 
@@ -1220,8 +1304,7 @@ mod tests {
     /// device group's authoritative record. Exercise a populated upgrade.
     #[test]
     fn migration_0165_drops_announced_key_packages_and_keeps_the_group() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 164).unwrap();
+        let mut conn = schema_at(164);
         conn.execute_batch(
             "INSERT INTO cgka_groups(id, epoch, record) VALUES (x'aa', 7, x'00');
              INSERT INTO cgka_announced_key_packages
@@ -1232,25 +1315,19 @@ mod tests {
 
         run_through(&mut conn, 165).unwrap();
 
-        let objects: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE name IN
+        let objects: i64 = query_value(
+            &conn,
+            "SELECT COUNT(*) FROM sqlite_master WHERE name IN
                  ('cgka_announced_key_packages', 'cgka_announced_key_packages_by_age')",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        );
         assert_eq!(
             objects, 0,
             "the retired table and its age index must be gone"
         );
-        let group: (i64, Vec<u8>) = conn
-            .query_row(
-                "SELECT epoch, record FROM cgka_groups WHERE id = x'aa'",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
+        let group: (i64, Vec<u8>) = query_tuple(
+            &conn,
+            "SELECT epoch, record FROM cgka_groups WHERE id = x'aa'",
+        );
         assert_eq!(group, (7, vec![0]));
     }
 
@@ -1260,8 +1337,7 @@ mod tests {
     /// summaries keep their state.
     #[test]
     fn migration_0173_settles_only_sends_a_peer_reacted_to() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 172).unwrap();
+        let mut conn = schema_at(172);
         let reactions = |senders: &[&str]| {
             let user_reactions = senders
                 .iter()
@@ -1353,7 +1429,7 @@ mod tests {
                 "SELECT invalidation_status, recipient_confirmed FROM message_timeline
                  WHERE message_id_hex = ?1",
                 [id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| row.try_into(),
             )
             .unwrap()
         };
@@ -1367,20 +1443,16 @@ mod tests {
         assert_eq!(state("accepted_peer"), (None, 0));
         assert_eq!(state("received_peer"), (None, 0));
         assert_eq!(state("damaged"), (failed, 0));
-        let index_sql: String = conn
-            .query_row(
-                "SELECT sql FROM sqlite_master WHERE name = 'idx_message_timeline_chat_preview'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let index_sql: String = query_value(
+            &conn,
+            "SELECT sql FROM sqlite_master WHERE name = 'idx_message_timeline_chat_preview'",
+        );
         assert!(index_sql.contains("recipient_confirmed = 1"));
     }
 
     #[test]
     fn presentation_upgrade_adds_durable_storage_without_rewriting_group_names() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run(&mut conn, &MIGRATIONS[..64]).unwrap();
+        let mut conn = schema_at(64);
         conn.execute_batch(
             "INSERT INTO account_groups(group_id_hex, endpoint, profile_name, updated_at)
                             VALUES ('aa', 'fixture', 'Deliberately chosen name', 7);
@@ -1394,33 +1466,33 @@ mod tests {
             super::migration_0065_chat_presentation::apply(&tx).unwrap();
             tx.rollback().unwrap();
         }
-        let columns: i64 = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('chat_list_rows') WHERE name = 'presentation_json'", [], |r| r.get(0)).unwrap();
+        let columns: i64 = query_value(
+            &conn,
+            "SELECT COUNT(*) FROM pragma_table_info('chat_list_rows') WHERE name = 'presentation_json'",
+        );
         assert_eq!(columns, 0);
         run_all(&mut conn).unwrap();
         run_all(&mut conn).unwrap();
-        let present: bool = conn.query_row(
+        let present: bool = query_value(
+            &conn,
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('chat_list_rows') WHERE name = 'presentation_json')",
-            [], |row| row.get(0),
-        ).unwrap();
+        );
         assert!(
             present,
             "chat rows must persist selected presentation in the account database"
         );
-        let name: String = conn
-            .query_row(
-                "SELECT profile_name FROM account_groups WHERE group_id_hex = 'aa'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let name: String = query_value(
+            &conn,
+            "SELECT profile_name FROM account_groups WHERE group_id_hex = 'aa'",
+        );
         assert_eq!(name, "Deliberately chosen name");
-        let preserved: (i64, i64, bool) = conn.query_row("SELECT activity_sort_at, length(presentation_row_epoch), presentation_json IS NULL FROM chat_list_rows WHERE group_id_hex = 'aa'", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        let preserved: (i64, i64, bool) = query_tuple(
+            &conn,
+            "SELECT activity_sort_at, length(presentation_row_epoch), presentation_json IS NULL FROM chat_list_rows WHERE group_id_hex = 'aa'",
+        );
         assert_eq!(preserved, (19, 16, true));
         assert_eq!(
-            conn.query_row("SELECT COUNT(*) FROM chat_presentation_members", [], |r| {
-                r.get::<_, i64>(0)
-            })
-            .unwrap(),
+            query_value::<i64>(&conn, "SELECT COUNT(*) FROM chat_presentation_members"),
             2
         );
     }
@@ -1450,14 +1522,11 @@ mod tests {
         .unwrap();
 
         run(&mut conn, &MIGRATIONS[..through(141)]).unwrap();
-        let (preview, tags): (String, Option<String>) = conn
-            .query_row(
-                "SELECT last_message_preview, last_message_tags_json
+        let (preview, tags): (String, Option<String>) = query_tuple(
+            &conn,
+            "SELECT last_message_preview, last_message_tags_json
                  FROM visible_chat_list_rows WHERE group_id_hex = 'aa'",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
+        );
         assert_eq!(preview, "hello");
         assert_eq!(tags, None, "an existing preview has no tags until rebuilt");
         conn.execute_batch(
@@ -1472,14 +1541,11 @@ mod tests {
 
         run_all(&mut conn).unwrap();
         run_all(&mut conn).unwrap();
-        let copied: (String, String, String) = conn
-            .query_row(
-                "SELECT shortcode, sha256, url FROM app_sticker_assets
+        let copied: (String, String, String) = query_tuple(
+            &conn,
+            "SELECT shortcode, sha256, url FROM app_sticker_assets
                  WHERE pack_coordinate = 'pack'",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .unwrap();
+        );
         assert_eq!(
             copied,
             (
@@ -1488,16 +1554,13 @@ mod tests {
                 "https://cdn.example/h".to_owned()
             )
         );
-        let chat_rows: i64 = conn
-            .query_row("SELECT COUNT(*) FROM chat_list_rows", [], |row| row.get(0))
-            .unwrap();
+        let chat_rows: i64 = query_value(&conn, "SELECT COUNT(*) FROM chat_list_rows");
         assert_eq!(chat_rows, 1);
     }
 
     #[test]
     fn sticker_relays_upgrade() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 201).unwrap();
+        let mut conn = schema_at(201);
         conn.execute_batch(
             "INSERT INTO app_sticker_packs(
                 coordinate, author_pubkey_hex, identifier, event_id_hex, created_at, title
@@ -1505,14 +1568,11 @@ mod tests {
         )
         .unwrap();
         run_through(&mut conn, 202).unwrap();
-        let row: (String, i64, String, String) = conn
-            .query_row(
-                "SELECT event_id_hex, created_at, title, relays_json
+        let row: (String, i64, String, String) = query_tuple(
+            &conn,
+            "SELECT event_id_hex, created_at, title, relays_json
                  FROM app_sticker_packs WHERE coordinate = 'pack'",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .unwrap();
+        );
         assert_eq!(
             row,
             ("ee".to_owned(), 42, "Cats".to_owned(), "[]".to_owned())
@@ -1521,8 +1581,7 @@ mod tests {
 
     #[test]
     fn seen_recency_index_upgrade() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run(&mut conn, &MIGRATIONS[..62]).unwrap();
+        let mut conn = schema_at(62);
         conn.execute_batch(
             "INSERT INTO seen_events(rowid, event_id, seen_at) VALUES
              (2, 'old', 1), (5, 'tie-first', 9), (11, 'tie-last', 9);",
@@ -1559,9 +1618,7 @@ mod tests {
 
     #[test]
     fn recovery_completion_migration_preserves_populated_state() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        run_through(&mut conn, 91).unwrap();
+        let mut conn = schema_at_fk(91);
         conn.execute_batch(
             "INSERT INTO account_state(label,updated_at) VALUES ('alice',100);
             INSERT INTO cgka_groups(id,epoch,record) VALUES (x'aa',7,x'00');
@@ -1632,8 +1689,7 @@ mod tests {
 
     #[test]
     fn recovery_completion_migration_refuses_duplicate_explicit_rows_without_losing_debt() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run(&mut conn, &MIGRATIONS[..92]).unwrap();
+        let mut conn = schema_at(92);
         // The published foundation has no explicit-demand writer. Unexpected
         // preexisting rows still fail closed rather than silently discarding debt.
         conn.execute_batch(
@@ -1656,9 +1712,7 @@ mod tests {
 
     #[test]
     fn recovery_owner_migration_preserves_populated_demand_and_evidence() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        run_through(&mut conn, 91).unwrap();
+        let mut conn = schema_at_fk(91);
         conn.execute_batch(
             "INSERT INTO account_state(label, updated_at) VALUES ('alice', 100);
              INSERT INTO cgka_groups(id, epoch, record) VALUES (x'aa', 7, x'00');
@@ -1702,42 +1756,33 @@ mod tests {
                 "{table} changed during migration"
             );
         }
-        let demands: Vec<(i64, Option<i64>, Option<i64>)> = conn
-            .prepare("SELECT cause, stalled_epoch, marker_token FROM account_recovery_obligations ORDER BY cause, stalled_epoch")
-            .unwrap()
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
+        let demands: Vec<(i64, Option<i64>, Option<i64>)> = query_tuples(
+            &conn,
+            "SELECT cause, stalled_epoch, marker_token FROM account_recovery_obligations ORDER BY cause, stalled_epoch",
+        );
         assert_eq!(
             demands,
             vec![(0, None, Some(42)), (1, Some(3), None), (1, Some(7), None)]
         );
         assert_eq!(
-            conn.query_row(
-                "SELECT count(*) FROM account_recovery_scopes WHERE snapshot_state = 0",
-                [],
-                |r| r.get::<_, i64>(0)
-            )
-            .unwrap(),
+            query_value::<i64>(
+                &conn,
+                "SELECT count(*) FROM account_recovery_scopes WHERE snapshot_state = 0"
+            ),
             3
         );
         assert_eq!(
-            conn.query_row(
-                "SELECT dropped_count FROM account_delivery_loss_evidence",
-                [],
-                |r| r.get::<_, i64>(0)
-            )
-            .unwrap(),
+            query_value::<i64>(
+                &conn,
+                "SELECT dropped_count FROM account_delivery_loss_evidence"
+            ),
             9
         );
     }
 
     #[test]
     fn history_notice_migration_preserves_parked_debt() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        run_through(&mut conn, 97).unwrap();
+        let mut conn = schema_at_fk(97);
         // A parked queue loss and a pending epoch gap written by 0097.
         conn.execute_batch(
             "INSERT INTO account_state(label,updated_at) VALUES ('alice',100);
@@ -1794,9 +1839,7 @@ mod tests {
 
     #[test]
     fn invitation_recovery_upgrade_preserves_existing_data() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        run_through(&mut conn, 66).unwrap();
+        let mut conn = schema_at_fk(66);
         conn.execute_batch(
             "INSERT INTO cgka_groups(id, epoch, record) VALUES (x'aa', 1, x'00');
             INSERT INTO cgka_own_commit_intents(commit_id, group_id, insert_order, record)
@@ -1808,39 +1851,19 @@ mod tests {
         )
         .unwrap();
         run_through(&mut conn, 67).unwrap();
-        let intent: Vec<u8> = conn
-            .query_row("SELECT record FROM cgka_own_commit_intents", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
+        let intent: Vec<u8> = query_value(&conn, "SELECT record FROM cgka_own_commit_intents");
         assert_eq!(intent, [0xbb]);
-        let checkpoint: (i64, Vec<u8>) = conn
-            .query_row(
-                "SELECT generation, state FROM chat_presentation_checkpoint WHERE id=1",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
+        let checkpoint: (i64, Vec<u8>) = query_tuple(
+            &conn,
+            "SELECT generation, state FROM chat_presentation_checkpoint WHERE id=1",
+        );
         assert_eq!(checkpoint, (7, vec![0xca, 0xfe]));
-        let count: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM app_group_recovery_failures",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let count: i64 = query_value(&conn, "SELECT count(*) FROM app_group_recovery_failures");
         assert_eq!(count, 0, "upgrading must not invent recovery failures");
     }
 
     fn applied_migrations(store: &SqliteAccountStorage) -> Vec<(i64, String)> {
-        let conn = store.lock().unwrap();
-        let mut stmt = conn
-            .prepare("SELECT version, name FROM cgka_schema_migrations ORDER BY version")
-            .unwrap();
-        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap()
+        applied_migrations_from_connection(&store.lock().unwrap())
     }
 
     fn expected_migrations() -> Vec<(i64, String)> {
@@ -1860,37 +1883,26 @@ mod tests {
             "INSERT INTO account_groups(group_id_hex, endpoint, profile_name, updated_at, member_count)
              VALUES('aabb', 'fixture', 'Retained group', 7, 2);"
         ).unwrap();
-        let before: Vec<u8> = conn
-            .query_row(
-                "SELECT store_epoch FROM chat_presentation_meta WHERE id=1",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let before: Vec<u8> = query_value(
+            &conn,
+            "SELECT store_epoch FROM chat_presentation_meta WHERE id=1",
+        );
         run_all(&mut conn).unwrap();
         assert_eq!(run_all(&mut conn).unwrap(), 0);
-        let count: i64 = conn
-            .query_row("SELECT count(*) FROM avatar_assets", [], |r| r.get(0))
-            .unwrap();
+        let count: i64 = query_value(&conn, "SELECT count(*) FROM avatar_assets");
         assert_eq!(count, 0);
         drop(conn);
         let mut reopened = keyed_connection(&path);
         assert_eq!(run_all(&mut reopened).unwrap(), 0);
-        let after: Vec<u8> = reopened
-            .query_row(
-                "SELECT store_epoch FROM chat_presentation_meta WHERE id=1",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let after: Vec<u8> = query_value(
+            &reopened,
+            "SELECT store_epoch FROM chat_presentation_meta WHERE id=1",
+        );
         assert_eq!(before, after);
-        let name: String = reopened
-            .query_row(
-                "SELECT profile_name FROM account_groups WHERE group_id_hex='aabb'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let name: String = query_value(
+            &reopened,
+            "SELECT profile_name FROM account_groups WHERE group_id_hex='aabb'",
+        );
         assert_eq!(name, "Retained group");
     }
 
@@ -1958,13 +1970,11 @@ mod tests {
         connection
             .pragma_update(None, "foreign_keys", true)
             .unwrap();
-        let _: String = connection
-            .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
-            .unwrap();
+        let _: String = query_value(&connection, "PRAGMA journal_mode = WAL");
         connection
     }
 
-    fn seed_file_backed_v1_database(path: &Path, message_count: u8) -> Vec<MessageRecord> {
+    fn legacy_database(path: &Path) -> (Connection, cgka_traits::group::Group) {
         let mut connection = keyed_connection(path);
         run(&mut connection, &MIGRATIONS[..46]).unwrap();
         let group = sample_group(gid(1), 0, 0);
@@ -1978,6 +1988,11 @@ mod tests {
                 ],
             )
             .unwrap();
+        (connection, group)
+    }
+
+    fn seed_file_backed_v1_database(path: &Path, message_count: u8) -> Vec<MessageRecord> {
+        let (connection, group) = legacy_database(path);
         let messages = (1..=message_count)
             .map(|id| {
                 let mut message = sample_message(mid(id), group.id.clone(), 0);
@@ -2035,19 +2050,7 @@ mod tests {
     }
 
     fn seed_file_backed_v1_benchmark_database(path: &Path, message_count: usize) -> usize {
-        let mut connection = keyed_connection(path);
-        run(&mut connection, &MIGRATIONS[..46]).unwrap();
-        let group = sample_group(gid(1), 0, 0);
-        connection
-            .execute(
-                "INSERT INTO cgka_groups (id, epoch, record) VALUES (?1, ?2, ?3)",
-                params![
-                    group.id.as_slice(),
-                    epoch_to_i64(group.epoch).unwrap(),
-                    serialize(&group).unwrap()
-                ],
-            )
-            .unwrap();
+        let (mut connection, group) = legacy_database(path);
         let tx = connection.transaction().unwrap();
         let mut representative_record_bytes = 0;
         for index in 1..=message_count {
@@ -2225,21 +2228,13 @@ mod tests {
         )
         .unwrap();
         run(&mut conn, MIGRATIONS).unwrap();
-        let state: (i64, Option<Vec<u8>>) = conn
-            .query_row(
-                "SELECT inventory_since, replay_after FROM transport_reconciliation_route_state",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
+        let state: (i64, Option<Vec<u8>>) = query_tuple(
+            &conn,
+            "SELECT inventory_since, replay_after FROM transport_reconciliation_route_state",
+        );
         assert_eq!(state, (123, None));
         assert_eq!(
-            conn.query_row(
-                "SELECT count(*) FROM transport_reconciliation_items",
-                [],
-                |row| row.get::<_, i64>(0)
-            )
-            .unwrap(),
+            query_value::<i64>(&conn, "SELECT count(*) FROM transport_reconciliation_items"),
             1
         );
         conn.execute(
@@ -2248,13 +2243,10 @@ mod tests {
         )
         .unwrap();
         run(&mut conn, MIGRATIONS).unwrap();
-        let cursor: Vec<u8> = conn
-            .query_row(
-                "SELECT replay_after FROM transport_reconciliation_route_state",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let cursor: Vec<u8> = query_value(
+            &conn,
+            "SELECT replay_after FROM transport_reconciliation_route_state",
+        );
         assert_eq!(cursor, [8; 32]);
         assert!(
             conn.execute(
@@ -2283,9 +2275,7 @@ mod tests {
         store.close().unwrap();
 
         let mut older_connection = keyed_connection(&database);
-        let before: i64 = older_connection
-            .query_row("SELECT count(*) FROM cgka_messages", [], |row| row.get(0))
-            .unwrap();
+        let before: i64 = query_value(&older_connection, "SELECT count(*) FROM cgka_messages");
         let error = run(&mut older_connection, &MIGRATIONS[..46]).unwrap_err();
         assert!(matches!(
             error,
@@ -2294,9 +2284,7 @@ mod tests {
                 latest_supported: 46,
             } if found == MIGRATIONS.last().unwrap().version
         ));
-        let after: i64 = older_connection
-            .query_row("SELECT count(*) FROM cgka_messages", [], |row| row.get(0))
-            .unwrap();
+        let after: i64 = query_value(&older_connection, "SELECT count(*) FROM cgka_messages");
         assert_eq!(
             after, before,
             "downgrade refusal must not touch account rows"
@@ -2482,17 +2470,12 @@ mod tests {
 
         let connection = keyed_connection(&database);
         assert_eq!(applied_name(&connection, 47).unwrap(), None);
-        let storage_format_columns: i64 = connection
-            .query_row(
-                "SELECT count(*) FROM pragma_table_info('cgka_messages') WHERE name = 'storage_format'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let storage_format_columns: i64 = query_value(
+            &connection,
+            "SELECT count(*) FROM pragma_table_info('cgka_messages') WHERE name = 'storage_format'",
+        );
         assert_eq!(storage_format_columns, 0);
-        let count: i64 = connection
-            .query_row("SELECT count(*) FROM cgka_messages", [], |row| row.get(0))
-            .unwrap();
+        let count: i64 = query_value(&connection, "SELECT count(*) FROM cgka_messages");
         assert_eq!(count, 2, "killed migration must retain every v1 row");
         drop(connection);
 
@@ -2524,13 +2507,10 @@ mod tests {
         );
 
         let connection = keyed_connection(&database);
-        let legacy: i64 = connection
-            .query_row(
-                "SELECT count(*) FROM cgka_messages WHERE storage_format = 1",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let legacy: i64 = query_value(
+            &connection,
+            "SELECT count(*) FROM cgka_messages WHERE storage_format = 1",
+        );
         assert_eq!(legacy, 3, "killed promotion batch must roll back every row");
         drop(connection);
 
@@ -2555,11 +2535,7 @@ mod tests {
 
     #[test]
     fn normalized_message_migration_preserves_legacy_rows_without_backfill() {
-        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
-        connection
-            .pragma_update(None, "foreign_keys", true)
-            .unwrap();
-        run(&mut connection, &MIGRATIONS[..46]).unwrap();
+        let mut connection = schema_at_fk(46);
         connection
             .execute(
                 "INSERT INTO cgka_groups (id, epoch, record) VALUES (?1, 0, ?2)",
@@ -2617,11 +2593,7 @@ mod tests {
 
     #[test]
     fn local_group_deletion_frontier_migration_preserves_absent_live_groups() {
-        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
-        connection
-            .pragma_update(None, "foreign_keys", true)
-            .unwrap();
-        run(&mut connection, &MIGRATIONS[..43]).unwrap();
+        let mut connection = schema_at_fk(43);
         connection
             .execute(
                 "INSERT INTO cgka_groups (id, epoch, record) VALUES (?1, 0, ?2)",
@@ -2638,25 +2610,19 @@ mod tests {
 
         run(&mut connection, MIGRATIONS).unwrap();
 
-        let frontier: i64 = connection
-            .query_row(
-                "SELECT message_insert_order
+        let frontier: i64 = query_value(
+            &connection,
+            "SELECT message_insert_order
                  FROM local_group_deletion_frontiers
                  WHERE group_id_hex = 'aa'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        );
         assert_eq!(frontier, 1);
-        let retained_routes: String = connection
-            .query_row(
-                "SELECT prior_nostr_routes_json
+        let retained_routes: String = query_value(
+            &connection,
+            "SELECT prior_nostr_routes_json
                  FROM local_group_deletion_frontiers
                  WHERE group_id_hex = 'aa'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        );
         assert_eq!(retained_routes, "[]");
         let pending_application_event_columns = connection
             .prepare("PRAGMA table_info(pending_application_events)")
@@ -2674,11 +2640,7 @@ mod tests {
 
     #[test]
     fn canonical_timeline_order_migration_backfills_read_anchor_and_virtual_keys() {
-        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
-        connection
-            .pragma_update(None, "foreign_keys", true)
-            .unwrap();
-        run(&mut connection, &MIGRATIONS[..44]).unwrap();
+        let mut connection = schema_at_fk(44);
         connection
             .execute(
                 "INSERT INTO account_groups (group_id_hex, endpoint, updated_at)
@@ -2715,34 +2677,18 @@ mod tests {
 
         run(&mut connection, MIGRATIONS).unwrap();
 
-        let read_anchor: (i64, i64) = connection
-            .query_row(
-                "SELECT last_read_order_class, last_read_order_primary
+        let read_anchor: (i64, i64) = query_tuple(
+            &connection,
+            "SELECT last_read_order_class, last_read_order_primary
                  FROM conversation_read_state WHERE group_id_hex = 'aa'",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
+        );
         assert_eq!(read_anchor, (1, 8));
-        let keys = connection
-            .prepare(
-                "SELECT message_id_hex, timeline_order_class, timeline_order_primary,
+        let keys = query_tuples::<(String, i64, i64, i64, i64)>(
+            &connection,
+            "SELECT message_id_hex, timeline_order_class, timeline_order_primary,
                         timeline_order_phase, timeline_order_at
                  FROM message_timeline ORDER BY message_id_hex",
-            )
-            .unwrap()
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, i64>(4)?,
-                ))
-            })
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
+        );
         assert_eq!(
             keys,
             vec![
@@ -2755,11 +2701,7 @@ mod tests {
 
     #[test]
     fn media_secret_reference_migration_backfills_known_rows_conservatively() {
-        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
-        connection
-            .pragma_update(None, "foreign_keys", true)
-            .unwrap();
-        run(&mut connection, &MIGRATIONS[..28]).unwrap();
+        let mut connection = schema_at_fk(28);
         let media_tags =
             serde_json::to_string(&[vec!["imeta".to_owned(), "v encrypted-media-v1".to_owned()]])
                 .unwrap();
@@ -2786,35 +2728,25 @@ mod tests {
 
         run(&mut connection, MIGRATIONS).unwrap();
 
-        let references: i64 = connection
-            .query_row(
-                "SELECT count(*) FROM encrypted_media_epoch_secret_references
+        let references: i64 = query_value(
+            &connection,
+            "SELECT count(*) FROM encrypted_media_epoch_secret_references
                  WHERE group_id_hex = 'aa' AND message_id_hex = 'media'
                    AND component_id = 32776 AND source_epoch = 7",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        );
         assert_eq!(references, 1);
-        let managed = connection
-            .prepare(
-                "SELECT source_epoch, retention_managed
+        let managed = query_tuples::<(i64, i64)>(
+            &connection,
+            "SELECT source_epoch, retention_managed
                  FROM encrypted_media_epoch_secrets
                  ORDER BY source_epoch",
-            )
-            .unwrap()
-            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
+        );
         assert_eq!(managed, vec![(7, 1), (8, 0)]);
     }
 
     #[test]
     fn chat_list_semantic_timestamps_backfill_from_durable_history() {
-        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        run(&mut conn, &MIGRATIONS[..35]).unwrap();
+        let mut conn = schema_at_fk(35);
         conn.execute(
             "INSERT INTO account_groups (group_id_hex, endpoint, updated_at)
              VALUES ('never-messaged', 'relay', 100),
@@ -2894,22 +2826,11 @@ mod tests {
 
         run(&mut conn, MIGRATIONS).unwrap();
 
-        let rows = conn
-            .prepare(
-                "SELECT group_id_hex, conversation_created_at, activity_sort_at
+        let rows = query_tuples::<(String, i64, i64)>(
+            &conn,
+            "SELECT group_id_hex, conversation_created_at, activity_sort_at
                  FROM chat_list_rows ORDER BY group_id_hex",
-            )
-            .unwrap()
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                ))
-            })
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
+        );
         assert_eq!(
             rows,
             vec![
@@ -2921,16 +2842,11 @@ mod tests {
         );
 
         run(&mut conn, MIGRATIONS).unwrap();
-        let after_second_run: Vec<(String, i64, i64)> = conn
-            .prepare(
-                "SELECT group_id_hex, conversation_created_at, activity_sort_at
+        let after_second_run: Vec<(String, i64, i64)> = query_tuples(
+            &conn,
+            "SELECT group_id_hex, conversation_created_at, activity_sort_at
                  FROM chat_list_rows ORDER BY group_id_hex",
-            )
-            .unwrap()
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
+        );
         assert_eq!(after_second_run, rows);
 
         let store = SqliteAccountStorage::from_connection_with_options(
@@ -2961,11 +2877,9 @@ mod tests {
 
     #[test]
     fn accepted_activity_high_water_migration_backfills_existing_chat_history() {
-        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
         // Versions 1-55 are the schema immediately before the durable preview
         // demotion boundary.
-        run(&mut conn, &MIGRATIONS[..55]).unwrap();
+        let mut conn = schema_at_fk(55);
         conn.execute(
             "INSERT INTO account_groups (group_id_hex, endpoint, profile_name, updated_at)
              VALUES ('active', 'relay', 'Migration group', 1)",
@@ -3001,26 +2915,20 @@ mod tests {
             [],
         )
         .unwrap();
-        let accepted_insert_order: i64 = conn
-            .query_row(
-                "SELECT insert_order FROM app_events
+        let accepted_insert_order: i64 = query_value(
+            &conn,
+            "SELECT insert_order FROM app_events
                  WHERE group_id_hex = 'active' AND message_id_hex = 'accepted'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        );
 
         run(&mut conn, MIGRATIONS).unwrap();
 
         // Migration 0243 moved the high water to `chat_activity_anchors`.
-        let high_water: i64 = conn
-            .query_row(
-                "SELECT accepted_activity_insert_order FROM chat_activity_anchors
+        let high_water: i64 = query_value(
+            &conn,
+            "SELECT accepted_activity_insert_order FROM chat_activity_anchors
                  WHERE group_id_hex = 'active'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        );
         assert_eq!(high_water, accepted_insert_order);
     }
 
@@ -3037,9 +2945,7 @@ mod tests {
 
     #[test]
     fn chat_pin_positions_are_migrated_with_archive_cleanup() {
-        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        run(&mut conn, &MIGRATIONS[..38]).unwrap();
+        let mut conn = schema_at_fk(38);
         conn.execute(
             "INSERT INTO account_groups
                 (group_id_hex, endpoint, archived, updated_at)
@@ -3063,16 +2969,13 @@ mod tests {
             "chat_pin_positions",
             "idx_chat_pin_positions_order"
         ));
-        let trigger_exists = conn
-            .query_row(
-                "SELECT EXISTS(
+        let trigger_exists = query_value::<bool>(
+            &conn,
+            "SELECT EXISTS(
                     SELECT 1 FROM sqlite_master
                     WHERE type = 'trigger' AND name = 'unpin_chat_when_archived'
                  )",
-                [],
-                |row| row.get::<_, bool>(0),
-            )
-            .unwrap();
+        );
         assert!(trigger_exists);
 
         conn.execute(
@@ -3086,11 +2989,7 @@ mod tests {
             [],
         )
         .unwrap();
-        let pin_count = conn
-            .query_row("SELECT COUNT(*) FROM chat_pin_positions", [], |row| {
-                row.get::<_, i64>(0)
-            })
-            .unwrap();
+        let pin_count = query_value::<i64>(&conn, "SELECT COUNT(*) FROM chat_pin_positions");
         assert_eq!(pin_count, 0);
     }
 
@@ -3126,16 +3025,13 @@ mod tests {
     fn secure_delete_checkpoint_intents_table_is_migrated() {
         let store = SqliteAccountStorage::in_memory().unwrap();
         let conn = store.lock().unwrap();
-        let exists: i64 = conn
-            .query_row(
-                "SELECT EXISTS(
+        let exists: i64 = query_value(
+            &conn,
+            "SELECT EXISTS(
                     SELECT 1 FROM sqlite_master
                     WHERE type = 'table' AND name = 'secure_delete_checkpoint_intents'
                  )",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        );
         assert_eq!(exists, 1);
         let columns = conn
             .prepare("PRAGMA table_info(secure_delete_checkpoint_intents)")
@@ -3160,11 +3056,9 @@ mod tests {
 
     #[test]
     fn notification_settings_default_migration_preserves_existing_choices() {
-        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
         // Versions 1-16 are the schema state immediately before
         // 0017_notification_settings_default_on.
-        run(&mut conn, &MIGRATIONS[..16]).unwrap();
+        let mut conn = schema_at_fk(16);
         assert_eq!(
             column_default(
                 &conn,
@@ -3203,25 +3097,19 @@ mod tests {
             .as_deref(),
             Some("1")
         );
-        let preserved_disabled: i64 = conn
-            .query_row(
-                "SELECT local_notifications_enabled
+        let preserved_disabled: i64 = query_value(
+            &conn,
+            "SELECT local_notifications_enabled
                  FROM notification_settings
                  WHERE account_label = 'legacy-default'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        );
         assert_eq!(preserved_disabled, 0);
-        let preserved_enabled: i64 = conn
-            .query_row(
-                "SELECT local_notifications_enabled
+        let preserved_enabled: i64 = query_value(
+            &conn,
+            "SELECT local_notifications_enabled
                  FROM notification_settings
                  WHERE account_label = 'explicit-on'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        );
         assert_eq!(preserved_enabled, 1);
 
         conn.execute(
@@ -3232,25 +3120,20 @@ mod tests {
             [],
         )
         .unwrap();
-        let new_default: i64 = conn
-            .query_row(
-                "SELECT local_notifications_enabled
+        let new_default: i64 = query_value(
+            &conn,
+            "SELECT local_notifications_enabled
                  FROM notification_settings
                  WHERE account_label = 'new-default'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        );
         assert_eq!(new_default, 1);
     }
 
     #[test]
     fn account_group_self_membership_migration_defaults_existing_rows_to_member() {
-        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
         // Versions 1-17 are the schema state immediately before
         // 0018_account_group_self_membership.
-        run(&mut conn, &MIGRATIONS[..17]).unwrap();
+        let mut conn = schema_at_fk(17);
         assert!(!connection_has_column(
             &conn,
             "account_groups",
@@ -3274,21 +3157,16 @@ mod tests {
             column_default(&conn, "account_groups", "self_membership").as_deref(),
             Some("'member'")
         );
-        let legacy_membership: String = conn
-            .query_row(
-                "SELECT self_membership FROM account_groups WHERE group_id_hex = '11'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let legacy_membership: String = query_value(
+            &conn,
+            "SELECT self_membership FROM account_groups WHERE group_id_hex = '11'",
+        );
         assert_eq!(legacy_membership, "member");
     }
 
     #[test]
     fn prior_nostr_routes_migration_defaults_existing_groups_to_empty_history() {
-        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        run(&mut conn, &MIGRATIONS[..29]).unwrap();
+        let mut conn = schema_at_fk(29);
         conn.execute(
             "INSERT INTO account_groups (group_id_hex, endpoint, updated_at)
              VALUES ('11', 'relay', 1)",
@@ -3306,23 +3184,18 @@ mod tests {
             column_default(&conn, "account_groups", "nostr_routing_last_epoch").as_deref(),
             Some("0")
         );
-        let history: String = conn
-            .query_row(
-                "SELECT prior_nostr_routes_json FROM account_groups WHERE group_id_hex = '11'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let history: String = query_value(
+            &conn,
+            "SELECT prior_nostr_routes_json FROM account_groups WHERE group_id_hex = '11'",
+        );
         assert_eq!(history, "[]");
     }
 
     #[test]
     fn chat_list_self_membership_migration_adds_member_defaulted_column() {
-        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
         // Versions 1-21 are the schema state immediately before
         // 0022_chat_list_self_membership.
-        run(&mut conn, &MIGRATIONS[..21]).unwrap();
+        let mut conn = schema_at_fk(21);
         assert!(!connection_has_column(
             &conn,
             "chat_list_rows",
@@ -3344,11 +3217,9 @@ mod tests {
 
     #[test]
     fn message_modifier_edges_migration_backfills_existing_reaction_and_delete_rows() {
-        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
         // Versions 1-19 are the schema state immediately before
         // 0020_message_modifier_edges.
-        run(&mut conn, &MIGRATIONS[..19]).unwrap();
+        let mut conn = schema_at_fk(19);
 
         let group = "11".repeat(32);
         // A reaction app_event referencing one target via an "e" tag.
@@ -3395,12 +3266,10 @@ mod tests {
                      ORDER BY modifier_message_id_hex, target_message_id_hex",
                 )
                 .unwrap();
-            stmt.query_map([], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-            })
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap()
+            stmt.query_map([], |row| row.try_into())
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
         };
 
         assert_eq!(
@@ -3455,12 +3324,7 @@ mod tests {
             .filter(|migration| {
                 migration.version <= 179 && !migration.name.ends_with("_removal_validation")
             })
-            .map(|migration| Migration {
-                version: migration.version,
-                name: migration.name,
-                suspend_foreign_keys: migration.suspend_foreign_keys,
-                apply: migration.apply,
-            })
+            .copied()
             .collect();
         assert_eq!(old179.last().unwrap().version, 179);
         fs_private::ensure_private_db_files(&path).unwrap();
@@ -3508,16 +3372,7 @@ mod tests {
             storage.close().unwrap();
         }
 
-        let old_263: Vec<Migration> = MIGRATIONS
-            .iter()
-            .filter(|migration| migration.version <= 263)
-            .map(|migration| Migration {
-                version: migration.version,
-                name: migration.name,
-                suspend_foreign_keys: migration.suspend_foreign_keys,
-                apply: migration.apply,
-            })
-            .collect();
+        let old_263 = migrations_through(263);
         assert_eq!(old_263.last().unwrap().version, 263);
 
         let mut older = Connection::open(&path).unwrap();
@@ -3532,7 +3387,7 @@ mod tests {
         assert!(before_record.starts_with(b"MDKGR\0\x01"));
         let before_ledger = applied_migrations_from_connection(&older);
 
-        let error = run(&mut older, &old_263)
+        let error = run(&mut older, old_263)
             .expect_err("a schema-263 binary must refuse a schema-264 binary-record database");
         assert!(matches!(
             error,
@@ -3599,17 +3454,12 @@ mod tests {
 
         run_through(&mut conn, 264).unwrap();
 
-        let indexed: Vec<(Vec<u8>, Vec<u8>)> = conn
-            .prepare(
-                "SELECT outbound_message_id, welcome_id
+        let indexed: Vec<(Vec<u8>, Vec<u8>)> = query_tuples(
+            &conn,
+            "SELECT outbound_message_id, welcome_id
                  FROM cgka_outbound_fanout_pending_welcomes
                  ORDER BY outbound_message_id, welcome_id",
-            )
-            .unwrap()
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
+        );
         assert_eq!(
             indexed,
             vec![
@@ -3629,8 +3479,7 @@ mod tests {
 
     #[test]
     fn canonical_pre_avatar_database_upgrades_through_current_migrations() {
-        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
-        run(&mut conn, &MIGRATIONS[..8]).unwrap();
+        let mut conn = schema_at(8);
         assert_eq!(
             applied_name(&conn, 8).unwrap().as_deref(),
             Some("0008_timeline_invalidation_status")
@@ -3763,8 +3612,7 @@ mod tests {
     /// skipped as applied.
     #[test]
     fn a_version_applied_under_another_name_refuses_the_upgrade() {
-        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 2).unwrap();
+        let mut conn = schema_at(2);
         conn.execute(
             "UPDATE cgka_schema_migrations SET name = '0002_other_build' WHERE version = 2",
             [],
@@ -3829,8 +3677,7 @@ mod tests {
 
     #[test]
     fn retention_migration_keeps_legacy_app_events_unknown_and_safe() {
-        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
-        run(&mut conn, &MIGRATIONS[..28]).unwrap();
+        let mut conn = schema_at(28);
         conn.execute(
             "INSERT INTO app_events (
                 group_id_hex, message_id_hex, direction, sender, plaintext,
@@ -3843,15 +3690,12 @@ mod tests {
 
         run(&mut conn, MIGRATIONS).unwrap();
 
-        let decision = conn
-            .query_row(
-                "SELECT retention_seconds, retention_expires_at
+        let decision = query_tuple::<(Option<i64>, Option<i64>)>(
+            &conn,
+            "SELECT retention_seconds, retention_expires_at
                  FROM app_events
                  WHERE group_id_hex = 'aa' AND message_id_hex = 'legacy'",
-                [],
-                |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?)),
-            )
-            .unwrap();
+        );
         assert_eq!(decision, (None, None));
         assert!(connection_has_index(
             &conn,
@@ -3862,9 +3706,7 @@ mod tests {
 
     #[test]
     fn push_registration_gossip_outbox_migration_backfills_joined_groups() {
-        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        run(&mut conn, &MIGRATIONS[..32]).unwrap();
+        let mut conn = schema_at_fk(32);
         conn.execute(
             "INSERT INTO account_groups (
                 group_id_hex, endpoint, self_membership, updated_at
@@ -3897,41 +3739,26 @@ mod tests {
 
         run(&mut conn, MIGRATIONS).unwrap();
 
-        let pending = conn
-            .query_row(
-                "SELECT group_id_hex, token_fingerprint, registration_updated_at_ms,
+        let pending = query_tuple::<(String, String, i64, i64)>(
+            &conn,
+            "SELECT group_id_hex, token_fingerprint, registration_updated_at_ms,
                         queued_at_ms
                  FROM pending_push_registration_shares",
-                [],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, i64>(3)?,
-                    ))
-                },
-            )
-            .unwrap();
+        );
         assert_eq!(
             pending,
             ("joined".to_owned(), "fingerprint".to_owned(), 11, 11)
         );
-        let last_shared_at_ms: Option<i64> = conn
-            .query_row(
-                "SELECT last_shared_at_ms FROM push_registration WHERE account_label = 'alice'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let last_shared_at_ms: Option<i64> = query_value(
+            &conn,
+            "SELECT last_shared_at_ms FROM push_registration WHERE account_label = 'alice'",
+        );
         assert_eq!(last_shared_at_ms, None);
         assert_eq!(
-            conn.query_row(
-                "SELECT COUNT(*) FROM pending_push_registration_removals",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap(),
+            query_value::<i64>(
+                &conn,
+                "SELECT COUNT(*) FROM pending_push_registration_removals"
+            ),
             0
         );
     }
@@ -4025,13 +3852,8 @@ mod tests {
 
         run(&mut conn, &migrations).unwrap();
 
-        let transformed: String = conn
-            .query_row(
-                "SELECT value FROM transform_fixture WHERE id = 1",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let transformed: String =
+            query_value(&conn, "SELECT value FROM transform_fixture WHERE id = 1");
         assert_eq!(transformed, "did-transform");
     }
 
@@ -4148,13 +3970,10 @@ mod tests {
     }
 
     fn applied_migrations_from_connection(conn: &rusqlite::Connection) -> Vec<(i64, String)> {
-        let mut stmt = conn
-            .prepare("SELECT version, name FROM cgka_schema_migrations ORDER BY version")
-            .unwrap();
-        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap()
+        query_tuples(
+            conn,
+            "SELECT version, name FROM cgka_schema_migrations ORDER BY version",
+        )
     }
 
     #[test]
@@ -4163,20 +3982,11 @@ mod tests {
         conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
         run_through(&mut conn, 263).unwrap();
 
-        let pre_v3: Vec<Migration> = MIGRATIONS
-            .iter()
-            .filter(|m| m.version <= 262)
-            .map(|m| Migration {
-                version: m.version,
-                name: m.name,
-                suspend_foreign_keys: m.suspend_foreign_keys,
-                apply: m.apply,
-            })
-            .collect();
+        let pre_v3 = migrations_through(262);
         assert_eq!(pre_v3.last().unwrap().version, 262);
 
         let before_ledger = applied_migrations_from_connection(&conn);
-        let error = run(&mut conn, &pre_v3)
+        let error = run(&mut conn, pre_v3)
             .expect_err("a build ending at migration 262 must refuse a v3 openmls_values database");
         assert!(
             matches!(
@@ -4227,12 +4037,12 @@ mod tests {
 
 #[cfg(test)]
 mod group_reset_tests {
+    use super::fixtures::{query_tuple, query_value, schema_at};
     use super::*;
 
     #[test]
     fn permanent_forget_marker_migrates_to_awaiting_fresh_welcome() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run(&mut conn, &MIGRATIONS[..70]).unwrap();
+        let mut conn = schema_at(70);
         conn.execute(
             "INSERT INTO locally_forgotten_groups(group_id) VALUES (x'aa')",
             [],
@@ -4240,10 +4050,10 @@ mod group_reset_tests {
         .unwrap();
         let before = crate::base::codec::unix_now_seconds_i64();
         run(&mut conn, MIGRATIONS).unwrap();
-        let (cutoff, awaiting): (i64, bool) = conn.query_row(
+        let (cutoff, awaiting): (i64, bool) = query_tuple(
+            &conn,
             "SELECT forgotten_at, awaiting_welcome FROM locally_forgotten_groups WHERE group_id = x'aa'",
-            [], |row| Ok((row.get(0)?, row.get(1)?)),
-        ).unwrap();
+        );
         assert!(cutoff >= before && cutoff <= crate::base::codec::unix_now_seconds_i64());
         assert!(awaiting);
         assert!(
@@ -4255,19 +4065,17 @@ mod group_reset_tests {
         );
         // Upgrading/reopening again must not advance the user's reset boundary.
         run(&mut conn, MIGRATIONS).unwrap();
-        let unchanged: i64 = conn
-            .query_row(
-                "SELECT forgotten_at FROM locally_forgotten_groups WHERE group_id = x'aa'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let unchanged: i64 = query_value(
+            &conn,
+            "SELECT forgotten_at FROM locally_forgotten_groups WHERE group_id = x'aa'",
+        );
         assert_eq!(unchanged, cutoff);
     }
 }
 
 #[cfg(test)]
 mod content_reports_tests {
+    use super::fixtures::{query_tuple, query_value};
     use super::*;
     #[test]
     fn adds_reports_without_resetting_history_or_legacy_deletions() {
@@ -4285,38 +4093,32 @@ mod content_reports_tests {
                 VALUES('group',?1,'received','author','retained history',?2,'[]',1,1,?3)",rusqlite::params![id,kind,grant]).unwrap();
         }
         run(&mut conn, MIGRATIONS).unwrap();
-        let count: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM app_events WHERE plaintext='retained history'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let count: i64 = query_value(
+            &conn,
+            "SELECT count(*) FROM app_events WHERE plaintext='retained history'",
+        );
         assert_eq!(count, 5);
-        let legacy:(i64,i64)=conn.query_row("SELECT moderation_grant,authority_state FROM app_events WHERE message_id_hex='legacy-delete'",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        let legacy: (i64, i64) = query_tuple(
+            &conn,
+            "SELECT moderation_grant,authority_state FROM app_events WHERE message_id_hex='legacy-delete'",
+        );
         assert_eq!(legacy, (1, 0));
         for id in ["label", "removal"] {
             let verdict: (i64, i64, Option<Vec<u8>>) = conn.query_row(
                 "SELECT moderation_grant,authority_state,authority_context FROM app_events WHERE message_id_hex=?1",
-                [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                [id], |row| row.try_into(),
             ).unwrap();
             assert_eq!(verdict, (0, 1, None));
         }
-        let report_state: i64 = conn
-            .query_row(
-                "SELECT authority_state FROM app_events WHERE message_id_hex='report'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let report_state: i64 = query_value(
+            &conn,
+            "SELECT authority_state FROM app_events WHERE message_id_hex='report'",
+        );
         assert_eq!(report_state, 0);
-        let progress: (i64, i64) = conn
-            .query_row(
-                "SELECT after_order,through_order FROM content_report_backfill",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
+        let progress: (i64, i64) = query_tuple(
+            &conn,
+            "SELECT after_order,through_order FROM content_report_backfill",
+        );
         assert_eq!(progress, (0, 5));
         assert!(conn.prepare("SELECT * FROM content_moderation").is_err());
         assert!(
@@ -4329,9 +4131,7 @@ mod content_reports_tests {
         );
         run(&mut conn, MIGRATIONS).unwrap();
         assert_eq!(
-            conn.query_row("SELECT count(*) FROM app_events", [], |r| r
-                .get::<_, i64>(0))
-                .unwrap(),
+            query_value::<i64>(&conn, "SELECT count(*) FROM app_events"),
             5
         );
     }
@@ -4339,12 +4139,12 @@ mod content_reports_tests {
 
 #[cfg(test)]
 mod deletion_provenance_tests {
+    use super::fixtures::{query_tuple, schema_at};
     use super::*;
 
     #[test]
     fn deletion_provenance_migration_preserves_legacy_tombstones() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run(&mut conn, &MIGRATIONS[..81]).unwrap();
+        let mut conn = schema_at(81);
         conn.execute_batch(
             "INSERT INTO message_timeline (
                 group_id_hex, message_id_hex, direction, sender, plaintext, kind,
@@ -4357,14 +4157,11 @@ mod deletion_provenance_tests {
         )
         .unwrap();
         run(&mut conn, MIGRATIONS).unwrap();
-        let row: (bool, String, String, String) = conn
-            .query_row(
-                "SELECT deleted, plaintext, deleted_by_message_id_hex, deletion_source
+        let row: (bool, String, String, String) = query_tuple(
+            &conn,
+            "SELECT deleted, plaintext, deleted_by_message_id_hex, deletion_source
              FROM message_timeline",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .unwrap();
+        );
         assert_eq!(
             row,
             (
@@ -4380,12 +4177,12 @@ mod deletion_provenance_tests {
 
 #[cfg(test)]
 mod attachment_history_tests {
+    use super::fixtures::{query_value, schema_at};
     use super::*;
 
     #[test]
     fn attachment_history_upgrade_indexes_existing_delivered_slots_and_tracks_removal() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run(&mut conn, &MIGRATIONS[..80]).unwrap();
+        let mut conn = schema_at(80);
         conn.execute_batch(r#"
             INSERT INTO message_timeline(group_id_hex,message_id_hex,source_message_id_hex,
                 direction,sender,plaintext,kind,tags_json,timeline_at,received_at,reactions_json,media_json)
@@ -4393,9 +4190,7 @@ mod attachment_history_tests {
                 '{"imeta":[["imeta","url https://example.com/a"],null]}');
         "#).unwrap();
         run(&mut conn, MIGRATIONS).unwrap();
-        let count: i64 = conn
-            .query_row("SELECT count(*) FROM attachment_history", [], |r| r.get(0))
-            .unwrap();
+        let count: i64 = query_value(&conn, "SELECT count(*) FROM attachment_history");
         assert_eq!(
             count, 2,
             "legacy delivered slots, including a rejected slot, stay discoverable"
@@ -4406,9 +4201,7 @@ mod attachment_history_tests {
         )
         .unwrap();
         assert_eq!(
-            conn.query_row("SELECT count(*) FROM attachment_history", [], |r| r
-                .get::<_, i64>(0))
-                .unwrap(),
+            query_value::<i64>(&conn, "SELECT count(*) FROM attachment_history"),
             0
         );
     }
@@ -4416,7 +4209,15 @@ mod attachment_history_tests {
 
 #[cfg(test)]
 mod poll_response_edge_tests {
+    use super::fixtures::{query_column, query_tuple, query_value, schema_at};
     use super::*;
+    use crate::base::test_support::gid;
+    use cgka_traits::app_components::DEVICE_ROSTER_COMPONENT_ID;
+    use cgka_traits::group::{
+        AcceptedReInitWelcome, DisbandTombstone, Group, GroupReInitLineage, ProtocolProfile,
+        ReInitTombstone,
+    };
+    use cgka_traits::types::{EpochId, GroupId, MemberId};
 
     #[test]
     fn poll_response_upgrade_backfills_edges_and_removes_legacy_timeline_rows() {
@@ -4446,44 +4247,28 @@ mod poll_response_edge_tests {
 
         run(&mut conn, MIGRATIONS).unwrap();
 
-        let edge: (String, String, i64) = conn
-            .query_row(
-                "SELECT modifier_message_id_hex, target_message_id_hex, kind
+        let edge: (String, String, i64) = query_tuple(
+            &conn,
+            "SELECT modifier_message_id_hex, target_message_id_hex, kind
                  FROM message_modifier_edges",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .unwrap();
+        );
         assert_eq!(edge, ("response".into(), "poll".into(), 1018));
         assert_eq!(
-            conn.query_row(
-                "SELECT count(*) FROM message_timeline WHERE kind = 1018",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap(),
+            query_value::<i64>(
+                &conn,
+                "SELECT count(*) FROM message_timeline WHERE kind = 1018"
+            ),
             0
         );
         assert_eq!(
-            conn.query_row(
-                "SELECT count(*) FROM app_events WHERE kind = 1018",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap(),
+            query_value::<i64>(&conn, "SELECT count(*) FROM app_events WHERE kind = 1018"),
             1
         );
     }
 
-    #[test]
-    fn migration_0245_creates_ratchet_tree_reference_tables_at_version_245() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 245).unwrap();
-        for table in [
-            "held_ratchet_tree_welcomes",
-            "ratchet_tree_blobs",
-            "expired_ratchet_tree_invites",
-        ] {
+    fn assert_tables_at(version: i64, tables: &[&str]) {
+        let conn = schema_at(version);
+        for &table in tables {
             let count: i64 = conn
                 .query_row(
                     "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
@@ -4491,105 +4276,120 @@ mod poll_response_edge_tests {
                     |row| row.get(0),
                 )
                 .unwrap();
-            assert_eq!(count, 1, "missing table {table} after run_through(245)");
+            assert_eq!(
+                count, 1,
+                "missing table {table} after run_through({version})"
+            );
         }
     }
 
     #[test]
+    fn migration_0245_creates_ratchet_tree_reference_tables_at_version_245() {
+        assert_tables_at(
+            245,
+            &[
+                "held_ratchet_tree_welcomes",
+                "ratchet_tree_blobs",
+                "expired_ratchet_tree_invites",
+            ],
+        );
+    }
+
+    #[test]
     fn migration_0247_creates_ratchet_tree_custody_tables_at_version_247() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 247).unwrap();
-        for table in [
-            "cgka_outbound_ratchet_tree_blobs",
-            "cgka_ratchet_tree_invite_custody",
-        ] {
-            let count: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
-                    params![table],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(count, 1, "missing table {table} after run_through(247)");
+        assert_tables_at(
+            247,
+            &[
+                "cgka_outbound_ratchet_tree_blobs",
+                "cgka_ratchet_tree_invite_custody",
+            ],
+        );
+    }
+
+    fn reinit_group(id: GroupId, epoch: u64, device: bool) -> Group {
+        let mut group = Group {
+            id,
+            name: String::new(),
+            description: String::new(),
+            epoch: EpochId(epoch),
+            members: Vec::new(),
+            required_capabilities: Default::default(),
+            protocol_profile: ProtocolProfile::Current,
+            removed: false,
+            unrecoverable: false,
+            disbanded: None,
+            join_epoch: EpochId(1),
+            local_copy_install_epoch: EpochId(1),
+            self_removed_sibling_slots: Default::default(),
+            local_copy_welcome_created_at: None,
+            local_copy_welcome_created_at_is_lower_bound: false,
+            device_roster_departures: Vec::new(),
+            leaf_incarnations: Default::default(),
+            reinit_offers: Vec::new(),
+            reinitialized: None,
+            reinit_origin: None,
+        };
+        if device {
+            group
+                .required_capabilities
+                .app_components
+                .insert(DEVICE_ROSTER_COMPONENT_ID);
+        }
+        group
+    }
+
+    fn reinit_tombstone(new_group_id: GroupId, epoch: u64, suite: u16, at: u64) -> ReInitTombstone {
+        ReInitTombstone {
+            old_group_epoch: EpochId(epoch),
+            old_ciphersuite: 0x0001,
+            new_group_id,
+            new_version: 1,
+            new_ciphersuite: suite,
+            new_extensions_tls: Vec::new(),
+            primary_creator: MemberId::new(vec![0x11; 32]),
+            old_creator_leaf_index: 0,
+            primary_creator_signature_key: vec![0x22; 32],
+            local_was_committer_leaf: false,
+            old_leaf_keys: Vec::new(),
+            former_members: Vec::new(),
+            origin_commit_id: None,
+            commit_digest: [0u8; 32],
+            openmls_reinit_info: None,
+            resumption_psk_erased: false,
+            staged_creator_offers: None,
+            settled_at: at,
+            abandonment_deadline: at + 100,
+            dismissed: false,
+            announced: true,
+            accepted_reinit_welcomes: Vec::new(),
         }
     }
 
     #[test]
     fn migration_0248_creates_and_backfills_group_reinit_lineage_at_version_248() {
-        use crate::base::test_support::gid;
-        use crate::epoch_to_i64;
-        use cgka_traits::app_components::DEVICE_ROSTER_COMPONENT_ID;
-        use cgka_traits::capabilities::GroupCapabilities;
-        use cgka_traits::group::{
-            AcceptedReInitWelcome, Group, GroupReInitLineage, ProtocolProfile, ReInitTombstone,
-        };
-        use cgka_traits::types::{EpochId, MemberId};
-
-        let make_tomb =
-            |new_id: cgka_traits::types::GroupId,
-             old_suite: u16,
-             epoch: u64,
-             suite: u16,
-             at: u64,
-             local_creator: bool,
-             erased: bool,
-             accepted: Vec<AcceptedReInitWelcome>| ReInitTombstone {
+        let origin = |old_group_id, epoch, welcome_digest, verified| {
+            Some(GroupReInitLineage {
+                old_group_id,
                 old_group_epoch: EpochId(epoch),
-                old_ciphersuite: old_suite,
-                new_group_id: new_id,
-                new_version: 1,
-                new_ciphersuite: suite,
-                new_extensions_tls: Vec::new(),
-                primary_creator: MemberId::new(vec![0x11; 32]),
-                old_creator_leaf_index: 0,
-                primary_creator_signature_key: vec![0x22; 32],
-                local_was_committer_leaf: local_creator,
-                old_leaf_keys: Vec::new(),
-                former_members: Vec::new(),
-                origin_commit_id: None,
-                commit_digest: [0u8; 32],
-                openmls_reinit_info: None,
+                welcome_digest,
+                epoch1_external_ratchet_tree: None,
+                reinit_welcome_verified: verified,
+            })
+        };
+        let creator = |new_id, epoch, suite, at, erased| {
+            Some(ReInitTombstone {
+                local_was_committer_leaf: true,
                 resumption_psk_erased: erased,
-                staged_creator_offers: None,
-                settled_at: at,
-                abandonment_deadline: at + 100,
-                dismissed: false,
-                announced: true,
-                accepted_reinit_welcomes: accepted,
-            };
-        let make_group = |id: cgka_traits::types::GroupId,
-                          epoch: u64,
-                          is_device: bool,
-                          reinitialized: Option<ReInitTombstone>,
-                          reinit_origin: Option<GroupReInitLineage>| {
-            let mut required_capabilities = GroupCapabilities::default();
-            if is_device {
-                required_capabilities
-                    .app_components
-                    .insert(DEVICE_ROSTER_COMPONENT_ID);
-            }
-            Group {
-                id,
-                name: String::new(),
-                description: String::new(),
-                epoch: EpochId(epoch),
-                members: Vec::new(),
-                required_capabilities,
-                protocol_profile: ProtocolProfile::Current,
-                removed: false,
-                unrecoverable: false,
-                disbanded: None,
-                join_epoch: EpochId(1),
-                local_copy_install_epoch: EpochId(1),
-                self_removed_sibling_slots: Default::default(),
-                local_copy_welcome_created_at: None,
-                local_copy_welcome_created_at_is_lower_bound: false,
-                device_roster_departures: Vec::new(),
-                leaf_incarnations: Default::default(),
-                reinit_offers: Vec::new(),
-                reinitialized,
-                reinit_origin,
-            }
+                ..reinit_tombstone(new_id, epoch, suite, at)
+            })
+        };
+        let accepted = |new_id: &GroupId, epoch, suite, at, digest| ReInitTombstone {
+            resumption_psk_erased: true,
+            accepted_reinit_welcomes: vec![AcceptedReInitWelcome {
+                new_group_id: new_id.clone(),
+                welcome_digest: digest,
+            }],
+            ..reinit_tombstone(new_id.clone(), epoch, suite, at)
         };
         let insert_group_context = |conn: &Connection,
                                     gid_val: &cgka_traits::types::GroupId,
@@ -4642,8 +4442,7 @@ mod poll_response_edge_tests {
             .unwrap();
         };
 
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 247).unwrap();
+        let mut conn = schema_at(247);
 
         let g1 = gid(1);
         let g2 = gid(2);
@@ -4671,262 +4470,99 @@ mod poll_response_edge_tests {
 
         let seed_groups = [
             // Positive Case A: creator Phase 2 (`G1 -> G2`) + settled intermediate hop (`G2.old_ciphersuite = 0x0020`).
-            make_group(
-                g1.clone(),
-                4,
-                false,
-                Some(make_tomb(
-                    g2.clone(),
-                    0x0001,
-                    4,
-                    0x0020,
-                    100,
-                    true,
-                    true,
-                    Vec::new(),
-                )),
-                None,
-            ),
+            Group {
+                reinitialized: creator(g2.clone(), 4, 0x0020, 100, true),
+                ..reinit_group(g1.clone(), 4, false)
+            },
             // Positive Case B: accepted ReInit/Sibling Welcome (`G2 -> G3`) + MessagePack v2 GroupContext (0x0021).
-            make_group(
-                g2.clone(),
-                9,
-                false,
-                Some(make_tomb(
-                    g3.clone(),
-                    0x0020,
-                    9,
-                    0x0021,
-                    200,
-                    false,
-                    true,
-                    vec![AcceptedReInitWelcome {
-                        new_group_id: g3.clone(),
-                        welcome_digest: digest_23,
-                    }],
-                )),
-                Some(GroupReInitLineage {
-                    old_group_id: g1.clone(),
-                    old_group_epoch: EpochId(4),
-                    welcome_digest: None,
-                    epoch1_external_ratchet_tree: None,
-                    reinit_welcome_verified: false,
+            Group {
+                reinitialized: Some(ReInitTombstone {
+                    old_ciphersuite: 0x0020,
+                    ..accepted(&g3, 9, 0x0021, 200, digest_23)
                 }),
-            ),
-            make_group(
-                g3.clone(),
-                1,
-                false,
-                None,
-                Some(GroupReInitLineage {
-                    old_group_id: g2.clone(),
-                    old_group_epoch: EpochId(9),
-                    welcome_digest: Some(digest_23),
-                    epoch1_external_ratchet_tree: None,
-                    reinit_welcome_verified: true,
-                }),
-            ),
+                reinit_origin: origin(g1.clone(), 4, None, false),
+                ..reinit_group(g2.clone(), 9, false)
+            },
+            Group {
+                reinit_origin: origin(g2.clone(), 9, Some(digest_23), true),
+                ..reinit_group(g3.clone(), 1, false)
+            },
             // Positive Case C: accepted Welcome + legacy JSON GroupContext (`0x0003`).
-            make_group(
-                g10_json.clone(),
-                2,
-                false,
-                Some(make_tomb(
-                    g11_json.clone(),
-                    0x0001,
-                    2,
-                    0x0003,
-                    250,
-                    false,
-                    true,
-                    vec![AcceptedReInitWelcome {
-                        new_group_id: g11_json.clone(),
-                        welcome_digest: digest_10_11,
-                    }],
-                )),
-                None,
-            ),
-            make_group(
-                g11_json.clone(),
-                1,
-                false,
-                None,
-                Some(GroupReInitLineage {
-                    old_group_id: g10_json.clone(),
-                    old_group_epoch: EpochId(2),
-                    welcome_digest: Some(digest_10_11),
-                    epoch1_external_ratchet_tree: None,
-                    reinit_welcome_verified: true,
-                }),
-            ),
+            Group {
+                reinitialized: Some(accepted(&g11_json, 2, 0x0003, 250, digest_10_11)),
+                ..reinit_group(g10_json.clone(), 2, false)
+            },
+            Group {
+                reinit_origin: origin(g10_json.clone(), 2, Some(digest_10_11), true),
+                ..reinit_group(g11_json.clone(), 1, false)
+            },
             // Negative Case 1 (codex #2 attack): ordinary Epoch >= 2 Delivery after abandonment
             // (matching origin & suite, created_locally = 0, accepted_reinit_welcomes = []) -> MUST NOT backfill.
-            make_group(
-                g_abandoned.clone(),
-                3,
-                false,
-                Some(make_tomb(
-                    g_delivery.clone(),
-                    0x0001,
-                    3,
-                    0x0020,
-                    260,
-                    false,
-                    true,
-                    Vec::new(),
-                )),
-                None,
-            ),
-            make_group(
-                g_delivery.clone(),
-                2,
-                false,
-                None,
-                Some(GroupReInitLineage {
-                    old_group_id: g_abandoned,
-                    old_group_epoch: EpochId(3),
-                    welcome_digest: Some(digest_abandoned),
-                    epoch1_external_ratchet_tree: None,
-                    reinit_welcome_verified: false,
+            Group {
+                reinitialized: Some(ReInitTombstone {
+                    resumption_psk_erased: true,
+                    ..reinit_tombstone(g_delivery.clone(), 3, 0x0020, 260)
                 }),
-            ),
+                ..reinit_group(g_abandoned.clone(), 3, false)
+            },
+            Group {
+                reinit_origin: origin(g_abandoned, 3, Some(digest_abandoned), false),
+                ..reinit_group(g_delivery.clone(), 2, false)
+            },
             // Negative Case 2 (codex #2 suite mismatch): verified Welcome, but GroupContext has 0x0001 instead of 0x0020.
-            make_group(
-                g_bad_suite_old.clone(),
-                5,
-                false,
-                Some(make_tomb(
-                    g_bad_suite_new.clone(),
-                    0x0001,
-                    5,
-                    0x0020,
-                    270,
-                    false,
-                    true,
-                    vec![AcceptedReInitWelcome {
-                        new_group_id: g_bad_suite_new.clone(),
-                        welcome_digest: digest_bad_suite,
-                    }],
-                )),
-                None,
-            ),
-            make_group(
-                g_bad_suite_new.clone(),
-                1,
-                false,
-                None,
-                Some(GroupReInitLineage {
-                    old_group_id: g_bad_suite_old,
-                    old_group_epoch: EpochId(5),
-                    welcome_digest: Some(digest_bad_suite),
-                    epoch1_external_ratchet_tree: None,
-                    reinit_welcome_verified: true,
-                }),
-            ),
+            Group {
+                reinitialized: Some(accepted(&g_bad_suite_new, 5, 0x0020, 270, digest_bad_suite)),
+                ..reinit_group(g_bad_suite_old.clone(), 5, false)
+            },
+            Group {
+                reinit_origin: origin(g_bad_suite_old, 5, Some(digest_bad_suite), true),
+                ..reinit_group(g_bad_suite_new.clone(), 1, false)
+            },
             // Negative Case 3: verified Welcome, but missing GroupContext and not settled intermediate -> MUST NOT backfill.
-            make_group(
-                g_missing_ctx_old.clone(),
-                6,
-                false,
-                Some(make_tomb(
-                    g_missing_ctx_new.clone(),
-                    0x0001,
+            Group {
+                reinitialized: Some(accepted(
+                    &g_missing_ctx_new,
                     6,
                     0x0020,
                     280,
-                    false,
-                    true,
-                    vec![AcceptedReInitWelcome {
-                        new_group_id: g_missing_ctx_new.clone(),
-                        welcome_digest: digest_missing_ctx,
-                    }],
+                    digest_missing_ctx,
                 )),
-                None,
-            ),
-            make_group(
-                g_missing_ctx_new,
-                1,
-                false,
-                None,
-                Some(GroupReInitLineage {
-                    old_group_id: g_missing_ctx_old,
-                    old_group_epoch: EpochId(6),
-                    welcome_digest: Some(digest_missing_ctx),
-                    epoch1_external_ratchet_tree: None,
-                    reinit_welcome_verified: true,
-                }),
-            ),
+                ..reinit_group(g_missing_ctx_old.clone(), 6, false)
+            },
+            Group {
+                reinit_origin: origin(g_missing_ctx_old, 6, Some(digest_missing_ctx), true),
+                ..reinit_group(g_missing_ctx_new, 1, false)
+            },
             // Unjoined predecessor: has tombstone, no G_new row in cgka_groups -> must not backfill.
-            make_group(
-                g4_unjoined,
-                3,
-                false,
-                Some(make_tomb(
-                    g4_missing,
-                    0x0001,
-                    3,
-                    0x0021,
-                    300,
-                    true,
-                    false,
-                    Vec::new(),
-                )),
-                None,
-            ),
+            Group {
+                reinitialized: creator(g4_missing, 3, 0x0021, 300, false),
+                ..reinit_group(g4_unjoined, 3, false)
+            },
             // Mismatched pair: G6 lacks reinit_origin pointing to G5 -> must not backfill.
-            make_group(
-                g5_no_origin,
-                2,
-                false,
-                Some(make_tomb(
-                    g6_no_origin.clone(),
-                    0x0001,
-                    2,
-                    0x0021,
-                    400,
-                    true,
-                    true,
-                    Vec::new(),
-                )),
-                None,
-            ),
-            make_group(g6_no_origin, 1, false, None, None),
+            Group {
+                reinitialized: creator(g6_no_origin.clone(), 2, 0x0021, 400, true),
+                ..reinit_group(g5_no_origin, 2, false)
+            },
+            reinit_group(g6_no_origin, 1, false),
             // Device group pair (0x800e) -> excluded from lineage table.
-            make_group(
-                d1.clone(),
-                5,
-                true,
-                Some(make_tomb(
-                    d2.clone(),
-                    0x0001,
-                    5,
-                    0x0021,
-                    500,
-                    true,
-                    true,
-                    Vec::new(),
-                )),
-                None,
-            ),
-            make_group(
-                d2,
-                1,
-                true,
-                None,
-                Some(GroupReInitLineage {
-                    old_group_id: d1,
-                    old_group_epoch: EpochId(5),
-                    welcome_digest: None,
-                    epoch1_external_ratchet_tree: None,
-                    reinit_welcome_verified: false,
-                }),
-            ),
+            Group {
+                reinitialized: creator(d2.clone(), 5, 0x0021, 500, true),
+                ..reinit_group(d1.clone(), 5, true)
+            },
+            Group {
+                reinit_origin: origin(d1, 5, None, false),
+                ..reinit_group(d2, 1, true)
+            },
         ];
         for g in &seed_groups {
             let encoded = serde_json::to_vec(g).unwrap();
             conn.execute(
                 "INSERT INTO cgka_groups(id, epoch, record) VALUES (?1, ?2, ?3)",
-                params![g.id.as_slice(), epoch_to_i64(g.epoch).unwrap(), encoded],
+                params![
+                    g.id.as_slice(),
+                    crate::epoch_to_i64(g.epoch).unwrap(),
+                    encoded
+                ],
             )
             .unwrap();
         }
@@ -4970,13 +4606,10 @@ mod poll_response_edge_tests {
         .unwrap();
 
         run_through(&mut conn, 248).unwrap();
-        let count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'cgka_group_reinit_lineage'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let count: i64 = query_value(
+            &conn,
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'cgka_group_reinit_lineage'",
+        );
         assert_eq!(
             count, 1,
             "missing cgka_group_reinit_lineage after run_through(248)"
@@ -5042,16 +4675,12 @@ mod poll_response_edge_tests {
     /// the account-wide retention reads seek (mdk#3986).
     #[test]
     fn migration_0249_creates_the_expiry_leading_retention_index_at_version_249() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 249).unwrap();
-        let index_sql: String = conn
-            .query_row(
-                "SELECT sql FROM sqlite_master
+        let conn = schema_at(249);
+        let index_sql: String = query_value(
+            &conn,
+            "SELECT sql FROM sqlite_master
                  WHERE type = 'index' AND name = 'idx_app_events_retention_expiry'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        );
         assert!(
             index_sql.contains("app_events(retention_expires_at, group_id_hex)")
                 && index_sql.contains("WHERE retention_expires_at IS NOT NULL"),
@@ -5061,80 +4690,16 @@ mod poll_response_edge_tests {
 
     #[test]
     fn migration_0250_adds_reinitialized_and_backfills_and_retires_push_at_version_250() {
-        use crate::base::test_support::gid;
-        use cgka_traits::app_components::DEVICE_ROSTER_COMPONENT_ID;
-        use cgka_traits::capabilities::GroupCapabilities;
-        use cgka_traits::group::{DisbandTombstone, Group, ProtocolProfile, ReInitTombstone};
-        use cgka_traits::types::{EpochId, MemberId};
+        fn insert_group(conn: &Connection, group: &Group) {
+            conn.execute(
+                "INSERT INTO cgka_groups (id, epoch, record) VALUES (?1, 3, ?2)",
+                params![group.id.as_slice(), serde_json::to_vec(group).unwrap()],
+            )
+            .unwrap();
+        }
 
-        let make_tomb = |new_id: cgka_traits::types::GroupId| ReInitTombstone {
-            old_group_epoch: EpochId(3),
-            old_ciphersuite: 0x0001,
-            new_group_id: new_id,
-            new_version: 1,
-            new_ciphersuite: 0x0020,
-            new_extensions_tls: Vec::new(),
-            primary_creator: MemberId::new(vec![0x11; 32]),
-            old_creator_leaf_index: 0,
-            primary_creator_signature_key: vec![0x22; 32],
-            local_was_committer_leaf: false,
-            old_leaf_keys: Vec::new(),
-            former_members: Vec::new(),
-            origin_commit_id: None,
-            commit_digest: [0u8; 32],
-            openmls_reinit_info: None,
-            resumption_psk_erased: false,
-            staged_creator_offers: None,
-            settled_at: 100,
-            abandonment_deadline: 200,
-            dismissed: false,
-            announced: true,
-            accepted_reinit_welcomes: Vec::new(),
-        };
-        let make_group = |id: cgka_traits::types::GroupId,
-                          is_device: bool,
-                          disbanded: bool,
-                          reinitialized: Option<ReInitTombstone>| {
-            let mut required_capabilities = GroupCapabilities::default();
-            if is_device {
-                required_capabilities
-                    .app_components
-                    .insert(DEVICE_ROSTER_COMPONENT_ID);
-            }
-            Group {
-                id,
-                name: String::new(),
-                description: String::new(),
-                epoch: EpochId(3),
-                members: Vec::new(),
-                required_capabilities,
-                protocol_profile: ProtocolProfile::Current,
-                removed: false,
-                unrecoverable: false,
-                disbanded: disbanded.then_some(DisbandTombstone {
-                    epoch: EpochId(3),
-                    actor: MemberId::new(vec![0x11; 32]),
-                    origin_commit_id: None,
-                    commit_digest: [0u8; 32],
-                    local_was_committer_leaf: false,
-                    former_members: Vec::new(),
-                    announced: true,
-                }),
-                join_epoch: EpochId(1),
-                local_copy_install_epoch: EpochId(1),
-                self_removed_sibling_slots: Default::default(),
-                local_copy_welcome_created_at: None,
-                local_copy_welcome_created_at_is_lower_bound: false,
-                device_roster_departures: Vec::new(),
-                leaf_incarnations: Default::default(),
-                reinit_offers: Vec::new(),
-                reinitialized,
-                reinit_origin: None,
-            }
-        };
-
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 249).unwrap();
+        let make_tomb = |new_id| Some(reinit_tombstone(new_id, 3, 0x0020, 100));
+        let mut conn = schema_at(249);
 
         let g1_wiped_pred = gid(1);
         let g1_succ = gid(2);
@@ -5162,61 +4727,42 @@ mod poll_response_edge_tests {
         .unwrap();
 
         // Seed cgka_groups rows for G2..G6 (G1 was wiped from cgka_groups).
-        conn.execute(
-            "INSERT INTO cgka_groups (id, epoch, record) VALUES (?1, 3, ?2)",
-            params![
-                g2_unjoined_pred.as_slice(),
-                serde_json::to_vec(&make_group(
-                    g2_unjoined_pred.clone(),
-                    false,
-                    false,
-                    Some(make_tomb(g2_succ)),
-                ))
-                .unwrap(),
-            ],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO cgka_groups (id, epoch, record) VALUES (?1, 3, ?2)",
-            params![
-                g3_active.as_slice(),
-                serde_json::to_vec(&make_group(g3_active.clone(), false, false, None)).unwrap(),
-            ],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO cgka_groups (id, epoch, record) VALUES (?1, 3, ?2)",
-            params![
-                g4_disbanded.as_slice(),
-                serde_json::to_vec(&make_group(
-                    g4_disbanded.clone(),
-                    false,
-                    true,
-                    Some(make_tomb(gid(99))),
-                ))
-                .unwrap(),
-            ],
-        )
-        .unwrap();
+        insert_group(
+            &conn,
+            &Group {
+                reinitialized: make_tomb(g2_succ),
+                ..reinit_group(g2_unjoined_pred, 3, false)
+            },
+        );
+        insert_group(&conn, &reinit_group(g3_active, 3, false));
+        insert_group(
+            &conn,
+            &Group {
+                disbanded: Some(DisbandTombstone {
+                    epoch: EpochId(3),
+                    actor: MemberId::new(vec![0x11; 32]),
+                    origin_commit_id: None,
+                    commit_digest: [0u8; 32],
+                    local_was_committer_leaf: false,
+                    former_members: Vec::new(),
+                    announced: true,
+                }),
+                reinitialized: make_tomb(gid(99)),
+                ..reinit_group(g4_disbanded.clone(), 3, false)
+            },
+        );
         conn.execute(
             "INSERT INTO cgka_disband_tombstones (group_id, record) VALUES (?1, x'01')",
             params![g4_disbanded.as_slice()],
         )
         .unwrap();
-        conn.execute(
-            "INSERT INTO cgka_groups (id, epoch, record) VALUES (?1, 3, ?2)",
-            params![
-                g5_device.as_slice(),
-                serde_json::to_vec(&make_group(
-                    g5_device.clone(),
-                    true,
-                    false,
-                    Some(make_tomb(gid(100))),
-                ))
-                .unwrap(),
-            ],
-        )
-        .unwrap();
+        insert_group(
+            &conn,
+            &Group {
+                reinitialized: make_tomb(gid(100)),
+                ..reinit_group(g5_device, 3, true)
+            },
+        );
         conn.execute(
             "INSERT INTO cgka_groups (id, epoch, record) VALUES (?1, 3, ?2)",
             params![g6_malformed.as_slice(), b"{not-json".as_slice()],
@@ -5287,15 +4833,10 @@ mod poll_response_edge_tests {
             "group_push_gossip_state",
             "group_push_tokens",
         ] {
-            let remaining: Vec<String> = conn
-                .prepare(&format!(
-                    "SELECT group_id_hex FROM {table} ORDER BY group_id_hex"
-                ))
-                .unwrap()
-                .query_map([], |row| row.get(0))
-                .unwrap()
-                .collect::<Result<Vec<_>, _>>()
-                .unwrap();
+            let remaining: Vec<String> = query_column(
+                &conn,
+                &format!("SELECT group_id_hex FROM {table} ORDER BY group_id_hex"),
+            );
             assert_eq!(remaining, vec![g3_hex.clone()], "table {table}");
         }
     }
@@ -5303,8 +4844,7 @@ mod poll_response_edge_tests {
     #[test]
     fn migration_0251_creates_app_reinit_continuity_and_updates_chat_list_triggers_at_version_251()
     {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 250).unwrap();
+        let mut conn = schema_at(250);
 
         let g_reinit_hex = hex::encode([0xab; 16]);
         let g_active_hex = hex::encode([0xcd; 16]);
@@ -5328,7 +4868,7 @@ mod poll_response_edge_tests {
             conn.query_row(
                 "SELECT list_scope, list_unread FROM chat_list_rows WHERE group_id_hex = ?1",
                 params![group_hex],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| row.try_into(),
             )
             .unwrap()
         };
@@ -5416,8 +4956,7 @@ mod poll_response_edge_tests {
 
     #[test]
     fn migration_0253_drops_avatar_work_queued_for_held_chats() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 252).unwrap();
+        let mut conn = schema_at(252);
         // A pending invitation, a chat this account left, and an accepted chat,
         // each with its chat avatar queued as before this migration.
         for (index, (group, pending, membership)) in
@@ -5491,24 +5030,16 @@ mod poll_response_edge_tests {
             .unwrap();
         }
         run_through(&mut conn, 253).unwrap();
-        let queued: Vec<Vec<u8>> = conn
-            .prepare("SELECT token FROM avatar_acquisition ORDER BY token")
-            .unwrap()
-            .query_map([], |row| row.get(0))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
+        let queued: Vec<Vec<u8>> =
+            query_column(&conn, "SELECT token FROM avatar_acquisition ORDER BY token");
         assert_eq!(queued, vec![vec![2_u8; 16], vec![5_u8; 16]]);
-        let assets: i64 = conn
-            .query_row("SELECT count(*) FROM avatar_assets", [], |row| row.get(0))
-            .unwrap();
+        let assets: i64 = query_value(&conn, "SELECT count(*) FROM avatar_assets");
         assert_eq!(assets, 6, "held chats keep their bound sources");
     }
 
     #[test]
     fn migration_0252_creates_push_v2_tables_and_enforces_checks_at_version_252() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 251).unwrap();
+        let mut conn = schema_at(251);
         run_through(&mut conn, 252).unwrap();
 
         let hex_32 = "aa".repeat(32);

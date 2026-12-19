@@ -118,27 +118,23 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_tuples, query_value, schema_at};
     use crate::base::migrations::{MIGRATIONS, run, run_through};
     use rusqlite::Connection;
 
     fn trigger_sql(conn: &Connection) -> Vec<(String, String)> {
-        conn.prepare(
+        query_tuples(
+            conn,
             "SELECT name, sql FROM sqlite_master
              WHERE type = 'trigger' AND name LIKE 'chat_list_keys_%' ORDER BY name",
         )
-        .unwrap()
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap()
     }
 
     /// Each recreated trigger differs from 0072's only in the membership
     /// list, and the pin-position triggers are untouched.
     #[test]
     fn the_triggers_change_only_in_the_departed_membership_list() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 146).unwrap();
+        let mut conn = schema_at(146);
         let before = trigger_sql(&conn);
         run_through(&mut conn, 147).unwrap();
         let after = trigger_sql(&conn);
@@ -172,12 +168,8 @@ mod tests {
             INSERT INTO chat_list_rows(group_id_hex, updated_at) VALUES ('01',0);",
         )
         .unwrap();
-        let scope = |conn: &Connection| {
-            conn.query_row("SELECT list_scope FROM chat_list_rows", [], |row| {
-                row.get::<_, i64>(0)
-            })
-            .unwrap()
-        };
+        let scope =
+            |conn: &Connection| query_value::<i64>(conn, "SELECT list_scope FROM chat_list_rows");
         assert_eq!(scope(&conn), 0);
         conn.execute_batch("UPDATE account_groups SET self_membership = 'device_removed'")
             .unwrap();

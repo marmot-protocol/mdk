@@ -22,6 +22,7 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_value, schema_at_fk};
     use crate::base::migrations::run_through;
     use crate::deserialize;
     use cgka_traits::maintenance::{
@@ -31,15 +32,13 @@ mod tests {
     use cgka_traits::transport::{TransportEnvelope, TransportMessage, TransportSource};
     use cgka_traits::types::{MemberId, MessageId};
     use cgka_traits::{Timestamp, TransportEndpoint, TransportPublishTarget};
-    use rusqlite::{Connection, params};
+    use rusqlite::params;
 
     /// A fanout saved before this migration gets the schedule a write now
     /// stores: its record's own retry facts, read back without the event.
     #[test]
     fn existing_fanouts_get_their_schedules() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        run_through(&mut conn, 236).unwrap();
+        let mut conn = schema_at_fk(236);
         let recipient = MemberId::new(vec![7; 32]);
         let fanout = DurableTransportFanout {
             id: MessageId::new(vec![1; 32]),
@@ -80,11 +79,7 @@ mod tests {
         )
         .unwrap();
         run_through(&mut conn, 237).unwrap();
-        let schedule: Vec<u8> = conn
-            .query_row("SELECT schedule FROM cgka_transport_fanout", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
+        let schedule: Vec<u8> = query_value(&conn, "SELECT schedule FROM cgka_transport_fanout");
         assert_eq!(
             deserialize::<TransportFanoutSchedule>(&schedule).unwrap(),
             TransportFanoutSchedule {

@@ -50,8 +50,8 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_tuple, schema_at};
     use crate::base::migrations::run_through;
-    use rusqlite::Connection;
 
     type ParkedRow = (
         String,
@@ -70,8 +70,7 @@ mod tests {
     /// never both or neither.
     #[test]
     fn parked_and_owed_rows_survive_the_rebuild() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 165).unwrap();
+        let mut conn = schema_at(165);
         conn.execute_batch(
             "INSERT INTO history_deliveries_parked
                 (app_event_id, group_id_hex, sender_slot_hex, sealed, bundle, received_at)
@@ -90,19 +89,7 @@ mod tests {
                  FROM history_deliveries_parked ORDER BY rowid",
             )
             .unwrap()
-            .query_map([], |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                    row.get(7)?,
-                    row.get(8)?,
-                ))
-            })
+            .query_map([], |row| row.try_into())
             .unwrap()
             .collect::<Result<Vec<ParkedRow>, _>>()
             .unwrap();
@@ -126,22 +113,11 @@ mod tests {
                 inline("a", "02", "bb", 3, 4, 10)
             ]
         );
-        let owed: (i64, Option<i64>, i64, Option<i64>, i64) = conn
-            .query_row(
-                "SELECT owed_at, sent_at, revision, blossom_due_at, blossom_attempts
+        let owed: (i64, Option<i64>, i64, Option<i64>, i64) = query_tuple(
+            &conn,
+            "SELECT owed_at, sent_at, revision, blossom_due_at, blossom_attempts
                  FROM history_deliveries_owed",
-                [],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                    ))
-                },
-            )
-            .unwrap();
+        );
         assert_eq!(owed, (5, Some(6), 2, None, 0));
 
         let park = |bundle: &str, blossom: &str, fetch_due_at: &str| {

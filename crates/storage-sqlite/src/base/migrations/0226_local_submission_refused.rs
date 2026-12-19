@@ -46,6 +46,7 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_tuple, query_value, schema_at};
     use crate::base::migrations::run_through;
 
     const ROW: &str = "INSERT INTO local_message_submissions
@@ -57,8 +58,7 @@ mod tests {
     /// only from this version.
     #[test]
     fn rebuild_keeps_sends_and_admits_the_refused_state() {
-        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 225).unwrap();
+        let mut conn = schema_at(225);
         conn.execute(
             "INSERT INTO account_groups(group_id_hex, endpoint, updated_at) VALUES ('aa', '', 0)",
             [],
@@ -79,31 +79,22 @@ mod tests {
         );
 
         run_through(&mut conn, 226).unwrap();
-        let kept: (i64, String, i64, String) = conn
-            .query_row(
-                "SELECT sequence, message_id_hex, state, outcome_json FROM local_message_submissions WHERE client_token = 'sent'",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .unwrap();
+        let kept: (i64, String, i64, String) = query_tuple(
+            &conn,
+            "SELECT sequence, message_id_hex, state, outcome_json FROM local_message_submissions WHERE client_token = 'sent'",
+        );
         assert_eq!(kept, (1, "m1".into(), 1, "outcome".into()));
-        let queued: (i64, Vec<u8>, String) = conn
-            .query_row(
-                "SELECT sequence, payload, request_json FROM local_message_submissions WHERE state = 0 ORDER BY sequence LIMIT 1",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .unwrap();
+        let queued: (i64, Vec<u8>, String) = query_tuple(
+            &conn,
+            "SELECT sequence, payload, request_json FROM local_message_submissions WHERE state = 0 ORDER BY sequence LIMIT 1",
+        );
         assert_eq!(queued, (2, vec![1, 2], "{\"version\":1}".into()));
         conn.execute(ROW, rusqlite::params!["refused", "m2", 4, None::<String>])
             .unwrap();
-        let sequence: i64 = conn
-            .query_row(
-                "SELECT sequence FROM local_message_submissions WHERE client_token = 'refused'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let sequence: i64 = query_value(
+            &conn,
+            "SELECT sequence FROM local_message_submissions WHERE client_token = 'refused'",
+        );
         assert!(sequence > 2, "the sequence keeps counting");
     }
 }

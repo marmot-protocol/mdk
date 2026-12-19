@@ -22,6 +22,7 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::query_tuple;
     use crate::base::migrations::{MIGRATIONS, run};
     use rusqlite::Connection;
 
@@ -39,13 +40,10 @@ mod tests {
         )
         .unwrap();
         run(&mut conn, &MIGRATIONS[..end + 1]).unwrap();
-        let (position, revision): (Option<i64>, i64) = conn
-            .query_row(
-                "SELECT recheck_position_seconds, recheck_revision FROM account_recovery_units",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
+        let (position, revision): (Option<i64>, i64) = query_tuple(
+            &conn,
+            "SELECT recheck_position_seconds, recheck_revision FROM account_recovery_units",
+        );
         assert_eq!((position, revision), (Some(40), 0));
         assert!(
             conn.execute(

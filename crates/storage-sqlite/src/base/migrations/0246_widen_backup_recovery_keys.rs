@@ -206,8 +206,9 @@ ALTER TABLE app_event_imports_next RENAME TO app_event_imports;
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_value, schema_at_fk};
     use crate::base::migrations::run_through;
-    use rusqlite::{Connection, params};
+    use rusqlite::params;
 
     fn assert_check_rejected(res: rusqlite::Result<usize>, context: &str) {
         let err = res.expect_err(context);
@@ -223,9 +224,7 @@ mod tests {
     /// and dependent attachment-history views/triggers continue working.
     #[test]
     fn widens_all_six_recovery_key_tables_preserving_rows_fks_views_and_triggers() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        run_through(&mut conn, 245).unwrap();
+        let mut conn = schema_at_fk(245);
 
         let v1_key = vec![0x11_u8; 32];
         let v1_backup_id = vec![0x22_u8; 16];
@@ -305,12 +304,10 @@ mod tests {
 
         // Seeded legacy rows survive byte-for-byte.
         assert_eq!(
-            conn.query_row(
-                "SELECT public_key FROM backup_recovery_key WHERE id = 1",
-                [],
-                |r| r.get::<_, Vec<u8>>(0),
-            )
-            .unwrap(),
+            query_value::<Vec<u8>>(
+                &conn,
+                "SELECT public_key FROM backup_recovery_key WHERE id = 1"
+            ),
             v1_key
         );
         assert_eq!(
@@ -332,12 +329,7 @@ mod tests {
             v1_key
         );
         assert_eq!(
-            conn.query_row(
-                "SELECT writer_key FROM backup_schedule WHERE id = 1",
-                [],
-                |r| r.get::<_, Vec<u8>>(0),
-            )
-            .unwrap(),
+            query_value::<Vec<u8>>(&conn, "SELECT writer_key FROM backup_schedule WHERE id = 1"),
             v1_key
         );
         assert_eq!(
@@ -350,12 +342,10 @@ mod tests {
             chat_id
         );
         assert_eq!(
-            conn.query_row(
-                "SELECT backup_recovery_key FROM app_event_imports WHERE message_id_hex = 'v1_backup_msg'",
-                [],
-                |r| r.get::<_, Vec<u8>>(0),
-            )
-            .unwrap(),
+            query_value::<Vec<u8>>(
+                &conn,
+                "SELECT backup_recovery_key FROM app_event_imports WHERE message_id_hex = 'v1_backup_msg'"
+            ),
             v1_key
         );
 
@@ -505,36 +495,26 @@ mod tests {
             [],
         )
         .unwrap();
-        let remaining_import: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM app_event_imports
+        let remaining_import: i64 = query_value(
+            &conn,
+            "SELECT count(*) FROM app_event_imports
                  WHERE group_id_hex = 'chat' AND message_id_hex = 'cascade_msg'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        );
         assert_eq!(remaining_import, 0);
 
         // Recreation kept the attachment-history views and triggers functional.
-        let view_rows: i64 = conn
-            .query_row("SELECT count(*) FROM attachment_history_source", [], |r| {
-                r.get(0)
-            })
-            .unwrap();
+        let view_rows: i64 = query_value(&conn, "SELECT count(*) FROM attachment_history_source");
         assert_eq!(view_rows, 0);
-        let trigger_count: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM sqlite_master
+        let trigger_count: i64 = query_value(
+            &conn,
+            "SELECT count(*) FROM sqlite_master
                  WHERE type = 'trigger' AND name IN (
                      'attachment_source_insert',
                      'attachment_source_update',
                      'attachment_acquisition_source_INSERT',
                      'attachment_acquisition_source_UPDATE'
                  )",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        );
         assert_eq!(trigger_count, 4);
     }
 }

@@ -64,13 +64,12 @@ END;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::base::migrations::fixtures::{query_value, schema_at};
     use crate::base::migrations::{MIGRATIONS, run};
-    use rusqlite::Connection;
 
     #[test]
     fn attachment_worker_upgrade_backfills_only_accepted_retained_sources_atomically() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run(&mut conn, &MIGRATIONS[..83]).unwrap();
+        let mut conn = schema_at(83);
         for (group, pending) in [("aa", 0), ("bb", 1)] {
             conn.execute(
                 "INSERT INTO account_groups(group_id_hex,endpoint,updated_at,pending_confirmation)
@@ -100,18 +99,11 @@ mod tests {
         run(&mut conn, MIGRATIONS).unwrap();
         run(&mut conn, MIGRATIONS).unwrap();
         assert_eq!(
-            conn.query_row(
-                "SELECT group_id_hex FROM attachment_worker_demand",
-                [],
-                |r| r.get::<_, String>(0)
-            )
-            .unwrap(),
+            query_value::<String>(&conn, "SELECT group_id_hex FROM attachment_worker_demand"),
             "aa"
         );
         assert_eq!(
-            conn.query_row("SELECT count(*) FROM attachment_acquisition", [], |r| r
-                .get::<_, i64>(0))
-                .unwrap(),
+            query_value::<i64>(&conn, "SELECT count(*) FROM attachment_acquisition"),
             0
         );
     }

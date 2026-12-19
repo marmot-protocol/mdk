@@ -46,15 +46,14 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_tuple, schema_at};
     use crate::base::migrations::{MIGRATIONS, run};
-    use rusqlite::Connection;
 
     /// Existing gossip state keeps its times, has no join window open and
     /// owes no announce.
     #[test]
     fn existing_gossip_state_has_no_join_window() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run(&mut conn, &MIGRATIONS[..121]).unwrap();
+        let mut conn = schema_at(121);
         conn.execute_batch(
             "INSERT INTO account_groups(group_id_hex, endpoint, self_membership, updated_at)
              VALUES ('aa', '', 'member', 0);
@@ -64,24 +63,12 @@ mod tests {
         )
         .unwrap();
         run(&mut conn, MIGRATIONS).unwrap();
-        let row: (i64, i64, i64, Option<i64>, i64, Option<i64>) = conn
-            .query_row(
-                "SELECT joined_at_ms, last_announced_at_ms, snapshot_owed_after_epoch,
+        let row: (i64, i64, i64, Option<i64>, i64, Option<i64>) = query_tuple(
+            &conn,
+            "SELECT joined_at_ms, last_announced_at_ms, snapshot_owed_after_epoch,
                         joining_since_ms, join_window_counted_ms, announce_owed_at_ms
                  FROM group_push_gossip_state",
-                [],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                    ))
-                },
-            )
-            .unwrap();
+        );
         assert_eq!(row, (1, 2, 3, None, 0, None));
     }
 }

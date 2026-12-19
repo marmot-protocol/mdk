@@ -75,13 +75,12 @@ DELETE FROM message_timeline WHERE kind = 1202;
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_tuples, query_value, schema_at};
     use crate::base::migrations::run_through;
-    use rusqlite::Connection;
 
     #[test]
     fn items_take_their_seq_and_requests_leave_the_timeline() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 218).unwrap();
+        let mut conn = schema_at(218);
         let item_tags = r#"[["v","1"],["state","running"],["title","Running"],["harness","codex"],["item_id","i"],["seq","42"],["fields","{\"type\":\"tool\",\"body\":{}}"]]"#;
         conn.execute_batch(&format!(
             r#"
@@ -101,18 +100,11 @@ mod tests {
 
         run_through(&mut conn, 219).unwrap();
 
-        let rows = conn
-            .prepare(
-                "SELECT message_id_hex, timeline_order_seq FROM visible_message_timeline
+        let rows = query_tuples::<(String, i64)>(
+            &conn,
+            "SELECT message_id_hex, timeline_order_seq FROM visible_message_timeline
                  ORDER BY message_id_hex",
-            )
-            .unwrap()
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-            })
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
+        );
         assert_eq!(
             rows,
             [
@@ -121,22 +113,16 @@ mod tests {
                 ("old".to_owned(), 0)
             ]
         );
-        let request_source: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM app_events WHERE message_id_hex = 'request'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let request_source: i64 = query_value(
+            &conn,
+            "SELECT count(*) FROM app_events WHERE message_id_hex = 'request'",
+        );
         assert_eq!(request_source, 1);
-        let index: String = conn
-            .query_row(
-                "SELECT sql FROM sqlite_schema
+        let index: String = query_value(
+            &conn,
+            "SELECT sql FROM sqlite_schema
                  WHERE name = 'idx_message_timeline_group_canonical_order'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        );
         assert!(
             index.contains(
                 "timeline_order_at,\n        timeline_order_seq,\n        message_id_hex"
