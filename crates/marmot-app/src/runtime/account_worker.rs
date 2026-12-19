@@ -1187,6 +1187,33 @@ enum DeferredStartupCommand {
     CatchUp(oneshot::Sender<Result<(), AccountCatchUpFailure>>),
 }
 
+/// While sync owns the live client, these mutations have not started. The
+/// caller can retry them after sync without risking a second application.
+fn defer_during_sync(
+    command: AccountWorkerCommand,
+    published: Option<&watch::Receiver<Arc<crate::client::read_state::ReadState>>>,
+) -> Option<AccountWorkerCommand> {
+    match command {
+        AccountWorkerCommand::ConfirmGroupRejoin { respond, .. } => {
+            let _ = answer_off_quiescent(respond, Err(AppError::AccountWorkerBusy));
+        }
+        AccountWorkerCommand::DeclineGroupRejoin { respond, .. } => {
+            let _ = answer_off_quiescent(respond, Err(AppError::AccountWorkerBusy));
+        }
+        AccountWorkerCommand::AcceptExternalTreeInvite { respond, .. } => {
+            let _ = answer_off_quiescent(respond, Err(AppError::AccountWorkerBusy));
+        }
+        AccountWorkerCommand::DeclineExternalTreeInvite { respond, .. } => {
+            let _ = answer_off_quiescent(respond, Err(AppError::AccountWorkerBusy));
+        }
+        AccountWorkerCommand::AcceptGroupInvite { respond, .. } => {
+            let _ = answer_off_quiescent(respond, Err(AppError::AccountWorkerBusy));
+        }
+        other => return answer_while_held(other, published),
+    }
+    None
+}
+
 /// The original startup command policy applies during both the initial sync
 /// future and its off-worker comparison wait. Group reads answer from A
 /// (mdk#3273 PR 4); mutations, catch-up and the reads still on the worker
@@ -1199,59 +1226,26 @@ fn handle_startup_sync_command(
     deferred: &mut Vec<DeferredStartupCommand>,
     setup_key_package_result: &mut Option<Result<usize, AppError>>,
 ) {
-    let Some(queued) =
-        queued.serve_or_keep(|command| acknowledge_from_published(command, published))
-    else {
-        return;
-    };
-    let Some(queued) = queued.serve_or_keep(|command| match command {
-        AccountWorkerCommand::CaptureConversation {
-            respond, queued, ..
-        } => {
-            if let Some(queued) = queued {
-                (*queued).finish(TelemetryOutcome::NotReady);
+    let Some(queued) = queued.serve_or_keep(|command| {
+        let command = defer_during_sync(command, published)?;
+        match command {
+            AccountWorkerCommand::CatchUp { respond } => {
+                // Join the initial catch-up at this FIFO position; do not start a
+                // second acquisition while the startup grant is still owned.
+                deferred.push(DeferredStartupCommand::CatchUp(respond));
+                None
             }
-            let _ = respond.send_not_ready(Err(ConversationWindowError::NotReady));
-            None
-        }
-        AccountWorkerCommand::ConfirmGroupRejoin { respond, .. } => {
-            let _ = answer_off_quiescent(respond, Err(AppError::AccountWorkerBusy));
-            None
-        }
-        AccountWorkerCommand::DeclineGroupRejoin { respond, .. } => {
-            let _ = answer_off_quiescent(respond, Err(AppError::AccountWorkerBusy));
-            None
-        }
-        AccountWorkerCommand::AcceptExternalTreeInvite { respond, .. } => {
-            let _ = answer_off_quiescent(respond, Err(AppError::AccountWorkerBusy));
-            None
-        }
-        AccountWorkerCommand::DeclineExternalTreeInvite { respond, .. } => {
-            let _ = answer_off_quiescent(respond, Err(AppError::AccountWorkerBusy));
-            None
-        }
-        AccountWorkerCommand::AcceptGroupInvite { respond, .. } => {
-            // Invite acceptance needs the live client, which the initial
-            // sync holds until it ends.
-            let _ = answer_off_quiescent(respond, Err(AppError::AccountWorkerBusy));
-            None
-        }
-        AccountWorkerCommand::CatchUp { respond } => {
-            // Join the initial catch-up at this FIFO position; do not start a
-            // second acquisition while the startup grant is still owned.
-            deferred.push(DeferredStartupCommand::CatchUp(respond));
-            None
-        }
-        AccountWorkerCommand::PublishSetupKeyPackage { respond } => {
-            match setup_key_package_result.take() {
-                Some(result) => {
-                    let _ = answer_off_quiescent(respond, result);
-                    None
+            AccountWorkerCommand::PublishSetupKeyPackage { respond } => {
+                match setup_key_package_result.take() {
+                    Some(result) => {
+                        let _ = answer_off_quiescent(respond, result);
+                        None
+                    }
+                    None => Some(AccountWorkerCommand::PublishSetupKeyPackage { respond }),
                 }
-                None => Some(AccountWorkerCommand::PublishSetupKeyPackage { respond }),
             }
+            other => Some(other),
         }
-        other => Some(other),
     }) else {
         return;
     };
@@ -1637,8 +1631,7 @@ async fn run_app_runtime_account_worker(
 
     // Keep the writer through transport preparation. The initial live drain
     // then runs as a normal catch-up on the worker scheduler.
-    client.publish_read_state();
-    let published = client.subscribe_read_state();
+    let published = publish_before_unit(&client);
     let mut local_submission_wakeups = shared.local_submission_wakeups.subscribe();
     let mut local_submission_due = true;
     let mut local_submission_retry_at = TokioInstant::now();
@@ -1781,69 +1774,33 @@ async fn run_app_runtime_account_worker(
                 .map(ClassifiedSyncFailure::classification),
         );
     }
+    let worker_events = WorkerEvents {
+        events: &events,
+        account_id_hex: &account_id_hex,
+        account_label: &account_label,
+    };
     let catch_up_result = match startup_sync_result {
         Ok(None) => None,
         Ok(Some(summary)) => {
-            publish_app_runtime_summary_with_v5(
-                &mut client,
-                &events,
-                &account_id_hex,
-                &account_label,
-                &summary,
-            );
-            publish_client_pending_projection_updates(
-                &mut client,
-                &events,
-                &account_id_hex,
-                &account_label,
-            );
-            start_post_join_history_after_visibility(
-                &mut client,
-                &summary,
-                &events,
-                &account_id_hex,
-                &account_label,
-            )
-            .await;
-            if sync_summary_triggers_audit_tracker_update(&summary) {
-                shared.schedule_audit_log_tracker_update("startup_sync");
-            }
+            worker_events
+                .publish_catch_up(&mut client, &shared, "startup_sync", &summary)
+                .await;
             Some(Ok(()))
         }
         Err(failure) => {
-            publish_sync_summary_with_audit(
-                &mut client,
-                &events,
-                &account_id_hex,
-                &account_label,
-                &failure.partial_summary,
-                &shared,
-                "startup_sync",
-            );
-            start_post_join_history_after_visibility(
-                &mut client,
-                &failure.partial_summary,
-                &events,
-                &account_id_hex,
-                &account_label,
-            )
-            .await;
-            // A failed initial catch-up surfaces as an account error but must not
-            // fail worker readiness — readiness was already signalled above.
-            let message = account_error_message("runtime startup receive failed", &failure.source);
-            publish_app_runtime_account_error(
-                Emit::Quiescent(&client),
-                &events,
-                &account_id_hex,
-                &account_label,
-                message.clone(),
-            );
+            // Readiness was already signalled. Report the failure and keep serving commands.
+            let error = worker_events
+                .publish_catch_up_failure(
+                    &mut client,
+                    &shared,
+                    "startup_sync",
+                    "runtime startup receive failed",
+                    &failure,
+                )
+                .await;
             project_startup_open_events(&mut client, &events, &account_id_hex, &account_label)
                 .await;
-            Some(Err(AccountCatchUpFailure::new(
-                message,
-                failure.classification(),
-            )))
+            Some(Err(error))
         }
     };
     // Follow a stored removal even if transport preparation failed (mdk#2628 D67).
@@ -1988,12 +1945,7 @@ async fn run_app_runtime_account_worker(
         // path queued it: the startup pass, a command, a settled wave,
         // maintenance. A notice is held only in memory, and a later start
         // queues none for an expiry already recorded (mdk#3589).
-        publish_pending_welcome_delivery_events(
-            &events,
-            &account_id_hex,
-            &account_label,
-            &mut client,
-        );
+        worker_events.publish_pending_welcomes(&mut client);
         #[cfg(test)]
         if !startup_draining {
             tests::welcome_wave_tests::held_after_notice_drain(&account_id_hex).await;
@@ -2012,12 +1964,7 @@ async fn run_app_runtime_account_worker(
             welcome_runs.stop(&mut client).await;
             fanout_tail_runs.cancel_and_join(Some(&mut client)).await;
             // Leaving the loop, announce what the stop settled.
-            publish_pending_welcome_delivery_events(
-                &events,
-                &account_id_hex,
-                &account_label,
-                &mut client,
-            );
+            worker_events.publish_pending_welcomes(&mut client);
             stop_unlinked_worker(&mut client, unlinked).await;
             break 'worker;
         }
@@ -2358,10 +2305,7 @@ async fn run_app_runtime_account_worker(
         // admissions until the host check is answered; group-scoped commands
         // and the worker's own sends still come in (mdk#3801).
         let parked = if sign_in_reads.holds_place() {
-            pending
-                .iter()
-                .filter(|queued| queued.command().waits_behind_sign_in_check())
-                .count()
+            count_waiting_behind_sign_in(&pending)
         } else {
             0
         };
@@ -2459,7 +2403,7 @@ async fn run_app_runtime_account_worker(
                 welcome_runs.cancel_and_join(Some(&mut client), false).await;
                 fanout_tail_runs.cancel_and_join(Some(&mut client)).await;
                 // Leaving the loop, announce what the stop settled.
-                publish_pending_welcome_delivery_events(&events, &account_id_hex, &account_label, &mut client);
+                worker_events.publish_pending_welcomes(&mut client);
                 client.finish_audit_recording();
                 stop_recovery_runner(&mut recovery_runner, &mut client).await;
                 break 'worker;
@@ -2470,7 +2414,7 @@ async fn run_app_runtime_account_worker(
                     welcome_runs.stop(&mut client).await;
                     fanout_tail_runs.cancel_and_join(Some(&mut client)).await;
                     // Leaving the loop, announce what the stop settled.
-                    publish_pending_welcome_delivery_events(&events, &account_id_hex, &account_label, &mut client);
+                    worker_events.publish_pending_welcomes(&mut client);
                     client.finish_audit_recording();
                 }
                 stop_recovery_runner(&mut recovery_runner, &mut client).await;
@@ -2649,12 +2593,7 @@ async fn run_app_runtime_account_worker(
                             &command_tx,
                         );
                     }
-                    publish_pending_welcome_delivery_events(
-                        &events,
-                        &account_id_hex,
-                        &account_label,
-                        &mut client,
-                    );
+                    worker_events.publish_pending_welcomes(&mut client);
                     schedule_pending_convergence_groups(&mut scheduled_convergence, &mut client);
                     #[cfg(test)]
                     tests::welcome_wave_tests::held_after_settle(&account_id_hex).await;
@@ -2692,13 +2631,7 @@ async fn run_app_runtime_account_worker(
                         // A fetched history imports messages; show them, and
                         // the chat's history state, now, not at the next
                         // maintenance pass.
-                        publish_client_pending_projection_updates(
-                            &mut client,
-                            &events,
-                            &account_id_hex,
-                            &account_label,
-                        );
-                        publish_client_pending_applied_summary(
+                        publish_pending_updates(
                             &mut client,
                             &events,
                             &account_id_hex,
@@ -2920,12 +2853,7 @@ async fn run_app_runtime_account_worker(
                                         if stop.is_ok() {
                                             welcome_runs.stop(&mut client).await;
                                             fanout_tail_runs.cancel_and_join(Some(&mut client)).await;
-                                            publish_pending_welcome_delivery_events(
-                                                &events,
-                                                &account_id_hex,
-                                                &account_label,
-                                                &mut client,
-                                            );
+                                            worker_events.publish_pending_welcomes(&mut client);
                                             client.finish_audit_recording();
                                         }
                                         stop_recovery_runner(&mut recovery_runner, &mut client).await;
@@ -3291,12 +3219,7 @@ async fn run_app_runtime_account_worker(
                     if stop.is_ok() {
                         welcome_runs.stop(&mut client).await;
                         fanout_tail_runs.cancel_and_join(Some(&mut client)).await;
-                        publish_pending_welcome_delivery_events(
-                            &events,
-                            &account_id_hex,
-                            &account_label,
-                            &mut client,
-                        );
+                        worker_events.publish_pending_welcomes(&mut client);
                         client.finish_audit_recording();
                     }
                     stop_recovery_runner(&mut recovery_runner, &mut client).await;
@@ -3598,12 +3521,7 @@ async fn run_app_runtime_account_worker(
                         // answer their waits on it before the backoff.
                         welcome_runs.settle_all(&mut client, &shared).await;
                         fanout_tail_runs.settle_all(&mut client).await;
-                        publish_pending_welcome_delivery_events(
-                            &events,
-                            &account_id_hex,
-                            &account_label,
-                            &mut client,
-                        );
+                        worker_events.publish_pending_welcomes(&mut client);
                         // Its turns need this client; the reopened one gets
                         // a runner of its own.
                         stop_recovery_runner(&mut recovery_runner, &mut client).await;
@@ -3625,7 +3543,7 @@ async fn run_app_runtime_account_worker(
                             &mut client, &events, &account_id_hex, &account_label,
                         );
                         // The replacement starts with empty notice queues.
-                        publish_pending_welcome_delivery_events(&events, &account_id_hex, &account_label, &mut client);
+                        worker_events.publish_pending_welcomes(&mut client);
                         let was_maintenance_paused = client.runtime.maintenance_is_paused();
                         drop(client);
                         client = loop {
@@ -3660,8 +3578,7 @@ async fn run_app_runtime_account_worker(
                                                             pending.push_back(QueuedCommand::from_parts(command, wait));
                                                         }
                                                         (AccountWorkerCommand::CaptureConversation { respond, queued, .. }, _) => {
-                                                            if let Some(queued) = queued { (*queued).finish(TelemetryOutcome::NotReady); }
-                                                            let _ = respond.send_not_ready(Err(ConversationWindowError::NotReady));
+                                                            capture_not_ready(queued, respond);
                                                         }
                                                         command => {
                                                             shared.observer.performance().record_runtime(RuntimeOp::ReconnectCommandRejected, Duration::ZERO, TelemetryOutcome::NotReady);
@@ -3683,8 +3600,7 @@ async fn run_app_runtime_account_worker(
                                                 break;
                                             }
                                             Some((AccountWorkerCommand::CaptureConversation { respond, queued, .. }, _)) => {
-                                                if let Some(queued) = queued { (*queued).finish(TelemetryOutcome::NotReady); }
-                                                let _ = respond.send_not_ready(Err(ConversationWindowError::NotReady));
+                                                capture_not_ready(queued, respond);
                                             }
                                             // There is deliberately no engine
                                             // session during this backoff.
@@ -5144,13 +5060,7 @@ async fn finish_periodic_maintenance(
                     client.runtime.quarantined_group_count() as u64,
                 );
             }
-            publish_client_pending_projection_updates(
-                client,
-                events,
-                account_id_hex,
-                account_label,
-            );
-            publish_client_pending_applied_summary(client, events, account_id_hex, account_label);
+            publish_pending_updates(client, events, account_id_hex, account_label);
             schedule_pending_convergence_groups(scheduled_convergence, client);
         }
         Err(err) => {
@@ -5263,14 +5173,12 @@ async fn run_account_worker_catch_up_slice(
     } else {
         "catch_up"
     };
-    let telemetry = context.shared.observer.performance().clone();
+    let telemetry = context.shared.observer.performance();
     // Group reads answer from A while the sync holds the client (mdk#3273
     // PR 4): publish what they will see first.
-    client.publish_read_state();
-    let published = client.subscribe_read_state();
+    let published = publish_before_unit(client);
     let mut deferred: VecDeque<QueuedCommand> = VecDeque::new();
     let mut commands_open = true;
-    let stage_telemetry = context.shared.observer.performance().clone();
     let yield_signal = Arc::new(crate::client::DrainYieldSignal::default());
     let mut lifecycle_shutdown = context.lifecycle.subscribe_shutdown();
     let mut shutdown_triggered = *lifecycle_shutdown.borrow();
@@ -5325,7 +5233,7 @@ async fn run_account_worker_catch_up_slice(
             }
             client
                 .sync_drain_slice(
-                    Some(&stage_telemetry),
+                    Some(telemetry),
                     activate_transport,
                     first_wait,
                     Some(&yield_signal),
@@ -5333,20 +5241,13 @@ async fn run_account_worker_catch_up_slice(
                 .await
         });
         loop {
-            let admit_group = deferred.len() < DEFERRED_COMMAND_LIMIT;
-            let parked_account_wide = if context.sign_in_held {
-                deferred
-                    .iter()
-                    .filter(|queued| queued.command().waits_behind_sign_in_check())
-                    .count()
-            } else {
-                0
-            };
-            let admit_account = admit_group
-                && (!context.sign_in_held || parked_account_wide < sign_in_reads::PARKED_LIMIT);
             let command = if let Some(command) = pending.pop_front() {
                 Some(command)
             } else {
+                let admit_group = deferred.len() < DEFERRED_COMMAND_LIMIT;
+                let admit_account = admit_group
+                    && (!context.sign_in_held
+                        || count_waiting_behind_sign_in(&deferred) < sign_in_reads::PARKED_LIMIT);
                 tokio::select! {
                     biased;
                     result = &mut sync => break result,
@@ -5384,59 +5285,15 @@ async fn run_account_worker_catch_up_slice(
             let Some(command) = command else {
                 continue;
             };
-            let Some(command) = command
-                .serve_or_keep(|command| acknowledge_from_published(command, published.as_ref()))
-            else {
-                continue;
-            };
-            let deferring = !deferred.is_empty();
-            let Some(command) = command.serve_or_keep(|command| match command {
-                AccountWorkerCommand::CaptureConversation {
-                    respond, queued, ..
-                } => {
-                    if let Some(queued) = queued {
-                        (*queued).finish(TelemetryOutcome::NotReady);
+            let Some(command) = command.serve_or_keep(|command| {
+                let command = defer_during_sync(command, published.as_ref())?;
+                match command {
+                    AccountWorkerCommand::CatchUp { respond } if deferred.is_empty() => {
+                        active.coalesce(respond, telemetry);
+                        None
                     }
-                    let _ = respond.send_not_ready(Err(ConversationWindowError::NotReady));
-                    None
+                    command => defer_or_rearm_subscriptions(command),
                 }
-                AccountWorkerCommand::ConfirmGroupRejoin { respond, .. } => {
-                    let _ = answer_off_quiescent(respond, Err(AppError::AccountWorkerBusy));
-                    None
-                }
-                AccountWorkerCommand::DeclineGroupRejoin { respond, .. } => {
-                    let _ = answer_off_quiescent(respond, Err(AppError::AccountWorkerBusy));
-                    None
-                }
-                AccountWorkerCommand::AcceptExternalTreeInvite { respond, .. } => {
-                    let _ = answer_off_quiescent(respond, Err(AppError::AccountWorkerBusy));
-                    None
-                }
-                AccountWorkerCommand::DeclineExternalTreeInvite { respond, .. } => {
-                    let _ = answer_off_quiescent(respond, Err(AppError::AccountWorkerBusy));
-                    None
-                }
-                AccountWorkerCommand::AcceptGroupInvite { respond, .. } => {
-                    // The pinned sync exclusively owns the live client. This
-                    // mutation was definitely not started, so a caller may
-                    // safely retry after catch-up rather than waiting behind
-                    // an arbitrarily slow relay drain.
-                    let _ = answer_off_quiescent(respond, Err(AppError::AccountWorkerBusy));
-                    None
-                }
-                AccountWorkerCommand::RetryRuntimeGroupSubscriptions { respond } => {
-                    // This is worker-owned maintenance, not caller work. Keep
-                    // its retry armed without placing it in the deferred FIFO;
-                    // otherwise later catch-up requests could no longer
-                    // coalesce onto this one.
-                    let _ = answer_off_quiescent(respond, true);
-                    None
-                }
-                AccountWorkerCommand::CatchUp { respond } if !deferring => {
-                    active.coalesce(respond, &telemetry);
-                    None
-                }
-                command => Some(command),
             }) else {
                 continue;
             };
@@ -5449,127 +5306,54 @@ async fn run_account_worker_catch_up_slice(
             }
         }
     };
-    if let Ok(slice) = &sync_result
-        && slice.completion == DrainCompletion::Yielded
-    {
-        publish_app_runtime_summary_with_v5(
-            client,
-            context.events,
-            context.account_id_hex,
-            context.account_label,
-            &slice.summary,
-        );
-        publish_client_pending_projection_updates(
-            client,
-            context.events,
-            context.account_id_hex,
-            context.account_label,
-        );
-        start_post_join_history_after_visibility(
-            client,
-            &slice.summary,
-            context.events,
-            context.account_id_hex,
-            context.account_label,
-        )
-        .await;
-        if sync_summary_triggers_audit_tracker_update(&slice.summary) {
-            context.shared.schedule_audit_log_tracker_update(method);
-        }
-        publish_account_level_changes(
-            client,
-            context.events,
-            context.account_id_hex,
-            context.account_label,
-        );
-        active.activated = true;
-        active.first_wait = active.first_wait && !slice.had_activity;
-        pending.append(&mut deferred);
-        return CatchUpSliceOutcome {
-            active: Some(active),
-            startup_finished: None,
-            local_submission_woke,
-            worker_stopped,
-        };
-    }
-
+    let worker_events = WorkerEvents {
+        events: context.events,
+        account_id_hex: context.account_id_hex,
+        account_label: context.account_label,
+    };
     let result = match sync_result {
         Ok(slice) => {
-            publish_app_runtime_summary_with_v5(
-                client,
-                context.events,
-                context.account_id_hex,
-                context.account_label,
-                &slice.summary,
-            );
-            publish_client_pending_projection_updates(
-                client,
-                context.events,
-                context.account_id_hex,
-                context.account_label,
-            );
-            start_post_join_history_after_visibility(
-                client,
-                &slice.summary,
-                context.events,
-                context.account_id_hex,
-                context.account_label,
-            )
-            .await;
-            if sync_summary_triggers_audit_tracker_update(&slice.summary) {
-                context.shared.schedule_audit_log_tracker_update(method);
+            worker_events
+                .publish_catch_up(client, context.shared, method, &slice.summary)
+                .await;
+            if slice.completion == DrainCompletion::Yielded {
+                publish_account_level_changes(
+                    client,
+                    context.events,
+                    context.account_id_hex,
+                    context.account_label,
+                );
+                active.activated = true;
+                active.first_wait = active.first_wait && !slice.had_activity;
+                pending.append(&mut deferred);
+                return CatchUpSliceOutcome {
+                    active: Some(active),
+                    startup_finished: None,
+                    local_submission_woke,
+                    worker_stopped,
+                };
             }
             Ok(())
         }
         Err(failure) => {
-            publish_sync_summary_with_audit(
-                client,
-                context.events,
-                context.account_id_hex,
-                context.account_label,
-                &failure.partial_summary,
-                context.shared,
-                method,
-            );
-            start_post_join_history_after_visibility(
-                client,
-                &failure.partial_summary,
-                context.events,
-                context.account_id_hex,
-                context.account_label,
-            )
-            .await;
             let operation = if active.startup {
                 "runtime startup receive failed"
             } else {
                 "runtime catch-up failed"
             };
-            let message = account_error_message(operation, &failure.source);
-            publish_app_runtime_account_error(
-                Emit::Quiescent(client),
-                context.events,
-                context.account_id_hex,
-                context.account_label,
-                message.clone(),
-            );
-            Err(AccountCatchUpFailure::new(
-                message,
-                failure.classification(),
-            ))
+            Err(worker_events
+                .publish_catch_up_failure(client, context.shared, method, operation, &failure)
+                .await)
         }
     };
-    context
-        .shared
-        .observer
-        .performance()
-        .record_classified_result(
-            AppPerformanceOperation::AccountSync,
-            active.started_at.elapsed(),
-            result
-                .as_ref()
-                .err()
-                .map(AccountCatchUpFailure::classification),
-        );
+    telemetry.record_classified_result(
+        AppPerformanceOperation::AccountSync,
+        active.started_at.elapsed(),
+        result
+            .as_ref()
+            .err()
+            .map(AccountCatchUpFailure::classification),
+    );
     let stopped = *lifecycle_shutdown.borrow() || worker_stopped.is_some();
     if active.startup && !stopped && !client.device_unlinked() {
         client.follow_device_group_removal().await;
@@ -6202,8 +5986,7 @@ async fn settle_startup_media(
 ) {
     client.open_read_state_unit();
     crate::client::boxed(|| complete_media_http(client, done, shared, media_http)).await;
-    publish_client_pending_projection_updates(client, events, account_id_hex, account_label);
-    publish_client_pending_applied_summary(client, events, account_id_hex, account_label);
+    publish_pending_updates(client, events, account_id_hex, account_label);
     publish_device_group_changes(client, events, account_id_hex, account_label);
 }
 
@@ -6272,26 +6055,11 @@ async fn handle_startup_hydration_command(
             token,
             respond,
         } => {
-            match client
+            let result = match client
                 .prepare_confirm_group_rejoin_step(&welcome_id, &token)
                 .await
             {
-                Ok(crate::client::ConfirmRejoinStep::Immediate(result)) => {
-                    wait.take_up();
-                    publish_client_pending_projection_updates(
-                        client,
-                        events,
-                        account_id_hex,
-                        account_label,
-                    );
-                    publish_client_pending_applied_summary(
-                        client,
-                        events,
-                        account_id_hex,
-                        account_label,
-                    );
-                    let _ = reply(respond, result, client);
-                }
+                Ok(crate::client::ConfirmRejoinStep::Immediate(result)) => result,
                 Ok(crate::client::ConfirmRejoinStep::NeedsFetch(fetch)) => {
                     // External-tree Blossom fetches must run off the worker; defer
                     // until startup hydration finishes and steady-state `spawn_media_http`
@@ -6307,24 +6075,13 @@ async fn handle_startup_hydration_command(
                             wait,
                         ),
                     )));
+                    return;
                 }
-                Err(err) => {
-                    wait.take_up();
-                    publish_client_pending_projection_updates(
-                        client,
-                        events,
-                        account_id_hex,
-                        account_label,
-                    );
-                    publish_client_pending_applied_summary(
-                        client,
-                        events,
-                        account_id_hex,
-                        account_label,
-                    );
-                    let _ = reply(respond, Err(err), client);
-                }
-            }
+                Err(err) => Err(err),
+            };
+            wait.take_up();
+            publish_pending_updates(client, events, account_id_hex, account_label);
+            let _ = reply(respond, result, client);
         }
         AccountWorkerCommand::DeclineGroupRejoin {
             welcome_id,
@@ -6349,27 +6106,11 @@ async fn handle_startup_hydration_command(
             delivery_id_hex,
             respond,
         } => {
-            match client
+            let result = match client
                 .prepare_accept_external_tree_invite_step(&delivery_id_hex)
                 .await
             {
-                Ok(crate::client::AcceptExternalTreeInviteStep::Immediate(result)) => {
-                    wait.take_up();
-                    publish_client_pending_projection_updates(
-                        client,
-                        events,
-                        account_id_hex,
-                        account_label,
-                    );
-                    publish_client_pending_applied_summary(
-                        client,
-                        events,
-                        account_id_hex,
-                        account_label,
-                    );
-                    publish_device_group_changes(client, events, account_id_hex, account_label);
-                    let _ = reply(respond, result, client);
-                }
+                Ok(crate::client::AcceptExternalTreeInviteStep::Immediate(result)) => result,
                 Ok(crate::client::AcceptExternalTreeInviteStep::NeedsFetch(fetch)) => {
                     client.cancel_prepared_accept_external_tree_invite_fetch(fetch);
                     deferred.push(DeferredStartupCommand::Command(Box::new(
@@ -6381,25 +6122,14 @@ async fn handle_startup_hydration_command(
                             wait,
                         ),
                     )));
+                    return;
                 }
-                Err(err) => {
-                    wait.take_up();
-                    publish_client_pending_projection_updates(
-                        client,
-                        events,
-                        account_id_hex,
-                        account_label,
-                    );
-                    publish_client_pending_applied_summary(
-                        client,
-                        events,
-                        account_id_hex,
-                        account_label,
-                    );
-                    publish_device_group_changes(client, events, account_id_hex, account_label);
-                    let _ = reply(respond, Err(err), client);
-                }
-            }
+                Err(err) => Err(err),
+            };
+            wait.take_up();
+            publish_pending_updates(client, events, account_id_hex, account_label);
+            publish_device_group_changes(client, events, account_id_hex, account_label);
+            let _ = reply(respond, result, client);
         }
         AccountWorkerCommand::DeclineExternalTreeInvite {
             delivery_id_hex,
@@ -7886,21 +7616,16 @@ where
     Fut: Future,
 {
     let mut deferred: VecDeque<QueuedCommand> = VecDeque::new();
-    let mut follow_up = VecDeque::new();
-    let mut catch_up_seen = false;
     let mut commands_open = true;
     let mut work = std::pin::pin!(work);
     let output = loop {
-        let admit_group = deferred.len() + follow_up.len() < DEFERRED_COMMAND_LIMIT;
-        let admit_account = admit_group
-            && (!sign_in_held
-                || count_waiting_behind_sign_in(&deferred)
-                    + count_waiting_behind_sign_in(&follow_up)
-                    + count_waiting_behind_sign_in(pending)
-                    < sign_in_reads::PARKED_LIMIT);
         let command = if let Some(command) = pending.pop_front() {
             Some(command)
         } else {
+            let admit_group = deferred.len() < DEFERRED_COMMAND_LIMIT;
+            let admit_account = admit_group
+                && (!sign_in_held
+                    || count_waiting_behind_sign_in(&deferred) < sign_in_reads::PARKED_LIMIT);
             tokio::select! {
                 biased;
                 result = &mut work => break result,
@@ -7926,41 +7651,53 @@ where
         {
             let _ = waiting.send(());
         }
-        let Some(command) = command
-            .serve_or_keep(|command| acknowledge_from_published(command, published.as_ref()))
-        else {
-            continue;
-        };
-        let Some(command) = command.serve_or_keep(|command| match command {
-            AccountWorkerCommand::CaptureConversation {
-                respond, queued, ..
-            } => {
-                if let Some(queued) = queued {
-                    (*queued).finish(TelemetryOutcome::NotReady);
-                }
-                let _ = respond.send_not_ready(Err(ConversationWindowError::NotReady));
-                None
-            }
-            AccountWorkerCommand::RetryRuntimeGroupSubscriptions { respond } => {
-                let _ = answer_off_quiescent(respond, true);
-                None
-            }
-            command => Some(command),
-        }) else {
-            continue;
-        };
-        if matches!(command.command(), AccountWorkerCommand::CatchUp { .. }) {
-            catch_up_seen = true;
-            follow_up.push_back(command);
-        } else if catch_up_seen {
-            follow_up.push_back(command);
-        } else {
+        if let Some(command) = command.serve_or_keep(|command| {
+            let command = answer_while_held(command, published.as_ref())?;
+            defer_or_rearm_subscriptions(command)
+        }) {
+            // The first CatchUp stays at its FIFO position. Every later
+            // mutation waits behind it, including those still in the channel.
             deferred.push_back(command);
         }
     };
     pending.append(&mut deferred);
-    pending.append(&mut follow_up);
     output
+}
+
+// A worker-owned retry must stay armed without putting a command ahead of
+// a caller's CatchUp. Startup sync queues the retry instead.
+fn defer_or_rearm_subscriptions(command: AccountWorkerCommand) -> Option<AccountWorkerCommand> {
+    if let AccountWorkerCommand::RetryRuntimeGroupSubscriptions { respond } = command {
+        let _ = answer_off_quiescent(respond, true);
+        None
+    } else {
+        Some(command)
+    }
+}
+
+fn answer_while_held(
+    command: AccountWorkerCommand,
+    published: Option<&watch::Receiver<Arc<crate::client::read_state::ReadState>>>,
+) -> Option<AccountWorkerCommand> {
+    match command {
+        AccountWorkerCommand::CaptureConversation {
+            respond, queued, ..
+        } => {
+            capture_not_ready(queued, respond);
+            None
+        }
+        other => acknowledge_from_published(other, published),
+    }
+}
+
+fn capture_not_ready(
+    queued: Option<Box<Observation>>,
+    respond: ReadReply<Result<CapturedConversation, ConversationWindowError>>,
+) {
+    if let Some(queued) = queued {
+        (*queued).finish(TelemetryOutcome::NotReady);
+    }
+    let _ = respond.send_not_ready(Err(ConversationWindowError::NotReady));
 }
 
 /// Acknowledge a hydration request from the latest published A while a unit
@@ -8020,6 +7757,129 @@ fn acknowledge_hydration(
     let _ = respond.send_from_published(|| ack);
 }
 
+#[derive(Clone, Copy)]
+struct WorkerEvents<'a> {
+    events: &'a broadcast::Sender<MarmotAppEvent>,
+    account_id_hex: &'a str,
+    account_label: &'a str,
+}
+
+impl WorkerEvents<'_> {
+    fn publish_group_state(self, client: &AppClient, group_id: &GroupId) {
+        publish_app_runtime_group_state_updated(
+            Emit::Quiescent(client),
+            self.events,
+            self.account_id_hex,
+            self.account_label,
+            group_id,
+        );
+    }
+
+    fn publish_group_with_projections(self, client: &mut AppClient, group_id: &GroupId) {
+        publish_client_pending_projection_updates(
+            client,
+            self.events,
+            self.account_id_hex,
+            self.account_label,
+        );
+        self.publish_group_state(client, group_id);
+    }
+
+    fn local_echo(
+        self,
+        telemetry: &marmot_observability::PerformanceRecorder,
+        enqueued_at: PerformanceTimer,
+    ) -> impl FnMut(AppProjectionUpdate) {
+        let mut first_projection = true;
+        move |update| {
+            if first_projection {
+                telemetry.record(
+                    AppPerformanceOperation::OutboundMessageLocalProjection,
+                    enqueued_at.elapsed(),
+                    true,
+                );
+                first_projection = false;
+            }
+            publish_app_runtime_projection_update(
+                Emit::Unpublished(Unpublished::LocalEcho),
+                self.events,
+                self.account_id_hex,
+                self.account_label,
+                update,
+            );
+        }
+    }
+
+    async fn publish_catch_up(
+        self,
+        client: &mut AppClient,
+        shared: &RuntimeSharedServices,
+        method: &'static str,
+        summary: &SyncSummary,
+    ) {
+        let Self {
+            events,
+            account_id_hex,
+            account_label,
+        } = self;
+        publish_app_runtime_summary_with_v5(client, events, account_id_hex, account_label, summary);
+        publish_client_pending_projection_updates(client, events, account_id_hex, account_label);
+        start_post_join_history_after_visibility(
+            client,
+            summary,
+            events,
+            account_id_hex,
+            account_label,
+        )
+        .await;
+        if sync_summary_triggers_audit_tracker_update(summary) {
+            shared.schedule_audit_log_tracker_update(method);
+        }
+    }
+
+    async fn publish_catch_up_failure(
+        self,
+        client: &mut AppClient,
+        shared: &RuntimeSharedServices,
+        method: &'static str,
+        operation: &str,
+        failure: &ClassifiedSyncFailure,
+    ) -> AccountCatchUpFailure {
+        let Self {
+            events,
+            account_id_hex,
+            account_label,
+        } = self;
+        // Audit a partial summary before attempting the post-join subscriptions.
+        publish_sync_summary_with_audit(
+            client,
+            events,
+            account_id_hex,
+            account_label,
+            &failure.partial_summary,
+            shared,
+            method,
+        );
+        start_post_join_history_after_visibility(
+            client,
+            &failure.partial_summary,
+            events,
+            account_id_hex,
+            account_label,
+        )
+        .await;
+        let message = account_error_message(operation, &failure.source);
+        publish_app_runtime_account_error(
+            Emit::Quiescent(client),
+            events,
+            account_id_hex,
+            account_label,
+            message.clone(),
+        );
+        AccountCatchUpFailure::new(message, failure.classification())
+    }
+}
+
 struct AccountWorkerCommandContext<'a> {
     commands: &'a mut WorkerInbox,
     pending: &'a mut VecDeque<QueuedCommand>,
@@ -8050,8 +7910,7 @@ fn finish_sign_in_check(
     account_id_hex: &str,
     account_label: &str,
 ) {
-    publish_client_pending_projection_updates(client, events, account_id_hex, account_label);
-    publish_client_pending_applied_summary(client, events, account_id_hex, account_label);
+    publish_pending_updates(client, events, account_id_hex, account_label);
     publish_account_level_changes(client, events, account_id_hex, account_label);
     if let sign_in_reads::Settled::Answer(respond, result) = settled {
         let permit = shared.observer.product().permit();
@@ -8123,8 +7982,7 @@ async fn handle_account_worker_command(
     if account_worker_command_future(client, command, context).await {
         // One publication seam covers all successful dispatch completions. Early
         // admission failures and cancelled commands retain their previous behavior.
-        publish_client_pending_projection_updates(client, events, account_id_hex, account_label);
-        publish_client_pending_applied_summary(client, events, account_id_hex, account_label);
+        publish_pending_updates(client, events, account_id_hex, account_label);
         publish_account_level_changes(client, events, account_id_hex, account_label);
     }
 }
@@ -8153,6 +8011,11 @@ fn account_worker_command_future<'a>(
         sign_in_held,
     } = context;
     let storage_permit = shared.observer.product().permit();
+    let worker_events = WorkerEvents {
+        events,
+        account_id_hex,
+        account_label,
+    };
     match command {
         // The worker takes a host inbox check before it dispatches a command
         // (`relay_checks`), so no worker path reaches this arm; one that
@@ -8374,22 +8237,15 @@ fn account_worker_command_future<'a>(
                 .await;
                 let result = match repaired {
                     Ok(summary) => {
-                        publish_app_runtime_summary_with_v5(
+                        publish_sync_summary_with_audit(
                             client,
                             events,
                             account_id_hex,
                             account_label,
                             &summary,
+                            shared,
+                            "repair_full_history",
                         );
-                        publish_client_pending_projection_updates(
-                            client,
-                            events,
-                            account_id_hex,
-                            account_label,
-                        );
-                        if sync_summary_triggers_audit_tracker_update(&summary) {
-                            shared.schedule_audit_log_tracker_update("repair_full_history");
-                        }
                         Ok(())
                     }
                     Err(failure) => {
@@ -8577,12 +8433,7 @@ fn account_worker_command_future<'a>(
                                 .start_unpublished_welcome_delivery(Some(&telemetry))
                                 .await;
                             drop(wave_counted);
-                            publish_pending_welcome_delivery_events(
-                                events,
-                                account_id_hex,
-                                account_label,
-                                client,
-                            );
+                            worker_events.publish_pending_welcomes(client);
                             if !running {
                                 client
                                     .retry_pending_push_registration_shares_best_effort()
@@ -8784,13 +8635,7 @@ fn account_worker_command_future<'a>(
             crate::client::boxed(move || async move {
                 let result = client.enable_group_disbanding(&group_id).await;
                 if result.is_ok() {
-                    publish_app_runtime_group_state_updated(
-                        Emit::Quiescent(client),
-                        events,
-                        account_id_hex,
-                        account_label,
-                        &group_id,
-                    );
+                    worker_events.publish_group_state(client, &group_id);
                 }
                 let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
                 true
@@ -8809,13 +8654,7 @@ fn account_worker_command_future<'a>(
             crate::client::boxed(move || async move {
                 let result = client.enable_account_devices(&group_id).await;
                 if result.is_ok() {
-                    publish_app_runtime_group_state_updated(
-                        Emit::Quiescent(client),
-                        events,
-                        account_id_hex,
-                        account_label,
-                        &group_id,
-                    );
+                    worker_events.publish_group_state(client, &group_id);
                 }
                 let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
                 true
@@ -8824,13 +8663,7 @@ fn account_worker_command_future<'a>(
         AccountWorkerCommand::DisbandGroup { group_id, respond } => {
             crate::client::boxed(move || async move {
                 let result = client.disband_group(&group_id).await;
-                publish_app_runtime_group_state_updated(
-                    Emit::Quiescent(client),
-                    events,
-                    account_id_hex,
-                    account_label,
-                    &group_id,
-                );
+                worker_events.publish_group_state(client, &group_id);
                 let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
                 true
             })
@@ -8839,13 +8672,7 @@ fn account_worker_command_future<'a>(
             crate::client::boxed(move || async move {
                 let result = client.acknowledge_disband_failure(&group_id);
                 if matches!(result, Ok(true)) {
-                    publish_app_runtime_group_state_updated(
-                        Emit::Quiescent(client),
-                        events,
-                        account_id_hex,
-                        account_label,
-                        &group_id,
-                    );
+                    worker_events.publish_group_state(client, &group_id);
                 }
                 let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
                 true
@@ -8895,13 +8722,7 @@ fn account_worker_command_future<'a>(
                             account_error_message("retry recovery drain failed", &err),
                         ),
                     }
-                    publish_app_runtime_group_state_updated(
-                        Emit::Quiescent(client),
-                        events,
-                        account_id_hex,
-                        account_label,
-                        &group_id,
-                    );
+                    worker_events.publish_group_state(client, &group_id);
                 }
                 let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
                 true
@@ -8930,19 +8751,7 @@ fn account_worker_command_future<'a>(
                 .update_app_component(&group_id, component_id, data)
                 .await;
             if result.is_ok() {
-                publish_client_pending_projection_updates(
-                    client,
-                    events,
-                    account_id_hex,
-                    account_label,
-                );
-                publish_app_runtime_group_state_updated(
-                    Emit::Quiescent(client),
-                    events,
-                    account_id_hex,
-                    account_label,
-                    &group_id,
-                );
+                worker_events.publish_group_with_projections(client, &group_id);
             }
             let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
             true
@@ -8956,19 +8765,7 @@ fn account_worker_command_future<'a>(
                 .update_message_retention(&group_id, disappearing_message_secs)
                 .await;
             if result.is_ok() {
-                publish_client_pending_projection_updates(
-                    client,
-                    events,
-                    account_id_hex,
-                    account_label,
-                );
-                publish_app_runtime_group_state_updated(
-                    Emit::Quiescent(client),
-                    events,
-                    account_id_hex,
-                    account_label,
-                    &group_id,
-                );
+                worker_events.publish_group_with_projections(client, &group_id);
             }
             let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
             true
@@ -8982,19 +8779,7 @@ fn account_worker_command_future<'a>(
                 .replace_encrypted_media_blob_endpoints(&group_id, endpoints)
                 .await;
             if result.is_ok() {
-                publish_client_pending_projection_updates(
-                    client,
-                    events,
-                    account_id_hex,
-                    account_label,
-                );
-                publish_app_runtime_group_state_updated(
-                    Emit::Quiescent(client),
-                    events,
-                    account_id_hex,
-                    account_label,
-                    &group_id,
-                );
+                worker_events.publish_group_with_projections(client, &group_id);
             }
             let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
             true
@@ -9014,19 +8799,7 @@ fn account_worker_command_future<'a>(
                 // sibling UpdateGroupProfile / UpdateGroupImage handlers —
                 // otherwise the avatar-changed caption reaches live
                 // timeline subscribers only on the next snapshot reload.
-                publish_client_pending_projection_updates(
-                    client,
-                    events,
-                    account_id_hex,
-                    account_label,
-                );
-                publish_app_runtime_group_state_updated(
-                    Emit::Quiescent(client),
-                    events,
-                    account_id_hex,
-                    account_label,
-                    &group_id,
-                );
+                worker_events.publish_group_with_projections(client, &group_id);
             }
             let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
             true
@@ -9065,9 +8838,7 @@ fn account_worker_command_future<'a>(
             InviteMembersWorkerArgs {
                 unit,
                 shared,
-                events,
-                account_id_hex,
-                account_label,
+                worker_events,
                 storage_permit,
                 commands,
                 pending,
@@ -9099,9 +8870,7 @@ fn account_worker_command_future<'a>(
             InviteMembersWorkerArgs {
                 unit,
                 shared,
-                events,
-                account_id_hex,
-                account_label,
+                worker_events,
                 storage_permit,
                 commands,
                 pending,
@@ -9123,19 +8892,7 @@ fn account_worker_command_future<'a>(
             }
             .await;
             if result.is_ok() {
-                publish_client_pending_projection_updates(
-                    client,
-                    events,
-                    account_id_hex,
-                    account_label,
-                );
-                publish_app_runtime_group_state_updated(
-                    Emit::Quiescent(client),
-                    events,
-                    account_id_hex,
-                    account_label,
-                    &group_id,
-                );
+                worker_events.publish_group_with_projections(client, &group_id);
             }
             let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
             true
@@ -9147,12 +8904,6 @@ fn account_worker_command_future<'a>(
                 // mutators (invite/remove/profile) already flush
                 // `pending_projection_updates`; without this the live timeline stays
                 // stale until some later unrelated command emits the row mis-timed.
-                publish_client_pending_projection_updates(
-                    client,
-                    events,
-                    account_id_hex,
-                    account_label,
-                );
                 // Published regardless of outcome. The engine records the durable
                 // leave request before it publishes, so a leave that failed at the
                 // relay still changed what subscribers should render: the group is
@@ -9160,13 +8911,7 @@ fn account_worker_command_future<'a>(
                 // Without this, a failed leave leaves the flag invisible until some
                 // unrelated refresh. A no-op re-read is cheap — `subscribe_chat_list`
                 // fingerprint-dedupes it away when nothing actually changed.
-                publish_app_runtime_group_state_updated(
-                    Emit::Quiescent(client),
-                    events,
-                    account_id_hex,
-                    account_label,
-                    &group_id,
-                );
+                worker_events.publish_group_with_projections(client, &group_id);
                 let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
                 true
             })
@@ -9175,13 +8920,7 @@ fn account_worker_command_future<'a>(
             crate::client::boxed(move || async move {
                 let result = client.cancel_leave(&group_id);
                 if result.is_ok() {
-                    publish_app_runtime_group_state_updated(
-                        Emit::Quiescent(client),
-                        events,
-                        account_id_hex,
-                        account_label,
-                        &group_id,
-                    );
+                    worker_events.publish_group_state(client, &group_id);
                 }
                 let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
                 true
@@ -9191,13 +8930,7 @@ fn account_worker_command_future<'a>(
             crate::client::boxed(move || async move {
                 let result = client.dismiss_reinit_successor_notice(&group_id);
                 if result.is_ok() {
-                    publish_app_runtime_group_state_updated(
-                        Emit::Quiescent(client),
-                        events,
-                        account_id_hex,
-                        account_label,
-                        &group_id,
-                    );
+                    worker_events.publish_group_state(client, &group_id);
                 }
                 let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
                 true
@@ -9208,19 +8941,7 @@ fn account_worker_command_future<'a>(
                 let result = client.leave_group_for_sign_out(&group_id).await;
                 // As `LeaveGroup`: drain the queued "member left" row and
                 // re-render the chat whatever the outcome.
-                publish_client_pending_projection_updates(
-                    client,
-                    events,
-                    account_id_hex,
-                    account_label,
-                );
-                publish_app_runtime_group_state_updated(
-                    Emit::Quiescent(client),
-                    events,
-                    account_id_hex,
-                    account_label,
-                    &group_id,
-                );
+                worker_events.publish_group_with_projections(client, &group_id);
                 let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
                 true
             })
@@ -9240,13 +8961,7 @@ fn account_worker_command_future<'a>(
                     scheduled_convergence.note_success(&resolved);
                 }
                 if matches!(result, Ok(true)) {
-                    publish_app_runtime_group_state_updated(
-                        Emit::Quiescent(client),
-                        events,
-                        account_id_hex,
-                        account_label,
-                        &resolved,
-                    );
+                    worker_events.publish_group_state(client, &resolved);
                 }
                 let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
                 true
@@ -9257,13 +8972,7 @@ fn account_worker_command_future<'a>(
                 let resolved = client.resolve_group_id(&group_id).unwrap_or(group_id);
                 let result = client.delete_group_local(&resolved).await;
                 if matches!(result, Ok(true)) {
-                    publish_app_runtime_group_state_updated(
-                        Emit::Quiescent(client),
-                        events,
-                        account_id_hex,
-                        account_label,
-                        &resolved,
-                    );
+                    worker_events.publish_group_state(client, &resolved);
                 }
                 let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
                 true
@@ -9732,25 +9441,11 @@ fn account_worker_command_future<'a>(
             token,
             respond,
         } => crate::client::boxed(move || async move {
-            match client
+            let result = match client
                 .prepare_confirm_group_rejoin_step(&welcome_id, &token)
                 .await
             {
-                Ok(crate::client::ConfirmRejoinStep::Immediate(result)) => {
-                    publish_client_pending_projection_updates(
-                        client,
-                        events,
-                        account_id_hex,
-                        account_label,
-                    );
-                    publish_client_pending_applied_summary(
-                        client,
-                        events,
-                        account_id_hex,
-                        account_label,
-                    );
-                    let _ = reply(respond, result, client);
-                }
+                Ok(crate::client::ConfirmRejoinStep::Immediate(result)) => result,
                 Ok(crate::client::ConfirmRejoinStep::NeedsFetch(fetch)) => {
                     if let Ok(permit) = media_http.permits.clone().try_acquire_owned() {
                         spawn_media_http(
@@ -9770,23 +9465,12 @@ fn account_worker_command_future<'a>(
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
                             .push_back(PendingConfirmRejoinTask { fetch, respond });
                     }
+                    return true;
                 }
-                Err(err) => {
-                    publish_client_pending_projection_updates(
-                        client,
-                        events,
-                        account_id_hex,
-                        account_label,
-                    );
-                    publish_client_pending_applied_summary(
-                        client,
-                        events,
-                        account_id_hex,
-                        account_label,
-                    );
-                    let _ = reply(respond, Err(err), client);
-                }
-            }
+                Err(err) => Err(err),
+            };
+            publish_pending_updates(client, events, account_id_hex, account_label);
+            let _ = reply(respond, result, client);
             true
         }),
         AccountWorkerCommand::DeclineGroupRejoin {
@@ -9815,26 +9499,11 @@ fn account_worker_command_future<'a>(
             delivery_id_hex,
             respond,
         } => crate::client::boxed(move || async move {
-            match client
+            let result = match client
                 .prepare_accept_external_tree_invite_step(&delivery_id_hex)
                 .await
             {
-                Ok(crate::client::AcceptExternalTreeInviteStep::Immediate(result)) => {
-                    publish_client_pending_projection_updates(
-                        client,
-                        events,
-                        account_id_hex,
-                        account_label,
-                    );
-                    publish_client_pending_applied_summary(
-                        client,
-                        events,
-                        account_id_hex,
-                        account_label,
-                    );
-                    publish_device_group_changes(client, events, account_id_hex, account_label);
-                    let _ = reply(respond, result, client);
-                }
+                Ok(crate::client::AcceptExternalTreeInviteStep::Immediate(result)) => result,
                 Ok(crate::client::AcceptExternalTreeInviteStep::NeedsFetch(fetch)) => {
                     if let Ok(permit) = media_http.permits.clone().try_acquire_owned() {
                         spawn_media_http(
@@ -9856,24 +9525,13 @@ fn account_worker_command_future<'a>(
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
                             .push_back(PendingAcceptExternalTreeInviteTask { fetch, respond });
                     }
+                    return true;
                 }
-                Err(err) => {
-                    publish_client_pending_projection_updates(
-                        client,
-                        events,
-                        account_id_hex,
-                        account_label,
-                    );
-                    publish_client_pending_applied_summary(
-                        client,
-                        events,
-                        account_id_hex,
-                        account_label,
-                    );
-                    publish_device_group_changes(client, events, account_id_hex, account_label);
-                    let _ = reply(respond, Err(err), client);
-                }
-            }
+                Err(err) => Err(err),
+            };
+            publish_pending_updates(client, events, account_id_hex, account_label);
+            publish_device_group_changes(client, events, account_id_hex, account_label);
+            let _ = reply(respond, result, client);
             true
         }),
         AccountWorkerCommand::DeclineExternalTreeInvite {
@@ -9914,13 +9572,7 @@ fn account_worker_command_future<'a>(
             crate::client::boxed(move || async move {
                 let result = client.accept_group_invite(&group_id);
                 if result.is_ok() {
-                    publish_app_runtime_group_state_updated(
-                        Emit::Quiescent(client),
-                        events,
-                        account_id_hex,
-                        account_label,
-                        &group_id,
-                    );
+                    worker_events.publish_group_state(client, &group_id);
                 }
                 let retry_after_response = result.is_ok();
                 let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
@@ -9944,19 +9596,7 @@ fn account_worker_command_future<'a>(
                 }
                 let result = client.decline_group_invite(&group_id).await;
                 if result.is_ok() {
-                    publish_client_pending_projection_updates(
-                        client,
-                        events,
-                        account_id_hex,
-                        account_label,
-                    );
-                    publish_app_runtime_group_state_updated(
-                        Emit::Quiescent(client),
-                        events,
-                        account_id_hex,
-                        account_label,
-                        &group_id,
-                    );
+                    worker_events.publish_group_with_projections(client, &group_id);
                 }
                 let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
                 true
@@ -9987,19 +9627,7 @@ fn account_worker_command_future<'a>(
         } => crate::client::boxed(move || async move {
             let result = client.promote_admin(&group_id, &member_ref).await;
             if result.is_ok() {
-                publish_client_pending_projection_updates(
-                    client,
-                    events,
-                    account_id_hex,
-                    account_label,
-                );
-                publish_app_runtime_group_state_updated(
-                    Emit::Quiescent(client),
-                    events,
-                    account_id_hex,
-                    account_label,
-                    &group_id,
-                );
+                worker_events.publish_group_with_projections(client, &group_id);
             }
             let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
             true
@@ -10011,19 +9639,7 @@ fn account_worker_command_future<'a>(
         } => crate::client::boxed(move || async move {
             let result = client.demote_admin(&group_id, &member_ref).await;
             if result.is_ok() {
-                publish_client_pending_projection_updates(
-                    client,
-                    events,
-                    account_id_hex,
-                    account_label,
-                );
-                publish_app_runtime_group_state_updated(
-                    Emit::Quiescent(client),
-                    events,
-                    account_id_hex,
-                    account_label,
-                    &group_id,
-                );
+                worker_events.publish_group_with_projections(client, &group_id);
             }
             let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
             true
@@ -10032,19 +9648,7 @@ fn account_worker_command_future<'a>(
             crate::client::boxed(move || async move {
                 let result = client.self_demote_admin(&group_id).await;
                 if result.is_ok() {
-                    publish_client_pending_projection_updates(
-                        client,
-                        events,
-                        account_id_hex,
-                        account_label,
-                    );
-                    publish_app_runtime_group_state_updated(
-                        Emit::Quiescent(client),
-                        events,
-                        account_id_hex,
-                        account_label,
-                        &group_id,
-                    );
+                    worker_events.publish_group_with_projections(client, &group_id);
                 }
                 let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
                 true
@@ -10060,19 +9664,7 @@ fn account_worker_command_future<'a>(
                 .update_group_profile(&group_id, name.as_deref(), description.as_deref())
                 .await;
             if result.is_ok() {
-                publish_client_pending_projection_updates(
-                    client,
-                    events,
-                    account_id_hex,
-                    account_label,
-                );
-                publish_app_runtime_group_state_updated(
-                    Emit::Quiescent(client),
-                    events,
-                    account_id_hex,
-                    account_label,
-                    &group_id,
-                );
+                worker_events.publish_group_with_projections(client, &group_id);
             }
             let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
             true
@@ -10087,19 +9679,7 @@ fn account_worker_command_future<'a>(
                 .update_group_image(&group_id, plaintext, &media_type)
                 .await;
             if result.is_ok() {
-                publish_client_pending_projection_updates(
-                    client,
-                    events,
-                    account_id_hex,
-                    account_label,
-                );
-                publish_app_runtime_group_state_updated(
-                    Emit::Quiescent(client),
-                    events,
-                    account_id_hex,
-                    account_label,
-                    &group_id,
-                );
+                worker_events.publish_group_with_projections(client, &group_id);
             }
             let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
             true
@@ -10139,7 +9719,7 @@ fn account_worker_command_future<'a>(
             if let Some(queued) = queued {
                 (*queued).finish(TelemetryOutcome::Success);
             }
-            let telemetry = shared.observer.performance().clone();
+            let telemetry = shared.observer.performance();
             let execution = telemetry.observe(RuntimeOp::SendExecution);
             let send_started_at = PerformanceTimer::start();
             telemetry.record(
@@ -10147,30 +9727,13 @@ fn account_worker_command_future<'a>(
                 enqueued_at.elapsed(),
                 true,
             );
-            let mut first_projection = true;
             client.send_telemetry = Some(telemetry.clone());
             let result = client
                 .send_message_draft_with_local_projection(
                     &group_id,
                     *revision,
                     attachments,
-                    |update| {
-                        if first_projection {
-                            telemetry.record(
-                                AppPerformanceOperation::OutboundMessageLocalProjection,
-                                enqueued_at.elapsed(),
-                                true,
-                            );
-                            first_projection = false;
-                        }
-                        publish_app_runtime_projection_update(
-                            Emit::Unpublished(Unpublished::LocalEcho),
-                            events,
-                            account_id_hex,
-                            account_label,
-                            update,
-                        );
-                    },
+                    worker_events.local_echo(telemetry, enqueued_at),
                 )
                 .await;
             client.send_telemetry = None;
@@ -10198,9 +9761,7 @@ fn account_worker_command_future<'a>(
                 group_id,
                 payload,
                 respond,
-                events,
-                account_id_hex,
-                account_label,
+                worker_events,
                 shared,
                 storage_permit,
             )
@@ -10220,7 +9781,7 @@ fn account_worker_command_future<'a>(
                 enqueued_at.elapsed(),
                 true,
             );
-            let mut first_projection = true;
+            let local_echo = worker_events.local_echo(shared.observer.performance(), enqueued_at);
             client.send_telemetry = Some(shared.observer.performance().clone());
             let result = match *intent {
                 AppMessageIntent::Reaction {
@@ -10236,44 +9797,12 @@ fn account_worker_command_future<'a>(
                             &emoji,
                             tags,
                             attachments,
-                            |update| {
-                                if first_projection {
-                                    shared.observer.performance().record(
-                                        AppPerformanceOperation::OutboundMessageLocalProjection,
-                                        enqueued_at.elapsed(),
-                                        true,
-                                    );
-                                    first_projection = false;
-                                }
-                                publish_app_runtime_projection_update(
-                                    Emit::Unpublished(Unpublished::LocalEcho),
-                                    events,
-                                    account_id_hex,
-                                    account_label,
-                                    update,
-                                );
-                            },
+                            local_echo,
                         )
                         .await
                 }
                 intent => client
-                    .send_app_event_with_local_projection(&group_id, intent, |update| {
-                        if first_projection {
-                            shared.observer.performance().record(
-                                AppPerformanceOperation::OutboundMessageLocalProjection,
-                                enqueued_at.elapsed(),
-                                true,
-                            );
-                            first_projection = false;
-                        }
-                        publish_app_runtime_projection_update(
-                            Emit::Unpublished(Unpublished::LocalEcho),
-                            events,
-                            account_id_hex,
-                            account_label,
-                            update,
-                        );
-                    })
+                    .send_app_event_with_local_projection(&group_id, intent, local_echo)
                     .await
                     .map(|(_event, summary)| summary),
             };
@@ -10460,19 +9989,7 @@ fn account_worker_command_future<'a>(
                 let _unit = unit.enter(WorkerUnit::Convergence);
                 let result = client.retry_group_convergence(&group_id).await;
                 if result.is_ok() {
-                    publish_client_pending_projection_updates(
-                        client,
-                        events,
-                        account_id_hex,
-                        account_label,
-                    );
-                    publish_app_runtime_group_state_updated(
-                        Emit::Quiescent(client),
-                        events,
-                        account_id_hex,
-                        account_label,
-                        &group_id,
-                    );
+                    worker_events.publish_group_with_projections(client, &group_id);
                 }
                 let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
                 true
@@ -10966,8 +10483,7 @@ async fn publish_next_local_submission(
             update,
         );
     }
-    publish_client_pending_projection_updates(client, events, account_id_hex, account_label);
-    publish_client_pending_applied_summary(client, events, account_id_hex, account_label);
+    publish_pending_updates(client, events, account_id_hex, account_label);
     Some(retry)
 }
 
@@ -10982,9 +10498,7 @@ async fn send_message_on_worker(
     group_id: GroupId,
     payload: Vec<u8>,
     respond: oneshot::Sender<Result<SendSummary, AppError>>,
-    events: &broadcast::Sender<MarmotAppEvent>,
-    account_id_hex: &str,
-    account_label: &str,
+    worker_events: WorkerEvents<'_>,
     shared: &RuntimeSharedServices,
     storage_permit: Option<crate::DiagnosticsPermit>,
 ) {
@@ -11001,26 +10515,10 @@ async fn send_message_on_worker(
         enqueued_at.elapsed(),
         true,
     );
-    let mut first_projection = true;
+    let local_echo = worker_events.local_echo(shared.observer.performance(), enqueued_at);
     client.send_telemetry = Some(shared.observer.performance().clone());
     let result = client
-        .send_with_local_projection(&group_id, &payload, |update| {
-            if first_projection {
-                shared.observer.performance().record(
-                    AppPerformanceOperation::OutboundMessageLocalProjection,
-                    enqueued_at.elapsed(),
-                    true,
-                );
-                first_projection = false;
-            }
-            publish_app_runtime_projection_update(
-                Emit::Unpublished(Unpublished::LocalEcho),
-                events,
-                account_id_hex,
-                account_label,
-                update,
-            );
-        })
+        .send_with_local_projection(&group_id, &payload, local_echo)
         .await;
     client.send_telemetry = None;
     execution.finish_app(&result);
@@ -11851,9 +11349,7 @@ struct ReceiveTailContext<'a> {
 struct InviteMembersWorkerArgs<'a> {
     unit: &'a WorkerUnitGauge,
     shared: &'a RuntimeSharedServices,
-    events: &'a broadcast::Sender<MarmotAppEvent>,
-    account_id_hex: &'a str,
-    account_label: &'a str,
+    worker_events: WorkerEvents<'a>,
     storage_permit: Option<crate::DiagnosticsPermit>,
     commands: &'a mut WorkerInbox,
     pending: &'a mut VecDeque<QueuedCommand>,
@@ -11882,9 +11378,7 @@ where
     let InviteMembersWorkerArgs {
         unit,
         shared,
-        events,
-        account_id_hex,
-        account_label,
+        worker_events,
         storage_permit,
         commands,
         pending,
@@ -11934,19 +11428,7 @@ where
         // (mdk#3466 L3).
         let wave_counted = canonical.then(|| client.count_welcome_wave());
         if canonical {
-            publish_client_pending_projection_updates(
-                client,
-                events,
-                account_id_hex,
-                account_label,
-            );
-            publish_app_runtime_group_state_updated(
-                Emit::Quiescent(client),
-                events,
-                account_id_hex,
-                account_label,
-                &group_id,
-            );
+            worker_events.publish_group_with_projections(client, &group_id);
         }
         send_reply(client, shared, storage_permit.as_ref(), outcome);
         drop(invite_unit);
@@ -11967,12 +11449,7 @@ where
                             .start_unpublished_welcome_delivery(Some(&telemetry))
                             .await;
                         drop(wave_counted);
-                        publish_pending_welcome_delivery_events(
-                            events,
-                            account_id_hex,
-                            account_label,
-                            client,
-                        );
+                        worker_events.publish_pending_welcomes(client);
                     },
                     commands,
                     pending,
@@ -12194,6 +11671,17 @@ struct RuntimeSummaryPublication {
     no_subscribers: u64,
 }
 
+impl RuntimeSummaryPublication {
+    fn record(&mut self, accepted: bool) {
+        self.attempted += 1;
+        if accepted {
+            self.accepted += 1;
+        } else {
+            self.no_subscribers += 1;
+        }
+    }
+}
+
 /// Broadcast committed projection progress without retaining snapshots. Only
 /// bounded aggregate counts remain for the existing v5 publication outcome.
 struct ProjectionPublicationProgress {
@@ -12225,13 +11713,7 @@ impl ProjectionPublicationProgress {
             &self.account_label,
             update,
         );
-        let mut publication = self.publication.lock().unwrap();
-        publication.attempted += 1;
-        if accepted {
-            publication.accepted += 1;
-        } else {
-            publication.no_subscribers += 1;
-        }
+        self.publication.lock().unwrap().record(accepted);
     }
 
     fn take_publication(&self) -> RuntimeSummaryPublication {
@@ -12247,22 +11729,14 @@ fn publish_app_runtime_summary(
     summary: &SyncSummary,
 ) -> RuntimeSummaryPublication {
     let mut publication = RuntimeSummaryPublication::default();
-    let mut published = false;
     let mut send = |event| {
-        publication.attempted += 1;
-        let event_at = if !published {
-            published = true;
-            at
-        } else if let Emit::Quiescent(_) = at {
-            Emit::Unpublished(Unpublished::PublishedForSummary)
-        } else {
-            at
+        let event_at = match at {
+            Emit::Quiescent(_) if publication.attempted != 0 => {
+                Emit::Unpublished(Unpublished::PublishedForSummary)
+            }
+            _ => at,
         };
-        if emit(event_at, events, event) {
-            publication.accepted += 1;
-        } else {
-            publication.no_subscribers += 1;
-        }
+        publication.record(emit(event_at, events, event));
     };
     for group_id in &summary.joined_groups {
         send(MarmotAppEvent::GroupJoined {
@@ -12468,6 +11942,16 @@ fn publish_settled_invitations(
     }
 }
 
+fn publish_pending_updates(
+    client: &mut AppClient,
+    events: &broadcast::Sender<MarmotAppEvent>,
+    account_id_hex: &str,
+    account_label: &str,
+) {
+    publish_client_pending_projection_updates(client, events, account_id_hex, account_label);
+    publish_client_pending_applied_summary(client, events, account_id_hex, account_label);
+}
+
 fn publish_client_pending_projection_updates(
     client: &mut AppClient,
     events: &broadcast::Sender<MarmotAppEvent>,
@@ -12476,18 +11960,13 @@ fn publish_client_pending_projection_updates(
 ) {
     let mut publication = RuntimeSummaryPublication::default();
     for update in client.take_pending_projection_updates() {
-        publication.attempted += 1;
-        if publish_app_runtime_projection_update(
+        publication.record(publish_app_runtime_projection_update(
             Emit::Quiescent(client),
             events,
             account_id_hex,
             account_label,
             update,
-        ) {
-            publication.accepted += 1;
-        } else {
-            publication.no_subscribers += 1;
-        }
+        ));
     }
     record_runtime_publication(
         client,
@@ -12507,7 +11986,12 @@ fn publish_client_pending_projection_updates(
     }
     // Welcomes a publish could not deliver ride the same drain, whichever
     // path published them (mdk#2628 3.5a).
-    publish_pending_welcome_delivery_events(events, account_id_hex, account_label, client);
+    WorkerEvents {
+        events,
+        account_id_hex,
+        account_label,
+    }
+    .publish_pending_welcomes(client);
     // Superseded own commits ride the same drain: every worker seam that can
     // observe convergence effects already flushes projection updates here.
     for report in client.take_pending_superseded_change_events() {
@@ -12936,43 +12420,45 @@ pub(crate) fn publish_app_runtime_group_state_updated(
     );
 }
 
-/// Broadcast a `WelcomeDeliveryPending` event for each Welcome a publish
-/// queued for re-delivery (mdk#352), so subscribers learn delivery remains
-/// pending without polling the durable queue. This is not non-delivery evidence.
-fn publish_pending_welcome_delivery_events(
-    events: &broadcast::Sender<MarmotAppEvent>,
-    account_id_hex: &str,
-    account_label: &str,
-    client: &mut AppClient,
-) {
-    for pending in client.take_pending_welcome_delivery_events() {
-        let Ok(group_id_bytes) = hex::decode(&pending.group_id_hex) else {
-            continue;
-        };
-        let _ = emit(
-            Emit::Quiescent(client),
+impl WorkerEvents<'_> {
+    /// Broadcast a `WelcomeDeliveryPending` event for each Welcome a publish
+    /// queued for re-delivery (mdk#352), so subscribers learn delivery remains
+    /// pending without polling the durable queue. This is not non-delivery evidence.
+    fn publish_pending_welcomes(self, client: &mut AppClient) {
+        let Self {
             events,
-            MarmotAppEvent::WelcomeDeliveryPending {
-                account_id_hex: account_id_hex.to_owned(),
-                account_label: account_label.to_owned(),
-                group_id: GroupId::new(group_id_bytes),
-                message_id_hex: pending.message_id_hex,
-                recipient_hex: pending.recipient_hex,
-                size_class: pending.size_class,
-            },
-        );
-    }
-    // Invite delivery changes ride the same drains (mdk#1706).
-    for delivery in client.take_invite_delivery_changes() {
-        let _ = emit(
-            Emit::Quiescent(client),
-            events,
-            MarmotAppEvent::InviteDeliveryChanged {
-                account_id_hex: account_id_hex.to_owned(),
-                account_label: account_label.to_owned(),
-                delivery,
-            },
-        );
+            account_id_hex,
+            account_label,
+        } = self;
+        for pending in client.take_pending_welcome_delivery_events() {
+            let Ok(group_id_bytes) = hex::decode(&pending.group_id_hex) else {
+                continue;
+            };
+            let _ = emit(
+                Emit::Quiescent(client),
+                events,
+                MarmotAppEvent::WelcomeDeliveryPending {
+                    account_id_hex: account_id_hex.to_owned(),
+                    account_label: account_label.to_owned(),
+                    group_id: GroupId::new(group_id_bytes),
+                    message_id_hex: pending.message_id_hex,
+                    recipient_hex: pending.recipient_hex,
+                    size_class: pending.size_class,
+                },
+            );
+        }
+        // Invite delivery changes ride the same drains (mdk#1706).
+        for delivery in client.take_invite_delivery_changes() {
+            let _ = emit(
+                Emit::Quiescent(client),
+                events,
+                MarmotAppEvent::InviteDeliveryChanged {
+                    account_id_hex: account_id_hex.to_owned(),
+                    account_label: account_label.to_owned(),
+                    delivery,
+                },
+            );
+        }
     }
 }
 
