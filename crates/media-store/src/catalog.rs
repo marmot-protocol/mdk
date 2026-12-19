@@ -23,12 +23,9 @@ impl FileId {
     }
 
     pub(crate) fn parse_hex(name: &str) -> Option<Self> {
-        if name.len() != FILE_ID_BYTES * 2 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        hex::decode(name)
-            .ok()
-            .and_then(|bytes| Self::from_slice(&bytes))
+        let mut bytes = [0; FILE_ID_BYTES];
+        hex::decode_to_slice(name, &mut bytes).ok()?;
+        Some(Self(bytes))
     }
 }
 

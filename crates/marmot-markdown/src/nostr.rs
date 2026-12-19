@@ -2,7 +2,7 @@
 //! untrusted destination classification.
 
 use crate::ast::{AutolinkKind, LinkDestinationKind, NostrHrp};
-use crate::tables::{BECH32_VALUES, is_alpha, is_boundary_byte, is_scheme_cont};
+use crate::tables::{BECH32_VALUES, fast_trim, is_alpha, is_boundary_byte, is_scheme_cont};
 
 const BECH32_CHECKSUM_BYTES: usize = 6;
 const MAX_BECH32_BYTES: usize = 1024;
@@ -86,27 +86,9 @@ fn is_public_bech32(s: &[u8]) -> bool {
     matches!(classify_bech32(s, 0), Some((_, end)) if end == s.len())
 }
 
-#[inline]
-fn fast_trim_bytes(destination: &str) -> &[u8] {
-    let b = destination.as_bytes();
-    let mut lo = 0;
-    let mut hi = b.len();
-    while lo < hi && matches!(b[lo], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
-        lo += 1;
-    }
-    while hi > lo && matches!(b[hi - 1], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
-        hi -= 1;
-    }
-    if lo < hi && (b[lo] >= 0x80 || b[hi - 1] >= 0x80) {
-        destination[lo..hi].trim().as_bytes()
-    } else {
-        &b[lo..hi]
-    }
-}
-
 /// Classify an untrusted link/image/autolink destination.
 pub(crate) fn classify_link_destination(destination: &str) -> LinkDestinationKind {
-    let s = fast_trim_bytes(destination);
+    let s = fast_trim(destination).0.as_bytes();
     let Some(&first) = s.first() else {
         return LinkDestinationKind::Relative;
     };

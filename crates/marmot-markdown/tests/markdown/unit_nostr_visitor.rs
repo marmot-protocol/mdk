@@ -1,69 +1,21 @@
 use std::path::Path;
 
-use marmot_markdown::{Block, Inline, NostrHrp, for_each_inline_nostr_entity, parse};
+use crate::common::walk_block_inlines;
+use marmot_markdown::{Inline, for_each_inline_nostr_entity, parse};
 
 const SAMPLE_NPUB: &str = "npub1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsut42";
 const SAMPLE_NPROFILE: &str = "nprofile1qqsrhuxx8l9ex335q7he0f09aej04zpazpl0ne2cgukyawd24mayt8gpp4mhxue69uhhytnc9e3k7mgpz4mhxue69uhkg6nzv9ejuumpv34kytnrdaksjlyr9p";
 const SAMPLE_NOTE: &str = "note1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq96m56s";
 const SAMPLE_NSEC: &str = "nsec1vl029mgpspedva04g90vltkh6fvh240zqtv9k0t9af8935ke9laqsnlfe5";
 
-fn collect_inlines(inlines: &[Inline], out: &mut Vec<(NostrHrp, String)>) {
-    for inline in inlines {
-        match inline {
-            Inline::NostrMention(entity) | Inline::NostrUri(entity) => {
-                out.push((entity.hrp, entity.bech32.clone()));
-            }
-            Inline::Emph(children)
-            | Inline::Strong(children)
-            | Inline::Strikethrough(children)
-            | Inline::Link { children, .. }
-            | Inline::Image { alt: children, .. } => collect_inlines(children, out),
-            Inline::Text(_)
-            | Inline::Code(_)
-            | Inline::Math(_)
-            | Inline::SoftBreak
-            | Inline::HardBreak
-            | Inline::Autolink { .. }
-            | Inline::Timestamp { .. } => {}
-        }
-    }
-}
-
-fn collect_blocks(blocks: &[Block], out: &mut Vec<(NostrHrp, String)>) {
-    for block in blocks {
-        match block {
-            Block::Paragraph { inlines } | Block::Heading { inlines, .. } => {
-                collect_inlines(inlines, out);
-            }
-            Block::BlockQuote { blocks, .. } => collect_blocks(blocks, out),
-            Block::List { items, .. } => {
-                for item in items {
-                    collect_blocks(&item.blocks, out);
-                }
-            }
-            Block::Table { header, rows, .. } => {
-                for cell in header {
-                    collect_inlines(&cell.inlines, out);
-                }
-                for row in rows {
-                    for cell in row {
-                        collect_inlines(&cell.inlines, out);
-                    }
-                }
-            }
-            Block::Details { summary, body, .. } => {
-                collect_inlines(summary, out);
-                collect_blocks(body, out);
-            }
-            Block::ThematicBreak | Block::CodeBlock { .. } | Block::MathBlock { .. } => {}
-        }
-    }
-}
-
 fn assert_visitor_matches_parse(input: &str) {
     let doc = parse(input);
     let mut expected = Vec::new();
-    collect_blocks(&doc.blocks, &mut expected);
+    walk_block_inlines(&doc.blocks, |inline, _| {
+        if let Inline::NostrMention(entity) | Inline::NostrUri(entity) = inline {
+            expected.push((entity.hrp, entity.bech32.clone()));
+        }
+    });
 
     let mut actual = Vec::new();
     for_each_inline_nostr_entity(input, |hrp, bech32| {
@@ -114,8 +66,7 @@ fn visitor_matches_parse_when_deep_emphasis_rejects_link_wrapping_nostr_dest() {
     // Check explicit nesting depth transitions around 94/95/96 with nested images/links.
     for depth in [93usize, 94, 95, 96, 98] {
         let open = "*".repeat(depth * 2);
-        let close = "*".repeat(depth * 2);
-        let input = format!("[{open}x{close}](nostr:{SAMPLE_NPUB})");
+        let input = format!("[{open}x{open}](nostr:{SAMPLE_NPUB})");
         assert_visitor_matches_parse(&input);
 
         let img_open = "![".repeat(depth);

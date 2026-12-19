@@ -70,24 +70,15 @@ fn assert_golden(name: &str) {
 
     // Report the first differing line to keep failures actionable without
     // dumping the whole AST.
-    let mut first_diff: Option<(usize, String, String)> = None;
-    for (i, (e, a)) in expected.lines().zip(actual.lines()).enumerate() {
-        if e != a {
-            first_diff = Some((i + 1, e.to_string(), a.to_string()));
-            break;
+    let mut e = expected.lines();
+    let mut a = actual.lines();
+    let mut line = 1;
+    let (e_line, a_line) = loop {
+        match (e.next(), a.next()) {
+            (Some(left), Some(right)) if left == right => line += 1,
+            (left, right) => break (left.unwrap_or("<EOF>"), right.unwrap_or("<EOF>")),
         }
-    }
-    let (line, e_line, a_line) = first_diff.unwrap_or_else(|| {
-        // Length-only differences (e.g. trailing lines): point at the first
-        // unmatched tail.
-        let exp_lines: Vec<&str> = expected.lines().collect();
-        let act_lines: Vec<&str> = actual.lines().collect();
-        let i = exp_lines.len().min(act_lines.len());
-        let e = exp_lines.get(i).copied().unwrap_or("<EOF>").to_string();
-        let a = act_lines.get(i).copied().unwrap_or("<EOF>").to_string();
-        (i + 1, e, a)
-    });
-
+    };
     panic!(
         "golden mismatch for `{name}`\n  fixture: {}\n  first diff at line {line}:\n    expected: {e_line}\n    actual:   {a_line}\n  hint: run `{UPDATE_ENV}=1 cargo test -p marmot-markdown --test markdown golden::` to update\n",
         json_path.display(),

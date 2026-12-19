@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use crate::tables::{is_alnum, is_alpha, is_attr_cont};
+use crate::tables::{is_alnum, is_alpha, is_attr_cont, skip_inline_ws};
 
 pub(crate) const MAX_DETAILS_TAG_BYTES: usize = 4096;
 pub(crate) const MAX_DETAILS_SCAN_BYTES: usize = 65536;
@@ -36,17 +36,7 @@ fn details_charge(n: usize) {
 }
 
 pub(crate) fn details_window(input: &str) -> usize {
-    floor_char_boundary(input, input.len().min(MAX_DETAILS_SCAN_BYTES))
-}
-
-#[inline]
-fn floor_char_boundary(s: &str, end: usize) -> usize {
-    let b = s.as_bytes();
-    let mut i = end.min(b.len());
-    while i > 0 && i < b.len() && (b[i] & 0xc0) == 0x80 {
-        i -= 1;
-    }
-    i
+    input.floor_char_boundary(MAX_DETAILS_SCAN_BYTES)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -156,46 +146,24 @@ impl SummaryCollector {
     pub(crate) fn push_line(&mut self, next_line: &str, max_bytes: usize) -> SummaryContinue {
         details_charge(1);
         let (next, _) = trim_leading(next_line);
-        if next.as_bytes().first() == Some(&b'<') && summary_looks_open(next) {
+        if summary_looks_open(next) {
             return SummaryContinue::Malformed;
         }
         self.push_segment(next, max_bytes, false)
     }
 
-    pub(crate) fn finalize(&self) -> Option<(String, Vec<String>)> {
-        for closer in &self.deferred_closers {
-            if !closer.trailing_ws_only {
-                continue;
-            }
-            let text = self.inner();
-            if closer.rel_start > text.len() || closer.tag_end > text.len() {
-                return None;
-            }
-            let bytes = text.as_bytes();
-            let mut lines = Vec::new();
-            let mut start = closer.tag_end;
-            while start < bytes.len() && bytes[start] != b'\n' {
-                start += 1;
-            }
-            if start < bytes.len() {
-                start += 1;
-                let mut i = start;
-                while i <= bytes.len() {
-                    if i == bytes.len() || bytes[i] == b'\n' {
-                        lines.push(text[start..i].to_owned());
-                        start = i + 1;
-                    }
-                    i += 1;
-                }
-            }
-            let inner = text[..summary_inner_end(closer.rel_start, bytes)].to_owned();
-            return Some((inner, lines));
-        }
-        None
+    pub(crate) fn finalize(&self) -> Option<(String, usize)> {
+        let closer = self.deferred_closers.iter().find(|c| c.trailing_ws_only)?;
+        let leftover = self.bytes[closer.tag_end..]
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count();
+        let end = summary_inner_end(closer.rel_start, &self.bytes);
+        Some((self.inner()[..end].to_owned(), leftover))
     }
 
     fn push_segment(&mut self, text: &str, max_bytes: usize, first: bool) -> SummaryContinue {
-        let take = floor_char_boundary(text, text.len().min(max_bytes));
+        let take = text.floor_char_boundary(max_bytes);
         let sliced = &text[..take];
         let join = !first && !self.bytes.is_empty();
         let from = self.bytes.len() + usize::from(join);
@@ -320,13 +288,10 @@ fn trailing_ws(text: &[u8], from: usize) -> bool {
 
 pub(crate) fn parse_details_opener_line(line: &str) -> Option<DetailsOpen> {
     details_charge(1);
-    let (body, start) = trim_line(line);
-    let b = body.as_bytes();
-    if b.first() != Some(&b'<') {
-        return None;
-    }
+    let (body, start) = trim_leading(line);
+    let b = body.trim_end_matches([' ', '\t']).as_bytes();
     let parsed = parse_open(b, b"details")?;
-    if parsed.self_closing || !only_ws(&b[parsed.tag_end..]) {
+    if parsed.self_closing || parsed.tag_end != b.len() {
         return None;
     }
     Some(DetailsOpen {
@@ -337,13 +302,10 @@ pub(crate) fn parse_details_opener_line(line: &str) -> Option<DetailsOpen> {
 
 pub(crate) fn parse_details_closer_line(line: &str) -> Option<DetailsClose> {
     details_charge(1);
-    let (body, start) = trim_line(line);
-    let b = body.as_bytes();
-    if b.first() != Some(&b'<') {
-        return None;
-    }
+    let (body, start) = trim_leading(line);
+    let b = body.trim_end_matches([' ', '\t']).as_bytes();
     let tag_end = parse_close(b, b"details")?;
-    if !only_ws(&b[tag_end..]) {
+    if tag_end != b.len() {
         return None;
     }
     Some(DetailsClose {
@@ -375,7 +337,7 @@ pub(crate) fn parse_summary_line_bounded(line: &str, max_bytes: usize) -> Summar
     }
     let budget = max_bytes.saturating_sub(open.tag_end);
     let rest = &body[open.tag_end..];
-    let take = floor_char_boundary(rest, rest.len().min(budget));
+    let take = rest.floor_char_boundary(budget);
     let sliced = &rest[..take];
     let sb = sliced.as_bytes();
     // Single-pass zero-allocation scan for one-line summaries; fall back to
@@ -441,7 +403,6 @@ fn parse_open(text: &[u8], name: &[u8]) -> Option<ParsedOpen> {
         return None;
     }
     let mut has_open = false;
-    let mut self_closing = false;
     loop {
         if i > MAX_DETAILS_TAG_BYTES {
             return None;
@@ -452,18 +413,13 @@ fn parse_open(text: &[u8], name: &[u8]) -> Option<ParsedOpen> {
             return None;
         }
         match text[i] {
-            b'>' => {
-                return Some(ParsedOpen {
-                    tag_end: i + 1,
-                    has_open_attr: has_open,
-                    self_closing,
-                });
-            }
-            b'/' => {
-                self_closing = true;
-                i = skip_ws(text, i + 1);
-                if !byte_is(text, i, b'>') || i + 1 > MAX_DETAILS_TAG_BYTES {
-                    return None;
+            b'>' | b'/' => {
+                let self_closing = text[i] == b'/';
+                if self_closing {
+                    i = skip_ws(text, i + 1);
+                    if !byte_is(text, i, b'>') || i + 1 > MAX_DETAILS_TAG_BYTES {
+                        return None;
+                    }
                 }
                 return Some(ParsedOpen {
                     tag_end: i + 1,
@@ -476,9 +432,7 @@ fn parse_open(text: &[u8], name: &[u8]) -> Option<ParsedOpen> {
                 if end > MAX_DETAILS_TAG_BYTES {
                     return None;
                 }
-                if is_open {
-                    has_open = true;
-                }
+                has_open |= is_open;
                 i = end;
             }
         }
@@ -583,31 +537,8 @@ fn skip_ws(text: &[u8], mut i: usize) -> usize {
 }
 
 #[inline]
-fn only_ws(text: &[u8]) -> bool {
-    text.iter().all(|&b| b == b' ' || b == b'\t')
-}
-
-#[inline]
-fn trim_line(line: &str) -> (&str, usize) {
-    let b = line.as_bytes();
-    let mut start = 0;
-    let mut end = b.len();
-    while start < end && (b[start] == b' ' || b[start] == b'\t') {
-        start += 1;
-    }
-    while end > start && (b[end - 1] == b' ' || b[end - 1] == b'\t') {
-        end -= 1;
-    }
-    (&line[start..end], start)
-}
-
-#[inline]
 fn trim_leading(line: &str) -> (&str, usize) {
-    let b = line.as_bytes();
-    let mut start = 0;
-    while start < b.len() && (b[start] == b' ' || b[start] == b'\t') {
-        start += 1;
-    }
+    let start = skip_inline_ws(line.as_bytes(), 0);
     (&line[start..], start)
 }
 
@@ -803,12 +734,11 @@ mod tests {
         assert!(details_work_get() < 200 * 64);
     }
 
-    #[test]
-    fn details_first_ticks_linear() {
+    fn check_ticks(prefix: &str) {
         let mut prev = 0u64;
         for n in [4_000usize, 8_000, 16_000, 32_000] {
             details_work_reset();
-            let md = format!("<details>\n{}\n</details>", "`".repeat(n));
+            let md = format!("<details>\n{prefix}{}\n</details>", "`".repeat(n));
             let _ = parse(&md);
             let work = details_work_get();
             assert!(work <= (n as u64) * 16 + 4_096);
@@ -817,6 +747,11 @@ mod tests {
             }
             prev = work;
         }
+    }
+
+    #[test]
+    fn details_first_ticks_linear() {
+        check_ticks("");
         details_work_reset();
         let near_cap = 65_519usize.min(MAX_DETAILS_SCAN_BYTES - 16);
         let md = format!("<details>\n{}\n</details>", "`".repeat(near_cap));
@@ -826,18 +761,7 @@ mod tests {
 
     #[test]
     fn details_summary_ticks_linear() {
-        let mut prev = 0u64;
-        for n in [4_000usize, 8_000, 16_000, 32_000] {
-            details_work_reset();
-            let md = format!("<details>\n<summary>{}\n</details>", "`".repeat(n));
-            let _ = parse(&md);
-            let work = details_work_get();
-            assert!(work <= (n as u64) * 16 + 4_096);
-            if prev > 0 {
-                assert!(work <= prev * 3);
-            }
-            prev = work;
-        }
+        check_ticks("<summary>");
     }
 
     #[test]
