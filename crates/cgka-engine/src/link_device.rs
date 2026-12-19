@@ -44,19 +44,16 @@
 //! device-group Commit to the same key-binding rules.
 
 use crate::engine::Engine;
-use crate::message_processor::route_wrapped_group_message;
 use crate::provider::EngineOpenMlsProvider;
 use cgka_traits::app_components::{
     DEVICE_ROSTER_COMPONENT_ID, DeviceRosterOperationV1, RejectedSlotReasonV1,
     decode_device_roster_update_v1, decode_device_roster_v1,
 };
 use cgka_traits::engine::{KeyPackage, SendResult};
-use cgka_traits::engine_state::{
-    EpochState, InvalidTransition, PendingStateRef, StagedCommitHandle,
-};
+use cgka_traits::engine_state::{EpochState, InvalidTransition};
 use cgka_traits::error::EngineError;
 use cgka_traits::storage::StorageProvider;
-use cgka_traits::transport::{EncryptedPayload, Timestamp};
+use cgka_traits::transport::Timestamp;
 use cgka_traits::types::{EpochId, GroupId};
 use openmls::group::MlsGroup;
 use openmls::messages::proposals::{AppDataUpdateProposal, Proposal};
@@ -66,6 +63,34 @@ const INTENT: &str = "LinkDevice";
 const UNLINK_INTENT: &str = "UnlinkDevice";
 
 impl<S: StorageProvider> Engine<S> {
+    fn device_group_for_edit(
+        &self,
+        group_id: &GroupId,
+        intent: &'static str,
+    ) -> Result<(MlsGroup, cgka_traits::group::Group), EngineError> {
+        let mls_group = self.load_mls_group(group_id)?;
+        // A Commit in flight: refused like unsettled convergence, never
+        // queued. The terminal states were refused before this.
+        if self
+            .epoch_manager
+            .state(group_id)
+            .is_some_and(|state| !matches!(state, EpochState::Stable { .. }))
+        {
+            return Err(EngineError::LinkDeviceUnsettled {
+                group_id: group_id.clone(),
+            });
+        }
+        if !crate::app_components::group_requires_device_roster(&mls_group)? {
+            return Err(EngineError::InvalidTransition(InvalidTransition {
+                from: "DeviceRosterNotRequired",
+                to: intent,
+                reason: "the group does not require marmot.account.device-roster.v1",
+            }));
+        }
+        crate::app_components::require_admin(&mls_group, group_id, self.identity.self_id())?;
+        Ok((mls_group, self.live_group_record(group_id)?))
+    }
+
     pub(crate) fn do_send_link_device(
         &mut self,
         group_id: GroupId,
@@ -75,25 +100,7 @@ impl<S: StorageProvider> Engine<S> {
     ) -> Result<SendResult, EngineError> {
         self.epoch_manager.ensure_pending_space()?;
         let provider = EngineOpenMlsProvider::<S>::new(&self.crypto, self.storage.mls_storage());
-        let mut mls_group = self.load_mls_group(&group_id)?;
-        // A Commit in flight: refused like unsettled convergence, never
-        // queued. The terminal states were refused before this.
-        if self
-            .epoch_manager
-            .state(&group_id)
-            .is_some_and(|state| !matches!(state, EpochState::Stable { .. }))
-        {
-            return Err(EngineError::LinkDeviceUnsettled { group_id });
-        }
-        if !crate::app_components::group_requires_device_roster(&mls_group)? {
-            return Err(EngineError::InvalidTransition(InvalidTransition {
-                from: "DeviceRosterNotRequired",
-                to: INTENT,
-                reason: "the group does not require marmot.account.device-roster.v1",
-            }));
-        }
-        crate::app_components::require_admin(&mls_group, &group_id, self.identity.self_id())?;
-        let existing = self.live_group_record(&group_id)?;
+        let (mut mls_group, existing) = self.device_group_for_edit(&group_id, INTENT)?;
         let parsed_kp = self.link_key_package(&mls_group, &existing, &key_package)?;
         validate_link_roster_update(&roster_update)?;
 
@@ -117,7 +124,6 @@ impl<S: StorageProvider> Engine<S> {
         )?;
         let welcome_out = welcome_out
             .ok_or_else(|| EngineError::Backend("link device produced no Welcome".into()))?;
-        let own_leaf_index = mls_group.own_leaf_index();
         let staged_commit = mls_group
             .pending_commit()
             .ok_or_else(|| EngineError::Backend("link device produced no pending commit".into()))?;
@@ -127,22 +133,7 @@ impl<S: StorageProvider> Engine<S> {
             self.identity.self_id(),
             staged_commit,
         )?;
-        crate::app_components::validate_app_component_integrity_for_staged_commit(
-            &mls_group,
-            &group_id,
-            staged_commit,
-        )?;
-        crate::account_identity_proof::validate_staged_commit_account_identity_proofs(
-            staged_commit,
-            &mls_group,
-            self.identity.self_id(),
-            mls_group.ciphersuite(),
-        )?;
-        crate::app_components::validate_current_profile_invariants_for_staged_commit(
-            &mls_group,
-            staged_commit,
-            own_leaf_index,
-        )?;
+        self.validate_staged_membership(&mls_group, &group_id, staged_commit)?;
         let parsed_kps = vec![parsed_kp];
         crate::capability_manager::check_key_package_profiles(
             self.storage.as_ref(),
@@ -154,17 +145,7 @@ impl<S: StorageProvider> Engine<S> {
             .tls_serialize_detached()
             .map_err(|e| EngineError::Serialize(format!("{e:?}")))?;
         let split_welcome = crate::welcome_split::SplitWelcome::from_mls_message(&welcome_out)?;
-        let commit_msg = self
-            .peeler
-            .wrap_group_message(
-                &EncryptedPayload {
-                    ciphertext: commit_bytes.clone(),
-                    aad: vec![],
-                },
-                &pre_commit_ctx,
-            )
-            .map_err(EngineError::Peeler)?;
-        let commit_msg = route_wrapped_group_message(commit_msg, &pre_commit_ctx);
+        let (commit_msg, commit_bytes) = self.wrap_handshake(commit_bytes, &pre_commit_ctx)?;
         let welcomes = self.wrap_staged_welcomes(
             &commit_msg.id,
             &mls_group,
@@ -181,7 +162,7 @@ impl<S: StorageProvider> Engine<S> {
 
         let mut group_record = existing;
         group_record.members = projected_members;
-        let prepared_pending = self.prepare_device_group_commit(&group_id, pre_commit_epoch)?;
+        let prepared_pending = self.prepare_membership_publish(&group_id, pre_commit_epoch)?;
         let (welcomes, content_id) = self.storage.with_transaction(|storage| {
             let content_id = self.persist_sent_openmls_message_with_application_stamp(
                 &commit_msg,
@@ -203,7 +184,7 @@ impl<S: StorageProvider> Engine<S> {
         self.sent_message_ids.insert(commit_msg.id.clone());
         self.sent_message_ids.insert(content_id);
 
-        let pending_ref = self.commit_device_group_commit(prepared_pending, &commit_msg);
+        let pending_ref = self.install_membership_publish(&group_id, prepared_pending, &commit_msg);
         pending_commit_guard.disarm();
 
         Ok(SendResult::GroupEvolution {
@@ -221,23 +202,7 @@ impl<S: StorageProvider> Engine<S> {
     ) -> Result<SendResult, EngineError> {
         self.epoch_manager.ensure_pending_space()?;
         let provider = EngineOpenMlsProvider::<S>::new(&self.crypto, self.storage.mls_storage());
-        let mut mls_group = self.load_mls_group(&group_id)?;
-        if self
-            .epoch_manager
-            .state(&group_id)
-            .is_some_and(|state| !matches!(state, EpochState::Stable { .. }))
-        {
-            return Err(EngineError::LinkDeviceUnsettled { group_id });
-        }
-        if !crate::app_components::group_requires_device_roster(&mls_group)? {
-            return Err(EngineError::InvalidTransition(InvalidTransition {
-                from: "DeviceRosterNotRequired",
-                to: UNLINK_INTENT,
-                reason: "the group does not require marmot.account.device-roster.v1",
-            }));
-        }
-        crate::app_components::require_admin(&mls_group, &group_id, self.identity.self_id())?;
-        let existing = self.live_group_record(&group_id)?;
+        let (mut mls_group, existing) = self.device_group_for_edit(&group_id, UNLINK_INTENT)?;
         let account = crate::app_components::admin_pubkey_from_member_id(self.identity.self_id())?;
         // The leaf may already be gone, removed by another Commit or by its
         // device leaving; the roster entry goes either way, so a failed link
@@ -254,17 +219,16 @@ impl<S: StorageProvider> Engine<S> {
         } else {
             Vec::new()
         };
-        let removed_leaf = match removed.first() {
-            Some(index) => Some(
+        let removed_leaf = removed
+            .first()
+            .map(|index| {
                 mls_group
                     .public_group()
                     .leaf(*index)
-                    .ok_or_else(|| EngineError::Other("removed leaf unavailable".into()))?
-                    .clone(),
-            ),
-            None => None,
-        };
-        validate_unlink_roster_update(&mls_group, &roster_update, removed_leaf.as_ref())?;
+                    .ok_or_else(|| EngineError::Other("removed leaf unavailable".into()))
+            })
+            .transpose()?;
+        validate_unlink_roster_update(&mls_group, &roster_update, removed_leaf)?;
 
         let pre_commit_epoch = EpochId(mls_group.epoch().as_u64());
         let pending_commit_guard = self.arm_pending_commit_guard(group_id.clone());
@@ -287,52 +251,15 @@ impl<S: StorageProvider> Engine<S> {
                 "unlink device produced a Welcome".into(),
             ));
         }
-        let own_leaf_index = mls_group.own_leaf_index();
         let staged_commit = mls_group.pending_commit().ok_or_else(|| {
             EngineError::Backend("unlink device produced no pending commit".into())
         })?;
-        crate::commit_class::authorize_own_staged_commit(
-            &mls_group,
-            &group_id,
-            self.identity.self_id(),
-            staged_commit,
-        )?;
-        crate::app_components::validate_admin_leaf_coupling_for_staged_commit(
-            &mls_group,
-            &group_id,
-            staged_commit,
-        )?;
-        crate::app_components::validate_app_component_integrity_for_staged_commit(
-            &mls_group,
-            &group_id,
-            staged_commit,
-        )?;
-        crate::account_identity_proof::validate_staged_commit_account_identity_proofs(
-            staged_commit,
-            &mls_group,
-            self.identity.self_id(),
-            mls_group.ciphersuite(),
-        )?;
-        crate::app_components::validate_current_profile_invariants_for_staged_commit(
-            &mls_group,
-            staged_commit,
-            own_leaf_index,
-        )?;
+        self.validate_staged_removal(&mls_group, &group_id, staged_commit)?;
 
         let commit_bytes = commit_out
             .tls_serialize_detached()
             .map_err(|e| EngineError::Serialize(format!("{e:?}")))?;
-        let commit_msg = self
-            .peeler
-            .wrap_group_message(
-                &EncryptedPayload {
-                    ciphertext: commit_bytes.clone(),
-                    aad: vec![],
-                },
-                &pre_commit_ctx,
-            )
-            .map_err(EngineError::Peeler)?;
-        let commit_msg = route_wrapped_group_message(commit_msg, &pre_commit_ctx);
+        let (commit_msg, commit_bytes) = self.wrap_handshake(commit_bytes, &pre_commit_ctx)?;
 
         // `members()` drops the removed leaf while the publish is pending;
         // `confirm_published` and `publish_failed` re-derive the record from
@@ -342,7 +269,7 @@ impl<S: StorageProvider> Engine<S> {
         group_record
             .members
             .retain(|member| member.credential != leaf_signature_key);
-        let prepared_pending = self.prepare_device_group_commit(&group_id, pre_commit_epoch)?;
+        let prepared_pending = self.prepare_membership_publish(&group_id, pre_commit_epoch)?;
         self.record_sent_openmls_message_with_group(
             &commit_msg,
             commit_bytes.as_slice(),
@@ -350,7 +277,7 @@ impl<S: StorageProvider> Engine<S> {
             pre_commit_epoch,
         )?;
 
-        let pending_ref = self.commit_device_group_commit(prepared_pending, &commit_msg);
+        let pending_ref = self.install_membership_publish(&group_id, prepared_pending, &commit_msg);
         pending_commit_guard.disarm();
 
         Ok(SendResult::GroupEvolution {
@@ -358,53 +285,6 @@ impl<S: StorageProvider> Engine<S> {
             welcomes: Vec::new(),
             pending: pending_ref,
         })
-    }
-
-    /// Validate and allocate the device group's pending-publish transition
-    /// before durable rows are committed.
-    fn prepare_device_group_commit(
-        &mut self,
-        group_id: &GroupId,
-        pre_commit_epoch: EpochId,
-    ) -> Result<crate::epoch_manager::PreparedPendingPublish, EngineError> {
-        let new_epoch = EpochId(pre_commit_epoch.0.saturating_add(1));
-        self.epoch_manager.prepare_pending(
-            group_id.clone(),
-            pre_commit_epoch,
-            new_epoch,
-            StagedCommitHandle::from_bytes(group_id.as_slice().to_vec()),
-            crate::epoch_manager::PendingKind::GroupEvolution,
-            self.current_audit_context.clone(),
-        )
-    }
-
-    /// Infallibly install the device group's staged link or unlink Commit
-    /// once its durable rows have committed.
-    fn commit_device_group_commit(
-        &mut self,
-        prepared: crate::epoch_manager::PreparedPendingPublish,
-        commit_msg: &cgka_traits::transport::TransportMessage,
-    ) -> PendingStateRef {
-        let group_id = prepared.group_id().clone();
-        let new_epoch = prepared.new_epoch();
-        let pending_ref = prepared.pending_ref();
-        self.invalidate_deferred_peel_candidate_cache(&group_id);
-        self.epoch_manager.commit_pending(prepared);
-        self.audit_group(
-            &group_id,
-            crate::audit_helpers::epoch_state_changed_event(
-                Some("stable"),
-                "pending_publish",
-                new_epoch,
-                "begin_pending",
-                Some(pending_ref),
-                Some(crate::audit_helpers::pending_kind_str(
-                    crate::epoch_manager::PendingKind::GroupEvolution,
-                )),
-            ),
-        );
-        self.track_pending_origin_commit(pending_ref, commit_msg.id.clone());
-        pending_ref
     }
 
     /// Parse the KeyPackage to link: this account's, on the group's profile,

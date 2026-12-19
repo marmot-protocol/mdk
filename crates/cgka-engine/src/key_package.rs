@@ -320,19 +320,20 @@ fn owned_key_packages_in_snapshot<S: StorageProvider>(
     })
 }
 
-/// Decode a transported KeyPackage and verify its signature and structure.
-fn decode_key_package(kp: &KeyPackage) -> Result<MlsKeyPackage, EngineError> {
+fn key_package_input(kp: &KeyPackage) -> Result<openmls::prelude::KeyPackageIn, EngineError> {
     let msg = MlsMessageIn::tls_deserialize_exact(kp.bytes())
         .map_err(|e| EngineError::Serialize(format!("key_package deserialize: {e:?}")))?;
-    let kp_in = match msg.extract() {
-        MlsMessageBodyIn::KeyPackage(key_package) => key_package,
-        _ => {
-            return Err(EngineError::Serialize(
-                "MLS message did not carry a KeyPackage".into(),
-            ));
-        }
-    };
-    validation_crypto::validate(kp_in)
+    match msg.extract() {
+        MlsMessageBodyIn::KeyPackage(key_package) => Ok(key_package),
+        _ => Err(EngineError::Serialize(
+            "MLS message did not carry a KeyPackage".into(),
+        )),
+    }
+}
+
+/// Decode a transported KeyPackage and verify its signature and structure.
+fn decode_key_package(kp: &KeyPackage) -> Result<MlsKeyPackage, EngineError> {
+    validation_crypto::validate(key_package_input(kp)?)
 }
 
 /// Parse and validate a transported KeyPackage enough for transport-directory
@@ -398,11 +399,7 @@ pub(crate) fn welcome_wrap_key_of_key_package(
     Ok(Some(wrap_key))
 }
 
-fn welcome_wrap_target_for_key_package(
-    key_package: &MlsKeyPackage,
-    key_package_ref: &[u8],
-    delivery_kind: u8,
-) -> Result<Option<PqWelcomeWrapTarget>, EngineError> {
+fn reject_leaf_wrap_key(key_package: &MlsKeyPackage) -> Result<(), EngineError> {
     if key_package
         .leaf_node()
         .extensions()
@@ -416,6 +413,15 @@ fn welcome_wrap_target_for_key_package(
             "KeyPackage LeafNode app_data_dictionary cannot carry 0x8014".into(),
         ));
     }
+    Ok(())
+}
+
+fn welcome_wrap_target_for_key_package(
+    key_package: &MlsKeyPackage,
+    key_package_ref: &[u8],
+    delivery_kind: u8,
+) -> Result<Option<PqWelcomeWrapTarget>, EngineError> {
+    reject_leaf_wrap_key(key_package)?;
     let capabilities =
         crate::capabilities::advertised_capabilities_of_leaf(key_package.leaf_node());
     let wrap_key = welcome_wrap_key_of_key_package(key_package)?;
@@ -1333,25 +1339,12 @@ impl<S: StorageProvider> Engine<S> {
     /// underlying `DELETE` matches zero rows), so this is safe to call
     /// idempotently on a retry path.
     pub(crate) fn do_delete_key_package(&mut self, kp: &KeyPackage) -> Result<(), EngineError> {
-        let msg = MlsMessageIn::tls_deserialize_exact(kp.bytes())
-            .map_err(|e| EngineError::Serialize(format!("key_package deserialize: {e:?}")))?;
-        let kp_in = match msg.extract() {
-            MlsMessageBodyIn::KeyPackage(key_package) => key_package,
-            _ => {
-                return Err(EngineError::Serialize(
-                    "MLS message did not carry a KeyPackage".into(),
-                ));
-            }
-        };
+        let kp_in = key_package_input(kp)?;
         let provider = EngineOpenMlsProvider::<S>::new(&self.crypto, self.storage.mls_storage());
         let key_package = validate_key_package(kp_in, provider.crypto())?;
         let hash_ref = key_package
             .hash_ref(provider.crypto())
             .map_err(|e| EngineError::Backend(format!("key_package ref: {e:?}")))?;
-        // Bring the OpenMLS storage trait into scope so `delete_key_package` is
-        // callable on the MLS storage side. Aliased to avoid clashing with the
-        // crate's own `cgka_traits::storage::StorageProvider` bound on `S`.
-        use openmls_traits::storage::StorageProvider as OpenMlsStorageProvider;
         OpenMlsStorageProvider::delete_key_package(provider.storage(), &hash_ref)
             .map_err(|e| EngineError::Backend(format!("key_package delete: {e:?}")))?;
         // SQLite drops the wrap key in the same transaction as the bundle; a
@@ -1459,19 +1452,7 @@ fn parse_invitation_key_package(
     kp: &KeyPackage,
     require_wrap_key_when_advertised: bool,
 ) -> Result<MlsKeyPackage, EngineError> {
-    let msg = MlsMessageIn::tls_deserialize_exact(kp.bytes())
-        .map_err(|e| EngineError::Serialize(format!("key_package deserialize: {e:?}")))?;
-
-    let kp_in = match msg.extract() {
-        MlsMessageBodyIn::KeyPackage(k) => k,
-        _ => {
-            return Err(EngineError::Serialize(
-                "MLS message did not carry a KeyPackage".into(),
-            ));
-        }
-    };
-
-    let key_package = validation_crypto::validate(kp_in)?;
+    let key_package = decode_key_package(kp)?;
     if crate::app_components::leaf_has_reinit_proof(key_package.leaf_node()) {
         return Err(EngineError::Serialize(
             "ordinary invitation KeyPackage cannot carry LeafNode 0x8010 reinit proof".into(),
@@ -1587,19 +1568,7 @@ fn validate_key_package_with_lifetime_policy(
             "KeyPackage extensions app_data_dictionary cannot carry 0x8010".into(),
         ));
     }
-    if key_package
-        .leaf_node()
-        .extensions()
-        .app_data_dictionary()
-        .is_some_and(|dict| {
-            dict.dictionary()
-                .contains(&NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID)
-        })
-    {
-        return Err(EngineError::Serialize(
-            "KeyPackage LeafNode app_data_dictionary cannot carry 0x8014".into(),
-        ));
-    }
+    reject_leaf_wrap_key(&key_package)?;
     if crate::account_identity_proof::key_package_carries_top_level_account_proof(&key_package) {
         return Err(EngineError::InvalidAccountIdentityProof(
             "KeyPackage-level app_data_dictionary cannot carry leaf-only account identity proof"
@@ -1661,6 +1630,74 @@ fn validate_key_package_lifetime_range(key_package: &MlsKeyPackage) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::account_identity_proof::{AccountIdentityProofRequest, AccountIdentityProofSigner};
+    use crate::feature_registry::FeatureRegistry;
+    use crate::identity::Identity;
+    use nostr::prelude::{FinalizeEvent, Keys};
+    use openmls::prelude::Ciphersuite;
+    use openmls_rust_crypto::OpenMlsRustCrypto;
+
+    struct TestProofSigner(Keys);
+    impl AccountIdentityProofSigner for TestProofSigner {
+        fn sign_account_identity_proof(
+            &self,
+            request: &AccountIdentityProofRequest,
+        ) -> Result<[u8; 64], String> {
+            Ok(request
+                .proof_event()?
+                .finalize(&self.0)
+                .map_err(|e| e.to_string())?
+                .sig
+                .to_bytes())
+        }
+    }
+
+    fn package_builder<'a>(
+        suites: &'a [Ciphersuite],
+        components: &'a cgka_traits::app_components::AppComponentSet,
+        last_resort: bool,
+    ) -> impl Fn(Ciphersuite) -> KeyPackage + 'a {
+        let store = storage_sqlite::SqliteAccountStorage::in_memory_for_test().unwrap();
+        let proof_signer = TestProofSigner(Keys::generate());
+        let account_bytes = proof_signer.0.public_key().to_bytes().to_vec();
+        let crypto = OpenMlsRustCrypto::default();
+        let identity = Identity::load_or_generate_for_ciphersuites(
+            crate::DEFAULT_CIPHERSUITE,
+            suites,
+            account_bytes,
+            &store,
+            crypto.crypto(),
+            ProtocolProfile::Current,
+            Timestamp(1_700_000_000),
+            &proof_signer,
+        )
+        .unwrap();
+        let registry = FeatureRegistry::default();
+        move |suite| {
+            let caps = leaf_capabilities(&registry, suites, suite, ProtocolProfile::Current);
+            let leaf_extensions = identity
+                .leaf_extensions_for(suite, components, None)
+                .unwrap();
+            let signer_pair = identity.signer_for_ciphersuite(suite).unwrap();
+            let cred = identity.credential_with_key_for_ciphersuite(suite).unwrap();
+            let builder = MlsKeyPackage::builder()
+                .key_package_lifetime(Lifetime::new(KEY_PACKAGE_LIFETIME_SECS))
+                .leaf_node_capabilities(caps)
+                .leaf_node_extensions(leaf_extensions);
+            let builder = if last_resort {
+                builder.mark_as_last_resort()
+            } else {
+                builder
+            };
+            let bundle = builder
+                .build(suite, &crypto, &signer_pair.signer(crypto.crypto()), cred)
+                .unwrap();
+            let bytes = MlsMessageOut::from(bundle.key_package().clone())
+                .tls_serialize_detached()
+                .unwrap();
+            KeyPackage::new(bytes).with_protocol_profile(ProtocolProfile::Current)
+        }
+    }
 
     fn lifetime_failure() -> Result<(), EngineError> {
         Err(EngineError::InvalidKeyPackageLifetime {
@@ -1804,75 +1841,20 @@ mod tests {
 
     #[test]
     fn key_package_metadata_emits_48_byte_sha384_refs() {
-        use crate::account_identity_proof::{
-            AccountIdentityProofRequest, AccountIdentityProofSigner,
-        };
-        use crate::feature_registry::FeatureRegistry;
-        use crate::identity::Identity;
-        use nostr::prelude::{FinalizeEvent, Keys};
-        use openmls::prelude::Ciphersuite;
-        use openmls_rust_crypto::OpenMlsRustCrypto;
-
-        struct TestProofSigner(Keys);
-        impl AccountIdentityProofSigner for TestProofSigner {
-            fn sign_account_identity_proof(
-                &self,
-                request: &AccountIdentityProofRequest,
-            ) -> Result<[u8; 64], String> {
-                Ok(request
-                    .proof_event()?
-                    .finalize(&self.0)
-                    .map_err(|e| e.to_string())?
-                    .sig
-                    .to_bytes())
-            }
-        }
-
-        let store = storage_sqlite::SqliteAccountStorage::in_memory_for_test().unwrap();
-        let proof_signer = TestProofSigner(Keys::generate());
-        let account_bytes = proof_signer.0.public_key().to_bytes().to_vec();
-        let crypto = OpenMlsRustCrypto::default();
         let suites = [
             Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44,
             Ciphersuite::MLS_192_MLKEM768_AES256GCM_SHA384_MLDSA65,
             Ciphersuite::MLS_256_MLKEM1024_AES256GCM_SHA384_MLDSA87,
         ];
-        let identity = Identity::load_or_generate_for_ciphersuites(
-            crate::DEFAULT_CIPHERSUITE,
-            &suites,
-            account_bytes,
-            &store,
-            crypto.crypto(),
-            ProtocolProfile::Current,
-            Timestamp(1_700_000_000),
-            &proof_signer,
-        )
-        .unwrap();
-        let registry = FeatureRegistry::default();
         let components = cgka_traits::app_components::AppComponentSet::from(
             cgka_traits::default_group_components(),
         );
 
+        let build_kp = package_builder(&suites, &components, true);
         let mut expected_suite_ids: Vec<u16> = suites.iter().copied().map(u16::from).collect();
         expected_suite_ids.sort_unstable();
         for suite in suites {
-            let caps = leaf_capabilities(&registry, &suites, suite, ProtocolProfile::Current);
-            let leaf_extensions = identity
-                .leaf_extensions_for(suite, &components, None)
-                .unwrap();
-            let signer_pair = identity.signer_for_ciphersuite(suite).unwrap();
-            let cred = identity.credential_with_key_for_ciphersuite(suite).unwrap();
-            let bundle = MlsKeyPackage::builder()
-                .key_package_lifetime(Lifetime::new(KEY_PACKAGE_LIFETIME_SECS))
-                .leaf_node_capabilities(caps)
-                .leaf_node_extensions(leaf_extensions)
-                .mark_as_last_resort()
-                .build(suite, &crypto, &signer_pair.signer(crypto.crypto()), cred)
-                .unwrap();
-            let bytes = MlsMessageOut::from(bundle.key_package().clone())
-                .tls_serialize_detached()
-                .unwrap();
-            let wire_kp = KeyPackage::new(bytes).with_protocol_profile(ProtocolProfile::Current);
+            let wire_kp = build_kp(suite);
             let meta = key_package_metadata(&wire_kp).unwrap();
             assert_eq!(meta.ciphersuite, u16::from(suite));
             assert_eq!(meta.advertised_ciphersuites, expected_suite_ids);
@@ -1889,74 +1871,17 @@ mod tests {
 
     #[test]
     fn validate_for_ciphersuite_ids_accepts_allowed_and_reports_incompatible_suite() {
-        use crate::account_identity_proof::{
-            AccountIdentityProofRequest, AccountIdentityProofSigner,
-        };
-        use crate::feature_registry::FeatureRegistry;
-        use crate::identity::Identity;
-        use nostr::prelude::{FinalizeEvent, Keys};
-        use openmls::prelude::Ciphersuite;
-        use openmls_rust_crypto::OpenMlsRustCrypto;
-
-        struct TestProofSigner(Keys);
-        impl AccountIdentityProofSigner for TestProofSigner {
-            fn sign_account_identity_proof(
-                &self,
-                request: &AccountIdentityProofRequest,
-            ) -> Result<[u8; 64], String> {
-                Ok(request
-                    .proof_event()?
-                    .finalize(&self.0)
-                    .map_err(|e| e.to_string())?
-                    .sig
-                    .to_bytes())
-            }
-        }
-
-        let store = storage_sqlite::SqliteAccountStorage::in_memory_for_test().unwrap();
-        let proof_signer = TestProofSigner(Keys::generate());
-        let account_bytes = proof_signer.0.public_key().to_bytes().to_vec();
-        let crypto = OpenMlsRustCrypto::default();
         let suites = [
             crate::DEFAULT_CIPHERSUITE,
             Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44,
         ];
-        let identity = Identity::load_or_generate_for_ciphersuites(
-            crate::DEFAULT_CIPHERSUITE,
-            &suites,
-            account_bytes,
-            &store,
-            crypto.crypto(),
-            ProtocolProfile::Current,
-            Timestamp(1_700_000_000),
-            &proof_signer,
-        )
-        .unwrap();
-        let registry = FeatureRegistry::default();
         let components = cgka_traits::app_components::AppComponentSet::from(
             cgka_traits::default_group_components(),
         );
-        let build_kp = |suite| {
-            let caps = leaf_capabilities(&registry, &suites, suite, ProtocolProfile::Current);
-            let leaf_extensions = identity
-                .leaf_extensions_for(suite, &components, None)
-                .unwrap();
-            let signer_pair = identity.signer_for_ciphersuite(suite).unwrap();
-            let cred = identity.credential_with_key_for_ciphersuite(suite).unwrap();
-            let bundle = MlsKeyPackage::builder()
-                .key_package_lifetime(Lifetime::new(KEY_PACKAGE_LIFETIME_SECS))
-                .leaf_node_capabilities(caps)
-                .leaf_node_extensions(leaf_extensions)
-                .build(suite, &crypto, &signer_pair.signer(crypto.crypto()), cred)
-                .unwrap();
-            let bytes = MlsMessageOut::from(bundle.key_package().clone())
-                .tls_serialize_detached()
-                .unwrap();
-            KeyPackage::new(bytes).with_protocol_profile(ProtocolProfile::Current)
+        let (kp_classical, kp_pq) = {
+            let build_kp = package_builder(&suites, &components, false);
+            (build_kp(suites[0]), build_kp(suites[1]))
         };
-
-        let kp_classical = build_kp(crate::DEFAULT_CIPHERSUITE);
-        let kp_pq = build_kp(Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44);
 
         let req = KeyPackageRequirements {
             profile: ProtocolProfile::Current,
@@ -1996,9 +1921,6 @@ mod tests {
     #[test]
     fn nostr_welcome_wrap_key_0x8014_lifecycle_fail_closed_and_join_guards() {
         use crate::EngineBuilder;
-        use crate::account_identity_proof::{
-            AccountIdentityProofRequest, AccountIdentityProofSigner,
-        };
         use cgka_traits::CgkaEngine as _;
         use cgka_traits::app_components::{
             GROUP_ADMIN_POLICY_COMPONENT_ID, GROUP_LIFECYCLE_COMPONENT_ID,
@@ -2010,25 +1932,8 @@ mod tests {
         use cgka_traits::storage::KeyPackageBundleStorage as _;
         use cgka_traits::transport::{TransportEnvelope, TransportMessage, TransportSource};
         use cgka_traits::{MemberId, MessageId};
-        use nostr::prelude::{FinalizeEvent, Keys};
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-
-        struct TestProofSigner(Keys);
-        impl AccountIdentityProofSigner for TestProofSigner {
-            fn sign_account_identity_proof(
-                &self,
-                request: &AccountIdentityProofRequest,
-            ) -> Result<[u8; 64], String> {
-                Ok(request
-                    .proof_event()?
-                    .finalize(&self.0)
-                    .map_err(|e| e.to_string())?
-                    .sig
-                    .to_bytes())
-            }
-        }
-
         struct TestClock(AtomicU64);
         impl cgka_traits::maintenance::WallClock for TestClock {
             fn now(&self) -> Timestamp {
@@ -2083,15 +1988,13 @@ mod tests {
         let (mut alice, _alice_store) = build_engine(alice_clock, alice_block, true);
         let (mut bob, bob_store) = build_engine(bob_clock.clone(), bob_block.clone(), true);
 
-        let (kp_wire_a, kp_a) = bob
-            .build_key_package_for_ciphersuite(&bob_store, true, crate::DEFAULT_CIPHERSUITE)
-            .unwrap();
-        let (kp_wire_b, _kp_b) = bob
-            .build_key_package_for_ciphersuite(&bob_store, true, crate::DEFAULT_CIPHERSUITE)
-            .unwrap();
-        let (kp_wire_pre_reset, kp_pre_reset) = bob
-            .build_key_package_for_ciphersuite(&bob_store, true, crate::DEFAULT_CIPHERSUITE)
-            .unwrap();
+        let published_package = |bob: &Engine<_>| {
+            bob.build_key_package_for_ciphersuite(&bob_store, true, crate::DEFAULT_CIPHERSUITE)
+                .unwrap()
+        };
+        let (kp_wire_a, kp_a) = published_package(&bob);
+        let (kp_wire_b, _kp_b) = published_package(&bob);
+        let (kp_wire_pre_reset, kp_pre_reset) = published_package(&bob);
 
         let meta_a = key_package_metadata(&kp_wire_a).unwrap();
         let meta_b = key_package_metadata(&kp_wire_b).unwrap();
@@ -2213,39 +2116,32 @@ mod tests {
         );
 
         // Deleting kp_wire_b deletes BOTH OpenMLS bundle and companion wrap_sk.
-        let ref_b = key_package_ref(&kp_b_decode(&kp_wire_b)).unwrap();
-        fn kp_b_decode(kp: &KeyPackage) -> MlsKeyPackage {
-            decode_key_package(kp).unwrap()
-        }
-        assert!(
-            bob_store
-                .welcome_wrap_key(ref_b.as_slice())
-                .unwrap()
-                .is_some()
-        );
+        let ref_b = key_package_ref(&decode_key_package(&kp_wire_b).unwrap()).unwrap();
+        let stored_wrap_key = || bob_store.welcome_wrap_key(ref_b.as_slice()).unwrap();
+        assert!(stored_wrap_key().is_some());
         bob.do_delete_key_package(&kp_wire_b).unwrap();
-        assert!(
-            bob_store
-                .welcome_wrap_key(ref_b.as_slice())
-                .unwrap()
-                .is_none()
-        );
+        assert!(stored_wrap_key().is_none());
 
         // Legacy non-0x8014 KP yields pq_wrap: None; 0x8014 KP yields pq_wrap: Some(...).
         let ref_a = key_package_ref(&kp_a).unwrap().as_slice().to_vec();
-        let (group_id, created) = alice
-            .create_group(CreateGroupRequest {
-                name: "PQ Welcome".into(),
-                description: String::new(),
-                members: vec![kp_wire_a],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            })
-            .unwrap();
-        let SendResult::FoundingGroupCreated { welcomes } = created else {
-            panic!("expected FoundingGroupCreated");
-        };
+        let found_group =
+            |alice: &mut Engine<storage_sqlite::SqliteAccountStorage>, name: &str, kp| {
+                let (group_id, created) = alice
+                    .create_group(CreateGroupRequest {
+                        name: name.into(),
+                        description: String::new(),
+                        members: vec![kp],
+                        required_features: vec![],
+                        app_components: vec![],
+                        initial_admins: vec![],
+                    })
+                    .unwrap();
+                let SendResult::FoundingGroupCreated { welcomes } = created else {
+                    panic!("expected FoundingGroupCreated");
+                };
+                (group_id, welcomes)
+            };
+        let (group_id, welcomes) = found_group(&mut alice, "PQ Welcome", kp_wire_a);
         assert_eq!(welcomes.len(), 1);
         let pq_wrap = welcomes[0]
             .metadata
@@ -2256,94 +2152,55 @@ mod tests {
         assert_eq!(pq_wrap.wrap_pk, wrap_a.public_key);
         assert_eq!(pq_wrap.delivery_kind, PQ_WELCOME_DELIVERY_KIND_PUBLISHED);
 
-        let welcome_bytes = welcomes[0].payload.ciphertext.clone();
+        let welcome_bytes = &welcomes[0].payload.ciphertext;
         let bob_id = bob.identity.self_id().clone();
-        let make_msg = |id_byte: u8| TransportMessage {
-            id: MessageId::new(vec![id_byte; 32]),
-            payload: welcome_bytes.clone(),
-            timestamp: Timestamp(0),
-            causal_deps: Vec::new(),
-            source: TransportSource("nostr".into()),
-            envelope: TransportEnvelope::Welcome {
-                recipient: bob_id.clone(),
-            },
+        let join = |bob: &mut Engine<storage_sqlite::SqliteAccountStorage>,
+                    id_byte,
+                    bytes: &[u8],
+                    key_package_ref| {
+            let msg = TransportMessage {
+                id: MessageId::new(vec![id_byte; 32]),
+                payload: bytes.to_vec(),
+                timestamp: Timestamp(0),
+                causal_deps: Vec::new(),
+                source: TransportSource("nostr".into()),
+                envelope: TransportEnvelope::Welcome {
+                    recipient: bob.identity.self_id().clone(),
+                },
+            };
+            let peeled = PeeledMessage {
+                id: msg.id.clone(),
+                group_id: None,
+                sender: None,
+                content: PeeledContent::Welcome {
+                    bytes: bytes.to_vec(),
+                    created_at: None,
+                    key_package_event_id: None,
+                    key_package_ref: None,
+                    ratchet_tree_reference: None,
+                    pq_welcome: Some(PqWelcomeProvenance {
+                        delivery_kind: PQ_WELCOME_DELIVERY_KIND_PUBLISHED,
+                        key_package_ref,
+                    }),
+                },
+                origin: msg.clone(),
+            };
+            bob.join_welcome(msg, peeled)
         };
 
         // 1. Mismatched PqWelcomeProvenance.key_package_ref fails and preserves wrap_sk.
-        let bad_msg = make_msg(0x11);
-        let err = bob
-            .join_welcome(
-                bad_msg.clone(),
-                PeeledMessage {
-                    id: bad_msg.id.clone(),
-                    group_id: None,
-                    sender: None,
-                    content: PeeledContent::Welcome {
-                        bytes: welcome_bytes.clone(),
-                        created_at: None,
-                        key_package_event_id: None,
-                        key_package_ref: None,
-                        ratchet_tree_reference: None,
-                        pq_welcome: Some(PqWelcomeProvenance {
-                            delivery_kind: PQ_WELCOME_DELIVERY_KIND_PUBLISHED,
-                            key_package_ref: vec![0xFF; 32],
-                        }),
-                    },
-                    origin: bad_msg,
-                },
-            )
-            .unwrap_err();
+        let err = join(&mut bob, 0x11, welcome_bytes, vec![0xFF; 32]).unwrap_err();
         assert!(matches!(err, EngineError::InvalidWelcome));
         assert!(bob_store.welcome_wrap_key(&ref_a).unwrap().is_some());
 
         // 2. Post-MLS WelcomeAuthorBlockChecker rejects blocked inviter and preserves wrap_sk.
-        let blocked_msg = make_msg(0x22);
-        let err = bob
-            .join_welcome(
-                blocked_msg.clone(),
-                PeeledMessage {
-                    id: blocked_msg.id.clone(),
-                    group_id: None,
-                    sender: None,
-                    content: PeeledContent::Welcome {
-                        bytes: welcome_bytes.clone(),
-                        created_at: None,
-                        key_package_event_id: None,
-                        key_package_ref: None,
-                        ratchet_tree_reference: None,
-                        pq_welcome: Some(PqWelcomeProvenance {
-                            delivery_kind: PQ_WELCOME_DELIVERY_KIND_PUBLISHED,
-                            key_package_ref: ref_a.clone(),
-                        }),
-                    },
-                    origin: blocked_msg,
-                },
-            )
-            .unwrap_err();
+        let err = join(&mut bob, 0x22, welcome_bytes, ref_a.clone()).unwrap_err();
         assert!(matches!(err, EngineError::WelcomeAuthorBlocked));
         assert!(bob_store.welcome_wrap_key(&ref_a).unwrap().is_some());
 
         // Unblock and join cleanly with `sender: None`.
         bob_block.0.store(false, Ordering::Relaxed);
-        let ok_msg = make_msg(0x33);
-        let join_peeled = PeeledMessage {
-            id: ok_msg.id.clone(),
-            group_id: None,
-            sender: None,
-            content: PeeledContent::Welcome {
-                bytes: welcome_bytes.clone(),
-                created_at: None,
-                key_package_event_id: None,
-                key_package_ref: None,
-                ratchet_tree_reference: None,
-                pq_welcome: Some(PqWelcomeProvenance {
-                    delivery_kind: PQ_WELCOME_DELIVERY_KIND_PUBLISHED,
-                    key_package_ref: ref_a.clone(),
-                }),
-            },
-            origin: ok_msg.clone(),
-        };
-        bob.join_welcome(ok_msg, join_peeled.clone()).unwrap();
+        join(&mut bob, 0x33, welcome_bytes, ref_a).unwrap();
 
         // 3. `dated_reset` via `forget_group_local`: pre-cutoff `wrap_sk` is rejected,
         // while a post-cutoff rotated `0x8014` KP passes without `peeled.sender`.
@@ -2355,7 +2212,7 @@ mod tests {
         } = alice
             .send(cgka_traits::engine::SendIntent::RemoveMembers {
                 group_id: group_id.clone(),
-                members: vec![bob_id.clone()],
+                members: vec![bob_id],
             })
             .unwrap()
         else {
@@ -2379,93 +2236,27 @@ mod tests {
             panic!("expected GroupEvolution for stale Invite");
         };
         alice.confirm_published(add_pending).unwrap();
-        let stale_reset_msg = TransportMessage {
-            id: MessageId::new(vec![0x44; 32]),
-            payload: stale_welcomes[0].payload.ciphertext.clone(),
-            timestamp: Timestamp(0),
-            causal_deps: Vec::new(),
-            source: TransportSource("nostr".into()),
-            envelope: TransportEnvelope::Welcome {
-                recipient: bob_id.clone(),
-            },
-        };
-        let err = bob
-            .join_welcome(
-                stale_reset_msg.clone(),
-                PeeledMessage {
-                    id: stale_reset_msg.id.clone(),
-                    group_id: None,
-                    sender: None,
-                    content: PeeledContent::Welcome {
-                        bytes: stale_welcomes[0].payload.ciphertext.clone(),
-                        created_at: None,
-                        key_package_event_id: None,
-                        key_package_ref: None,
-                        ratchet_tree_reference: None,
-                        pq_welcome: Some(PqWelcomeProvenance {
-                            delivery_kind: PQ_WELCOME_DELIVERY_KIND_PUBLISHED,
-                            key_package_ref: ref_pre_reset,
-                        }),
-                    },
-                    origin: stale_reset_msg,
-                },
-            )
-            .unwrap_err();
+        let err = join(
+            &mut bob,
+            0x44,
+            &stale_welcomes[0].payload.ciphertext,
+            ref_pre_reset,
+        )
+        .unwrap_err();
         assert!(
             matches!(err, EngineError::InvalidWelcome),
             "expected InvalidWelcome after forget_group_local, got {err:?}"
         );
 
         bob_clock.0.store(1_700_000_205, Ordering::Relaxed);
-        let (kp_wire_fresh, kp_fresh) = bob
-            .build_key_package_for_ciphersuite(&bob_store, true, crate::DEFAULT_CIPHERSUITE)
-            .unwrap();
+        let (kp_wire_fresh, kp_fresh) = published_package(&bob);
         let ref_fresh = key_package_ref(&kp_fresh).unwrap().as_slice().to_vec();
-        let (_, created_fresh) = alice
-            .create_group(CreateGroupRequest {
-                name: "PQ Fresh".into(),
-                description: String::new(),
-                members: vec![kp_wire_fresh],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            })
-            .unwrap();
-        let SendResult::FoundingGroupCreated {
-            welcomes: fresh_welcomes,
-        } = created_fresh
-        else {
-            panic!("expected FoundingGroupCreated");
-        };
-        let fresh_msg = TransportMessage {
-            id: MessageId::new(vec![0x55; 32]),
-            payload: fresh_welcomes[0].payload.ciphertext.clone(),
-            timestamp: Timestamp(0),
-            causal_deps: Vec::new(),
-            source: TransportSource("nostr".into()),
-            envelope: TransportEnvelope::Welcome {
-                recipient: bob.identity.self_id().clone(),
-            },
-        };
-        bob.join_welcome(
-            fresh_msg.clone(),
-            PeeledMessage {
-                id: fresh_msg.id.clone(),
-                group_id: None,
-                sender: None,
-                content: PeeledContent::Welcome {
-                    bytes: fresh_welcomes[0].payload.ciphertext.clone(),
-                    created_at: None,
-                    key_package_event_id: None,
-                    key_package_ref: None,
-                    ratchet_tree_reference: None,
-                    pq_welcome: Some(PqWelcomeProvenance {
-                        delivery_kind: PQ_WELCOME_DELIVERY_KIND_PUBLISHED,
-                        key_package_ref: ref_fresh,
-                    }),
-                },
-                origin: fresh_msg,
-            },
+        let (_, fresh_welcomes) = found_group(&mut alice, "PQ Fresh", kp_wire_fresh);
+        join(
+            &mut bob,
+            0x55,
+            &fresh_welcomes[0].payload.ciphertext,
+            ref_fresh,
         )
         .unwrap();
 
@@ -2515,16 +2306,20 @@ mod tests {
             .build()
             .unwrap();
 
+        let assert_rolled_back = |engine: &mut Engine<storage_sqlite::SqliteAccountStorage>| {
+            assert!(matches!(
+                engine.fresh_key_package_for_ciphersuite(crate::DEFAULT_CIPHERSUITE),
+                Err(EngineError::Storage(_))
+            ));
+            assert!(engine.durably_owned_key_packages().unwrap().is_empty());
+            assert!(storage.stored_key_package_bundles().unwrap().is_empty());
+        };
+
         // 1. Cutoff lookup error fails before/without persisting any OpenMLS bundle.
         storage
             .execute_batch_for_test("CREATE TEMP TABLE locally_forgotten_groups (broken INTEGER);")
             .unwrap();
-        assert!(matches!(
-            engine.fresh_key_package_for_ciphersuite(crate::DEFAULT_CIPHERSUITE),
-            Err(EngineError::Storage(_))
-        ));
-        assert!(engine.durably_owned_key_packages().unwrap().is_empty());
-        assert!(storage.stored_key_package_bundles().unwrap().is_empty());
+        assert_rolled_back(&mut engine);
         storage
             .execute_batch_for_test("DROP TABLE temp.locally_forgotten_groups;")
             .unwrap();
@@ -2537,12 +2332,7 @@ mod tests {
                  BEGIN SELECT RAISE(ABORT, 'injected wrap key write fault'); END;",
             )
             .unwrap();
-        assert!(matches!(
-            engine.fresh_key_package_for_ciphersuite(crate::DEFAULT_CIPHERSUITE),
-            Err(EngineError::Storage(_))
-        ));
-        assert!(engine.durably_owned_key_packages().unwrap().is_empty());
-        assert!(storage.stored_key_package_bundles().unwrap().is_empty());
+        assert_rolled_back(&mut engine);
         storage
             .execute_batch_for_test("DROP TRIGGER fail_wrap_key_insert;")
             .unwrap();
