@@ -3643,9 +3643,15 @@ fn upload_staging_and_release_drain_without_reopening_storage() {
                 started_at: std::time::Instant::now(),
             },
         );
-        for _ in 0..32 {
-            tokio::task::yield_now().await;
-        }
+        // Wait until both the outer media HTTP task and its blocking staging
+        // descendant are tracked by `tasks` (queued behind `blocker`).
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while tasks.in_flight_count() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("upload staging blocking task registered in WorkerTaskScope");
         // Evict caches while staging is queued behind `blocker`.
         app.drop_account_caches("alice");
         assert!(
@@ -3660,9 +3666,14 @@ fn upload_staging_and_release_drain_without_reopening_storage() {
             let tasks = tasks.clone();
             async move { tasks.end().await }
         });
-        for _ in 0..32 {
-            tokio::task::yield_now().await;
-        }
+        tokio::time::timeout(Duration::from_secs(5), tasks.token().cancelled())
+            .await
+            .expect("WorkerTaskScope::end cancelled scope before checking drain");
+        tokio::task::yield_now().await;
+        assert!(
+            tasks.in_flight_count() > 0,
+            "upload staging blocking task must remain tracked while blocked"
+        );
         let completed_early = draining.is_finished();
         release_tx.send(()).unwrap();
         blocker.await.unwrap();
@@ -3762,16 +3773,28 @@ fn upload_staging_and_release_drain_without_reopening_storage() {
         entered3_rx.await.unwrap();
 
         let progress_task = tokio::spawn(async move { resume.progress(16, Some(64), false).await });
-        for _ in 0..32 {
-            tokio::task::yield_now().await;
-        }
+        // Wait until `AttachmentResume::progress` actually registers its
+        // blocking task in `tasks3` (queued behind `blocker3`) before calling
+        // `tasks3.end()`.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while tasks3.in_flight_count() < 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("AttachmentResume blocking task registered in WorkerTaskScope");
         let draining3 = tokio::spawn({
             let tasks3 = tasks3.clone();
             async move { tasks3.end().await }
         });
-        for _ in 0..32 {
-            tokio::task::yield_now().await;
-        }
+        tokio::time::timeout(Duration::from_secs(5), tasks3.token().cancelled())
+            .await
+            .expect("WorkerTaskScope::end cancelled scope before checking drain");
+        tokio::task::yield_now().await;
+        assert!(
+            tasks3.in_flight_count() > 0,
+            "AttachmentResume blocking task must remain tracked while blocked"
+        );
         let completed_early3 = draining3.is_finished();
         release3_tx.send(()).unwrap();
         blocker3.await.unwrap();
