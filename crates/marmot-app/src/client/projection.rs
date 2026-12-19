@@ -876,21 +876,42 @@ impl AppClient {
                 }
                 self.pending_projection_updates
                     .extend(summary.projection_updates);
-            } else if record.reinitialized.is_some()
-                && self
+            } else if let Some(tombstone) = record.reinitialized.as_ref() {
+                if self
                     .state_group_record(&group_id)
                     .is_some_and(|group| !group.reinitialized)
-                && let Err(error) = self.retire_reinitialized_group_push_and_state(&group_id)
-            {
-                tracing::warn!(
-                    target: "marmot_app::groups",
-                    method = "reconcile_hydrated_account_state",
-                    error_kind = error.privacy_safe_kind(),
-                    "reinitialized group push retirement remained pending",
-                );
+                    && let Err(error) = self.retire_reinitialized_group_push_and_state(&group_id)
+                {
+                    tracing::warn!(
+                        target: "marmot_app::groups",
+                        method = "reconcile_hydrated_account_state",
+                        error_kind = error.privacy_safe_kind(),
+                        "reinitialized group push retirement remained pending",
+                    );
+                }
+                if tombstone.dismissed {
+                    match self
+                        .app
+                        .account_storage(&self.state.label)
+                        .and_then(|storage| {
+                            Ok(storage
+                                .app_storage()
+                                .mark_group_reinit_dismissed(&group_id_hex)?)
+                        }) {
+                        Ok(true) => self.app.invalidate_chat_list_projection(&self.state.label),
+                        Ok(false) => {}
+                        Err(error) => tracing::warn!(
+                            target: "marmot_app::groups",
+                            method = "reconcile_hydrated_account_state",
+                            error_kind = error.privacy_safe_kind(),
+                            "reinitialized group dismissal reconciliation remained pending",
+                        ),
+                    }
+                }
             }
         }
         self.reconcile_disband_drafts();
+        self.reconcile_stitched_reinit_system_rows();
         // A crash between the engine refusing a queued send and the host
         // seeing the refusal leaves its row to retract here.
         let refused = self
@@ -1226,6 +1247,125 @@ impl AppClient {
         self.app.invalidate_chat_list_projection(&self.state.label);
     }
 
+    /// Ensure the deterministic kind-1210 `group_reinitialized` system divider
+    /// exists for one already-stitched continuity edge. Idempotent: checks the
+    /// timeline first so existing stitched edges perform zero writes.
+    fn ensure_stitched_reinit_system_row(
+        &self,
+        edge: &super::PendingStitchedReInitDivider,
+    ) -> Result<Option<AppProjectionUpdate>, AppError> {
+        let Ok(pred_bytes) = hex::decode(&edge.predecessor_group_id_hex) else {
+            return Ok(None);
+        };
+        let Ok(succ_bytes) = hex::decode(&edge.successor_group_id_hex) else {
+            return Ok(None);
+        };
+        let pred_id = GroupId::new(pred_bytes);
+        let succ_id = GroupId::new(succ_bytes);
+        let Some(tombstone) = self
+            .stored_group(&pred_id)?
+            .and_then(|group| group.reinitialized)
+        else {
+            return Ok(None);
+        };
+        let recorded_at = if tombstone.settled_at > 0 {
+            tombstone.settled_at
+        } else if let Some(stitched_at) = edge.stitched_at.filter(|&ts| ts > 0) {
+            u64::try_from(stitched_at).unwrap_or_else(|_| unix_now_seconds())
+        } else {
+            unix_now_seconds()
+        };
+        let change = cgka_traits::engine::GroupStateChange::GroupReinitialized {
+            new_group_id: succ_id,
+            new_ciphersuite: edge.new_ciphersuite,
+        };
+        // Note: `pred_id`, `edge.old_group_epoch`, `tombstone.primary_creator`,
+        // and `change` match the exact preimage used by `group_system_event_material`
+        // for `GroupReinitialized`, so a divider written by an older build
+        // deduplicates cleanly on `message_id_hex`.
+        let projection = match build_group_system_projection(
+            &pred_id,
+            edge.old_group_epoch,
+            Some(&tombstone.primary_creator),
+            &change,
+            recorded_at,
+            tombstone
+                .origin_commit_id
+                .as_ref()
+                .map(|id| hex::encode(id.as_slice())),
+        ) {
+            Ok(projection) => projection,
+            Err(_error) => {
+                tracing::warn!(
+                    target: "marmot_app::groups",
+                    method = "ensure_stitched_reinit_system_row",
+                    error_code = "invalid_reinit_system_projection",
+                    "skipping malformed stitched group_reinitialized divider",
+                );
+                return Ok(None);
+            }
+        };
+        let app_storage = self.app.account_storage(&self.state.label)?.app_storage();
+        if app_storage
+            .timeline_message(&edge.predecessor_group_id_hex, &projection.message_id_hex)?
+            .is_some()
+        {
+            return Ok(None);
+        }
+        let update =
+            self.app
+                .record_account_app_event_at(&self.state.label, &projection, recorded_at)?;
+        Ok(Some(update))
+    }
+
+    /// Reconcile any stitched continuity edge whose `group_reinitialized`
+    /// divider was lost to a crash or storage failure between the continuity
+    /// commit and divider write.
+    fn reconcile_stitched_reinit_system_rows(&mut self) {
+        let edges = match self
+            .app
+            .account_storage(&self.state.label)
+            .and_then(|storage| Ok(storage.app_storage().list_reinit_continuity_edges()?))
+        {
+            Ok(edges) => edges,
+            Err(error) => {
+                tracing::warn!(
+                    target: "marmot_app::groups",
+                    method = "reconcile_stitched_reinit_system_rows",
+                    error_kind = error.privacy_safe_kind(),
+                    "failed to list stitched reinit continuity edges",
+                );
+                return;
+            }
+        };
+        for edge in edges {
+            let divider = super::PendingStitchedReInitDivider {
+                predecessor_group_id_hex: edge.predecessor_group_id_hex,
+                successor_group_id_hex: edge.successor_group_id_hex,
+                old_group_epoch: edge.old_group_epoch,
+                new_ciphersuite: edge.new_ciphersuite,
+                stitched_at: None,
+            };
+            match self.ensure_stitched_reinit_system_row(&divider) {
+                Ok(Some(update)) => self.pending_projection_updates.push(update),
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        target: "marmot_app::groups",
+                        method = "reconcile_stitched_reinit_system_rows",
+                        error_kind = error.privacy_safe_kind(),
+                        "stitched group_reinitialized divider reconciliation remained pending",
+                    );
+                    if !self.pending_stitch_reinit_system_rows.iter().any(|queued| {
+                        queued.predecessor_group_id_hex == divider.predecessor_group_id_hex
+                    }) {
+                        self.pending_stitch_reinit_system_rows.push(divider);
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn stitch_reinit_continuity_and_sync(
         &mut self,
     ) -> Result<Vec<AppProjectionUpdate>, AppError> {
@@ -1251,6 +1391,21 @@ impl AppClient {
             for edge in &stitched {
                 let pred_hex = &edge.predecessor_group_id_hex;
                 let succ_hex = &edge.successor_group_id_hex;
+                if !self
+                    .pending_stitch_reinit_system_rows
+                    .iter()
+                    .any(|queued| queued.predecessor_group_id_hex == *pred_hex)
+                {
+                    self.pending_stitch_reinit_system_rows.push(
+                        super::PendingStitchedReInitDivider {
+                            predecessor_group_id_hex: pred_hex.clone(),
+                            successor_group_id_hex: succ_hex.clone(),
+                            old_group_epoch: edge.old_group_epoch,
+                            new_ciphersuite: edge.new_ciphersuite,
+                            stitched_at: Some(stitched_at),
+                        },
+                    );
+                }
                 if !self.pending_stitch_retire_hops.contains(pred_hex) {
                     self.pending_stitch_retire_hops.push(pred_hex.clone());
                 }
@@ -1269,11 +1424,19 @@ impl AppClient {
                 }
             }
         }
-        if self.pending_stitch_retire_hops.is_empty()
+        if self.pending_stitch_reinit_system_rows.is_empty()
+            && self.pending_stitch_retire_hops.is_empty()
             && self.pending_stitch_head_syncs.is_empty()
             && self.pending_stitch_projection_updates.is_empty()
         {
             return Ok(Vec::new());
+        }
+
+        while let Some(edge) = self.pending_stitch_reinit_system_rows.first().cloned() {
+            if let Some(update) = self.ensure_stitched_reinit_system_row(&edge)? {
+                self.pending_stitch_projection_updates.push(update);
+            }
+            self.pending_stitch_reinit_system_rows.remove(0);
         }
 
         while let Some(hop_hex) = self.pending_stitch_retire_hops.first().cloned() {
@@ -1958,6 +2121,17 @@ impl AppClient {
                 origin_commit_id,
             } = event
             {
+                // Defer the `group_reinitialized` system row until `G_old -> G_new`
+                // actually stitches so a chat waiting for Phase 2 (or dismissed
+                // after a failed upgrade) never claims it "was upgraded" while
+                // still showing the upgrading/waiting banner.
+                if matches!(
+                    change,
+                    cgka_traits::engine::GroupStateChange::GroupReinitialized { .. }
+                ) {
+                    *cursor = index + 1;
+                    continue;
+                }
                 // An unattributed change carries no commit link, so nothing in
                 // this batch can name it and it is never withheld here.
                 if origin_commit_id

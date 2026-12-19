@@ -548,6 +548,8 @@ register_migrations! {
     mod migration_0263_openmls_values_v3;
     #[path = "migrations/0264_binary_group_fanout_records.rs"]
     mod migration_0264_binary_group_fanout_records;
+    #[path = "migrations/0265_reinit_dismissed_chat_list_scope.rs"]
+    mod migration_0265_reinit_dismissed_chat_list_scope;
 }
 
 /// Run migration 0204's deleted-failed-send settle and drop on an open database,
@@ -5596,5 +5598,230 @@ mod poll_response_edge_tests {
             params![&hex_32, &hex_32, &hex_32_b, &hex_32_b, &hex_32, &valid_sig, &hex_32],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn migration_0265_keeps_unstitched_reinitialized_chats_visible_until_dismissed_or_stitched() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_through(&mut conn, 264).unwrap();
+
+        let g_awaiting = [0x11; 16];
+        let g_archived = [0x22; 16];
+        let g_dismissed = [0x33; 16];
+        let g_stitched = [0x44; 16];
+        let g_succ = [0x55; 16];
+
+        let g_awaiting_hex = hex::encode(g_awaiting);
+        let g_archived_hex = hex::encode(g_archived);
+        let g_dismissed_hex = hex::encode(g_dismissed);
+        let g_stitched_hex = hex::encode(g_stitched);
+        let g_succ_hex = hex::encode(g_succ);
+
+        use cgka_traits::group::ReInitTombstone;
+        use cgka_traits::types::{EpochId, GroupId, MemberId};
+
+        let make_tombstone = |new_id: [u8; 16], dismissed: bool| ReInitTombstone {
+            old_group_epoch: EpochId(2),
+            old_ciphersuite: 0x0001,
+            new_group_id: GroupId::new(new_id.to_vec()),
+            new_version: 1,
+            new_ciphersuite: 0x0020,
+            new_extensions_tls: Vec::new(),
+            primary_creator: MemberId::new(vec![0xaa; 32]),
+            old_creator_leaf_index: 0,
+            primary_creator_signature_key: vec![0xbb; 32],
+            local_was_committer_leaf: false,
+            old_leaf_keys: Vec::new(),
+            former_members: Vec::new(),
+            origin_commit_id: None,
+            commit_digest: [0; 32],
+            openmls_reinit_info: None,
+            resumption_psk_erased: dismissed,
+            staged_creator_offers: None,
+            settled_at: 100,
+            abandonment_deadline: 200,
+            dismissed,
+            announced: true,
+            accepted_reinit_welcomes: Vec::new(),
+        };
+
+        let insert_cgka = |conn: &Connection, id: [u8; 16], tomb: Option<ReInitTombstone>| {
+            let group = cgka_traits::group::Group {
+                id: GroupId::new(id.to_vec()),
+                name: String::new(),
+                description: String::new(),
+                epoch: EpochId(2),
+                members: Vec::new(),
+                required_capabilities: Default::default(),
+                protocol_profile: cgka_traits::group::ProtocolProfile::Current,
+                removed: false,
+                unrecoverable: false,
+                disbanded: None,
+                join_epoch: EpochId(0),
+                local_copy_install_epoch: EpochId(0),
+                self_removed_sibling_slots: Default::default(),
+                local_copy_welcome_created_at: None,
+                local_copy_welcome_created_at_is_lower_bound: false,
+                device_roster_departures: Vec::new(),
+                leaf_incarnations: Default::default(),
+                reinit_offers: Vec::new(),
+                reinitialized: tomb,
+                reinit_origin: None,
+            };
+            let encoded = crate::protocol::storage::record_codec::encode_group(&group).unwrap();
+            conn.execute(
+                "INSERT INTO cgka_groups (id, epoch, record) VALUES (?1, ?2, ?3)",
+                params![id.as_slice(), 2_i64, encoded.as_slice()],
+            )
+            .unwrap();
+        };
+        insert_cgka(&conn, g_awaiting, Some(make_tombstone([0x91; 16], false)));
+        insert_cgka(&conn, g_archived, Some(make_tombstone([0x92; 16], false)));
+        insert_cgka(&conn, g_dismissed, Some(make_tombstone([0x93; 16], true)));
+        insert_cgka(&conn, g_stitched, Some(make_tombstone(g_succ, false)));
+
+        conn.execute(
+            "INSERT INTO account_groups (group_id_hex, endpoint, archived, reinitialized, updated_at)
+             VALUES (?1, '', 0, 1, 100), (?2, '', 1, 1, 100), (?3, '', 0, 1, 100), (?4, '', 0, 1, 100), (?5, '', 0, 0, 100)",
+            params![
+                &g_awaiting_hex,
+                &g_archived_hex,
+                &g_dismissed_hex,
+                &g_stitched_hex,
+                &g_succ_hex
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chat_list_rows (group_id_hex, archived, updated_at)
+             VALUES (?1, 0, 100), (?2, 1, 100), (?3, 0, 100), (?4, 0, 100), (?5, 0, 100)",
+            params![
+                &g_awaiting_hex,
+                &g_archived_hex,
+                &g_dismissed_hex,
+                &g_stitched_hex,
+                &g_succ_hex
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO app_group_reinit_continuity
+             (predecessor_group_id_hex, successor_group_id_hex, old_group_epoch, new_ciphersuite, stitched_at)
+             VALUES (?1, ?2, 2, 32, 150)",
+            params![&g_stitched_hex, &g_succ_hex],
+        )
+        .unwrap();
+
+        // Seed premature kind-1210 `group_reinitialized` rows on both an
+        // unstitched predecessor (g_awaiting) and a stitched predecessor
+        // (g_stitched), plus an ordinary chat row on g_awaiting that must survive.
+        let reinit_tags = format!(
+            r#"[["{}","{}"]]"#,
+            cgka_traits::app_event::GROUP_SYSTEM_TYPE_TAG,
+            cgka_traits::app_event::GROUP_SYSTEM_TYPE_GROUP_REINITIALIZED,
+        );
+        let reinit_body =
+            r#"{"v":1,"system_type":"group_reinitialized","text":"Group reinitialized"}"#;
+        for (group_hex, msg_id) in [
+            (&g_awaiting_hex, "sys-awaiting"),
+            (&g_stitched_hex, "sys-stitched"),
+        ] {
+            conn.execute(
+                "INSERT INTO app_events
+                 (group_id_hex, message_id_hex, direction, sender, plaintext, kind, tags_json, recorded_at, received_at, source_epoch)
+                 VALUES (?1, ?2, 'system', 'aa', ?3, 1210, ?4, 100, 100, 2)",
+                params![group_hex, msg_id, reinit_body, reinit_tags],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_timeline
+                 (group_id_hex, message_id_hex, direction, sender, plaintext, kind, tags_json, timeline_at, received_at, reactions_json, source_epoch)
+                 VALUES (?1, ?2, 'system', 'aa', ?3, 1210, ?4, 100, 100, '{}', 2)",
+                params![group_hex, msg_id, reinit_body, reinit_tags],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO app_events
+             (group_id_hex, message_id_hex, direction, sender, plaintext, kind, tags_json, recorded_at, received_at, source_epoch)
+             VALUES (?1, 'chat-awaiting', 'received', 'aa', 'hello', 9, '[]', 90, 90, 1)",
+            params![&g_awaiting_hex],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message_timeline
+             (group_id_hex, message_id_hex, direction, sender, plaintext, kind, tags_json, timeline_at, received_at, reactions_json, source_epoch)
+             VALUES (?1, 'chat-awaiting', 'received', 'aa', 'hello', 9, '[]', 90, 90, '{}', 1)",
+            params![&g_awaiting_hex],
+        )
+        .unwrap();
+
+        let scope = |conn: &Connection, group_hex: &str| -> i64 {
+            conn.query_row(
+                "SELECT list_scope FROM chat_list_rows WHERE group_id_hex = ?1",
+                params![group_hex],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        // Pre-0265: all unstitched reinitialized groups were dumped into Left (2).
+        assert_eq!(scope(&conn, &g_awaiting_hex), 2);
+        assert_eq!(scope(&conn, &g_archived_hex), 2);
+        assert_eq!(scope(&conn, &g_dismissed_hex), 2);
+        assert_eq!(scope(&conn, &g_stitched_hex), 3);
+
+        run_through(&mut conn, 265).unwrap();
+
+        // Post-0265: awaiting returns to Active (0), archived returns to Archived (1),
+        // dismissed backfills reinit_dismissed = 1 and stays in Left (2), stitched stays hidden (3).
+        assert_eq!(scope(&conn, &g_awaiting_hex), 0);
+        assert_eq!(scope(&conn, &g_archived_hex), 1);
+        assert_eq!(scope(&conn, &g_dismissed_hex), 2);
+        assert_eq!(scope(&conn, &g_stitched_hex), 3);
+
+        let count_row = |table: &str, group_hex: &str, msg_id: &str| -> i64 {
+            conn.query_row(
+                &format!(
+                    "SELECT COUNT(*) FROM {table} WHERE group_id_hex = ?1 AND message_id_hex = ?2"
+                ),
+                params![group_hex, msg_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(count_row("app_events", &g_awaiting_hex, "sys-awaiting"), 0);
+        // `message_timeline` is a `TableClass::Cache` table, so migration 0265
+        // leaves it untouched; `app::caches::install_caches` cleans it separately.
+        assert_eq!(
+            count_row("message_timeline", &g_awaiting_hex, "sys-awaiting"),
+            1
+        );
+        assert_eq!(count_row("app_events", &g_awaiting_hex, "chat-awaiting"), 1);
+        assert_eq!(
+            count_row("message_timeline", &g_awaiting_hex, "chat-awaiting"),
+            1
+        );
+        assert_eq!(count_row("app_events", &g_stitched_hex, "sys-stitched"), 1);
+        assert_eq!(
+            count_row("message_timeline", &g_stitched_hex, "sys-stitched"),
+            1
+        );
+
+        let dismissed_col: i64 = conn
+            .query_row(
+                "SELECT reinit_dismissed FROM account_groups WHERE group_id_hex = ?1",
+                params![&g_dismissed_hex],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(dismissed_col, 1);
+
+        // Explicitly dismissing g_awaiting moves it to Left (2).
+        conn.execute(
+            "UPDATE account_groups SET reinit_dismissed = 1 WHERE group_id_hex = ?1",
+            params![&g_awaiting_hex],
+        )
+        .unwrap();
+        assert_eq!(scope(&conn, &g_awaiting_hex), 2);
     }
 }

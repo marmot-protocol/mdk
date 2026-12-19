@@ -158,8 +158,12 @@ pub struct StoredGroupStanding {
 /// `reinitialized` read by [`SqliteAppStorage::account_group_state`]).
 /// `cross::group_writes` counts a change to any of them as a write to the
 /// group's state.
-pub(crate) const GROUP_STANDING_COLUMNS: [&str; 3] =
-    ["self_membership", "pending_confirmation", "reinitialized"];
+pub(crate) const GROUP_STANDING_COLUMNS: [&str; 4] = [
+    "self_membership",
+    "pending_confirmation",
+    "reinitialized",
+    "reinit_dismissed",
+];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StoredAccountState {
@@ -1808,6 +1812,27 @@ impl SqliteAppStorage {
                 .storage()?
                 > 0;
             retire_group_push_state_tx(&conn, group_id_hex.as_ref())?;
+            Ok(updated)
+        })
+    }
+
+    /// Persist `reinit_dismissed = 1` (and `reinitialized = 1`) for a
+    /// reinitialized group whose "successor group not received" notice the
+    /// user explicitly dismissed, moving its chat-list row into `Left`
+    /// (`list_scope = 2`).
+    pub fn mark_group_reinit_dismissed(&self, group_id_hex: &str) -> StorageResult<bool> {
+        let group_id_hex = canonical_group_id_hex(group_id_hex);
+        self.connection.with_transaction(|| {
+            let conn = self.lock()?;
+            let updated = conn
+                .execute_cached(
+                    "UPDATE account_groups
+                     SET reinitialized = 1, reinit_dismissed = 1
+                     WHERE group_id_hex = ?1 AND reinit_dismissed = 0",
+                    params![group_id_hex.as_ref()],
+                )
+                .storage()?
+                > 0;
             Ok(updated)
         })
     }

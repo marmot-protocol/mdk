@@ -127,7 +127,7 @@ CREATE TABLE account_groups (
     welcomer_account_id_hex TEXT,
     via_welcome_message_id_hex TEXT,
     updated_at INTEGER NOT NULL
-, self_membership TEXT NOT NULL DEFAULT 'member', nostr_routing_last_epoch INTEGER NOT NULL DEFAULT 0, prior_nostr_routes_json TEXT NOT NULL DEFAULT '[]', conversation_created_at INTEGER NOT NULL DEFAULT 0, member_count INTEGER, reinitialized INTEGER NOT NULL DEFAULT 0);
+, self_membership TEXT NOT NULL DEFAULT 'member', nostr_routing_last_epoch INTEGER NOT NULL DEFAULT 0, prior_nostr_routes_json TEXT NOT NULL DEFAULT '[]', conversation_created_at INTEGER NOT NULL DEFAULT 0, member_count INTEGER, reinitialized INTEGER NOT NULL DEFAULT 0, reinit_dismissed INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE account_group_app_components (
     group_id_hex TEXT NOT NULL,
     component_id INTEGER NOT NULL,
@@ -3192,238 +3192,12 @@ CREATE TRIGGER attachment_source_insert AFTER INSERT ON message_timeline
                 source_epoch,sender,timeline_at,received_at,order_class,order_primary,order_phase,order_at,slot_json,visible)
             SELECT * FROM attachment_history_source WHERE group_id_hex=NEW.group_id_hex AND message_id_hex=NEW.message_id_hex;
         END;
-CREATE TRIGGER chat_list_keys_chat_list_rows_INSERT
-                AFTER INSERT ON chat_list_rows  BEGIN UPDATE chat_list_rows SET
-        list_scope = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 3 WHEN COALESCE((SELECT self_membership FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), self_membership) IN ('left', 'removed', 'device_removed')
-        OR COALESCE((SELECT reinitialized FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), 0) != 0
-        OR EXISTS(SELECT 1 FROM cgka_leave_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_tombstones WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_candidates WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex)
-            AND CASE WHEN json_valid(CAST(record AS TEXT))
-                THEN COALESCE(json_extract(CAST(record AS TEXT), '$.status') = 'pending', 1)
-                ELSE 1 END) THEN 2 WHEN COALESCE((SELECT archived FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), archived) != 0 THEN 1 ELSE 0 END,
-        list_unread = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 0 ELSE (COALESCE((SELECT pending_confirmation FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), pending_confirmation) = 0 AND (unread_count > 0 OR manually_marked_unread != 0)) END WHERE group_id_hex = NEW.group_id_hex; UPDATE chat_list_rows SET list_pin_ordinal = COALESCE((SELECT ordinal FROM chat_pin_positions WHERE group_id_hex = chat_list_rows.group_id_hex), -1),
-        list_pin_position = (SELECT (SELECT count(*) FROM chat_pin_positions earlier WHERE earlier.ordinal < pin.ordinal) FROM chat_pin_positions pin WHERE pin.group_id_hex = chat_list_rows.group_id_hex) WHERE group_id_hex = NEW.group_id_hex; END;
-CREATE TRIGGER chat_list_keys_chat_list_rows_UPDATE
-                AFTER UPDATE OF group_id_hex, archived, pending_confirmation, self_membership, unread_count, manually_marked_unread ON chat_list_rows WHEN OLD.group_id_hex IS NOT NEW.group_id_hex OR OLD.archived IS NOT NEW.archived OR OLD.pending_confirmation IS NOT NEW.pending_confirmation OR OLD.self_membership IS NOT NEW.self_membership OR OLD.unread_count IS NOT NEW.unread_count OR OLD.manually_marked_unread IS NOT NEW.manually_marked_unread BEGIN UPDATE chat_list_rows SET
-        list_scope = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 3 WHEN COALESCE((SELECT self_membership FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), self_membership) IN ('left', 'removed', 'device_removed')
-        OR COALESCE((SELECT reinitialized FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), 0) != 0
-        OR EXISTS(SELECT 1 FROM cgka_leave_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_tombstones WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_candidates WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex)
-            AND CASE WHEN json_valid(CAST(record AS TEXT))
-                THEN COALESCE(json_extract(CAST(record AS TEXT), '$.status') = 'pending', 1)
-                ELSE 1 END) THEN 2 WHEN COALESCE((SELECT archived FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), archived) != 0 THEN 1 ELSE 0 END,
-        list_unread = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 0 ELSE (COALESCE((SELECT pending_confirmation FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), pending_confirmation) = 0 AND (unread_count > 0 OR manually_marked_unread != 0)) END WHERE group_id_hex IN (OLD.group_id_hex, NEW.group_id_hex); UPDATE chat_list_rows SET list_pin_ordinal = COALESCE((SELECT ordinal FROM chat_pin_positions WHERE group_id_hex = chat_list_rows.group_id_hex), -1),
-        list_pin_position = (SELECT (SELECT count(*) FROM chat_pin_positions earlier WHERE earlier.ordinal < pin.ordinal) FROM chat_pin_positions pin WHERE pin.group_id_hex = chat_list_rows.group_id_hex) WHERE group_id_hex IN (OLD.group_id_hex, NEW.group_id_hex) AND OLD.group_id_hex IS NOT NEW.group_id_hex; END;
-CREATE TRIGGER chat_list_keys_account_groups_INSERT
-                AFTER INSERT ON account_groups  BEGIN UPDATE chat_list_rows SET
-        list_scope = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 3 WHEN COALESCE((SELECT self_membership FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), self_membership) IN ('left', 'removed', 'device_removed')
-        OR COALESCE((SELECT reinitialized FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), 0) != 0
-        OR EXISTS(SELECT 1 FROM cgka_leave_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_tombstones WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_candidates WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex)
-            AND CASE WHEN json_valid(CAST(record AS TEXT))
-                THEN COALESCE(json_extract(CAST(record AS TEXT), '$.status') = 'pending', 1)
-                ELSE 1 END) THEN 2 WHEN COALESCE((SELECT archived FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), archived) != 0 THEN 1 ELSE 0 END,
-        list_unread = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 0 ELSE (COALESCE((SELECT pending_confirmation FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), pending_confirmation) = 0 AND (unread_count > 0 OR manually_marked_unread != 0)) END WHERE group_id_hex = NEW.group_id_hex;  END;
-CREATE TRIGGER chat_list_keys_account_groups_UPDATE
-                AFTER UPDATE OF group_id_hex, archived, pending_confirmation, self_membership, reinitialized ON account_groups WHEN OLD.group_id_hex IS NOT NEW.group_id_hex OR OLD.archived IS NOT NEW.archived OR OLD.pending_confirmation IS NOT NEW.pending_confirmation OR OLD.self_membership IS NOT NEW.self_membership OR OLD.reinitialized IS NOT NEW.reinitialized BEGIN UPDATE chat_list_rows SET
-        list_scope = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 3 WHEN COALESCE((SELECT self_membership FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), self_membership) IN ('left', 'removed', 'device_removed')
-        OR COALESCE((SELECT reinitialized FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), 0) != 0
-        OR EXISTS(SELECT 1 FROM cgka_leave_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_tombstones WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_candidates WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex)
-            AND CASE WHEN json_valid(CAST(record AS TEXT))
-                THEN COALESCE(json_extract(CAST(record AS TEXT), '$.status') = 'pending', 1)
-                ELSE 1 END) THEN 2 WHEN COALESCE((SELECT archived FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), archived) != 0 THEN 1 ELSE 0 END,
-        list_unread = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 0 ELSE (COALESCE((SELECT pending_confirmation FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), pending_confirmation) = 0 AND (unread_count > 0 OR manually_marked_unread != 0)) END WHERE group_id_hex IN (OLD.group_id_hex, NEW.group_id_hex);  END;
-CREATE TRIGGER chat_list_keys_account_groups_DELETE
-                AFTER DELETE ON account_groups  BEGIN UPDATE chat_list_rows SET
-        list_scope = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 3 WHEN COALESCE((SELECT self_membership FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), self_membership) IN ('left', 'removed', 'device_removed')
-        OR COALESCE((SELECT reinitialized FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), 0) != 0
-        OR EXISTS(SELECT 1 FROM cgka_leave_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_tombstones WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_candidates WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex)
-            AND CASE WHEN json_valid(CAST(record AS TEXT))
-                THEN COALESCE(json_extract(CAST(record AS TEXT), '$.status') = 'pending', 1)
-                ELSE 1 END) THEN 2 WHEN COALESCE((SELECT archived FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), archived) != 0 THEN 1 ELSE 0 END,
-        list_unread = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 0 ELSE (COALESCE((SELECT pending_confirmation FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), pending_confirmation) = 0 AND (unread_count > 0 OR manually_marked_unread != 0)) END WHERE group_id_hex = OLD.group_id_hex;  END;
-CREATE TRIGGER chat_list_keys_cgka_leave_requests_INSERT
-                AFTER INSERT ON cgka_leave_requests  BEGIN UPDATE chat_list_rows SET
-        list_scope = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 3 WHEN COALESCE((SELECT self_membership FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), self_membership) IN ('left', 'removed', 'device_removed')
-        OR COALESCE((SELECT reinitialized FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), 0) != 0
-        OR EXISTS(SELECT 1 FROM cgka_leave_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_tombstones WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_candidates WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex)
-            AND CASE WHEN json_valid(CAST(record AS TEXT))
-                THEN COALESCE(json_extract(CAST(record AS TEXT), '$.status') = 'pending', 1)
-                ELSE 1 END) THEN 2 WHEN COALESCE((SELECT archived FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), archived) != 0 THEN 1 ELSE 0 END,
-        list_unread = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 0 ELSE (COALESCE((SELECT pending_confirmation FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), pending_confirmation) = 0 AND (unread_count > 0 OR manually_marked_unread != 0)) END WHERE lower(group_id_hex) = lower(hex(NEW.group_id));  END;
-CREATE TRIGGER chat_list_keys_cgka_leave_requests_UPDATE
-                AFTER UPDATE OF group_id, record ON cgka_leave_requests WHEN OLD.group_id IS NOT NEW.group_id OR OLD.record IS NOT NEW.record BEGIN UPDATE chat_list_rows SET
-        list_scope = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 3 WHEN COALESCE((SELECT self_membership FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), self_membership) IN ('left', 'removed', 'device_removed')
-        OR COALESCE((SELECT reinitialized FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), 0) != 0
-        OR EXISTS(SELECT 1 FROM cgka_leave_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_tombstones WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_candidates WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex)
-            AND CASE WHEN json_valid(CAST(record AS TEXT))
-                THEN COALESCE(json_extract(CAST(record AS TEXT), '$.status') = 'pending', 1)
-                ELSE 1 END) THEN 2 WHEN COALESCE((SELECT archived FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), archived) != 0 THEN 1 ELSE 0 END,
-        list_unread = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 0 ELSE (COALESCE((SELECT pending_confirmation FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), pending_confirmation) = 0 AND (unread_count > 0 OR manually_marked_unread != 0)) END WHERE lower(group_id_hex) IN (lower(hex(OLD.group_id)), lower(hex(NEW.group_id)));  END;
-CREATE TRIGGER chat_list_keys_cgka_leave_requests_DELETE
-                AFTER DELETE ON cgka_leave_requests  BEGIN UPDATE chat_list_rows SET
-        list_scope = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 3 WHEN COALESCE((SELECT self_membership FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), self_membership) IN ('left', 'removed', 'device_removed')
-        OR COALESCE((SELECT reinitialized FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), 0) != 0
-        OR EXISTS(SELECT 1 FROM cgka_leave_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_tombstones WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_candidates WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex)
-            AND CASE WHEN json_valid(CAST(record AS TEXT))
-                THEN COALESCE(json_extract(CAST(record AS TEXT), '$.status') = 'pending', 1)
-                ELSE 1 END) THEN 2 WHEN COALESCE((SELECT archived FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), archived) != 0 THEN 1 ELSE 0 END,
-        list_unread = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 0 ELSE (COALESCE((SELECT pending_confirmation FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), pending_confirmation) = 0 AND (unread_count > 0 OR manually_marked_unread != 0)) END WHERE lower(group_id_hex) = lower(hex(OLD.group_id));  END;
-CREATE TRIGGER chat_list_keys_cgka_disband_requests_INSERT
-                AFTER INSERT ON cgka_disband_requests  BEGIN UPDATE chat_list_rows SET
-        list_scope = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 3 WHEN COALESCE((SELECT self_membership FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), self_membership) IN ('left', 'removed', 'device_removed')
-        OR COALESCE((SELECT reinitialized FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), 0) != 0
-        OR EXISTS(SELECT 1 FROM cgka_leave_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_tombstones WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_candidates WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex)
-            AND CASE WHEN json_valid(CAST(record AS TEXT))
-                THEN COALESCE(json_extract(CAST(record AS TEXT), '$.status') = 'pending', 1)
-                ELSE 1 END) THEN 2 WHEN COALESCE((SELECT archived FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), archived) != 0 THEN 1 ELSE 0 END,
-        list_unread = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 0 ELSE (COALESCE((SELECT pending_confirmation FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), pending_confirmation) = 0 AND (unread_count > 0 OR manually_marked_unread != 0)) END WHERE lower(group_id_hex) = lower(hex(NEW.group_id));  END;
-CREATE TRIGGER chat_list_keys_cgka_disband_requests_UPDATE
-                AFTER UPDATE OF group_id, record ON cgka_disband_requests WHEN OLD.group_id IS NOT NEW.group_id OR OLD.record IS NOT NEW.record BEGIN UPDATE chat_list_rows SET
-        list_scope = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 3 WHEN COALESCE((SELECT self_membership FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), self_membership) IN ('left', 'removed', 'device_removed')
-        OR COALESCE((SELECT reinitialized FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), 0) != 0
-        OR EXISTS(SELECT 1 FROM cgka_leave_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_tombstones WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_candidates WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex)
-            AND CASE WHEN json_valid(CAST(record AS TEXT))
-                THEN COALESCE(json_extract(CAST(record AS TEXT), '$.status') = 'pending', 1)
-                ELSE 1 END) THEN 2 WHEN COALESCE((SELECT archived FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), archived) != 0 THEN 1 ELSE 0 END,
-        list_unread = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 0 ELSE (COALESCE((SELECT pending_confirmation FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), pending_confirmation) = 0 AND (unread_count > 0 OR manually_marked_unread != 0)) END WHERE lower(group_id_hex) IN (lower(hex(OLD.group_id)), lower(hex(NEW.group_id)));  END;
-CREATE TRIGGER chat_list_keys_cgka_disband_requests_DELETE
-                AFTER DELETE ON cgka_disband_requests  BEGIN UPDATE chat_list_rows SET
-        list_scope = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 3 WHEN COALESCE((SELECT self_membership FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), self_membership) IN ('left', 'removed', 'device_removed')
-        OR COALESCE((SELECT reinitialized FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), 0) != 0
-        OR EXISTS(SELECT 1 FROM cgka_leave_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_tombstones WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_candidates WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex)
-            AND CASE WHEN json_valid(CAST(record AS TEXT))
-                THEN COALESCE(json_extract(CAST(record AS TEXT), '$.status') = 'pending', 1)
-                ELSE 1 END) THEN 2 WHEN COALESCE((SELECT archived FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), archived) != 0 THEN 1 ELSE 0 END,
-        list_unread = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 0 ELSE (COALESCE((SELECT pending_confirmation FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), pending_confirmation) = 0 AND (unread_count > 0 OR manually_marked_unread != 0)) END WHERE lower(group_id_hex) = lower(hex(OLD.group_id));  END;
-CREATE TRIGGER chat_list_keys_cgka_disband_candidates_INSERT
-                AFTER INSERT ON cgka_disband_candidates  BEGIN UPDATE chat_list_rows SET
-        list_scope = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 3 WHEN COALESCE((SELECT self_membership FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), self_membership) IN ('left', 'removed', 'device_removed')
-        OR COALESCE((SELECT reinitialized FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), 0) != 0
-        OR EXISTS(SELECT 1 FROM cgka_leave_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_tombstones WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_candidates WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex)
-            AND CASE WHEN json_valid(CAST(record AS TEXT))
-                THEN COALESCE(json_extract(CAST(record AS TEXT), '$.status') = 'pending', 1)
-                ELSE 1 END) THEN 2 WHEN COALESCE((SELECT archived FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), archived) != 0 THEN 1 ELSE 0 END,
-        list_unread = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 0 ELSE (COALESCE((SELECT pending_confirmation FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), pending_confirmation) = 0 AND (unread_count > 0 OR manually_marked_unread != 0)) END WHERE lower(group_id_hex) = lower(hex(NEW.group_id));  END;
-CREATE TRIGGER chat_list_keys_cgka_disband_candidates_UPDATE
-                AFTER UPDATE OF group_id, commit_id ON cgka_disband_candidates WHEN OLD.group_id IS NOT NEW.group_id OR OLD.commit_id IS NOT NEW.commit_id BEGIN UPDATE chat_list_rows SET
-        list_scope = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 3 WHEN COALESCE((SELECT self_membership FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), self_membership) IN ('left', 'removed', 'device_removed')
-        OR COALESCE((SELECT reinitialized FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), 0) != 0
-        OR EXISTS(SELECT 1 FROM cgka_leave_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_tombstones WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_candidates WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex)
-            AND CASE WHEN json_valid(CAST(record AS TEXT))
-                THEN COALESCE(json_extract(CAST(record AS TEXT), '$.status') = 'pending', 1)
-                ELSE 1 END) THEN 2 WHEN COALESCE((SELECT archived FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), archived) != 0 THEN 1 ELSE 0 END,
-        list_unread = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 0 ELSE (COALESCE((SELECT pending_confirmation FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), pending_confirmation) = 0 AND (unread_count > 0 OR manually_marked_unread != 0)) END WHERE lower(group_id_hex) IN (lower(hex(OLD.group_id)), lower(hex(NEW.group_id)));  END;
-CREATE TRIGGER chat_list_keys_cgka_disband_candidates_DELETE
-                AFTER DELETE ON cgka_disband_candidates  BEGIN UPDATE chat_list_rows SET
-        list_scope = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 3 WHEN COALESCE((SELECT self_membership FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), self_membership) IN ('left', 'removed', 'device_removed')
-        OR COALESCE((SELECT reinitialized FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), 0) != 0
-        OR EXISTS(SELECT 1 FROM cgka_leave_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_tombstones WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_candidates WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex)
-            AND CASE WHEN json_valid(CAST(record AS TEXT))
-                THEN COALESCE(json_extract(CAST(record AS TEXT), '$.status') = 'pending', 1)
-                ELSE 1 END) THEN 2 WHEN COALESCE((SELECT archived FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), archived) != 0 THEN 1 ELSE 0 END,
-        list_unread = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 0 ELSE (COALESCE((SELECT pending_confirmation FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), pending_confirmation) = 0 AND (unread_count > 0 OR manually_marked_unread != 0)) END WHERE lower(group_id_hex) = lower(hex(OLD.group_id));  END;
-CREATE TRIGGER chat_list_keys_cgka_disband_tombstones_INSERT
-                AFTER INSERT ON cgka_disband_tombstones  BEGIN UPDATE chat_list_rows SET
-        list_scope = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 3 WHEN COALESCE((SELECT self_membership FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), self_membership) IN ('left', 'removed', 'device_removed')
-        OR COALESCE((SELECT reinitialized FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), 0) != 0
-        OR EXISTS(SELECT 1 FROM cgka_leave_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_tombstones WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_candidates WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex)
-            AND CASE WHEN json_valid(CAST(record AS TEXT))
-                THEN COALESCE(json_extract(CAST(record AS TEXT), '$.status') = 'pending', 1)
-                ELSE 1 END) THEN 2 WHEN COALESCE((SELECT archived FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), archived) != 0 THEN 1 ELSE 0 END,
-        list_unread = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 0 ELSE (COALESCE((SELECT pending_confirmation FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), pending_confirmation) = 0 AND (unread_count > 0 OR manually_marked_unread != 0)) END WHERE lower(group_id_hex) = lower(hex(NEW.group_id));  END;
-CREATE TRIGGER chat_list_keys_cgka_disband_tombstones_UPDATE
-                AFTER UPDATE OF group_id ON cgka_disband_tombstones WHEN OLD.group_id IS NOT NEW.group_id BEGIN UPDATE chat_list_rows SET
-        list_scope = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 3 WHEN COALESCE((SELECT self_membership FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), self_membership) IN ('left', 'removed', 'device_removed')
-        OR COALESCE((SELECT reinitialized FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), 0) != 0
-        OR EXISTS(SELECT 1 FROM cgka_leave_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_tombstones WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_candidates WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex)
-            AND CASE WHEN json_valid(CAST(record AS TEXT))
-                THEN COALESCE(json_extract(CAST(record AS TEXT), '$.status') = 'pending', 1)
-                ELSE 1 END) THEN 2 WHEN COALESCE((SELECT archived FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), archived) != 0 THEN 1 ELSE 0 END,
-        list_unread = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 0 ELSE (COALESCE((SELECT pending_confirmation FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), pending_confirmation) = 0 AND (unread_count > 0 OR manually_marked_unread != 0)) END WHERE lower(group_id_hex) IN (lower(hex(OLD.group_id)), lower(hex(NEW.group_id)));  END;
-CREATE TRIGGER chat_list_keys_cgka_disband_tombstones_DELETE
-                AFTER DELETE ON cgka_disband_tombstones  BEGIN UPDATE chat_list_rows SET
-        list_scope = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 3 WHEN COALESCE((SELECT self_membership FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), self_membership) IN ('left', 'removed', 'device_removed')
-        OR COALESCE((SELECT reinitialized FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), 0) != 0
-        OR EXISTS(SELECT 1 FROM cgka_leave_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_tombstones WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_candidates WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
-        OR EXISTS(SELECT 1 FROM cgka_disband_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex)
-            AND CASE WHEN json_valid(CAST(record AS TEXT))
-                THEN COALESCE(json_extract(CAST(record AS TEXT), '$.status') = 'pending', 1)
-                ELSE 1 END) THEN 2 WHEN COALESCE((SELECT archived FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), archived) != 0 THEN 1 ELSE 0 END,
-        list_unread = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 0 ELSE (COALESCE((SELECT pending_confirmation FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), pending_confirmation) = 0 AND (unread_count > 0 OR manually_marked_unread != 0)) END WHERE lower(group_id_hex) = lower(hex(OLD.group_id));  END;
 CREATE TRIGGER chat_list_keys_app_group_reinit_continuity_INSERT
         AFTER INSERT ON app_group_reinit_continuity
         BEGIN
             UPDATE chat_list_rows
             SET list_scope = 3, list_unread = 0
             WHERE group_id_hex = NEW.predecessor_group_id_hex;
-        END;
-CREATE TRIGGER chat_list_keys_app_group_reinit_continuity_UPDATE
-        AFTER UPDATE OF predecessor_group_id_hex ON app_group_reinit_continuity
-        WHEN OLD.predecessor_group_id_hex IS NOT NEW.predecessor_group_id_hex
-        BEGIN
-            UPDATE chat_list_rows SET
-        list_scope = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 3 WHEN COALESCE((SELECT self_membership FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), self_membership) IN ('left', 'removed', 'device_removed')
-        OR COALESCE((SELECT reinitialized FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), 0) != 0 THEN 2 WHEN COALESCE((SELECT archived FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), archived) != 0 THEN 1 ELSE 0 END,
-        list_unread = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 0 ELSE (COALESCE((SELECT pending_confirmation FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), pending_confirmation) = 0 AND (unread_count > 0 OR manually_marked_unread != 0)) END WHERE group_id_hex = OLD.predecessor_group_id_hex;
-            UPDATE chat_list_rows
-            SET list_scope = 3, list_unread = 0
-            WHERE group_id_hex = NEW.predecessor_group_id_hex;
-        END;
-CREATE TRIGGER chat_list_keys_app_group_reinit_continuity_DELETE
-        AFTER DELETE ON app_group_reinit_continuity
-        BEGIN
-            UPDATE chat_list_rows SET
-        list_scope = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 3 WHEN COALESCE((SELECT self_membership FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), self_membership) IN ('left', 'removed', 'device_removed')
-        OR COALESCE((SELECT reinitialized FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), 0) != 0 THEN 2 WHEN COALESCE((SELECT archived FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), archived) != 0 THEN 1 ELSE 0 END,
-        list_unread = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 0 ELSE (COALESCE((SELECT pending_confirmation FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), pending_confirmation) = 0 AND (unread_count > 0 OR manually_marked_unread != 0)) END WHERE group_id_hex = OLD.predecessor_group_id_hex;
         END;
 CREATE TRIGGER avatar_chat_hold_released
         AFTER UPDATE OF pending_confirmation, self_membership ON account_groups
@@ -3470,4 +3244,230 @@ CREATE TRIGGER avatar_peer_unblocked AFTER DELETE ON user_blocks BEGIN
                 WHERE d.member_id_hex = OLD.public_key AND (d.roles & 2) != 0
                     AND NOT EXISTS(SELECT 1 FROM avatar_acquisition_bootstrap b
                         WHERE b.group_id_hex = d.group_id_hex);
+        END;
+CREATE TRIGGER chat_list_keys_chat_list_rows_INSERT
+                AFTER INSERT ON chat_list_rows  BEGIN UPDATE chat_list_rows SET
+        list_scope = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 3 WHEN COALESCE((SELECT self_membership FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), self_membership) IN ('left', 'removed', 'device_removed')
+        OR COALESCE((SELECT reinit_dismissed FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), 0) != 0
+        OR EXISTS(SELECT 1 FROM cgka_leave_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_tombstones WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_candidates WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex)
+            AND CASE WHEN json_valid(CAST(record AS TEXT))
+                THEN COALESCE(json_extract(CAST(record AS TEXT), '$.status') = 'pending', 1)
+                ELSE 1 END) THEN 2 WHEN COALESCE((SELECT archived FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), archived) != 0 THEN 1 ELSE 0 END,
+        list_unread = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 0 ELSE (COALESCE((SELECT pending_confirmation FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), pending_confirmation) = 0 AND (unread_count > 0 OR manually_marked_unread != 0)) END WHERE group_id_hex = NEW.group_id_hex; UPDATE chat_list_rows SET list_pin_ordinal = COALESCE((SELECT ordinal FROM chat_pin_positions WHERE group_id_hex = chat_list_rows.group_id_hex), -1),
+        list_pin_position = (SELECT (SELECT count(*) FROM chat_pin_positions earlier WHERE earlier.ordinal < pin.ordinal) FROM chat_pin_positions pin WHERE pin.group_id_hex = chat_list_rows.group_id_hex) WHERE group_id_hex = NEW.group_id_hex; END;
+CREATE TRIGGER chat_list_keys_chat_list_rows_UPDATE
+                AFTER UPDATE OF group_id_hex, archived, pending_confirmation, self_membership, unread_count, manually_marked_unread ON chat_list_rows WHEN OLD.group_id_hex IS NOT NEW.group_id_hex OR OLD.archived IS NOT NEW.archived OR OLD.pending_confirmation IS NOT NEW.pending_confirmation OR OLD.self_membership IS NOT NEW.self_membership OR OLD.unread_count IS NOT NEW.unread_count OR OLD.manually_marked_unread IS NOT NEW.manually_marked_unread BEGIN UPDATE chat_list_rows SET
+        list_scope = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 3 WHEN COALESCE((SELECT self_membership FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), self_membership) IN ('left', 'removed', 'device_removed')
+        OR COALESCE((SELECT reinit_dismissed FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), 0) != 0
+        OR EXISTS(SELECT 1 FROM cgka_leave_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_tombstones WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_candidates WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex)
+            AND CASE WHEN json_valid(CAST(record AS TEXT))
+                THEN COALESCE(json_extract(CAST(record AS TEXT), '$.status') = 'pending', 1)
+                ELSE 1 END) THEN 2 WHEN COALESCE((SELECT archived FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), archived) != 0 THEN 1 ELSE 0 END,
+        list_unread = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 0 ELSE (COALESCE((SELECT pending_confirmation FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), pending_confirmation) = 0 AND (unread_count > 0 OR manually_marked_unread != 0)) END WHERE group_id_hex IN (OLD.group_id_hex, NEW.group_id_hex); UPDATE chat_list_rows SET list_pin_ordinal = COALESCE((SELECT ordinal FROM chat_pin_positions WHERE group_id_hex = chat_list_rows.group_id_hex), -1),
+        list_pin_position = (SELECT (SELECT count(*) FROM chat_pin_positions earlier WHERE earlier.ordinal < pin.ordinal) FROM chat_pin_positions pin WHERE pin.group_id_hex = chat_list_rows.group_id_hex) WHERE group_id_hex IN (OLD.group_id_hex, NEW.group_id_hex) AND OLD.group_id_hex IS NOT NEW.group_id_hex; END;
+CREATE TRIGGER chat_list_keys_account_groups_INSERT
+                AFTER INSERT ON account_groups  BEGIN UPDATE chat_list_rows SET
+        list_scope = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 3 WHEN COALESCE((SELECT self_membership FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), self_membership) IN ('left', 'removed', 'device_removed')
+        OR COALESCE((SELECT reinit_dismissed FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), 0) != 0
+        OR EXISTS(SELECT 1 FROM cgka_leave_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_tombstones WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_candidates WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex)
+            AND CASE WHEN json_valid(CAST(record AS TEXT))
+                THEN COALESCE(json_extract(CAST(record AS TEXT), '$.status') = 'pending', 1)
+                ELSE 1 END) THEN 2 WHEN COALESCE((SELECT archived FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), archived) != 0 THEN 1 ELSE 0 END,
+        list_unread = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 0 ELSE (COALESCE((SELECT pending_confirmation FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), pending_confirmation) = 0 AND (unread_count > 0 OR manually_marked_unread != 0)) END WHERE group_id_hex = NEW.group_id_hex;  END;
+CREATE TRIGGER chat_list_keys_account_groups_UPDATE
+                AFTER UPDATE OF group_id_hex, archived, pending_confirmation, self_membership, reinit_dismissed ON account_groups WHEN OLD.group_id_hex IS NOT NEW.group_id_hex OR OLD.archived IS NOT NEW.archived OR OLD.pending_confirmation IS NOT NEW.pending_confirmation OR OLD.self_membership IS NOT NEW.self_membership OR OLD.reinit_dismissed IS NOT NEW.reinit_dismissed BEGIN UPDATE chat_list_rows SET
+        list_scope = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 3 WHEN COALESCE((SELECT self_membership FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), self_membership) IN ('left', 'removed', 'device_removed')
+        OR COALESCE((SELECT reinit_dismissed FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), 0) != 0
+        OR EXISTS(SELECT 1 FROM cgka_leave_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_tombstones WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_candidates WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex)
+            AND CASE WHEN json_valid(CAST(record AS TEXT))
+                THEN COALESCE(json_extract(CAST(record AS TEXT), '$.status') = 'pending', 1)
+                ELSE 1 END) THEN 2 WHEN COALESCE((SELECT archived FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), archived) != 0 THEN 1 ELSE 0 END,
+        list_unread = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 0 ELSE (COALESCE((SELECT pending_confirmation FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), pending_confirmation) = 0 AND (unread_count > 0 OR manually_marked_unread != 0)) END WHERE group_id_hex IN (OLD.group_id_hex, NEW.group_id_hex);  END;
+CREATE TRIGGER chat_list_keys_account_groups_DELETE
+                AFTER DELETE ON account_groups  BEGIN UPDATE chat_list_rows SET
+        list_scope = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 3 WHEN COALESCE((SELECT self_membership FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), self_membership) IN ('left', 'removed', 'device_removed')
+        OR COALESCE((SELECT reinit_dismissed FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), 0) != 0
+        OR EXISTS(SELECT 1 FROM cgka_leave_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_tombstones WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_candidates WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex)
+            AND CASE WHEN json_valid(CAST(record AS TEXT))
+                THEN COALESCE(json_extract(CAST(record AS TEXT), '$.status') = 'pending', 1)
+                ELSE 1 END) THEN 2 WHEN COALESCE((SELECT archived FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), archived) != 0 THEN 1 ELSE 0 END,
+        list_unread = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 0 ELSE (COALESCE((SELECT pending_confirmation FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), pending_confirmation) = 0 AND (unread_count > 0 OR manually_marked_unread != 0)) END WHERE group_id_hex = OLD.group_id_hex;  END;
+CREATE TRIGGER chat_list_keys_cgka_leave_requests_INSERT
+                AFTER INSERT ON cgka_leave_requests  BEGIN UPDATE chat_list_rows SET
+        list_scope = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 3 WHEN COALESCE((SELECT self_membership FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), self_membership) IN ('left', 'removed', 'device_removed')
+        OR COALESCE((SELECT reinit_dismissed FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), 0) != 0
+        OR EXISTS(SELECT 1 FROM cgka_leave_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_tombstones WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_candidates WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex)
+            AND CASE WHEN json_valid(CAST(record AS TEXT))
+                THEN COALESCE(json_extract(CAST(record AS TEXT), '$.status') = 'pending', 1)
+                ELSE 1 END) THEN 2 WHEN COALESCE((SELECT archived FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), archived) != 0 THEN 1 ELSE 0 END,
+        list_unread = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 0 ELSE (COALESCE((SELECT pending_confirmation FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), pending_confirmation) = 0 AND (unread_count > 0 OR manually_marked_unread != 0)) END WHERE lower(group_id_hex) = lower(hex(NEW.group_id));  END;
+CREATE TRIGGER chat_list_keys_cgka_leave_requests_UPDATE
+                AFTER UPDATE OF group_id, record ON cgka_leave_requests WHEN OLD.group_id IS NOT NEW.group_id OR OLD.record IS NOT NEW.record BEGIN UPDATE chat_list_rows SET
+        list_scope = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 3 WHEN COALESCE((SELECT self_membership FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), self_membership) IN ('left', 'removed', 'device_removed')
+        OR COALESCE((SELECT reinit_dismissed FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), 0) != 0
+        OR EXISTS(SELECT 1 FROM cgka_leave_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_tombstones WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_candidates WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex)
+            AND CASE WHEN json_valid(CAST(record AS TEXT))
+                THEN COALESCE(json_extract(CAST(record AS TEXT), '$.status') = 'pending', 1)
+                ELSE 1 END) THEN 2 WHEN COALESCE((SELECT archived FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), archived) != 0 THEN 1 ELSE 0 END,
+        list_unread = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 0 ELSE (COALESCE((SELECT pending_confirmation FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), pending_confirmation) = 0 AND (unread_count > 0 OR manually_marked_unread != 0)) END WHERE lower(group_id_hex) IN (lower(hex(OLD.group_id)), lower(hex(NEW.group_id)));  END;
+CREATE TRIGGER chat_list_keys_cgka_leave_requests_DELETE
+                AFTER DELETE ON cgka_leave_requests  BEGIN UPDATE chat_list_rows SET
+        list_scope = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 3 WHEN COALESCE((SELECT self_membership FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), self_membership) IN ('left', 'removed', 'device_removed')
+        OR COALESCE((SELECT reinit_dismissed FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), 0) != 0
+        OR EXISTS(SELECT 1 FROM cgka_leave_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_tombstones WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_candidates WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex)
+            AND CASE WHEN json_valid(CAST(record AS TEXT))
+                THEN COALESCE(json_extract(CAST(record AS TEXT), '$.status') = 'pending', 1)
+                ELSE 1 END) THEN 2 WHEN COALESCE((SELECT archived FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), archived) != 0 THEN 1 ELSE 0 END,
+        list_unread = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 0 ELSE (COALESCE((SELECT pending_confirmation FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), pending_confirmation) = 0 AND (unread_count > 0 OR manually_marked_unread != 0)) END WHERE lower(group_id_hex) = lower(hex(OLD.group_id));  END;
+CREATE TRIGGER chat_list_keys_cgka_disband_requests_INSERT
+                AFTER INSERT ON cgka_disband_requests  BEGIN UPDATE chat_list_rows SET
+        list_scope = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 3 WHEN COALESCE((SELECT self_membership FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), self_membership) IN ('left', 'removed', 'device_removed')
+        OR COALESCE((SELECT reinit_dismissed FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), 0) != 0
+        OR EXISTS(SELECT 1 FROM cgka_leave_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_tombstones WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_candidates WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex)
+            AND CASE WHEN json_valid(CAST(record AS TEXT))
+                THEN COALESCE(json_extract(CAST(record AS TEXT), '$.status') = 'pending', 1)
+                ELSE 1 END) THEN 2 WHEN COALESCE((SELECT archived FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), archived) != 0 THEN 1 ELSE 0 END,
+        list_unread = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 0 ELSE (COALESCE((SELECT pending_confirmation FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), pending_confirmation) = 0 AND (unread_count > 0 OR manually_marked_unread != 0)) END WHERE lower(group_id_hex) = lower(hex(NEW.group_id));  END;
+CREATE TRIGGER chat_list_keys_cgka_disband_requests_UPDATE
+                AFTER UPDATE OF group_id, record ON cgka_disband_requests WHEN OLD.group_id IS NOT NEW.group_id OR OLD.record IS NOT NEW.record BEGIN UPDATE chat_list_rows SET
+        list_scope = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 3 WHEN COALESCE((SELECT self_membership FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), self_membership) IN ('left', 'removed', 'device_removed')
+        OR COALESCE((SELECT reinit_dismissed FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), 0) != 0
+        OR EXISTS(SELECT 1 FROM cgka_leave_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_tombstones WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_candidates WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex)
+            AND CASE WHEN json_valid(CAST(record AS TEXT))
+                THEN COALESCE(json_extract(CAST(record AS TEXT), '$.status') = 'pending', 1)
+                ELSE 1 END) THEN 2 WHEN COALESCE((SELECT archived FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), archived) != 0 THEN 1 ELSE 0 END,
+        list_unread = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 0 ELSE (COALESCE((SELECT pending_confirmation FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), pending_confirmation) = 0 AND (unread_count > 0 OR manually_marked_unread != 0)) END WHERE lower(group_id_hex) IN (lower(hex(OLD.group_id)), lower(hex(NEW.group_id)));  END;
+CREATE TRIGGER chat_list_keys_cgka_disband_requests_DELETE
+                AFTER DELETE ON cgka_disband_requests  BEGIN UPDATE chat_list_rows SET
+        list_scope = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 3 WHEN COALESCE((SELECT self_membership FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), self_membership) IN ('left', 'removed', 'device_removed')
+        OR COALESCE((SELECT reinit_dismissed FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), 0) != 0
+        OR EXISTS(SELECT 1 FROM cgka_leave_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_tombstones WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_candidates WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex)
+            AND CASE WHEN json_valid(CAST(record AS TEXT))
+                THEN COALESCE(json_extract(CAST(record AS TEXT), '$.status') = 'pending', 1)
+                ELSE 1 END) THEN 2 WHEN COALESCE((SELECT archived FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), archived) != 0 THEN 1 ELSE 0 END,
+        list_unread = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 0 ELSE (COALESCE((SELECT pending_confirmation FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), pending_confirmation) = 0 AND (unread_count > 0 OR manually_marked_unread != 0)) END WHERE lower(group_id_hex) = lower(hex(OLD.group_id));  END;
+CREATE TRIGGER chat_list_keys_cgka_disband_candidates_INSERT
+                AFTER INSERT ON cgka_disband_candidates  BEGIN UPDATE chat_list_rows SET
+        list_scope = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 3 WHEN COALESCE((SELECT self_membership FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), self_membership) IN ('left', 'removed', 'device_removed')
+        OR COALESCE((SELECT reinit_dismissed FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), 0) != 0
+        OR EXISTS(SELECT 1 FROM cgka_leave_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_tombstones WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_candidates WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex)
+            AND CASE WHEN json_valid(CAST(record AS TEXT))
+                THEN COALESCE(json_extract(CAST(record AS TEXT), '$.status') = 'pending', 1)
+                ELSE 1 END) THEN 2 WHEN COALESCE((SELECT archived FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), archived) != 0 THEN 1 ELSE 0 END,
+        list_unread = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 0 ELSE (COALESCE((SELECT pending_confirmation FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), pending_confirmation) = 0 AND (unread_count > 0 OR manually_marked_unread != 0)) END WHERE lower(group_id_hex) = lower(hex(NEW.group_id));  END;
+CREATE TRIGGER chat_list_keys_cgka_disband_candidates_UPDATE
+                AFTER UPDATE OF group_id, commit_id ON cgka_disband_candidates WHEN OLD.group_id IS NOT NEW.group_id OR OLD.commit_id IS NOT NEW.commit_id BEGIN UPDATE chat_list_rows SET
+        list_scope = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 3 WHEN COALESCE((SELECT self_membership FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), self_membership) IN ('left', 'removed', 'device_removed')
+        OR COALESCE((SELECT reinit_dismissed FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), 0) != 0
+        OR EXISTS(SELECT 1 FROM cgka_leave_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_tombstones WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_candidates WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex)
+            AND CASE WHEN json_valid(CAST(record AS TEXT))
+                THEN COALESCE(json_extract(CAST(record AS TEXT), '$.status') = 'pending', 1)
+                ELSE 1 END) THEN 2 WHEN COALESCE((SELECT archived FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), archived) != 0 THEN 1 ELSE 0 END,
+        list_unread = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 0 ELSE (COALESCE((SELECT pending_confirmation FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), pending_confirmation) = 0 AND (unread_count > 0 OR manually_marked_unread != 0)) END WHERE lower(group_id_hex) IN (lower(hex(OLD.group_id)), lower(hex(NEW.group_id)));  END;
+CREATE TRIGGER chat_list_keys_cgka_disband_candidates_DELETE
+                AFTER DELETE ON cgka_disband_candidates  BEGIN UPDATE chat_list_rows SET
+        list_scope = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 3 WHEN COALESCE((SELECT self_membership FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), self_membership) IN ('left', 'removed', 'device_removed')
+        OR COALESCE((SELECT reinit_dismissed FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), 0) != 0
+        OR EXISTS(SELECT 1 FROM cgka_leave_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_tombstones WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_candidates WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex)
+            AND CASE WHEN json_valid(CAST(record AS TEXT))
+                THEN COALESCE(json_extract(CAST(record AS TEXT), '$.status') = 'pending', 1)
+                ELSE 1 END) THEN 2 WHEN COALESCE((SELECT archived FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), archived) != 0 THEN 1 ELSE 0 END,
+        list_unread = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 0 ELSE (COALESCE((SELECT pending_confirmation FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), pending_confirmation) = 0 AND (unread_count > 0 OR manually_marked_unread != 0)) END WHERE lower(group_id_hex) = lower(hex(OLD.group_id));  END;
+CREATE TRIGGER chat_list_keys_cgka_disband_tombstones_INSERT
+                AFTER INSERT ON cgka_disband_tombstones  BEGIN UPDATE chat_list_rows SET
+        list_scope = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 3 WHEN COALESCE((SELECT self_membership FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), self_membership) IN ('left', 'removed', 'device_removed')
+        OR COALESCE((SELECT reinit_dismissed FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), 0) != 0
+        OR EXISTS(SELECT 1 FROM cgka_leave_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_tombstones WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_candidates WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex)
+            AND CASE WHEN json_valid(CAST(record AS TEXT))
+                THEN COALESCE(json_extract(CAST(record AS TEXT), '$.status') = 'pending', 1)
+                ELSE 1 END) THEN 2 WHEN COALESCE((SELECT archived FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), archived) != 0 THEN 1 ELSE 0 END,
+        list_unread = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 0 ELSE (COALESCE((SELECT pending_confirmation FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), pending_confirmation) = 0 AND (unread_count > 0 OR manually_marked_unread != 0)) END WHERE lower(group_id_hex) = lower(hex(NEW.group_id));  END;
+CREATE TRIGGER chat_list_keys_cgka_disband_tombstones_UPDATE
+                AFTER UPDATE OF group_id ON cgka_disband_tombstones WHEN OLD.group_id IS NOT NEW.group_id BEGIN UPDATE chat_list_rows SET
+        list_scope = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 3 WHEN COALESCE((SELECT self_membership FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), self_membership) IN ('left', 'removed', 'device_removed')
+        OR COALESCE((SELECT reinit_dismissed FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), 0) != 0
+        OR EXISTS(SELECT 1 FROM cgka_leave_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_tombstones WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_candidates WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex)
+            AND CASE WHEN json_valid(CAST(record AS TEXT))
+                THEN COALESCE(json_extract(CAST(record AS TEXT), '$.status') = 'pending', 1)
+                ELSE 1 END) THEN 2 WHEN COALESCE((SELECT archived FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), archived) != 0 THEN 1 ELSE 0 END,
+        list_unread = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 0 ELSE (COALESCE((SELECT pending_confirmation FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), pending_confirmation) = 0 AND (unread_count > 0 OR manually_marked_unread != 0)) END WHERE lower(group_id_hex) IN (lower(hex(OLD.group_id)), lower(hex(NEW.group_id)));  END;
+CREATE TRIGGER chat_list_keys_cgka_disband_tombstones_DELETE
+                AFTER DELETE ON cgka_disband_tombstones  BEGIN UPDATE chat_list_rows SET
+        list_scope = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 3 WHEN COALESCE((SELECT self_membership FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), self_membership) IN ('left', 'removed', 'device_removed')
+        OR COALESCE((SELECT reinit_dismissed FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), 0) != 0
+        OR EXISTS(SELECT 1 FROM cgka_leave_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_tombstones WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_candidates WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+        OR EXISTS(SELECT 1 FROM cgka_disband_requests WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex)
+            AND CASE WHEN json_valid(CAST(record AS TEXT))
+                THEN COALESCE(json_extract(CAST(record AS TEXT), '$.status') = 'pending', 1)
+                ELSE 1 END) THEN 2 WHEN COALESCE((SELECT archived FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), archived) != 0 THEN 1 ELSE 0 END,
+        list_unread = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 0 ELSE (COALESCE((SELECT pending_confirmation FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), pending_confirmation) = 0 AND (unread_count > 0 OR manually_marked_unread != 0)) END WHERE lower(group_id_hex) = lower(hex(OLD.group_id));  END;
+CREATE TRIGGER chat_list_keys_app_group_reinit_continuity_UPDATE
+        AFTER UPDATE OF predecessor_group_id_hex ON app_group_reinit_continuity
+        WHEN OLD.predecessor_group_id_hex IS NOT NEW.predecessor_group_id_hex
+        BEGIN
+            UPDATE chat_list_rows SET
+        list_scope = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 3 WHEN COALESCE((SELECT self_membership FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), self_membership) IN ('left', 'removed', 'device_removed')
+        OR COALESCE((SELECT reinit_dismissed FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), 0) != 0 THEN 2 WHEN COALESCE((SELECT archived FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), archived) != 0 THEN 1 ELSE 0 END,
+        list_unread = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 0 ELSE (COALESCE((SELECT pending_confirmation FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), pending_confirmation) = 0 AND (unread_count > 0 OR manually_marked_unread != 0)) END WHERE group_id_hex = OLD.predecessor_group_id_hex;
+            UPDATE chat_list_rows
+            SET list_scope = 3, list_unread = 0
+            WHERE group_id_hex = NEW.predecessor_group_id_hex;
+        END;
+CREATE TRIGGER chat_list_keys_app_group_reinit_continuity_DELETE
+        AFTER DELETE ON app_group_reinit_continuity
+        BEGIN
+            UPDATE chat_list_rows SET
+        list_scope = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 3 WHEN COALESCE((SELECT self_membership FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), self_membership) IN ('left', 'removed', 'device_removed')
+        OR COALESCE((SELECT reinit_dismissed FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), 0) != 0 THEN 2 WHEN COALESCE((SELECT archived FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), archived) != 0 THEN 1 ELSE 0 END,
+        list_unread = CASE WHEN EXISTS(SELECT 1 FROM app_group_reinit_continuity WHERE predecessor_group_id_hex = chat_list_rows.group_id_hex) THEN 0 ELSE (COALESCE((SELECT pending_confirmation FROM account_groups WHERE group_id_hex = chat_list_rows.group_id_hex), pending_confirmation) = 0 AND (unread_count > 0 OR manually_marked_unread != 0)) END WHERE group_id_hex = OLD.predecessor_group_id_hex;
         END;
