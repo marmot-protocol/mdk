@@ -478,23 +478,11 @@ where
                 {
                     return CompareEnd::BudgetSpent;
                 }
-                if span == 1 {
-                    // One second holds more than the call may still fetch. Only
-                    // a call that has certified no events yet takes part of it;
-                    // the next call no longer names what it took.
-                    if self.certified_events > 0 {
-                        return CompareEnd::BudgetSpent;
-                    }
-                    missing.truncate(self.events_left);
-                    self.stats.missing += missing.len() as u64;
-                    return self
-                        .fetch(window, missing, false)
-                        .await
-                        .unwrap_or(CompareEnd::BudgetSpent);
-                }
-                if over_budget_narrowings >= MAX_OVER_BUDGET_NARROWINGS {
-                    // Hard cap against binary-search thrashing: keep the
-                    // already-returned missing ids instead of narrowing again.
+                // One second cannot shrink. Stop narrowing wider windows at
+                // the cap to avoid a binary search through clustered events.
+                // Only a call that has certified no events yet takes part of
+                // the difference. The next call no longer names what it took.
+                if span == 1 || over_budget_narrowings >= MAX_OVER_BUDGET_NARROWINGS {
                     if self.certified_events > 0 {
                         return CompareEnd::BudgetSpent;
                     }

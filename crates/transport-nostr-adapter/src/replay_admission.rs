@@ -322,6 +322,10 @@ impl ReplayEndpointView<'_> {
 }
 
 impl ReplayAdmissionStatus<'_> {
+    fn coverage(&self) -> Option<&AccountReplayCoverage> {
+        self._guard.account_replay_coverage.get(self.account_id)
+    }
+
     /// Whether the account has an installed route set. A deactivated account's
     /// absent sources are temporary absence, not terminal replay evidence.
     pub fn active(&self) -> bool {
@@ -330,39 +334,28 @@ impl ReplayAdmissionStatus<'_> {
 
     /// Wire membership/epoch changes invalidate an owner's cached permission.
     pub fn generation(&self) -> u64 {
-        self._guard
-            .account_replay_coverage
-            .get(self.account_id)
+        self.coverage()
             .map_or(0, |coverage| coverage.wire_generation)
     }
 
     /// Which of this account's live counts this status shows as facts: hand
     /// it back with the fences computed from them.
     pub fn fence_ticket(&self) -> ReplayFenceTicket {
-        ReplayFenceTicket(
-            self._guard
-                .account_replay_coverage
-                .get(self.account_id)
-                .map_or(0, |coverage| coverage.fence_ticket),
-        )
+        ReplayFenceTicket(self.coverage().map_or(0, |coverage| coverage.fence_ticket))
     }
 
     /// The oldest frame a fence holds for this account at or after `floor`,
     /// the second a restart already fetches from. A cursor commit stops there,
     /// so a restart fetches it again.
     pub fn fence_held_since(&self, floor: u64) -> Option<u64> {
-        self._guard
-            .account_replay_coverage
-            .get(self.account_id)
+        self.coverage()
             .and_then(|coverage| coverage.fence_held_since(floor))
     }
 
     /// The routes of every group whose live frames a fence holds now, a route
     /// once per request that carries it. Allocates nothing.
     pub fn fenced_routes(&self) -> impl Iterator<Item = &[u8; 32]> {
-        self._guard
-            .account_replay_coverage
-            .get(self.account_id)
+        self.coverage()
             .into_iter()
             .flat_map(|coverage| coverage.groups.values())
             .filter(|group| group.held_from().is_some())
@@ -374,9 +367,7 @@ impl ReplayAdmissionStatus<'_> {
     /// Unlike [`Self::fenced_routes`], quiet groups that merely share a
     /// batched live REQ's armed fence without any held frame are excluded.
     pub fn held_frame_routes(&self) -> impl Iterator<Item = &[u8; 32]> {
-        self._guard
-            .account_replay_coverage
-            .get(self.account_id)
+        self.coverage()
             .into_iter()
             .flat_map(AccountReplayCoverage::held_frame_routes)
     }
@@ -384,34 +375,27 @@ impl ReplayAdmissionStatus<'_> {
     /// Monotonic counter incremented whenever a buffered live frame becomes
     /// held behind a fence for this account.
     pub fn fence_held_generation(&self) -> u64 {
-        self._guard
-            .account_replay_coverage
-            .get(self.account_id)
+        self.coverage()
             .map_or(0, |coverage| coverage.fence_held_generation)
     }
 
     /// This iterator and its endpoint views allocate nothing.
     pub fn sources(&self) -> impl Iterator<Item = ReplayRequestView<'_>> {
         let state = &*self._guard;
-        state
-            .account_replay_coverage
-            .get(self.account_id)
-            .into_iter()
-            .flat_map(move |coverage| {
-                coverage
-                    .windows
-                    .iter()
-                    .filter(|(id, _)| {
-                        !coverage.maintenance.contains(*id)
-                            && coverage.subscriptions.contains_key(*id)
-                    })
-                    .map(move |(id, window)| ReplayRequestView {
-                        state,
-                        coverage,
-                        account: self.account_id,
-                        id,
-                        window,
-                    })
-            })
+        self.coverage().into_iter().flat_map(move |coverage| {
+            coverage
+                .windows
+                .iter()
+                .filter(|(id, _)| {
+                    !coverage.maintenance.contains(*id) && coverage.subscriptions.contains_key(*id)
+                })
+                .map(move |(id, window)| ReplayRequestView {
+                    state,
+                    coverage,
+                    account: self.account_id,
+                    id,
+                    window,
+                })
+        })
     }
 }

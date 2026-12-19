@@ -1000,11 +1000,9 @@ impl FiniteRequests {
         limits: FiniteLimits,
         cancel: &CancellationToken,
     ) -> FiniteReply {
-        // Subscribed before the REQ, so an authentication the SDK finishes
-        // while the relay answers is still in the stream.
-        let mut auth = self.watch_auth(relay);
-        self.fetch_watching(relay, filters, limits, cancel, &mut auth)
+        self.fetch_outcome(relay, filters, limits, cancel)
             .await
+            .reply
     }
 
     /// Like [`Self::fetch`], but cannot spend time beyond an outer deadline
@@ -1071,7 +1069,7 @@ impl FiniteRequests {
         deadline: Instant,
     ) -> FiniteFetchOutcome {
         // Admission, wire execution and any NIP-42 retry share this deadline.
-        let first = self
+        let mut first = self
             .request(relay, &filters, limits, deadline, cancel)
             .await;
         let auth_required = match &first.end {
@@ -1085,7 +1083,7 @@ impl FiniteRequests {
                 merged_pre_auth_page: false,
             };
         };
-        match authenticated(
+        if let Err(end) = authenticated(
             &mut watch.notifications,
             deadline,
             watch.challenge_wait,
@@ -1094,22 +1092,14 @@ impl FiniteRequests {
         )
         .await
         {
-            Ok(()) => {}
-            // The refusal stands.
-            Err(None) => {
-                return FiniteFetchOutcome {
-                    reply: first,
-                    merged_pre_auth_page: false,
-                };
+            // The refusal stands unless authentication was still under way.
+            if let Some(end) = end {
+                first.end = end;
             }
-            // Authentication was still under way: the request is undecided,
-            // not refused.
-            Err(Some(end)) => {
-                return FiniteFetchOutcome {
-                    reply: FiniteReply { end, ..first },
-                    merged_pre_auth_page: false,
-                };
-            }
+            return FiniteFetchOutcome {
+                reply: first,
+                merged_pre_auth_page: false,
+            };
         }
         // The retry spends what the refused attempt left of the budget.
         let left = FiniteLimits {
@@ -1958,6 +1948,8 @@ mod tests {
     use nostr_sdk::authenticator::SignerAuthenticator;
     use nostr_sdk::local_relay::{LocalRelay, LocalRelayBuilderNip42};
     use nostr_sdk::prelude::{Client, ClientNotification, RelayUrl};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_tungstenite::tungstenite::Message as Ws;
 
     use super::*;
     use crate::sweep::hint_tap::escaped;
@@ -2300,6 +2292,16 @@ mod tests {
         slot.lock().frames.len()
     }
 
+    async fn wait_for_frames(slot: &Slot, count: usize, seconds: u64) {
+        tokio::time::timeout(Duration::from_secs(seconds), async {
+            while slot.lock().event_frames < count {
+                slot.ready.notified().await;
+            }
+        })
+        .await
+        .expect("entire page must buffer inside the reserved queue");
+    }
+
     /// A request takes frames only from the connection its REQ went out on,
     /// ends when that connection does, and frames under a finite id never
     /// reach the SDK, whether or not their request is still registered.
@@ -2556,17 +2558,22 @@ mod tests {
         // A page within its event budget fits however much envelope its
         // frames carry: the queue's one frame of room is far more than any
         // page's envelopes.
+        queue_page(&registry, "~f3", 200, "  ");
+    }
+
+    fn queue_page(registry: &Registry, id: &str, count: usize, prefix: &str) -> Arc<Slot> {
         let keys = Keys::generate();
-        let page: Vec<Event> = (0..200).map(|n| note(&keys, &n.to_string())).collect();
+        let page: Vec<Event> = (0..count).map(|n| note(&keys, &n.to_string())).collect();
         let budget = page.iter().map(|event| event.as_json().len()).sum();
-        let slot = register(&registry, "~f3", limits(page.len(), budget));
-        assert!(registry.sending(RELAY, 1, &req("~f3")));
-        for event in &page {
-            let frame = RelayMessage::event(SubscriptionId::new("~f3"), event.clone()).as_json();
-            registry.received(1, format!("  {frame}  "));
+        let slot = register(registry, id, limits(count, budget));
+        assert!(registry.sending(RELAY, 1, &req(id)));
+        for event in page {
+            let frame = RelayMessage::event(SubscriptionId::new(id), event).as_json();
+            registry.received(1, format!("{prefix}{frame}  "));
         }
-        assert_eq!(queued(&slot), page.len());
+        assert_eq!(queued(&slot), count);
         assert_eq!(slot.lock().end, None);
+        slot
     }
 
     /// A low message limit refuses a frame over it, and leaves a page within
@@ -2579,17 +2586,7 @@ mod tests {
             &crate::network_proxy::nostr_builder(Ok(None)).relay_limits(relay_limits),
         )
         .0;
-        let keys = Keys::generate();
-        let page: Vec<Event> = (0..100).map(|n| note(&keys, &n.to_string())).collect();
-        let budget = page.iter().map(|event| event.as_json().len()).sum();
-        let slot = register(&registry, "~f1", limits(page.len(), budget));
-        assert!(registry.sending(RELAY, 1, &req("~f1")));
-        for event in &page {
-            let frame = RelayMessage::event(SubscriptionId::new("~f1"), event.clone()).as_json();
-            registry.received(1, format!("{frame}  "));
-        }
-        assert_eq!(queued(&slot), page.len());
-        assert_eq!(slot.lock().end, None);
+        let slot = queue_page(&registry, "~f1", 100, "");
         // At the limit once trimmed, as the SDK measures it.
         let at_limit = format!(r#"["EOSE","~f1","{}"]"#, "x".repeat(500 - 17));
         assert_eq!(at_limit.len(), 500);
@@ -2597,6 +2594,73 @@ mod tests {
         assert_eq!(slot.lock().end, None);
         registry.received(1, format!(r#"["EVENT","~f1","{}"]"#, "x".repeat(500)));
         assert_eq!(slot.lock().end, Some(FiniteEnd::InvalidMessage));
+    }
+
+    fn build_client(builder: ClientBuilder, finite: &FiniteRequests) -> Client {
+        let transport = finite.transport(builder.websocket_transport.clone());
+        builder.websocket_transport(transport).build()
+    }
+
+    async fn connect(client: &Client, url: &RelayUrl) {
+        client.add_relay(url).await.unwrap();
+        client
+            .try_connect_relay(url)
+            .timeout(Duration::from_secs(5))
+            .await
+            .unwrap();
+    }
+
+    async fn client_with(
+        builder: ClientBuilder,
+        finite: &FiniteRequests,
+        url: &RelayUrl,
+    ) -> Client {
+        let client = build_client(builder, finite);
+        connect(&client, url).await;
+        client
+    }
+
+    fn spawn_notes(
+        finite: &FiniteRequests,
+        relay: &Relay,
+        limits: FiniteLimits,
+        cancel: &CancellationToken,
+    ) -> JoinHandle<FiniteReply> {
+        let finite = finite.clone();
+        let relay = relay.clone();
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            finite
+                .fetch(
+                    &relay,
+                    vec![Filter::new().kind(Kind::TextNote)],
+                    limits,
+                    &cancel,
+                )
+                .await
+        })
+    }
+
+    type Socket = tokio_tungstenite::WebSocketStream<TcpStream>;
+
+    async fn listen() -> (TcpListener, RelayUrl) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = RelayUrl::parse(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
+        (listener, url)
+    }
+
+    async fn accept(listener: &TcpListener) -> Socket {
+        let (stream, _) = listener.accept().await.unwrap();
+        tokio_tungstenite::accept_async(stream).await.unwrap()
+    }
+
+    async fn next_frame(socket: &mut Socket) -> Option<serde_json::Value> {
+        while let Some(Ok(message)) = socket.next().await {
+            if let Ws::Text(text) = message {
+                return Some(serde_json::from_str(&text).unwrap());
+            }
+        }
+        None
     }
 
     /// A client connected to `url` with finite requests installed, as
@@ -2608,14 +2672,7 @@ mod tests {
             None => builder,
         };
         let finite = FiniteRequests::for_builder(&builder);
-        let transport = finite.transport(builder.websocket_transport.clone());
-        let client = builder.websocket_transport(transport).build();
-        client.add_relay(url).await.unwrap();
-        client
-            .try_connect_relay(url)
-            .timeout(Duration::from_secs(5))
-            .await
-            .unwrap();
+        let client = client_with(builder, &finite, url).await;
         (finite, client)
     }
 
@@ -2777,14 +2834,7 @@ mod tests {
         let builder =
             crate::network_proxy::nostr_builder(Ok(None)).admit_policy(Stalled(started.clone()));
         let finite = FiniteRequests::for_builder(&builder);
-        let transport = finite.transport(builder.websocket_transport.clone());
-        let client = builder.websocket_transport(transport).build();
-        client.add_relay(&url).await.unwrap();
-        client
-            .try_connect_relay(&url)
-            .timeout(Duration::from_secs(5))
-            .await
-            .unwrap();
+        let client = client_with(builder, &finite, &url).await;
         let sdk_relay = client.relay(&url).await.unwrap().unwrap();
         let cancel = CancellationToken::new();
         let filter = Filter::new().kind(Kind::TextNote);
@@ -2797,13 +2847,7 @@ mod tests {
         // The collector is stuck on the first event; wait for the rest of the
         // page to reach the request behind it.
         let slot = finite.0.slots().pop().expect("the request is registered");
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while slot.lock().event_frames < 300 {
-                slot.ready.notified().await;
-            }
-        })
-        .await
-        .expect("the page is queued");
+        wait_for_frames(&slot, 300, 10).await;
         cancel.cancel();
         let reply = fetch.await;
         assert_eq!(reply.end, FiniteEnd::Cancelled);
@@ -2878,20 +2922,12 @@ mod tests {
         first: Event,
         second: Event,
     ) -> (RelayUrl, tokio::task::JoinHandle<()>) {
-        use tokio_tungstenite::tungstenite::Message as Ws;
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = RelayUrl::parse(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
+        let (listener, url) = listen().await;
         let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut socket = accept(&listener).await;
             let mut reqs = 0;
             let mut authenticated = false;
-            while let Some(Ok(message)) = socket.next().await {
-                let Ws::Text(text) = message else {
-                    continue;
-                };
-                let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+            while let Some(frame) = next_frame(&mut socket).await {
                 let replies = match (frame[0].as_str(), frame[1].as_str()) {
                     (Some("REQ"), Some(id)) => {
                         reqs += 1;
@@ -3004,6 +3040,30 @@ mod tests {
         client.shutdown().await;
     }
 
+    async fn spawn_auth_stall_relay(
+        send_challenge: bool,
+    ) -> (RelayUrl, JoinHandle<()>, Arc<Notify>) {
+        let (listener, url) = listen().await;
+        let auth_sent = Arc::new(Notify::new());
+        let sent = auth_sent.clone();
+        let server = tokio::spawn(async move {
+            let mut socket = accept(&listener).await;
+            while let Some(frame) = next_frame(&mut socket).await {
+                if let (Some("REQ"), Some(id)) = (frame[0].as_str(), frame[1].as_str()) {
+                    let closed = serde_json::json!(["CLOSED", id, "auth-required: sign in"]);
+                    let _ = socket.send(Ws::Text(closed.to_string().into())).await;
+                    if send_challenge {
+                        let challenge = serde_json::json!(["AUTH", "stalled-challenge"]);
+                        let _ = socket.send(Ws::Text(challenge.to_string().into())).await;
+                        sent.notify_one();
+                    }
+                }
+                // Intentionally never answer `AUTH` with `OK`.
+            }
+        });
+        (url, server, auth_sent)
+    }
+
     /// mdk#3724: opting into `with_challenge_wait` ends a bare `auth-required:`
     /// CLOSED with no `AUTH` challenge as the refusal after the grace period,
     /// while a real `AUTH` challenge still waits until the request deadline,
@@ -3011,45 +3071,6 @@ mod tests {
     /// contract.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn challenge_wait_refuses_bare_auth_required_but_waits_after_challenge() {
-        use tokio_tungstenite::tungstenite::Message as Ws;
-
-        async fn spawn_auth_stall_relay(
-            send_challenge: bool,
-        ) -> (RelayUrl, tokio::task::JoinHandle<()>) {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = RelayUrl::parse(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
-            let server = tokio::spawn(async move {
-                let (stream, _) = listener.accept().await.unwrap();
-                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
-                while let Some(Ok(message)) = socket.next().await {
-                    let Ws::Text(text) = message else {
-                        continue;
-                    };
-                    let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
-                    if let (Some("REQ"), Some(id)) = (frame[0].as_str(), frame[1].as_str()) {
-                        let _ = socket
-                            .send(Ws::Text(
-                                serde_json::json!(["CLOSED", id, "auth-required: sign in"])
-                                    .to_string()
-                                    .into(),
-                            ))
-                            .await;
-                        if send_challenge {
-                            let _ = socket
-                                .send(Ws::Text(
-                                    serde_json::json!(["AUTH", "stalled-challenge"])
-                                        .to_string()
-                                        .into(),
-                                ))
-                                .await;
-                        }
-                    }
-                    // Intentionally never answer `AUTH` with `OK`.
-                }
-            });
-            (url, server)
-        }
-
         let filter = Filter::new().kind(Kind::TextNote);
         let cancel = CancellationToken::new();
         let long_limits = FiniteLimits {
@@ -3059,55 +3080,37 @@ mod tests {
         };
         let grace = Duration::from_millis(200);
 
-        // 1. Bare CLOSED with no challenge + opt-in challenge_wait -> refused quickly.
-        let (url, server) = spawn_auth_stall_relay(false).await;
-        let (finite, client) = client_on(Some(Keys::generate()), &url).await;
-        let relay = client.relay(&url).await.unwrap().unwrap();
-        let mut auth = finite
-            .watch_auth(&relay)
-            .map(|watch| watch.with_challenge_wait(grace));
-        let started = Instant::now();
-        let reply = finite
-            .fetch_watching(
-                &relay,
-                vec![filter.clone()],
-                long_limits,
-                &cancel,
-                &mut auth,
-            )
-            .await;
-        assert!(matches!(&reply.end, FiniteEnd::Closed(reason) if is_auth_required(reason)));
-        assert!(started.elapsed() < Duration::from_secs(2));
-        client.shutdown().await;
-        server.abort();
-
-        // 2. Real AUTH challenge sent + stalled OK -> still waits until deadline (TimedOut).
-        let (url, server) = spawn_auth_stall_relay(true).await;
-        let (finite, client) = client_on(Some(Keys::generate()), &url).await;
-        let relay = client.relay(&url).await.unwrap().unwrap();
-        let mut auth = finite
-            .watch_auth(&relay)
-            .map(|watch| watch.with_challenge_wait(grace));
         let short_limits = FiniteLimits {
-            max_items: 10,
-            max_event_bytes: 1 << 20,
             timeout: Duration::from_millis(600),
+            ..long_limits
         };
-        let reply = finite
-            .fetch_watching(
-                &relay,
-                vec![filter.clone()],
-                short_limits,
-                &cancel,
-                &mut auth,
-            )
-            .await;
-        assert_eq!(reply.end, FiniteEnd::TimedOut);
-        client.shutdown().await;
-        server.abort();
+        // 1. Bare CLOSED with no challenge + opt-in challenge_wait -> refused quickly.
+        // 2. Real AUTH challenge sent + stalled OK -> still waits until deadline (TimedOut).
+        for (challenge, limits) in [(false, long_limits), (true, short_limits)] {
+            let (url, server, _) = spawn_auth_stall_relay(challenge).await;
+            let (finite, client) = client_on(Some(Keys::generate()), &url).await;
+            let relay = client.relay(&url).await.unwrap().unwrap();
+            let mut auth = finite
+                .watch_auth(&relay)
+                .map(|watch| watch.with_challenge_wait(grace));
+            let started = Instant::now();
+            let reply = finite
+                .fetch_watching(&relay, vec![filter.clone()], limits, &cancel, &mut auth)
+                .await;
+            if challenge {
+                assert_eq!(reply.end, FiniteEnd::TimedOut);
+            } else {
+                assert!(
+                    matches!(&reply.end, FiniteEnd::Closed(reason) if is_auth_required(reason))
+                );
+                assert!(started.elapsed() < Duration::from_secs(2));
+            }
+            client.shutdown().await;
+            server.abort();
+        }
 
         // 3. Default `fetch` (no challenge_wait) keeps the #3667 TimedOut contract.
-        let (url, server) = spawn_auth_stall_relay(false).await;
+        let (url, server, _) = spawn_auth_stall_relay(false).await;
         let (finite, client) = client_on(Some(Keys::generate()), &url).await;
         let relay = client.relay(&url).await.unwrap().unwrap();
         let reply = finite
@@ -3116,6 +3119,36 @@ mod tests {
         assert_eq!(reply.end, FiniteEnd::TimedOut);
         client.shutdown().await;
         server.abort();
+    }
+
+    #[derive(Debug, Default)]
+    struct GateFirst {
+        gated: AtomicBool,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+        yields: usize,
+    }
+
+    impl AdmitPolicy for GateFirst {
+        fn admit_event<'a>(
+            &'a self,
+            _: &'a RelayUrl,
+            _: &'a SubscriptionId,
+            _: &'a Event,
+        ) -> Pin<Box<dyn Future<Output = Result<AdmitStatus, nostr_sdk::error::Error>> + Send + 'a>>
+        {
+            let first = !self.gated.swap(true, Ordering::SeqCst);
+            Box::pin(async move {
+                if first {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
+                for _ in 0..self.yields {
+                    tokio::task::yield_now().await;
+                }
+                Ok(AdmitStatus::Success)
+            })
+        }
     }
 
     /// Global queued-byte admission bounds concurrent reservations in FIFO
@@ -3131,74 +3164,24 @@ mod tests {
         let event = note(&keys, "budgeted");
         relay.add_event(event.clone()).await.unwrap();
 
-        let first_admitting = Arc::new(Notify::new());
-        let first_release = Arc::new(Notify::new());
-
-        #[derive(Debug)]
-        struct GateFirst {
-            gated: AtomicBool,
-            entered: Arc<Notify>,
-            release: Arc<Notify>,
-        }
-
-        impl AdmitPolicy for GateFirst {
-            fn admit_event<'a>(
-                &'a self,
-                _: &'a RelayUrl,
-                _: &'a SubscriptionId,
-                _: &'a Event,
-            ) -> Pin<
-                Box<dyn Future<Output = Result<AdmitStatus, nostr_sdk::error::Error>> + Send + 'a>,
-            > {
-                if !self.gated.swap(true, Ordering::SeqCst) {
-                    let entered = self.entered.clone();
-                    let release = self.release.clone();
-                    Box::pin(async move {
-                        entered.notify_one();
-                        release.notified().await;
-                        Ok(AdmitStatus::Success)
-                    })
-                } else {
-                    Box::pin(async { Ok(AdmitStatus::Success) })
-                }
-            }
-        }
+        let gate = GateFirst::default();
+        let first_admitting = gate.entered.clone();
+        let first_release = gate.release.clone();
 
         // One request reserves `max_event_bytes + MAX_FRAME_BYTES`. Set global
         // capacity to `MAX_FRAME_BYTES + 2_048`, so two `1_500`-byte requests
         // cannot overlap, while one oversized request (> capacity) still runs
         // exclusively once `reserved == 0`.
         let budget = Arc::new(QueueBudget::new(MAX_FRAME_BYTES + 2_048));
-        let builder = crate::network_proxy::nostr_builder(Ok(None)).admit_policy(GateFirst {
-            gated: AtomicBool::new(false),
-            entered: first_admitting.clone(),
-            release: first_release.clone(),
-        });
+        let builder = crate::network_proxy::nostr_builder(Ok(None)).admit_policy(gate);
         let finite = FiniteRequests::for_builder_with_budget(&builder, budget.clone());
-        let transport = finite.transport(builder.websocket_transport.clone());
-        let client = builder.websocket_transport(transport).build();
-        client.add_relay(&url).await.unwrap();
-        client
-            .try_connect_relay(&url)
-            .timeout(Duration::from_secs(5))
-            .await
-            .unwrap();
+        let client = client_with(builder, &finite, &url).await;
         let sdk_relay = client.relay(&url).await.unwrap().unwrap();
         let filter = Filter::new().kind(Kind::TextNote);
         let req_limits = limits(10, 1_500);
 
         let cancel_all = CancellationToken::new();
-        let first_task = tokio::spawn({
-            let finite = finite.clone();
-            let sdk_relay = sdk_relay.clone();
-            let filter = filter.clone();
-            let cancel = cancel_all.clone();
-            async move {
-                finite
-                    .fetch(&sdk_relay, vec![filter], req_limits, &cancel)
-                    .await
-            }
-        });
+        let first_task = spawn_notes(&finite, &sdk_relay, req_limits, &cancel_all);
         tokio::time::timeout(Duration::from_secs(5), first_admitting.notified())
             .await
             .expect("first request must enter admission");
@@ -3209,48 +3192,13 @@ mod tests {
         // relay as `TimedOut`); fourth queues behind them and must still
         // proceed once the first finishes.
         let cancel_second = CancellationToken::new();
-        let second_task = tokio::spawn({
-            let finite = finite.clone();
-            let sdk_relay = sdk_relay.clone();
-            let filter = filter.clone();
-            let cancel = cancel_second.clone();
-            async move {
-                finite
-                    .fetch(&sdk_relay, vec![filter], req_limits, &cancel)
-                    .await
-            }
-        });
-        let timed_out_task = tokio::spawn({
-            let finite = finite.clone();
-            let sdk_relay = sdk_relay.clone();
-            let filter = filter.clone();
-            let cancel = cancel_all.clone();
-            async move {
-                finite
-                    .fetch(
-                        &sdk_relay,
-                        vec![filter],
-                        FiniteLimits {
-                            max_items: 10,
-                            max_event_bytes: 1_500,
-                            timeout: Duration::from_millis(80),
-                        },
-                        &cancel,
-                    )
-                    .await
-            }
-        });
-        let third_task = tokio::spawn({
-            let finite = finite.clone();
-            let sdk_relay = sdk_relay.clone();
-            let filter = filter.clone();
-            let cancel = cancel_all.clone();
-            async move {
-                finite
-                    .fetch(&sdk_relay, vec![filter], req_limits, &cancel)
-                    .await
-            }
-        });
+        let second_task = spawn_notes(&finite, &sdk_relay, req_limits, &cancel_second);
+        let short = FiniteLimits {
+            timeout: Duration::from_millis(80),
+            ..req_limits
+        };
+        let timed_out_task = spawn_notes(&finite, &sdk_relay, short, &cancel_all);
+        let third_task = spawn_notes(&finite, &sdk_relay, req_limits, &cancel_all);
         tokio::time::timeout(Duration::from_secs(5), async {
             while budget.state.lock().unwrap().waiters.len() < 3 {
                 tokio::task::yield_now().await;
@@ -3326,73 +3274,19 @@ mod tests {
             relay.add_event(event).await.unwrap();
         }
 
-        let first_entered = Arc::new(Notify::new());
-        let page_buffered = Arc::new(Notify::new());
-
-        #[derive(Debug)]
-        struct SlowCollector {
-            first: AtomicBool,
-            entered: Arc<Notify>,
-            release: Arc<Notify>,
-        }
-
-        impl AdmitPolicy for SlowCollector {
-            fn admit_event<'a>(
-                &'a self,
-                _: &'a RelayUrl,
-                _: &'a SubscriptionId,
-                _: &'a Event,
-            ) -> Pin<
-                Box<dyn Future<Output = Result<AdmitStatus, nostr_sdk::error::Error>> + Send + 'a>,
-            > {
-                let is_first = !self.first.swap(true, Ordering::SeqCst);
-                let entered = self.entered.clone();
-                let release = self.release.clone();
-                Box::pin(async move {
-                    if is_first {
-                        entered.notify_one();
-                        release.notified().await;
-                    }
-                    for _ in 0..8 {
-                        tokio::task::yield_now().await;
-                    }
-                    Ok(AdmitStatus::Success)
-                })
-            }
-        }
-
-        let builder = crate::network_proxy::nostr_builder(Ok(None)).admit_policy(SlowCollector {
-            first: AtomicBool::new(false),
-            entered: first_entered.clone(),
-            release: page_buffered.clone(),
-        });
+        let gate = GateFirst {
+            yields: 8,
+            ..GateFirst::default()
+        };
+        let first_entered = gate.entered.clone();
+        let page_buffered = gate.release.clone();
+        let builder = crate::network_proxy::nostr_builder(Ok(None)).admit_policy(gate);
         let finite = FiniteRequests::for_builder(&builder);
-        let transport = finite.transport(builder.websocket_transport.clone());
-        let client = builder.websocket_transport(transport).build();
-        client.add_relay(&url).await.unwrap();
-        client
-            .try_connect_relay(&url)
-            .timeout(Duration::from_secs(5))
-            .await
-            .unwrap();
+        let client = client_with(builder, &finite, &url).await;
         let sdk_relay = client.relay(&url).await.unwrap().unwrap();
 
         let cancel = CancellationToken::new();
-        let fetch = tokio::spawn({
-            let finite = finite.clone();
-            let sdk_relay = sdk_relay.clone();
-            let cancel = cancel.clone();
-            async move {
-                finite
-                    .fetch(
-                        &sdk_relay,
-                        vec![Filter::new().kind(Kind::TextNote)],
-                        limits(200, page_event_bytes),
-                        &cancel,
-                    )
-                    .await
-            }
-        });
+        let fetch = spawn_notes(&finite, &sdk_relay, limits(200, page_event_bytes), &cancel);
 
         tokio::time::timeout(Duration::from_secs(5), first_entered.notified())
             .await
@@ -3401,13 +3295,7 @@ mod tests {
         // Wait until the relay has delivered all 200 EVENT frames and EOSE into
         // the request's reserved queue while the collector is still stalled on
         // the first event.
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while slot.lock().event_frames < 200 {
-                slot.ready.notified().await;
-            }
-        })
-        .await
-        .expect("entire page must buffer inside the reserved queue");
+        wait_for_frames(&slot, 200, 10).await;
         assert_eq!(
             slot.lock().end,
             None,
@@ -3437,13 +3325,10 @@ mod tests {
     /// cleanly on the new connection (#2895/#2897).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reconnect_mid_request_ends_inflight_and_succeeds_on_new_connection() {
-        use tokio_tungstenite::tungstenite::Message as Ws;
-
         let keys = Keys::generate();
         let partial_event = note(&keys, "before-drop");
         let complete_event = note(&keys, "after-reconnect");
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = RelayUrl::parse(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
+        let (listener, url) = listen().await;
         let reconnected = Arc::new(Notify::new());
         let server = tokio::spawn({
             let partial = partial_event.clone();
@@ -3452,13 +3337,8 @@ mod tests {
             async move {
                 // Connection 1: answer the first REQ with one EVENT, then drop
                 // the TCP stream abruptly without sending EOSE.
-                let (stream1, _) = listener.accept().await.unwrap();
-                let mut socket1 = tokio_tungstenite::accept_async(stream1).await.unwrap();
-                while let Some(Ok(message)) = socket1.next().await {
-                    let Ws::Text(text) = message else {
-                        continue;
-                    };
-                    let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+                let mut socket1 = accept(&listener).await;
+                while let Some(frame) = next_frame(&mut socket1).await {
                     if let (Some("REQ"), Some(id)) = (frame[0].as_str(), frame[1].as_str()) {
                         let _ = socket1
                             .send(Ws::Text(
@@ -3470,14 +3350,9 @@ mod tests {
                     }
                 }
                 // Connection 2: answer the next REQ with both events and EOSE.
-                let (stream2, _) = listener.accept().await.unwrap();
-                let mut socket2 = tokio_tungstenite::accept_async(stream2).await.unwrap();
+                let mut socket2 = accept(&listener).await;
                 reconnected.notify_one();
-                while let Some(Ok(message)) = socket2.next().await {
-                    let Ws::Text(text) = message else {
-                        continue;
-                    };
-                    let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+                while let Some(frame) = next_frame(&mut socket2).await {
                     if let (Some("REQ"), Some(id)) = (frame[0].as_str(), frame[1].as_str()) {
                         for reply in [
                             serde_json::json!(["EVENT", id, partial]),
@@ -3493,8 +3368,7 @@ mod tests {
 
         let builder = crate::network_proxy::nostr_builder(Ok(None));
         let finite = FiniteRequests::for_builder(&builder);
-        let transport = finite.transport(builder.websocket_transport.clone());
-        let client = builder.websocket_transport(transport).build();
+        let client = build_client(builder, &finite);
         client
             .add_relay(&url)
             .opts(
@@ -3565,14 +3439,7 @@ mod tests {
         let builder =
             crate::network_proxy::nostr_builder(Ok(None)).admit_policy(Stalled(started.clone()));
         let finite = FiniteRequests::for_builder_with_budget(&builder, budget.clone());
-        let transport = finite.transport(builder.websocket_transport.clone());
-        let client = builder.websocket_transport(transport).build();
-        client.add_relay(&url).await.unwrap();
-        client
-            .try_connect_relay(&url)
-            .timeout(Duration::from_secs(5))
-            .await
-            .unwrap();
+        let client = client_with(builder, &finite, &url).await;
         let sdk_relay = client.relay(&url).await.unwrap().unwrap();
         let filter = Filter::new().kind(Kind::TextNote);
         let cancel = CancellationToken::new();
@@ -3598,17 +3465,7 @@ mod tests {
 
         // 2. Start an active stalled request and a second request waiting on
         // the global queued-byte budget.
-        let active_task = tokio::spawn({
-            let finite = finite.clone();
-            let sdk_relay = sdk_relay.clone();
-            let filter = filter.clone();
-            let cancel = cancel.clone();
-            async move {
-                finite
-                    .fetch(&sdk_relay, vec![filter], limits(10, 1_500), &cancel)
-                    .await
-            }
-        });
+        let active_task = spawn_notes(&finite, &sdk_relay, limits(10, 1_500), &cancel);
         tokio::time::timeout(Duration::from_secs(5), started.notified())
             .await
             .expect("active request must reach stalled admission");
@@ -3617,25 +3474,9 @@ mod tests {
             .slots()
             .pop()
             .expect("active request must be registered");
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while active_slot.lock().event_frames < 2 {
-                active_slot.ready.notified().await;
-            }
-        })
-        .await
-        .expect("both events must buffer before shutdown");
+        wait_for_frames(&active_slot, 2, 5).await;
 
-        let waiting_task = tokio::spawn({
-            let finite = finite.clone();
-            let sdk_relay = sdk_relay.clone();
-            let filter = filter.clone();
-            let cancel = cancel.clone();
-            async move {
-                finite
-                    .fetch(&sdk_relay, vec![filter], limits(10, 1_500), &cancel)
-                    .await
-            }
-        });
+        let waiting_task = spawn_notes(&finite, &sdk_relay, limits(10, 1_500), &cancel);
         tokio::time::timeout(Duration::from_secs(5), async {
             while budget.state.lock().unwrap().waiters.is_empty() {
                 tokio::task::yield_now().await;
@@ -3726,65 +3567,15 @@ mod tests {
     /// instead of waiting until its original deadline (`TimedOut`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn shutdown_ends_request_waiting_for_authentication() {
-        use tokio_tungstenite::tungstenite::Message as Ws;
-
-        let auth_sent = Arc::new(Notify::new());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = RelayUrl::parse(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
-        let server = tokio::spawn({
-            let auth_sent = auth_sent.clone();
-            async move {
-                let (stream, _) = listener.accept().await.unwrap();
-                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
-                while let Some(Ok(message)) = socket.next().await {
-                    let Ws::Text(text) = message else {
-                        continue;
-                    };
-                    let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
-                    if let (Some("REQ"), Some(id)) = (frame[0].as_str(), frame[1].as_str()) {
-                        let _ = socket
-                            .send(Ws::Text(
-                                serde_json::json!(["CLOSED", id, "auth-required: sign in"])
-                                    .to_string()
-                                    .into(),
-                            ))
-                            .await;
-                        let _ = socket
-                            .send(Ws::Text(
-                                serde_json::json!(["AUTH", "stalled-challenge"])
-                                    .to_string()
-                                    .into(),
-                            ))
-                            .await;
-                        auth_sent.notify_one();
-                    }
-                    // Intentionally never answer AUTH with OK so `authenticated()` waits.
-                }
-            }
-        });
-
+        let (url, server, auth_sent) = spawn_auth_stall_relay(true).await;
         let (finite, client) = client_on(Some(Keys::generate()), &url).await;
         let relay = client.relay(&url).await.unwrap().unwrap();
         let cancel = CancellationToken::new();
-        let fetch = tokio::spawn({
-            let finite = finite.clone();
-            let relay = relay.clone();
-            let cancel = cancel.clone();
-            async move {
-                finite
-                    .fetch(
-                        &relay,
-                        vec![Filter::new().kind(Kind::TextNote)],
-                        FiniteLimits {
-                            max_items: 10,
-                            max_event_bytes: 1 << 20,
-                            timeout: Duration::from_secs(30),
-                        },
-                        &cancel,
-                    )
-                    .await
-            }
-        });
+        let long = FiniteLimits {
+            timeout: Duration::from_secs(30),
+            ..limits(10, 1 << 20)
+        };
+        let fetch = spawn_notes(&finite, &relay, long, &cancel);
 
         tokio::time::timeout(Duration::from_secs(5), auth_sent.notified())
             .await
@@ -3821,18 +3612,13 @@ mod tests {
     /// release.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn sharing_group_reserves_shared_budget_once_so_stalled_relay_does_not_starve_peers() {
-        use tokio_tungstenite::tungstenite::Message as Ws;
-
         // Relay 0 accepts a REQ and never replies (stalled relay).
-        let stalled_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let stalled_url =
-            RelayUrl::parse(&format!("ws://{}", stalled_listener.local_addr().unwrap())).unwrap();
+        let (stalled_listener, stalled_url) = listen().await;
         let stalled_req_seen = Arc::new(Notify::new());
         let stalled_server = tokio::spawn({
             let stalled_req_seen = stalled_req_seen.clone();
             async move {
-                let (stream, _) = stalled_listener.accept().await.unwrap();
-                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let mut socket = accept(&stalled_listener).await;
                 while let Some(Ok(message)) = socket.next().await {
                     let Ws::Text(text) = message else {
                         continue;
@@ -3865,17 +3651,9 @@ mod tests {
         let budget = Arc::new(QueueBudget::new(64 * 1024 * 1024));
         let builder = crate::network_proxy::nostr_builder(Ok(None));
         let finite = FiniteRequests::for_builder_with_budget(&builder, budget.clone());
-        let transport = finite.transport(builder.websocket_transport.clone());
-        let client = builder.websocket_transport(transport).build();
-        let mut all_urls = vec![stalled_url.clone()];
-        all_urls.extend(healthy_urls.clone());
-        for url in &all_urls {
-            client.add_relay(url).await.unwrap();
-            client
-                .try_connect_relay(url)
-                .timeout(Duration::from_secs(5))
-                .await
-                .unwrap();
+        let client = build_client(builder, &finite);
+        for url in std::iter::once(&stalled_url).chain(&healthy_urls) {
+            connect(&client, url).await;
         }
 
         let sharing = finite.sharing(SHARED_BUDGET);
@@ -3891,21 +3669,7 @@ mod tests {
         // 16 MiB permit and stays active on the wire.
         let stalled_sdk_relay = client.relay(&stalled_url).await.unwrap().unwrap();
         let stalled_cancel = CancellationToken::new();
-        let stalled_task = tokio::spawn({
-            let sharing = sharing.clone();
-            let filter = filter.clone();
-            let stalled_cancel = stalled_cancel.clone();
-            async move {
-                sharing
-                    .fetch(
-                        &stalled_sdk_relay,
-                        vec![filter],
-                        req_limits,
-                        &stalled_cancel,
-                    )
-                    .await
-            }
-        });
+        let stalled_task = spawn_notes(&sharing, &stalled_sdk_relay, req_limits, &stalled_cancel);
         tokio::time::timeout(Duration::from_secs(5), stalled_req_seen.notified())
             .await
             .expect("stalled relay must receive REQ");
@@ -3917,30 +3681,20 @@ mod tests {
 
         // Fetch all 3 healthy relays concurrently in the same sharing group
         // while the stalled relay remains active.
-        let mut healthy_replies = Vec::new();
-        let fetches = healthy_urls.iter().map(|url| {
-            let client = client.clone();
-            let sharing = sharing.clone();
-            let filter = filter.clone();
-            let cancel = cancel.clone();
-            let url = url.clone();
-            async move {
-                let relay = client.relay(&url).await.unwrap().unwrap();
-                sharing
-                    .fetch(&relay, vec![filter], req_limits, &cancel)
-                    .await
-            }
+        let fetches = healthy_urls.iter().map(async |url| {
+            let relay = client.relay(url).await.unwrap().unwrap();
+            sharing
+                .fetch(&relay, vec![filter.clone()], req_limits, &cancel)
+                .await
         });
-        for reply in tokio::time::timeout(
+        let healthy_replies = tokio::time::timeout(
             Duration::from_secs(5),
             futures::future::join_all(fetches),
         )
         .await
         .expect(
             "healthy peers in sharing group must complete without starving behind stalled relay",
-        ) {
-            healthy_replies.push(reply);
-        }
+        );
         for (reply, expected) in healthy_replies.into_iter().zip(expected_events) {
             assert_eq!(reply.end, FiniteEnd::Eose);
             assert_eq!(reply.events, vec![expected]);
@@ -3967,47 +3721,43 @@ mod tests {
         drop(healthy_relays);
     }
 
+    #[derive(Default)]
+    struct WireLog {
+        req_seen: Notify,
+        close_seen: Notify,
+        reqs: Mutex<Vec<String>>,
+        closes: Mutex<Vec<String>>,
+    }
+
+    async fn recording_relay() -> (RelayUrl, JoinHandle<()>, Arc<WireLog>) {
+        let (listener, url) = listen().await;
+        let log = Arc::new(WireLog::default());
+        let wire = log.clone();
+        let server = tokio::spawn(async move {
+            let mut socket = accept(&listener).await;
+            while let Some(frame) = next_frame(&mut socket).await {
+                match (frame[0].as_str(), frame[1].as_str()) {
+                    (Some("REQ"), Some(id)) => {
+                        wire.reqs.lock().unwrap().push(id.to_owned());
+                        wire.req_seen.notify_one();
+                    }
+                    (Some("CLOSE"), Some(id)) => {
+                        wire.closes.lock().unwrap().push(id.to_owned());
+                        wire.close_seen.notify_one();
+                    }
+                    _ => {}
+                }
+            }
+        });
+        (url, server, log)
+    }
+
     /// Standalone `FiniteRequests::shutdown()` on a still-connected SDK `Client`
     /// sends `CLOSE` for every already-sent active request and suppresses any
     /// still-unsent REQ so it never reaches the relay wire (#2895/#2897).
     #[tokio::test]
     async fn standalone_shutdown_on_live_client_sends_close_for_active_and_suppresses_unsent_req() {
-        use tokio_tungstenite::tungstenite::Message as Ws;
-
-        let req_seen = Arc::new(Notify::new());
-        let close_seen = Arc::new(Notify::new());
-        let seen_reqs = Arc::new(Mutex::new(Vec::<String>::new()));
-        let seen_closes = Arc::new(Mutex::new(Vec::<String>::new()));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = RelayUrl::parse(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
-        let server = tokio::spawn({
-            let req_seen = req_seen.clone();
-            let close_seen = close_seen.clone();
-            let seen_reqs = seen_reqs.clone();
-            let seen_closes = seen_closes.clone();
-            async move {
-                let (stream, _) = listener.accept().await.unwrap();
-                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
-                while let Some(Ok(message)) = socket.next().await {
-                    let Ws::Text(text) = message else {
-                        continue;
-                    };
-                    let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
-                    match (frame[0].as_str(), frame[1].as_str()) {
-                        (Some("REQ"), Some(id)) => {
-                            seen_reqs.lock().unwrap().push(id.to_owned());
-                            req_seen.notify_one();
-                        }
-                        (Some("CLOSE"), Some(id)) => {
-                            seen_closes.lock().unwrap().push(id.to_owned());
-                            close_seen.notify_one();
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        });
-
+        let (url, server, wire) = recording_relay().await;
         let (finite, client) = client_on(None, &url).await;
         let sdk_relay = client.relay(&url).await.unwrap().unwrap();
         let filter = Filter::new().kind(Kind::TextNote);
@@ -4015,21 +3765,11 @@ mod tests {
 
         // 1. Start a live request whose REQ goes out on the wire and stays open
         // (relay never sends EOSE).
-        let active_task = tokio::spawn({
-            let finite = finite.clone();
-            let sdk_relay = sdk_relay.clone();
-            let filter = filter.clone();
-            let cancel = cancel.clone();
-            async move {
-                finite
-                    .fetch(&sdk_relay, vec![filter], limits(10, 1 << 20), &cancel)
-                    .await
-            }
-        });
-        tokio::time::timeout(Duration::from_secs(5), req_seen.notified())
+        let active_task = spawn_notes(&finite, &sdk_relay, limits(10, 1 << 20), &cancel);
+        tokio::time::timeout(Duration::from_secs(5), wire.req_seen.notified())
             .await
             .expect("first request's REQ must reach the relay");
-        let sent_id = seen_reqs.lock().unwrap()[0].clone();
+        let sent_id = wire.reqs.lock().unwrap()[0].clone();
 
         // 2. Poll a second request once on this single-threaded runtime so it
         // registers `Binding::Unsent` and spawns `send_msg(req)`, without yet
@@ -4042,7 +3782,7 @@ mod tests {
         // connected: the already-sent request must receive `CLOSE`, and the
         // unsent request must be suppressed and never reach the relay.
         finite.shutdown().await;
-        tokio::time::timeout(Duration::from_secs(5), close_seen.notified())
+        tokio::time::timeout(Duration::from_secs(5), wire.close_seen.notified())
             .await
             .expect("standalone shutdown must send CLOSE for active Sent requests");
 
@@ -4057,12 +3797,12 @@ mod tests {
         // Give the live socket a turn to flush any leaked frame before checking.
         tokio::task::yield_now().await;
         assert_eq!(
-            *seen_reqs.lock().unwrap(),
+            *wire.reqs.lock().unwrap(),
             vec![sent_id.clone()],
             "unsent REQ must be suppressed by shutdown and never reach the relay"
         );
         assert_eq!(
-            *seen_closes.lock().unwrap(),
+            *wire.closes.lock().unwrap(),
             vec![sent_id],
             "standalone shutdown must send CLOSE for the already-sent request"
         );
@@ -4077,60 +3817,16 @@ mod tests {
     /// connected (#2895/#2897).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn standalone_shutdown_concurrent_with_fetch_drop_never_loses_close() {
-        use tokio_tungstenite::tungstenite::Message as Ws;
-
         for _ in 0..8 {
-            let req_seen = Arc::new(Notify::new());
-            let close_seen = Arc::new(Notify::new());
-            let seen_reqs = Arc::new(Mutex::new(Vec::<String>::new()));
-            let seen_closes = Arc::new(Mutex::new(Vec::<String>::new()));
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = RelayUrl::parse(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
-            let server = tokio::spawn({
-                let req_seen = req_seen.clone();
-                let close_seen = close_seen.clone();
-                let seen_reqs = seen_reqs.clone();
-                let seen_closes = seen_closes.clone();
-                async move {
-                    let (stream, _) = listener.accept().await.unwrap();
-                    let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
-                    while let Some(Ok(message)) = socket.next().await {
-                        let Ws::Text(text) = message else {
-                            continue;
-                        };
-                        let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
-                        match (frame[0].as_str(), frame[1].as_str()) {
-                            (Some("REQ"), Some(id)) => {
-                                seen_reqs.lock().unwrap().push(id.to_owned());
-                                req_seen.notify_one();
-                            }
-                            (Some("CLOSE"), Some(id)) => {
-                                seen_closes.lock().unwrap().push(id.to_owned());
-                                close_seen.notify_one();
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            });
-
+            let (url, server, wire) = recording_relay().await;
             let (finite, client) = client_on(None, &url).await;
             let sdk_relay = client.relay(&url).await.unwrap().unwrap();
             let cancel = CancellationToken::new();
-            let filter = Filter::new().kind(Kind::TextNote);
-            let fetch_task = tokio::spawn({
-                let finite = finite.clone();
-                let sdk_relay = sdk_relay.clone();
-                async move {
-                    let _ = finite
-                        .fetch(&sdk_relay, vec![filter], limits(10, 1 << 20), &cancel)
-                        .await;
-                }
-            });
-            tokio::time::timeout(Duration::from_secs(5), req_seen.notified())
+            let fetch_task = spawn_notes(&finite, &sdk_relay, limits(10, 1 << 20), &cancel);
+            tokio::time::timeout(Duration::from_secs(5), wire.req_seen.notified())
                 .await
                 .expect("REQ must reach the relay");
-            let sent_id = seen_reqs.lock().unwrap()[0].clone();
+            let sent_id = wire.reqs.lock().unwrap()[0].clone();
 
             // Race aborting (dropping) the active fetch against standalone
             // `finite.shutdown()` on a multi-threaded runtime.
@@ -4155,11 +3851,11 @@ mod tests {
             drop_res.unwrap();
             shutdown_res.unwrap();
 
-            tokio::time::timeout(Duration::from_secs(5), close_seen.notified())
+            tokio::time::timeout(Duration::from_secs(5), wire.close_seen.notified())
                 .await
                 .expect("concurrent drop + standalone shutdown must still deliver CLOSE");
             assert!(
-                seen_closes.lock().unwrap().contains(&sent_id),
+                wire.closes.lock().unwrap().contains(&sent_id),
                 "sent subscription {sent_id} must receive CLOSE"
             );
 
@@ -4223,25 +3919,8 @@ mod tests {
         let (_, finite) = FiniteRequests::install_single_connection(builder);
         let registry = &finite.0;
 
-        let sent_slot = registry.new_slot(RELAY.to_owned(), limits(10, MAX_FRAME_BYTES), None);
-        let unsent_slot = registry.new_slot(RELAY.to_owned(), limits(10, MAX_FRAME_BYTES), None);
-        {
-            let mut requests = registry.requests.lock().unwrap();
-            requests.insert(
-                "~f1".to_owned(),
-                ActiveRequest {
-                    slot: sent_slot.clone(),
-                    relay: None,
-                },
-            );
-            requests.insert(
-                "~f2".to_owned(),
-                ActiveRequest {
-                    slot: unsent_slot.clone(),
-                    relay: None,
-                },
-            );
-        }
+        let sent_slot = register(registry, "~f1", limits(10, MAX_FRAME_BYTES));
+        let unsent_slot = register(registry, "~f2", limits(10, MAX_FRAME_BYTES));
 
         // Only `~f1`'s REQ reaches the wire on connection 7; `~f2` stays Unsent.
         assert!(registry.sending(RELAY, 7, r#"["REQ","~f1",{}]"#));
