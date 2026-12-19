@@ -2151,8 +2151,9 @@ impl AccountHome {
 
         self.reconcile_pending_credential_cleanups_best_effort_locked();
         before_remove()?;
-        // A generated identity is discarded with its setup, so no reimport will
-        // ever read a marker for it. An import is retried, so its marker stays.
+        // A cancelled generated identity is treated as discarded, so its marker
+        // goes with it; importing the same nsec later starts from the unknown
+        // default, as before. An import is retried, so its marker stays.
         if setup.kind == AccountSetupKind::GeneratedIdentity {
             self.remove_account_locked(account, setup.reused_account_id_credential)
         } else {
