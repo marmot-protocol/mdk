@@ -25,6 +25,20 @@ fn two_relay_bootstrap() -> AccountRelayListBootstrap {
     AccountRelayListBootstrap::new(vec![endpoint(FAST), endpoint(SLOW)], Vec::new())
 }
 
+fn named_profile(name: &str) -> UserProfileMetadata {
+    UserProfileMetadata {
+        name: Some(name.into()),
+        ..UserProfileMetadata::default()
+    }
+}
+
+fn bootstrap_profile() -> UserProfileMetadata {
+    UserProfileMetadata {
+        created_at: 42,
+        ..named_profile("Chosen Heron")
+    }
+}
+
 fn quorum_app() -> (
     tempfile::TempDir,
     MarmotApp,
@@ -46,20 +60,7 @@ fn quorum_app() -> (
 /// Wait until `SLOW` accepted every `kind` record on its own, then require
 /// that the retry carried the identical signed event.
 async fn assert_completed_to_slow_relay(relay: &ScriptedPushRelayClient, kinds: &[u64]) {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let routes = relay.accepted_routes();
-            if kinds
-                .iter()
-                .all(|kind| routes.contains(&(*kind, vec![endpoint(SLOW)])))
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| {
+    slow_acceptance(relay, kinds).await.unwrap_or_else(|_| {
         panic!(
             "quorum-cancelled relay never accepted kinds {kinds:?}; routes: {:?}",
             relay.accepted_routes()
@@ -88,16 +89,9 @@ async fn assert_completed_to_slow_relay(relay: &ScriptedPushRelayClient, kinds: 
 async fn profile_save_completes_quorum_cancelled_relays() {
     let (_directory, app, relay, label) = quorum_app();
 
-    app.publish_user_profile(
-        &label,
-        UserProfileMetadata {
-            name: Some("Chosen Heron".into()),
-            ..UserProfileMetadata::default()
-        },
-        two_relay_bootstrap(),
-    )
-    .await
-    .expect("the first acknowledgement confirms the save");
+    app.publish_user_profile(&label, named_profile("Chosen Heron"), two_relay_bootstrap())
+        .await
+        .expect("the first acknowledgement confirms the save");
 
     assert_completed_to_slow_relay(&relay, &[KIND_NOSTR_METADATA]).await;
 }
@@ -131,11 +125,7 @@ async fn relay_list_save_completes_quorum_cancelled_relays() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn generated_bootstrap_completes_quorum_cancelled_relays() {
     let (_directory, app, relay, label) = quorum_app();
-    let profile = UserProfileMetadata {
-        name: Some("Chosen Heron".into()),
-        created_at: 42,
-        ..UserProfileMetadata::default()
-    };
+    let profile = bootstrap_profile();
 
     app.publish_generated_account_bootstrap(&label, two_relay_bootstrap(), &profile)
         .await
@@ -185,16 +175,9 @@ async fn successive_saves_of_one_kind_author_strictly_increasing_timestamps() {
     let (_directory, app, relay, label) = quorum_app();
 
     for name in ["First", "Second", "Third"] {
-        app.publish_user_profile(
-            &label,
-            UserProfileMetadata {
-                name: Some(name.into()),
-                ..UserProfileMetadata::default()
-            },
-            two_relay_bootstrap(),
-        )
-        .await
-        .unwrap();
+        app.publish_user_profile(&label, named_profile(name), two_relay_bootstrap())
+            .await
+            .unwrap();
         app.publish_account_follow_list(&label, &[], two_relay_bootstrap())
             .await
             .unwrap();
@@ -222,26 +205,13 @@ async fn rapid_profile_saves_cache_the_authored_timestamp() {
     let (_directory, app, relay, label) = quorum_app();
     let runtime = crate::MarmotAppRuntime::new(app.clone());
     let save = |name: &'static str| {
-        runtime.publish_user_profile(
-            &label,
-            UserProfileMetadata {
-                name: Some(name.into()),
-                ..UserProfileMetadata::default()
-            },
-            two_relay_bootstrap(),
-        )
+        runtime.publish_user_profile(&label, named_profile(name), two_relay_bootstrap())
     };
     save("First").await.unwrap();
     save("Second").await.unwrap();
     let returned = save("Third").await.unwrap();
 
-    let authored = relay
-        .attempted_events()
-        .into_iter()
-        .filter(|event| event.kind == KIND_NOSTR_METADATA)
-        .map(|event| event.created_at)
-        .max()
-        .unwrap();
+    let authored = newest_authored(&relay, KIND_NOSTR_METADATA);
     assert_eq!(
         returned.created_at, authored,
         "the returned profile must carry the published event's timestamp"
@@ -275,14 +245,7 @@ async fn reopened_app_authors_after_previously_published_versions() {
     let runtime = crate::MarmotAppRuntime::new(app.clone());
     for name in ["First", "Second", "Third"] {
         runtime
-            .publish_user_profile(
-                &label,
-                UserProfileMetadata {
-                    name: Some(name.into()),
-                    ..UserProfileMetadata::default()
-                },
-                two_relay_bootstrap(),
-            )
+            .publish_user_profile(&label, named_profile(name), two_relay_bootstrap())
             .await
             .unwrap();
         app.publish_account_relay_lists(&label, two_relay_bootstrap())
@@ -295,27 +258,11 @@ async fn reopened_app_authors_after_previously_published_versions() {
 
     let reopened =
         MarmotApp::with_relay(directory.path(), FAST).with_test_relay_client(relay.clone());
-    let newest_before = |kind: u64| {
-        relay
-            .attempted_events()
-            .into_iter()
-            .filter(|event| event.kind == kind)
-            .map(|event| event.created_at)
-            .max()
-            .unwrap()
-    };
-    let profile_floor = newest_before(KIND_NOSTR_METADATA);
-    let relay_list_floor = newest_before(KIND_NIP65_RELAY_LIST);
+    let profile_floor = newest_authored(&relay, KIND_NOSTR_METADATA);
+    let relay_list_floor = newest_authored(&relay, KIND_NIP65_RELAY_LIST);
     let attempted_before = relay.attempted_events().len();
     reopened
-        .publish_user_profile(
-            &label,
-            UserProfileMetadata {
-                name: Some("Fourth".into()),
-                ..UserProfileMetadata::default()
-            },
-            two_relay_bootstrap(),
-        )
+        .publish_user_profile(&label, named_profile("Fourth"), two_relay_bootstrap())
         .await
         .unwrap();
     reopened
@@ -341,7 +288,10 @@ async fn reopened_app_authors_after_previously_published_versions() {
 }
 
 /// Wait until `SLOW` accepted every `kind` record on its own.
-async fn wait_for_slow_acceptance(relay: &ScriptedPushRelayClient, kinds: &[u64]) {
+async fn slow_acceptance(
+    relay: &ScriptedPushRelayClient,
+    kinds: &[u64],
+) -> Result<(), tokio::time::error::Elapsed> {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let routes = relay.accepted_routes();
@@ -355,7 +305,10 @@ async fn wait_for_slow_acceptance(relay: &ScriptedPushRelayClient, kinds: &[u64]
         }
     })
     .await
-    .unwrap_or_else(|_| {
+}
+
+async fn wait_for_slow_acceptance(relay: &ScriptedPushRelayClient, kinds: &[u64]) {
+    slow_acceptance(relay, kinds).await.unwrap_or_else(|_| {
         panic!(
             "acknowledged kinds {kinds:?} never reached the cut-off relay; routes: {:?}",
             relay.accepted_routes()
@@ -385,19 +338,11 @@ async fn bootstrap_batch_completes_acknowledged_records_when_another_fails() {
     let (_directory, app, relay, label) = quorum_app();
     relay.fail_publishes_of_kind(KIND_NIP65_RELAY_LIST);
 
-    app.publish_generated_account_bootstrap(
-        &label,
-        two_relay_bootstrap(),
-        &UserProfileMetadata {
-            name: Some("Chosen Heron".into()),
-            created_at: 42,
-            ..UserProfileMetadata::default()
-        },
-    )
-    .await
-    .is_err()
-    .then_some(())
-    .expect("a failed record still fails bootstrap");
+    app.publish_generated_account_bootstrap(&label, two_relay_bootstrap(), &bootstrap_profile())
+        .await
+        .is_err()
+        .then_some(())
+        .expect("a failed record still fails bootstrap");
 
     wait_for_slow_acceptance(
         &relay,
@@ -413,24 +358,14 @@ async fn bootstrap_batch_completes_acknowledged_records_when_another_fails() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn repeated_bootstrap_caches_the_authored_profile_timestamp() {
     let (_directory, app, relay, label) = quorum_app();
-    let profile = UserProfileMetadata {
-        name: Some("Chosen Heron".into()),
-        created_at: 42,
-        ..UserProfileMetadata::default()
-    };
+    let profile = bootstrap_profile();
     for _ in 0..3 {
         app.publish_generated_account_bootstrap(&label, two_relay_bootstrap(), &profile)
             .await
             .unwrap();
     }
 
-    let authored = relay
-        .attempted_events()
-        .into_iter()
-        .filter(|event| event.kind == KIND_NOSTR_METADATA)
-        .map(|event| event.created_at)
-        .max()
-        .unwrap();
+    let authored = newest_authored(&relay, KIND_NOSTR_METADATA);
     let account_id_hex = app.account_home().account(&label).unwrap().account_id_hex;
     let cached = app
         .directory()
@@ -503,14 +438,7 @@ async fn reopened_app_authors_after_versions_from_failed_batches() {
     let reopened =
         MarmotApp::with_relay(directory.path(), FAST).with_test_relay_client(relay.clone());
     reopened
-        .publish_user_profile(
-            &label,
-            UserProfileMetadata {
-                name: Some("Edited".into()),
-                ..UserProfileMetadata::default()
-            },
-            two_relay_bootstrap(),
-        )
+        .publish_user_profile(&label, named_profile("Edited"), two_relay_bootstrap())
         .await
         .unwrap();
 
@@ -526,16 +454,9 @@ async fn resumed_indexer_copy_authors_after_the_persisted_floor() {
     app.publish_account_relay_lists(&label, two_relay_bootstrap())
         .await
         .unwrap();
-    app.publish_user_profile(
-        &label,
-        UserProfileMetadata {
-            name: Some("Saved".into()),
-            ..UserProfileMetadata::default()
-        },
-        two_relay_bootstrap(),
-    )
-    .await
-    .unwrap();
+    app.publish_user_profile(&label, named_profile("Saved"), two_relay_bootstrap())
+        .await
+        .unwrap();
     let floors = [
         KIND_NOSTR_METADATA,
         KIND_NIP65_RELAY_LIST,
@@ -548,10 +469,7 @@ async fn resumed_indexer_copy_authors_after_the_persisted_floor() {
         .prepare_generated_account_indexer_copy(
             &label,
             &status,
-            &UserProfileMetadata {
-                name: Some("Saved".into()),
-                ..UserProfileMetadata::default()
-            },
+            &named_profile("Saved"),
             &[endpoint("wss://index.example")],
         )
         .await

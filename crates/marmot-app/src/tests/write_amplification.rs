@@ -46,6 +46,24 @@ struct CommitTraceSummary {
     details: Vec<String>,
 }
 
+#[cfg(feature = "test-policy-overrides")]
+impl CommitTraceSummary {
+    fn assert_budget(&self, action: &str, limit: usize, rollback: &str) {
+        assert!(
+            self.real_commits <= limit,
+            "{action} exceeded Phase 1b commit budget (got {}, want <= {limit}):\n{}",
+            self.real_commits,
+            self.details.join("\n")
+        );
+        assert_eq!(
+            self.rolled_back_writes,
+            0,
+            "{rollback}:\n{}",
+            self.details.join("\n")
+        );
+    }
+}
+
 /// Count real SQLite commits (explicit transactions that wrote >= 1 row OR
 /// autocommit DML statements outside an explicit transaction) and any
 /// rolled-back write statements (full `ROLLBACK` or `ROLLBACK TO` savepoints).
@@ -218,17 +236,10 @@ async fn phase1b_outer_sqlite_commit_budgets_and_zero_probe_rollbacks() {
         .unwrap();
     let send_msg = summarize_commits();
     detach_traces(&alice, &app_a, "alice");
-    assert!(
-        send_msg.real_commits <= 6,
-        "alice send_message exceeded Phase 1b commit budget (got {}, want <= 6):\n{}",
-        send_msg.real_commits,
-        send_msg.details.join("\n")
-    );
-    assert_eq!(
-        send_msg.rolled_back_writes,
-        0,
-        "alice send_message must not perform rolled-back writes:\n{}",
-        send_msg.details.join("\n")
+    send_msg.assert_budget(
+        "alice send_message",
+        6,
+        "alice send_message must not perform rolled-back writes",
     );
 
     // 2. Bob receives the chat message (sync): 4 commits when relay EOSE
@@ -247,17 +258,10 @@ async fn phase1b_outer_sqlite_commit_budgets_and_zero_probe_rollbacks() {
                 && msg.plaintext == "hello phase 1b"),
         "bob durable timeline must contain the exact received message before checking commit budget"
     );
-    assert!(
-        recv_msg.real_commits <= 5,
-        "bob receive_app_message exceeded Phase 1b commit budget (got {}, want <= 5):\n{}",
-        recv_msg.real_commits,
-        recv_msg.details.join("\n")
-    );
-    assert_eq!(
-        recv_msg.rolled_back_writes,
-        0,
-        "bob receive_app_message must not perform rolled-back writes:\n{}",
-        recv_msg.details.join("\n")
+    recv_msg.assert_budget(
+        "bob receive_app_message",
+        5,
+        "bob receive_app_message must not perform rolled-back writes",
     );
 
     // 3. Alice authors 1 profile update commit: was 12 commits in Phase 1a (30 pre-1a), now <= 6.
@@ -269,17 +273,10 @@ async fn phase1b_outer_sqlite_commit_budgets_and_zero_probe_rollbacks() {
         .unwrap();
     let profile = summarize_commits();
     detach_traces(&alice, &app_a, "alice");
-    assert!(
-        profile.real_commits <= 6,
-        "alice update_group_profile exceeded Phase 1b commit budget (got {}, want <= 6):\n{}",
-        profile.real_commits,
-        profile.details.join("\n")
-    );
-    assert_eq!(
-        profile.rolled_back_writes,
-        0,
-        "alice update_group_profile must not perform rolled-back writes:\n{}",
-        profile.details.join("\n")
+    profile.assert_budget(
+        "alice update_group_profile",
+        6,
+        "alice update_group_profile must not perform rolled-back writes",
     );
 
     // 4. Bob receives and applies Alice's commit (sync + convergence):
@@ -332,29 +329,14 @@ async fn phase1b_outer_sqlite_commit_budgets_and_zero_probe_rollbacks() {
         .unwrap();
     let invite = summarize_commits();
     detach_traces(&alice, &app_a, "alice");
-    assert!(
-        invite.real_commits <= 12,
-        "alice invite_members exceeded Phase 1b commit budget (got {}, want <= 12):\n{}",
-        invite.real_commits,
-        invite.details.join("\n")
-    );
-    assert_eq!(
-        invite.rolled_back_writes,
-        0,
-        "alice invite_members speculative probe must not perform rolled-back SQLite writes:\n{}",
-        invite.details.join("\n")
+    invite.assert_budget(
+        "alice invite_members",
+        12,
+        "alice invite_members speculative probe must not perform rolled-back SQLite writes",
     );
 }
 
-#[cfg(feature = "test-policy-overrides")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn batched_projection_rollback_restores_group_mirror_for_join_and_rename() {
-    let relay = crate::tests::limited_relay::app_relay().await;
-    let url = relay.url().await.to_string();
-
-    let dir_a = tempfile::tempdir().expect("dir a");
-    let dir_b = tempfile::tempdir().expect("dir b");
-
+fn create_accounts(dir_a: &tempfile::TempDir, dir_b: &tempfile::TempDir) -> (String, String) {
     AccountHome::open(dir_a.path())
         .create_account("alice")
         .unwrap();
@@ -369,6 +351,42 @@ async fn batched_projection_rollback_restores_group_mirror_for_join_and_rename()
         .account("bob")
         .unwrap()
         .account_id_hex;
+    (alice_pub, bob_pub)
+}
+
+fn invite_bob(
+    app_a: &MarmotApp,
+    app_b: &MarmotApp,
+    name: &str,
+    bob_pub: &str,
+) -> impl Future<Output = (AppClient, AppClient, GroupId, String)> {
+    crate::client::boxed(|| async move {
+        let mut alice = app_a.client("alice").await.unwrap();
+        let mut bob = app_b.client("bob").await.unwrap();
+        alice.publish_key_package().await.unwrap();
+        bob.publish_key_package().await.unwrap();
+
+        let group_id = alice
+            .create_group(name, &[bob_pub])
+            .await
+            .unwrap()
+            .operation
+            .expect("created");
+        let group_hex = hex::encode(group_id.as_slice());
+        (alice, bob, group_id, group_hex)
+    })
+}
+
+#[cfg(feature = "test-policy-overrides")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batched_projection_rollback_restores_group_mirror_for_join_and_rename() {
+    let relay = crate::tests::limited_relay::app_relay().await;
+    let url = relay.url().await.to_string();
+
+    let dir_a = tempfile::tempdir().expect("dir a");
+    let dir_b = tempfile::tempdir().expect("dir b");
+
+    let (alice_pub, bob_pub) = create_accounts(&dir_a, &dir_b);
 
     let mk_app = |dir: &tempfile::TempDir| {
         MarmotApp::with_relay_and_config(
@@ -383,41 +401,30 @@ async fn batched_projection_rollback_restores_group_mirror_for_join_and_rename()
     let app_a = mk_app(&dir_a);
     let app_b = mk_app(&dir_b);
 
-    let mut alice = app_a.client("alice").await.unwrap();
-    let mut bob = app_b.client("bob").await.unwrap();
-    alice.publish_key_package().await.unwrap();
-    bob.publish_key_package().await.unwrap();
-
-    let group_id = alice
-        .create_group("rollback-invite", &[bob_pub.as_str()])
-        .await
-        .unwrap()
-        .operation
-        .expect("created");
-    let group_hex = hex::encode(group_id.as_slice());
+    let (mut alice, mut bob, group_id, group_hex) =
+        invite_bob(&app_a, &app_b, "rollback-invite", &bob_pub).await;
 
     // 1a. Verify that a failed outer `with_app_storage_tx` after `save_state`
     //     clears `pending_group_projection_updates` restores the dirty mark so
     //     a newly joined invitation is not lost on retry/reopen.
-    app_b
-        .account_storage("bob")
-        .unwrap()
-        .execute_batch_for_test(
-            "CREATE TRIGGER fail_join_save_state
+    let execute = |app: &MarmotApp, sql: &str| {
+        app.account_storage("bob")
+            .unwrap()
+            .execute_batch_for_test(sql)
+            .unwrap();
+    };
+    execute(
+        &app_b,
+        "CREATE TRIGGER fail_join_save_state
              BEFORE INSERT ON account_groups
              BEGIN SELECT RAISE(ABORT, 'injected-join-save-state'); END;",
-        )
-        .unwrap();
+    );
     let failed_join = bob.sync().await;
     assert!(
         failed_join.is_err(),
         "injected trigger must fail GroupJoined save_state: {failed_join:?}"
     );
-    app_b
-        .account_storage("bob")
-        .unwrap()
-        .execute_batch_for_test("DROP TRIGGER fail_join_save_state;")
-        .unwrap();
+    execute(&app_b, "DROP TRIGGER fail_join_save_state;");
     assert!(
         bob.pending_group_projection_updates.contains(&group_hex),
         "dirty mark must still be pending before outer-commit failure check"
@@ -442,12 +449,14 @@ async fn batched_projection_rollback_restores_group_mirror_for_join_and_rename()
     drop(bob);
     drop(app_b);
 
+    let reopened_group = |app: &MarmotApp| {
+        app.groups("bob")
+            .unwrap()
+            .into_iter()
+            .find(|group| group.group_id_hex == group_hex)
+    };
     let app_b_reopened = mk_app(&dir_b);
-    let reopened_join_group = app_b_reopened
-        .groups("bob")
-        .unwrap()
-        .into_iter()
-        .find(|group| group.group_id_hex == group_hex)
+    let reopened_join_group = reopened_group(&app_b_reopened)
         .expect("joined group must persist after outer-tx rollback retry and reopen");
     assert_eq!(reopened_join_group.profile.name, "rollback-invite");
     assert!(
@@ -490,26 +499,20 @@ async fn batched_projection_rollback_restores_group_mirror_for_join_and_rename()
         ],
         ..Default::default()
     };
-    app_b_reopened
-        .account_storage("bob")
-        .unwrap()
-        .execute_batch_for_test(&format!(
-            "DELETE FROM account_groups WHERE group_id_hex = '{group_hex}';"
-        ))
-        .unwrap();
+    execute(
+        &app_b_reopened,
+        &format!("DELETE FROM account_groups WHERE group_id_hex = '{group_hex}';"),
+    );
     bob.state
         .groups
         .retain(|group| group.group_id_hex != group_hex);
     bob.pending_group_projection_updates.remove(&group_hex);
-    app_b_reopened
-        .account_storage("bob")
-        .unwrap()
-        .execute_batch_for_test(
-            "CREATE TRIGGER fail_batched_join_after_mirror
+    execute(
+        &app_b_reopened,
+        "CREATE TRIGGER fail_batched_join_after_mirror
              BEFORE INSERT ON message_timeline
              BEGIN SELECT RAISE(ABORT, 'injected-batched-join-rollback'); END;",
-        )
-        .unwrap();
+    );
     let failed_batched_join = bob
         .observe_scheduled_convergence_effects(&group_id, &join_effects)
         .await;
@@ -521,21 +524,16 @@ async fn batched_projection_rollback_restores_group_mirror_for_join_and_rename()
         bob.state.groups.get(&group_id).is_none(),
         "rolled-back batched GroupJoined must restore in-memory group mirror"
     );
-    app_b_reopened
-        .account_storage("bob")
-        .unwrap()
-        .execute_batch_for_test("DROP TRIGGER fail_batched_join_after_mirror;")
-        .unwrap();
+    execute(
+        &app_b_reopened,
+        "DROP TRIGGER fail_batched_join_after_mirror;",
+    );
     let _ = bob.sync().await.unwrap();
     drop(bob);
     drop(app_b_reopened);
 
     let app_b_after_join = mk_app(&dir_b);
-    let reopened_after_batched_join = app_b_after_join
-        .groups("bob")
-        .unwrap()
-        .into_iter()
-        .find(|group| group.group_id_hex == group_hex)
+    let reopened_after_batched_join = reopened_group(&app_b_after_join)
         .expect("joined group must persist after batched GroupJoined rollback retry");
     assert_eq!(reopened_after_batched_join.profile.name, "rollback-invite");
     assert!(reopened_after_batched_join.pending_confirmation);
@@ -563,15 +561,12 @@ async fn batched_projection_rollback_restores_group_mirror_for_join_and_rename()
         .update_group_profile(&group_id, Some("renamed-after-rollback"), None)
         .await
         .unwrap();
-    app_b_after_join
-        .account_storage("bob")
-        .unwrap()
-        .execute_batch_for_test(
-            "CREATE TRIGGER fail_rename_after_mirror
+    execute(
+        &app_b_after_join,
+        "CREATE TRIGGER fail_rename_after_mirror
              BEFORE INSERT ON message_timeline
              BEGIN SELECT RAISE(ABORT, 'injected-rename-rollback'); END;",
-        )
-        .unwrap();
+    );
     let failed_rename = match bob.sync().await {
         Err(error) => Err(error),
         Ok(_) => bob
@@ -594,22 +589,14 @@ async fn batched_projection_rollback_restores_group_mirror_for_join_and_rename()
 
     // Drop the fault, retry, and reopen from disk to prove the renamed profile
     // is durably stored and was not silently skipped by a stale dirty check.
-    app_b_after_join
-        .account_storage("bob")
-        .unwrap()
-        .execute_batch_for_test("DROP TRIGGER fail_rename_after_mirror;")
-        .unwrap();
+    execute(&app_b_after_join, "DROP TRIGGER fail_rename_after_mirror;");
     let _ = bob.sync().await.unwrap();
     drop(bob);
     drop(app_b_after_join);
 
     let app_b_final = mk_app(&dir_b);
-    let reopened_renamed = app_b_final
-        .groups("bob")
-        .unwrap()
-        .into_iter()
-        .find(|group| group.group_id_hex == group_hex)
-        .expect("renamed group must persist after retry and reopen");
+    let reopened_renamed =
+        reopened_group(&app_b_final).expect("renamed group must persist after retry and reopen");
     assert_eq!(reopened_renamed.profile.name, "renamed-after-rollback");
 }
 
@@ -685,20 +672,7 @@ async fn ordinary_group_batch_with_pq_seed_kind_still_runs_peer_pq_key_scan() {
     let url = relay.url().await.to_string();
     let dir_a = tempfile::tempdir().expect("dir a");
     let dir_b = tempfile::tempdir().expect("dir b");
-    AccountHome::open(dir_a.path())
-        .create_account("alice")
-        .unwrap();
-    AccountHome::open(dir_b.path())
-        .create_account("bob")
-        .unwrap();
-    let alice_pub = AccountHome::open(dir_a.path())
-        .account("alice")
-        .unwrap()
-        .account_id_hex;
-    let bob_pub = AccountHome::open(dir_b.path())
-        .account("bob")
-        .unwrap()
-        .account_id_hex;
+    let (alice_pub, bob_pub) = create_accounts(&dir_a, &dir_b);
 
     let mk_app = |dir: &tempfile::TempDir| {
         MarmotApp::with_relay_and_config(
@@ -709,18 +683,8 @@ async fn ordinary_group_batch_with_pq_seed_kind_still_runs_peer_pq_key_scan() {
     };
     let app_a = mk_app(&dir_a);
     let app_b = mk_app(&dir_b);
-    let mut alice = app_a.client("alice").await.unwrap();
-    let mut bob = app_b.client("bob").await.unwrap();
-    alice.publish_key_package().await.unwrap();
-    bob.publish_key_package().await.unwrap();
-
-    let group_id = alice
-        .create_group("pq-scan-ordinary", &[bob_pub.as_str()])
-        .await
-        .unwrap()
-        .operation
-        .expect("created");
-    let group_hex = hex::encode(group_id.as_slice());
+    let (_alice, mut bob, group_id, group_hex) =
+        invite_bob(&app_a, &app_b, "pq-scan-ordinary", &bob_pub).await;
     let _ = bob.sync().await.unwrap();
 
     // Clear the recorded PQ key scan row for this ordinary group, then feed a

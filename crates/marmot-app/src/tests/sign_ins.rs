@@ -49,6 +49,43 @@ pub(super) struct Account {
 }
 
 impl Account {
+    fn published(&self, index: usize) -> impl Future<Output = AppClient> {
+        crate::client::boxed(|| async move {
+            let mut client = self.open(index).await;
+            published_primary_key_package(&mut client, &self.relay).await;
+            client
+        })
+    }
+
+    fn linked_pair(&self) -> impl Future<Output = (AppClient, AppClient, GroupId, usize)> {
+        crate::client::boxed(|| async move {
+            let mut phone = self.published(0).await;
+            let mut laptop = self.published(1).await;
+            phone.check_sign_ins().await.unwrap();
+            laptop.check_sign_ins().await.unwrap();
+            let link = link_for(&founding_suite_key_package(&laptop), 0x5a, &phone);
+            laptop
+                .dev_record_confirmed_device_link(link.clone())
+                .unwrap();
+            let group = phone.dev_create_device_group(link).await.unwrap();
+            let mut cursor = 0;
+            deliver_and_sync(&mut laptop, &self.relay, &mut cursor).await;
+            assert_eq!(laptop.trusted_device_group().unwrap(), Some(group.clone()));
+            (phone, laptop, group, cursor)
+        })
+    }
+
+    fn rejection_pending(&self, slot: &str) -> bool {
+        self.apps[0]
+            .account_storage("alice")
+            .unwrap()
+            .app_storage()
+            .sign_in(slot)
+            .unwrap()
+            .unwrap()
+            .roster_pending
+    }
+
     pub(super) fn new(devices: usize, device_groups: bool) -> Self {
         let dirs: Vec<_> = (0..devices).map(|_| tempfile::tempdir().unwrap()).collect();
         let home = AccountHome::open(dirs[0].path());
@@ -205,6 +242,33 @@ pub(super) async fn commit_roster(
         .unwrap();
 }
 
+fn deliver_and_sync(
+    client: &mut AppClient,
+    relay: &ScriptedPushRelayClient,
+    cursor: &mut usize,
+) -> impl Future<Output = ()> {
+    crate::client::boxed(|| async move {
+        deliver_new(client, relay, cursor).await;
+        client.sync().await.unwrap();
+    })
+}
+
+async fn remove_rejection(client: &mut AppClient, group: &GroupId, slot: [u8; 32]) {
+    commit_roster(
+        client,
+        group,
+        vec![DeviceRosterOperationV1::RemoveRejectedSlot(slot)],
+    )
+    .await;
+}
+
+async fn reject(client: &mut AppClient, slot: &str) {
+    client
+        .answer_sign_in(slot, SignInResponse::Reject)
+        .await
+        .unwrap();
+}
+
 fn listed(client: &mut AppClient) -> Vec<(String, bool, UnrecognizedSignInState)> {
     client
         .unrecognized_sign_ins()
@@ -227,8 +291,7 @@ fn listed(client: &mut AppClient) -> Vec<(String, bool, UnrecognizedSignInState)
 async fn a_device_here_first_and_a_new_sign_in_are_told_apart() {
     let account = Account::new(2, true);
     let relay = &account.relay;
-    let mut phone = account.open(0).await;
-    published_primary_key_package(&mut phone, relay).await;
+    let mut phone = account.published(0).await;
     let report = phone.check_sign_ins().await.unwrap();
     assert_eq!(
         report.slots.into_iter().collect::<BTreeMap<_, _>>(),
@@ -309,8 +372,7 @@ async fn a_device_here_first_and_a_new_sign_in_are_told_apart() {
 async fn only_a_valid_key_package_is_a_sign_in() {
     let account = Account::new(1, true);
     let (keys, relay) = (&account.keys, &account.relay);
-    let mut phone = account.open(0).await;
-    published_primary_key_package(&mut phone, relay).await;
+    let mut phone = account.published(0).await;
     phone.check_sign_ins().await.unwrap();
     let publish = |keys: &Keys, slot: &str, content: &str, created_at: u64| {
         let event = EventBuilder::new(Kind::Custom(30443), content)
@@ -355,11 +417,9 @@ async fn only_a_valid_key_package_is_a_sign_in() {
 async fn a_copy_of_this_devices_key_package_never_rejects_it() {
     let account = Account::new(2, true);
     let relay = &account.relay;
-    let mut phone = account.open(0).await;
-    published_primary_key_package(&mut phone, relay).await;
+    let mut phone = account.published(0).await;
     phone.check_sign_ins().await.unwrap();
-    let mut laptop = account.open(1).await;
-    published_primary_key_package(&mut laptop, relay).await;
+    let mut laptop = account.published(1).await;
     let phone_slot = own_slot(&phone);
     let original = relay
         .published_events
@@ -404,18 +464,14 @@ async fn a_copy_of_this_devices_key_package_never_rejects_it() {
     let founded = roster(&phone, &group);
     assert!(founded.rejected_slots.is_empty(), "{founded:?}");
     let mut cursor = 0;
-    deliver_new(&mut laptop, relay, &mut cursor).await;
-    laptop.sync().await.unwrap();
+    deliver_and_sync(&mut laptop, relay, &mut cursor).await;
     phone.commit_sign_in_rejections().await.unwrap();
     assert!(roster(&phone, &group).rejected_slots.is_empty());
 
     let new_slot = "c0".repeat(32);
     copy_into(&new_slot);
     phone.check_sign_ins().await.unwrap();
-    phone
-        .answer_sign_in(&new_slot, SignInResponse::Reject)
-        .await
-        .unwrap();
+    reject(&mut phone, &new_slot).await;
     let roster = roster(&phone, &group);
     assert_eq!(
         roster
@@ -436,13 +492,10 @@ async fn a_copy_of_this_devices_key_package_never_rejects_it() {
 async fn a_copy_of_another_devices_key_package_rejects_only_its_slot() {
     let account = Account::new(3, true);
     let relay = &account.relay;
-    let mut phone = account.open(0).await;
-    published_primary_key_package(&mut phone, relay).await;
+    let mut phone = account.published(0).await;
     phone.check_sign_ins().await.unwrap();
-    let mut laptop = account.open(1).await;
-    published_primary_key_package(&mut laptop, relay).await;
-    let mut tablet = account.open(2).await;
-    published_primary_key_package(&mut tablet, relay).await;
+    let laptop = account.published(1).await;
+    let tablet = account.published(2).await;
     let tablet_slot = own_slot(&tablet);
     let original = relay
         .published_events
@@ -471,10 +524,7 @@ async fn a_copy_of_another_devices_key_package_rejects_only_its_slot() {
     let report = phone.check_sign_ins().await.unwrap();
     assert_eq!(report.slots[&tablet_slot], SlotOutcome::Unrecognized);
     assert_eq!(report.slots[&copy_slot], SlotOutcome::Unrecognized);
-    phone
-        .answer_sign_in(&copy_slot, SignInResponse::Reject)
-        .await
-        .unwrap();
+    reject(&mut phone, &copy_slot).await;
     let report = phone.check_sign_ins().await.unwrap();
     assert_eq!(report.slots[&copy_slot], SlotOutcome::Rejected);
     assert_eq!(report.slots[&tablet_slot], SlotOutcome::Unrecognized);
@@ -503,11 +553,9 @@ async fn a_copy_of_another_devices_key_package_rejects_only_its_slot() {
 async fn a_sign_in_that_signs_out_stays_listed() {
     let account = Account::new(2, true);
     let relay = &account.relay;
-    let mut phone = account.open(0).await;
-    published_primary_key_package(&mut phone, relay).await;
+    let mut phone = account.published(0).await;
     phone.check_sign_ins().await.unwrap();
-    let mut laptop = account.open(1).await;
-    published_primary_key_package(&mut laptop, relay).await;
+    let laptop = account.published(1).await;
     phone.check_sign_ins().await.unwrap();
     let slot = own_slot(&laptop);
     // The laptop signs out: its slot's deletion request, signed as a relay
@@ -532,10 +580,7 @@ async fn a_sign_in_that_signs_out_stays_listed() {
     assert_eq!(sign_ins[0].slot_id_hex, slot);
     assert!(!sign_ins[0].signed_in);
     assert_eq!(sign_ins[0].state, UnrecognizedSignInState::Prompt);
-    phone
-        .answer_sign_in(&slot, SignInResponse::Reject)
-        .await
-        .unwrap();
+    reject(&mut phone, &slot).await;
     assert!(phone.unrecognized_sign_ins().unwrap().is_empty());
 }
 
@@ -545,11 +590,9 @@ async fn a_sign_in_that_signs_out_stays_listed() {
 async fn a_sign_in_that_goes_stale_stays_signed_in() {
     let account = Account::new(2, true);
     let relay = &account.relay;
-    let mut phone = account.open(0).await;
-    published_primary_key_package(&mut phone, relay).await;
+    let mut phone = account.published(0).await;
     phone.check_sign_ins().await.unwrap();
-    let mut laptop = account.open(1).await;
-    published_primary_key_package(&mut laptop, relay).await;
+    let laptop = account.published(1).await;
     phone.check_sign_ins().await.unwrap();
     let slot = own_slot(&laptop);
     // Every publication in the laptop's slot ages past freshness, signed as
@@ -628,19 +671,13 @@ async fn a_read_of_relays_the_account_does_not_list_is_never_complete() {
 async fn a_rejection_before_any_device_group_founds_the_roster() {
     let account = Account::new(3, true);
     let relay = &account.relay;
-    let mut phone = account.open(0).await;
-    published_primary_key_package(&mut phone, relay).await;
+    let mut phone = account.published(0).await;
     phone.check_sign_ins().await.unwrap();
-    let mut laptop = account.open(1).await;
-    published_primary_key_package(&mut laptop, relay).await;
-    let mut tablet = account.open(2).await;
-    published_primary_key_package(&mut tablet, relay).await;
+    let laptop = account.published(1).await;
+    let tablet = account.published(2).await;
     phone.check_sign_ins().await.unwrap();
     let tablet_slot = own_slot(&tablet);
-    phone
-        .answer_sign_in(&tablet_slot, SignInResponse::Reject)
-        .await
-        .unwrap();
+    reject(&mut phone, &tablet_slot).await;
     let storage = phone.app.account_storage("alice").unwrap().app_storage();
     assert!(
         storage
@@ -656,10 +693,7 @@ async fn a_rejection_before_any_device_group_founds_the_roster() {
     let report = phone.check_sign_ins().await.unwrap();
     assert_eq!(report.slots[&tablet_slot], SlotOutcome::Rejected);
     let laptop_slot = own_slot(&laptop);
-    phone
-        .answer_sign_in(&laptop_slot, SignInResponse::Reject)
-        .await
-        .unwrap();
+    reject(&mut phone, &laptop_slot).await;
     assert!(phone.unrecognized_sign_ins().unwrap().is_empty());
 
     let link = link_for(&founding_suite_key_package(&laptop), 0x5a, &phone);
@@ -695,27 +729,12 @@ async fn a_rejection_before_any_device_group_founds_the_roster() {
 async fn a_rejection_in_the_device_group_reaches_every_sibling() {
     let account = Account::new(3, true);
     let relay = &account.relay;
-    let mut phone = account.open(0).await;
-    published_primary_key_package(&mut phone, relay).await;
-    let mut laptop = account.open(1).await;
-    published_primary_key_package(&mut laptop, relay).await;
-    phone.check_sign_ins().await.unwrap();
-    laptop.check_sign_ins().await.unwrap();
-    let link = link_for(&founding_suite_key_package(&laptop), 0x5a, &phone);
-    laptop
-        .dev_record_confirmed_device_link(link.clone())
-        .unwrap();
-    let group = phone.dev_create_device_group(link).await.unwrap();
-    let mut cursor = 0;
-    deliver_new(&mut laptop, relay, &mut cursor).await;
-    laptop.sync().await.unwrap();
-    assert_eq!(laptop.trusted_device_group().unwrap(), Some(group.clone()));
+    let (mut phone, mut laptop, group, mut cursor) = account.linked_pair().await;
     // Each knows the other from the roster now.
     assert!(phone.unrecognized_sign_ins().unwrap().is_empty());
     assert!(laptop.unrecognized_sign_ins().unwrap().is_empty());
 
-    let mut tablet = account.open(2).await;
-    published_primary_key_package(&mut tablet, relay).await;
+    let tablet = account.published(2).await;
     let tablet_slot = own_slot(&tablet);
     for client in [&mut phone, &mut laptop] {
         client.check_sign_ins().await.unwrap();
@@ -726,10 +745,7 @@ async fn a_rejection_in_the_device_group_reaches_every_sibling() {
     }
 
     let before = relay.published_events.lock().unwrap().len();
-    phone
-        .answer_sign_in(&tablet_slot, SignInResponse::Reject)
-        .await
-        .unwrap();
+    reject(&mut phone, &tablet_slot).await;
     assert!(relay.published_events.lock().unwrap().len() > before);
     assert!(phone.unrecognized_sign_ins().unwrap().is_empty());
     let tablet_slot_id: [u8; 32] = hex::decode(&tablet_slot).unwrap().try_into().unwrap();
@@ -739,21 +755,11 @@ async fn a_rejection_in_the_device_group_reaches_every_sibling() {
             .contains_key(&tablet_slot_id)
     );
     phone.commit_sign_in_rejections().await.unwrap();
-    assert!(
-        !account.apps[0]
-            .account_storage("alice")
-            .unwrap()
-            .app_storage()
-            .sign_in(&tablet_slot)
-            .unwrap()
-            .unwrap()
-            .roster_pending
-    );
+    assert!(!account.rejection_pending(&tablet_slot));
 
     // The phone's roster commit is what tells the laptop's host to re-read.
     laptop.take_unrecognized_sign_ins_changed();
-    deliver_new(&mut laptop, relay, &mut cursor).await;
-    laptop.sync().await.unwrap();
+    deliver_and_sync(&mut laptop, relay, &mut cursor).await;
     assert!(laptop.take_unrecognized_sign_ins_changed());
     assert_eq!(
         listed(&mut laptop),
@@ -783,12 +789,7 @@ async fn a_rejection_in_the_device_group_reaches_every_sibling() {
 
     // The roster loses the rejection: the laptop has none of its own, so it
     // asks again, until the phone, which keeps its rejection, restores it.
-    commit_roster(
-        &mut laptop,
-        &group,
-        vec![DeviceRosterOperationV1::RemoveRejectedSlot(tablet_slot_id)],
-    )
-    .await;
+    remove_rejection(&mut laptop, &group, tablet_slot_id).await;
     assert_eq!(
         listed(&mut laptop),
         [(tablet_slot.clone(), false, UnrecognizedSignInState::Prompt)]
@@ -798,16 +799,14 @@ async fn a_rejection_in_the_device_group_reaches_every_sibling() {
         .await
         .unwrap();
     let mut phone_cursor = 0;
-    deliver_new(&mut phone, relay, &mut phone_cursor).await;
-    phone.sync().await.unwrap();
+    deliver_and_sync(&mut phone, relay, &mut phone_cursor).await;
     phone.commit_sign_in_rejections().await.unwrap();
     assert!(
         roster(&phone, &group)
             .rejected_slots
             .contains_key(&tablet_slot_id)
     );
-    deliver_new(&mut laptop, relay, &mut cursor).await;
-    laptop.sync().await.unwrap();
+    deliver_and_sync(&mut laptop, relay, &mut cursor).await;
     assert!(laptop.unrecognized_sign_ins().unwrap().is_empty());
 }
 
@@ -819,45 +818,18 @@ async fn a_rejection_in_the_device_group_reaches_every_sibling() {
 async fn a_rejection_the_roster_loses_is_committed_again() {
     let account = Account::new(3, true);
     let relay = &account.relay;
-    let mut phone = account.open(0).await;
-    published_primary_key_package(&mut phone, relay).await;
-    let mut laptop = account.open(1).await;
-    published_primary_key_package(&mut laptop, relay).await;
-    phone.check_sign_ins().await.unwrap();
-    laptop.check_sign_ins().await.unwrap();
-    let link = link_for(&founding_suite_key_package(&laptop), 0x5a, &phone);
-    laptop
-        .dev_record_confirmed_device_link(link.clone())
-        .unwrap();
-    let group = phone.dev_create_device_group(link).await.unwrap();
-    let (mut phone_cursor, mut laptop_cursor) = (0, 0);
-    deliver_new(&mut laptop, relay, &mut laptop_cursor).await;
-    laptop.sync().await.unwrap();
-    assert_eq!(laptop.trusted_device_group().unwrap(), Some(group.clone()));
+    let (mut phone, mut laptop, group, mut laptop_cursor) = account.linked_pair().await;
+    let mut phone_cursor = 0;
 
-    let mut tablet = account.open(2).await;
-    published_primary_key_package(&mut tablet, relay).await;
+    let tablet = account.published(2).await;
     let tablet_slot = own_slot(&tablet);
     let tablet_slot_id: [u8; 32] = hex::decode(&tablet_slot).unwrap().try_into().unwrap();
     phone.check_sign_ins().await.unwrap();
-    phone
-        .answer_sign_in(&tablet_slot, SignInResponse::Reject)
-        .await
-        .unwrap();
+    reject(&mut phone, &tablet_slot).await;
     phone.commit_sign_in_rejections().await.unwrap();
-    let pending = || {
-        account.apps[0]
-            .account_storage("alice")
-            .unwrap()
-            .app_storage()
-            .sign_in(&tablet_slot)
-            .unwrap()
-            .unwrap()
-            .roster_pending
-    };
+    let pending = || account.rejection_pending(&tablet_slot);
     assert!(!pending());
-    deliver_new(&mut laptop, relay, &mut laptop_cursor).await;
-    laptop.sync().await.unwrap();
+    deliver_and_sync(&mut laptop, relay, &mut laptop_cursor).await;
     let holds_it = |client: &AppClient| {
         roster(client, &group)
             .rejected_slots
@@ -865,20 +837,13 @@ async fn a_rejection_the_roster_loses_is_committed_again() {
     };
     assert!(holds_it(&laptop));
 
-    commit_roster(
-        &mut laptop,
-        &group,
-        vec![DeviceRosterOperationV1::RemoveRejectedSlot(tablet_slot_id)],
-    )
-    .await;
-    deliver_new(&mut phone, relay, &mut phone_cursor).await;
-    phone.sync().await.unwrap();
+    remove_rejection(&mut laptop, &group, tablet_slot_id).await;
+    deliver_and_sync(&mut phone, relay, &mut phone_cursor).await;
     assert!(!holds_it(&phone));
     assert!(pending());
     phone.commit_sign_in_rejections().await.unwrap();
     assert!(holds_it(&phone));
-    deliver_new(&mut laptop, relay, &mut laptop_cursor).await;
-    laptop.sync().await.unwrap();
+    deliver_and_sync(&mut laptop, relay, &mut laptop_cursor).await;
     assert!(holds_it(&laptop));
 }
 
@@ -890,44 +855,21 @@ async fn a_rejection_the_roster_loses_is_committed_again() {
 async fn a_link_dropped_before_the_next_pass_asks_again() {
     let account = Account::new(3, true);
     let relay = &account.relay;
-    let mut phone = account.open(0).await;
-    published_primary_key_package(&mut phone, relay).await;
-    let mut laptop = account.open(1).await;
-    published_primary_key_package(&mut laptop, relay).await;
-    phone.check_sign_ins().await.unwrap();
-    laptop.check_sign_ins().await.unwrap();
-    let link = link_for(&founding_suite_key_package(&laptop), 0x5a, &phone);
-    laptop
-        .dev_record_confirmed_device_link(link.clone())
-        .unwrap();
-    let group = phone.dev_create_device_group(link).await.unwrap();
-    let (mut phone_cursor, mut laptop_cursor) = (0, 0);
-    deliver_new(&mut laptop, relay, &mut laptop_cursor).await;
-    laptop.sync().await.unwrap();
-    assert_eq!(laptop.trusted_device_group().unwrap(), Some(group.clone()));
+    let (mut phone, mut laptop, group, mut laptop_cursor) = account.linked_pair().await;
+    let mut phone_cursor = 0;
 
-    let mut tablet = account.open(2).await;
-    published_primary_key_package(&mut tablet, relay).await;
+    let tablet = account.published(2).await;
     // The tablet links with its KeyPackage in the device group's suite.
     let tablet_key_package = founding_suite_key_package(&tablet);
     let tablet_slot = own_slot(&tablet);
     let tablet_slot_id: [u8; 32] = hex::decode(&tablet_slot).unwrap().try_into().unwrap();
     phone.check_sign_ins().await.unwrap();
-    phone
-        .answer_sign_in(&tablet_slot, SignInResponse::Reject)
-        .await
-        .unwrap();
+    reject(&mut phone, &tablet_slot).await;
     phone.commit_sign_in_rejections().await.unwrap();
-    deliver_new(&mut laptop, relay, &mut laptop_cursor).await;
-    laptop.sync().await.unwrap();
+    deliver_and_sync(&mut laptop, relay, &mut laptop_cursor).await;
 
     // The laptop links the tablet, and the link is gone again.
-    commit_roster(
-        &mut laptop,
-        &group,
-        vec![DeviceRosterOperationV1::RemoveRejectedSlot(tablet_slot_id)],
-    )
-    .await;
+    remove_rejection(&mut laptop, &group, tablet_slot_id).await;
     let metadata = marmot_session::key_package_metadata(&tablet_key_package).unwrap();
     let effects = laptop
         .runtime
@@ -964,8 +906,7 @@ async fn a_link_dropped_before_the_next_pass_asks_again() {
         )
         .await
         .unwrap();
-    deliver_new(&mut phone, relay, &mut phone_cursor).await;
-    phone.sync().await.unwrap();
+    deliver_and_sync(&mut phone, relay, &mut phone_cursor).await;
     let record = account.apps[0]
         .account_storage("alice")
         .unwrap()
@@ -994,37 +935,16 @@ async fn a_link_dropped_before_the_next_pass_asks_again() {
 async fn rejections_made_at_once_both_reach_the_roster() {
     let account = Account::new(4, true);
     let relay = &account.relay;
-    let mut phone = account.open(0).await;
-    published_primary_key_package(&mut phone, relay).await;
-    let mut laptop = account.open(1).await;
-    published_primary_key_package(&mut laptop, relay).await;
-    phone.check_sign_ins().await.unwrap();
-    laptop.check_sign_ins().await.unwrap();
-    let link = link_for(&founding_suite_key_package(&laptop), 0x5a, &phone);
-    laptop
-        .dev_record_confirmed_device_link(link.clone())
-        .unwrap();
-    let group = phone.dev_create_device_group(link).await.unwrap();
-    let (mut phone_cursor, mut laptop_cursor) = (0, 0);
-    deliver_new(&mut laptop, relay, &mut laptop_cursor).await;
-    laptop.sync().await.unwrap();
-    assert_eq!(laptop.trusted_device_group().unwrap(), Some(group.clone()));
+    let (mut phone, mut laptop, group, mut laptop_cursor) = account.linked_pair().await;
+    let mut phone_cursor = 0;
 
-    let mut tablet = account.open(2).await;
-    published_primary_key_package(&mut tablet, relay).await;
-    let mut tv = account.open(3).await;
-    published_primary_key_package(&mut tv, relay).await;
+    let tablet = account.published(2).await;
+    let tv = account.published(3).await;
     let (tablet_slot, tv_slot) = (own_slot(&tablet), own_slot(&tv));
     phone.check_sign_ins().await.unwrap();
     laptop.check_sign_ins().await.unwrap();
-    phone
-        .answer_sign_in(&tablet_slot, SignInResponse::Reject)
-        .await
-        .unwrap();
-    laptop
-        .answer_sign_in(&tv_slot, SignInResponse::Reject)
-        .await
-        .unwrap();
+    reject(&mut phone, &tablet_slot).await;
+    reject(&mut laptop, &tv_slot).await;
     // Each sees its own rejection in its roster and settles it.
     phone.commit_sign_in_rejections().await.unwrap();
     laptop.commit_sign_in_rejections().await.unwrap();
@@ -1038,10 +958,8 @@ async fn rejections_made_at_once_both_reach_the_roster() {
             .collect::<BTreeSet<_>>()
     };
     for _ in 0..5 {
-        deliver_new(&mut phone, relay, &mut phone_cursor).await;
-        phone.sync().await.unwrap();
-        deliver_new(&mut laptop, relay, &mut laptop_cursor).await;
-        laptop.sync().await.unwrap();
+        deliver_and_sync(&mut phone, relay, &mut phone_cursor).await;
+        deliver_and_sync(&mut laptop, relay, &mut laptop_cursor).await;
         if rejected(&phone) == both && rejected(&laptop) == both {
             return;
         }
@@ -1063,18 +981,15 @@ async fn rejections_made_at_once_both_reach_the_roster() {
 async fn a_rejected_slot_write_never_replaces_a_roster_entry() {
     let account = Account::new(2, true);
     let relay = &account.relay;
-    let mut phone = account.open(0).await;
-    published_primary_key_package(&mut phone, relay).await;
-    let mut laptop = account.open(1).await;
-    published_primary_key_package(&mut laptop, relay).await;
+    let mut phone = account.published(0).await;
+    let mut laptop = account.published(1).await;
     let link = link_for(&founding_suite_key_package(&laptop), 0x5a, &phone);
     laptop
         .dev_record_confirmed_device_link(link.clone())
         .unwrap();
     let group = phone.dev_create_device_group(link).await.unwrap();
     let mut laptop_cursor = 0;
-    deliver_new(&mut laptop, relay, &mut laptop_cursor).await;
-    laptop.sync().await.unwrap();
+    deliver_and_sync(&mut laptop, relay, &mut laptop_cursor).await;
 
     let now = unix_now_seconds();
     let laptop_slot: [u8; 32] = hex::decode(own_slot(&laptop)).unwrap().try_into().unwrap();
@@ -1094,8 +1009,7 @@ async fn a_rejected_slot_write_never_replaces_a_roster_entry() {
         )],
     )
     .await;
-    deliver_new(&mut phone, relay, &mut phone_cursor).await;
-    phone.sync().await.unwrap();
+    deliver_and_sync(&mut phone, relay, &mut phone_cursor).await;
 
     let not_me = RejectedSlotV1 {
         reason: RejectedSlotReasonV1::NotMe,
@@ -1155,18 +1069,12 @@ async fn a_rejected_slot_write_never_replaces_a_roster_entry() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_superseded_roster_update_tells_the_host_sign_ins_changed() {
     let account = Account::new(2, true);
-    let relay = &account.relay;
-    let mut phone = account.open(0).await;
-    published_primary_key_package(&mut phone, relay).await;
-    let mut laptop = account.open(1).await;
-    published_primary_key_package(&mut laptop, relay).await;
+    let mut phone = account.published(0).await;
+    let laptop = account.published(1).await;
     let link = link_for(&founding_suite_key_package(&laptop), 0x5a, &phone);
     let group = phone.dev_create_device_group(link).await.unwrap();
-    let chat = phone
-        .create_group("chat", &[])
+    let chat = reinit_continuity::create_chat(&mut phone, "chat")
         .await
-        .unwrap()
-        .operation
         .expect("eligible fixture members");
 
     let superseded = |group_id: &GroupId| {
@@ -1198,12 +1106,9 @@ async fn a_superseded_roster_update_tells_the_host_sign_ins_changed() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_live_key_package_brings_the_check_forward() {
     let account = Account::new(2, true);
-    let relay = &account.relay;
-    let mut phone = account.open(0).await;
-    published_primary_key_package(&mut phone, relay).await;
+    let mut phone = account.published(0).await;
     phone.drive_sign_ins().await;
-    let mut laptop = account.open(1).await;
-    published_primary_key_package(&mut laptop, relay).await;
+    let _laptop = account.published(1).await;
     // Not due yet.
     phone.drive_sign_ins().await;
     assert!(phone.unrecognized_sign_ins().unwrap().is_empty());
@@ -1228,9 +1133,7 @@ async fn a_live_key_package_brings_the_check_forward() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn account_key_package_published_only_wakes_tracked_local_accounts_once_per_check() {
     let account = Account::new(1, true);
-    let relay = &account.relay;
-    let mut phone = account.open(0).await;
-    published_primary_key_package(&mut phone, relay).await;
+    let mut phone = account.published(0).await;
     phone.drive_sign_ins().await;
 
     let mut wakes = account.apps[0].inner.device_group_wakes.subscribe();
@@ -1356,16 +1259,14 @@ async fn welcomes_ordered(
 async fn a_welcome_naming_another_key_package_brings_the_check_forward() {
     let account = Account::new(2, true);
     let relay = &account.relay;
-    let mut phone = account.open(0).await;
-    published_primary_key_package(&mut phone, relay).await;
+    let mut phone = account.published(0).await;
     // The KeyPackage Bob's invites take from the phone.
     let phones = founding_suite_key_package(&phone);
     phone.drive_sign_ins().await;
     // Bob's invite takes the laptop's KeyPackage only under the key it pins
     // for Alice.
     account.share_pq_key(1);
-    let mut laptop = account.open(1).await;
-    published_primary_key_package(&mut laptop, relay).await;
+    let laptop = account.published(1).await;
     let a_minute = std::time::Duration::from_secs(61);
     // Whether a pass a minute on from the last check runs one.
     let checks_a_minute_on = async |phone: &mut AppClient| {
@@ -1525,8 +1426,7 @@ pub(super) fn published_at(client: &AppClient) -> u64 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_foreign_publication_in_its_own_slot_is_replaced() {
     let account = Account::new(1, true);
-    let mut phone = account.open(0).await;
-    published_primary_key_package(&mut phone, &account.relay).await;
+    let mut phone = account.published(0).await;
     let slot = own_slot(&phone);
     let forged_at = published_at(&phone) + 2;
     publish_into_slot(&account, &slot, "not a key package", forged_at);
@@ -1562,8 +1462,7 @@ async fn a_foreign_publication_in_its_own_slot_is_replaced() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_check_now_while_paused_leaves_the_own_slot_repair_due() {
     let account = Account::new(1, true);
-    let mut phone = account.open(0).await;
-    published_primary_key_package(&mut phone, &account.relay).await;
+    let mut phone = account.published(0).await;
     let slot = own_slot(&phone);
     let forged_at = published_at(&phone) + 2;
     publish_into_slot(&account, &slot, "not a key package", forged_at);
@@ -1621,11 +1520,8 @@ fn republish_into_slot(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_key_package_it_did_not_make_in_its_own_slot_warns_there_only() {
     let account = Account::new(2, true);
-    let relay = &account.relay;
-    let mut phone = account.open(0).await;
-    published_primary_key_package(&mut phone, relay).await;
-    let mut laptop = account.open(1).await;
-    published_primary_key_package(&mut laptop, relay).await;
+    let mut phone = account.published(0).await;
+    let mut laptop = account.published(1).await;
     phone.check_sign_ins().await.unwrap();
     laptop.check_sign_ins().await.unwrap();
     let (phone_slot, laptop_slot) = (own_slot(&phone), own_slot(&laptop));
@@ -1672,13 +1568,10 @@ async fn a_key_package_it_did_not_make_in_its_own_slot_warns_there_only() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_key_package_it_made_before_its_device_group_does_not_warn() {
     let account = Account::new(2, true);
-    let relay = &account.relay;
-    let mut phone = account.open(0).await;
-    published_primary_key_package(&mut phone, relay).await;
+    let mut phone = account.published(0).await;
     let phone_slot = own_slot(&phone);
     let before_group = newest_in_slot(&account, &phone_slot);
-    let mut laptop = account.open(1).await;
-    published_primary_key_package(&mut laptop, relay).await;
+    let mut laptop = account.published(1).await;
     phone.check_sign_ins().await.unwrap();
     laptop.check_sign_ins().await.unwrap();
     let link = link_for(&founding_suite_key_package(&laptop), 0x5a, &phone);
@@ -1705,8 +1598,7 @@ async fn a_key_package_it_made_before_its_device_group_does_not_warn() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restored_device_does_not_warn_of_its_own_newer_key_package() {
     let account = Account::new(1, true);
-    let mut phone = account.open(0).await;
-    published_primary_key_package(&mut phone, &account.relay).await;
+    let mut phone = account.published(0).await;
     let slot = own_slot(&phone);
     let storage = phone.app.account_storage("alice").unwrap();
     let backup = storage
@@ -1738,11 +1630,8 @@ async fn a_restored_device_does_not_warn_of_its_own_newer_key_package() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_invalid_publication_in_its_own_slot_is_replaced_without_a_warning() {
     let account = Account::new(2, true);
-    let relay = &account.relay;
-    let mut phone = account.open(0).await;
-    published_primary_key_package(&mut phone, relay).await;
-    let mut laptop = account.open(1).await;
-    published_primary_key_package(&mut laptop, relay).await;
+    let mut phone = account.published(0).await;
+    let laptop = account.published(1).await;
     phone.check_sign_ins().await.unwrap();
     let phone_slot = own_slot(&phone);
     let laptop_event = newest_in_slot(&account, &own_slot(&laptop));
@@ -1767,8 +1656,7 @@ async fn an_invalid_publication_in_its_own_slot_is_replaced_without_a_warning() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_foreign_publication_dated_far_ahead_is_deleted_by_id() {
     let account = Account::new(1, true);
-    let mut phone = account.open(0).await;
-    published_primary_key_package(&mut phone, &account.relay).await;
+    let mut phone = account.published(0).await;
     let slot = own_slot(&phone);
     let published = published_at(&phone);
     let far = publish_into_slot(
@@ -1857,8 +1745,7 @@ async fn a_relay_serving_the_previous_key_package_gets_the_current_event_again()
     use std::sync::atomic::Ordering::SeqCst;
 
     let account = Account::new(1, true);
-    let mut phone = account.open(0).await;
-    published_primary_key_package(&mut phone, &account.relay).await;
+    let mut phone = account.published(0).await;
     let slot = own_slot(&phone);
     let previous = newest_in_slot(&account, &slot);
     phone.rotate_key_package().await.unwrap();
@@ -1915,8 +1802,7 @@ async fn a_relay_serving_the_previous_key_package_gets_the_current_event_again()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unacknowledged_deletion_that_emptied_the_slot_is_refilled() {
     let account = Account::new(1, true);
-    let mut phone = account.open(0).await;
-    published_primary_key_package(&mut phone, &account.relay).await;
+    let mut phone = account.published(0).await;
     let slot = own_slot(&phone);
     let published = publish_two_days_ago(&phone);
     publish_into_slot(
@@ -1952,8 +1838,7 @@ async fn an_unacknowledged_deletion_that_emptied_the_slot_is_refilled() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_withdrawal_that_rolled_back_is_refilled_by_the_next_runtime() {
     let account = Account::new(1, true);
-    let mut phone = account.open(0).await;
-    published_primary_key_package(&mut phone, &account.relay).await;
+    let mut phone = account.published(0).await;
     let slot = own_slot(&phone);
     let published = publish_two_days_ago(&phone);
 
@@ -1983,8 +1868,7 @@ async fn a_withdrawal_that_rolled_back_is_refilled_by_the_next_runtime() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_foreign_deletion_of_its_own_slot_is_refilled() {
     let account = Account::new(1, true);
-    let mut phone = account.open(0).await;
-    published_primary_key_package(&mut phone, &account.relay).await;
+    let mut phone = account.published(0).await;
     let slot = own_slot(&phone);
     let deleted_at = publish_two_days_ago(&phone) + 60;
     let address = format!("{KIND_MARMOT_KEY_PACKAGE}:{}:{slot}", account.alice_id);
@@ -2020,8 +1904,7 @@ async fn an_unfinished_read_never_refills_the_slot() {
     use std::sync::atomic::Ordering::SeqCst;
 
     let account = Account::new(1, true);
-    let mut phone = account.open(0).await;
-    published_primary_key_package(&mut phone, &account.relay).await;
+    let mut phone = account.published(0).await;
     let slot = own_slot(&phone);
     let published = publish_two_days_ago(&phone);
     // The relay holds none of this device's publications, in either slot.
@@ -2061,8 +1944,7 @@ async fn a_finished_empty_relay_is_refilled_while_another_is_down() {
     use std::sync::atomic::Ordering::SeqCst;
 
     let account = Account::new(1, true);
-    let mut phone = account.open(0).await;
-    published_primary_key_package(&mut phone, &account.relay).await;
+    let mut phone = account.published(0).await;
     let slot = own_slot(&phone);
     let published = publish_two_days_ago(&phone);
     // The relay holds none of this device's publications, in either slot.
@@ -2094,8 +1976,7 @@ async fn a_finished_empty_relay_is_refilled_while_another_is_down() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_relay_that_keeps_nothing_is_refilled_once_a_day() {
     let account = Account::new(1, true);
-    let mut phone = account.open(0).await;
-    published_primary_key_package(&mut phone, &account.relay).await;
+    let mut phone = account.published(0).await;
     let slot = own_slot(&phone);
     publish_two_days_ago(&phone);
     relay_empties_slot(&account.relay, &slot);
@@ -2116,8 +1997,7 @@ async fn a_relay_that_keeps_nothing_is_refilled_once_a_day() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_device_with_no_slot_yet_still_checks_sign_ins() {
     let account = Account::new(2, true);
-    let mut phone = account.open(0).await;
-    published_primary_key_package(&mut phone, &account.relay).await;
+    let phone = account.published(0).await;
     let mut laptop = account.open(1).await;
     laptop
         .app
@@ -2140,11 +2020,8 @@ async fn a_device_with_no_slot_yet_still_checks_sign_ins() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sign_ins_stay_off_without_device_groups() {
     let account = Account::new(2, false);
-    let relay = &account.relay;
-    let mut phone = account.open(0).await;
-    published_primary_key_package(&mut phone, relay).await;
-    let mut laptop = account.open(1).await;
-    published_primary_key_package(&mut laptop, relay).await;
+    let mut phone = account.published(0).await;
+    let laptop = account.published(1).await;
     assert_eq!(phone.check_sign_ins().await.unwrap(), Default::default());
     assert!(phone.unrecognized_sign_ins().unwrap().is_empty());
     let result = phone
@@ -2184,8 +2061,7 @@ async fn the_host_lists_checks_and_answers_sign_ins() {
     // This first check takes the phone's baseline: only its own slot.
     assert!(runtime.check_sign_ins("alice").await.unwrap().is_empty());
 
-    let mut tablet = account.open(1).await;
-    published_primary_key_package(&mut tablet, &account.relay).await;
+    let tablet = account.published(1).await;
     let tablet_slot = own_slot(&tablet);
     drop(tablet);
     let state = |sign_ins: Vec<UnrecognizedSignIn>| {
@@ -2324,18 +2200,7 @@ async fn spawned_read(
     (read, result)
 }
 
-/// S1 (mdk#3466): a read beside the writer is judged only against the
-/// KeyPackages this device had when it started. The phone rotates its
-/// KeyPackage while its read runs, so the read returns a publication of its
-/// own slot that the snapshot lacks; the continuation reads again rather
-/// than taking it for a foreign publication and replacing it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_read_whose_own_key_packages_changed_reads_again() {
-    let account = Account::new(1, true);
-    let relay = &account.relay;
-    let mut phone = account.open(0).await;
-    published_primary_key_package(&mut phone, relay).await;
-
+async fn rotate_during_read(phone: &mut AppClient) -> Box<crate::client::sign_ins::SlotReadStart> {
     let start = phone.start_sign_in_slot_read().unwrap().unwrap();
     phone.rotate_key_package().await.unwrap();
     let (read, result) = spawned_read(start).await;
@@ -2345,6 +2210,20 @@ async fn a_read_whose_own_key_packages_changed_reads_again() {
     else {
         panic!("a read whose own KeyPackages changed reads again");
     };
+    again
+}
+
+/// S1 (mdk#3466): a read beside the writer is judged only against the
+/// KeyPackages this device had when it started. The phone rotates its
+/// KeyPackage while its read runs, so the read returns a publication of its
+/// own slot that the snapshot lacks; the continuation reads again rather
+/// than taking it for a foreign publication and replacing it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_whose_own_key_packages_changed_reads_again() {
+    let account = Account::new(1, true);
+    let mut phone = account.published(0).await;
+
+    let again = rotate_during_read(&mut phone).await;
     let (read, result) = spawned_read(*again).await;
     let SlotReadEnd::Checked(report) = phone
         .finish_sign_in_slot_read(read.into_own(), result, true)
@@ -2367,19 +2246,9 @@ async fn a_read_whose_own_key_packages_changed_reads_again() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_read_changed_twice_records_nothing() {
     let account = Account::new(1, true);
-    let relay = &account.relay;
-    let mut phone = account.open(0).await;
-    published_primary_key_package(&mut phone, relay).await;
+    let mut phone = account.published(0).await;
 
-    let start = phone.start_sign_in_slot_read().unwrap().unwrap();
-    phone.rotate_key_package().await.unwrap();
-    let (read, result) = spawned_read(start).await;
-    let SlotReadEnd::ReadAgain(again) = phone
-        .finish_sign_in_slot_read(read.into_own(), result, false)
-        .await
-    else {
-        panic!("a read whose own KeyPackages changed reads again");
-    };
+    let again = rotate_during_read(&mut phone).await;
     phone.rotate_key_package().await.unwrap();
     let (read, result) = spawned_read(*again).await;
     assert!(matches!(
@@ -2403,8 +2272,7 @@ async fn a_read_changed_twice_records_nothing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_empty_read_from_before_an_acceptance_makes_no_refill() {
     let account = Account::new(1, true);
-    let mut phone = account.open(0).await;
-    published_primary_key_package(&mut phone, &account.relay).await;
+    let mut phone = account.published(0).await;
     // As the account worker does: a due check reads beside the writer, so
     // the writer's maintenance pass does not read in place.
     phone.detach_sign_in_reads();
@@ -2478,9 +2346,7 @@ async fn an_empty_read_from_before_an_acceptance_makes_no_refill() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_look_and_the_read_write_nothing_of_the_account() {
     let account = Account::new(1, true);
-    let relay = &account.relay;
-    let mut phone = account.open(0).await;
-    published_primary_key_package(&mut phone, relay).await;
+    let phone = account.published(0).await;
     let counts = |phone: &AppClient| {
         (
             phone.engine_storage.write_count(),
@@ -2508,8 +2374,7 @@ async fn the_look_and_the_read_write_nothing_of_the_account() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn maintenance_wakes_the_key_package_catch_up_only_when_its_answer_changes() {
     let account = Account::new(1, true);
-    let mut phone = account.open(0).await;
-    published_primary_key_package(&mut phone, &account.relay).await;
+    let mut phone = account.published(0).await;
     phone.run_due_maintenance().await.unwrap();
 
     phone.key_package_lifecycle_changed = false;
@@ -2543,6 +2408,27 @@ mod pq_sign_ins {
     const PQ_ID: u16 = 0x0020;
     const PQ_SUITE: Ciphersuite =
         Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
+
+    fn device_homes() -> (tempfile::TempDir, tempfile::TempDir, String, Keys) {
+        let dir0 = tempfile::tempdir().unwrap();
+        let dir1 = tempfile::tempdir().unwrap();
+        let home = AccountHome::open(dir0.path());
+        let alice_id = home.create_account("alice").unwrap().account_id_hex;
+        let keys = home.load_signing_keys("alice").unwrap();
+        AccountHome::open(dir1.path())
+            .import_account("alice", &keys.secret_key().to_secret_hex())
+            .unwrap();
+        (dir0, dir1, alice_id, keys)
+    }
+
+    fn listed_slots(client: &mut AppClient) -> BTreeSet<String> {
+        client
+            .unrecognized_sign_ins()
+            .unwrap()
+            .into_iter()
+            .map(|row| row.slot_id_hex)
+            .collect()
+    }
 
     fn sign_in_app_with_suites(
         dir: &tempfile::TempDir,
@@ -2717,17 +2603,14 @@ mod pq_sign_ins {
         let phone_primary: DeviceSlotId =
             hex::decode(&phone_primary_hex).unwrap().try_into().unwrap();
         let phone_pq_slot = hex::encode(derive_suite_slot(&phone_primary, PQ_ID));
-        let phone_pq_event_id = hex::encode(
-            phone_pq_app
-                .account_storage("alice")
-                .unwrap()
-                .key_package_lifecycle(PQ_ID)
-                .unwrap()
-                .unwrap()
-                .authored_event_id
-                .unwrap()
-                .as_slice(),
-        );
+        phone_pq_app
+            .account_storage("alice")
+            .unwrap()
+            .key_package_lifecycle(PQ_ID)
+            .unwrap()
+            .unwrap()
+            .authored_event_id
+            .unwrap();
 
         let report = phone_pq.check_sign_ins().await.unwrap();
         assert_eq!(report.slots[&phone_primary_hex], SlotOutcome::OwnSlot);
@@ -2766,7 +2649,6 @@ mod pq_sign_ins {
             &phone_pq_slot,
             unix_now_seconds() + 60,
         );
-        let _ = phone_pq_event_id;
         let report_attack = phone_c.check_sign_ins().await.unwrap();
         assert_eq!(
             report_attack.slots[&phone_pq_slot],
@@ -2790,14 +2672,7 @@ mod pq_sign_ins {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn condition_2_roster_secondary_suppressed_only_when_sibling_leaf_advertises_cs() {
-        let dir0 = tempfile::tempdir().unwrap();
-        let dir1 = tempfile::tempdir().unwrap();
-        let home = AccountHome::open(dir0.path());
-        let alice_id = home.create_account("alice").unwrap().account_id_hex;
-        let keys = home.load_signing_keys("alice").unwrap();
-        AccountHome::open(dir1.path())
-            .import_account("alice", &keys.secret_key().to_secret_hex())
-            .unwrap();
+        let (dir0, dir1, alice_id, keys) = device_homes();
         let relay = Arc::new(ScriptedPushRelayClient::default());
 
         let phone_app = sign_in_app_with_suites(&dir0, relay.clone(), &[]);
@@ -2825,14 +2700,11 @@ mod pq_sign_ins {
         let _group = phone.dev_create_device_group(link).await.unwrap();
         let mut phone_cursor = relay.published_events.lock().unwrap().len();
         let mut laptop_cursor = 0;
-        deliver_new(&mut laptop, &relay, &mut laptop_cursor).await;
-        laptop.sync().await.unwrap();
+        deliver_and_sync(&mut laptop, &relay, &mut laptop_cursor).await;
         // Laptop performs its classical-only post-join SelfUpdate.
         laptop.run_due_maintenance().await.unwrap();
-        deliver_new(&mut phone, &relay, &mut phone_cursor).await;
-        phone.sync().await.unwrap();
-        deliver_new(&mut laptop, &relay, &mut laptop_cursor).await;
-        laptop.sync().await.unwrap();
+        deliver_and_sync(&mut phone, &relay, &mut phone_cursor).await;
+        deliver_and_sync(&mut laptop, &relay, &mut laptop_cursor).await;
 
         let account = Account {
             _dirs: vec![dir0],
@@ -2865,8 +2737,7 @@ mod pq_sign_ins {
         remember_test_member_inbox(&laptop_pq_app, &alice_id, "wss://relay.example");
         let mut laptop_pq = laptop_pq_app.client("alice").await.unwrap();
         laptop_pq.run_due_maintenance().await.unwrap();
-        deliver_new(&mut phone, &relay, &mut phone_cursor).await;
-        phone.sync().await.unwrap();
+        deliver_and_sync(&mut phone, &relay, &mut phone_cursor).await;
 
         let after = phone.check_sign_ins().await.unwrap();
         assert_eq!(after.slots[&laptop_pq_slot], SlotOutcome::KnownDevice);
@@ -2883,14 +2754,7 @@ mod pq_sign_ins {
     /// device-group leaf the sibling already holds advertises `0x0020`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_sibling_turning_post_quantum_on_is_never_an_unrecognized_sign_in() {
-        let dir0 = tempfile::tempdir().unwrap();
-        let dir1 = tempfile::tempdir().unwrap();
-        let home = AccountHome::open(dir0.path());
-        let alice_id = home.create_account("alice").unwrap().account_id_hex;
-        let keys = home.load_signing_keys("alice").unwrap();
-        AccountHome::open(dir1.path())
-            .import_account("alice", &keys.secret_key().to_secret_hex())
-            .unwrap();
+        let (dir0, dir1, alice_id, _keys) = device_homes();
         let relay = Arc::new(ScriptedPushRelayClient::default());
 
         let classical = [DEFAULT_CIPHERSUITE_ID];
@@ -2924,13 +2788,10 @@ mod pq_sign_ins {
         let group = phone.dev_create_device_group(link).await.unwrap();
         let mut phone_cursor = relay.published_events.lock().unwrap().len();
         let mut laptop_cursor = 0;
-        deliver_new(&mut laptop, &relay, &mut laptop_cursor).await;
-        laptop.sync().await.unwrap();
+        deliver_and_sync(&mut laptop, &relay, &mut laptop_cursor).await;
         laptop.run_due_maintenance().await.unwrap();
-        deliver_new(&mut phone, &relay, &mut phone_cursor).await;
-        phone.sync().await.unwrap();
-        deliver_new(&mut laptop, &relay, &mut laptop_cursor).await;
-        laptop.sync().await.unwrap();
+        deliver_and_sync(&mut phone, &relay, &mut phone_cursor).await;
+        deliver_and_sync(&mut laptop, &relay, &mut laptop_cursor).await;
         assert_eq!(
             laptop.runtime.group_ciphersuite_id(&group).unwrap(),
             DEFAULT_CIPHERSUITE_ID,
@@ -2979,12 +2840,10 @@ mod pq_sign_ins {
             if first_pq_round.is_none() && relay_serves_slot(&relay, &laptop_pq_slot) {
                 first_pq_round = Some(round);
             }
-            deliver_new(&mut phone, &relay, &mut phone_cursor).await;
-            phone.sync().await.unwrap();
+            deliver_and_sync(&mut phone, &relay, &mut phone_cursor).await;
             phone.check_sign_ins().await.unwrap();
             assert_never_listed(&mut phone, &format!("round {round}, after delivery"));
-            deliver_new(&mut laptop, &relay, &mut laptop_cursor).await;
-            laptop.sync().await.unwrap();
+            deliver_and_sync(&mut laptop, &relay, &mut laptop_cursor).await;
             clock
                 .0
                 .fetch_add(8 * 60, std::sync::atomic::Ordering::SeqCst);
@@ -3005,8 +2864,7 @@ mod pq_sign_ins {
     async fn condition_3_and_unrecognized_logical_pairing_handle_stale_and_deleted_primary() {
         let account = Account::new(2, true);
         let relay = &account.relay;
-        let mut phone = account.open(0).await;
-        published_primary_key_package(&mut phone, relay).await;
+        let mut phone = account.published(0).await;
         phone.check_sign_ins().await.unwrap();
 
         let tablet_primary: DeviceSlotId = [0x41; 32];
@@ -3041,20 +2899,24 @@ mod pq_sign_ins {
             report_paired.slots[&tablet_pq_slot],
             SlotOutcome::PairedSecondary
         );
-        let sign_ins = phone.unrecognized_sign_ins().unwrap();
-        assert_eq!(sign_ins.len(), 1);
-        assert_eq!(sign_ins[0].slot_id_hex, tablet_primary_hex);
-        assert!(sign_ins[0].signed_in);
-        let stored_row = phone
-            .app
-            .account_storage("alice")
-            .unwrap()
-            .app_storage()
-            .sign_in(&tablet_primary_hex)
-            .unwrap()
-            .unwrap();
+        let primary_ref_on_phone = |phone: &mut AppClient| {
+            let sign_ins = phone.unrecognized_sign_ins().unwrap();
+            assert_eq!(sign_ins.len(), 1);
+            assert_eq!(sign_ins[0].slot_id_hex, tablet_primary_hex);
+            assert!(sign_ins[0].signed_in);
+            let stored = phone
+                .app
+                .account_storage("alice")
+                .unwrap()
+                .app_storage()
+                .sign_in(&tablet_primary_hex)
+                .unwrap()
+                .unwrap();
+            stored.key_package_ref_hex
+        };
         assert_eq!(
-            stored_row.key_package_ref_hex, primary_ref,
+            primary_ref_on_phone(&mut phone),
+            primary_ref,
             "pairing must preserve the primary 0x0001 KeyPackageRef"
         );
 
@@ -3067,29 +2929,11 @@ mod pq_sign_ins {
             report_deleted_primary.slots[&tablet_pq_slot],
             SlotOutcome::PairedSecondary
         );
-        let sign_ins_after = phone.unrecognized_sign_ins().unwrap();
-        assert_eq!(sign_ins_after.len(), 1);
-        assert_eq!(sign_ins_after[0].slot_id_hex, tablet_primary_hex);
-        assert!(sign_ins_after[0].signed_in);
-        assert_eq!(
-            phone
-                .app
-                .account_storage("alice")
-                .unwrap()
-                .app_storage()
-                .sign_in(&tablet_primary_hex)
-                .unwrap()
-                .unwrap()
-                .key_package_ref_hex,
-            primary_ref
-        );
+        assert_eq!(primary_ref_on_phone(&mut phone), primary_ref);
 
         // Condition 3: rejecting `tablet_primary_hex` also classifies its derived secondary
         // slot as `Rejected` on the next check.
-        phone
-            .answer_sign_in(&tablet_primary_hex, SignInResponse::Reject)
-            .await
-            .unwrap();
+        reject(&mut phone, &tablet_primary_hex).await;
         let report_rejected = phone.check_sign_ins().await.unwrap();
         assert_eq!(
             report_rejected.slots[&tablet_pq_slot],
@@ -3156,19 +3000,19 @@ mod pq_sign_ins {
         let unadvertised_sec_slot = hex::encode(derive_suite_slot(&listed_base_b, PQ_ID));
         let now = unix_now_seconds();
 
+        let publish_classical = |slot: &str, at| {
+            publish_custom_key_package(
+                &account,
+                DEFAULT_CIPHERSUITE,
+                &[DEFAULT_CIPHERSUITE],
+                slot,
+                at,
+            );
+        };
         // Establish and reject `rejected_base`.
-        publish_custom_key_package(
-            &account,
-            DEFAULT_CIPHERSUITE,
-            &[DEFAULT_CIPHERSUITE],
-            &rejected_base_hex,
-            now,
-        );
+        publish_classical(&rejected_base_hex, now);
         phone.check_sign_ins().await.unwrap();
-        phone
-            .answer_sign_in(&rejected_base_hex, SignInResponse::Reject)
-            .await
-            .unwrap();
+        reject(&mut phone, &rejected_base_hex).await;
 
         // Publish a signed event on an unrelated slot carrying a forged `mls_ciphersuite=0x0020`
         // tag, plus valid `0x0001` KeyPackages inside `derive_suite_slot(rejected_base, 0x0020)`
@@ -3188,38 +3032,18 @@ mod pq_sign_ins {
             .unwrap()
             .push(NostrTransportEvent::from_nostr_event(&forged_tag_event).unwrap());
 
-        publish_custom_key_package(
-            &account,
-            DEFAULT_CIPHERSUITE,
-            &[DEFAULT_CIPHERSUITE],
+        for slot in [
             &hostile_rejected_slot,
-            now + 1,
-        );
-        publish_custom_key_package(
-            &account,
-            DEFAULT_CIPHERSUITE,
-            &[DEFAULT_CIPHERSUITE],
             &listed_base_a_hex,
-            now + 1,
-        );
-        publish_custom_key_package(
-            &account,
-            DEFAULT_CIPHERSUITE,
-            &[DEFAULT_CIPHERSUITE],
             &hostile_listed_slot,
-            now + 1,
-        );
+        ] {
+            publish_classical(slot, now + 1);
+        }
 
         // Publish a valid `0x0001` primary (`listed_base_b`) that does NOT advertise `0x0020`,
         // alongside a valid `0x0020` KeyPackage at its derived slot. Must remain `Unrecognized`
         // (not absorbed into `PairedSecondary`) across two consecutive checks.
-        publish_custom_key_package(
-            &account,
-            DEFAULT_CIPHERSUITE,
-            &[DEFAULT_CIPHERSUITE],
-            &listed_base_b_hex,
-            now + 1,
-        );
+        publish_classical(&listed_base_b_hex, now + 1);
         publish_custom_key_package(
             &account,
             PQ_SUITE,
@@ -3228,6 +3052,21 @@ mod pq_sign_ins {
             now + 1,
         );
 
+        let assert_listed = |client: &mut AppClient, stage: &str| {
+            let slots = listed_slots(client);
+            for expected in [
+                &hostile_rejected_slot,
+                &listed_base_a_hex,
+                &hostile_listed_slot,
+                &listed_base_b_hex,
+                &unadvertised_sec_slot,
+            ] {
+                assert!(
+                    slots.contains(expected),
+                    "{stage}: expected {expected} in {slots:?}"
+                );
+            }
+        };
         for pass in [1, 2] {
             let report = phone.check_sign_ins().await.unwrap();
             assert_eq!(
@@ -3245,24 +3084,7 @@ mod pq_sign_ins {
                 Some(&SlotOutcome::Unrecognized),
                 "pass {pass}: 0x0020 KP whose present primary omits 0x0020 must stay Unrecognized"
             );
-            let listed_slots: BTreeSet<String> = phone
-                .unrecognized_sign_ins()
-                .unwrap()
-                .into_iter()
-                .map(|row| row.slot_id_hex)
-                .collect();
-            for expected in [
-                &hostile_rejected_slot,
-                &listed_base_a_hex,
-                &hostile_listed_slot,
-                &listed_base_b_hex,
-                &unadvertised_sec_slot,
-            ] {
-                assert!(
-                    listed_slots.contains(expected),
-                    "pass {pass}: expected {expected} in {listed_slots:?}"
-                );
-            }
+            assert_listed(&mut phone, &format!("pass {pass}"));
         }
 
         // Reopen with PQ enabled too: stored `0x0001` rows in derived slots must stay listed.
@@ -3274,24 +3096,7 @@ mod pq_sign_ins {
         );
         remember_test_member_inbox(&pq_app, &alice_id, "wss://relay.example");
         let mut phone_reopened = pq_app.client("alice").await.unwrap();
-        let persisted_slots: BTreeSet<String> = phone_reopened
-            .unrecognized_sign_ins()
-            .unwrap()
-            .into_iter()
-            .map(|row| row.slot_id_hex)
-            .collect();
-        for expected in [
-            &hostile_rejected_slot,
-            &listed_base_a_hex,
-            &hostile_listed_slot,
-            &listed_base_b_hex,
-            &unadvertised_sec_slot,
-        ] {
-            assert!(
-                persisted_slots.contains(expected),
-                "reopened: expected {expected} in {persisted_slots:?}"
-            );
-        }
+        assert_listed(&mut phone_reopened, "reopened");
 
         // Overwrite `hostile_listed_slot` with a real `0x0020` secondary for `listed_base_a`
         // (now advertising `0x0020`) AND update `listed_base_b` to advertise `0x0020` so
@@ -3344,12 +3149,7 @@ mod pq_sign_ins {
                 .is_none(),
             "previously unpaired 0x0020 secondary row must be dismissed once paired"
         );
-        let final_listed: BTreeSet<String> = phone_reopened
-            .unrecognized_sign_ins()
-            .unwrap()
-            .into_iter()
-            .map(|row| row.slot_id_hex)
-            .collect();
+        let final_listed = listed_slots(&mut phone_reopened);
         assert!(final_listed.contains(&hostile_listed_slot));
         assert!(!final_listed.contains(&unadvertised_sec_slot));
     }

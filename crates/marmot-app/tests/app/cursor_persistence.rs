@@ -30,6 +30,7 @@
 //! `subscription_rebuild` rows double-check the derived `since` floor. This
 //! is the same evidence chain a field export would show, which is the point.
 
+use crate::{invite_bob, publish_bob_key_package, test_unix_now_seconds, wait_for_event};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -62,13 +63,6 @@ fn open_store(
     )
 }
 
-fn test_unix_now_seconds() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
 /// Wait until the local wall clock has strictly passed `reference`, so the
 /// next message alice publishes gets a `created_at` strictly greater than any
 /// cursor value persisted at or before `reference`. Keeps the frozen-cursor
@@ -78,25 +72,6 @@ async fn wait_for_wall_clock_past(reference: u64) {
     while test_unix_now_seconds() <= reference {
         sleep(Duration::from_millis(50)).await;
     }
-}
-
-async fn wait_for_event<F>(
-    events: &mut tokio::sync::broadcast::Receiver<MarmotAppEvent>,
-    stage: &'static str,
-    mut matches_event: F,
-) where
-    F: FnMut(&MarmotAppEvent) -> bool,
-{
-    tokio::time::timeout(CATCH_UP_DEADLINE, async {
-        loop {
-            let event = events.recv().await.unwrap();
-            if matches_event(&event) {
-                return;
-            }
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("runtime event did not arrive during {stage}"));
 }
 
 /// Poll for a cold boot's first catch-up to complete: `start` returns once the
@@ -125,13 +100,23 @@ async fn wait_for_first_catch_up(runtime: &MarmotAppRuntime) {
 /// Incremental reader over an account's forensic audit JSONL files: each call
 /// returns only the rows appended since the previous call, so each boot's
 /// rows can be asserted in isolation.
-#[derive(Default)]
-struct AuditRowTracker {
+pub(super) struct AuditRowTracker {
+    expected: &'static str,
     consumed_lines: HashMap<String, usize>,
 }
 
 impl AuditRowTracker {
-    fn new_rows(&mut self, app: &MarmotApp, account_ref: &str) -> Vec<serde_json::Value> {
+    pub(super) fn new(expected: &'static str) -> Self {
+        Self {
+            expected,
+            consumed_lines: HashMap::new(),
+        }
+    }
+    pub(super) fn new_rows(
+        &mut self,
+        app: &MarmotApp,
+        account_ref: &str,
+    ) -> Vec<serde_json::Value> {
         let mut files = app.audit_log_files().unwrap();
         files.sort_by(|a, b| a.path.cmp(&b.path));
         let mut rows = Vec::new();
@@ -140,8 +125,7 @@ impl AuditRowTracker {
             let lines = text.lines().collect::<Vec<_>>();
             let seen = self.consumed_lines.entry(file.path.clone()).or_insert(0);
             for line in &lines[*seen..] {
-                marmot_forensics::v5::Record::from_json(line.as_bytes())
-                    .expect("real v5 cursor row");
+                marmot_forensics::v5::Record::from_json(line.as_bytes()).expect(self.expected);
                 let mut row = serde_json::from_str::<serde_json::Value>(line).unwrap();
                 row["kind"] = row["event"].clone();
                 rows.push(row);
@@ -152,7 +136,7 @@ impl AuditRowTracker {
     }
 }
 
-fn rows_of_kind<'rows>(
+pub(super) fn rows_of_kind<'rows>(
     rows: &'rows [serde_json::Value],
     kind: &str,
 ) -> Vec<&'rows serde_json::Value> {
@@ -208,29 +192,22 @@ async fn frozen_wake_collection_body() {
     app_bob_boot1
         .set_audit_log_settings(AuditLogSettings { enabled: true })
         .unwrap();
-    {
-        let mut bob_setup = app_bob_boot1.client("bob").await.unwrap();
-        bob_setup.publish_key_package().await.unwrap();
-    }
+    publish_bob_key_package(&app_bob_boot1).await;
     let runtime_bob_boot1 = MarmotAppRuntime::new(app_bob_boot1.clone());
     let mut events_boot1 = runtime_bob_boot1.subscribe();
     runtime_bob_boot1.start().await.unwrap();
 
     let mut alice_client = app_alice.client("alice").await.unwrap();
-    let group_id = alice_client
-        .create_group("cursor persistence", &[bob_id.as_str()])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    wait_for_event(&mut events_boot1, "boot 1 group join", |event| {
+    let group_id = invite_bob(&mut alice_client, "cursor persistence", &bob_id).await;
+    wait_for_event(&mut events_boot1, CATCH_UP_DEADLINE, |event| {
         matches!(
             event,
             MarmotAppEvent::GroupJoined { account_id_hex, group_id: joined, .. }
                 if account_id_hex == &bob_id && joined == &group_id
         )
     })
-    .await;
+    .await
+    .unwrap_or_else(|_| panic!("runtime event did not arrive during boot 1 group join"));
     // GroupJoined deliberately publishes as soon as the durable projection is
     // visible; it no longer implies that the background ordinary-subscription
     // rebuild has finished. This test cares about cursor persistence, so await
@@ -241,7 +218,7 @@ async fn frozen_wake_collection_body() {
         .send(&group_id, b"ordinary traffic advances the cursor")
         .await
         .unwrap();
-    wait_for_event(&mut events_boot1, "boot 1 ordinary message", |event| {
+    wait_for_event(&mut events_boot1, CATCH_UP_DEADLINE, |event| {
         matches!(
             event,
             MarmotAppEvent::MessageReceived(message)
@@ -250,13 +227,14 @@ async fn frozen_wake_collection_body() {
                     && message.message.plaintext == "ordinary traffic advances the cursor"
         )
     })
-    .await;
+    .await
+    .unwrap_or_else(|_| panic!("runtime event did not arrive during boot 1 ordinary message"));
     // Upper bound on whatever cursor boot 1 persisted: captured after the
     // message is confirmed received, before shutdown.
     let cursor_upper_bound = test_unix_now_seconds();
     runtime_bob_boot1.shutdown().await;
 
-    let mut audit_rows = AuditRowTracker::default();
+    let mut audit_rows = AuditRowTracker::new("real v5 cursor row");
     // Consume boot 1's rows so each later boot is asserted in isolation.
     let _boot1_rows = audit_rows.new_rows(&app_bob_boot1, "bob");
 
@@ -277,7 +255,7 @@ async fn frozen_wake_collection_body() {
     let mut events_boot2 = runtime_bob_boot2.subscribe();
     runtime_bob_boot2.start().await.unwrap();
     wait_for_first_catch_up(&runtime_bob_boot2).await;
-    wait_for_event(&mut events_boot2, "boot 2 frozen message", |event| {
+    wait_for_event(&mut events_boot2, CATCH_UP_DEADLINE, |event| {
         matches!(
             event,
             MarmotAppEvent::MessageReceived(message)
@@ -287,7 +265,8 @@ async fn frozen_wake_collection_body() {
                         == "frozen wake ingests without moving the floor"
         )
     })
-    .await;
+    .await
+    .unwrap_or_else(|_| panic!("runtime event did not arrive during boot 2 frozen message"));
     // Force one more completed, awaited sync so the drain rows are flushed.
     runtime_bob_boot2.catch_up_accounts().await.unwrap();
     // The frozen pass projected the message durably: visible in the stored
@@ -374,7 +353,7 @@ async fn frozen_wake_collection_body() {
         .send(&group_id, b"advance resumes the ratchet")
         .await
         .unwrap();
-    wait_for_event(&mut events_boot3, "boot 3 advancing message", |event| {
+    wait_for_event(&mut events_boot3, CATCH_UP_DEADLINE, |event| {
         matches!(
             event,
             MarmotAppEvent::MessageReceived(message)
@@ -383,7 +362,8 @@ async fn frozen_wake_collection_body() {
                     && message.message.plaintext == "advance resumes the ratchet"
         )
     })
-    .await;
+    .await
+    .unwrap_or_else(|_| panic!("runtime event did not arrive during boot 3 advancing message"));
     runtime_bob_boot3.catch_up_accounts().await.unwrap();
 
     // Bounded redelivery absorbed by seen-id dedup: the rebuilt floor covers

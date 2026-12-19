@@ -17,6 +17,61 @@ use crate::client::read_state::{
 };
 use tokio::sync::watch;
 
+fn watch_reads(client: &mut AppClient) -> watch::Receiver<Arc<ReadState>> {
+    client.start_read_state(read_state_channel().0, UploadsInFlight::default());
+    client.subscribe_read_state().unwrap()
+}
+
+fn assert_owed(state: &watch::Receiver<Arc<ReadState>>, group: &GroupId) {
+    assert!(
+        state
+            .borrow()
+            .group_commit_delivery(group)
+            .unwrap()
+            .is_some()
+    );
+}
+
+fn two_relays(dir: &tempfile::TempDir) -> (MarmotApp, Arc<ScriptedPushRelayClient>) {
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = MarmotApp::with_relays(
+        dir.path(),
+        vec![
+            "wss://relay-a.example".to_owned(),
+            "wss://relay-b.example".to_owned(),
+        ],
+    )
+    .with_test_relay_client(relay.clone());
+    (app, relay)
+}
+
+type PublishedGroup = (
+    MarmotApp,
+    AppClient,
+    GroupId,
+    watch::Receiver<Arc<ReadState>>,
+);
+
+fn group_with_fanout(dir: &tempfile::TempDir, name: &str) -> impl Future<Output = PublishedGroup> {
+    crate::client::boxed(|| async move {
+        let (app, relay) = two_relays(dir);
+        let mut client = app.client("alice").await.unwrap();
+        let group = reinit_continuity::create_chat(&mut client, name)
+            .await
+            .unwrap();
+        relay.make_endpoints_unavailable(&["wss://relay-b.example"]);
+        client
+            .update_group_profile(&group, Some("owed"), None)
+            .await
+            .unwrap();
+        let state = watch_reads(&mut client);
+        (app, client, group, state)
+    })
+}
+
 fn entry(state: &watch::Receiver<Arc<ReadState>>, group: &GroupId) -> (u64, Arc<GroupAnswers>) {
     let state = state.borrow();
     (state.version, state.groups[group].clone())
@@ -86,38 +141,20 @@ async fn an_unmarked_publish_reads_nothing_and_a_marked_group_rebuilds_alone() {
         }
     }
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relays(
-        dir.path(),
-        vec![
-            "wss://relay-a.example".to_owned(),
-            "wss://relay-b.example".to_owned(),
-        ],
-    )
-    .with_test_relay_client(relay.clone());
+    let (app, relay) = two_relays(&dir);
     let mut client = app.client("alice").await.unwrap();
-    let marked = client
-        .create_group("marked", &[])
+    let marked = reinit_continuity::create_chat(&mut client, "marked")
         .await
-        .unwrap()
-        .operation
         .unwrap();
-    let other = client
-        .create_group("other", &[])
+    let other = reinit_continuity::create_chat(&mut client, "other")
         .await
-        .unwrap()
-        .operation
         .unwrap();
     relay.make_endpoints_unavailable(&["wss://relay-b.example"]);
     client
         .update_group_profile(&marked, Some("owed"), None)
         .await
         .unwrap();
-    client.start_read_state(read_state_channel().0, UploadsInFlight::default());
-    let state = client.subscribe_read_state().unwrap();
+    let state = watch_reads(&mut client);
     // The worker's loop closes the unit and publishes what its last unit
     // wrote; from then on only a mark, a mirror change, a moved memory input
     // or a passed bound makes a publish read.
@@ -189,40 +226,8 @@ async fn an_unmarked_publish_reads_nothing_and_a_marked_group_rebuilds_alone() {
 
 /// A client whose unit is closed, as the worker's loop leaves it, with a
 /// group whose fanout a relay still owes and the receiver of its versions.
-async fn closed_unit_client(
-    dir: &tempfile::TempDir,
-) -> (
-    MarmotApp,
-    crate::AppClient,
-    GroupId,
-    watch::Receiver<Arc<ReadState>>,
-) {
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relays(
-        dir.path(),
-        vec![
-            "wss://relay-a.example".to_owned(),
-            "wss://relay-b.example".to_owned(),
-        ],
-    )
-    .with_test_relay_client(relay.clone());
-    let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("closed unit", &[])
-        .await
-        .unwrap()
-        .operation
-        .unwrap();
-    relay.make_endpoints_unavailable(&["wss://relay-b.example"]);
-    client
-        .update_group_profile(&group, Some("owed"), None)
-        .await
-        .unwrap();
-    client.start_read_state(read_state_channel().0, UploadsInFlight::default());
-    let state = client.subscribe_read_state().unwrap();
+async fn closed_unit_client(dir: &tempfile::TempDir) -> PublishedGroup {
+    let (app, client, group, state) = group_with_fanout(dir, "closed unit").await;
     client.close_read_state_unit();
     client.publish_read_state_without_oracle();
     (app, client, group, state)
@@ -270,13 +275,7 @@ async fn a_failed_read_heals_with_the_unit_closed() {
         .execute_batch_for_test("DROP TABLE temp.cgka_outbound_fanout")
         .unwrap();
     client.publish_read_state_without_oracle();
-    assert!(
-        state
-            .borrow()
-            .group_commit_delivery(&group)
-            .unwrap()
-            .is_some()
-    );
+    assert_owed(&state, &group);
     let skipped = client.read_state_skipped_publishes();
     client.publish_read_state_without_oracle();
     assert_eq!(
@@ -346,40 +345,9 @@ async fn a_key_package_write_rebuilds_the_account_answers_of_a_scoped_build() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fanout_write_alone_rebuilds_the_group_entry() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relays(
-        dir.path(),
-        vec![
-            "wss://relay-a.example".to_owned(),
-            "wss://relay-b.example".to_owned(),
-        ],
-    )
-    .with_test_relay_client(relay.clone());
-    let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("owed", &[])
-        .await
-        .unwrap()
-        .operation
-        .unwrap();
-    relay.make_endpoints_unavailable(&["wss://relay-b.example"]);
-    client
-        .update_group_profile(&group, Some("owed"), None)
-        .await
-        .unwrap();
-    client.start_read_state(read_state_channel().0, UploadsInFlight::default());
-    let state = client.subscribe_read_state().unwrap();
+    let (_app, client, group, state) = group_with_fanout(&dir, "owed").await;
     let (_, owed) = entry(&state, &group);
-    assert!(
-        state
-            .borrow()
-            .group_commit_delivery(&group)
-            .unwrap()
-            .is_some()
-    );
+    assert_owed(&state, &group);
 
     let session = client.runtime.session();
     for fanout in session.outbound_fanouts_for_group(&group).unwrap() {
@@ -398,32 +366,7 @@ async fn a_fanout_write_alone_rebuilds_the_group_entry() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rebuild_that_finds_the_published_answers_keeps_the_version() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relays(
-        dir.path(),
-        vec![
-            "wss://relay-a.example".to_owned(),
-            "wss://relay-b.example".to_owned(),
-        ],
-    )
-    .with_test_relay_client(relay.clone());
-    let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("rewritten", &[])
-        .await
-        .unwrap()
-        .operation
-        .unwrap();
-    relay.make_endpoints_unavailable(&["wss://relay-b.example"]);
-    client
-        .update_group_profile(&group, Some("owed"), None)
-        .await
-        .unwrap();
-    client.start_read_state(read_state_channel().0, UploadsInFlight::default());
-    let state = client.subscribe_read_state().unwrap();
+    let (app, client, group, state) = group_with_fanout(&dir, "rewritten").await;
     let (version, owed) = entry(&state, &group);
     let generation = |client: &AppClient| {
         client
@@ -456,31 +399,14 @@ async fn a_rebuild_that_finds_the_published_answers_keeps_the_version() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_bulk_delete_rebuilds_every_group_entry_it_touches() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relays(
-        dir.path(),
-        vec![
-            "wss://relay-a.example".to_owned(),
-            "wss://relay-b.example".to_owned(),
-        ],
-    )
-    .with_test_relay_client(relay.clone());
+    let (app, relay) = two_relays(&dir);
     let mut client = app.client("alice").await.unwrap();
     let groups = [
-        client
-            .create_group("first", &[])
+        reinit_continuity::create_chat(&mut client, "first")
             .await
-            .unwrap()
-            .operation
             .unwrap(),
-        client
-            .create_group("second", &[])
+        reinit_continuity::create_chat(&mut client, "second")
             .await
-            .unwrap()
-            .operation
             .unwrap(),
     ];
     relay.make_endpoints_unavailable(&["wss://relay-b.example"]);
@@ -490,17 +416,10 @@ async fn a_bulk_delete_rebuilds_every_group_entry_it_touches() {
             .await
             .unwrap();
     }
-    client.start_read_state(read_state_channel().0, UploadsInFlight::default());
-    let state = client.subscribe_read_state().unwrap();
+    let state = watch_reads(&mut client);
     let owed: Vec<_> = groups.iter().map(|group| entry(&state, group).1).collect();
     for group in &groups {
-        assert!(
-            state
-                .borrow()
-                .group_commit_delivery(group)
-                .unwrap()
-                .is_some()
-        );
+        assert_owed(&state, group);
     }
 
     app.account_storage("alice")
@@ -675,11 +594,7 @@ async fn an_upload_in_flight_reads_uploading_from_the_published_state() {
 async fn a_status_read_the_version_cannot_answer_asks_the_worker() {
     use crate::AppPreparedGroupImageUploadState::Staged;
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let (_, app) = reinit_continuity::alice_app(&dir);
     let (healthy, broken) = {
         let client = app.client("alice").await.unwrap();
         let healthy = client
@@ -810,21 +725,13 @@ async fn the_owned_key_package_list_is_reused_until_a_key_package_input_is_writt
     use cgka_traits::storage::{IssuedPrivateKeyPackage, PrivateKeyPackageStorage as _};
 
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let (_, app) = reinit_continuity::alice_app(&dir);
     let mut client = app.client("alice").await.unwrap();
     client.publish_key_package().await.unwrap();
-    let group = client
-        .create_group("sent", &[])
+    let group = reinit_continuity::create_chat(&mut client, "sent")
         .await
-        .unwrap()
-        .operation
         .unwrap();
-    client.start_read_state(read_state_channel().0, UploadsInFlight::default());
-    let state = client.subscribe_read_state().unwrap();
+    let state = watch_reads(&mut client);
     let owned = state
         .borrow()
         .account
@@ -928,11 +835,7 @@ async fn the_owned_key_package_list_is_reused_until_a_key_package_input_is_writt
 #[tokio::test]
 async fn an_uncounted_key_package_write_ends_the_lists_reuse() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let (_, app) = reinit_continuity::alice_app(&dir);
     let mut client = app.client("alice").await.unwrap();
     client.publish_key_package().await.unwrap();
     client.start_read_state(read_state_channel().0, UploadsInFlight::default());
@@ -967,15 +870,10 @@ async fn an_uncounted_key_package_write_ends_the_lists_reuse() {
 #[tokio::test]
 async fn a_bundle_not_valid_yet_bounds_the_list_it_stays_out_of() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let (_, app) = reinit_continuity::alice_app(&dir);
     let mut client = app.client("alice").await.unwrap();
     client.publish_key_package().await.unwrap();
-    client.start_read_state(read_state_channel().0, UploadsInFlight::default());
-    let state = client.subscribe_read_state().unwrap();
+    let state = watch_reads(&mut client);
     let (version, published) = {
         let state = state.borrow();
         (
@@ -1003,11 +901,7 @@ async fn a_bundle_not_valid_yet_bounds_the_list_it_stays_out_of() {
 async fn the_worker_publishes_a_time_bound_answer_when_its_bound_passes() {
     use std::sync::atomic::AtomicBool;
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let (_, app) = reinit_continuity::alice_app(&dir);
     let runtime = crate::MarmotAppRuntime::new(app.clone());
     runtime.reconcile_accounts().await.unwrap();
     runtime.publish_key_package("alice").await.unwrap();
@@ -1062,11 +956,7 @@ async fn the_worker_publishes_a_time_bound_answer_when_its_bound_passes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_oracle_rereads_a_reused_key_package_list_once_an_input_or_the_clock_moves() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let (_, app) = reinit_continuity::alice_app(&dir);
     let mut client = app.client("alice").await.unwrap();
     client.publish_key_package().await.unwrap();
     let published = client.durably_owned_key_packages().unwrap();
@@ -1258,24 +1148,16 @@ fn store_own_bundle_valid_from(app: &MarmotApp, template: &KeyPackage, not_befor
 #[tokio::test]
 async fn a_group_hidden_by_a_failed_device_group_check_is_read_again() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let (_, app) = reinit_continuity::alice_app(&dir);
     let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("visible", &[])
+    let group = reinit_continuity::create_chat(&mut client, "visible")
         .await
-        .unwrap()
-        .operation
         .unwrap();
     let storage = app.account_storage("alice").unwrap().app_storage();
     storage
         .execute_batch_for_test("CREATE TEMP TABLE device_groups (shadow INTEGER)")
         .unwrap();
-    client.start_read_state(read_state_channel().0, UploadsInFlight::default());
-    let state = client.subscribe_read_state().unwrap();
+    let state = watch_reads(&mut client);
     assert_eq!(state.borrow().host_may_see(&group), Some(false));
     // A hidden group's roster is not trusted either (mdk#3273 PR 6).
     assert!(state.borrow().trusted_rosters().is_empty());
@@ -1313,17 +1195,10 @@ async fn a_clock_moved_back_rebuilds_the_time_dependent_entry() {
         }
     }
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let (_, app) = reinit_continuity::alice_app(&dir);
     let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("bounded", &[])
+    let group = reinit_continuity::create_chat(&mut client, "bounded")
         .await
-        .unwrap()
-        .operation
         .unwrap();
     let clock = Arc::new(AtomicU64::new(1_200));
     let step_after_read = Arc::new(AtomicU64::new(0));
@@ -1381,8 +1256,7 @@ async fn a_clock_moved_back_rebuilds_the_time_dependent_entry() {
             bounded_until: Some(Timestamp(1_100)),
         })
         .unwrap();
-    client.start_read_state(read_state_channel().0, UploadsInFlight::default());
-    let state = client.subscribe_read_state().unwrap();
+    let state = watch_reads(&mut client);
     let (_, expired) = entry(&state, &group);
     assert_eq!(state.borrow().group_commit_delivery(&group).unwrap(), None);
 
@@ -1390,13 +1264,7 @@ async fn a_clock_moved_back_rebuilds_the_time_dependent_entry() {
     client.publish_read_state();
     let (_, in_force) = entry(&state, &group);
     assert!(!Arc::ptr_eq(&expired, &in_force));
-    assert!(
-        state
-            .borrow()
-            .group_commit_delivery(&group)
-            .unwrap()
-            .is_some()
-    );
+    assert_owed(&state, &group);
     // The version carries the bound the owed answer holds until.
     assert_eq!(state.borrow().valid_until, Some(Timestamp(1_100)));
 
@@ -1540,8 +1408,7 @@ async fn a_cleared_invite_counts_toward_co_members_from_the_save_that_writes_it(
 
     let mut client = alice.client;
     clear_and_fail_to_save(&mut client);
-    client.start_read_state(read_state_channel().0, UploadsInFlight::default());
-    let state = client.subscribe_read_state().unwrap();
+    let state = watch_reads(&mut client);
     assert_eq!(
         co_members(&state, &alice_id),
         Vec::<String>::new(),
@@ -1550,8 +1417,7 @@ async fn a_cleared_invite_counts_toward_co_members_from_the_save_that_writes_it(
 
     drop(client);
     let mut client = app.client("alice").await.unwrap();
-    client.start_read_state(read_state_channel().0, UploadsInFlight::default());
-    let state = client.subscribe_read_state().unwrap();
+    let state = watch_reads(&mut client);
     assert_eq!(
         co_members(&state, &alice_id),
         Vec::<String>::new(),
@@ -1611,14 +1477,10 @@ async fn a_roster_write_alone_moves_the_recorded_revision() {
     let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
         .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
     let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("rewritten", &[])
+    let group = reinit_continuity::create_chat(&mut client, "rewritten")
         .await
-        .unwrap()
-        .operation
         .unwrap();
-    client.start_read_state(read_state_channel().0, UploadsInFlight::default());
-    let state = client.subscribe_read_state().unwrap();
+    let state = watch_reads(&mut client);
     let (version, before) = entry(&state, &group);
     let storage = app.account_storage("alice").unwrap();
     let stranger = MemberId::new(vec![0xee; 32]);
@@ -1672,14 +1534,10 @@ async fn a_roster_written_after_the_published_version_never_matches_until_it_is_
         .await
         .unwrap();
     let mut alice = app.client("alice").await.unwrap();
-    let group = alice
-        .create_group("rostered", &[])
+    let group = reinit_continuity::create_chat(&mut alice, "rostered")
         .await
-        .unwrap()
-        .operation
         .unwrap();
-    alice.start_read_state(read_state_channel().0, UploadsInFlight::default());
-    let state = alice.subscribe_read_state().unwrap();
+    let state = watch_reads(&mut alice);
     // The app's cached connection; the engine writes rosters on its own.
     let storage = app.account_storage("alice").unwrap();
     let second = storage.app_storage();
@@ -1759,8 +1617,7 @@ async fn hydration_quarantine_and_retry_move_trust_but_not_the_roster() {
         .local_client_with_relay_plane_and_hydration("alice", &plane, None, true, None)
         .await
         .unwrap();
-    alice.start_read_state(read_state_channel().0, UploadsInFlight::default());
-    let state = alice.subscribe_read_state().unwrap();
+    let state = watch_reads(&mut alice);
     {
         let version = state.borrow();
         let seeded = &version.groups[&group];
@@ -1786,8 +1643,7 @@ async fn hydration_quarantine_and_retry_move_trust_but_not_the_roster() {
     storage.put_group(&damaged).unwrap();
     let mut alice = app.client("alice").await.unwrap();
     assert_eq!(alice.quarantined_groups().len(), 1);
-    alice.start_read_state(read_state_channel().0, UploadsInFlight::default());
-    let state = alice.subscribe_read_state().unwrap();
+    let state = watch_reads(&mut alice);
     assert!(
         state
             .borrow()
@@ -1845,8 +1701,7 @@ async fn a_group_stored_before_rosters_is_trusted_after_its_backfill_and_one_pub
         .local_client_with_relay_plane_and_hydration("alice", &plane, None, true, None)
         .await
         .unwrap();
-    alice.start_read_state(read_state_channel().0, UploadsInFlight::default());
-    let state = alice.subscribe_read_state().unwrap();
+    let state = watch_reads(&mut alice);
     assert_eq!(
         *state.borrow().groups[&group]
             .roster_revision
@@ -1946,8 +1801,7 @@ async fn a_failed_rewind_restore_withdraws_trust_in_an_unchanged_roster() {
         .unwrap();
     deliver_new(&mut carol, &relay, &mut carol_cursor).await;
     settle(&mut carol, &group).await;
-    carol.start_read_state(read_state_channel().0, UploadsInFlight::default());
-    let state = carol.subscribe_read_state().unwrap();
+    let state = watch_reads(&mut carol);
     let storage = app.account_storage("carol").unwrap();
     let second = storage.app_storage();
     let roster = storage.committed_roster(&group).unwrap().unwrap();
@@ -2050,8 +1904,7 @@ async fn a_failed_rewind_restore_withdraws_trust_in_an_unchanged_roster() {
             }),
         "ambiguous legacy guard snapshots must quarantine the group for RewindRestoreFailed"
     );
-    carol.start_read_state(read_state_channel().0, UploadsInFlight::default());
-    let state = carol.subscribe_read_state().unwrap();
+    let state = watch_reads(&mut carol);
     carol.publish_read_state();
     assert!(
         state
@@ -2076,17 +1929,10 @@ async fn an_offer_hidden_by_a_failed_load_is_read_again() {
     use cgka_traits::welcome::{PendingWelcome, RejoinWelcome};
 
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let (_, app) = reinit_continuity::alice_app(&dir);
     let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("offered", &[])
+    let group = reinit_continuity::create_chat(&mut client, "offered")
         .await
-        .unwrap()
-        .operation
         .unwrap();
     let storage = app.account_storage("alice").unwrap();
     storage
@@ -2103,8 +1949,7 @@ async fn an_offer_hidden_by_a_failed_load_is_read_again() {
             reinit_deferred: None,
         })
         .unwrap();
-    client.start_read_state(read_state_channel().0, UploadsInFlight::default());
-    let state = client.subscribe_read_state().unwrap();
+    let state = watch_reads(&mut client);
     let offers = |state: &watch::Receiver<Arc<ReadState>>| {
         state.borrow().groups[&group]
             .recovery_status
@@ -2184,11 +2029,7 @@ async fn a_live_reinvite_bounds_its_entry_and_an_expired_one_fails_as_an_exact_c
     use tls_codec::{Deserialize as _, Serialize as _};
 
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let (_, app) = reinit_continuity::alice_app(&dir);
     let mut client = app.client("alice").await.unwrap();
     client.publish_key_package().await.unwrap();
     let mut groups = Vec::new();
@@ -2272,8 +2113,7 @@ async fn a_live_reinvite_bounds_its_entry_and_an_expired_one_fails_as_an_exact_c
     reinvite(&live, 0xc1, Lifetime::init(now - 3_600, not_after));
     reinvite(&expired, 0xc2, Lifetime::init(now - 7_200, now - 3_600));
 
-    client.start_read_state(read_state_channel().0, UploadsInFlight::default());
-    let state = client.subscribe_read_state().unwrap();
+    let state = watch_reads(&mut client);
     assert!(state.borrow().groups[&live].recovery_status.is_ok());
     assert_eq!(state.borrow().valid_until, Some(Timestamp(not_after)));
     assert!(
