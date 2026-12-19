@@ -86,7 +86,7 @@ fn failed_private_issuance_preserves_keys_and_stock_through_reopen_and_retry() {
         storage,
         b"alice",
         &[ACCOUNT_DEVICES_COMPONENT_ID],
-        Box::new(MockPeeler),
+        Box::new(PEELER),
         None,
     );
     let public = phone.engine.fresh_key_package().unwrap();
@@ -176,7 +176,7 @@ fn failed_private_issuance_preserves_keys_and_stock_through_reopen_and_retry() {
         storage,
         b"alice",
         &[ACCOUNT_DEVICES_COMPONENT_ID],
-        Box::new(MockPeeler),
+        Box::new(PEELER),
         None,
     );
     assert_eq!(
@@ -240,7 +240,7 @@ fn failed_private_issuance_preserves_keys_and_stock_through_reopen_and_retry() {
         storage,
         b"alice",
         &[ACCOUNT_DEVICES_COMPONENT_ID],
-        Box::new(MockPeeler),
+        Box::new(PEELER),
         None,
     );
     assert_eq!(
@@ -516,7 +516,7 @@ fn outdated_private_key_packages_stop_counting() {
         .protocol_profile(ProtocolProfile::Current)
         .feature_registry(registry())
         .supported_app_components(supported)
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
         .build()
         .unwrap();
     assert_eq!(engine.uncount_outdated_private_key_packages().unwrap(), 3);
@@ -577,7 +577,7 @@ fn join_sibling(
 ) -> SiblingWelcomeJoin {
     device
         .engine
-        .join_sibling_welcome(&hash_id(carrier), welcome, None)
+        .join_sibling_welcome(&sha256_id(carrier), welcome, None)
         .unwrap()
 }
 
@@ -880,10 +880,7 @@ fn a_sibling_welcome_into_a_chat_still_held_waits_for_its_removal() {
     );
 }
 
-/// A copy branch selection found unrecoverable lets go of a held sibling
-/// Welcome too: it joins as the repair, as any valid Welcome does.
-#[test]
-fn a_held_sibling_welcome_joins_a_chat_whose_copy_is_unrecoverable() {
+fn readded_sibling() -> (Device, Device, GroupId, SiblingWelcome) {
     let mut phone = device(b"alice", true);
     let mut laptop = device(b"alice", true);
     laptop
@@ -900,6 +897,14 @@ fn a_held_sibling_welcome_joins_a_chat_whose_copy_is_unrecoverable() {
     );
     let (_, welcome) = remove_and_add_back(&mut phone, &laptop, &gid, private(1));
     let sibling = sibling_welcome(&welcome, SLOT, &issued[1].key_package_ref);
+    (phone, laptop, gid, sibling)
+}
+
+/// A copy branch selection found unrecoverable lets go of a held sibling
+/// Welcome too: it joins as the repair, as any valid Welcome does.
+#[test]
+fn a_held_sibling_welcome_joins_a_chat_whose_copy_is_unrecoverable() {
+    let (phone, mut laptop, gid, sibling) = readded_sibling();
     assert_eq!(
         join_sibling(&mut laptop, b"held", &sibling),
         SiblingWelcomeJoin::Held {
@@ -928,22 +933,7 @@ fn a_held_sibling_welcome_joins_a_chat_whose_copy_is_unrecoverable() {
 /// carrier dated after the forget joins.
 #[test]
 fn a_sibling_welcome_carried_before_a_forget_joins_from_a_later_carrier() {
-    let mut phone = device(b"alice", true);
-    let mut laptop = device(b"alice", true);
-    laptop
-        .engine
-        .issue_private_key_packages(&SLOT, 2, None, NOW)
-        .unwrap();
-    let issued = laptop.engine.issued_private_key_packages().unwrap();
-    let private = |index: usize| current(issued[index].key_package.clone());
-    let (gid, welcomes) = create(&mut phone, vec![private(0)], vec![]).unwrap();
-    join_sibling(
-        &mut laptop,
-        b"first",
-        &sibling_welcome(&welcomes[0], SLOT, &issued[0].key_package_ref),
-    );
-    let (_, welcome) = remove_and_add_back(&mut phone, &laptop, &gid, private(1));
-    let sibling = sibling_welcome(&welcome, SLOT, &issued[1].key_package_ref);
+    let (phone, mut laptop, gid, sibling) = readded_sibling();
     assert!(laptop.engine.forget_group_local(&gid).unwrap());
     let cutoff = laptop
         .storage
@@ -954,7 +944,7 @@ fn a_sibling_welcome_carried_before_a_forget_joins_from_a_later_carrier() {
     assert_eq!(
         laptop
             .engine
-            .join_sibling_welcome(&hash_id(b"before"), &sibling, Some(cutoff))
+            .join_sibling_welcome(&sha256_id(b"before"), &sibling, Some(cutoff))
             .unwrap(),
         Settled(refused(InputRejectionCategory::InvalidEncoding))
     );
@@ -969,7 +959,11 @@ fn a_sibling_welcome_carried_before_a_forget_joins_from_a_later_carrier() {
     assert_eq!(
         laptop
             .engine
-            .join_sibling_welcome(&hash_id(b"after"), &sibling, Some(Timestamp(cutoff.0 + 1)))
+            .join_sibling_welcome(
+                &sha256_id(b"after"),
+                &sibling,
+                Some(Timestamp(cutoff.0 + 1))
+            )
             .unwrap(),
         Settled(IngestOutcome::Processed)
     );
@@ -1448,7 +1442,7 @@ fn a_siblings_device_group_leaf_tells_whether_its_key_packages_could_serve_a_cha
             .protocol_profile(ProtocolProfile::Current)
             .feature_registry(registry())
             .supported_app_components(supported)
-            .peeler(Box::new(MockPeeler))
+            .peeler(Box::new(PEELER))
             .build()
             .unwrap(),
         storage,

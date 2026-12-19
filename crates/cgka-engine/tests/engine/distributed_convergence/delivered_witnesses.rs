@@ -41,24 +41,7 @@ fn a_pass_leaves_out_delivered_applications_that_cannot_witness_a_branch() {
     let (mut alice, alice_storage) = build_client(b"alice");
     let (mut bob, _bob_storage) = build_client(b"bob");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "delivered-witnesses".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"bob")).unwrap();
+    let group_id = joined_pair(&mut alice, &mut bob, b"bob", "delivered-witnesses");
 
     let mut delivered = Vec::new();
     for index in 0..4 {
@@ -322,24 +305,7 @@ fn engine_keeps(record: &MessageRecord, filter: OpenMlsContentFilter) -> bool {
 fn sqlite_content_listing_matches_the_engines_projection() {
     let (mut alice, alice_storage) = build_client(b"alice");
     let (mut bob, _bob_storage) = build_client(b"bob");
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "content-listing-parity".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"bob")).unwrap();
+    let group_id = joined_pair(&mut alice, &mut bob, b"bob", "content-listing-parity");
 
     for index in 0..2 {
         let app = send_app(&mut bob, &group_id, format!("before {index}").into_bytes());

@@ -465,7 +465,7 @@ fn moved_departure_follows_selected_source_through_batch_rewind_and_snapshot() {
     let expected = rival
         .iter()
         .chain(std::iter::once(&removal))
-        .map(|commit| hex::encode(hash_id(&commit.payload).as_slice()))
+        .map(|commit| hex::encode(sha256_id(&commit.payload).as_slice()))
         .collect::<Vec<_>>();
     assert_eq!(
         applied.accepted_commits, expected,

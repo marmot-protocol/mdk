@@ -7,10 +7,7 @@
 )]
 
 use std::collections::HashMap;
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::Arc;
 
 use cgka_engine::DEFAULT_CIPHERSUITE;
 use cgka_engine::engine::{AuditedIngest, Engine, EngineBuilder};
@@ -24,21 +21,17 @@ use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
 use cgka_traits::engine::{
     CgkaEngine as _, CreateGroupRequest, GroupEvent, SendIntent, SendResult,
 };
-use cgka_traits::error::{EngineError, PeelerError};
+use cgka_traits::error::EngineError;
 use cgka_traits::group::ProtocolProfile;
-use cgka_traits::group_context::GroupContextSnapshot;
 use cgka_traits::ingest::{
     IngestOutcome, InputRejectionCategory, LocalIngestState, PeeledContent, PeeledMessage,
 };
-use cgka_traits::maintenance::{OsEntropy, WallClock};
-use cgka_traits::peeler::{PreparedGroupMessage, TransportPeeler};
+use cgka_traits::maintenance::OsEntropy;
 use cgka_traits::storage::{
     AccountDeviceSignerStorage as _, KeyPackageBundleStorage as _, MessageStorage as _,
     PrivateKeyPackageStorage as _, StorageProvider as _,
 };
-use cgka_traits::transport::{
-    EncryptedPayload, TransportEnvelope, TransportMessage, TransportSource,
-};
+use cgka_traits::transport::{TransportEnvelope, TransportMessage, TransportSource};
 use cgka_traits::types::{GroupId, MemberId, MessageId};
 use cgka_traits::welcome::SiblingWelcomeJoin;
 use openmls::component::ComponentData;
@@ -57,31 +50,10 @@ use tls_codec::{Deserialize as _, Serialize as _};
 
 use crate::support;
 use crate::support::raw_inbox::{raw_unseal, raw_welcome_message};
+use support::{FixedClock, MockPeeler, pad32, sha256_id};
 
 const APP_TIME: u64 = 1_700_000_000;
 const SLOT: DeviceSlotId = [0x42; 32];
-
-fn pad32(name: &[u8]) -> Vec<u8> {
-    use k256::schnorr::SigningKey;
-
-    let mut counter = 0u64;
-    loop {
-        let mut material = [0u8; 32];
-        let mut hasher = Sha256::new();
-        hasher.update(b"cgka-engine-test-identity-v1");
-        hasher.update(name);
-        hasher.update(counter.to_be_bytes());
-        material.copy_from_slice(&hasher.finalize());
-        if let Ok(sk) = SigningKey::from_slice(&material) {
-            return sk.verifying_key().to_bytes().to_vec();
-        }
-        counter += 1;
-    }
-}
-
-fn sha256_id(bytes: &[u8]) -> MessageId {
-    MessageId::new(Sha256::digest(bytes).to_vec())
-}
 
 fn delivery_id(tag: &[u8], welcome_bytes: &[u8], recipient: &MemberId) -> MessageId {
     let mut hasher = Sha256::new();
@@ -91,65 +63,7 @@ fn delivery_id(tag: &[u8], welcome_bytes: &[u8], recipient: &MemberId) -> Messag
     MessageId::new(hasher.finalize().to_vec())
 }
 
-#[derive(Clone, Default)]
-struct FixedClock(Arc<AtomicU64>);
-
-impl FixedClock {
-    fn at(ts: u64) -> Self {
-        Self(Arc::new(AtomicU64::new(ts)))
-    }
-
-    fn set(&self, ts: u64) {
-        self.0.store(ts, Ordering::SeqCst);
-    }
-}
-
-impl WallClock for FixedClock {
-    fn now(&self) -> Timestamp {
-        Timestamp(self.0.load(Ordering::SeqCst))
-    }
-
-    fn now_ms(&self) -> u64 {
-        self.0.load(Ordering::SeqCst).saturating_mul(1_000)
-    }
-}
-
-struct MockPeeler;
-
-impl TransportPeeler for MockPeeler {
-    fn peel_group_message(
-        &self,
-        msg: &PreparedGroupMessage<'_>,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<PeeledMessage, PeelerError> {
-        Ok(PeeledMessage {
-            id: msg.message.id.clone(),
-            group_id: None,
-            sender: None,
-            content: PeeledContent::MlsMessage {
-                bytes: msg.message.payload.clone(),
-            },
-            origin: msg.message.clone(),
-        })
-    }
-
-    fn wrap_group_message(
-        &self,
-        payload: &EncryptedPayload,
-        ctx: &GroupContextSnapshot,
-    ) -> Result<TransportMessage, PeelerError> {
-        Ok(TransportMessage {
-            id: sha256_id(&payload.ciphertext),
-            payload: payload.ciphertext.clone(),
-            timestamp: Timestamp(0),
-            causal_deps: vec![],
-            source: TransportSource("mock".into()),
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: ctx.transport_group_id().unwrap_or_default().to_vec(),
-            },
-        })
-    }
-}
+const PEELER: MockPeeler = MockPeeler::DEFAULT.with_id(sha256_id).routed();
 
 fn build_client(seed: &[u8]) -> (Engine<SqliteAccountStorage>, SqliteAccountStorage) {
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
@@ -167,7 +81,7 @@ fn build_client_with_clock(
         .account_identity_proof_signer(support::proof_signer(seed))
         .protocol_profile(ProtocolProfile::Current)
         .maintenance_sources(Arc::new(clock), Arc::new(OsEntropy))
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
         .build()
         .unwrap()
 }

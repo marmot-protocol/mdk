@@ -9,15 +9,397 @@ pub mod epoch_sealed_peeler;
 pub mod raw_inbox;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use cgka_engine::OsEntropy;
 use cgka_engine::account_identity_proof::{
     AccountIdentityProofRequest, AccountIdentityProofSigner, AccountIdentityProofV3Request,
     AccountIdentityProofV3Signer, MlDsa44ProofKeyPair,
 };
+use cgka_engine::feature_registry::FeatureRegistry;
+use cgka_engine::openmls_projection::project_mls_message;
+use cgka_engine::{Engine, EngineBuilder, OsEntropy};
 use cgka_traits::app_components::{ML_DSA_44_PUBLIC_KEY_LEN, ML_DSA_44_SIGNATURE_LEN};
+use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
+use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, RequirementLevel};
+use cgka_traits::engine::{CgkaEngine, CreateGroupRequest, KeyPackage, SendIntent, SendResult};
+use cgka_traits::error::PeelerError;
+use cgka_traits::group::ProtocolProfile;
+use cgka_traits::group_context::GroupContextSnapshot;
+use cgka_traits::ingest::{PeeledContent, PeeledMessage};
+use cgka_traits::maintenance::WallClock;
+use cgka_traits::peeler::TransportPeeler;
+use cgka_traits::transport::{
+    EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage, TransportSource,
+};
+use cgka_traits::types::{GroupId, MemberId, MessageId};
 use k256::schnorr::{SigningKey, signature::hazmat::PrehashSigner};
 use sha2::{Digest, Sha256};
+use storage_sqlite::SqliteAccountStorage;
+
+/// Deterministic, spec-valid x-only secp256k1 identity derived from a label.
+pub fn pad32(seed: &[u8]) -> Vec<u8> {
+    signing_key(seed).verifying_key().to_bytes().to_vec()
+}
+
+pub fn hash_id(bytes: &[u8]) -> MessageId {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let mut h = DefaultHasher::new();
+    bytes.hash(&mut h);
+    MessageId::new(h.finish().to_be_bytes().to_vec())
+}
+
+pub fn sha256_id(bytes: &[u8]) -> MessageId {
+    MessageId::new(Sha256::digest(bytes).to_vec())
+}
+
+/// Mock peeler: wraps `EncryptedPayload` bytes verbatim into a
+/// `TransportMessage` with a hash-derived id. No real crypto. Peel paths
+/// unwrap the payload back out.
+pub struct MockPeeler {
+    source: &'static str,
+    message_id: fn(&[u8]) -> MessageId,
+    use_group_route: bool,
+}
+
+impl MockPeeler {
+    pub const DEFAULT: Self = Self::with_source("mock");
+
+    pub const fn with_source(source: &'static str) -> Self {
+        Self {
+            source,
+            message_id: hash_id,
+            use_group_route: false,
+        }
+    }
+
+    pub const fn with_id(self, message_id: fn(&[u8]) -> MessageId) -> Self {
+        Self { message_id, ..self }
+    }
+
+    pub const fn routed(self) -> Self {
+        Self {
+            use_group_route: true,
+            ..self
+        }
+    }
+
+    pub fn wrap_with_id(
+        &self,
+        payload: &EncryptedPayload,
+        id: MessageId,
+        transport_group_id: Vec<u8>,
+    ) -> TransportMessage {
+        TransportMessage {
+            id,
+            payload: payload.ciphertext.clone(),
+            timestamp: Timestamp(0),
+            causal_deps: vec![],
+            source: TransportSource(self.source.into()),
+            envelope: TransportEnvelope::GroupMessage { transport_group_id },
+        }
+    }
+}
+
+impl TransportPeeler for MockPeeler {
+    fn peel_group_message(
+        &self,
+        msg: &cgka_traits::peeler::PreparedGroupMessage<'_>,
+        _ctx: &GroupContextSnapshot,
+    ) -> Result<PeeledMessage, PeelerError> {
+        Ok(PeeledMessage {
+            id: msg.message.id.clone(),
+            group_id: None,
+            sender: None,
+            content: PeeledContent::MlsMessage {
+                bytes: msg.message.payload.clone(),
+            },
+            origin: msg.message.clone(),
+        })
+    }
+
+    fn wrap_group_message(
+        &self,
+        payload: &EncryptedPayload,
+        ctx: &GroupContextSnapshot,
+    ) -> Result<TransportMessage, PeelerError> {
+        let route = if self.use_group_route {
+            ctx.transport_group_id().unwrap_or_default().to_vec()
+        } else {
+            vec![]
+        };
+        Ok(self.wrap_with_id(payload, (self.message_id)(&payload.ciphertext), route))
+    }
+}
+
+pub struct EpochGatePeeler;
+
+impl TransportPeeler for EpochGatePeeler {
+    fn peel_group_message(
+        &self,
+        msg: &cgka_traits::peeler::PreparedGroupMessage<'_>,
+        ctx: &GroupContextSnapshot,
+    ) -> Result<PeeledMessage, PeelerError> {
+        if let Ok(projection) = project_mls_message(&msg.message.payload)
+            && let Some(source_epoch) = projection.source_epoch
+            && ctx.epoch().0 < source_epoch
+        {
+            return Err(PeelerError::DecryptFailed);
+        }
+        MockPeeler::DEFAULT.peel_group_message(msg, ctx)
+    }
+
+    fn wrap_group_message(
+        &self,
+        payload: &EncryptedPayload,
+        ctx: &GroupContextSnapshot,
+    ) -> Result<TransportMessage, PeelerError> {
+        MockPeeler::DEFAULT.wrap_group_message(payload, ctx)
+    }
+}
+
+pub struct StubPeeler;
+
+impl TransportPeeler for StubPeeler {
+    fn peel_group_message(
+        &self,
+        _msg: &cgka_traits::peeler::PreparedGroupMessage<'_>,
+        _ctx: &GroupContextSnapshot,
+    ) -> Result<PeeledMessage, PeelerError> {
+        Err(PeelerError::Backend("test peeler".into()))
+    }
+
+    fn wrap_group_message(
+        &self,
+        _payload: &EncryptedPayload,
+        _ctx: &GroupContextSnapshot,
+    ) -> Result<TransportMessage, PeelerError> {
+        Err(PeelerError::Backend("test peeler".into()))
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct FixedClock(Arc<AtomicU64>);
+
+impl FixedClock {
+    pub fn at(ts: u64) -> Self {
+        Self(Arc::new(AtomicU64::new(ts)))
+    }
+
+    pub fn set(&self, ts: u64) {
+        self.0.store(ts, Ordering::SeqCst);
+    }
+}
+
+impl WallClock for FixedClock {
+    fn now(&self) -> Timestamp {
+        Timestamp(self.0.load(Ordering::SeqCst))
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.0.load(Ordering::SeqCst).saturating_mul(1_000)
+    }
+}
+
+pub fn selfremove_registry() -> FeatureRegistry {
+    let mut r = FeatureRegistry::new();
+    r.register(
+        Feature("self-remove"),
+        CapabilityRequirement {
+            requires: Capability::Proposal(10),
+            level: RequirementLevel::Required,
+            description: "MIP-03",
+        },
+    );
+    r
+}
+
+#[cfg(debug_assertions)]
+pub fn legacy_builder(
+    id: &[u8],
+    storage: SqliteAccountStorage,
+) -> EngineBuilder<SqliteAccountStorage> {
+    EngineBuilder::new(storage)
+        .legacy_compatibility_profile()
+        .identity(pad32(id))
+        .account_identity_proof_signer(proof_signer(id))
+        .feature_registry(selfremove_registry())
+        .peeler(Box::new(MockPeeler::DEFAULT))
+}
+
+#[cfg(debug_assertions)]
+pub fn build_legacy(id: &[u8]) -> Engine<SqliteAccountStorage> {
+    legacy_builder(id, SqliteAccountStorage::in_memory_for_test().unwrap())
+        .build()
+        .unwrap()
+}
+
+#[cfg(debug_assertions)]
+pub fn build_with_storage(id: &[u8]) -> (Engine<SqliteAccountStorage>, SqliteAccountStorage) {
+    let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let engine = legacy_builder(id, storage.clone()).build().unwrap();
+    (engine, storage)
+}
+
+pub fn build_current_with_storage(
+    id: &[u8],
+) -> (Engine<SqliteAccountStorage>, SqliteAccountStorage) {
+    let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let engine = EngineBuilder::new(storage.clone())
+        .identity(pad32(id))
+        .account_identity_proof_signer(proof_signer(id))
+        .protocol_profile(ProtocolProfile::Current)
+        .feature_registry(selfremove_registry())
+        .peeler(Box::new(MockPeeler::DEFAULT))
+        .build()
+        .unwrap();
+    (engine, storage)
+}
+
+pub fn encode_admin_policy_for_test(admins: &[Vec<u8>]) -> Vec<u8> {
+    let mut admins = admins.to_vec();
+    admins.sort();
+    admins.dedup();
+    let mut admin_bytes = Vec::with_capacity(admins.len() * 32);
+    for admin in admins {
+        assert_eq!(admin.len(), 32);
+        admin_bytes.extend_from_slice(&admin);
+    }
+    let mut out = Vec::new();
+    cgka_traits::app_components::encode_quic_varint(admin_bytes.len() as u64, &mut out).unwrap();
+    out.extend_from_slice(&admin_bytes);
+    out
+}
+
+pub fn create_with_welcomes(
+    creator: &mut Engine<SqliteAccountStorage>,
+    name: &str,
+    members: Vec<KeyPackage>,
+    initial_admins: Vec<MemberId>,
+) -> (GroupId, Vec<TransportMessage>) {
+    let (group_id, create) = creator
+        .create_group(CreateGroupRequest {
+            name: name.into(),
+            description: String::new(),
+            members,
+            required_features: vec![],
+            app_components: vec![],
+            initial_admins,
+        })
+        .unwrap();
+    let (pending, welcomes) = match create {
+        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
+        other => panic!("expected GroupCreated, got {other:?}"),
+    };
+    let welcomes = raw_inbox::seal_and_bind(creator, &welcomes);
+    creator.confirm_published(pending).unwrap();
+    (group_id, welcomes)
+}
+
+pub fn send_invite(
+    sender: &mut Engine<SqliteAccountStorage>,
+    group_id: &GroupId,
+    key_package: KeyPackage,
+) -> SendResult {
+    sender
+        .send(SendIntent::Invite {
+            group_id: group_id.clone(),
+            key_packages: vec![key_package],
+            initial_admins: vec![],
+        })
+        .unwrap()
+}
+
+pub fn invite_with_welcome(
+    sender: &mut Engine<SqliteAccountStorage>,
+    group_id: &GroupId,
+    key_package: KeyPackage,
+) -> (TransportMessage, TransportMessage) {
+    match send_invite(sender, group_id, key_package) {
+        SendResult::GroupEvolution {
+            msg,
+            pending,
+            welcomes,
+        } => {
+            let welcome = raw_inbox::seal_and_bind(sender, &welcomes).remove(0);
+            sender.confirm_published(pending).unwrap();
+            (msg, welcome)
+        }
+        other => panic!("expected GroupEvolution, got {other:?}"),
+    }
+}
+
+pub fn commit_and_confirm(
+    engine: &mut Engine<SqliteAccountStorage>,
+    intent: SendIntent,
+) -> TransportMessage {
+    let (msg, pending) = evolution(engine.send(intent).unwrap());
+    engine.confirm_published(pending).unwrap();
+    msg
+}
+
+pub fn route_group_message(msg: TransportMessage, group_id: &GroupId) -> TransportMessage {
+    TransportMessage {
+        envelope: TransportEnvelope::GroupMessage {
+            transport_group_id: group_id.as_slice().to_vec(),
+        },
+        ..msg
+    }
+}
+
+pub fn evolution(
+    result: SendResult,
+) -> (TransportMessage, cgka_traits::engine_state::PendingStateRef) {
+    match result {
+        SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
+        other => panic!("expected GroupEvolution, got {other:?}"),
+    }
+}
+
+pub fn welcome_for(welcomes: &[TransportMessage], name: &[u8]) -> TransportMessage {
+    let recipient = MemberId::new(pad32(name));
+    welcomes
+        .iter()
+        .find(|message| {
+            matches!(
+                &message.envelope,
+                TransportEnvelope::Welcome { recipient: actual } if *actual == recipient
+            )
+        })
+        .expect("welcome exists")
+        .clone()
+}
+
+pub fn route(msg: TransportMessage, group_id: &GroupId) -> TransportMessage {
+    match msg.envelope {
+        TransportEnvelope::Welcome { .. } => msg,
+        TransportEnvelope::GroupMessage { .. } => route_group_message(msg, group_id),
+    }
+}
+
+pub fn app_payload_for(
+    engine: &Engine<SqliteAccountStorage>,
+    payload: impl AsRef<[u8]>,
+) -> Vec<u8> {
+    let content = String::from_utf8(payload.as_ref().to_vec()).expect("test app payload is utf8");
+    MarmotAppEvent::new(
+        hex::encode(engine.self_id().as_slice()),
+        1_700_000_000,
+        MARMOT_APP_EVENT_KIND_CHAT,
+        vec![],
+        content,
+    )
+    .encode()
+    .expect("test app event encodes")
+}
+
+pub fn app_content(payload: &[u8]) -> Vec<u8> {
+    MarmotAppEvent::decode(payload)
+        .expect("test app event decodes")
+        .content
+        .into_bytes()
+}
 
 pub fn proof_signer(seed: &[u8]) -> Arc<dyn AccountIdentityProofSigner> {
     Arc::new(TestAccountIdentityProofSigner(signing_key(seed)))

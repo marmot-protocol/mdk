@@ -727,10 +727,10 @@ fn a_welcome_is_found_by_its_key_package_ref() {
             .unwrap();
         (carrier_id, pending)
     };
-    let (rolled_back, pending) = attempt(&mut phone, hash_id(b"rolled-back link"));
+    let (rolled_back, pending) = attempt(&mut phone, sha256_id(b"rolled-back link"));
     assert_eq!(found(&phone), vec![rolled_back.clone()], "staged");
     phone.engine.publish_failed(pending).unwrap();
-    let (welcome, pending) = attempt(&mut phone, hash_id(b"confirmed link"));
+    let (welcome, pending) = attempt(&mut phone, sha256_id(b"confirmed link"));
     let both = vec![rolled_back, welcome.clone()];
     assert_eq!(found(&phone), both, "retried");
     phone.engine.confirm_published(pending).unwrap();

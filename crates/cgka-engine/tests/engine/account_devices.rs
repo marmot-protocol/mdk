@@ -48,18 +48,12 @@ use cgka_traits::engine::{
     CgkaEngine, CommitOrderingPriority, CreateGroupRequest, GroupEvent, KeyPackage, SendIntent,
     SendResult, SiblingKeyPackage,
 };
-use cgka_traits::error::PeelerError;
 use cgka_traits::group::ProtocolProfile;
-use cgka_traits::group_context::GroupContextSnapshot;
-use cgka_traits::ingest::{
-    IngestOutcome, InputRejectionCategory, PeeledContent, PeeledMessage, ProposalRejectionCategory,
-};
+use cgka_traits::ingest::{IngestOutcome, InputRejectionCategory, ProposalRejectionCategory};
 use cgka_traits::message::StoredMessagePayload;
 use cgka_traits::peeler::TransportPeeler;
 use cgka_traits::storage::{AccountDeviceSignerStorage, MessageStorage, StorageProvider};
-use cgka_traits::transport::{
-    EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage, TransportSource,
-};
+use cgka_traits::transport::{Timestamp, TransportEnvelope, TransportMessage, TransportSource};
 use cgka_traits::types::{GroupId, MemberId, MessageId};
 use openmls::component::ComponentData;
 use openmls::credentials::NewSignerBundle;
@@ -81,8 +75,8 @@ use storage_sqlite::SqliteAccountStorage;
 use tls_codec::{Deserialize as _, Serialize as _};
 
 use crate::support;
-use support::proof_signer;
 use support::raw_inbox::{ingest_raw, join_raw, seal_and_bind};
+use support::{MockPeeler, pad32, proof_signer, sha256_id};
 
 #[path = "account_devices/send_intents.rs"]
 mod send_intents;
@@ -131,64 +125,7 @@ mod staging_atomicity;
 
 const ACCOUNT_DEVICES: Feature = Feature("account-devices");
 
-fn pad32(name: &[u8]) -> Vec<u8> {
-    // Marmot credential identities MUST be a valid 32-byte x-only secp256k1
-    // public key (spec/foundation/identity.md). Derive one deterministically
-    // from the ergonomic label, matching `support::proof_signer`.
-    use k256::schnorr::SigningKey;
-    let mut counter = 0u64;
-    loop {
-        let mut material = [0u8; 32];
-        let mut hasher = Sha256::new();
-        hasher.update(b"cgka-engine-test-identity-v1");
-        hasher.update(name);
-        hasher.update(counter.to_be_bytes());
-        material.copy_from_slice(&hasher.finalize());
-        if let Ok(sk) = SigningKey::from_slice(&material) {
-            return sk.verifying_key().to_bytes().to_vec();
-        }
-        counter += 1;
-    }
-}
-
-fn hash_id(bytes: &[u8]) -> MessageId {
-    MessageId::new(Sha256::digest(bytes).to_vec())
-}
-
-struct MockPeeler;
-impl TransportPeeler for MockPeeler {
-    fn peel_group_message(
-        &self,
-        msg: &cgka_traits::peeler::PreparedGroupMessage<'_>,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<PeeledMessage, PeelerError> {
-        Ok(PeeledMessage {
-            id: msg.message.id.clone(),
-            group_id: None,
-            sender: None,
-            content: PeeledContent::MlsMessage {
-                bytes: msg.message.payload.clone(),
-            },
-            origin: msg.message.clone(),
-        })
-    }
-    fn wrap_group_message(
-        &self,
-        payload: &EncryptedPayload,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<TransportMessage, PeelerError> {
-        Ok(TransportMessage {
-            id: hash_id(&payload.ciphertext),
-            payload: payload.ciphertext.clone(),
-            timestamp: Timestamp(0),
-            causal_deps: vec![],
-            source: TransportSource("mock".into()),
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: vec![],
-            },
-        })
-    }
-}
+const PEELER: MockPeeler = MockPeeler::DEFAULT.with_id(sha256_id);
 
 fn registry() -> FeatureRegistry {
     let mut r = FeatureRegistry::new();
@@ -224,7 +161,7 @@ fn device(account: &[u8], advertises_account_devices: bool) -> Device {
     } else {
         &[]
     };
-    device_advertising(account, extra, Box::new(MockPeeler))
+    device_advertising(account, extra, Box::new(PEELER))
 }
 
 /// [`device`] advertising `extra` components beside the defaults.
@@ -502,7 +439,7 @@ fn assert_accepted_with_clock(
         .unwrap();
     assert_eq!(
         result.accepted_commits,
-        vec![hex::encode(hash_id(&commit.payload).as_slice())],
+        vec![hex::encode(sha256_id(&commit.payload).as_slice())],
         "dropped: {:?}",
         result.dropped_messages
     );
@@ -529,7 +466,7 @@ fn assert_rejected_on_replay(
         .converge_stored_openmls_messages_at(gid, 1_000_000)
         .expect("invalid commit receives a terminal disposition");
     assert!(result.accepted_commits.is_empty(), "{result:?}");
-    let commit_id = hex::encode(hash_id(&commit.payload).as_slice());
+    let commit_id = hex::encode(sha256_id(&commit.payload).as_slice());
     let dropped = result
         .dropped_messages
         .iter()
@@ -647,7 +584,7 @@ fn parse_key_package(kp: &KeyPackage) -> MlsKeyPackage {
 fn group_transport(message: MlsMessageOut, gid: &GroupId, source: &str) -> TransportMessage {
     let payload = message.tls_serialize_detached().unwrap();
     TransportMessage {
-        id: hash_id(&payload),
+        id: sha256_id(&payload),
         payload,
         timestamp: Timestamp(0),
         causal_deps: vec![],
@@ -718,12 +655,7 @@ fn key_package_with_account_devices_data(
     KeyPackage::new(bytes).with_protocol_profile(ProtocolProfile::Current)
 }
 
-/// A KeyPackage of another device of `account`, minted without building its
-/// engine: `template`'s credential, capabilities and support list, with a
-/// fresh signature key and its own account identity proof.
-fn sibling_key_package(template: &KeyPackage, account: &[u8]) -> KeyPackage {
-    let template = parse_key_package(template);
-    let leaf = template.leaf_node();
+fn fresh_leaf_signer(leaf: &LeafNode, account: &[u8]) -> (SignatureKeyPair, Extensions<LeafNode>) {
     let scheme = DEFAULT_CIPHERSUITE.signature_algorithm();
     let signer = SignatureKeyPair::new(scheme).unwrap();
     let mut dictionary = leaf
@@ -752,6 +684,16 @@ fn sibling_key_package(template: &KeyPackage, account: &[u8]) -> KeyPackage {
             AppDataDictionaryExtension::new(dictionary),
         ))
         .unwrap();
+    (signer, extensions)
+}
+
+/// A KeyPackage of another device of `account`, minted without building its
+/// engine: `template`'s credential, capabilities and support list, with a
+/// fresh signature key and its own account identity proof.
+fn sibling_key_package(template: &KeyPackage, account: &[u8]) -> KeyPackage {
+    let template = parse_key_package(template);
+    let leaf = template.leaf_node();
+    let (signer, extensions) = fresh_leaf_signer(leaf, account);
     let bundle = MlsKeyPackage::builder()
         .leaf_node_capabilities(leaf.capabilities().clone())
         .leaf_node_extensions(extensions)
@@ -848,7 +790,7 @@ fn crafted_welcome_of(
         .tls_serialize_detached()
         .unwrap();
     TransportMessage {
-        id: hash_id(&payload),
+        id: sha256_id(&payload),
         payload,
         timestamp: Timestamp(0),
         causal_deps: vec![],
@@ -1099,7 +1041,7 @@ fn try_build(supported: Vec<u16>) -> Result<Engine<SqliteAccountStorage>, Engine
         .account_identity_proof_signer(proof_signer(b"builder"))
         .feature_registry(registry())
         .supported_app_components(supported)
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
         .build()
 }
 
@@ -1514,7 +1456,7 @@ fn legacy_groups_are_not_subject_to_the_rules() {
             .account_identity_proof_signer(proof_signer(account))
             .feature_registry(registry())
             .supported_app_components(supported)
-            .peeler(Box::new(MockPeeler))
+            .peeler(Box::new(PEELER))
             .build()
             .unwrap();
         Device { engine, storage }
@@ -2176,14 +2118,14 @@ fn the_stamp_and_replay_give_every_class_the_same_priority() {
         SqliteAccountStorage::in_memory_for_test().unwrap(),
         b"alice",
         &[ACCOUNT_DEVICES_COMPONENT_ID],
-        Box::new(MockPeeler),
+        Box::new(PEELER),
         Some(&clock),
     );
     let bob = build_device(
         SqliteAccountStorage::in_memory_for_test().unwrap(),
         b"bob",
         &[ACCOUNT_DEVICES_COMPONENT_ID],
-        Box::new(MockPeeler),
+        Box::new(PEELER),
         Some(&bob_clock),
     );
     let mut m = members_with_initial_devices(true, alice, bob);

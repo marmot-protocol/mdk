@@ -13,95 +13,20 @@
 //!   and a peer accepts the refreshed leaf.
 //! - A leaf is reported stale only while a self-update would change it.
 
-use cgka_engine::feature_registry::FeatureRegistry;
 use cgka_engine::{Engine, EngineBuilder};
 use cgka_traits::app_components::{
     APP_COMPONENTS_COMPONENT_ID, AppComponentId, GROUP_AVATAR_URL_COMPONENT_ID,
     decode_components_list, default_group_components,
 };
-use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, RequirementLevel};
 use cgka_traits::engine::{CgkaEngine, CreateGroupRequest, SendIntent, SendResult};
-use cgka_traits::error::PeelerError;
 use cgka_traits::group::ProtocolProfile;
-use cgka_traits::group_context::GroupContextSnapshot;
-use cgka_traits::ingest::{PeeledContent, PeeledMessage};
-use cgka_traits::peeler::TransportPeeler;
-use cgka_traits::transport::{
-    EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage, TransportSource,
-};
-use cgka_traits::types::{GroupId, MemberId, MessageId};
-use sha2::{Digest, Sha256};
+use cgka_traits::types::{GroupId, MemberId};
 use storage_sqlite::SqliteAccountStorage;
 
-use crate::support::proof_signer;
 use crate::support::raw_inbox::{join_raw, seal_and_bind};
+use crate::support::{MockPeeler, pad32, proof_signer, selfremove_registry, sha256_id};
 
-fn pad32(name: &[u8]) -> Vec<u8> {
-    use k256::schnorr::SigningKey;
-    let mut counter = 0u64;
-    loop {
-        let mut material = [0u8; 32];
-        let mut hasher = Sha256::new();
-        hasher.update(b"cgka-engine-test-identity-v1");
-        hasher.update(name);
-        hasher.update(counter.to_be_bytes());
-        material.copy_from_slice(&hasher.finalize());
-        if let Ok(sk) = SigningKey::from_slice(&material) {
-            return sk.verifying_key().to_bytes().to_vec();
-        }
-        counter += 1;
-    }
-}
-
-struct MockPeeler;
-
-impl TransportPeeler for MockPeeler {
-    fn peel_group_message(
-        &self,
-        msg: &cgka_traits::peeler::PreparedGroupMessage<'_>,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<PeeledMessage, PeelerError> {
-        Ok(PeeledMessage {
-            id: msg.message.id.clone(),
-            group_id: None,
-            sender: None,
-            content: PeeledContent::MlsMessage {
-                bytes: msg.message.payload.clone(),
-            },
-            origin: msg.message.clone(),
-        })
-    }
-
-    fn wrap_group_message(
-        &self,
-        payload: &EncryptedPayload,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<TransportMessage, PeelerError> {
-        Ok(TransportMessage {
-            id: MessageId::new(Sha256::digest(&payload.ciphertext).to_vec()),
-            payload: payload.ciphertext.clone(),
-            timestamp: Timestamp(0),
-            causal_deps: vec![],
-            source: TransportSource("mock".into()),
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: vec![],
-            },
-        })
-    }
-}
-
-fn registry() -> FeatureRegistry {
-    let mut r = FeatureRegistry::new();
-    r.register(
-        Feature("self-remove"),
-        CapabilityRequirement {
-            requires: Capability::Proposal(10),
-            level: RequirementLevel::Required,
-            description: "MIP-03",
-        },
-    );
-    r
-}
+const PEELER: MockPeeler = MockPeeler::DEFAULT.with_id(sha256_id);
 
 const NEW: AppComponentId = GROUP_AVATAR_URL_COMPONENT_ID;
 
@@ -126,9 +51,9 @@ fn open(
         .identity(pad32(id))
         .account_identity_proof_signer(proof_signer(id))
         .protocol_profile(ProtocolProfile::Current)
-        .feature_registry(registry())
+        .feature_registry(selfremove_registry())
         .supported_app_components(supported)
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
         .convergence_clock(std::sync::Arc::new(clock.clone()))
         .build()
         .unwrap();
@@ -296,9 +221,9 @@ fn a_legacy_profile_leaf_is_refreshed_once_not_on_every_cycle() {
             .legacy_compatibility_profile()
             .identity(pad32(b"legacy-leaf"))
             .account_identity_proof_signer(proof_signer(b"legacy-leaf"))
-            .feature_registry(registry())
+            .feature_registry(selfremove_registry())
             .supported_app_components(supported)
-            .peeler(Box::new(MockPeeler))
+            .peeler(Box::new(PEELER))
             .build()
             .unwrap();
         engine.hydrate_all_stored_groups().unwrap();

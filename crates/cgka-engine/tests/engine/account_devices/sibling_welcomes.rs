@@ -46,7 +46,7 @@ fn an_applied_sibling_self_remove_holds_private_adds() {
             DEVICE_ROSTER_COMPONENT_ID,
             cgka_traits::app_components::NOSTR_ROUTING_COMPONENT_ID,
         ],
-        Box::new(MockPeeler),
+        Box::new(PEELER),
         Some(&clock),
     );
     let (mut phone, mut siblings, device_group) =
@@ -689,7 +689,7 @@ fn reopen_at_time_recording(
         .protocol_profile(ProtocolProfile::Current)
         .feature_registry(registry())
         .supported_app_components(supported)
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(PEELER))
         .maintenance_sources(clock.clone(), clock);
     let builder = if let Some(recorder) = recorder {
         builder.recorder(recorder)
@@ -1675,7 +1675,7 @@ fn a_sibling_add_refused_for_its_welcome_writes_nothing() {
     let published = SiblingKeyPackage {
         key_package: KeyPackage {
             source: Some(KeyPackageSource {
-                event_id: hash_id(b"published"),
+                event_id: sha256_id(b"published"),
             }),
             ..laptop.key_package.clone()
         },
@@ -1894,7 +1894,7 @@ fn a_sibling_add_the_chat_requires_more_for_is_named_by_the_pre_check() {
     let older = device_advertising(
         b"bob",
         &[ACCOUNT_DEVICES_COMPONENT_ID, DEVICE_ROSTER_COMPONENT_ID],
-        Box::new(MockPeeler),
+        Box::new(PEELER),
     );
     let (bob, mut new, _) = tag_devices(vec![roster_device(b"bob"), older]);
     let mut m = routed_members(chat_device(b"alice"), bob);
@@ -1935,7 +1935,7 @@ fn a_queued_sibling_add_is_checked_before_the_queue_and_at_drain() {
     let published = SiblingKeyPackage {
         key_package: KeyPackage {
             source: Some(KeyPackageSource {
-                event_id: hash_id(b"published"),
+                event_id: sha256_id(b"published"),
             }),
             ..laptop.key_package.clone()
         },
@@ -2226,7 +2226,7 @@ fn founding_request(members: Vec<KeyPackage>) -> CreateGroupRequest {
 fn founding_siblings_cannot_bypass_the_other_founders_capabilities() {
     use cgka_traits::app_components::NOSTR_ROUTING_COMPONENT_ID;
     let (mut creator, mut siblings, _) = tagged_devices(b"alice", 1);
-    let mut other = device_advertising(b"bob", &[NOSTR_ROUTING_COMPONENT_ID], Box::new(MockPeeler));
+    let mut other = device_advertising(b"bob", &[NOSTR_ROUTING_COMPONENT_ID], Box::new(PEELER));
     let public = other.engine.fresh_key_package().unwrap();
     let private = handed(&mut siblings[0], slot(2), slot(1));
     let request = founding_request(vec![public]);
@@ -2465,7 +2465,7 @@ fn delivered_sibling_welcome_repair_uses_target_participation_not_the_adds_tag()
         assert_eq!(
             laptop
                 .engine
-                .join_sibling_welcome(&hash_id(&original.content), &welcome, None)
+                .join_sibling_welcome(&sha256_id(&original.content), &welcome, None)
                 .unwrap(),
             cgka_traits::welcome::SiblingWelcomeJoin::Settled(IngestOutcome::Processed)
         );

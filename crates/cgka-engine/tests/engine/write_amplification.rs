@@ -18,18 +18,16 @@
 )]
 
 use cgka_engine::canonicalization::{CanonicalizationPolicy, CanonicalizationState};
-use cgka_engine::feature_registry::FeatureRegistry;
 use cgka_engine::openmls_projection::{
     canonicalize_stored_openmls_messages, replay_openmls_messages,
 };
 use cgka_engine::{Engine, EngineBuilder};
 use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
-use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, RequirementLevel};
 use cgka_traits::engine::{CgkaEngine, CreateGroupRequest, SendIntent, SendResult};
 use cgka_traits::error::PeelerError;
 use cgka_traits::group::ReceivedReInitOffer;
 use cgka_traits::group_context::GroupContextSnapshot;
-use cgka_traits::ingest::{PeeledContent, PeeledMessage};
+use cgka_traits::ingest::PeeledMessage;
 use cgka_traits::peeler::TransportPeeler;
 use cgka_traits::storage::{
     DeferredPeelGeneration, DeferredPeelGenerationStorage, GroupStorage, MessageStorage,
@@ -38,7 +36,7 @@ use cgka_traits::storage::{
 use cgka_traits::transport::{
     EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage, TransportSource,
 };
-use cgka_traits::types::{EpochId, GroupId, MemberId, MessageId};
+use cgka_traits::types::{EpochId, MessageId};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -48,68 +46,17 @@ use storage_sqlite::{
 };
 
 use crate::support;
-use support::proof_signer;
 use support::raw_inbox::{join_raw, seal_and_bind};
-
-fn pad32(name: &[u8]) -> Vec<u8> {
-    use k256::schnorr::SigningKey;
-    use sha2::{Digest, Sha256};
-    let mut counter = 0u64;
-    loop {
-        let mut material = [0u8; 32];
-        let mut hasher = Sha256::new();
-        hasher.update(b"cgka-engine-test-identity-v1");
-        hasher.update(name);
-        hasher.update(counter.to_be_bytes());
-        material.copy_from_slice(&hasher.finalize());
-        if let Ok(sk) = SigningKey::from_slice(&material) {
-            return sk.verifying_key().to_bytes().to_vec();
-        }
-        counter += 1;
-    }
-}
+use support::{
+    MockPeeler, evolution, pad32, proof_signer, route, selfremove_registry, welcome_for,
+};
 
 fn hash_id(bytes: &[u8]) -> MessageId {
     use sha2::{Digest, Sha256};
     MessageId::new(Sha256::digest(bytes)[..16].to_vec())
 }
 
-struct MockPeeler;
-
-impl TransportPeeler for MockPeeler {
-    fn peel_group_message(
-        &self,
-        msg: &cgka_traits::peeler::PreparedGroupMessage<'_>,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<PeeledMessage, PeelerError> {
-        Ok(PeeledMessage {
-            id: msg.message.id.clone(),
-            group_id: None,
-            sender: None,
-            content: PeeledContent::MlsMessage {
-                bytes: msg.message.payload.clone(),
-            },
-            origin: msg.message.clone(),
-        })
-    }
-
-    fn wrap_group_message(
-        &self,
-        payload: &EncryptedPayload,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<TransportMessage, PeelerError> {
-        Ok(TransportMessage {
-            id: hash_id(&payload.ciphertext),
-            payload: payload.ciphertext.clone(),
-            timestamp: Timestamp(0),
-            causal_deps: vec![],
-            source: TransportSource("write-amp-test".into()),
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: vec![],
-            },
-        })
-    }
-}
+const PEELER: MockPeeler = MockPeeler::with_source("write-amp-test").with_id(hash_id);
 
 struct UnreadablePeeler;
 
@@ -127,21 +74,8 @@ impl TransportPeeler for UnreadablePeeler {
         payload: &EncryptedPayload,
         ctx: &GroupContextSnapshot,
     ) -> Result<TransportMessage, PeelerError> {
-        MockPeeler.wrap_group_message(payload, ctx)
+        PEELER.wrap_group_message(payload, ctx)
     }
-}
-
-fn self_remove_registry() -> FeatureRegistry {
-    let mut registry = FeatureRegistry::new();
-    registry.register(
-        Feature("self-remove"),
-        CapabilityRequirement {
-            requires: Capability::Proposal(10),
-            level: RequirementLevel::Required,
-            description: "MIP-03",
-        },
-    );
-    registry
 }
 
 fn build_client(
@@ -153,43 +87,10 @@ fn build_client(
         .legacy_compatibility_profile()
         .identity(pad32(name))
         .account_identity_proof_signer(proof_signer(name))
-        .feature_registry(self_remove_registry())
+        .feature_registry(selfremove_registry())
         .peeler(peeler)
         .build()
         .expect("build engine")
-}
-
-fn route(msg: TransportMessage, group_id: &GroupId) -> TransportMessage {
-    match msg.envelope {
-        TransportEnvelope::Welcome { .. } => msg,
-        TransportEnvelope::GroupMessage { .. } => TransportMessage {
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: group_id.as_slice().to_vec(),
-            },
-            ..msg
-        },
-    }
-}
-
-fn evolution(result: SendResult) -> (TransportMessage, cgka_traits::engine_state::PendingStateRef) {
-    match result {
-        SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
-        other => panic!("expected GroupEvolution, got {other:?}"),
-    }
-}
-
-fn welcome_for(welcomes: &[TransportMessage], name: &[u8]) -> TransportMessage {
-    let recipient = MemberId::new(pad32(name));
-    welcomes
-        .iter()
-        .find(|message| {
-            matches!(
-                &message.envelope,
-                TransportEnvelope::Welcome { recipient: actual } if *actual == recipient
-            )
-        })
-        .expect("welcome exists")
-        .clone()
 }
 
 fn install_snapshot_audit_log(conn: &rusqlite::Connection) {
@@ -253,13 +154,13 @@ fn phase1_clean_commit_and_app_send_minimize_snapshots_and_transactions() {
 
     let alice_storage = SqliteAccountStorage::open_encrypted(&alice_path, &key).expect("alice db");
     let bob_storage = SqliteAccountStorage::open_encrypted(&bob_path, &key).expect("bob db");
-    let mut alice = build_client(b"alice-p1", alice_storage.clone(), Box::new(MockPeeler));
-    let mut bob = build_client(b"bob-p1", bob_storage.clone(), Box::new(MockPeeler));
+    let mut alice = build_client(b"alice-p1", alice_storage.clone(), Box::new(PEELER));
+    let mut bob = build_client(b"bob-p1", bob_storage.clone(), Box::new(PEELER));
     let (mut carol, _) = (
         build_client(
             b"carol-p1",
             SqliteAccountStorage::in_memory_for_test().unwrap(),
-            Box::new(MockPeeler),
+            Box::new(PEELER),
         ),
         (),
     );
@@ -493,15 +394,15 @@ fn phase1_read_only_branch_probes_write_zero_snapshots_and_zero_commits() {
     let mut alice = build_client(
         b"alice-probe",
         SqliteAccountStorage::in_memory_for_test().unwrap(),
-        Box::new(MockPeeler),
+        Box::new(PEELER),
     );
     let mut bob = build_client(
         b"bob-probe",
         SqliteAccountStorage::in_memory_for_test().unwrap(),
-        Box::new(MockPeeler),
+        Box::new(PEELER),
     );
     let carol_storage = SqliteAccountStorage::open_encrypted(&carol_path, &key).expect("carol db");
-    let mut carol = build_client(b"carol-probe", carol_storage.clone(), Box::new(MockPeeler));
+    let mut carol = build_client(b"carol-probe", carol_storage.clone(), Box::new(PEELER));
 
     let bob_kp = bob.fresh_key_package().unwrap();
     let carol_kp = carol.fresh_key_package().unwrap();
@@ -719,12 +620,12 @@ fn phase1_read_only_branch_probes_write_zero_snapshots_and_zero_commits() {
     let mut alice_disk = build_client(
         b"alice-measure",
         alice_disk_storage.clone(),
-        Box::new(MockPeeler),
+        Box::new(PEELER),
     );
     let mut dave = build_client(
         b"dave-measure",
         SqliteAccountStorage::in_memory_for_test().unwrap(),
-        Box::new(MockPeeler),
+        Box::new(PEELER),
     );
     let bob_kp2 = bob.fresh_key_package().unwrap();
     let (measure_gid, created2) = alice_disk
@@ -794,10 +695,10 @@ fn phase1_app_message_at_epoch_refreshes_leaving_anchor_ratchet_state() {
     let mut alice = build_client(
         b"alice-ratchet",
         SqliteAccountStorage::in_memory_for_test().unwrap(),
-        Box::new(MockPeeler),
+        Box::new(PEELER),
     );
     let bob_storage = SqliteAccountStorage::open_encrypted(&bob_path, &key).expect("bob db");
-    let mut bob = build_client(b"bob-ratchet", bob_storage.clone(), Box::new(MockPeeler));
+    let mut bob = build_client(b"bob-ratchet", bob_storage.clone(), Box::new(PEELER));
 
     let bob_kp = bob.fresh_key_package().unwrap();
     let (group_id, created) = alice
@@ -891,12 +792,12 @@ fn phase1_reinit_offer_at_clean_epoch_survives_clean_commit_and_rival_reorg() {
     let first = build_client(
         b"reinit-admin-a",
         SqliteAccountStorage::in_memory_for_test().unwrap(),
-        Box::new(MockPeeler),
+        Box::new(PEELER),
     );
     let second = build_client(
         b"reinit-admin-b",
         SqliteAccountStorage::in_memory_for_test().unwrap(),
-        Box::new(MockPeeler),
+        Box::new(PEELER),
     );
     let (mut alice, mut bob, bob_seed) = if first.self_id().as_slice() > second.self_id().as_slice()
     {
@@ -910,7 +811,7 @@ fn phase1_reinit_offer_at_clean_epoch_survives_clean_commit_and_rival_reorg() {
     let carol_path = dir.path().join("carol-reinit.sqlite3");
     let key = SqlCipherKey::new("phase1-reinit-key").expect("key");
     let carol_storage = SqliteAccountStorage::open_encrypted(&carol_path, &key).expect("carol db");
-    let mut carol = build_client(b"carol-reinit", carol_storage.clone(), Box::new(MockPeeler));
+    let mut carol = build_client(b"carol-reinit", carol_storage.clone(), Box::new(PEELER));
 
     let bob_kp = bob.fresh_key_package().unwrap();
     let carol_kp = carol.fresh_key_package().unwrap();

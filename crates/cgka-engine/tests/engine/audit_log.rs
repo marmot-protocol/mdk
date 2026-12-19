@@ -13,13 +13,9 @@
 use cgka_engine::{Engine, EngineBuilder};
 use cgka_traits::CgkaEngine;
 use cgka_traits::engine::{CreateGroupRequest, SendResult};
-use cgka_traits::error::PeelerError;
-use cgka_traits::group_context::GroupContextSnapshot;
-use cgka_traits::ingest::{IngestOutcome, PeeledMessage};
+use cgka_traits::ingest::IngestOutcome;
 use cgka_traits::peeler::TransportPeeler;
-use cgka_traits::transport::{
-    EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage, TransportSource,
-};
+use cgka_traits::transport::{Timestamp, TransportEnvelope, TransportMessage, TransportSource};
 use cgka_traits::types::{GroupId, MemberId, MessageId};
 use marmot_forensics::{
     AuditEventContext, AuditEventKind, AuditHumanActionContext, AuditRecord, AuditTransportContext,
@@ -28,46 +24,8 @@ use marmot_forensics::{
 use storage_sqlite::SqliteAccountStorage;
 
 use crate::support;
-use support::proof_signer;
 use support::raw_inbox::{join_raw, raw_unseal, seal_and_bind};
-
-fn valid_identity(seed: &[u8]) -> Vec<u8> {
-    use k256::schnorr::SigningKey;
-    use sha2::{Digest, Sha256};
-    let mut counter = 0u64;
-    loop {
-        let mut material = [0u8; 32];
-        let mut hasher = Sha256::new();
-        hasher.update(b"cgka-engine-test-identity-v1");
-        hasher.update(seed);
-        hasher.update(counter.to_be_bytes());
-        material.copy_from_slice(&hasher.finalize());
-        if let Ok(sk) = SigningKey::from_slice(&material) {
-            return sk.verifying_key().to_bytes().to_vec();
-        }
-        counter += 1;
-    }
-}
-
-struct StubPeeler;
-
-impl TransportPeeler for StubPeeler {
-    fn peel_group_message(
-        &self,
-        _msg: &cgka_traits::peeler::PreparedGroupMessage<'_>,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<PeeledMessage, PeelerError> {
-        Err(PeelerError::Backend("test peeler".into()))
-    }
-
-    fn wrap_group_message(
-        &self,
-        _payload: &EncryptedPayload,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<TransportMessage, PeelerError> {
-        Err(PeelerError::Backend("test peeler".into()))
-    }
-}
+use support::{StubPeeler, pad32, proof_signer};
 
 fn current_profile_engine(
     seed: &[u8],
@@ -75,7 +33,7 @@ fn current_profile_engine(
     audit: Option<&SharedRecorder>,
 ) -> Engine<SqliteAccountStorage> {
     let builder = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
-        .identity(valid_identity(seed))
+        .identity(pad32(seed))
         .account_identity_proof_signer(proof_signer(seed))
         .peeler(peeler);
     let builder = match audit {
@@ -204,7 +162,7 @@ fn audit_log_records_ingest_entry_and_outcome_via_jsonl() {
     let path = dir.path().join("audit.jsonl");
     let recorder = support::open_test_audit_recorder(&path, "test-engine-abc");
 
-    let identity = valid_identity(b"self");
+    let identity = pad32(b"self");
     let mut engine = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
         .legacy_compatibility_profile()
         .identity(identity)
@@ -314,7 +272,7 @@ fn epoch_confirmed_inherits_operation_human_action() {
     let path = dir.path().join("audit.jsonl");
     let recorder = support::open_test_audit_recorder(&path, "test-engine-epoch");
 
-    let identity = valid_identity(b"self");
+    let identity = pad32(b"self");
     let mut engine = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
         .legacy_compatibility_profile()
         .identity(identity)
@@ -415,7 +373,7 @@ fn audit_log_records_transport_received_before_ingest_entry() {
     let path = dir.path().join("audit.jsonl");
     let recorder = support::open_test_audit_recorder(&path, "test-engine-wire");
 
-    let identity = valid_identity(b"self");
+    let identity = pad32(b"self");
     let mut engine = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
         .legacy_compatibility_profile()
         .identity(identity)
@@ -685,7 +643,7 @@ fn ignored_replays_record_only_their_outcome() {
     let build = |seed: &[u8], recorder: Option<JsonlRecorder>| {
         let builder = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
             .legacy_compatibility_profile()
-            .identity(valid_identity(seed))
+            .identity(pad32(seed))
             .account_identity_proof_signer(proof_signer(seed))
             .peeler(Box::new(EpochSealedPeeler));
         match recorder {
@@ -839,7 +797,7 @@ fn queued_application_audit_correlates_preparation_after_restart() {
     let db_path = dir.path().join("account.sqlite");
     let audit_path = dir.path().join("audit.jsonl");
     let key = SqlCipherKey::raw([0x42; 32]);
-    let identity = valid_identity(b"queued-audit");
+    let identity = pad32(b"queued-audit");
     let build = || {
         let recorder = JsonlRecorder::open_v5_with_account_ref(
             &audit_path,
@@ -1071,7 +1029,7 @@ fn group_context_names_the_groups_own_ciphersuite() {
     )
     .unwrap();
     let mut engine = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
-        .identity(valid_identity(b"group-suite"))
+        .identity(pad32(b"group-suite"))
         .account_identity_proof_signer(proof_signer(b"group-suite"))
         .peeler(Box::new(StubPeeler))
         .supported_ciphersuites([DEFAULT_CIPHERSUITE, PQ_SUITE])
