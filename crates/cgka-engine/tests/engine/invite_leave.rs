@@ -16,6 +16,7 @@ use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, Requ
 use cgka_traits::engine::{
     CgkaEngine, CreateGroupRequest, KeyPackage, OutboundWelcome, SendIntent, SendResult,
 };
+use cgka_traits::engine_state::PendingStateRef;
 use cgka_traits::error::PeelerError;
 use cgka_traits::group::ProtocolProfile;
 use cgka_traits::group_context::GroupContextSnapshot;
@@ -43,6 +44,9 @@ use sha2::Digest as _;
 use storage_sqlite::SqliteAccountStorage;
 use tls_codec::{Deserialize as _, Serialize as _};
 
+use super::group_creation::{
+    found_group, group_request, publish_invite, publish_legacy_group, stage_legacy_group,
+};
 use crate::support;
 use support::committed_roster::checked_committed_roster;
 use support::proof_signer;
@@ -306,20 +310,27 @@ fn selfremove_registry() -> FeatureRegistry {
     r
 }
 
+fn selfremove_builder(
+    id: &[u8],
+    storage: SqliteAccountStorage,
+) -> EngineBuilder<SqliteAccountStorage> {
+    EngineBuilder::new(storage)
+        .identity(pad32(id))
+        .account_identity_proof_signer(proof_signer(id))
+        .feature_registry(selfremove_registry())
+        .peeler(Box::new(MockPeeler))
+}
+
 fn build_client(id: &[u8]) -> Engine<SqliteAccountStorage> {
-    build_with_storage(id).0
+    build_client_on_storage(id, SqliteAccountStorage::in_memory_for_test().unwrap())
 }
 
 fn build_client_on_storage(
     id: &[u8],
     storage: SqliteAccountStorage,
 ) -> Engine<SqliteAccountStorage> {
-    EngineBuilder::new(storage)
+    selfremove_builder(id, storage)
         .legacy_compatibility_profile()
-        .identity(pad32(id))
-        .account_identity_proof_signer(proof_signer(id))
-        .feature_registry(selfremove_registry())
-        .peeler(Box::new(MockPeeler))
         .build()
         .unwrap()
 }
@@ -334,12 +345,8 @@ fn build_clock_client(
     storage: SqliteAccountStorage,
     clock: &cgka_engine::ManualConvergenceClock,
 ) -> Engine<SqliteAccountStorage> {
-    EngineBuilder::new(storage)
+    selfremove_builder(id, storage)
         .legacy_compatibility_profile()
-        .identity(pad32(id))
-        .account_identity_proof_signer(proof_signer(id))
-        .feature_registry(selfremove_registry())
-        .peeler(Box::new(MockPeeler))
         .convergence_clock(std::sync::Arc::new(clock.clone()))
         .build()
         .unwrap()
@@ -662,6 +669,83 @@ fn converge_buffered_commit(engine: &mut Engine<SqliteAccountStorage>, group_id:
     assert_eq!(result.convergence_status, ConvergenceStatus::Settled);
 }
 
+fn joined_group(
+    creator: &mut Engine<SqliteAccountStorage>,
+    name: &str,
+    peers: &mut [&mut Engine<SqliteAccountStorage>],
+) -> GroupId {
+    joined_group_with_admins(creator, name, vec![], peers)
+}
+
+fn joined_group_with_admins(
+    creator: &mut Engine<SqliteAccountStorage>,
+    name: &str,
+    initial_admins: Vec<MemberId>,
+    peers: &mut [&mut Engine<SqliteAccountStorage>],
+) -> GroupId {
+    let members = peers
+        .iter_mut()
+        .map(|peer| peer.fresh_key_package().unwrap())
+        .collect();
+    let (id, welcomes) = publish_legacy_group(
+        creator,
+        CreateGroupRequest {
+            initial_admins,
+            ..group_request(name, members)
+        },
+    );
+    let mut welcomes = welcomes.into_iter();
+    for peer in peers {
+        join_raw(peer, welcomes.next().expect("Welcome for each invitee")).unwrap();
+    }
+    id
+}
+
+fn invite_welcome(
+    creator: &mut Engine<SqliteAccountStorage>,
+    group_id: &GroupId,
+    invitee: &mut Engine<SqliteAccountStorage>,
+) -> TransportMessage {
+    let (_, mut welcomes) = publish_invite(
+        creator,
+        group_id,
+        vec![invitee.fresh_key_package().unwrap()],
+    );
+    welcomes.remove(0)
+}
+
+fn stage_removal(
+    admin: &mut Engine<SqliteAccountStorage>,
+    group_id: &GroupId,
+    members: Vec<MemberId>,
+) -> (TransportMessage, PendingStateRef, Vec<OutboundWelcome>) {
+    let result = admin
+        .send(SendIntent::RemoveMembers {
+            group_id: group_id.clone(),
+            members,
+        })
+        .unwrap();
+    let SendResult::GroupEvolution {
+        msg,
+        welcomes,
+        pending,
+    } = result
+    else {
+        panic!("expected removal commit, got {result:?}");
+    };
+    (msg, pending, welcomes)
+}
+
+fn publish_removal(
+    admin: &mut Engine<SqliteAccountStorage>,
+    group_id: &GroupId,
+    members: Vec<MemberId>,
+) -> TransportMessage {
+    let (msg, pending, _) = stage_removal(admin, group_id, members);
+    admin.confirm_published(pending).unwrap();
+    msg
+}
+
 // ── Invite ──────────────────────────────────────────────────────────────────
 
 #[derive(Clone, Copy)]
@@ -700,12 +784,8 @@ fn rejoin_fixture(
         if matches!(mode, RejoinFixture::AccountDevicesMember) {
             supported.push(cgka_traits::app_components::ACCOUNT_DEVICES_COMPONENT_ID);
         }
-        let engine = EngineBuilder::new(storage.clone())
-            .identity(pad32(label))
-            .account_identity_proof_signer(proof_signer(label))
-            .feature_registry(selfremove_registry())
+        let engine = selfremove_builder(label, storage.clone())
             .supported_app_components(supported)
-            .peeler(Box::new(MockPeeler))
             .build()
             .unwrap();
         (engine, storage)
@@ -715,24 +795,17 @@ fn rejoin_fixture(
     let (mut sibling, _) = client(b"recovery-member");
     let target_kp = target.fresh_key_package().unwrap();
     let sibling_kp = sibling.fresh_key_package().unwrap();
-    let (group_id, created) = admin
-        .create_group(CreateGroupRequest {
-            name: "member recovery".into(),
-            description: String::new(),
-            members: vec![target_kp, sibling_kp],
-            required_features: vec![],
-            app_components: vec![],
+    let (group_id, mut welcomes) = found_group(
+        &mut admin,
+        CreateGroupRequest {
             initial_admins: if matches!(mode, RejoinFixture::Admin) {
                 vec![target.self_id()]
             } else {
                 vec![]
             },
-        })
-        .unwrap();
-    let SendResult::FoundingGroupCreated { welcomes } = created else {
-        panic!("current profile founding group")
-    };
-    let mut welcomes = seal_and_bind(&mut admin, &welcomes);
+            ..group_request("member recovery", vec![target_kp, sibling_kp])
+        },
+    );
     join_raw(&mut target, welcomes.remove(0)).unwrap();
     join_raw(&mut sibling, welcomes.remove(0)).unwrap();
     for (_, welcome) in admin.outstanding_sent_welcomes().unwrap() {
@@ -1247,42 +1320,16 @@ fn member_recovery_reused_leaf() {
     let (mut admin, storage, mut removed, _, group_id, target_storage) = member_recovery_fixture();
     let old_index = removed.own_leaf_index(&group_id).unwrap();
     let old_device = removed.own_recovery_key_hash(&group_id).unwrap();
-    let SendResult::GroupEvolution { pending, .. } = admin
-        .send(SendIntent::RemoveMembers {
-            group_id: group_id.clone(),
-            members: vec![removed.self_id()],
-        })
-        .unwrap()
-    else {
-        panic!("remove offline device account")
-    };
-    admin.confirm_published(pending).unwrap();
+    publish_removal(&mut admin, &group_id, vec![removed.self_id()]);
     // A newly installed device has the same account credential but a distinct
     // durable MLS signing key. Its Add reuses the removed device's blank index.
-    let mut replacement = EngineBuilder::new(SqliteAccountStorage::in_memory().unwrap())
-        .identity(pad32(b"recovery-member"))
-        .account_identity_proof_signer(proof_signer(b"recovery-member"))
-        .feature_registry(selfremove_registry())
-        .peeler(Box::new(MockPeeler))
-        .build()
-        .unwrap();
+    let mut replacement = current_device_on(
+        b"recovery-member",
+        SqliteAccountStorage::in_memory().unwrap(),
+    );
     assert_eq!(replacement.self_id(), removed.self_id());
-    let replacement_kp = replacement.fresh_key_package().unwrap();
-    let SendResult::GroupEvolution {
-        pending, welcomes, ..
-    } = admin
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![replacement_kp],
-            initial_admins: vec![],
-        })
-        .unwrap()
-    else {
-        panic!("invite replacement device")
-    };
-    let mut welcomes = seal_and_bind(&mut admin, &welcomes);
-    admin.confirm_published(pending).unwrap();
-    join_raw(&mut replacement, welcomes.remove(0)).unwrap();
+    let welcome = invite_welcome(&mut admin, &group_id, &mut replacement);
+    join_raw(&mut replacement, welcome).unwrap();
     assert_eq!(replacement.own_leaf_index(&group_id).unwrap(), old_index);
     assert!(matches!(
         admin.group_recovery_source(&group_id, &removed.self_id(), &old_device),
@@ -1466,13 +1513,7 @@ fn recovery_halted_coordinator() {
     let mut record = storage.get_group(&group_id).unwrap();
     record.unrecoverable = true;
     storage.put_group(&record).unwrap();
-    let mut admin = EngineBuilder::new(storage.clone())
-        .identity(pad32(b"recovery-admin"))
-        .account_identity_proof_signer(proof_signer(b"recovery-admin"))
-        .feature_registry(selfremove_registry())
-        .peeler(Box::new(MockPeeler))
-        .build()
-        .unwrap();
+    let mut admin = current_device_on(b"recovery-admin", storage.clone());
     admin.hydrate_all_stored_groups().unwrap();
     let refusal = admin
         .group_recovery_source(&group_id, &target.self_id(), &device_key)
@@ -1500,16 +1541,7 @@ fn recovery_removed_coordinator() {
         source,
         target.fresh_key_package().unwrap(),
     );
-    let SendResult::GroupEvolution { msg, pending, .. } = target
-        .send(SendIntent::RemoveMembers {
-            group_id: group_id.clone(),
-            members: vec![admin.self_id()],
-        })
-        .unwrap()
-    else {
-        panic!("remove coordinator")
-    };
-    target.confirm_published(pending).unwrap();
+    let msg = publish_removal(&mut target, &group_id, vec![admin.self_id()]);
     admin.ingest(msg).unwrap();
     converge_buffered_commit(&mut admin, &group_id);
     let record = storage.get_group(&group_id).unwrap();
@@ -1694,12 +1726,8 @@ fn recovery_device_group_refusal() {
             .into_iter()
             .collect();
         supported.extend([ACCOUNT_DEVICES_COMPONENT_ID, DEVICE_ROSTER_COMPONENT_ID]);
-        let engine = EngineBuilder::new(storage.clone())
-            .identity(pad32(b"recovery-device-account"))
-            .account_identity_proof_signer(proof_signer(b"recovery-device-account"))
-            .feature_registry(selfremove_registry())
+        let engine = selfremove_builder(b"recovery-device-account", storage.clone())
             .supported_app_components(supported)
-            .peeler(Box::new(MockPeeler))
             .build()
             .unwrap();
         (engine, storage)
@@ -1735,15 +1763,11 @@ fn recovery_device_group_refusal() {
     let (group_id, created) = admin
         .create_group_with_chosen_id_and_audit_context(
             CreateGroupRequest {
-                name: "device recovery refusal".into(),
-                description: String::new(),
-                members: vec![key_package],
-                required_features: vec![],
                 app_components: vec![AppComponentData {
                     component_id: DEVICE_ROSTER_COMPONENT_ID,
                     data: encode_device_roster_v1(&roster).unwrap(),
                 }],
-                initial_admins: vec![],
+                ..group_request("device recovery refusal", vec![key_package])
             },
             chosen,
             Some(encode_device_roster_update_v1(&update).unwrap()),
@@ -1834,22 +1858,12 @@ fn recovery_device_group_refusal() {
 fn recovery_legacy_coordinator() {
     let (mut admin, storage) = build_with_storage(b"recovery-legacy-admin");
     let (mut target, target_storage) = build_with_storage(b"recovery-legacy-target");
-    let (group_id, created) = admin
-        .create_group(CreateGroupRequest {
-            name: "legacy recovery coordinator".into(),
-            description: String::new(),
-            members: vec![target.fresh_key_package().unwrap()],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![target.self_id()],
-        })
-        .unwrap();
-    let SendResult::GroupCreated { welcomes, pending } = created else {
-        panic!("legacy group")
-    };
-    let mut welcomes = seal_and_bind(&mut admin, &welcomes);
-    admin.confirm_published(pending).unwrap();
-    join_raw(&mut target, welcomes.remove(0)).unwrap();
+    let group_id = joined_group_with_admins(
+        &mut admin,
+        "legacy recovery coordinator",
+        vec![target.self_id()],
+        &mut [&mut target],
+    );
     let target_key = target.own_recovery_key_hash(&group_id).unwrap();
     let source = admin
         .group_recovery_source(&group_id, &target.self_id(), &target_key)
@@ -1863,12 +1877,8 @@ fn recovery_legacy_coordinator() {
         target.fresh_key_package().unwrap(),
     );
     drop(admin);
-    let mut admin = EngineBuilder::new(storage.clone())
-        .identity(pad32(b"recovery-legacy-admin"))
-        .account_identity_proof_signer(proof_signer(b"recovery-legacy-admin"))
-        .feature_registry(selfremove_registry())
+    let mut admin = selfremove_builder(b"recovery-legacy-admin", storage.clone())
         .protocol_profile(ProtocolProfile::Current)
-        .peeler(Box::new(MockPeeler))
         .build()
         .unwrap();
     admin.hydrate_all_stored_groups().unwrap();
@@ -1913,16 +1923,7 @@ fn recovery_legacy_coordinator() {
     );
     let (native, _) = load_group_and_signer(&storage, &admin.self_id(), &group_id);
     assert!(native.pending_commit().is_none());
-    let SendResult::GroupEvolution { msg, pending, .. } = target
-        .send(SendIntent::RemoveMembers {
-            group_id: group_id.clone(),
-            members: vec![admin.self_id()],
-        })
-        .unwrap()
-    else {
-        panic!("remove legacy coordinator")
-    };
-    target.confirm_published(pending).unwrap();
+    let msg = publish_removal(&mut target, &group_id, vec![admin.self_id()]);
     admin.ingest(msg).unwrap();
     converge_buffered_commit(&mut admin, &group_id);
     assert!(storage.get_group(&group_id).unwrap().removed);
@@ -1970,13 +1971,10 @@ fn member_recovery_refuses_stale() {
             .is_ok(),
         "a healthy admin can recover another leaf of its account"
     );
-    let mut outsider = EngineBuilder::new(SqliteAccountStorage::in_memory().unwrap())
-        .identity(pad32(b"recovery-outsider"))
-        .account_identity_proof_signer(proof_signer(b"recovery-outsider"))
-        .feature_registry(selfremove_registry())
-        .peeler(Box::new(MockPeeler))
-        .build()
-        .unwrap();
+    let mut outsider = current_device_on(
+        b"recovery-outsider",
+        SqliteAccountStorage::in_memory().unwrap(),
+    );
     let foreign = outsider.fresh_key_package().unwrap();
     assert_eq!(foreign.protocol_profile, ProtocolProfile::Current);
     assert!(
@@ -2094,16 +2092,7 @@ fn member_recovery_refuses_stale() {
             &target.own_recovery_key_hash(&group_id).unwrap(),
         )
         .unwrap();
-    let SendResult::GroupEvolution { pending, .. } = admin
-        .send(SendIntent::RemoveMembers {
-            group_id: group_id.clone(),
-            members: vec![target.self_id()],
-        })
-        .unwrap()
-    else {
-        panic!("remove account")
-    };
-    admin.confirm_published(pending).unwrap();
+    publish_removal(&mut admin, &group_id, vec![target.self_id()]);
     assert!(
         admin
             .group_recovery_source(
@@ -2237,11 +2226,7 @@ fn sibling_device_membership_preserves_activity_targets() {
         // Use current-profile proofs and independent stores: duplicate signature
         // keys are forbidden, but distinct devices may authenticate the same account.
         let current_device = |label: &[u8]| {
-            EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
-                .identity(pad32(label))
-                .account_identity_proof_signer(proof_signer(label))
-                .feature_registry(selfremove_registry())
-                .peeler(Box::new(MockPeeler))
+            selfremove_builder(label, SqliteAccountStorage::in_memory_for_test().unwrap())
                 .convergence_clock(std::sync::Arc::new(clock.clone()))
                 .build()
                 .unwrap()
@@ -2251,20 +2236,8 @@ fn sibling_device_membership_preserves_activity_targets() {
         let mut bob_sibling = current_device(b"bob");
         assert_eq!(bob.self_id(), bob_sibling.self_id());
         let bob_kp = bob.fresh_key_package().unwrap();
-        let (group_id, created) = alice
-            .create_group(CreateGroupRequest {
-                name: "siblings".into(),
-                description: "".into(),
-                members: vec![bob_kp],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            })
-            .unwrap();
-        let SendResult::FoundingGroupCreated { welcomes } = created else {
-            panic!("current-profile founding group")
-        };
-        let mut welcomes = seal_and_bind(&mut alice, &welcomes);
+        let (group_id, mut welcomes) =
+            found_group(&mut alice, group_request("siblings", vec![bob_kp]));
         join_raw(&mut bob, welcomes.remove(0)).unwrap();
         alice.drain_events();
         bob.drain_events();
@@ -2299,25 +2272,13 @@ fn sibling_device_membership_preserves_activity_targets() {
             assert_eq!(rows.len(), 1, "one shared activity: {events:?}");
             rows.into_iter().next().unwrap()
         };
-        let kp = bob_sibling.fresh_key_package().unwrap();
-        let SendResult::GroupEvolution {
-            msg,
-            pending,
-            welcomes,
-        } = alice
-            .send(SendIntent::Invite {
-                group_id: group_id.clone(),
-                key_packages: vec![kp],
-                initial_admins: vec![],
-            })
-            .unwrap()
-        else {
-            panic!("sibling-device invitation")
-        };
-        let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-        alice.confirm_published(pending).unwrap();
+        let (msg, mut welcomes) = publish_invite(
+            &mut alice,
+            &group_id,
+            vec![bob_sibling.fresh_key_package().unwrap()],
+        );
         join_raw(&mut bob_sibling, welcomes.remove(0)).unwrap();
-        bob.ingest(route_group_commit(msg, &group_id)).unwrap();
+        bob.ingest(route_group_message(msg, &group_id)).unwrap();
         converge_buffered_commit(&mut bob, &group_id);
         let added = GroupStateChange::MemberAdded {
             member: bob.self_id(),
@@ -2327,17 +2288,8 @@ fn sibling_device_membership_preserves_activity_targets() {
         }
 
         if !voluntary_leave {
-            let SendResult::GroupEvolution { msg, pending, .. } = alice
-                .send(SendIntent::RemoveMembers {
-                    group_id: group_id.clone(),
-                    members: vec![bob.self_id()],
-                })
-                .unwrap()
-            else {
-                panic!("remove both account leaves")
-            };
-            alice.confirm_published(pending).unwrap();
-            bob.ingest(route_group_commit(msg, &group_id)).unwrap();
+            let msg = publish_removal(&mut alice, &group_id, vec![bob.self_id()]);
+            bob.ingest(route_group_message(msg, &group_id)).unwrap();
             converge_buffered_commit(&mut bob, &group_id);
             let removed = GroupStateChange::MemberRemoved {
                 member: bob.self_id(),
@@ -2358,7 +2310,7 @@ fn sibling_device_membership_preserves_activity_targets() {
         else {
             panic!("sibling-device SelfRemove")
         };
-        let proposal = route_group_commit(msg, &group_id);
+        let proposal = route_group_message(msg, &group_id);
         bob.ingest(proposal.clone()).unwrap();
         alice.ingest(proposal).unwrap();
         advance_selfremove_auto_commit(&mut alice, &group_id, &clock);
@@ -2375,7 +2327,7 @@ fn sibling_device_membership_preserves_activity_targets() {
         );
         alice.confirm_published(publication.pending).unwrap();
         bob_sibling
-            .ingest(route_group_commit(publication.msg.clone(), &group_id))
+            .ingest(route_group_message(publication.msg.clone(), &group_id))
             .unwrap();
         converge_buffered_commit(&mut bob_sibling, &group_id);
         assert!(bob_sibling.group_record(&group_id).unwrap().removed);
@@ -2385,7 +2337,7 @@ fn sibling_device_membership_preserves_activity_targets() {
                 .iter()
                 .any(|event| matches!(event, GroupEvent::LocalGroupCopyTerminated { .. }))
         );
-        bob.ingest(route_group_commit(publication.msg, &group_id))
+        bob.ingest(route_group_message(publication.msg, &group_id))
             .unwrap();
         converge_buffered_commit(&mut bob, &group_id);
         let left = GroupStateChange::MemberLeft {
@@ -2402,13 +2354,7 @@ fn sibling_device_membership_preserves_activity_targets() {
 }
 
 fn current_device_on(label: &[u8], storage: SqliteAccountStorage) -> Engine<SqliteAccountStorage> {
-    EngineBuilder::new(storage)
-        .identity(pad32(label))
-        .account_identity_proof_signer(proof_signer(label))
-        .feature_registry(selfremove_registry())
-        .peeler(Box::new(MockPeeler))
-        .build()
-        .unwrap()
+    selfremove_builder(label, storage).build().unwrap()
 }
 
 /// A group in which bob's account holds two leaves: `bob` and `bob_sibling`
@@ -2435,44 +2381,29 @@ fn two_device_account_group() -> TwoDeviceAccountGroup {
     let carol_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut carol = current_device_on(b"carol", carol_storage.clone());
     // One invitee per Welcome: the mock peeler names a Welcome by its bytes.
-    let (group_id, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "two-device account".into(),
-            description: "".into(),
-            members: vec![carol.fresh_key_package().unwrap()],
-            required_features: vec![],
-            app_components: vec![],
+    let (group_id, mut welcomes) = found_group(
+        &mut alice,
+        CreateGroupRequest {
             initial_admins: vec![carol.self_id()],
-        })
-        .unwrap();
-    let SendResult::FoundingGroupCreated { welcomes } = created else {
-        panic!("current-profile founding group")
-    };
-    let mut welcomes = seal_and_bind(&mut alice, &welcomes);
+            ..group_request(
+                "two-device account",
+                vec![carol.fresh_key_package().unwrap()],
+            )
+        },
+    );
     join_raw(&mut carol, welcomes.remove(0)).unwrap();
 
     let mut joined = vec![&mut carol];
     for device in [&mut bob, &mut bob_sibling] {
-        let SendResult::GroupEvolution {
-            msg,
-            pending,
-            welcomes,
-        } = alice
-            .send(SendIntent::Invite {
-                group_id: group_id.clone(),
-                key_packages: vec![device.fresh_key_package().unwrap()],
-                initial_admins: vec![],
-            })
-            .unwrap()
-        else {
-            panic!("device invitation")
-        };
-        let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-        alice.confirm_published(pending).unwrap();
+        let (msg, mut welcomes) = publish_invite(
+            &mut alice,
+            &group_id,
+            vec![device.fresh_key_package().unwrap()],
+        );
         join_raw(device, welcomes.remove(0)).unwrap();
         for member in &mut joined {
             member
-                .ingest(route_group_commit(msg.clone(), &group_id))
+                .ingest(route_group_message(msg.clone(), &group_id))
                 .unwrap();
             converge_buffered_commit(member, &group_id);
         }
@@ -2656,24 +2587,8 @@ fn removed_device_rejoins_without_confirmation_while_its_sibling_stays() {
     } = fixture;
     realized_removal(&mut bob_sibling, &group_id, true);
 
-    let SendResult::GroupEvolution {
-        pending, welcomes, ..
-    } = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![bob_sibling.fresh_key_package().unwrap()],
-            initial_admins: vec![],
-        })
-        .unwrap()
-    else {
-        panic!("re-add the removed device")
-    };
-    let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    assert_eq!(
-        join_raw(&mut bob_sibling, welcomes.remove(0)).unwrap(),
-        group_id
-    );
+    let welcome = invite_welcome(&mut alice, &group_id, &mut bob_sibling);
+    assert_eq!(join_raw(&mut bob_sibling, welcome).unwrap(), group_id);
     assert!(!bob_sibling.group_record(&group_id).unwrap().removed);
     assert!(
         bob_sibling
@@ -2759,16 +2674,7 @@ fn removing_an_account_removes_every_device_leaf_in_one_commit() {
     ];
     bob_leaves.sort_unstable();
 
-    let SendResult::GroupEvolution { msg, pending, .. } = alice
-        .send(SendIntent::RemoveMembers {
-            group_id: group_id.clone(),
-            members: vec![bob_id.clone()],
-        })
-        .unwrap()
-    else {
-        panic!("remove the account")
-    };
-    alice.confirm_published(pending).unwrap();
+    let msg = publish_removal(&mut alice, &group_id, vec![bob_id.clone()]);
     let account_removal = |events: &[GroupEvent]| {
         events.iter().any(|event| matches!(
             event,
@@ -2790,7 +2696,7 @@ fn removing_an_account_removes_every_device_leaf_in_one_commit() {
             .any(|member| member.id == bob_id)
     );
 
-    let routed = route_group_commit(msg, &group_id);
+    let routed = route_group_message(msg, &group_id);
     carol.ingest(routed.clone()).unwrap();
     converge_buffered_commit(&mut carol, &group_id);
     let carol_events = carol.drain_events();
@@ -2808,29 +2714,7 @@ fn invite_adds_third_member_and_advances_epoch() {
     let (mut bob, bob_storage) = build_with_storage(b"bob");
     let (mut carol, carol_storage) = build_with_storage(b"carol");
 
-    // Create a(lice)+b(ob) group.
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, create_result) = alice
-        .create_group(CreateGroupRequest {
-            name: "test".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-
-    let pending = match &create_result {
-        SendResult::GroupCreated { pending, .. } => *pending,
-        _ => unreachable!(),
-    };
-    let welcome_for_bob = match create_result {
-        SendResult::GroupCreated { welcomes, .. } => seal_and_bind(&mut alice, &welcomes).remove(0),
-        _ => unreachable!(),
-    };
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcome_for_bob).unwrap();
+    let group_id = joined_group(&mut alice, "test", &mut [&mut bob]);
     let joined = checked_committed_roster(&bob, &bob_storage, &group_id);
     assert_eq!(joined.members.ids().len(), 2);
 
@@ -2862,12 +2746,7 @@ fn invite_adds_third_member_and_advances_epoch() {
     assert_eq!(carol.epoch(&group_id).unwrap().0, 2);
 
     // Bob ingests the commit → epoch advances; MemberAdded fires.
-    let routed_commit = TransportMessage {
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-        ..commit
-    };
+    let routed_commit = route_group_message(commit, &group_id);
     let outcome = bob.ingest(routed_commit).unwrap();
     assert!(matches!(outcome, IngestOutcome::Buffered { .. }));
     converge_buffered_commit(&mut bob, &group_id);
@@ -2913,19 +2792,10 @@ fn invite_of_several_devices_projects_every_leaf_while_pending() {
     let mut bob = build_client(b"bob");
     let mut carol_phone = build_client(b"carol");
     let mut carol_laptop = build_client(b"carol");
-    let (group_id, create_result) = alice
-        .create_group(CreateGroupRequest {
-            name: "test".into(),
-            description: "".into(),
-            members: vec![bob.fresh_key_package().unwrap()],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let SendResult::GroupCreated { pending, .. } = create_result else {
-        panic!("expected GroupCreated")
-    };
+    let (group_id, pending, _) = stage_legacy_group(
+        &mut alice,
+        group_request("test", vec![bob.fresh_key_package().unwrap()]),
+    );
     alice.confirm_published(pending).unwrap();
 
     let invite_result = alice
@@ -2972,19 +2842,10 @@ fn invite_adds_only_devices_not_already_in_the_group() {
     let mut alice = build_client(b"alice");
     let mut bob_phone = build_client(b"bob");
     let mut bob_laptop = build_client(b"bob");
-    let (group_id, create_result) = alice
-        .create_group(CreateGroupRequest {
-            name: "test".into(),
-            description: "".into(),
-            members: vec![bob_phone.fresh_key_package().unwrap()],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let SendResult::GroupCreated { pending, .. } = create_result else {
-        panic!("expected GroupCreated")
-    };
+    let (group_id, pending, _) = stage_legacy_group(
+        &mut alice,
+        group_request("test", vec![bob_phone.fresh_key_package().unwrap()]),
+    );
     alice.confirm_published(pending).unwrap();
     let epoch = alice.epoch(&group_id).unwrap();
 
@@ -3034,25 +2895,7 @@ fn invite_with_initial_admin_grants_admin_in_the_invite_commit() {
     let mut bob = build_client(b"invite-admin-bob");
     let mut carol = build_client(b"invite-admin-carol");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, create_result) = alice
-        .create_group(CreateGroupRequest {
-            name: "invite-with-admin".into(),
-            description: String::new(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (welcome_for_bob, create_pending) = match create_result {
-        SendResult::GroupCreated { welcomes, pending } => {
-            (seal_and_bind(&mut alice, &welcomes).remove(0), pending)
-        }
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    alice.confirm_published(create_pending).unwrap();
-    join_raw(&mut bob, welcome_for_bob).unwrap();
+    let group_id = joined_group(&mut alice, "invite-with-admin", &mut [&mut bob]);
     let epoch_before_invite = alice.epoch(&group_id).unwrap();
     let alice_admin: [u8; 32] = alice
         .self_id()
@@ -3116,12 +2959,7 @@ fn invite_with_initial_admin_grants_admin_in_the_invite_commit() {
     carol_admins.sort();
     assert_eq!(carol_admins, expected_admins);
 
-    let routed_commit = TransportMessage {
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-        ..commit
-    };
+    let routed_commit = route_group_message(commit, &group_id);
     let outcome = bob.ingest(routed_commit).unwrap();
     assert!(matches!(outcome, IngestOutcome::Buffered { .. }));
     converge_buffered_commit(&mut bob, &group_id);
@@ -3144,20 +2982,10 @@ fn invite_rejects_initial_admin_who_is_not_an_invitee() {
     let mut carol = build_client(b"invite-admin-reject-carol");
 
     let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, create_result) = alice
-        .create_group(CreateGroupRequest {
-            name: "invite-admin-reject".into(),
-            description: String::new(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let pending = match create_result {
-        SendResult::GroupCreated { pending, .. } => pending,
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
+    let (group_id, pending, _) = stage_legacy_group(
+        &mut alice,
+        group_request("invite-admin-reject", vec![bob_kp]),
+    );
     alice.confirm_published(pending).unwrap();
 
     let carol_kp = carol.fresh_key_package().unwrap();
@@ -3180,33 +3008,11 @@ fn strict_cutover_rejects_inbound_adds_to_legacy_groups_during_convergence() {
     let (mut bob, bob_storage) = build_with_storage(b"strict-inbound-bob");
     let mut carol = build_client(b"strict-inbound-carol");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "frozen legacy membership".into(),
-            description: String::new(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (welcome, pending) = match created {
-        SendResult::GroupCreated { welcomes, pending } => {
-            (seal_and_bind(&mut alice, &welcomes).remove(0), pending)
-        }
-        other => panic!("expected legacy GroupCreated, got {other:?}"),
-    };
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcome).unwrap();
+    let group_id = joined_group(&mut alice, "frozen legacy membership", &mut [&mut bob]);
     drop(bob);
 
-    let mut bob = EngineBuilder::new(bob_storage)
-        .identity(pad32(b"strict-inbound-bob"))
-        .account_identity_proof_signer(proof_signer(b"strict-inbound-bob"))
-        .feature_registry(selfremove_registry())
+    let mut bob = selfremove_builder(b"strict-inbound-bob", bob_storage)
         .protocol_profile(ProtocolProfile::Current)
-        .peeler(Box::new(MockPeeler))
         .build()
         .unwrap();
     bob.hydrate_all_stored_groups().unwrap();
@@ -3230,36 +3036,22 @@ fn strict_cutover_rejects_inbound_adds_to_legacy_groups_during_convergence() {
     alice.confirm_published(precursor_pending).unwrap();
 
     let carol_kp = carol.fresh_key_package().unwrap();
-    let invited = alice
-        .send(SendIntent::Invite {
+    let commit = commit_and_confirm(
+        &mut alice,
+        SendIntent::Invite {
             group_id: group_id.clone(),
             key_packages: vec![carol_kp],
             initial_admins: vec![],
-        })
-        .unwrap();
-    let (commit, pending) = match invited {
-        SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
-        other => panic!("expected legacy GroupEvolution, got {other:?}"),
-    };
-    alice.confirm_published(pending).unwrap();
-
-    let routed_commit = TransportMessage {
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
         },
-        ..commit
-    };
+    );
+
+    let routed_commit = route_group_message(commit, &group_id);
     let outcome = bob.ingest(routed_commit).unwrap();
     assert!(
         matches!(outcome, IngestOutcome::Buffered { .. }),
         "expected buffered legacy Add commit, got {outcome:?}"
     );
-    let routed_precursor = TransportMessage {
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-        ..precursor_commit
-    };
+    let routed_precursor = route_group_message(precursor_commit, &group_id);
     let outcome = bob.ingest(routed_precursor).unwrap();
     assert!(matches!(outcome, IngestOutcome::Buffered { .. }));
 
@@ -3291,33 +3083,16 @@ fn strict_cutover_add_replay_retires_raw_and_content_rows() {
     let (mut bob, bob_storage) = build_with_storage(b"strict-replay-bob");
     let mut carol = build_client(b"strict-replay-carol");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "frozen replay membership".into(),
-            description: String::new(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![bob.self_id().clone()],
-        })
-        .unwrap();
-    let (welcome, create_pending) = match created {
-        SendResult::GroupCreated { welcomes, pending } => {
-            (seal_and_bind(&mut alice, &welcomes).remove(0), pending)
-        }
-        other => panic!("expected legacy GroupCreated, got {other:?}"),
-    };
-    alice.confirm_published(create_pending).unwrap();
-    join_raw(&mut bob, welcome).unwrap();
+    let group_id = joined_group_with_admins(
+        &mut alice,
+        "frozen replay membership",
+        vec![bob.self_id()],
+        &mut [&mut bob],
+    );
     drop(bob);
 
-    let mut bob = EngineBuilder::new(bob_storage.clone())
-        .identity(pad32(b"strict-replay-bob"))
-        .account_identity_proof_signer(proof_signer(b"strict-replay-bob"))
-        .feature_registry(selfremove_registry())
+    let mut bob = selfremove_builder(b"strict-replay-bob", bob_storage.clone())
         .protocol_profile(ProtocolProfile::Current)
-        .peeler(Box::new(MockPeeler))
         .build()
         .unwrap();
     bob.hydrate_all_stored_groups().unwrap();
@@ -3367,25 +3142,12 @@ fn strict_cutover_replay_rejects_standalone_legacy_add_proposal_with_direct_pari
     let (mut bob, bob_storage) = build_with_storage(b"strict-standalone-bob");
     let mut carol = build_client(b"strict-standalone-carol");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "strict standalone replay parity".into(),
-            description: String::new(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![bob.self_id().clone()],
-        })
-        .unwrap();
-    let (welcome, create_pending) = match created {
-        SendResult::GroupCreated { welcomes, pending } => {
-            (seal_and_bind(&mut alice, &welcomes).remove(0), pending)
-        }
-        other => panic!("expected legacy GroupCreated, got {other:?}"),
-    };
-    alice.confirm_published(create_pending).unwrap();
-    join_raw(&mut bob, welcome).unwrap();
+    let group_id = joined_group_with_admins(
+        &mut alice,
+        "strict standalone replay parity",
+        vec![bob.self_id()],
+        &mut [&mut bob],
+    );
     drop(bob);
 
     let carol_kp = carol.fresh_key_package().unwrap();
@@ -3410,12 +3172,8 @@ fn strict_cutover_replay_rejects_standalone_legacy_add_proposal_with_direct_pari
     let audit_path = audit_dir.path().join("audit.jsonl");
     let recorder =
         marmot_forensics::JsonlRecorder::open(&audit_path, "bob-standalone-parity".into()).unwrap();
-    let mut bob = EngineBuilder::new(bob_storage.clone())
-        .identity(pad32(b"strict-standalone-bob"))
-        .account_identity_proof_signer(proof_signer(b"strict-standalone-bob"))
-        .feature_registry(selfremove_registry())
+    let mut bob = selfremove_builder(b"strict-standalone-bob", bob_storage.clone())
         .protocol_profile(ProtocolProfile::Current)
-        .peeler(Box::new(MockPeeler))
         .recorder(Box::new(recorder))
         .build()
         .unwrap();
@@ -3424,38 +3182,11 @@ fn strict_cutover_replay_rejects_standalone_legacy_add_proposal_with_direct_pari
     // Advance Alice 1 -> 2 (`c1`, withheld from Bob) and 2 -> 3 (`c2`, delivered to Bob) so
     // Bob opens a genuine convergence pass starting at epoch 1 where no epoch-1 commit exists
     // (`seen_paths.len() == 1`), exercising standalone proposal screening at `starting_epoch`.
-    let c1_pending = match alice
-        .send(SendIntent::UpdateGroupData {
-            group_id: group_id.clone(),
-            name: Some("withheld epoch 1->2".into()),
-            description: None,
-        })
-        .unwrap()
-    {
-        SendResult::GroupEvolution { pending, .. } => pending,
-        other => panic!("expected withheld GroupEvolution, got {other:?}"),
-    };
-    alice.confirm_published(c1_pending).unwrap();
-    let (c2, c2_pending) = match alice
-        .send(SendIntent::UpdateGroupData {
-            group_id: group_id.clone(),
-            name: Some("delivered epoch 2->3".into()),
-            description: None,
-        })
-        .unwrap()
-    {
-        SendResult::GroupEvolution { msg, pending, .. } => (
-            TransportMessage {
-                envelope: TransportEnvelope::GroupMessage {
-                    transport_group_id: group_id.as_slice().to_vec(),
-                },
-                ..msg
-            },
-            pending,
-        ),
-        other => panic!("expected delivered GroupEvolution, got {other:?}"),
-    };
-    alice.confirm_published(c2_pending).unwrap();
+    publish_rename(&mut alice, &group_id, "withheld epoch 1->2");
+    let c2 = route_group_message(
+        publish_rename(&mut alice, &group_id, "delivered epoch 2->3"),
+        &group_id,
+    );
     assert!(matches!(
         bob.ingest(c2).unwrap(),
         IngestOutcome::Buffered { .. }
@@ -3505,51 +3236,19 @@ fn strict_cutover_rejected_legacy_add_proposal_does_not_poison_valid_sibling_com
     let (mut dave, _dave_storage) = build_with_storage(b"strict-sibling-dave");
     let mut carol = build_client(b"strict-sibling-carol");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let dave_kp = dave.fresh_key_package().unwrap();
-    let (group_id, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "sibling commit survival".into(),
-            description: String::new(),
-            members: vec![bob_kp, dave_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![bob.self_id().clone(), dave.self_id().clone()],
-        })
-        .unwrap();
-    let (welcome_bob, welcome_dave, create_pending) = match created {
-        SendResult::GroupCreated { welcomes, pending } => {
-            let mut sealed = seal_and_bind(&mut alice, &welcomes);
-            (sealed.remove(0), sealed.remove(0), pending)
-        }
-        other => panic!("expected legacy GroupCreated, got {other:?}"),
-    };
-    alice.confirm_published(create_pending).unwrap();
-    join_raw(&mut bob, welcome_bob).unwrap();
-    join_raw(&mut dave, welcome_dave).unwrap();
+    let group_id = joined_group_with_admins(
+        &mut alice,
+        "sibling commit survival",
+        vec![bob.self_id(), dave.self_id()],
+        &mut [&mut bob, &mut dave],
+    );
 
     // Advance all three members from epoch 1 to epoch 2 on Legacy first, then upgrade Bob to
     // strict-cutover Current profile.
-    let (c_pre, pre_pending) = match alice
-        .send(SendIntent::UpdateGroupData {
-            group_id: group_id.clone(),
-            name: Some("precursor".into()),
-            description: None,
-        })
-        .unwrap()
-    {
-        SendResult::GroupEvolution { msg, pending, .. } => (
-            TransportMessage {
-                envelope: TransportEnvelope::GroupMessage {
-                    transport_group_id: group_id.as_slice().to_vec(),
-                },
-                ..msg
-            },
-            pending,
-        ),
-        other => panic!("expected precursor GroupEvolution, got {other:?}"),
-    };
-    alice.confirm_published(pre_pending).unwrap();
+    let c_pre = route_group_message(
+        publish_rename(&mut alice, &group_id, "precursor"),
+        &group_id,
+    );
     for peer in [&mut bob, &mut dave] {
         assert!(matches!(
             peer.ingest(c_pre.clone()).unwrap(),
@@ -3591,37 +3290,17 @@ fn strict_cutover_rejected_legacy_add_proposal_does_not_poison_valid_sibling_com
     let audit_path = audit_dir.path().join("audit.jsonl");
     let recorder =
         marmot_forensics::JsonlRecorder::open(&audit_path, "bob-sibling-cutover".into()).unwrap();
-    let mut bob = EngineBuilder::new(bob_storage.clone())
-        .identity(pad32(b"strict-sibling-bob"))
-        .account_identity_proof_signer(proof_signer(b"strict-sibling-bob"))
-        .feature_registry(selfremove_registry())
+    let mut bob = selfremove_builder(b"strict-sibling-bob", bob_storage.clone())
         .protocol_profile(ProtocolProfile::Current)
-        .peeler(Box::new(MockPeeler))
         .recorder(Box::new(recorder))
         .build()
         .unwrap();
     bob.hydrate_all_stored_groups().unwrap();
 
-    let (c_valid, valid_pending) = match dave
-        .send(SendIntent::UpdateGroupData {
-            group_id: group_id.clone(),
-            name: Some("valid sibling commit".into()),
-            description: None,
-        })
-        .unwrap()
-    {
-        SendResult::GroupEvolution { msg, pending, .. } => (
-            TransportMessage {
-                envelope: TransportEnvelope::GroupMessage {
-                    transport_group_id: group_id.as_slice().to_vec(),
-                },
-                ..msg
-            },
-            pending,
-        ),
-        other => panic!("expected valid sibling GroupEvolution, got {other:?}"),
-    };
-    dave.confirm_published(valid_pending).unwrap();
+    let c_valid = route_group_message(
+        publish_rename(&mut dave, &group_id, "valid sibling commit"),
+        &group_id,
+    );
 
     let app_event = MarmotAppEvent::new(
         hex::encode(dave.self_id().as_slice()),
@@ -3640,12 +3319,7 @@ fn strict_cutover_rejected_legacy_add_proposal_does_not_poison_valid_sibling_com
         })
         .unwrap()
     {
-        SendResult::ApplicationMessage { msg, .. } => TransportMessage {
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: group_id.as_slice().to_vec(),
-            },
-            ..msg
-        },
+        SendResult::ApplicationMessage { msg, .. } => route_group_message(msg, &group_id),
         other => panic!("expected ApplicationMessage, got {other:?}"),
     };
     let app_content_id = content_id(&app_msg);
@@ -3732,16 +3406,7 @@ fn invite_rejects_invitee_missing_required_capability() {
         .unwrap();
 
     let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
+    let (group_id, create) = alice.create_group(group_request("", vec![bob_kp])).unwrap();
     if let SendResult::GroupCreated { pending, .. } = create {
         alice.confirm_published(pending).unwrap();
     }
@@ -3767,47 +3432,10 @@ fn admin_remove_members_publishes_commit_and_updates_membership() {
     let mut alice = build_client(b"alice");
     let mut bob = build_client(b"bob");
     let mut carol = build_client(b"carol");
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
+    let group_id = joined_group(&mut alice, "remove", &mut [&mut bob, &mut carol]);
 
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "remove".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (welcome_for_bob, welcome_for_carol) = match create {
-        SendResult::GroupCreated { pending, welcomes } => {
-            let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).unwrap();
-            (welcomes.remove(0), welcomes.remove(0))
-        }
-        _ => unreachable!(),
-    };
-    join_raw(&mut bob, welcome_for_bob).unwrap();
-    join_raw(&mut carol, welcome_for_carol).unwrap();
-
-    let remove = alice
-        .send(SendIntent::RemoveMembers {
-            group_id: group_id.clone(),
-            members: vec![bob.self_id()],
-        })
-        .unwrap();
-    let (commit, pending) = match remove {
-        SendResult::GroupEvolution {
-            msg,
-            welcomes,
-            pending,
-        } => {
-            assert!(welcomes.is_empty());
-            (msg, pending)
-        }
-        other => panic!("expected GroupEvolution, got {other:?}"),
-    };
+    let (commit, pending, welcomes) = stage_removal(&mut alice, &group_id, vec![bob.self_id()]);
+    assert!(welcomes.is_empty());
     assert_eq!(
         alice.members(&group_id).unwrap().len(),
         2,
@@ -3821,12 +3449,7 @@ fn admin_remove_members_publishes_commit_and_updates_membership() {
         "alice should emit MemberRemoved for bob after confirm; got {alice_events:?}"
     );
 
-    let routed_commit = TransportMessage {
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-        ..commit
-    };
+    let routed_commit = route_group_message(commit, &group_id);
     let outcome = carol.ingest(routed_commit).unwrap();
     assert!(matches!(outcome, IngestOutcome::Buffered { .. }));
     converge_buffered_commit(&mut carol, &group_id);
@@ -3845,7 +3468,7 @@ fn admin_remove_members_publishes_commit_and_updates_membership() {
 /// publish. Returns the engines, bob's storage handle, the group id, and the
 /// removal commit routed for group ingestion (NOT yet delivered to bob).
 fn setup_removed_member(
-    tag: &[u8],
+    tag: &str,
 ) -> (
     Engine<SqliteAccountStorage>,
     Engine<SqliteAccountStorage>,
@@ -3855,48 +3478,28 @@ fn setup_removed_member(
 ) {
     let mut alice = build_client(b"alice");
     let (mut bob, bob_storage) = build_with_storage(b"bob");
-    let bob_kp = bob.fresh_key_package().unwrap();
+    let group_id = joined_group(&mut alice, tag, &mut [&mut bob]);
 
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: String::from_utf8_lossy(tag).into_owned(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let welcome_for_bob = match create {
-        SendResult::GroupCreated { pending, welcomes } => {
-            let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).unwrap();
-            welcomes.remove(0)
-        }
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    join_raw(&mut bob, welcome_for_bob).unwrap();
-
-    let remove = alice
-        .send(SendIntent::RemoveMembers {
-            group_id: group_id.clone(),
-            members: vec![bob.self_id()],
-        })
-        .unwrap();
-    let (commit, pending) = match remove {
-        SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
-        other => panic!("expected GroupEvolution, got {other:?}"),
-    };
-    alice.confirm_published(pending).unwrap();
+    let commit = publish_removal(&mut alice, &group_id, vec![bob.self_id()]);
     alice.drain_events();
 
-    let routed_commit = TransportMessage {
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-        ..commit
-    };
+    let routed_commit = route_group_message(commit, &group_id);
     (alice, bob, bob_storage, group_id, routed_commit)
+}
+
+fn setup_delivered_removal(
+    tag: &str,
+) -> (
+    Engine<SqliteAccountStorage>,
+    Engine<SqliteAccountStorage>,
+    SqliteAccountStorage,
+    GroupId,
+) {
+    let (alice, mut bob, storage, group_id, commit) = setup_removed_member(tag);
+    bob.ingest(commit).unwrap();
+    converge_buffered_commit(&mut bob, &group_id);
+    bob.drain_events();
+    (alice, bob, storage, group_id)
 }
 
 /// Send a post-eviction application message from `alice` and route it for
@@ -3919,12 +3522,7 @@ fn post_eviction_app_message(
         SendResult::ApplicationMessage { msg, .. } => msg,
         other => panic!("expected ApplicationMessage, got {other:?}"),
     };
-    TransportMessage {
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-        ..msg
-    }
+    route_group_message(msg, group_id)
 }
 
 /// #376 realization marker: when the removed member applies the removal
@@ -3933,7 +3531,7 @@ fn post_eviction_app_message(
 #[test]
 fn removed_member_applying_removal_commit_marks_local_copy_removed() {
     let (_alice, mut bob, bob_storage, group_id, routed_commit) =
-        setup_removed_member(b"evict-marks-removed");
+        setup_removed_member("evict-marks-removed");
 
     let outcome = bob.ingest(routed_commit).unwrap();
     assert!(
@@ -3966,7 +3564,7 @@ fn removed_member_applying_removal_commit_marks_local_copy_removed() {
 #[test]
 fn reopened_removed_copy_audits_its_own_reason_and_is_not_a_live_member() {
     let (mut alice, mut bob, bob_storage, removed_group, routed_commit) =
-        setup_removed_member(b"removed-copy-hydration");
+        setup_removed_member("removed-copy-hydration");
     bob.ingest(routed_commit).unwrap();
     converge_buffered_commit(&mut bob, &removed_group);
     assert!(
@@ -3977,38 +3575,15 @@ fn reopened_removed_copy_audits_its_own_reason_and_is_not_a_live_member() {
     // A second group in the same storage that bob is still a member of, so the
     // assertions below separate a departed copy from a live one instead of just
     // describing an empty account.
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (live_group, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "still a member".into(),
-            description: String::new(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let welcome_for_bob = match create {
-        SendResult::GroupCreated { pending, welcomes } => {
-            let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).unwrap();
-            welcomes.remove(0)
-        }
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    join_raw(&mut bob, welcome_for_bob).unwrap();
+    let live_group = joined_group(&mut alice, "still a member", &mut [&mut bob]);
     drop(bob);
 
     let audit_dir = tempfile::TempDir::new().unwrap();
     let audit_path = audit_dir.path().join("audit.jsonl");
     let recorder =
         marmot_forensics::JsonlRecorder::open(&audit_path, "bob-removed-copy".into()).unwrap();
-    let mut reopened = EngineBuilder::new(bob_storage.clone())
+    let mut reopened = selfremove_builder(b"bob", bob_storage.clone())
         .legacy_compatibility_profile()
-        .identity(pad32(b"bob"))
-        .account_identity_proof_signer(proof_signer(b"bob"))
-        .feature_registry(selfremove_registry())
-        .peeler(Box::new(MockPeeler))
         .recorder(Box::new(recorder))
         .build()
         .unwrap();
@@ -4080,7 +3655,7 @@ fn reopened_removed_copy_audits_its_own_reason_and_is_not_a_live_member() {
 #[test]
 fn post_eviction_message_realizes_self_removal_and_returns_self_evicted() {
     let (mut alice, mut bob, bob_storage, group_id, routed_commit) =
-        setup_removed_member(b"evict-realize");
+        setup_removed_member("evict-realize");
 
     // Bob's MLS state records the eviction (the removal commit applied)...
     let outcome = bob.ingest(routed_commit).unwrap();
@@ -4141,7 +3716,7 @@ fn post_eviction_message_realizes_self_removal_and_returns_self_evicted() {
 #[test]
 fn realization_with_pending_leave_request_attributes_member_left() {
     let (mut alice, mut bob, bob_storage, group_id, routed_commit) =
-        setup_removed_member(b"evict-left");
+        setup_removed_member("evict-left");
 
     let outcome = bob.ingest(routed_commit).unwrap();
     assert!(matches!(outcome, IngestOutcome::Buffered { .. }));
@@ -4206,7 +3781,7 @@ fn realization_with_pending_leave_request_attributes_member_left() {
 #[test]
 fn send_after_realized_eviction_is_rejected_terminally() {
     let (_alice, mut bob, bob_storage, group_id, routed_commit) =
-        setup_removed_member(b"evict-send-gate");
+        setup_removed_member("evict-send-gate");
 
     let outcome = bob.ingest(routed_commit).unwrap();
     assert!(matches!(outcome, IngestOutcome::Buffered { .. }));
@@ -4270,7 +3845,7 @@ fn queue_app_message_intent(
 #[test]
 fn applying_removal_commit_purges_queued_outbound_intents() {
     let (_alice, mut bob, bob_storage, group_id, routed_commit) =
-        setup_removed_member(b"evict-purge-queue");
+        setup_removed_member("evict-purge-queue");
 
     queue_app_message_intent(&bob_storage, &bob, &group_id, 0x51);
     assert_eq!(
@@ -4321,7 +3896,7 @@ fn applying_removal_commit_purges_queued_outbound_intents() {
 #[test]
 fn drain_on_removed_copy_discards_queued_intents_without_error() {
     let (mut alice, mut bob, bob_storage, group_id, routed_commit) =
-        setup_removed_member(b"evict-drain-queue");
+        setup_removed_member("evict-drain-queue");
 
     let outcome = bob.ingest(routed_commit).unwrap();
     assert!(matches!(outcome, IngestOutcome::Buffered { .. }));
@@ -4390,7 +3965,7 @@ fn drain_on_removed_copy_discards_queued_intents_without_error() {
 #[test]
 fn second_post_eviction_message_is_self_evicted_without_duplicate_notification() {
     let (mut alice, mut bob, bob_storage, group_id, routed_commit) =
-        setup_removed_member(b"evict-idempotent");
+        setup_removed_member("evict-idempotent");
 
     let outcome = bob.ingest(routed_commit).unwrap();
     assert!(matches!(outcome, IngestOutcome::Buffered { .. }));
@@ -4430,7 +4005,7 @@ fn second_post_eviction_message_is_self_evicted_without_duplicate_notification()
 #[test]
 fn missed_removal_commit_without_evidence_is_not_self_evicted() {
     let (mut alice, mut bob, bob_storage, group_id, _undelivered_commit) =
-        setup_removed_member(b"evict-no-evidence");
+        setup_removed_member("evict-no-evidence");
 
     // Bob never sees the removal commit; only later traffic arrives.
     let routed_app = post_eviction_app_message(&mut alice, &group_id, b"future-epoch");
@@ -4468,29 +4043,12 @@ fn remove_co_admin_couples_admin_policy_update_in_same_commit() {
     let mut carol = build_client(b"carol");
     let alice_id = alice.self_id();
     let bob_id = bob.self_id();
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "remove-co-admin".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![bob_id.clone()],
-        })
-        .unwrap();
-    let (welcome_for_bob, welcome_for_carol) = match create {
-        SendResult::GroupCreated { pending, welcomes } => {
-            let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).unwrap();
-            (welcomes.remove(0), welcomes.remove(0))
-        }
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    join_raw(&mut bob, welcome_for_bob).unwrap();
-    join_raw(&mut carol, welcome_for_carol).unwrap();
+    let group_id = joined_group_with_admins(
+        &mut alice,
+        "remove-co-admin",
+        vec![bob_id.clone()],
+        &mut [&mut bob, &mut carol],
+    );
 
     let alice_admin: [u8; 32] = alice_id.as_slice().try_into().unwrap();
     let bob_admin: [u8; 32] = bob_id.as_slice().try_into().unwrap();
@@ -4498,23 +4056,8 @@ fn remove_co_admin_couples_admin_policy_update_in_same_commit() {
     initial_admins.sort();
     assert_eq!(alice.admin_pubkeys(&group_id).unwrap(), initial_admins);
 
-    let remove = alice
-        .send(SendIntent::RemoveMembers {
-            group_id: group_id.clone(),
-            members: vec![bob_id.clone()],
-        })
-        .expect("removing a co-admin stages a coupled Remove+AppDataUpdate commit");
-    let (commit, pending) = match remove {
-        SendResult::GroupEvolution {
-            msg,
-            welcomes,
-            pending,
-        } => {
-            assert!(welcomes.is_empty());
-            (msg, pending)
-        }
-        other => panic!("expected GroupEvolution, got {other:?}"),
-    };
+    let (commit, pending, welcomes) = stage_removal(&mut alice, &group_id, vec![bob_id.clone()]);
+    assert!(welcomes.is_empty());
     alice.confirm_published(pending).unwrap();
 
     // The author's confirm-published events must carry BOTH the membership
@@ -4551,12 +4094,7 @@ fn remove_co_admin_couples_admin_policy_update_in_same_commit() {
 
     // A second member ingesting the commit accepts it and sees the same
     // membership and admin-set change.
-    let routed_commit = TransportMessage {
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-        ..commit
-    };
+    let routed_commit = route_group_message(commit, &group_id);
     let outcome = carol.ingest(routed_commit).unwrap();
     assert!(matches!(outcome, IngestOutcome::Buffered { .. }));
     converge_buffered_commit(&mut carol, &group_id);
@@ -4591,26 +4129,7 @@ fn readd_after_remove_produces_fresh_welcome_join() {
     let (mut bob, bob_storage) = build_with_storage(b"bob");
 
     // 1. Alice creates an alice+bob group; bob joins via the first Welcome.
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "readd".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let welcome_for_bob = match create {
-        SendResult::GroupCreated { pending, welcomes } => {
-            let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).unwrap();
-            welcomes.remove(0)
-        }
-        _ => unreachable!(),
-    };
-    join_raw(&mut bob, welcome_for_bob).unwrap();
+    let group_id = joined_group(&mut alice, "readd", &mut [&mut bob]);
     bob.drain_events();
     assert!(
         bob.members(&group_id)
@@ -4621,32 +4140,13 @@ fn readd_after_remove_produces_fresh_welcome_join() {
     );
 
     // 2. Alice removes bob (admin Remove) and publishes the commit.
-    let remove = alice
-        .send(SendIntent::RemoveMembers {
-            group_id: group_id.clone(),
-            members: vec![bob.self_id()],
-        })
-        .unwrap();
-    let (remove_commit, remove_pending) = match remove {
-        SendResult::GroupEvolution {
-            msg,
-            welcomes,
-            pending,
-        } => {
-            assert!(welcomes.is_empty());
-            (msg, pending)
-        }
-        other => panic!("expected GroupEvolution, got {other:?}"),
-    };
+    let (remove_commit, remove_pending, welcomes) =
+        stage_removal(&mut alice, &group_id, vec![bob.self_id()]);
+    assert!(welcomes.is_empty());
     alice.confirm_published(remove_pending).unwrap();
 
     // Bob ingests his own removal commit and observes that he is removed.
-    let routed_remove = TransportMessage {
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-        ..remove_commit
-    };
+    let routed_remove = route_group_message(remove_commit, &group_id);
     let outcome = bob.ingest(routed_remove).unwrap();
     assert!(matches!(outcome, IngestOutcome::Buffered { .. }));
     converge_buffered_commit(&mut bob, &group_id);
@@ -4673,21 +4173,7 @@ fn readd_after_remove_produces_fresh_welcome_join() {
     assert!(!removed.members.ids().contains(&bob.self_id()));
 
     // 3. Alice re-adds bob with a brand-new KeyPackage (never reuse the first).
-    let bob_kp_2 = bob.fresh_key_package().unwrap();
-    let readd = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![bob_kp_2],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (readd_pending, re_welcome) = match readd {
-        SendResult::GroupEvolution {
-            welcomes, pending, ..
-        } => (pending, seal_and_bind(&mut alice, &welcomes).remove(0)),
-        other => panic!("expected GroupEvolution, got {other:?}"),
-    };
-    alice.confirm_published(readd_pending).unwrap();
+    let re_welcome = invite_welcome(&mut alice, &group_id, &mut bob);
 
     // 4. Bob ingests the NEW Welcome and must successfully re-join: emit
     //    GroupJoined, the group is visible again, and bob is a member. Before
@@ -4734,64 +4220,30 @@ fn readd_welcome_waits_for_trusted_removal_across_pending_publish_restart() {
     let (mut carol, carol_storage) = build_with_storage(b"carol-stale-welcome");
     let mut david = build_client(b"david-stale-welcome");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "stale Welcome re-entry".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let bob_welcome = match create {
-        SendResult::GroupCreated { pending, welcomes } => {
-            let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).unwrap();
-            welcomes.remove(0)
-        }
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    join_raw(&mut bob, bob_welcome).unwrap();
+    let group_id = joined_group(&mut alice, "stale Welcome re-entry", &mut [&mut bob]);
 
     // Alice adds Carol and David at epoch 2, but both Welcomes are delayed.
     let carol_id = carol.self_id().clone();
     let david_id = david.self_id().clone();
-    let initial_invite = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![
-                carol.fresh_key_package().unwrap(),
-                david.fresh_key_package().unwrap(),
-            ],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (initial_pending, mut stale_welcomes) = match initial_invite {
-        SendResult::GroupEvolution {
-            pending, welcomes, ..
-        } => (pending, seal_and_bind(&mut alice, &welcomes)),
-        other => panic!("expected GroupEvolution, got {other:?}"),
-    };
-    alice.confirm_published(initial_pending).unwrap();
+    let (_, mut stale_welcomes) = publish_invite(
+        &mut alice,
+        &group_id,
+        vec![
+            carol.fresh_key_package().unwrap(),
+            david.fresh_key_package().unwrap(),
+        ],
+    );
     let stale_carol_welcome = take_welcome_for(&mut stale_welcomes, &carol_id);
     let stale_david_welcome = take_welcome_for(&mut stale_welcomes, &david_id);
     assert_eq!(alice.epoch(&group_id).unwrap().0, 2);
 
     // The canonical group removes both identities at epoch 3 before either
     // delayed Welcome is delivered.
-    let remove = alice
-        .send(SendIntent::RemoveMembers {
-            group_id: group_id.clone(),
-            members: vec![carol_id.clone(), david_id.clone()],
-        })
-        .unwrap();
-    let (remove_commit, remove_pending) = match remove {
-        SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
-        other => panic!("expected GroupEvolution, got {other:?}"),
-    };
-    alice.confirm_published(remove_pending).unwrap();
+    let remove_commit = publish_removal(
+        &mut alice,
+        &group_id,
+        vec![carol_id.clone(), david_id.clone()],
+    );
     assert_eq!(alice.epoch(&group_id).unwrap().0, 3);
 
     // Carol now accepts the delayed epoch-2 Welcome. Her local record says
@@ -4800,23 +4252,14 @@ fn readd_welcome_waits_for_trusted_removal_across_pending_publish_restart() {
     assert_eq!(carol.epoch(&group_id).unwrap().0, 2);
     // A legitimate re-add advances the canonical group to epoch 4. Its epoch
     // alone cannot prove that it descends from Carol's trusted local branch.
-    let readd = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![
-                carol.fresh_key_package().unwrap(),
-                david.fresh_key_package().unwrap(),
-            ],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (readd_pending, mut fresh_welcomes) = match readd {
-        SendResult::GroupEvolution {
-            pending, welcomes, ..
-        } => (pending, seal_and_bind(&mut alice, &welcomes)),
-        other => panic!("expected GroupEvolution, got {other:?}"),
-    };
-    alice.confirm_published(readd_pending).unwrap();
+    let (_, mut fresh_welcomes) = publish_invite(
+        &mut alice,
+        &group_id,
+        vec![
+            carol.fresh_key_package().unwrap(),
+            david.fresh_key_package().unwrap(),
+        ],
+    );
     let fresh_carol_welcome = take_welcome_for(&mut fresh_welcomes, &carol_id);
     let fresh_david_welcome = take_welcome_for(&mut fresh_welcomes, &david_id);
 
@@ -4893,12 +4336,7 @@ fn readd_welcome_waits_for_trusted_removal_across_pending_publish_restart() {
 
     // Once Carol processes the removal from her trusted epoch-2 branch, the
     // exact same Welcome is a legitimate retry and installs the epoch-4 rejoin.
-    let routed_remove = TransportMessage {
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-        ..remove_commit
-    };
+    let routed_remove = route_group_message(remove_commit, &group_id);
     assert!(matches!(
         carol.ingest(routed_remove).unwrap(),
         IngestOutcome::Buffered { .. }
@@ -4982,59 +4420,17 @@ fn own_leaf_index_reports_mls_index_after_blank_leaf() {
     let mut alice = build_client(b"alice");
     let mut bob = build_client(b"bob");
     let mut carol = build_client(b"carol");
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "own leaf index".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (welcome_for_bob, welcome_for_carol) = match create {
-        SendResult::GroupCreated { pending, welcomes } => {
-            let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).unwrap();
-            (welcomes.remove(0), welcomes.remove(0))
-        }
-        _ => unreachable!(),
-    };
-    join_raw(&mut bob, welcome_for_bob).unwrap();
-    join_raw(&mut carol, welcome_for_carol).unwrap();
+    let group_id = joined_group(&mut alice, "own leaf index", &mut [&mut bob, &mut carol]);
 
     assert_eq!(alice.own_leaf_index(&group_id).unwrap(), 0);
     assert_eq!(bob.own_leaf_index(&group_id).unwrap(), 1);
     assert_eq!(carol.own_leaf_index(&group_id).unwrap(), 2);
 
-    let remove = alice
-        .send(SendIntent::RemoveMembers {
-            group_id: group_id.clone(),
-            members: vec![bob.self_id()],
-        })
-        .unwrap();
-    let (commit, pending) = match remove {
-        SendResult::GroupEvolution {
-            msg,
-            welcomes,
-            pending,
-        } => {
-            assert!(welcomes.is_empty());
-            (msg, pending)
-        }
-        other => panic!("expected GroupEvolution, got {other:?}"),
-    };
+    let (commit, pending, welcomes) = stage_removal(&mut alice, &group_id, vec![bob.self_id()]);
+    assert!(welcomes.is_empty());
     alice.confirm_published(pending).unwrap();
 
-    let routed_commit = TransportMessage {
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-        ..commit
-    };
+    let routed_commit = route_group_message(commit, &group_id);
     let outcome = carol.ingest(routed_commit).unwrap();
     assert!(matches!(outcome, IngestOutcome::Buffered { .. }));
     converge_buffered_commit(&mut carol, &group_id);
@@ -5060,25 +4456,9 @@ fn non_admin_cannot_remove_members() {
     let bob_kp = bob.fresh_key_package().unwrap();
     let carol_kp = carol.fresh_key_package().unwrap();
 
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "remove".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let welcome_for_bob = match create {
-        SendResult::GroupCreated { pending, welcomes } => {
-            let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).unwrap();
-            welcomes.remove(0)
-        }
-        _ => unreachable!(),
-    };
-    join_raw(&mut bob, welcome_for_bob).unwrap();
+    let (group_id, mut welcomes) =
+        publish_legacy_group(&mut alice, group_request("remove", vec![bob_kp, carol_kp]));
+    join_raw(&mut bob, welcomes.remove(0)).unwrap();
 
     let err = bob
         .send(SendIntent::RemoveMembers {
@@ -5097,25 +4477,9 @@ fn non_admin_cannot_invite_members() {
     let mut carol = build_client(b"carol");
     let bob_kp = bob.fresh_key_package().unwrap();
 
-    let (_group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "invite-policy".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let welcome_for_bob = match create {
-        SendResult::GroupCreated { pending, welcomes } => {
-            let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).unwrap();
-            welcomes.remove(0)
-        }
-        _ => unreachable!(),
-    };
-    let group_id = join_raw(&mut bob, welcome_for_bob).unwrap();
+    let (_, mut welcomes) =
+        publish_legacy_group(&mut alice, group_request("invite-policy", vec![bob_kp]));
+    let group_id = join_raw(&mut bob, welcomes.remove(0)).unwrap();
     let carol_kp = carol.fresh_key_package().unwrap();
 
     let err = bob
@@ -5136,29 +4500,7 @@ fn join_rejects_welcome_authored_by_existing_non_admin() {
     let (mut bob, bob_storage) = build_with_storage(b"bob");
     let mut carol = build_client(b"carol");
     let mut david = build_client(b"david");
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "welcome-policy".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (welcome_for_bob, welcome_for_carol) = match create {
-        SendResult::GroupCreated { pending, welcomes } => {
-            let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).unwrap();
-            (welcomes.remove(0), welcomes.remove(0))
-        }
-        _ => unreachable!(),
-    };
-    join_raw(&mut bob, welcome_for_bob).unwrap();
-    join_raw(&mut carol, welcome_for_carol).unwrap();
+    let group_id = joined_group(&mut alice, "welcome-policy", &mut [&mut bob, &mut carol]);
 
     let david_kp = david.fresh_key_package().unwrap();
     let malicious_welcome =
@@ -5195,27 +4537,12 @@ fn assert_rejoin_refusal(marker: RejoinLocalMarker) {
     let bob_kp = bob.fresh_key_package().unwrap();
     let carol_kp = carol.fresh_key_package().unwrap();
 
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "active replacement rollback".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (bob_welcome, carol_welcome) = match create {
-        SendResult::GroupCreated { pending, welcomes } => {
-            let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).unwrap();
-            (
-                take_welcome_for(&mut welcomes, &bob.self_id()),
-                take_welcome_for(&mut welcomes, &carol.self_id()),
-            )
-        }
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
+    let (group_id, mut welcomes) = publish_legacy_group(
+        &mut alice,
+        group_request("active replacement rollback", vec![bob_kp, carol_kp]),
+    );
+    let bob_welcome = take_welcome_for(&mut welcomes, &bob.self_id());
+    let carol_welcome = take_welcome_for(&mut welcomes, &carol.self_id());
     join_raw(&mut bob, bob_welcome).unwrap();
     join_raw(&mut carol, carol_welcome).unwrap();
 
@@ -5223,23 +4550,8 @@ fn assert_rejoin_refusal(marker: RejoinLocalMarker) {
     // retains her epoch-1 active view. Bob can now fork from that newer state,
     // add Carol, and self-promote in the same commit. The sibling bootstrap test
     // proves this Welcome passes the incoming branch's admin check.
-    let remove = alice
-        .send(SendIntent::RemoveMembers {
-            group_id: group_id.clone(),
-            members: vec![carol.self_id().clone()],
-        })
-        .unwrap();
-    let (remove_commit, remove_pending) = match remove {
-        SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
-        other => panic!("expected GroupEvolution, got {other:?}"),
-    };
-    alice.confirm_published(remove_pending).unwrap();
-    let routed_remove = TransportMessage {
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-        ..remove_commit
-    };
+    let remove_commit = publish_removal(&mut alice, &group_id, vec![carol.self_id()]);
+    let routed_remove = route_group_message(remove_commit, &group_id);
     assert!(matches!(
         bob.ingest(routed_remove).unwrap(),
         IngestOutcome::Buffered { .. }
@@ -5357,29 +4669,11 @@ fn join_accepts_welcome_from_fork_with_self_promoted_admin() {
     let (mut bob, bob_storage) = build_with_storage(b"bob");
     let mut carol = build_client(b"carol");
     let mut david = build_client(b"david");
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "welcome-fork-self-promote".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (welcome_for_bob, welcome_for_carol) = match create {
-        SendResult::GroupCreated { pending, welcomes } => {
-            let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).unwrap();
-            (welcomes.remove(0), welcomes.remove(0))
-        }
-        _ => unreachable!(),
-    };
-    join_raw(&mut bob, welcome_for_bob).unwrap();
-    join_raw(&mut carol, welcome_for_carol).unwrap();
+    let group_id = joined_group(
+        &mut alice,
+        "welcome-fork-self-promote",
+        &mut [&mut bob, &mut carol],
+    );
 
     // Alice is the sole (implicit) admin. Bob (non-admin) forks: in ONE commit he
     // adds david AND rewrites the admin policy from {alice} to {alice, bob},
@@ -5446,29 +4740,11 @@ fn join_rejects_welcome_whose_admin_set_lists_a_phantom_admin() {
     let mut carol = build_client(b"carol");
     let (mut david, david_storage) = build_with_storage(b"david");
     let mallory = build_client(b"mallory"); // valid account key, never a member
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "welcome-fork-phantom-admin".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (welcome_for_bob, welcome_for_carol) = match create {
-        SendResult::GroupCreated { pending, welcomes } => {
-            let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).unwrap();
-            (welcomes.remove(0), welcomes.remove(0))
-        }
-        _ => unreachable!(),
-    };
-    join_raw(&mut bob, welcome_for_bob).unwrap();
-    join_raw(&mut carol, welcome_for_carol).unwrap();
+    let group_id = joined_group(
+        &mut alice,
+        "welcome-fork-phantom-admin",
+        &mut [&mut bob, &mut carol],
+    );
 
     // Bob forks: ONE commit adds david AND rewrites admin policy to
     // {alice, bob, mallory}. Bob is included so the fork passes the join-time
@@ -5547,29 +4823,11 @@ fn selfremove_local_selection_uses_lowest_complete_message_digest_after_restart(
     let mut alice = build_clock_client(b"alice", alice_storage.clone(), &clock);
     let (mut bob, bob_storage) = build_with_storage(b"bob");
     let (mut carol, carol_storage) = build_with_storage(b"carol");
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "selfremove digest selection".into(),
-            description: String::new(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let mut welcomes = match create {
-        SendResult::GroupCreated { pending, welcomes } => {
-            let welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).unwrap();
-            welcomes
-        }
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    join_raw(&mut bob, welcomes.remove(0)).unwrap();
-    join_raw(&mut carol, welcomes.remove(0)).unwrap();
+    let group_id = joined_group(
+        &mut alice,
+        "selfremove digest selection",
+        &mut [&mut bob, &mut carol],
+    );
 
     // Distinct authenticated-data bytes produce distinct complete serialized
     // handshake MLSMessages carrying the same leaf-scoped SelfRemove.
@@ -5638,29 +4896,11 @@ fn non_selected_selfremove_alternative_remains_processable_by_peer_commit() {
         SqliteAccountStorage::in_memory_for_test().unwrap(),
         &clock,
     );
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "selfremove alternative retention".into(),
-            description: String::new(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let mut welcomes = match create {
-        SendResult::GroupCreated { pending, welcomes } => {
-            let welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).unwrap();
-            welcomes
-        }
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    join_raw(&mut bob, welcomes.remove(0)).unwrap();
-    join_raw(&mut carol, welcomes.remove(0)).unwrap();
+    let group_id = joined_group(
+        &mut alice,
+        "selfremove alternative retention",
+        &mut [&mut bob, &mut carol],
+    );
 
     let first = raw_self_remove_proposal(&bob_storage, &bob.self_id(), &group_id, b"variant-a");
     let second = raw_self_remove_proposal(&bob_storage, &bob.self_id(), &group_id, b"variant-b");
@@ -5716,31 +4956,11 @@ fn multiple_leavers_stage_one_selfremove_only_commit_excluding_unrelated_proposa
     let (mut bob, bob_storage) = build_with_storage(b"bob");
     let (mut carol, carol_storage) = build_with_storage(b"carol");
     let (mut dave, dave_storage) = build_with_storage(b"dave");
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let dave_kp = dave.fresh_key_package().unwrap();
-
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "selfremove multiple leaves".into(),
-            description: String::new(),
-            members: vec![bob_kp, carol_kp, dave_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let mut welcomes = match create {
-        SendResult::GroupCreated { pending, welcomes } => {
-            let welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).unwrap();
-            welcomes
-        }
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    join_raw(&mut bob, welcomes.remove(0)).unwrap();
-    join_raw(&mut carol, welcomes.remove(0)).unwrap();
-    join_raw(&mut dave, welcomes.remove(0)).unwrap();
+    let group_id = joined_group(
+        &mut alice,
+        "selfremove multiple leaves",
+        &mut [&mut bob, &mut carol, &mut dave],
+    );
 
     let unrelated = raw_self_update_proposal(&dave_storage, &dave.self_id(), &group_id);
     let bob_leave = raw_self_remove_proposal(&bob_storage, &bob.self_id(), &group_id, b"bob-leave");
@@ -5778,42 +4998,17 @@ fn selfremove_runtime_deadline_survives_encrypted_reopen_and_clears_after_publis
         let database = dir.path().join("alice.sqlite3");
         let key = storage_sqlite::SqlCipherKey::raw([63; 32]);
         let clock = cgka_engine::ManualConvergenceClock::new(1_000, 10_000);
-        let build = |storage| {
-            EngineBuilder::new(storage)
-                .legacy_compatibility_profile()
-                .identity(pad32(b"alice"))
-                .account_identity_proof_signer(proof_signer(b"alice"))
-                .feature_registry(selfremove_registry())
-                .peeler(Box::new(MockPeeler))
-                .convergence_clock(std::sync::Arc::new(clock.clone()))
-                .build()
-                .unwrap()
-        };
+        let build = |storage| build_clock_client(b"alice", storage, &clock);
         let mut alice = build(SqliteAccountStorage::open_encrypted(&database, &key).unwrap());
         let mut bob = build_client(b"bob");
-        let (group_id, created) = alice
-            .create_group(CreateGroupRequest {
-                name: "leave deadline".into(),
-                description: String::new(),
-                members: vec![bob.fresh_key_package().unwrap()],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            })
-            .unwrap();
-        let SendResult::GroupCreated { pending, welcomes } = created else {
-            panic!("expected group creation");
-        };
-        let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-        alice.confirm_published(pending).unwrap();
-        join_raw(&mut bob, welcomes.remove(0)).unwrap();
+        let group_id = joined_group(&mut alice, "leave deadline", &mut [&mut bob]);
         assert_eq!(
             alice
                 .scheduled_self_remove_auto_commit_delay_ms(&group_id)
                 .unwrap(),
             None
         );
-        let SendResult::Proposal { mut msg } = bob
+        let SendResult::Proposal { msg } = bob
             .send(SendIntent::Leave {
                 group_id: group_id.clone(),
             })
@@ -5821,9 +5016,7 @@ fn selfremove_runtime_deadline_survives_encrypted_reopen_and_clears_after_publis
         else {
             panic!("expected SelfRemove proposal");
         };
-        msg.envelope = TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        };
+        let msg = route_group_message(msg, &group_id);
         assert_eq!(
             bob.scheduled_self_remove_auto_commit_delay_ms(&group_id)
                 .unwrap(),
@@ -5940,29 +5133,7 @@ fn selfremove_full_flow_with_auto_commit() {
     );
     let mut bob = build_client(b"bob");
     let mut carol = build_client(b"carol");
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "mip03".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (welcome_for_bob, welcome_for_carol) = match create {
-        SendResult::GroupCreated { pending, welcomes } => {
-            let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).unwrap();
-            (welcomes.remove(0), welcomes.remove(0))
-        }
-        _ => unreachable!(),
-    };
-    join_raw(&mut bob, welcome_for_bob).unwrap();
-    join_raw(&mut carol, welcome_for_carol).unwrap();
+    let group_id = joined_group(&mut alice, "mip03", &mut [&mut bob, &mut carol]);
 
     // Bob (non-admin) leaves.
     let proposal = match bob
@@ -5990,12 +5161,7 @@ fn selfremove_full_flow_with_auto_commit() {
 
     // Alice ingests bob's proposal and schedules a delayed SelfRemove-only
     // commit.
-    let routed = TransportMessage {
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-        ..proposal
-    };
+    let routed = route_group_message(proposal, &group_id);
     carol.ingest(routed.clone()).unwrap();
     let outcome = alice.ingest(routed).unwrap();
     assert!(matches!(outcome, IngestOutcome::Processed));
@@ -6122,12 +5288,7 @@ fn selfremove_full_flow_with_auto_commit() {
     // survive (mdk#557 keeps re-add working via a lazy teardown at
     // re-join time, not an eager destroy here).
     let commit = auto.msg;
-    let routed = TransportMessage {
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-        ..commit
-    };
+    let routed = route_group_message(commit, &group_id);
     carol.ingest(routed.clone()).unwrap();
     converge_buffered_commit(&mut carol, &group_id);
     // Publication uses the transport alias; canonical recipient replay uses
@@ -6156,29 +5317,7 @@ fn selfremove_leaving_gate_survives_engine_rebuild() {
     let mut alice = build_client(b"alice");
     let (mut bob, bob_storage) = build_with_storage(b"bob");
     let mut carol = build_client(b"carol");
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "mip03".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (welcome_for_bob, welcome_for_carol) = match create {
-        SendResult::GroupCreated { pending, welcomes } => {
-            let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).unwrap();
-            (welcomes.remove(0), welcomes.remove(0))
-        }
-        _ => unreachable!(),
-    };
-    join_raw(&mut bob, welcome_for_bob).unwrap();
-    join_raw(&mut carol, welcome_for_carol).unwrap();
+    let group_id = joined_group(&mut alice, "mip03", &mut [&mut bob, &mut carol]);
 
     let leave = bob
         .send(SendIntent::Leave {
@@ -6222,23 +5361,7 @@ fn selfremove_leaving_gate_survives_engine_rebuild() {
 fn a_restored_leave_request_that_owes_a_self_remove_wakes_its_group() {
     let mut alice = build_client(b"alice");
     let (mut bob, bob_storage) = build_with_storage(b"bob");
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "restored leave".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let SendResult::GroupCreated { pending, welcomes } = create else {
-        unreachable!()
-    };
-    let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcomes.remove(0)).unwrap();
+    let group_id = joined_group(&mut alice, "restored leave", &mut [&mut bob]);
     let epoch = bob.epoch(&group_id).unwrap();
     bob_storage
         .put_leave_request(&cgka_traits::storage::LeaveRequest {
@@ -6269,23 +5392,7 @@ fn a_restored_leave_request_that_owes_a_self_remove_wakes_its_group() {
 fn the_last_admins_leave_is_blocked_until_cancelled() {
     let (mut alice, alice_storage) = build_with_storage(b"alice");
     let mut bob = build_client(b"bob");
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "last admin leave".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let SendResult::GroupCreated { pending, welcomes } = create else {
-        unreachable!()
-    };
-    let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcomes.remove(0)).unwrap();
+    let group_id = joined_group(&mut alice, "last admin leave", &mut [&mut bob]);
     alice_storage
         .put_leave_request(&cgka_traits::storage::LeaveRequest {
             group_id: group_id.clone(),
@@ -6318,15 +5425,12 @@ fn the_last_admins_leave_is_blocked_until_cancelled() {
 
     // An unresolved commit could still change who the admins are, so Cancel
     // waits for the group to settle.
-    let SendResult::GroupEvolution { msg, pending, .. } = bob
-        .send(SendIntent::SelfUpdate {
+    let msg = commit_and_confirm(
+        &mut bob,
+        SendIntent::SelfUpdate {
             group_id: group_id.clone(),
-        })
-        .unwrap()
-    else {
-        panic!("ordinary leaf update")
-    };
-    bob.confirm_published(pending).unwrap();
+        },
+    );
     alice.ingest(msg).unwrap();
     assert!(alice.has_pending_convergence_inputs(&group_id).unwrap());
     assert!(matches!(
@@ -6358,23 +5462,7 @@ fn the_last_admins_leave_is_blocked_until_cancelled() {
 fn cancel_refuses_a_leave_that_can_still_finish() {
     let mut alice = build_client(b"alice");
     let (mut bob, bob_storage) = build_with_storage(b"bob");
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "member leave".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let SendResult::GroupCreated { pending, welcomes } = create else {
-        unreachable!()
-    };
-    let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcomes.remove(0)).unwrap();
+    let group_id = joined_group(&mut alice, "member leave", &mut [&mut bob]);
     let not_blocked = |result: Result<(), EngineError>| matches!(result, Err(EngineError::LeaveNotBlocked { group_id: ref g }) if *g == group_id);
 
     assert!(not_blocked(bob.cancel_leave(&group_id)), "no leave");
@@ -6416,27 +5504,7 @@ fn cancel_refuses_a_leave_that_can_still_finish() {
 fn selfremove_leave_request_reproposes_when_later_epoch_keeps_member() {
     let mut alice = build_client(b"alice");
     let (mut bob, bob_storage) = build_with_storage(b"bob");
-    let bob_kp = bob.fresh_key_package().unwrap();
-
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "mip03".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let welcome_for_bob = match create {
-        SendResult::GroupCreated { pending, welcomes } => {
-            let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).unwrap();
-            welcomes.remove(0)
-        }
-        _ => unreachable!(),
-    };
-    join_raw(&mut bob, welcome_for_bob).unwrap();
+    let group_id = joined_group(&mut alice, "mip03", &mut [&mut bob]);
 
     let leave = bob
         .send(SendIntent::Leave {
@@ -6460,25 +5528,10 @@ fn selfremove_leave_request_reproposes_when_later_epoch_keeps_member() {
 
     // Alice never saw Bob's SelfRemove. She advances the epoch with a
     // non-removing commit, which makes Bob's epoch-1 SelfRemove stale.
-    let rename = alice
-        .send(SendIntent::UpdateGroupData {
-            group_id: group_id.clone(),
-            name: Some("still includes bob".into()),
-            description: None,
-        })
-        .unwrap();
-    let (commit, pending) = match rename {
-        SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
-        other => panic!("expected GroupEvolution, got {other:?}"),
-    };
-    alice.confirm_published(pending).unwrap();
-
-    let routed = TransportMessage {
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-        ..commit
-    };
+    let routed = route_group_message(
+        publish_rename(&mut alice, &group_id, "still includes bob"),
+        &group_id,
+    );
     let outcome = bob.ingest(routed).unwrap();
     assert!(matches!(outcome, IngestOutcome::Buffered { .. }));
     converge_buffered_commit(&mut bob, &group_id);
@@ -6561,27 +5614,7 @@ fn selfremove_leave_request_reproposes_when_later_epoch_keeps_member() {
 fn repeat_leave_in_the_same_epoch_is_classified_by_the_engine() {
     let mut alice = build_client(b"alice");
     let (mut bob, bob_storage) = build_with_storage(b"bob");
-    let bob_kp = bob.fresh_key_package().unwrap();
-
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "leave-classification".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let welcome_for_bob = match create {
-        SendResult::GroupCreated { pending, welcomes } => {
-            let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).unwrap();
-            welcomes.remove(0)
-        }
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    join_raw(&mut bob, welcome_for_bob).unwrap();
+    let group_id = joined_group(&mut alice, "leave-classification", &mut [&mut bob]);
 
     // First leave records the durable request and mints the proposal.
     let first = bob.send(SendIntent::Leave {
@@ -6637,29 +5670,7 @@ fn observed_selfremove_proposal_delays_commit_then_retains_outbound_app_messages
         SqliteAccountStorage::in_memory_for_test().unwrap(),
         &clock,
     );
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "mip03".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (welcome_for_bob, welcome_for_carol) = match create {
-        SendResult::GroupCreated { pending, welcomes } => {
-            let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).unwrap();
-            (welcomes.remove(0), welcomes.remove(0))
-        }
-        _ => unreachable!(),
-    };
-    join_raw(&mut bob, welcome_for_bob).unwrap();
-    join_raw(&mut carol, welcome_for_carol).unwrap();
+    let group_id = joined_group(&mut alice, "mip03", &mut [&mut bob, &mut carol]);
 
     // Bob (non-admin) leaves, producing a standalone SelfRemove proposal.
     let proposal = match bob
@@ -6675,12 +5686,7 @@ fn observed_selfremove_proposal_delays_commit_then_retains_outbound_app_messages
     // Carol ingests bob's proposal. Even though Alice has a lower leaf index,
     // Carol is a remaining non-target member and may schedule a SelfRemove-only
     // commit. Convergence handles any race if Alice does the same.
-    let routed = TransportMessage {
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-        ..proposal
-    };
+    let routed = route_group_message(proposal, &group_id);
     let outcome = carol.ingest(routed).unwrap();
     assert!(matches!(outcome, IngestOutcome::Processed));
 
@@ -6784,20 +5790,10 @@ fn leave_requires_stable_epoch_state() {
     let mut carol = build_client(b"carol");
 
     let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, create_result) = alice
-        .create_group(CreateGroupRequest {
-            name: "leave-stable-guard".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let pending = match create_result {
-        SendResult::GroupCreated { pending, .. } => pending,
-        other => panic!("expected group created, got {other:?}"),
-    };
+    let (group_id, pending, _) = stage_legacy_group(
+        &mut alice,
+        group_request("leave-stable-guard", vec![bob_kp]),
+    );
     alice.confirm_published(pending).unwrap();
 
     let carol_kp = carol.fresh_key_package().unwrap();
@@ -7042,26 +6038,7 @@ fn public_remove_refusals_leave_no_state_and_duplicate_targets_remove_once() {
     let (mut alice, storage) = build_with_storage(b"remove-refusals-alice");
     let mut bob = build_client(b"remove-refusals-bob");
     let mut carol = build_client(b"remove-refusals-carol");
-    let (gid, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "refusals".into(),
-            description: String::new(),
-            members: vec![
-                bob.fresh_key_package().unwrap(),
-                carol.fresh_key_package().unwrap(),
-            ],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let SendResult::GroupCreated { pending, welcomes } = created else {
-        panic!("legacy create")
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcomes[0].clone()).unwrap();
-    join_raw(&mut carol, welcomes[1].clone()).unwrap();
+    let gid = joined_group(&mut alice, "refusals", &mut [&mut bob, &mut carol]);
     let original = storage.get_group(&gid).unwrap();
     let source_epoch = alice.epoch(&gid).unwrap();
     let mut messages = storage.list_messages(&gid, source_epoch).unwrap();
@@ -7163,22 +6140,7 @@ fn public_remove_refusals_leave_no_state_and_duplicate_targets_remove_once() {
 fn pure_self_update_excludes_an_authentic_stored_peer_proposal() {
     let (mut alice, alice_storage) = build_with_storage(b"pure-alice");
     let (mut bob, bob_storage) = build_with_storage(b"pure-bob");
-    let (gid, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "pure update".into(),
-            description: String::new(),
-            members: vec![bob.fresh_key_package().unwrap()],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let SendResult::GroupCreated { pending, welcomes } = created else {
-        panic!("legacy create")
-    };
-    let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcomes.remove(0)).unwrap();
+    let gid = joined_group(&mut alice, "pure update", &mut [&mut bob]);
     let proposal = raw_self_update_proposal(&bob_storage, &bob.self_id(), &gid);
     let crypto = cgka_engine::provider::new_crypto();
     let provider =
@@ -7279,23 +6241,12 @@ fn pure_self_update_excludes_an_authentic_stored_peer_proposal() {
 fn a_leave_step_down_excludes_an_authentic_stored_peer_proposal() {
     let (mut alice, alice_storage) = build_with_storage(b"step-down-alice");
     let (mut bob, bob_storage) = build_with_storage(b"step-down-bob");
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (gid, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "leave step-down".into(),
-            description: String::new(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![bob.self_id()],
-        })
-        .unwrap();
-    let SendResult::GroupCreated { pending, welcomes } = created else {
-        panic!("legacy create")
-    };
-    let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcomes.remove(0)).unwrap();
+    let gid = joined_group_with_admins(
+        &mut alice,
+        "leave step-down",
+        vec![bob.self_id()],
+        &mut [&mut bob],
+    );
     let proposal = raw_self_update_proposal(&bob_storage, &bob.self_id(), &gid);
     let crypto = cgka_engine::provider::new_crypto();
     let provider =
@@ -7363,29 +6314,7 @@ fn selfremove_auto_commit_publish_failed_rolls_back_projection() {
     );
     let mut bob = build_client(b"bob");
     let mut carol = build_client(b"carol");
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "mip03 rollback".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (welcome_for_bob, welcome_for_carol) = match create {
-        SendResult::GroupCreated { pending, welcomes } => {
-            let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).unwrap();
-            (welcomes.remove(0), welcomes.remove(0))
-        }
-        _ => unreachable!(),
-    };
-    join_raw(&mut bob, welcome_for_bob).unwrap();
-    join_raw(&mut carol, welcome_for_carol).unwrap();
+    let group_id = joined_group(&mut alice, "mip03 rollback", &mut [&mut bob, &mut carol]);
 
     let proposal = match bob
         .send(SendIntent::Leave {
@@ -7396,12 +6325,7 @@ fn selfremove_auto_commit_publish_failed_rolls_back_projection() {
         SendResult::Proposal { msg } => msg,
         _ => unreachable!(),
     };
-    let routed = TransportMessage {
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-        ..proposal
-    };
+    let routed = route_group_message(proposal, &group_id);
     alice.ingest(routed).unwrap();
     assert!(alice.drain_auto_publish().is_empty());
     advance_selfremove_auto_commit(&mut alice, &group_id, &clock);
@@ -7502,21 +6426,10 @@ fn forgotten_group_rejects_welcome_without_authenticated_creation_time() {
     let mut alice = build_client(b"alice");
     let (mut bob, storage) = build_with_storage(b"bob");
     let key_package = bob.fresh_key_package().unwrap();
-    let (group_id, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "missing invitation time".into(),
-            description: String::new(),
-            members: vec![key_package],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let SendResult::GroupCreated { pending, welcomes } = created else {
-        panic!("group creation");
-    };
-    let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
+    let (group_id, mut welcomes) = publish_legacy_group(
+        &mut alice,
+        group_request("missing invitation time", vec![key_package]),
+    );
     assert!(bob.forget_group_local(&group_id).unwrap());
     let cutoff = storage
         .group_local_reset_cutoff(&group_id)
@@ -7574,23 +6487,7 @@ fn a_co_invitees_rewrap_leaves_the_inviters_welcome_joinable() {
     let (mut carol, carol_storage) = build_with_storage(b"carol");
 
     // Carol joins the group, then forgets it on her device.
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "rewrapped invitation".into(),
-            description: String::new(),
-            members: vec![carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let SendResult::GroupCreated { pending, welcomes } = created else {
-        panic!("group creation");
-    };
-    let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut carol, welcomes.remove(0)).unwrap();
+    let group_id = joined_group(&mut alice, "rewrapped invitation", &mut [&mut carol]);
     assert!(carol.forget_group_local(&group_id).unwrap());
     let cutoff = carol_storage
         .group_local_reset_cutoff(&group_id)
@@ -7598,33 +6495,15 @@ fn a_co_invitees_rewrap_leaves_the_inviters_welcome_joinable() {
         .expect("the forget dates a cutoff");
 
     // Alice removes Carol, then adds her back with Bob in one Commit.
-    let SendResult::GroupEvolution { pending, .. } = alice
-        .send(SendIntent::RemoveMembers {
-            group_id: group_id.clone(),
-            members: vec![carol.self_id()],
-        })
-        .unwrap()
-    else {
-        panic!("removal commit");
-    };
-    alice.confirm_published(pending).unwrap();
-    let SendResult::GroupEvolution {
-        pending, welcomes, ..
-    } = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![
-                carol.fresh_key_package().unwrap(),
-                bob.fresh_key_package().unwrap(),
-            ],
-            initial_admins: vec![],
-        })
-        .unwrap()
-    else {
-        panic!("invite commit");
-    };
-    let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
+    publish_removal(&mut alice, &group_id, vec![carol.self_id()]);
+    let (_, mut welcomes) = publish_invite(
+        &mut alice,
+        &group_id,
+        vec![
+            carol.fresh_key_package().unwrap(),
+            bob.fresh_key_package().unwrap(),
+        ],
+    );
     let for_carol = take_welcome_for(&mut welcomes, &carol.self_id());
     let for_bob = take_welcome_for(&mut welcomes, &bob.self_id());
     assert_ne!(for_bob.payload, for_carol.payload);
@@ -7670,12 +6549,8 @@ fn a_co_invitees_rewrap_leaves_the_inviters_welcome_joinable() {
 /// `MAX_RETAINED_ROWS_PER_REMOVED_GROUP` raw rows.
 #[test]
 fn removed_copy_ingest_stays_removed_and_retains_within_the_ring_bound() {
-    let (mut alice, mut bob, bob_storage, group_id, routed_commit) =
-        setup_removed_member(b"evict-no-ledger-growth");
-
-    bob.ingest(routed_commit).unwrap();
-    converge_buffered_commit(&mut bob, &group_id);
-    bob.drain_events();
+    let (mut alice, mut bob, bob_storage, group_id) =
+        setup_delivered_removal("evict-no-ledger-growth");
     assert!(
         bob_storage.get_group(&group_id).unwrap().removed,
         "precondition: the copy is realized removed"
@@ -7731,7 +6606,7 @@ fn removed_copy_ingest_stays_removed_and_retains_within_the_ring_bound() {
 #[test]
 fn removed_record_with_live_mls_state_is_refused_and_retained() {
     let (mut alice, mut bob, bob_storage, group_id, _undelivered_commit) =
-        setup_removed_member(b"evict-record-only");
+        setup_removed_member("evict-record-only");
 
     // Bob never applies the removal commit, so his OpenMLS copy stays active;
     // only the durable record carries the terminal marker.
@@ -7781,12 +6656,8 @@ fn removed_record_with_live_mls_state_is_refused_and_retained() {
 /// device is already converged, and the second copy changes nothing.
 #[test]
 fn a_redelivered_refused_commit_duplicates_one_the_rejoin_already_applied() {
-    let (mut alice, mut bob, bob_storage, group_id, routed_commit) =
-        setup_removed_member(b"evict-rejoin-redelivery");
-
-    bob.ingest(routed_commit).unwrap();
-    converge_buffered_commit(&mut bob, &group_id);
-    bob.drain_events();
+    let (mut alice, mut bob, bob_storage, group_id) =
+        setup_delivered_removal("evict-rejoin-redelivery");
     assert!(bob_storage.get_group(&group_id).unwrap().removed);
 
     // The admin re-adds bob, and the group keeps committing: this one races
@@ -7857,12 +6728,8 @@ fn a_redelivered_refused_commit_duplicates_one_the_rejoin_already_applied() {
 /// `replay_buffered_messages` must apply it from storage alone.
 #[test]
 fn a_commit_refused_while_removed_is_replayed_by_the_rejoin_without_redelivery() {
-    let (mut alice, mut bob, bob_storage, group_id, routed_commit) =
-        setup_removed_member(b"evict-retain-replay");
-
-    bob.ingest(routed_commit).unwrap();
-    converge_buffered_commit(&mut bob, &group_id);
-    bob.drain_events();
+    let (mut alice, mut bob, bob_storage, group_id) =
+        setup_delivered_removal("evict-retain-replay");
     assert!(bob_storage.get_group(&group_id).unwrap().removed);
 
     let (rejoin_welcome, routed_later) =
@@ -7909,12 +6776,8 @@ fn a_commit_refused_while_removed_is_replayed_by_the_rejoin_without_redelivery()
 /// realizing arm is reached once per copy, so nothing brings it back.
 #[test]
 fn the_commit_that_realizes_the_removal_is_replayed_by_the_rejoin() {
-    let (mut alice, mut bob, bob_storage, group_id, routed_commit) =
-        setup_removed_member(b"evict-retain-realizing");
-
-    bob.ingest(routed_commit).unwrap();
-    converge_buffered_commit(&mut bob, &group_id);
-    bob.drain_events();
+    let (mut alice, mut bob, bob_storage, group_id) =
+        setup_delivered_removal("evict-retain-realizing");
 
     // The silent-eviction shape: OpenMLS records the eviction, the durable
     // record does not, so the next message reaches the realizing arm rather
@@ -7971,46 +6834,17 @@ fn the_commit_that_realizes_the_removal_is_replayed_by_the_rejoin() {
 /// epoch that seals it lands.
 #[test]
 fn a_raced_interval_of_commits_and_chat_replays_in_full_after_the_rejoin() {
-    let (mut alice, mut bob, bob_storage, group_id, routed_commit) =
-        setup_removed_member(b"evict-retain-interval");
-
-    bob.ingest(routed_commit).unwrap();
-    converge_buffered_commit(&mut bob, &group_id);
-    bob.drain_events();
+    let (mut alice, mut bob, bob_storage, group_id) =
+        setup_delivered_removal("evict-retain-interval");
     assert!(bob_storage.get_group(&group_id).unwrap().removed);
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let rejoin_welcome = match alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![bob_kp],
-            initial_admins: vec![],
-        })
-        .unwrap()
-    {
-        SendResult::GroupEvolution {
-            welcomes, pending, ..
-        } => {
-            let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).unwrap();
-            welcomes.remove(0)
-        }
-        other => panic!("expected GroupEvolution, got {other:?}"),
-    };
+    let rejoin_welcome = invite_welcome(&mut alice, &group_id, &mut bob);
 
     // Three commits and, after each, a message sealed under the epoch it
     // opens. All of it races ahead of the Welcome and reaches bob removed.
     const RACED_COMMITS: usize = 3;
     for round in 0..RACED_COMMITS {
-        let commit = route_group_commit(
-            commit_and_confirm(
-                &mut alice,
-                SendIntent::SelfUpdate {
-                    group_id: group_id.clone(),
-                },
-            ),
-            &group_id,
-        );
+        let commit = routed_self_update(&mut alice, &group_id);
         let outcome = bob.ingest(commit).unwrap();
         assert!(
             matches!(
@@ -8142,12 +6976,8 @@ fn seed_content_retryable_row(
 /// candidate at all and grow raw rows without limit — #1840's objection exactly.
 #[test]
 fn content_rows_neither_spend_nor_are_evicted_from_the_removed_ring() {
-    let (mut alice, mut bob, bob_storage, group_id, routed_commit) =
-        setup_removed_member(b"evict-retain-content");
-
-    bob.ingest(routed_commit).unwrap();
-    converge_buffered_commit(&mut bob, &group_id);
-    bob.drain_events();
+    let (mut alice, mut bob, bob_storage, group_id) =
+        setup_delivered_removal("evict-retain-content");
 
     // Seeded first, so they are the OLDEST rows in insert order — the position
     // from which a miscounted ring does its damage.
@@ -8206,12 +7036,7 @@ fn content_rows_neither_spend_nor_are_evicted_from_the_removed_ring() {
 /// id and a later targeted re-fetch can still recover it.
 #[test]
 fn the_removed_copys_retained_rows_are_a_newest_wins_ring() {
-    let (mut alice, mut bob, bob_storage, group_id, routed_commit) =
-        setup_removed_member(b"evict-retain-ring");
-
-    bob.ingest(routed_commit).unwrap();
-    converge_buffered_commit(&mut bob, &group_id);
-    bob.drain_events();
+    let (mut alice, mut bob, bob_storage, group_id) = setup_delivered_removal("evict-retain-ring");
     assert_eq!(
         retained_raw_rows(&bob_storage, &group_id),
         0,
@@ -8276,26 +7101,13 @@ fn the_removed_copys_retained_rows_are_a_newest_wins_ring() {
 /// group the Welcome just repaired.
 #[test]
 fn the_rejoin_settles_the_whole_ring_without_halting_the_repaired_group() {
-    let (mut alice, mut bob, bob_storage, group_id, routed_commit) =
-        setup_removed_member(b"evict-retain-drain");
-
-    bob.ingest(routed_commit).unwrap();
-    converge_buffered_commit(&mut bob, &group_id);
-    bob.drain_events();
+    let (mut alice, mut bob, bob_storage, group_id) = setup_delivered_removal("evict-retain-drain");
 
     // Pre-Welcome traffic: commits from a branch this copy will never hold,
     // and chat sealed under epochs the replacement copy has no secret for.
     let mut refused = Vec::new();
     for round in 0..3u8 {
-        let commit = route_group_commit(
-            commit_and_confirm(
-                &mut alice,
-                SendIntent::SelfUpdate {
-                    group_id: group_id.clone(),
-                },
-            ),
-            &group_id,
-        );
+        let commit = routed_self_update(&mut alice, &group_id);
         bob.ingest(commit.clone()).unwrap();
         refused.push(commit);
         let chat =
@@ -8311,24 +7123,7 @@ fn the_rejoin_settles_the_whole_ring_without_halting_the_repaired_group() {
         );
     }
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let rejoin_welcome = match alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![bob_kp],
-            initial_admins: vec![],
-        })
-        .unwrap()
-    {
-        SendResult::GroupEvolution {
-            welcomes, pending, ..
-        } => {
-            let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).unwrap();
-            welcomes.remove(0)
-        }
-        other => panic!("expected GroupEvolution, got {other:?}"),
-    };
+    let rejoin_welcome = invite_welcome(&mut alice, &group_id, &mut bob);
 
     join_raw(&mut bob, rejoin_welcome).unwrap();
     let pass = bob
@@ -8393,12 +7188,8 @@ fn the_rejoin_settles_the_whole_ring_without_halting_the_repaired_group() {
 /// retention; what must not change is the durable state.
 #[test]
 fn redelivery_of_a_retained_id_answers_buffered_and_moves_nothing() {
-    let (mut alice, mut bob, bob_storage, group_id, routed_commit) =
-        setup_removed_member(b"evict-retain-redeliver");
-
-    bob.ingest(routed_commit).unwrap();
-    converge_buffered_commit(&mut bob, &group_id);
-    bob.drain_events();
+    let (mut alice, mut bob, bob_storage, group_id) =
+        setup_delivered_removal("evict-retain-redeliver");
 
     let routed_app = post_eviction_app_message(&mut alice, &group_id, b"retained-once");
     let first = bob.ingest(routed_app.clone()).unwrap();
@@ -8464,7 +7255,7 @@ fn redelivery_of_a_retained_id_answers_buffered_and_moves_nothing() {
 #[test]
 fn removal_realized_mid_replay_leaves_later_buffered_rows_retained() {
     let (mut alice, mut bob, bob_storage, group_id, routed_commit) =
-        setup_removed_member(b"evict-midreplay");
+        setup_removed_member("evict-midreplay");
     // Settle the replayed removal commit inside the replay loop rather than a
     // wall-clock quiescence window later, so the loop itself crosses the
     // removal boundary the way a slower device does.
@@ -8538,12 +7329,8 @@ fn removal_realized_mid_replay_leaves_later_buffered_rows_retained() {
 /// the message to this device for good.
 #[test]
 fn realizing_the_removal_retains_one_row_for_the_realizing_message() {
-    let (mut alice, mut bob, bob_storage, group_id, routed_commit) =
-        setup_removed_member(b"evict-realize-no-row");
-
-    bob.ingest(routed_commit).unwrap();
-    converge_buffered_commit(&mut bob, &group_id);
-    bob.drain_events();
+    let (mut alice, mut bob, bob_storage, group_id) =
+        setup_delivered_removal("evict-realize-no-row");
 
     // The silent-eviction shape: OpenMLS records the eviction, the durable
     // record does not. The next message reaches the realizing arm.
@@ -8607,52 +7394,12 @@ fn commit_below_this_copys_install_epoch_is_refused_while_a_pass_is_open() {
     let mut bob = build_client(b"below-install-bob");
     let (mut carol, carol_storage) = build_with_storage(b"below-install-carol");
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "below-install".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (pending, mut welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => {
-            (pending, seal_and_bind(&mut alice, &welcomes))
-        }
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcomes.remove(0)).unwrap();
+    let group_id = joined_group(&mut alice, "below-install", &mut [&mut bob]);
 
     // An in-horizon epoch that exists BEFORE carol is ever invited.
-    let below_install = route_group_commit(
-        commit_and_confirm(
-            &mut alice,
-            SendIntent::SelfUpdate {
-                group_id: group_id.clone(),
-            },
-        ),
-        &group_id,
-    );
+    let below_install = routed_self_update(&mut alice, &group_id);
 
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (carol_welcome, invite_pending) = match alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![carol_kp],
-            initial_admins: vec![],
-        })
-        .unwrap()
-    {
-        SendResult::GroupEvolution {
-            welcomes, pending, ..
-        } => (seal_and_bind(&mut alice, &welcomes).remove(0), pending),
-        other => panic!("expected GroupEvolution, got {other:?}"),
-    };
-    alice.confirm_published(invite_pending).unwrap();
+    let carol_welcome = invite_welcome(&mut alice, &group_id, &mut carol);
     join_raw(&mut carol, carol_welcome).unwrap();
     carol.drain_events();
 
@@ -8663,15 +7410,7 @@ fn commit_below_this_copys_install_epoch_is_refused_while_a_pass_is_open() {
 
     // Open a pass the ordinary way: one commit at carol's own tip, buffered
     // by ingest and deliberately left unconverged.
-    let at_the_tip = route_group_commit(
-        commit_and_confirm(
-            &mut alice,
-            SendIntent::SelfUpdate {
-                group_id: group_id.clone(),
-            },
-        ),
-        &group_id,
-    );
+    let at_the_tip = routed_self_update(&mut alice, &group_id);
     assert!(
         matches!(
             carol.ingest(at_the_tip).unwrap(),
@@ -8751,7 +7490,35 @@ fn commit_and_confirm(
     msg
 }
 
-fn route_group_commit(msg: TransportMessage, group_id: &GroupId) -> TransportMessage {
+fn publish_rename(
+    engine: &mut Engine<SqliteAccountStorage>,
+    group_id: &GroupId,
+    name: &str,
+) -> TransportMessage {
+    commit_and_confirm(
+        engine,
+        SendIntent::UpdateGroupData {
+            group_id: group_id.clone(),
+            name: Some(name.into()),
+            description: None,
+        },
+    )
+}
+
+fn routed_self_update(
+    engine: &mut Engine<SqliteAccountStorage>,
+    group_id: &GroupId,
+) -> TransportMessage {
+    let msg = commit_and_confirm(
+        engine,
+        SendIntent::SelfUpdate {
+            group_id: group_id.clone(),
+        },
+    );
+    route_group_message(msg, group_id)
+}
+
+fn route_group_message(msg: TransportMessage, group_id: &GroupId) -> TransportMessage {
     TransportMessage {
         envelope: TransportEnvelope::GroupMessage {
             transport_group_id: group_id.as_slice().to_vec(),
@@ -8777,51 +7544,18 @@ fn route_group_commit(msg: TransportMessage, group_id: &GroupId) -> TransportMes
 /// rewind target.
 #[test]
 fn eviction_era_commits_redelivered_after_a_rejoin_are_not_rivals() {
-    let (mut alice, mut bob, bob_storage, group_id, routed_commit) =
-        setup_removed_member(b"evict-era-redelivery");
-
-    bob.ingest(routed_commit).unwrap();
-    converge_buffered_commit(&mut bob, &group_id);
-    bob.drain_events();
+    let (mut alice, mut bob, bob_storage, group_id) =
+        setup_delivered_removal("evict-era-redelivery");
     assert!(bob_storage.get_group(&group_id).unwrap().removed);
 
     // The group keeps committing while bob is gone. Both land inside the
     // rewind horizon of the epoch he is about to re-join at.
     let mut eviction_era = Vec::new();
     for _ in 0..2 {
-        let (msg, pending) = match alice
-            .send(SendIntent::SelfUpdate {
-                group_id: group_id.clone(),
-            })
-            .unwrap()
-        {
-            SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
-            other => panic!("expected GroupEvolution, got {other:?}"),
-        };
-        alice.confirm_published(pending).unwrap();
-        eviction_era.push(TransportMessage {
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: group_id.as_slice().to_vec(),
-            },
-            ..msg
-        });
+        eviction_era.push(routed_self_update(&mut alice, &group_id));
     }
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (rejoin_welcome, invite_pending) = match alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![bob_kp],
-            initial_admins: vec![],
-        })
-        .unwrap()
-    {
-        SendResult::GroupEvolution {
-            welcomes, pending, ..
-        } => (seal_and_bind(&mut alice, &welcomes).remove(0), pending),
-        other => panic!("expected GroupEvolution, got {other:?}"),
-    };
-    alice.confirm_published(invite_pending).unwrap();
+    let rejoin_welcome = invite_welcome(&mut alice, &group_id, &mut bob);
     join_raw(&mut bob, rejoin_welcome).unwrap();
     bob.drain_events();
 
@@ -8898,11 +7632,7 @@ fn eviction_era_commits_redelivered_after_a_rejoin_are_not_rivals() {
 #[cfg(feature = "test-conformance-snapshot")]
 #[test]
 fn only_the_removed_copys_raw_ring_rows_are_parked_in_pending_work() {
-    let (mut alice, mut bob, bob_storage, group_id, routed_commit) =
-        setup_removed_member(b"evict-parked-rows");
-    bob.ingest(routed_commit).unwrap();
-    converge_buffered_commit(&mut bob, &group_id);
-    bob.drain_events();
+    let (mut alice, mut bob, bob_storage, group_id) = setup_delivered_removal("evict-parked-rows");
     assert!(bob_storage.get_group(&group_id).unwrap().removed);
 
     for label in [b"raw-one".as_slice(), b"raw-two".as_slice()] {
@@ -8972,12 +7702,8 @@ fn seed_legacy_refused_row(
 /// must catch the copy up.
 #[test]
 fn rejoin_reopens_refused_rows_and_catches_up_without_redelivery() {
-    let (mut alice, mut bob, bob_storage, group_id, routed_commit) =
-        setup_removed_member(b"evict-rejoin-reopen");
-
-    bob.ingest(routed_commit).unwrap();
-    converge_buffered_commit(&mut bob, &group_id);
-    bob.drain_events();
+    let (mut alice, mut bob, bob_storage, group_id) =
+        setup_delivered_removal("evict-rejoin-reopen");
     assert!(bob_storage.get_group(&group_id).unwrap().removed);
 
     let (rejoin_welcome, routed_later) =
@@ -9014,39 +7740,8 @@ fn readd_bob_then_commit_ahead_of_the_welcome(
     bob: &mut Engine<SqliteAccountStorage>,
     group_id: &GroupId,
 ) -> (TransportMessage, TransportMessage) {
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (rejoin_welcome, invite_pending) = match alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![bob_kp],
-            initial_admins: vec![],
-        })
-        .unwrap()
-    {
-        SendResult::GroupEvolution {
-            welcomes, pending, ..
-        } => (seal_and_bind(alice, &welcomes).remove(0), pending),
-        other => panic!("expected GroupEvolution, got {other:?}"),
-    };
-    alice.confirm_published(invite_pending).unwrap();
-
-    let (later_commit, later_pending) = match alice
-        .send(SendIntent::SelfUpdate {
-            group_id: group_id.clone(),
-        })
-        .unwrap()
-    {
-        SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
-        other => panic!("expected GroupEvolution, got {other:?}"),
-    };
-    alice.confirm_published(later_pending).unwrap();
-    let routed_later = TransportMessage {
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-        ..later_commit
-    };
-    (rejoin_welcome, routed_later)
+    let rejoin_welcome = invite_welcome(alice, group_id, bob);
+    (rejoin_welcome, routed_self_update(alice, group_id))
 }
 
 /// The re-open is durable, and the device no longer depends on redelivery.
@@ -9058,12 +7753,8 @@ fn readd_bob_then_commit_ahead_of_the_welcome(
 /// rather than lost.
 #[test]
 fn a_restarted_device_catches_up_from_the_reopened_rows_alone() {
-    let (mut alice, mut bob, bob_storage, group_id, routed_commit) =
-        setup_removed_member(b"evict-rejoin-redeliver");
-
-    bob.ingest(routed_commit).unwrap();
-    converge_buffered_commit(&mut bob, &group_id);
-    bob.drain_events();
+    let (mut alice, mut bob, bob_storage, group_id) =
+        setup_delivered_removal("evict-rejoin-redeliver");
 
     let (rejoin_welcome, routed_later) =
         readd_bob_then_commit_ahead_of_the_welcome(&mut alice, &mut bob, &group_id);
@@ -9116,12 +7807,8 @@ fn a_restarted_device_catches_up_from_the_reopened_rows_alone() {
 /// a permanently retained row.
 #[test]
 fn a_genuinely_dead_reopened_row_terminalizes_again_after_the_join() {
-    let (mut alice, mut bob, bob_storage, group_id, routed_commit) =
-        setup_removed_member(b"evict-rejoin-dead-row");
-
-    bob.ingest(routed_commit).unwrap();
-    converge_buffered_commit(&mut bob, &group_id);
-    bob.drain_events();
+    let (mut alice, mut bob, bob_storage, group_id) =
+        setup_delivered_removal("evict-rejoin-dead-row");
 
     // An application message from the eviction era: sealed under an epoch the
     // replacement copy never holds, so nothing can ever apply it.
@@ -9185,12 +7872,8 @@ fn a_genuinely_dead_reopened_row_terminalizes_again_after_the_join() {
 /// would be peeled and re-classified on a join that repaired something else.
 #[test]
 fn a_replacement_welcome_for_a_copy_that_was_not_removed_leaves_failed_rows_alone() {
-    let (mut alice, mut bob, bob_storage, group_id, routed_commit) =
-        setup_removed_member(b"evict-rejoin-not-removed");
-
-    bob.ingest(routed_commit).unwrap();
-    converge_buffered_commit(&mut bob, &group_id);
-    bob.drain_events();
+    let (mut alice, mut bob, bob_storage, group_id) =
+        setup_delivered_removal("evict-rejoin-not-removed");
 
     let (rejoin_welcome, routed_later) =
         readd_bob_then_commit_ahead_of_the_welcome(&mut alice, &mut bob, &group_id);
@@ -9225,31 +7908,12 @@ fn a_replacement_welcome_for_a_copy_that_was_not_removed_leaves_failed_rows_alon
 /// copy never held.
 #[test]
 fn a_reopened_eviction_era_commit_is_not_treated_as_a_rival() {
-    let (mut alice, mut bob, bob_storage, group_id, routed_commit) =
-        setup_removed_member(b"evict-rejoin-era-row");
-
-    bob.ingest(routed_commit).unwrap();
-    converge_buffered_commit(&mut bob, &group_id);
-    bob.drain_events();
+    let (mut alice, mut bob, bob_storage, group_id) =
+        setup_delivered_removal("evict-rejoin-era-row");
 
     // A commit the group published while bob was removed, recorded the way a
     // pre-#1840 build recorded every post-removal message.
-    let (era_commit, era_pending) = match alice
-        .send(SendIntent::SelfUpdate {
-            group_id: group_id.clone(),
-        })
-        .unwrap()
-    {
-        SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
-        other => panic!("expected GroupEvolution, got {other:?}"),
-    };
-    alice.confirm_published(era_pending).unwrap();
-    let routed_era = TransportMessage {
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-        ..era_commit
-    };
+    let routed_era = routed_self_update(&mut alice, &group_id);
     bob.ingest(routed_era.clone()).unwrap();
     seed_legacy_refused_row(&bob_storage, &group_id, &routed_era);
 
@@ -9327,54 +7991,15 @@ const REOPEN_SWEEP_BOUND: usize = 64;
 /// at the epoch the Welcome installed while holding every later commit.
 #[test]
 fn the_reopen_bound_is_not_spent_on_rows_it_cannot_reopen() {
-    let (mut alice, mut bob, bob_storage, group_id, routed_commit) =
-        setup_removed_member(b"evict-rejoin-bound");
-
-    bob.ingest(routed_commit).unwrap();
-    converge_buffered_commit(&mut bob, &group_id);
-    bob.drain_events();
+    let (mut alice, mut bob, bob_storage, group_id) = setup_delivered_removal("evict-rejoin-bound");
 
     // The admin re-adds bob...
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let rejoin_welcome = match alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![bob_kp],
-            initial_admins: vec![],
-        })
-        .unwrap()
-    {
-        SendResult::GroupEvolution {
-            welcomes, pending, ..
-        } => {
-            let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).unwrap();
-            welcomes.remove(0)
-        }
-        other => panic!("expected GroupEvolution, got {other:?}"),
-    };
+    let rejoin_welcome = invite_welcome(&mut alice, &group_id, &mut bob);
 
     // ...and exactly the bound's worth of commits race ahead of the Welcome.
     // A pre-#1840 build recorded each one `Failed`, oldest first.
     for _ in 0..REOPEN_SWEEP_BOUND {
-        let raced = match alice
-            .send(SendIntent::SelfUpdate {
-                group_id: group_id.clone(),
-            })
-            .unwrap()
-        {
-            SendResult::GroupEvolution { msg, pending, .. } => {
-                alice.confirm_published(pending).unwrap();
-                msg
-            }
-            other => panic!("expected GroupEvolution, got {other:?}"),
-        };
-        let routed = TransportMessage {
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: group_id.as_slice().to_vec(),
-            },
-            ..raced
-        };
+        let routed = routed_self_update(&mut alice, &group_id);
         bob.ingest(routed.clone()).unwrap();
         seed_legacy_refused_row(&bob_storage, &group_id, &routed);
     }
@@ -9439,45 +8064,16 @@ fn the_reopen_bound_is_not_spent_on_rows_it_cannot_reopen() {
 /// rows back on exactly that footing.
 #[test]
 fn rows_beyond_the_reopen_bound_are_released_for_redelivery() {
-    let (mut alice, mut bob, bob_storage, group_id, routed_commit) =
-        setup_removed_member(b"evict-rejoin-release");
+    let (mut alice, mut bob, bob_storage, group_id) =
+        setup_delivered_removal("evict-rejoin-release");
 
-    bob.ingest(routed_commit).unwrap();
-    converge_buffered_commit(&mut bob, &group_id);
-    bob.drain_events();
-
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let rejoin_welcome = match alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![bob_kp],
-            initial_admins: vec![],
-        })
-        .unwrap()
-    {
-        SendResult::GroupEvolution {
-            welcomes, pending, ..
-        } => {
-            let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).unwrap();
-            welcomes.remove(0)
-        }
-        other => panic!("expected GroupEvolution, got {other:?}"),
-    };
+    let rejoin_welcome = invite_welcome(&mut alice, &group_id, &mut bob);
 
     // One commit races ahead of the Welcome — the row the whole catch-up hangs
     // off — and then the group keeps chatting. A pre-#1840 build recorded every
     // one of them `Failed`, oldest first, so the commit is the OLDEST row and
     // the bound's newest-first window lands entirely on the chatter.
-    let raced_commit = route_group_commit(
-        commit_and_confirm(
-            &mut alice,
-            SendIntent::SelfUpdate {
-                group_id: group_id.clone(),
-            },
-        ),
-        &group_id,
-    );
+    let raced_commit = routed_self_update(&mut alice, &group_id);
     bob.ingest(raced_commit.clone()).unwrap();
     seed_legacy_refused_row(&bob_storage, &group_id, &raced_commit);
 
@@ -9559,12 +8155,7 @@ fn rows_beyond_the_reopen_bound_are_released_for_redelivery() {
 /// exactly the missing statement.
 #[test]
 fn an_app_message_from_below_this_copys_install_epoch_is_not_a_retention_expiry() {
-    let (mut alice, mut bob, _bob_storage, group_id, routed_commit) =
-        setup_removed_member(b"below-install-app");
-
-    bob.ingest(routed_commit).unwrap();
-    converge_buffered_commit(&mut bob, &group_id);
-    bob.drain_events();
+    let (mut alice, mut bob, _bob_storage, group_id) = setup_delivered_removal("below-install-app");
 
     // Spoken while bob was out, from an epoch his replacement copy never held.
     let era_chat = post_eviction_app_message(&mut alice, &group_id, b"while you were out");
