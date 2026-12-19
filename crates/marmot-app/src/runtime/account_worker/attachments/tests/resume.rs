@@ -5,6 +5,71 @@ use storage_sqlite::SqliteAppStorage;
 use storage_sqlite::{ATTACHMENT_CHECKPOINT_BYTES, AttachmentPartialIdentity};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+fn prepare(
+    client: &AppClient,
+    reference: crate::MediaAttachmentReference,
+) -> crate::client::EncryptedMediaDownloadHttp {
+    client
+        .prepare_background_attachment_download(
+            &GroupId::new(vec![0xab; 16]),
+            reference,
+            64 * 1024 * 1024,
+        )
+        .unwrap()
+        .unwrap()
+}
+
+fn partial(
+    store: &SqliteAccountStorage,
+    job: &AttachmentAcquisition,
+) -> Option<storage_sqlite::AttachmentPartial> {
+    store
+        .app_storage()
+        .load_attachment_partial(job, crate::unix_now_seconds(), 64 * 1024 * 1024, None)
+        .unwrap()
+}
+
+fn identity(reference: &crate::MediaAttachmentReference, total: u64) -> AttachmentPartialIdentity {
+    AttachmentPartialIdentity {
+        ciphertext_digest: hex::decode(&reference.ciphertext_sha256)
+            .unwrap()
+            .try_into()
+            .unwrap(),
+        locator_digest: Sha256::digest(reference.locators[0].value.as_bytes()).into(),
+        etag: "\"v1\"".into(),
+        total,
+    }
+}
+
+async fn second_locator(
+    reference: &mut crate::MediaAttachmentReference,
+) -> tokio::net::TcpListener {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    reference.locators.push(loopback_locator(
+        &listener,
+        &reference.ciphertext_sha256,
+        ".bin",
+    ));
+    listener
+}
+
+async fn opted_in_client(
+    dir: &std::path::Path,
+    reference: &crate::MediaAttachmentReference,
+) -> (AppClient, SqliteAccountStorage) {
+    let (client, store) = crate::client::boxed(|| {
+        client_at_with_mode(
+            dir,
+            reference,
+            true,
+            crate::AttachmentAcquisitionMode::HostManaged,
+        )
+    })
+    .await;
+    opt_in(&client).await;
+    (client, store)
+}
+
 async fn client_at(
     dir: &std::path::Path,
     reference: &crate::MediaAttachmentReference,
@@ -64,15 +129,7 @@ async fn client_at_with_mode(
     }
     client.state.groups.retain(|g| g.group_id_hex != GROUP);
     client.state.groups.push(projection(reference));
-    store
-        .app_storage()
-        .remember_encrypted_media_epoch_secret(
-            GROUP,
-            crate::GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
-            3,
-            &[7; 32],
-        )
-        .unwrap();
+    cache_epoch_secret(&store);
     (client, store)
 }
 fn claim(store: &SqliteAccountStorage) -> AttachmentAcquisition {
@@ -193,7 +250,7 @@ async fn file_attachment_resume_survives_irregular_chunks_and_publishes_authenti
     let (listener, reference, cipher) = listener_fixture(&plain).await;
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
-        assert!(!headers(&mut socket).await.contains("range:"));
+        assert!(!request_headers(&mut socket).await.contains("range:"));
         socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",cipher.len()).as_bytes()).await.unwrap();
         let interrupted = ATTACHMENT_CHECKPOINT_BYTES + 123;
         for part in cipher[..interrupted].chunks(17003) {
@@ -201,7 +258,7 @@ async fn file_attachment_resume_survives_irregular_chunks_and_publishes_authenti
         }
         drop(socket);
         let (mut socket, _) = listener.accept().await.unwrap();
-        let request = headers(&mut socket).await;
+        let request = request_headers(&mut socket).await;
         let prefix = ATTACHMENT_CHECKPOINT_BYTES + 123;
         assert!(
             request.contains(&format!("range: bytes={prefix}-\r\n")),
@@ -313,12 +370,7 @@ async fn file_attachment_resume_survives_irregular_chunks_and_publishes_authenti
     )
     .unwrap();
     assert_eq!(
-        store
-            .app_storage()
-            .attachment_acquisition_status(&job.reference)
-            .unwrap()
-            .unwrap()
-            .byte_count,
+        acquisition_status(&store, &job.reference).byte_count,
         plain.len() as u64
     );
     assert_eq!(
@@ -397,7 +449,7 @@ async fn file_attachment_invalid_range_restarts_without_mixing_representations()
         let server = tokio::spawn(async move {
             for hop in 1..=REDIRECT_COUNT {
                 let (mut socket, _) = listener.accept().await.unwrap();
-                assert!(!headers(&mut socket).await.contains("\r\nrange:"));
+                assert!(!request_headers(&mut socket).await.contains("\r\nrange:"));
                 respond(
                     &mut socket,
                     "302 Found",
@@ -408,7 +460,7 @@ async fn file_attachment_invalid_range_restarts_without_mixing_representations()
                 .await;
             }
             let (mut socket, _) = listener.accept().await.unwrap();
-            let request = headers(&mut socket).await;
+            let request = request_headers(&mut socket).await;
             assert!(request.starts_with(&format!("get {final_path} ")));
             assert!(request.contains("range: bytes=8-"));
             let range = format!("Content-Range: bytes 8-{}/{}\r\n", len - 1, len);
@@ -437,7 +489,7 @@ async fn file_attachment_invalid_range_restarts_without_mixing_representations()
             }
             drop(socket);
             let (mut socket, _) = listener.accept().await.unwrap();
-            let request = headers(&mut socket).await;
+            let request = request_headers(&mut socket).await;
             assert!(request.starts_with(&format!("get {final_path} ")));
             assert!(!request.contains("\r\nrange:"));
             respond(&mut socket, "200 OK", "ETag: \"v2\"\r\n", &cipher, len).await;
@@ -500,7 +552,11 @@ async fn check_resume_failure(failure: ResumeFailure) {
     let len = cipher.len();
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
-        assert!(headers(&mut socket).await.contains("range: bytes=8-"));
+        assert!(
+            request_headers(&mut socket)
+                .await
+                .contains("range: bytes=8-")
+        );
         let mut suffix = cipher[8..].to_vec();
         if overflow {
             suffix.push(0);
@@ -524,7 +580,7 @@ async fn check_resume_failure(failure: ResumeFailure) {
         .await;
         drop(socket);
         let (mut socket, _) = listener.accept().await.unwrap();
-        assert!(!headers(&mut socket).await.contains("\r\nrange:"));
+        assert!(!request_headers(&mut socket).await.contains("\r\nrange:"));
         respond(&mut socket, "200 OK", "ETag: \"v1\"\r\n", &cipher, len).await;
     });
     let dir = tempfile::tempdir().unwrap();
@@ -632,7 +688,7 @@ async fn check_disk_reserve(length: ResponseLength) {
     let unavailable_reserve = fs4::total_space(dir.path()).unwrap().saturating_add(1);
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
-        headers(&mut socket).await;
+        request_headers(&mut socket).await;
         if known_length {
             policy.disk_reserve = unavailable_reserve;
             server_store
@@ -703,7 +759,7 @@ async fn file_attachment_corrupt_ciphertext_is_terminal_and_never_readable() {
     cipher[0] ^= 1;
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
-        headers(&mut socket).await;
+        request_headers(&mut socket).await;
         respond(
             &mut socket,
             "200 OK",
@@ -758,7 +814,7 @@ async fn file_redirect_limit_stops() {
     let server = tokio::spawn(async move {
         for hop in 1..=6 {
             let (mut socket, _) = listener.accept().await.unwrap();
-            assert!(!headers(&mut socket).await.contains("\r\nrange:"));
+            assert!(!request_headers(&mut socket).await.contains("\r\nrange:"));
             respond(
                 &mut socket,
                 "302 Found",
@@ -787,18 +843,6 @@ async fn file_redirect_limit_stops() {
     server.await.unwrap();
 }
 
-async fn headers(socket: &mut tokio::net::TcpStream) -> String {
-    let mut bytes = Vec::new();
-    loop {
-        let byte = socket.read_u8().await.unwrap();
-        bytes.push(byte);
-        assert!(bytes.len() < 16384);
-        if bytes.ends_with(b"\r\n\r\n") {
-            break;
-        }
-    }
-    String::from_utf8(bytes).unwrap().to_ascii_lowercase()
-}
 async fn respond(
     socket: &mut tokio::net::TcpStream,
     status: &str,
@@ -826,14 +870,11 @@ async fn listener_fixture(
 ) {
     let (mut reference, cipher) = crate::media::tests::attachment_worker_fixture(body);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    reference.locators = vec![crate::MediaLocator {
-        kind: "blossom-v1".into(),
-        value: format!(
-            "http://{}/{}.bin",
-            listener.local_addr().unwrap(),
-            reference.ciphertext_sha256
-        ),
-    }];
+    reference.locators = vec![loopback_locator(
+        &listener,
+        &reference.ciphertext_sha256,
+        ".bin",
+    )];
     (listener, reference, cipher)
 }
 
@@ -844,7 +885,7 @@ async fn attachment_resume_interrupted_transfer_reopens_and_publishes_verified_b
     let prefix = ATTACHMENT_CHECKPOINT_BYTES + 123;
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
-        assert!(!headers(&mut socket).await.contains("\r\nrange:"));
+        assert!(!request_headers(&mut socket).await.contains("\r\nrange:"));
         respond(
             &mut socket,
             "200 OK",
@@ -855,7 +896,7 @@ async fn attachment_resume_interrupted_transfer_reopens_and_publishes_verified_b
         .await;
         drop(socket);
         let (mut socket, _) = listener.accept().await.unwrap();
-        let request = headers(&mut socket).await;
+        let request = request_headers(&mut socket).await;
         assert!(
             request.contains(&format!("range: bytes={prefix}-\r\n")),
             "{request}"
@@ -877,29 +918,14 @@ async fn attachment_resume_interrupted_transfer_reopens_and_publishes_verified_b
     let dir = tempfile::tempdir().unwrap();
     let (client, store) = client_at(dir.path(), &reference, true).await;
     let old = claim(&store);
-    let prepared = client
-        .prepare_background_attachment_download(
-            &GroupId::new(vec![0xab; 16]),
-            reference.clone(),
-            64 * 1024 * 1024,
-        )
-        .unwrap()
-        .unwrap();
+    let prepared = prepare(&client, reference.clone());
     assert!(matches!(
         prepared
             .run_classified(resume_context(&store, &old, dir.path(), &reference))
             .await,
         Err(AttachmentDownloadFailure::Retry(_))
     ));
-    assert_eq!(
-        store
-            .app_storage()
-            .load_attachment_partial(&old, crate::unix_now_seconds(), 64 * 1024 * 1024, None)
-            .unwrap()
-            .unwrap()
-            .received,
-        prefix as u64
-    );
+    assert_eq!(partial(&store, &old).unwrap().received, prefix as u64);
     assert!(
         read_retained(
             &store,
@@ -918,14 +944,7 @@ async fn attachment_resume_interrupted_transfer_reopens_and_publishes_verified_b
     drop(store);
     let (client, store) = client_at(dir.path(), &reference, false).await;
     let job = claim(&store);
-    let prepared = client
-        .prepare_background_attachment_download(
-            &GroupId::new(vec![0xab; 16]),
-            reference.clone(),
-            64 * 1024 * 1024,
-        )
-        .unwrap()
-        .unwrap();
+    let prepared = prepare(&client, reference.clone());
     let result = prepared
         .run_classified(resume_context(&store, &job, dir.path(), &reference))
         .await
@@ -933,21 +952,10 @@ async fn attachment_resume_interrupted_transfer_reopens_and_publishes_verified_b
     assert_eq!(result.plaintext, plaintext);
     complete(&client, &job, Ok(result)).unwrap();
     assert_eq!(
-        store
-            .app_storage()
-            .attachment_acquisition_status(&job.reference)
-            .unwrap()
-            .unwrap()
-            .byte_count,
+        acquisition_status(&store, &job.reference).byte_count,
         plaintext.len() as u64
     );
-    assert!(
-        store
-            .app_storage()
-            .load_attachment_partial(&job, crate::unix_now_seconds(), 64 * 1024 * 1024, None)
-            .unwrap()
-            .is_none()
-    );
+    assert!(partial(&store, &job).is_none());
     server.await.unwrap();
 }
 
@@ -972,7 +980,7 @@ async fn attachment_resume_validates_ranges_and_restarts_incompatible_responses(
         let total = cipher.len();
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let request = headers(&mut socket).await;
+            let request = request_headers(&mut socket).await;
             assert!(request.contains("range: bytes=8-\r\n"), "case={case}");
             match case {
                 "ignored" => {
@@ -1012,7 +1020,7 @@ async fn attachment_resume_validates_ranges_and_restarts_incompatible_responses(
                     }
                     drop(socket);
                     let (mut next, _) = listener.accept().await.unwrap();
-                    assert!(!headers(&mut next).await.contains("\r\nrange:"));
+                    assert!(!request_headers(&mut next).await.contains("\r\nrange:"));
                     respond(&mut next, "200 OK", "ETag: \"v2\"\r\n", &cipher, total).await;
                 }
                 "unsafe_redirect" => {
@@ -1064,15 +1072,7 @@ async fn attachment_resume_validates_ranges_and_restarts_incompatible_responses(
         let dir = tempfile::tempdir().unwrap();
         let (client, store) = client_at(dir.path(), &reference, true).await;
         let job = claim(&store);
-        let identity = AttachmentPartialIdentity {
-            ciphertext_digest: hex::decode(&reference.ciphertext_sha256)
-                .unwrap()
-                .try_into()
-                .unwrap(),
-            locator_digest: Sha256::digest(reference.locators[0].value.as_bytes()).into(),
-            etag: "\"v1\"".into(),
-            total: total as u64,
-        };
+        let identity = identity(&reference, total as u64);
         checkpoint(
             &store,
             dir.path(),
@@ -1121,16 +1121,7 @@ async fn attachment_resume_validates_ranges_and_restarts_incompatible_responses(
                 "{case}"
             );
             assert_eq!(
-                store
-                    .app_storage()
-                    .load_attachment_partial(
-                        &job,
-                        crate::unix_now_seconds(),
-                        64 * 1024 * 1024,
-                        None
-                    )
-                    .unwrap()
-                    .is_none(),
+                partial(&store, &job).is_none(),
                 case != "unsafe_redirect",
                 "retryable redirect failure preserves its valid prefix"
             );
@@ -1151,7 +1142,7 @@ async fn attachment_resume_cancellation_keeps_only_committed_ciphertext() {
     let (listener, reference, cipher) = listener_fixture(&body).await;
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
-        headers(&mut socket).await;
+        request_headers(&mut socket).await;
         respond(
             &mut socket,
             "200 OK",
@@ -1165,22 +1156,12 @@ async fn attachment_resume_cancellation_keeps_only_committed_ciphertext() {
     let dir = tempfile::tempdir().unwrap();
     let (client, store) = client_at(dir.path(), &reference, true).await;
     let job = claim(&store);
-    let prepared = client
-        .prepare_background_attachment_download(
-            &GroupId::new(vec![0xab; 16]),
-            reference.clone(),
-            64 * 1024 * 1024,
-        )
-        .unwrap()
-        .unwrap();
+    let prepared = prepare(&client, reference.clone());
     let task =
         tokio::spawn(prepared.run_classified(resume_context(&store, &job, dir.path(), &reference)));
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            if store
-                .app_storage()
-                .load_attachment_partial(&job, crate::unix_now_seconds(), 64 * 1024 * 1024, None)
-                .unwrap()
+            if partial(&store, &job)
                 .is_some_and(|p| p.received == ATTACHMENT_CHECKPOINT_BYTES as u64)
             {
                 break;
@@ -1194,12 +1175,7 @@ async fn attachment_resume_cancellation_keeps_only_committed_ciphertext() {
     assert!(task.await.unwrap_err().is_cancelled());
     let next = claim(&store);
     assert_eq!(
-        store
-            .app_storage()
-            .load_attachment_partial(&next, crate::unix_now_seconds(), 64 * 1024 * 1024, None)
-            .unwrap()
-            .unwrap()
-            .received,
+        partial(&store, &next).unwrap().received,
         ATTACHMENT_CHECKPOINT_BYTES as u64
     );
     assert!(
@@ -1226,33 +1202,20 @@ async fn attachment_resume_without_strong_validator_uses_full_download() {
             listener_fixture(b"requires a strong HTTP validator").await;
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
-            headers(&mut socket).await;
+            request_headers(&mut socket).await;
             respond(&mut socket, "200 OK", etag, &cipher[..8], cipher.len()).await;
         });
         let dir = tempfile::tempdir().unwrap();
         let (client, store) = client_at(dir.path(), &reference, true).await;
         let job = claim(&store);
-        let prepared = client
-            .prepare_background_attachment_download(
-                &GroupId::new(vec![0xab; 16]),
-                reference.clone(),
-                64 * 1024 * 1024,
-            )
-            .unwrap()
-            .unwrap();
+        let prepared = prepare(&client, reference.clone());
         assert!(
             prepared
                 .run_classified(resume_context(&store, &job, dir.path(), &reference))
                 .await
                 .is_err()
         );
-        assert!(
-            store
-                .app_storage()
-                .load_attachment_partial(&job, crate::unix_now_seconds(), 64 * 1024 * 1024, None)
-                .unwrap()
-                .is_none()
-        );
+        assert!(partial(&store, &job).is_none());
         server.await.unwrap();
     }
 }
@@ -1261,25 +1224,21 @@ async fn attachment_resume_without_strong_validator_uses_full_download() {
 async fn attachment_resume_failover_does_not_mix_locator_validators() {
     let (listener, mut reference, cipher) =
         listener_fixture(b"only the complete authenticated object is usable").await;
-    let second = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    reference.locators.push(crate::MediaLocator {
-        kind: "blossom-v1".into(),
-        value: format!(
-            "http://{}/{}.bin",
-            second.local_addr().unwrap(),
-            reference.ciphertext_sha256
-        ),
-    });
+    let second = second_locator(&mut reference).await;
     let total = cipher.len();
     let saved = cipher[..8].to_vec();
     let first_server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
-        assert!(headers(&mut socket).await.contains("range: bytes=8-\r\n"));
+        assert!(
+            request_headers(&mut socket)
+                .await
+                .contains("range: bytes=8-\r\n")
+        );
         respond(&mut socket, "404 Not Found", "", &[], 0).await;
     });
     let second_server = tokio::spawn(async move {
         let (mut socket, _) = second.accept().await.unwrap();
-        let request = headers(&mut socket).await;
+        let request = request_headers(&mut socket).await;
         assert!(!request.contains("\r\nrange:"));
         assert!(!request.contains("\r\nif-range:"));
         respond(&mut socket, "200 OK", "ETag: \"v1\"\r\n", &cipher, total).await;
@@ -1287,15 +1246,7 @@ async fn attachment_resume_failover_does_not_mix_locator_validators() {
     let dir = tempfile::tempdir().unwrap();
     let (client, store) = client_at(dir.path(), &reference, true).await;
     let job = claim(&store);
-    let identity = AttachmentPartialIdentity {
-        ciphertext_digest: hex::decode(&reference.ciphertext_sha256)
-            .unwrap()
-            .try_into()
-            .unwrap(),
-        locator_digest: Sha256::digest(reference.locators[0].value.as_bytes()).into(),
-        etag: "\"v1\"".into(),
-        total: total as u64,
-    };
+    let identity = identity(&reference, total as u64);
     checkpoint(
         &store,
         dir.path(),
@@ -1304,14 +1255,7 @@ async fn attachment_resume_failover_does_not_mix_locator_validators() {
         &saved,
         crate::unix_now_seconds,
     );
-    let prepared = client
-        .prepare_background_attachment_download(
-            &GroupId::new(vec![0xab; 16]),
-            reference.clone(),
-            64 * 1024 * 1024,
-        )
-        .unwrap()
-        .unwrap();
+    let prepared = prepare(&client, reference.clone());
     let result = prepared
         .run_classified(resume_context(&store, &job, dir.path(), &reference))
         .await
@@ -1335,26 +1279,26 @@ async fn attachment_resume_failed_fallback_preserves_prefix_across_reopen() {
     ] {
         let (first, mut reference, cipher) =
             listener_fixture(b"preserve useful progress on the original locator").await;
-        let second = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        reference.locators.push(crate::MediaLocator {
-            kind: "blossom-v1".into(),
-            value: format!(
-                "http://{}/{}.bin",
-                second.local_addr().unwrap(),
-                reference.ciphertext_sha256
-            ),
-        });
+        let second = second_locator(&mut reference).await;
         let total = cipher.len();
         let prefix = cipher[..8].to_vec();
         let fallback_cipher = cipher.clone();
         let a = tokio::spawn(async move {
             let (mut socket, _) = first.accept().await.unwrap();
-            assert!(headers(&mut socket).await.contains("range: bytes=8-\r\n"));
+            assert!(
+                request_headers(&mut socket)
+                    .await
+                    .contains("range: bytes=8-\r\n")
+            );
             // Transient: 404/410 would end this locator permanently.
             respond(&mut socket, "429 Too Many Requests", "", &[], 0).await;
             drop(socket);
             let (mut socket, _) = first.accept().await.unwrap();
-            assert!(headers(&mut socket).await.contains("range: bytes=8-\r\n"));
+            assert!(
+                request_headers(&mut socket)
+                    .await
+                    .contains("range: bytes=8-\r\n")
+            );
             respond(
                 &mut socket,
                 "206 Partial Content",
@@ -1370,7 +1314,7 @@ async fn attachment_resume_failed_fallback_preserves_prefix_across_reopen() {
         });
         let b = tokio::spawn(async move {
             let (mut socket, _) = second.accept().await.unwrap();
-            assert!(!headers(&mut socket).await.contains("\r\nrange:"));
+            assert!(!request_headers(&mut socket).await.contains("\r\nrange:"));
             match case {
                 "interrupted" => {
                     respond(&mut socket, "200 OK", "ETag: \"v1\"\r\n", &[], total).await
@@ -1421,14 +1365,7 @@ async fn attachment_resume_failed_fallback_preserves_prefix_across_reopen() {
             &prefix,
             crate::unix_now_seconds
         ));
-        let prepared = client
-            .prepare_background_attachment_download(
-                &GroupId::new(vec![0xab; 16]),
-                reference.clone(),
-                64 * 1024 * 1024,
-            )
-            .unwrap()
-            .unwrap();
+        let prepared = prepare(&client, reference.clone());
         assert!(matches!(
             prepared.run_classified(context).await,
             Err(AttachmentDownloadFailure::Retry(_))
@@ -1443,14 +1380,7 @@ async fn attachment_resume_failed_fallback_preserves_prefix_across_reopen() {
         drop(store);
         let (client, store) = client_at(dir.path(), &reference, false).await;
         let job = claim(&store);
-        let prepared = client
-            .prepare_background_attachment_download(
-                &GroupId::new(vec![0xab; 16]),
-                reference.clone(),
-                64 * 1024 * 1024,
-            )
-            .unwrap()
-            .unwrap();
+        let prepared = prepare(&client, reference.clone());
         let result = prepared
             .run_classified(resume_context(&store, &job, dir.path(), &reference))
             .await
@@ -1474,7 +1404,7 @@ async fn attachment_resume_cleanup_error_preserves_terminal_integrity_failure() 
     let closing = store.clone();
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
-        headers(&mut socket).await;
+        request_headers(&mut socket).await;
         closing.close().unwrap();
         cipher[0] ^= 1;
         respond(
@@ -1486,14 +1416,7 @@ async fn attachment_resume_cleanup_error_preserves_terminal_integrity_failure() 
         )
         .await;
     });
-    let prepared = client
-        .prepare_background_attachment_download(
-            &GroupId::new(vec![0xab; 16]),
-            reference.clone(),
-            64 * 1024 * 1024,
-        )
-        .unwrap()
-        .unwrap();
+    let prepared = prepare(&client, reference.clone());
     assert!(matches!(
         prepared
             .run_classified(resume_context(&store, &job, dir.path(), &reference))
@@ -1508,7 +1431,7 @@ async fn attachment_resume_complete_small_body_does_not_write_checkpoint() {
     let (listener, reference, cipher) = listener_fixture(b"small complete attachment").await;
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
-        headers(&mut socket).await;
+        request_headers(&mut socket).await;
         respond(
             &mut socket,
             "200 OK",
@@ -1522,23 +1445,10 @@ async fn attachment_resume_complete_small_body_does_not_write_checkpoint() {
     let (client, store) = client_at(dir.path(), &reference, true).await;
     let job = claim(&store);
     let context = resume_context(&store, &job, dir.path(), &reference);
-    let prepared = client
-        .prepare_background_attachment_download(
-            &GroupId::new(vec![0xab; 16]),
-            reference.clone(),
-            64 * 1024 * 1024,
-        )
-        .unwrap()
-        .unwrap();
+    let prepared = prepare(&client, reference.clone());
     let result = prepared.run_classified(context).await.unwrap();
     assert_eq!(result.plaintext, b"small complete attachment");
-    assert!(
-        store
-            .app_storage()
-            .load_attachment_partial(&job, crate::unix_now_seconds(), 64 * 1024 * 1024, None)
-            .unwrap()
-            .is_none()
-    );
+    assert!(partial(&store, &job).is_none());
     server.await.unwrap();
 }
 
@@ -1553,7 +1463,7 @@ async fn attachment_resume_full_disk_during_checkpoint_write_parks() {
     let (listener, reference, cipher) = listener_fixture(&plain).await;
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
-        headers(&mut socket).await;
+        request_headers(&mut socket).await;
         // The parked client may close before reading the whole body.
         let _ = socket
             .write_all(
@@ -1572,14 +1482,7 @@ async fn attachment_resume_full_disk_during_checkpoint_write_parks() {
     let context = resume_context(&store, &job, dir.path(), &reference);
     context.media.simulate_full_wire_for_test(true);
     let media = context.media.clone();
-    let prepared = client
-        .prepare_background_attachment_download(
-            &GroupId::new(vec![0xab; 16]),
-            reference.clone(),
-            64 * 1024 * 1024,
-        )
-        .unwrap()
-        .unwrap();
+    let prepared = prepare(&client, reference.clone());
     let result = prepared.run_classified(context).await;
     assert!(
         matches!(
@@ -1590,11 +1493,7 @@ async fn attachment_resume_full_disk_during_checkpoint_write_parks() {
         "{:?}",
         result.as_ref().err()
     );
-    let part = store
-        .app_storage()
-        .load_attachment_partial(&job, crate::unix_now_seconds(), 64 * 1024 * 1024, None)
-        .unwrap()
-        .unwrap();
+    let part = partial(&store, &job).unwrap();
     assert_eq!(part.received, 0);
     assert_eq!(
         std::fs::metadata(media.wire_path(&part.wire_file))
@@ -1643,15 +1542,7 @@ async fn attachment_resume_disabled_acquisition_still_prunes_expired_checkpoints
     let (dir, mut client, store, reference) = offline_fixture().await;
     let job = claim(&store);
     let earlier = crate::unix_now_seconds() - 86401;
-    let identity = AttachmentPartialIdentity {
-        ciphertext_digest: hex::decode(&reference.ciphertext_sha256)
-            .unwrap()
-            .try_into()
-            .unwrap(),
-        locator_digest: Sha256::digest(reference.locators[0].value.as_bytes()).into(),
-        etag: "\"v1\"".into(),
-        total: 10,
-    };
+    let identity = identity(&reference, 10);
     assert!(checkpoint(
         &store,
         dir.path(),
@@ -1689,25 +1580,21 @@ async fn attachment_resume_disabled_acquisition_still_prunes_expired_checkpoints
 async fn attachment_resume_hash_failure_clears_redirected_replacement() {
     let body = vec![17; ATTACHMENT_CHECKPOINT_BYTES * 2];
     let (first, mut reference, mut cipher) = listener_fixture(&body).await;
-    let second = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    reference.locators.push(crate::MediaLocator {
-        kind: "blossom-v1".into(),
-        value: format!(
-            "http://{}/{}.bin",
-            second.local_addr().unwrap(),
-            reference.ciphertext_sha256
-        ),
-    });
+    let second = second_locator(&mut reference).await;
     let total = cipher.len();
     let prefix = cipher[..8].to_vec();
     let a = tokio::spawn(async move {
         let (mut socket, _) = first.accept().await.unwrap();
-        assert!(headers(&mut socket).await.contains("range: bytes=8-\r\n"));
+        assert!(
+            request_headers(&mut socket)
+                .await
+                .contains("range: bytes=8-\r\n")
+        );
         respond(&mut socket, "429 Too Many Requests", "", &[], 0).await;
     });
     let b = tokio::spawn(async move {
         let (mut socket, _) = second.accept().await.unwrap();
-        assert!(!headers(&mut socket).await.contains("\r\nrange:"));
+        assert!(!request_headers(&mut socket).await.contains("\r\nrange:"));
         respond(
             &mut socket,
             "302 Found",
@@ -1718,7 +1605,7 @@ async fn attachment_resume_hash_failure_clears_redirected_replacement() {
         .await;
         drop(socket);
         let (mut socket, _) = second.accept().await.unwrap();
-        let request = headers(&mut socket).await;
+        let request = request_headers(&mut socket).await;
         assert!(request.starts_with("get /redirected.bin "));
         assert!(!request.contains("\r\nrange:"));
         cipher[0] ^= 1;
@@ -1741,27 +1628,14 @@ async fn attachment_resume_hash_failure_clears_redirected_replacement() {
         &prefix,
         crate::unix_now_seconds
     ));
-    let prepared = client
-        .prepare_background_attachment_download(
-            &GroupId::new(vec![0xab; 16]),
-            reference,
-            64 * 1024 * 1024,
-        )
-        .unwrap()
-        .unwrap();
+    let prepared = prepare(&client, reference);
     assert!(matches!(
         prepared.run_classified(context).await,
         Err(AttachmentDownloadFailure::Retry(_))
     ));
     // B's large replacement was checkpointed at its final URL. Hash failure
     // must discard that representation even though the candidate URL differs.
-    assert!(
-        store
-            .app_storage()
-            .load_attachment_partial(&job, crate::unix_now_seconds(), 64 * 1024 * 1024, None)
-            .unwrap()
-            .is_none()
-    );
+    assert!(partial(&store, &job).is_none());
     a.await.unwrap();
     b.await.unwrap();
 }
@@ -1783,7 +1657,11 @@ async fn attachment_resume_hash_miss_retries_from_zero_after_reopen() {
             let server = tokio::spawn(async move {
                 if !complete_prefix {
                     let (mut socket, _) = listener.accept().await.unwrap();
-                    assert!(headers(&mut socket).await.contains("range: bytes=8-\r\n"));
+                    assert!(
+                        request_headers(&mut socket)
+                            .await
+                            .contains("range: bytes=8-\r\n")
+                    );
                     let mut rest = cipher[8..].to_vec();
                     rest[0] ^= 1;
                     respond(
@@ -1800,7 +1678,7 @@ async fn attachment_resume_hash_miss_retries_from_zero_after_reopen() {
                     .await;
                 }
                 let (mut socket, _) = listener.accept().await.unwrap();
-                let request = headers(&mut socket).await;
+                let request = request_headers(&mut socket).await;
                 assert!(!request.contains("\r\nrange:"));
                 assert!(!request.contains("\r\nif-range:"));
                 let mut body = cipher;
@@ -1812,15 +1690,7 @@ async fn attachment_resume_hash_miss_retries_from_zero_after_reopen() {
             let dir = tempfile::tempdir().unwrap();
             let (client, store) = client_at(dir.path(), &reference, true).await;
             let job = claim(&store);
-            let identity = AttachmentPartialIdentity {
-                ciphertext_digest: hex::decode(&reference.ciphertext_sha256)
-                    .unwrap()
-                    .try_into()
-                    .unwrap(),
-                locator_digest: Sha256::digest(reference.locators[0].value.as_bytes()).into(),
-                etag: "\"v1\"".into(),
-                total: total as u64,
-            };
+            let identity = identity(&reference, total as u64);
             assert!(checkpoint(
                 &store,
                 dir.path(),
@@ -1829,36 +1699,14 @@ async fn attachment_resume_hash_miss_retries_from_zero_after_reopen() {
                 &saved,
                 crate::unix_now_seconds
             ));
-            let prepared = client
-                .prepare_background_attachment_download(
-                    &GroupId::new(vec![0xab; 16]),
-                    reference.clone(),
-                    64 * 1024 * 1024,
-                )
-                .unwrap()
-                .unwrap();
+            let prepared = prepare(&client, reference.clone());
             let result = prepared
                 .run_classified(resume_context(&store, &job, dir.path(), &reference))
                 .await;
             assert!(matches!(result, Err(AttachmentDownloadFailure::Retry(_))));
-            assert!(
-                store
-                    .app_storage()
-                    .load_attachment_partial(
-                        &job,
-                        crate::unix_now_seconds(),
-                        64 * 1024 * 1024,
-                        None,
-                    )
-                    .unwrap()
-                    .is_none()
-            );
+            assert!(partial(&store, &job).is_none());
             complete(&client, &job, result).unwrap();
-            let status = store
-                .app_storage()
-                .attachment_acquisition_status(&job.reference)
-                .unwrap()
-                .unwrap();
+            let status = acquisition_status(&store, &job.reference);
             assert_eq!(
                 status.state,
                 storage_sqlite::AttachmentAcquisitionState::RetryScheduled
@@ -1880,14 +1728,7 @@ async fn attachment_resume_hash_miss_retries_from_zero_after_reopen() {
                 .claim_attachment_acquisition(&job.reference, now, now + 1200)
                 .unwrap()
                 .unwrap();
-            let prepared = client
-                .prepare_background_attachment_download(
-                    &GroupId::new(vec![0xab; 16]),
-                    reference.clone(),
-                    64 * 1024 * 1024,
-                )
-                .unwrap()
-                .unwrap();
+            let prepared = prepare(&client, reference.clone());
             let result = prepared
                 .run_classified(resume_context(&store, &job, dir.path(), &reference))
                 .await;
@@ -1898,12 +1739,7 @@ async fn attachment_resume_hash_miss_retries_from_zero_after_reopen() {
             }
             complete(&client, &job, result).unwrap();
             assert_eq!(
-                store
-                    .app_storage()
-                    .attachment_acquisition_status(&job.reference)
-                    .unwrap()
-                    .unwrap()
-                    .state,
+                acquisition_status(&store, &job.reference).state,
                 if fresh_is_valid {
                     storage_sqlite::AttachmentAcquisitionState::Ready
                 } else {
@@ -1923,7 +1759,7 @@ async fn attachment_controls_interrupt_http_and_release_capacity_without_publish
         let (sent, started) = oneshot::channel();
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
-            headers(&mut socket).await;
+            request_headers(&mut socket).await;
             respond(
                 &mut socket,
                 "200 OK",
@@ -2034,7 +1870,7 @@ async fn attachment_body_idle_deadline_releases_global_capacity_and_retries() {
         listener_fixture(&vec![42; 2 * ATTACHMENT_CHECKPOINT_BYTES]).await;
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
-        headers(&mut socket).await;
+        request_headers(&mut socket).await;
         respond(
             &mut socket,
             "200 OK",
@@ -2071,12 +1907,7 @@ async fn attachment_body_idle_deadline_releases_global_capacity_and_retries() {
         crate::runtime::ATTACHMENT_TRANSFER_LIMIT
     );
     assert_eq!(
-        store
-            .app_storage()
-            .attachment_acquisition_status(&asset)
-            .unwrap()
-            .unwrap()
-            .state,
+        acquisition_status(&store, &asset).state,
         storage_sqlite::AttachmentAcquisitionState::RetryScheduled
     );
     server.abort();
@@ -2087,20 +1918,17 @@ async fn attachment_body_idle_deadline_releases_global_capacity_and_retries() {
 async fn attachment_http_attempt_budget_includes_transport_retries() {
     let (mut reference, _) = crate::media::tests::attachment_worker_fixture(b"bounded network");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    reference.locators = vec![crate::MediaLocator {
-        kind: "blossom-v1".to_owned(),
-        value: format!(
-            "http://{}/{}",
-            listener.local_addr().unwrap(),
-            reference.ciphertext_sha256
-        ),
-    }];
+    reference.locators = vec![loopback_locator(
+        &listener,
+        &reference.ciphertext_sha256,
+        "",
+    )];
     let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let observed = count.clone();
     let server = tokio::spawn(async move {
         loop {
             let (mut socket, _) = listener.accept().await.unwrap();
-            headers(&mut socket).await;
+            request_headers(&mut socket).await;
             observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             socket
                 .write_all(
@@ -2111,25 +1939,11 @@ async fn attachment_http_attempt_budget_includes_transport_retries() {
         }
     });
     let dir = tempfile::tempdir().unwrap();
-    let (client, store) = client_at_with_mode(
-        dir.path(),
-        &reference,
-        true,
-        crate::AttachmentAcquisitionMode::HostManaged,
-    )
-    .await;
-    opt_in(&client).await;
+    let (client, store) = opted_in_client(dir.path(), &reference).await;
     let mut job = claim(&store);
     let asset = job.reference.clone();
     for _ in 0..4 {
-        let prepared = client
-            .prepare_background_attachment_download(
-                &GroupId::new(vec![0xab; 16]),
-                reference.clone(),
-                64 * 1024 * 1024,
-            )
-            .unwrap()
-            .unwrap();
+        let prepared = prepare(&client, reference.clone());
         assert!(
             prepared
                 .run_classified(resume_context(&store, &job, dir.path(), &reference))
@@ -2165,19 +1979,16 @@ async fn attachment_http_attempt_budget_includes_transport_retries() {
 async fn attachment_revocation_prevents_retry_and_old_approval_cannot_restore_it() {
     let (mut reference, _) = crate::media::tests::attachment_worker_fixture(b"permission race");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    reference.locators = vec![crate::MediaLocator {
-        kind: "blossom-v1".to_owned(),
-        value: format!(
-            "http://{}/{}",
-            listener.local_addr().unwrap(),
-            reference.ciphertext_sha256
-        ),
-    }];
+    reference.locators = vec![loopback_locator(
+        &listener,
+        &reference.ciphertext_sha256,
+        "",
+    )];
     let (received, first) = tokio::sync::oneshot::channel();
     let (release, released) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
-        headers(&mut socket).await;
+        request_headers(&mut socket).await;
         received.send(()).unwrap();
         released.await.unwrap();
         socket
@@ -2222,14 +2033,7 @@ async fn attachment_revocation_prevents_retry_and_old_approval_cannot_restore_it
         &reference.media_type,
     );
     assert!(resume.permission.is_some());
-    let prepared = client
-        .prepare_background_attachment_download(
-            &GroupId::new(vec![0xab; 16]),
-            reference,
-            64 * 1024 * 1024,
-        )
-        .unwrap()
-        .unwrap();
+    let prepared = prepare(&client, reference);
     let transfer = tokio::spawn(prepared.run_classified(resume));
     first.await.unwrap();
     let next = runtime
@@ -2259,28 +2063,15 @@ async fn attachment_retained_media_body_is_not_downloaded_again() {
     let (mut reference, ciphertext) =
         crate::media::tests::attachment_worker_fixture(b"one completed body");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    reference.locators = vec![crate::MediaLocator {
-        kind: "blossom-v1".to_owned(),
-        value: format!(
-            "http://{}/{}",
-            listener.local_addr().unwrap(),
-            reference.ciphertext_sha256
-        ),
-    }];
+    reference.locators = vec![loopback_locator(
+        &listener,
+        &reference.ciphertext_sha256,
+        "",
+    )];
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
-        headers(&mut socket).await;
-        socket
-            .write_all(
-                format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    ciphertext.len()
-                )
-                .as_bytes(),
-            )
-            .await
-            .unwrap();
-        socket.write_all(&ciphertext).await.unwrap();
+        request_headers(&mut socket).await;
+        send_body(&mut socket, &ciphertext).await;
         drop(socket);
         assert!(
             tokio::time::timeout(Duration::from_secs(2), listener.accept())
@@ -2289,14 +2080,7 @@ async fn attachment_retained_media_body_is_not_downloaded_again() {
         );
     });
     let dir = tempfile::tempdir().unwrap();
-    let (client, store) = client_at_with_mode(
-        dir.path(),
-        &reference,
-        true,
-        crate::AttachmentAcquisitionMode::HostManaged,
-    )
-    .await;
-    opt_in(&client).await;
+    let (client, store) = opted_in_client(dir.path(), &reference).await;
     let job = claim(&store);
     let group = GroupId::new(vec![0xab; 16]);
     let prepared = client
@@ -2365,34 +2149,20 @@ async fn attachment_verified_http_body_publishes_after_permission_and_policy_rev
     let body = b"verified before revocation";
     let (mut reference, ciphertext) = crate::media::tests::attachment_worker_fixture(body);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    reference.locators = vec![crate::MediaLocator {
-        kind: "blossom-v1".to_owned(),
-        value: format!(
-            "http://{}/{}",
-            listener.local_addr().unwrap(),
-            reference.ciphertext_sha256
-        ),
-    }];
+    reference.locators = vec![loopback_locator(
+        &listener,
+        &reference.ciphertext_sha256,
+        "",
+    )];
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
-        headers(&mut socket).await;
+        request_headers(&mut socket).await;
         respond(&mut socket, "200 OK", "", &ciphertext, ciphertext.len()).await;
     });
     let dir = tempfile::tempdir().unwrap();
-    let (client, store) = client_at_with_mode(
-        dir.path(),
-        &reference,
-        true,
-        crate::AttachmentAcquisitionMode::HostManaged,
-    )
-    .await;
-    opt_in(&client).await;
+    let (client, store) = opted_in_client(dir.path(), &reference).await;
     let job = claim(&store);
-    let group = GroupId::new(vec![0xab; 16]);
-    let prepared = client
-        .prepare_background_attachment_download(&group, reference.clone(), 64 * 1024 * 1024)
-        .unwrap()
-        .unwrap();
+    let prepared = prepare(&client, reference.clone());
     let resume = resume_context(&store, &job, dir.path(), &reference);
     let finishing = resume.finishing.clone();
     let result = prepared.run_classified(resume).await;
@@ -2481,7 +2251,7 @@ async fn attachment_disk_pressure_parks_before_receipt_and_readmits_when_space_f
     let server = tokio::spawn(async move {
         for _ in 0..2 {
             let (mut socket, _) = listener.accept().await.unwrap();
-            headers(&mut socket).await;
+            request_headers(&mut socket).await;
             // The parked client may close before reading this small body.
             let _ = socket
                 .write_all(
@@ -2496,23 +2266,12 @@ async fn attachment_disk_pressure_parks_before_receipt_and_readmits_when_space_f
         }
     });
     let dir = tempfile::tempdir().unwrap();
-    let (client, store) = client_at_with_mode(
-        dir.path(),
-        &reference,
-        true,
-        crate::AttachmentAcquisitionMode::HostManaged,
-    )
-    .await;
-    opt_in(&client).await;
+    let (client, store) = opted_in_client(dir.path(), &reference).await;
     let job = claim(&store);
     let mut context = resume_context(&store, &job, dir.path(), &reference);
     let unavailable_reserve = i64::MAX as u64 / 2;
     context.policy.disk_reserve = unavailable_reserve;
-    let group = GroupId::new(vec![0xab; 16]);
-    let prepared = client
-        .prepare_background_attachment_download(&group, reference.clone(), 64 * 1024 * 1024)
-        .unwrap()
-        .unwrap();
+    let prepared = prepare(&client, reference.clone());
     let result = prepared.run_classified(context).await;
     // No validator, so the park target is the publication reserve alone.
     assert!(matches!(
@@ -2520,11 +2279,7 @@ async fn attachment_disk_pressure_parks_before_receipt_and_readmits_when_space_f
         Err(AttachmentDownloadFailure::StorageBlocked { headroom, .. }) if *headroom == 2 * body.len() as u64
     ));
     complete(&client, &job, result).unwrap();
-    let status = store
-        .app_storage()
-        .attachment_acquisition_status(&job.reference)
-        .unwrap()
-        .unwrap();
+    let status = acquisition_status(&store, &job.reference);
     assert_eq!(
         status.state,
         storage_sqlite::AttachmentAcquisitionState::Blocked
@@ -2573,11 +2328,7 @@ async fn attachment_disk_pressure_parks_before_receipt_and_readmits_when_space_f
             .unwrap(),
         1
     );
-    let status = store
-        .app_storage()
-        .attachment_acquisition_status(&job.reference)
-        .unwrap()
-        .unwrap();
+    let status = acquisition_status(&store, &job.reference);
     assert_eq!(
         status.state,
         storage_sqlite::AttachmentAcquisitionState::Queued
@@ -2588,22 +2339,14 @@ async fn attachment_disk_pressure_parks_before_receipt_and_readmits_when_space_f
         .claim_attachment_acquisition(&job.reference, due, due + 180)
         .unwrap()
         .unwrap();
-    let prepared = client
-        .prepare_background_attachment_download(&group, reference.clone(), 64 * 1024 * 1024)
-        .unwrap()
-        .unwrap();
+    let prepared = prepare(&client, reference.clone());
     let result = prepared
         .run_classified(resume_context(&store, &next, dir.path(), &reference))
         .await;
     assert!(result.is_ok());
     complete(&client, &next, result).unwrap();
     assert_eq!(
-        store
-            .app_storage()
-            .attachment_acquisition_status(&next.reference)
-            .unwrap()
-            .unwrap()
-            .byte_count,
+        acquisition_status(&store, &next.reference).byte_count,
         body.len() as u64
     );
     server.await.unwrap();
@@ -2612,43 +2355,24 @@ async fn attachment_disk_pressure_parks_before_receipt_and_readmits_when_space_f
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn attachment_missing_on_every_locator_fails_without_retry() {
     let (first, mut reference, _) = listener_fixture(b"deleted from every server").await;
-    let second = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    reference.locators.push(crate::MediaLocator {
-        kind: "blossom-v1".into(),
-        value: format!(
-            "http://{}/{}.bin",
-            second.local_addr().unwrap(),
-            reference.ciphertext_sha256
-        ),
-    });
+    let second = second_locator(&mut reference).await;
     let servers = tokio::spawn(async move {
         for (listener, status) in [(first, "404 Not Found"), (second, "410 Gone")] {
             let (mut socket, _) = listener.accept().await.unwrap();
-            headers(&mut socket).await;
+            request_headers(&mut socket).await;
             respond(&mut socket, status, "", &[], 0).await;
         }
     });
     let dir = tempfile::tempdir().unwrap();
     let (client, store) = client_at(dir.path(), &reference, true).await;
     let job = claim(&store);
-    let prepared = client
-        .prepare_background_attachment_download(
-            &GroupId::new(vec![0xab; 16]),
-            reference.clone(),
-            64 * 1024 * 1024,
-        )
-        .unwrap()
-        .unwrap();
+    let prepared = prepare(&client, reference.clone());
     let result = prepared
         .run_classified(resume_context(&store, &job, dir.path(), &reference))
         .await;
     assert!(matches!(&result, Err(AttachmentDownloadFailure::Stop(_))));
     complete(&client, &job, result).unwrap();
-    let status = store
-        .app_storage()
-        .attachment_acquisition_status(&job.reference)
-        .unwrap()
-        .unwrap();
+    let status = acquisition_status(&store, &job.reference);
     assert_eq!(
         status.state,
         storage_sqlite::AttachmentAcquisitionState::Blocked
@@ -2687,19 +2411,16 @@ async fn promoted_body_revocation_order(pause_first: bool) {
     let body = b"explicit retained streamed body";
     let (mut reference, ciphertext) = crate::media::tests::attachment_worker_fixture(body);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    reference.locators = vec![crate::MediaLocator {
-        kind: "blossom-v1".into(),
-        value: format!(
-            "http://{}/{}",
-            listener.local_addr().unwrap(),
-            reference.ciphertext_sha256
-        ),
-    }];
+    reference.locators = vec![loopback_locator(
+        &listener,
+        &reference.ciphertext_sha256,
+        "",
+    )];
     let (started, start) = oneshot::channel();
     let (release, released) = oneshot::channel();
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
-        headers(&mut socket).await;
+        request_headers(&mut socket).await;
         socket
             .write_all(
                 format!(
@@ -2737,12 +2458,7 @@ async fn promoted_body_revocation_order(pause_first: bool) {
             .unwrap()
     );
     let job = claim(&store);
-    let deadline = store
-        .app_storage()
-        .attachment_acquisition_status(&job.reference)
-        .unwrap()
-        .unwrap()
-        .due;
+    let deadline = acquisition_status(&store, &job.reference).due;
     let mut resume = resume_context(&store, &job, dir.path(), &reference);
     resume.permission = runtime.shared.attachment_permissions.lease(
         &store.app_storage().attachment_store_identity().unwrap(),
@@ -2753,14 +2469,7 @@ async fn promoted_body_revocation_order(pause_first: bool) {
     let updates = crate::runtime::attachment_controls::AttachmentUpdates::default();
     let mut progress = updates.subscribe();
     resume.updates = Some(updates);
-    let prepared = client
-        .prepare_background_attachment_download(
-            &GroupId::new(vec![0xab; 16]),
-            reference,
-            64 * 1024 * 1024,
-        )
-        .unwrap()
-        .unwrap();
+    let prepared = prepare(&client, reference);
     let transfer = tokio::spawn(prepared.run_classified(resume));
     start.await.unwrap();
     // The body's restart checkpoint is the transfer's last durable write until
@@ -2790,15 +2499,7 @@ async fn promoted_body_revocation_order(pause_first: bool) {
     release.send(()).unwrap();
     let result = transfer.await.unwrap().unwrap();
     assert_eq!(result.plaintext, body);
-    assert_eq!(
-        store
-            .app_storage()
-            .attachment_acquisition_status(&job.reference)
-            .unwrap()
-            .unwrap()
-            .due,
-        deadline
-    );
+    assert_eq!(acquisition_status(&store, &job.reference).due, deadline);
     assert_eq!(
         store
             .app_storage()

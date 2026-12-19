@@ -16,7 +16,7 @@ use crate::media::attachment_resume::test_free_space;
 use crate::runtime::account_worker::attachments::test_clock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use storage_sqlite::{AttachmentTransferState, STORAGE_READMIT_MARGIN_BYTES};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 
 const MIB: u64 = 1024 * 1024;
 const PLENTY: u64 = 1 << 40;
@@ -48,42 +48,20 @@ async fn fixture(
 ) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     test_free_space::set(dir.path(), PLENTY);
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay_and_config(
+    let app = attachment_app(
         dir.path(),
-        "wss://relay.example",
         MarmotAppConfig {
-            attachment_acquisition: Some(crate::AttachmentAcquisitionPolicy::default()),
             allow_loopback_blob_endpoints: true,
             ..MarmotAppConfig::default()
         },
-    )
-    .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    );
     let mut client = app.client("alice").await.unwrap();
     let storage = app.account_storage("alice").unwrap();
     seed(&storage, reference, false);
     client.state.groups.push(projection(reference));
-    storage
-        .app_storage()
-        .remember_encrypted_media_epoch_secret(
-            GROUP,
-            crate::GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
-            3,
-            &[7; 32],
-        )
-        .unwrap();
+    cache_epoch_secret(&storage);
     let now = crate::unix_now_seconds();
-    let permissive = storage_sqlite::AutomaticFetchPolicy {
-        files: storage_sqlite::AutoFetchNetworkRule::Always,
-        host_policy: storage_sqlite::AutoFetchHostPolicy::AllowSenderLocators,
-        ..Default::default()
-    };
-    storage
-        .app_storage()
-        .set_automatic_fetch_policy(&permissive, now)
-        .unwrap();
+    allow_file_fetches(&storage, now);
     admit_demands(&storage.app_storage(), now, true).unwrap();
     let asset = storage
         .app_storage()
@@ -297,38 +275,79 @@ fn parked_headroom(done: &MediaHttpDone) -> u64 {
     }
 }
 
-async fn request_headers(socket: &mut tokio::net::TcpStream) -> String {
-    let mut bytes = Vec::new();
-    loop {
-        bytes.push(socket.read_u8().await.unwrap());
-        assert!(bytes.len() < 16384);
-        if bytes.ends_with(b"\r\n\r\n") {
-            break;
-        }
-    }
-    String::from_utf8(bytes).unwrap().to_ascii_lowercase()
-}
-
 fn loopback_reference(
     listener: &tokio::net::TcpListener,
     plain: &[u8],
 ) -> (crate::MediaAttachmentReference, Vec<u8>) {
     let (mut reference, cipher) = crate::media::tests::attachment_worker_fixture(plain);
-    reference.locators = vec![crate::MediaLocator {
-        kind: "blossom-v1".into(),
-        value: format!(
-            "http://{}/{}",
-            listener.local_addr().unwrap(),
-            reference.ciphertext_sha256
-        ),
-    }];
+    reference.locators = vec![loopback_locator(listener, &reference.ciphertext_sha256, "")];
     (reference, cipher)
 }
 
+struct BodyServer {
+    reference: crate::MediaAttachmentReference,
+    total: u64,
+    requests: Arc<AtomicUsize>,
+    stop: oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl BodyServer {
+    async fn start(plain: &[u8], framing: Framing) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (reference, cipher) = loopback_reference(&listener, plain);
+        let total = cipher.len() as u64;
+        let requests = Arc::new(AtomicUsize::new(0));
+        let (stop, stopped) = oneshot::channel();
+        let task = serve(listener, cipher, framing, Arc::clone(&requests), stopped);
+        Self {
+            reference,
+            total,
+            requests,
+            stop,
+            task,
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.requests.load(Ordering::SeqCst)
+    }
+
+    async fn stop(self) {
+        self.stop.send(()).unwrap();
+        self.task.await.unwrap();
+    }
+}
+
+fn range_start(request: &str) -> Option<usize> {
+    request
+        .lines()
+        .find_map(|line| line.strip_prefix("range: bytes="))
+        .and_then(|value| value.trim_end_matches('-').parse().ok())
+}
+
+async fn send_range(socket: &mut tokio::net::TcpStream, cipher: &[u8], start: usize) {
+    let _ = socket.write_all(format!(
+        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{}/{}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+        cipher.len() - start, cipher.len() - 1, cipher.len()
+    ).as_bytes()).await;
+    let _ = socket.write_all(&cipher[start..]).await;
+}
+
+async fn send_validated_headers(
+    socket: &mut tokio::net::TcpStream,
+    length: usize,
+) -> std::io::Result<()> {
+    socket.write_all(format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n"
+    ).as_bytes()).await
+}
+
 #[derive(Clone, Copy)]
-struct Framing {
-    etag: bool,
-    chunked: bool,
+enum Framing {
+    Fixed,
+    Validated,
+    Chunked,
 }
 
 /// Serve `cipher` for every request until `stop`, counting requests. Writes are
@@ -350,28 +369,17 @@ fn serve(
             };
             requests.fetch_add(1, Ordering::SeqCst);
             let request = request_headers(&mut socket).await;
-            let etag = if framing.etag { "ETag: \"v1\"\r\n" } else { "" };
-            let range = request
-                .lines()
-                .find_map(|line| line.strip_prefix("range: bytes="))
-                .and_then(|value| value.trim_end_matches('-').parse::<usize>().ok());
-            if let Some(start) = range {
-                assert!(framing.etag && !framing.chunked, "{request}");
-                let _ = socket
-                    .write_all(
-                        format!(
-                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{}/{}\r\n{etag}Connection: close\r\n\r\n",
-                            cipher.len() - start,
-                            cipher.len() - 1,
-                            cipher.len()
-                        )
-                        .as_bytes(),
-                    )
-                    .await;
-                let _ = socket.write_all(&cipher[start..]).await;
+            let etag = if matches!(framing, Framing::Validated) {
+                "ETag: \"v1\"\r\n"
+            } else {
+                ""
+            };
+            if let Some(start) = range_start(&request) {
+                assert!(matches!(framing, Framing::Validated), "{request}");
+                send_range(&mut socket, &cipher, start).await;
                 continue;
             }
-            let length = if framing.chunked {
+            let length = if matches!(framing, Framing::Chunked) {
                 "Transfer-Encoding: chunked\r\n".to_owned()
             } else {
                 format!("Content-Length: {}\r\n", cipher.len())
@@ -382,7 +390,7 @@ fn serve(
                         .as_bytes(),
                 )
                 .await;
-            if framing.chunked {
+            if matches!(framing, Framing::Chunked) {
                 for chunk in cipher.chunks(64 * 1024) {
                     if socket
                         .write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
@@ -412,26 +420,13 @@ fn serve(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn file_sink_without_validator_parks_once_inside_the_loop_window() {
     let plain = vec![0x5a; 32 * MIB as usize];
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (reference, cipher) = loopback_reference(&listener, &plain);
-    let total = cipher.len() as u64;
-    let requests = Arc::new(AtomicUsize::new(0));
-    let (stop, stopped) = oneshot::channel();
-    let server = serve(
-        listener,
-        cipher,
-        Framing {
-            etag: false,
-            chunked: false,
-        },
-        Arc::clone(&requests),
-        stopped,
-    );
-    let mut fixture = explicit_fixture(&reference, MIB).await;
+    let server = BodyServer::start(&plain, Framing::Fixed).await;
+    let total = server.total;
+    let mut fixture = explicit_fixture(&server.reference, MIB).await;
     // 1.5 bodies: enough for the store file, not for the staging beside it.
     fixture.set_free(total * 3 / 2);
     fixture.tick().await;
-    let headroom = fixture.park_and_hold(&requests).await;
+    let headroom = fixture.park_and_hold(&server.requests).await;
     assert_eq!(
         headroom,
         2 * total,
@@ -439,19 +434,18 @@ async fn file_sink_without_validator_parks_once_inside_the_loop_window() {
     );
     // The in-memory sink spends one header-only request before handing the
     // transfer to the file sink, which refuses on the declared length.
-    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    assert_eq!(server.count(), 2);
     fixture.set_free(2 * total + STORAGE_READMIT_MARGIN_BYTES);
     fixture.tick().await;
     fixture.publish_file(&plain).await;
     assert_eq!(
-        requests.load(Ordering::SeqCst),
+        server.count(),
         4,
         "the readmitted attempt probes once more, then publishes through the file sink"
     );
     fixture.tick().await;
     assert!(fixture.completions.try_recv().is_err());
-    stop.send(()).unwrap();
-    server.await.unwrap();
+    server.stop().await;
 }
 
 /// In-memory sink with a validator under the 2x rule (mdk#2314): twice the
@@ -461,28 +455,14 @@ async fn file_sink_without_validator_parks_once_inside_the_loop_window() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn memory_sink_with_validator_publishes_with_twice_the_body_free() {
     let plain = vec![0x6b; (3 * MIB + 5) as usize];
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (reference, cipher) = loopback_reference(&listener, &plain);
-    let total = cipher.len() as u64;
-    let requests = Arc::new(AtomicUsize::new(0));
-    let (stop, stopped) = oneshot::channel();
-    let server = serve(
-        listener,
-        cipher,
-        Framing {
-            etag: true,
-            chunked: false,
-        },
-        Arc::clone(&requests),
-        stopped,
-    );
-    let mut fixture = explicit_fixture(&reference, total).await;
+    let server = BodyServer::start(&plain, Framing::Validated).await;
+    let total = server.total;
+    let mut fixture = explicit_fixture(&server.reference, total).await;
     fixture.set_free(2 * total);
     fixture.tick().await;
     fixture.publish_memory(&plain).await;
-    assert_eq!(requests.load(Ordering::SeqCst), 1);
-    stop.send(()).unwrap();
-    server.await.unwrap();
+    assert_eq!(server.count(), 1);
+    server.stop().await;
 }
 
 /// An interrupted in-memory download keeps its checkpoint on disk, so its
@@ -516,34 +496,11 @@ async fn interrupted_download_retries_with_its_checkpoint_credited() {
                         .await;
                     continue;
                 }
-                let range = request
-                    .lines()
-                    .find_map(|line| line.strip_prefix("range: bytes="))
-                    .and_then(|value| value.trim_end_matches('-').parse::<usize>().ok());
-                if let Some(start) = range {
-                    let _ = socket
-                        .write_all(
-                            format!(
-                                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{}/{}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
-                                cipher.len() - start,
-                                cipher.len() - 1,
-                                cipher.len()
-                            )
-                            .as_bytes(),
-                        )
-                        .await;
-                    let _ = socket.write_all(&cipher[start..]).await;
+                if let Some(start) = range_start(&request) {
+                    send_range(&mut socket, &cipher, start).await;
                     continue;
                 }
-                let _ = socket
-                    .write_all(
-                        format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
-                            cipher.len()
-                        )
-                        .as_bytes(),
-                    )
-                    .await;
+                let _ = send_validated_headers(&mut socket, cipher.len()).await;
                 // The connection drops partway through the body.
                 let _ = socket.write_all(&cipher[..interrupted]).await;
             }
@@ -599,28 +556,15 @@ async fn interrupted_download_retries_with_its_checkpoint_credited() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unknown_length_parks_record_the_proven_need_and_back_off() {
     let plain = vec![0x7c; 16 * MIB as usize];
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (reference, cipher) = loopback_reference(&listener, &plain);
-    let total = cipher.len() as u64;
-    let requests = Arc::new(AtomicUsize::new(0));
-    let (stop, stopped) = oneshot::channel();
-    let server = serve(
-        listener,
-        cipher,
-        Framing {
-            etag: false,
-            chunked: true,
-        },
-        Arc::clone(&requests),
-        stopped,
-    );
-    let mut fixture = explicit_fixture(&reference, MIB).await;
+    let server = BodyServer::start(&plain, Framing::Chunked).await;
+    let total = server.total;
+    let mut fixture = explicit_fixture(&server.reference, MIB).await;
     // Admission (two transfer limits) passes; the staged body trips the
     // check a few MiB in.
     fixture.set_free(4 * MIB);
     fixture.tick().await;
-    let mut target = fixture.park_and_hold(&requests).await;
-    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    let mut target = fixture.park_and_hold(&server.requests).await;
+    assert_eq!(server.count(), 2);
     let mut parks = 1;
     // Pin the scheduler's clock, so each readmission delay compares exactly
     // and the early tick below runs strictly before the due time.
@@ -637,11 +581,11 @@ async fn unknown_length_parks_record_the_proven_need_and_back_off() {
         // One byte short of the recorded target keeps the row parked, which
         // pins the target storage recorded: the attempt's own projection.
         fixture.set_free(target + STORAGE_READMIT_MARGIN_BYTES - 1);
-        let before = requests.load(Ordering::SeqCst);
+        let before = server.count();
         fixture.tick().await;
         assert!(fixture.completions.try_recv().is_err());
         assert_eq!(fixture.state(), AttachmentTransferState::StorageBlocked);
-        assert_eq!(requests.load(Ordering::SeqCst), before);
+        assert_eq!(server.count(), before);
         // Free exactly what the last park asked for, as a slowly emptying disk would.
         fixture.set_free(target + STORAGE_READMIT_MARGIN_BYTES);
         schedule(
@@ -661,7 +605,7 @@ async fn unknown_length_parks_record_the_proven_need_and_back_off() {
             fixture.tick().await;
             assert!(fixture.completions.try_recv().is_err());
             assert_eq!(fixture.state(), AttachmentTransferState::Queued);
-            assert_eq!(requests.load(Ordering::SeqCst), before);
+            assert_eq!(server.count(), before);
         }
         clock = due;
         test_clock::set_now(fixture._dir.path(), clock);
@@ -717,12 +661,11 @@ async fn unknown_length_parks_record_the_proven_need_and_back_off() {
         "the trickle must exercise the streak: {parks} parks"
     );
     assert_eq!(
-        requests.load(Ordering::SeqCst),
+        server.count(),
         2 * (parks + 1),
         "each parking attempt and the publishing one: an in-memory probe, then the file sink"
     );
-    stop.send(()).unwrap();
-    server.await.unwrap();
+    server.stop().await;
 }
 
 /// A validated file-sink job parked mid-transfer by free space dropping while
@@ -759,34 +702,11 @@ async fn park_mid_transfer() -> MidTransferPark {
                 let mut gate = gate.clone();
                 tokio::spawn(async move {
                     let request = request_headers(&mut socket).await;
-                    let range = request
-                        .lines()
-                        .find_map(|line| line.strip_prefix("range: bytes="))
-                        .and_then(|value| value.trim_end_matches('-').parse::<usize>().ok());
-                    if let Some(start) = range {
-                        let _ = socket
-                            .write_all(
-                                format!(
-                                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{}/{}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
-                                    cipher.len() - start,
-                                    cipher.len() - 1,
-                                    cipher.len()
-                                )
-                                .as_bytes(),
-                            )
-                            .await;
-                        let _ = socket.write_all(&cipher[start..]).await;
+                    if let Some(start) = range_start(&request) {
+                        send_range(&mut socket, &cipher, start).await;
                         return;
                     }
-                    let _ = socket
-                        .write_all(
-                            format!(
-                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
-                                cipher.len()
-                            )
-                            .as_bytes(),
-                        )
-                        .await;
+                    let _ = send_validated_headers(&mut socket, cipher.len()).await;
                     if socket.write_all(&cipher[..first]).await.is_err() {
                         return;
                     }
@@ -898,14 +818,7 @@ async fn a_refused_checkpoint_write_parks_instead_of_retrying() {
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         request_headers(&mut socket).await;
-        socket
-            .write_all(
-                format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
-                    cipher.len()
-                )
-                .as_bytes(),
-            )
+        send_validated_headers(&mut socket, cipher.len())
             .await
             .unwrap();
         let first = (MIB + 4096) as usize;
@@ -954,14 +867,7 @@ async fn pressure_after_the_body_arrives_parks_with_a_complete_checkpoint_and_re
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         request_headers(&mut socket).await;
-        socket
-            .write_all(
-                format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
-                    cipher.len()
-                )
-                .as_bytes(),
-            )
+        send_validated_headers(&mut socket, cipher.len())
             .await
             .unwrap();
         let first = MIB as usize;
@@ -1029,21 +935,8 @@ async fn pressure_after_the_body_arrives_parks_with_a_complete_checkpoint_and_re
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn memory_publication_onto_a_full_disk_parks_until_room_returns() {
     let plain = vec![0x44; (2 * MIB + 9) as usize];
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (reference, cipher) = loopback_reference(&listener, &plain);
-    let requests = Arc::new(AtomicUsize::new(0));
-    let (stop, stopped) = oneshot::channel();
-    let server = serve(
-        listener,
-        cipher,
-        Framing {
-            etag: false,
-            chunked: false,
-        },
-        Arc::clone(&requests),
-        stopped,
-    );
-    let mut fixture = explicit_fixture(&reference, 4 * MIB).await;
+    let server = BodyServer::start(&plain, Framing::Fixed).await;
+    let mut fixture = explicit_fixture(&server.reference, 4 * MIB).await;
     let free = 64 * MIB;
     fixture.set_free(free);
     fixture.tick().await;
@@ -1083,14 +976,13 @@ async fn memory_publication_onto_a_full_disk_parks_until_room_returns() {
         "free space short of the refusal plus a body readmits nothing"
     );
     assert_eq!(fixture.state(), AttachmentTransferState::StorageBlocked);
-    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    assert_eq!(server.count(), 1);
     fixture.media().simulate_full_disk_for_test(false);
     fixture.set_free(target + STORAGE_READMIT_MARGIN_BYTES);
     fixture.tick().await;
     fixture.publish_memory(&plain).await;
-    assert_eq!(requests.load(Ordering::SeqCst), 2);
-    stop.send(()).unwrap();
-    server.await.unwrap();
+    assert_eq!(server.count(), 2);
+    server.stop().await;
 }
 
 /// A full disk while publishing an in-memory body whose checkpoint is on disk
@@ -1101,22 +993,9 @@ async fn memory_publication_onto_a_full_disk_parks_until_room_returns() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn memory_publication_onto_a_full_disk_with_a_checkpoint_parks_for_the_store_file() {
     let plain = vec![0x46; (3 * MIB + 5) as usize];
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (reference, cipher) = loopback_reference(&listener, &plain);
-    let total = cipher.len() as u64;
-    let requests = Arc::new(AtomicUsize::new(0));
-    let (stop, stopped) = oneshot::channel();
-    let server = serve(
-        listener,
-        cipher,
-        Framing {
-            etag: true,
-            chunked: false,
-        },
-        Arc::clone(&requests),
-        stopped,
-    );
-    let mut fixture = explicit_fixture(&reference, total).await;
+    let server = BodyServer::start(&plain, Framing::Validated).await;
+    let total = server.total;
+    let mut fixture = explicit_fixture(&server.reference, total).await;
     let free = 2 * total + MIB;
     fixture.set_free(free);
     fixture.tick().await;
@@ -1159,12 +1038,11 @@ async fn memory_publication_onto_a_full_disk_with_a_checkpoint_parks_for_the_sto
     fixture.tick().await;
     fixture.publish_memory(&plain).await;
     assert_eq!(
-        requests.load(Ordering::SeqCst),
+        server.count(),
         2,
         "the readmitted attempt resumes its checkpoint with one Range request"
     );
-    stop.send(()).unwrap();
-    server.await.unwrap();
+    server.stop().await;
 }
 
 /// A full disk during file-sink publication parks as well. This body has no
@@ -1175,21 +1053,8 @@ async fn memory_publication_onto_a_full_disk_with_a_checkpoint_parks_for_the_sto
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn file_publication_onto_a_full_disk_parks_until_room_returns() {
     let plain = vec![0x45; (3 * MIB + 5) as usize];
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (reference, cipher) = loopback_reference(&listener, &plain);
-    let requests = Arc::new(AtomicUsize::new(0));
-    let (stop, stopped) = oneshot::channel();
-    let server = serve(
-        listener,
-        cipher,
-        Framing {
-            etag: false,
-            chunked: false,
-        },
-        Arc::clone(&requests),
-        stopped,
-    );
-    let mut fixture = explicit_fixture(&reference, MIB).await;
+    let server = BodyServer::start(&plain, Framing::Fixed).await;
+    let mut fixture = explicit_fixture(&server.reference, MIB).await;
     let free = 64 * MIB;
     fixture.set_free(free);
     fixture.tick().await;
@@ -1228,15 +1093,14 @@ async fn file_publication_onto_a_full_disk_parks_until_room_returns() {
     fixture.tick().await;
     assert!(fixture.completions.try_recv().is_err());
     assert_eq!(fixture.state(), AttachmentTransferState::StorageBlocked);
-    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    assert_eq!(server.count(), 2);
     fixture.media().simulate_full_disk_for_test(false);
     fixture.set_free(target + STORAGE_READMIT_MARGIN_BYTES);
     fixture.tick().await;
     fixture.publish_file(&plain).await;
     // Without a checkpoint the readmitted attempt probes the in-memory sink first.
-    assert_eq!(requests.load(Ordering::SeqCst), 4);
-    stop.send(()).unwrap();
-    server.await.unwrap();
+    assert_eq!(server.count(), 4);
+    server.stop().await;
 }
 
 /// Parking and readmission both reach a transfer subscription. A parked row
@@ -1247,25 +1111,12 @@ async fn file_publication_onto_a_full_disk_parks_until_room_returns() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn transfer_subscribers_see_park_and_readmission_without_the_active_refresh() {
     let plain = vec![0x6c; 2 * MIB as usize];
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (reference, cipher) = loopback_reference(&listener, &plain);
-    let total = cipher.len() as u64;
-    let requests = Arc::new(AtomicUsize::new(0));
-    let (stop, stopped) = oneshot::channel();
-    let server = serve(
-        listener,
-        cipher,
-        Framing {
-            etag: true,
-            chunked: false,
-        },
-        Arc::clone(&requests),
-        stopped,
-    );
+    let server = BodyServer::start(&plain, Framing::Validated).await;
+    let total = server.total;
     // A transfer limit below the body sends it through the file sink. Its
     // admission (two limits) passes in 1.5 bodies of free space, and its
     // declared-size check (two bodies) parks it.
-    let mut fixture = explicit_fixture(&reference, MIB).await;
+    let mut fixture = explicit_fixture(&server.reference, MIB).await;
     let runtime = fixture.client.app.runtime();
     fixture.shared = runtime.shared.clone();
     let stream = runtime
@@ -1321,8 +1172,7 @@ async fn transfer_subscribers_see_park_and_readmission_without_the_active_refres
     stream.close();
     drop(fixture);
     runtime.shutdown_and_close().await.unwrap();
-    stop.send(()).unwrap();
-    server.await.unwrap();
+    server.stop().await;
 }
 
 /// The growth rule itself, chunk by chunk: an undeclared length doubles up to
@@ -1374,22 +1224,9 @@ fn automatic_unknown_length_body_stays_within_its_growth_bound() {
     crate::tests::alloc_audit::measure(async {
         use crate::tests::alloc_audit;
         let plain = vec![0x55; (16 * MIB + 128 * 1024) as usize];
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let (reference, cipher) = loopback_reference(&listener, &plain);
-        let requests = Arc::new(AtomicUsize::new(0));
-        let (stop, stopped) = oneshot::channel();
-        let server = serve(
-            listener,
-            cipher,
-            Framing {
-                etag: false,
-                chunked: true,
-            },
-            Arc::clone(&requests),
-            stopped,
-        );
+        let server = BodyServer::start(&plain, Framing::Chunked).await;
         let limit = 16 * MIB + 512 * 1024;
-        let mut fixture = fixture(&reference, limit, false).await;
+        let mut fixture = fixture(&server.reference, limit, false).await;
         let baseline = alloc_audit::live();
         alloc_audit::reset_peak();
         fixture.tick().await;
@@ -1408,9 +1245,8 @@ fn automatic_unknown_length_body_stays_within_its_growth_bound() {
             peak <= limit * 3 / 2 + 3 * MIB,
             "growth held {peak} bytes against a {limit} byte limit"
         );
-        assert_eq!(requests.load(Ordering::SeqCst), 1);
-        stop.send(()).unwrap();
-        server.await.unwrap();
+        assert_eq!(server.count(), 1);
+        server.stop().await;
     });
 }
 
@@ -1477,22 +1313,9 @@ enum Sink {
 async fn receive_peak(plain_len: u64, transfer_limit: u64, explicit: bool, sink: Sink) {
     use crate::tests::alloc_audit;
     let plain = vec![0x5a; plain_len as usize];
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (reference, cipher) = loopback_reference(&listener, &plain);
-    let total = cipher.len() as u64;
-    let requests = Arc::new(AtomicUsize::new(0));
-    let (stop, stopped) = oneshot::channel();
-    let server = serve(
-        listener,
-        cipher,
-        Framing {
-            etag: true,
-            chunked: false,
-        },
-        Arc::clone(&requests),
-        stopped,
-    );
-    let mut fixture = fixture(&reference, transfer_limit, explicit).await;
+    let server = BodyServer::start(&plain, Framing::Validated).await;
+    let total = server.total;
+    let mut fixture = fixture(&server.reference, transfer_limit, explicit).await;
     let baseline = alloc_audit::live();
     alloc_audit::reset_peak();
     fixture.tick().await;
@@ -1518,7 +1341,7 @@ async fn receive_peak(plain_len: u64, transfer_limit: u64, explicit: bool, sink:
                 "receive held {peak} bytes for a {total} byte body"
             );
             assert_eq!(capacity, Some(total as usize), "one exact reservation");
-            assert_eq!(requests.load(Ordering::SeqCst), 1);
+            assert_eq!(server.count(), 1);
         }
         Sink::File => {
             assert!(
@@ -1526,9 +1349,8 @@ async fn receive_peak(plain_len: u64, transfer_limit: u64, explicit: bool, sink:
                 "the file sink held {peak} bytes for a {total} byte body"
             );
             // The in-memory sink's header probe, then the file sink.
-            assert_eq!(requests.load(Ordering::SeqCst), 2);
+            assert_eq!(server.count(), 2);
         }
     }
-    stop.send(()).unwrap();
-    server.await.unwrap();
+    server.stop().await;
 }
