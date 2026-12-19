@@ -79,25 +79,6 @@ fn invalid_gap() -> StorageError {
     StorageError::Serialization("invalid epoch-gap recovery row".into())
 }
 
-fn row_to_gap(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawGapRow> {
-    Ok((
-        row.get(0)?,
-        row.get(1)?,
-        row.get(2)?,
-        row.get(3)?,
-        row.get(4)?,
-        row.get(5)?,
-        row.get(6)?,
-        row.get(7)?,
-        row.get(8)?,
-        row.get(9)?,
-        row.get(10)?,
-        row.get(11)?,
-        row.get(12)?,
-        row.get(13)?,
-    ))
-}
-
 type RawGapRow = (
     Vec<u8>,
     Vec<u8>,
@@ -265,21 +246,18 @@ pub(crate) fn rearm_all_epoch_gaps_tx(conn: &Connection) -> StorageResult<()> {
 pub(crate) fn pending_epoch_gap_demands_tx(
     conn: &Connection,
 ) -> StorageResult<Vec<RecoveryDemand>> {
-    let rows = conn
-        .prepare_cached(
-            "SELECT group_id, id, revision, stalled_epoch, evidence_floor_epoch,
+    let rows = crate::app::query_rows(
+        conn,
+        "SELECT group_id, id, revision, stalled_epoch, evidence_floor_epoch,
                     opened_at_ms, updated_at_ms, visits, in_progress,
                     visit_until_seconds, next_retry_at_seconds, exhausted,
                     parked_at_ms, retired
              FROM account_recovery_epoch_gaps
              WHERE retired = 0
              ORDER BY id",
-        )
-        .storage()?
-        .query_map([], row_to_gap)
-        .storage()?
-        .collect::<Result<Vec<_>, _>>()
-        .storage()?;
+        [],
+        |row| RawGapRow::try_from(row),
+    )?;
     rows.into_iter()
         .map(|raw| {
             let gap = decode_gap(raw)?;
@@ -322,30 +300,24 @@ pub(crate) fn parked_epoch_gap_notices_tx(
         })
     };
     let rows = match group_id {
-        Some(group) => conn
-            .prepare_cached(
-                "SELECT id, revision, group_id, parked_at_ms
+        Some(group) => crate::app::query_rows(
+            conn,
+            "SELECT id, revision, group_id, parked_at_ms
                  FROM account_recovery_epoch_gaps
                  WHERE retired = 0 AND exhausted = 1 AND group_id = ?1
                  ORDER BY parked_at_ms, id",
-            )
-            .storage()?
-            .query_map([group], read_row)
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?,
-        None => conn
-            .prepare_cached(
-                "SELECT id, revision, group_id, parked_at_ms
+            [group],
+            read_row,
+        )?,
+        None => crate::app::query_rows(
+            conn,
+            "SELECT id, revision, group_id, parked_at_ms
                  FROM account_recovery_epoch_gaps
                  WHERE retired = 0 AND exhausted = 1
                  ORDER BY parked_at_ms, id",
-            )
-            .storage()?
-            .query_map([], read_row)
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?,
+            [],
+            read_row,
+        )?,
     };
     rows.into_iter()
         .map(|row| {
@@ -386,21 +358,18 @@ impl SqliteAppStorage {
     /// Every non-retired Gen-3 epoch gap, ordered by notice id.
     pub fn recovery_epoch_gaps(&self) -> StorageResult<Vec<RecoveryEpochGap>> {
         let conn = self.lock()?;
-        let rows = conn
-            .prepare_cached(
-                "SELECT group_id, id, revision, stalled_epoch, evidence_floor_epoch,
+        let rows = crate::app::query_rows(
+            &conn,
+            "SELECT group_id, id, revision, stalled_epoch, evidence_floor_epoch,
                         opened_at_ms, updated_at_ms, visits, in_progress,
                         visit_until_seconds, next_retry_at_seconds, exhausted,
                         parked_at_ms, retired
                  FROM account_recovery_epoch_gaps
                  WHERE retired = 0
                  ORDER BY id",
-            )
-            .storage()?
-            .query_map([], row_to_gap)
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?;
+            [],
+            |row| RawGapRow::try_from(row),
+        )?;
         rows.into_iter().map(decode_gap).collect()
     }
 
@@ -411,20 +380,15 @@ impl SqliteAppStorage {
     /// past `stalled_epoch` never stays quiesced.
     pub fn recovery_given_up_epoch_gaps(&self) -> StorageResult<Vec<(Vec<u8>, u64)>> {
         let conn = self.lock()?;
-        let rows = conn
-            .prepare_cached(
-                "SELECT group_id, stalled_epoch
+        let rows = crate::app::query_rows::<(Vec<u8>, i64)>(
+            &conn,
+            "SELECT group_id, stalled_epoch
                  FROM account_recovery_epoch_gaps
                  WHERE exhausted = 1 OR parked_at_ms IS NOT NULL OR retired = 1
                  ORDER BY group_id",
-            )
-            .storage()?
-            .query_map([], |row| {
-                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
-            })
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?;
+            [],
+            |row| row.try_into(),
+        )?;
         rows.into_iter()
             .map(|(group_id, stalled_epoch)| Ok((group_id, i64_to_u64(stalled_epoch)?)))
             .collect()
@@ -465,7 +429,7 @@ impl SqliteAppStorage {
                  FROM account_recovery_epoch_gaps
                  WHERE group_id = ?1 AND retired = 0",
                 [group_id],
-                row_to_gap,
+                |row| RawGapRow::try_from(row),
             )
             .optional()
             .storage()?;

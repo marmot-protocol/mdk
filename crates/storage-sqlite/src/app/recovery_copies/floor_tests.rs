@@ -4,46 +4,16 @@
 //! repair as its reason or gives back one second the device held. A route no
 //! rejoin settled owes as it always did.
 
+use super::fixtures::{GROUP, OTHER, RELAY, park};
 use super::*;
 use crate::{
     CopyFloorReason, RecoveryCause, RecoveryCoverageProof, RecoveryLossCause, RecoveryStagedSlice,
-    RecoveryUnitOutcome, RecoveryUnitPolicy, SqliteAccountStorage, StoredEpochBackfillIntent,
-    TransportReconciliationItem,
+    SqliteAccountStorage, StoredEpochBackfillIntent, TransportReconciliationItem,
 };
-use cgka_traits::transport::{TransportEnvelope, TransportMessage, TransportSource};
-use cgka_traits::{
-    MemberId, MessageId, TransportDelivery, TransportDeliveryPlane, TransportDeliverySource,
-};
+use cgka_traits::MessageId;
 
-const RELAY: &str = "wss://a.example";
-const OTHER: &str = "wss://b.example";
-const GROUP: &[u8] = &[7; 16];
 /// What [`Rejoined::owed`] calls a route's parked remainder.
 const REMAINDER: &str = "remainder";
-
-const POLICY: RecoveryUnitPolicy = RecoveryUnitPolicy {
-    backoff_base_seconds: 30,
-    backoff_cap_seconds: 3_600,
-    break_after_no_progress: 2,
-    unreachable_retry_seconds: 30,
-    cooldown_after_unreachable: 3,
-    cooldown_base_seconds: 60,
-    cooldown_cap_seconds: 3_600,
-    max_attempts_per_hour: 720,
-    max_event_bytes_per_hour: 256 << 20,
-    recheck_interval_seconds: 86_400,
-    recheck_after_cooldown_seconds: 3_600,
-    recheck_cooldown_skew_seconds: 900,
-    probe_base_seconds: 3_600,
-    probe_cap_seconds: 86_400,
-    max_broken_probes: 10,
-    slow_route_demote_streak: 2,
-    slow_route_backoff_streak: 4,
-    slow_route_backoff_base_seconds: 30,
-    slow_route_backoff_cap_seconds: 1_800,
-    max_route_attempts_per_hour: 600,
-    max_route_event_bytes_per_hour: 128 << 20,
-};
 
 /// A group a rejoin settled, in wall-clock time so that the release and
 /// give-back paths treat its seconds as retained. `route` is carried by
@@ -262,28 +232,7 @@ impl Rejoined {
     /// Stage one event sent at `second` on `route` from `RELAY`, as a sweep
     /// below the floor (the re-check) finds it.
     fn stage(&self, route: &TransportReconciliationRoute, id: u8, second: u64) {
-        let delivery = TransportDelivery {
-            account_id: MemberId::new(vec![0xAA; 32]),
-            group_id_hint: None,
-            message: TransportMessage {
-                id: MessageId::new(vec![id; 32]),
-                payload: vec![id; 64],
-                timestamp: cgka_traits::transport::Timestamp(second),
-                causal_deps: Vec::new(),
-                source: TransportSource("nostr".to_owned()),
-                envelope: TransportEnvelope::GroupMessage {
-                    transport_group_id: vec![1; 32],
-                },
-            },
-            received_at: cgka_traits::transport::Timestamp(self.now),
-            source: TransportDeliverySource {
-                transport: TransportSource("nostr".to_owned()),
-                plane: TransportDeliveryPlane::Group,
-                endpoint: None,
-                subscription_id: Some("recovery".to_owned()),
-                wire: None,
-            },
-        };
+        let delivery = crate::app::recovery_staging::test_delivery(id, second, 1, self.now);
         let staged = self
             .app
             .stage_recovery_slice(
@@ -304,21 +253,6 @@ impl Rejoined {
             .unwrap();
         assert_eq!(staged.staged, 1);
     }
-}
-
-/// Break `route`'s unit on `RELAY`, which parks what it owes.
-fn park(app: &SqliteAppStorage, route: &TransportReconciliationRoute, now: u64) -> u64 {
-    let mut revision = None;
-    for _ in 0..POLICY.break_after_no_progress {
-        app.begin_recovery_unit_attempt(route, RELAY, None, now)
-            .unwrap();
-        revision = app
-            .settle_recovery_unit(route, RELAY, RecoveryUnitOutcome::NoProgress, &POLICY, now)
-            .unwrap()
-            .park
-            .map(|park| park.revision);
-    }
-    revision.expect("the budget breaks the unit")
 }
 
 /// A named ledger write on a rejoined group.

@@ -53,3 +53,18 @@ pub(crate) mod sibling_welcome_resends;
 
 #[cfg(test)]
 mod wal_read_only_tests;
+
+fn query_rows<T>(
+    conn: &rusqlite::Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+    read: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> cgka_traits::storage::StorageResult<Vec<T>> {
+    use crate::SqliteResultExt as _;
+    conn.prepare_cached(sql)
+        .storage()?
+        .query_map(params, read)
+        .storage()?
+        .collect::<rusqlite::Result<_>>()
+        .storage()
+}

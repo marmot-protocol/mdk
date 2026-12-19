@@ -197,14 +197,6 @@ impl SqliteAppStorage {
         attachments: &[StoredMessageDraftAttachmentInput],
         keep_unnamed: bool,
     ) -> Result<SelectedMessageDraft, MessageDraftRevisionError> {
-        let named = attachments
-            .iter()
-            .map(|attachment| match attachment {
-                StoredMessageDraftAttachmentInput::Inline(attachment) => attachment.id.as_str(),
-                StoredMessageDraftAttachmentInput::Retained(id)
-                | StoredMessageDraftAttachmentInput::Removed(id) => id,
-            })
-            .collect::<HashSet<_>>();
         let kept = attachments
             .iter()
             .filter_map(DraftAttachmentInput::kept)
@@ -223,8 +215,18 @@ impl SqliteAppStorage {
                     "a retained attachment is not in the draft",
                 ));
             }
-            let mut kept = kept.clone();
+            let mut kept = kept;
             if keep_unnamed {
+                let named = attachments
+                    .iter()
+                    .map(|attachment| match attachment {
+                        StoredMessageDraftAttachmentInput::Inline(attachment) => {
+                            attachment.id.as_str()
+                        }
+                        StoredMessageDraftAttachmentInput::Retained(id)
+                        | StoredMessageDraftAttachmentInput::Removed(id) => id,
+                    })
+                    .collect::<HashSet<_>>();
                 kept.extend(
                     stored
                         .iter()
@@ -428,10 +430,8 @@ pub(super) fn check_revision_tx(
 ) -> Result<(), MessageDraftRevisionError> {
     if crate::app::reinit_lineage::resolve_reinit_head_hex_tx(conn, &expected.group_id_hex)?
         != expected.group_id_hex
+        || revision_tx(conn, &expected.group_id_hex)? != *expected
     {
-        return Err(MessageDraftRevisionError::Conflict);
-    }
-    if revision_tx(conn, &expected.group_id_hex)? != *expected {
         return Err(MessageDraftRevisionError::Conflict);
     }
     Ok(())

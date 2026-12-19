@@ -73,18 +73,16 @@ impl SqliteAppStorage {
     /// expiry.
     pub fn received_private_key_packages(&self) -> StorageResult<Vec<ReceivedPrivateKeyPackage>> {
         let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare_cached(&format!(
+        let rows = crate::app::query_rows(
+            &conn,
+            &format!(
                 "SELECT {RECEIVED_COLUMNS} FROM private_key_packages_received
                  WHERE taken_at IS NULL
                  ORDER BY issuer_slot_hex, not_after, key_package_ref_hex"
-            ))
-            .storage()?;
-        let rows = stmt
-            .query_map([], received_row)
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?;
+            ),
+            [],
+            |row| ReceivedRow::try_from(row),
+        )?;
         rows.into_iter().map(received_record).collect()
     }
 
@@ -250,7 +248,7 @@ impl SqliteAppStorage {
                 "SELECT issuer_slot_hex, need, requested_at FROM private_key_package_requests
                  WHERE issuer_slot_hex = ?1",
                 params![key],
-                need_row,
+                |row| NeedRow::try_from(row),
             )
             .optional()
             .storage()?
@@ -314,20 +312,16 @@ impl SqliteAppStorage {
         issuer_slot_hex: &str,
     ) -> StorageResult<Vec<(u16, PrivateKeyPackageNeed)>> {
         let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT issuer_slot_hex, need, requested_at FROM private_key_package_requests
+        let rows = crate::app::query_rows(
+            &conn,
+            "SELECT issuer_slot_hex, need, requested_at FROM private_key_package_requests
                  WHERE issuer_slot_hex = ?1
                     OR (length(issuer_slot_hex) > length(?1)
                         AND substr(issuer_slot_hex, 1, length(?1) + 1) = (?1 || ':'))
                  ORDER BY issuer_slot_hex",
-            )
-            .storage()?;
-        let rows = stmt
-            .query_map(params![issuer_slot_hex], need_row)
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?;
+            params![issuer_slot_hex],
+            |row| NeedRow::try_from(row),
+        )?;
         rows.into_iter()
             .map(|row| {
                 let (_, ciphersuite) = parse_need_storage_key(&row.0);
@@ -395,30 +389,21 @@ fn received_from(
          ORDER BY not_after, key_package_ref_hex"
         ))
         .storage()?;
-    stmt.query_map(params![issuer_slot_hex, u64_to_i64(now)?], received_row)
-        .storage()?
-        .collect::<Result<Vec<_>, _>>()
-        .storage()?
-        .into_iter()
-        .map(received_record)
-        .collect()
+    stmt.query_map(params![issuer_slot_hex, u64_to_i64(now)?], |row| {
+        ReceivedRow::try_from(row)
+    })
+    .storage()?
+    .collect::<Result<Vec<_>, _>>()
+    .storage()?
+    .into_iter()
+    .map(received_record)
+    .collect()
 }
 
 const RECEIVED_COLUMNS: &str =
     "key_package_ref_hex, issuer_slot_hex, not_before, not_after, key_package, received_at";
 
 type ReceivedRow = (String, String, i64, i64, Vec<u8>, i64);
-
-fn received_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ReceivedRow> {
-    Ok((
-        row.get(0)?,
-        row.get(1)?,
-        row.get(2)?,
-        row.get(3)?,
-        row.get(4)?,
-        row.get(5)?,
-    ))
-}
 
 fn received_record(
     (key_package_ref_hex, issuer_slot_hex, not_before, not_after, key_package, received_at): ReceivedRow,
@@ -434,10 +419,6 @@ fn received_record(
 }
 
 type NeedRow = (String, u32, Option<i64>);
-
-fn need_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<NeedRow> {
-    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-}
 
 fn need_record((stored_key, need, requested_at): NeedRow) -> StorageResult<PrivateKeyPackageNeed> {
     let (issuer_slot_hex, _) = parse_need_storage_key(&stored_key);
@@ -464,6 +445,14 @@ mod tests {
         }
     }
 
+    fn need(issuer: &str, need: u32, requested_at: Option<u64>) -> PrivateKeyPackageNeed {
+        PrivateKeyPackageNeed {
+            issuer_slot_hex: issuer.into(),
+            need,
+            requested_at,
+        }
+    }
+
     #[test]
     fn handed_over_key_packages_survive_reopen_and_are_kept_once() {
         let dir = tempfile::tempdir().unwrap();
@@ -483,11 +472,7 @@ mod tests {
                 0
             );
             store
-                .put_private_key_package_need(&PrivateKeyPackageNeed {
-                    issuer_slot_hex: "aa".into(),
-                    need: 40,
-                    requested_at: Some(7),
-                })
+                .put_private_key_package_need(&need("aa", 40, Some(7)))
                 .unwrap();
         }
         let store = SqliteAccountStorage::open_encrypted(&path, &key)
@@ -496,11 +481,7 @@ mod tests {
         assert_eq!(store.received_private_key_packages().unwrap(), batch);
         assert_eq!(
             store.private_key_package_need("aa").unwrap(),
-            Some(PrivateKeyPackageNeed {
-                issuer_slot_hex: "aa".into(),
-                need: 40,
-                requested_at: Some(7),
-            })
+            Some(need("aa", 40, Some(7)))
         );
     }
 
@@ -710,11 +691,7 @@ mod tests {
             ])
             .unwrap();
         store
-            .put_private_key_package_need(&PrivateKeyPackageNeed {
-                issuer_slot_hex: "aa".into(),
-                need: 1,
-                requested_at: None,
-            })
+            .put_private_key_package_need(&need("aa", 1, None))
             .unwrap();
         assert_eq!(
             store
@@ -787,43 +764,21 @@ mod tests {
             .app_storage();
         assert_eq!(
             store.private_key_package_need("aa").unwrap(),
-            Some(PrivateKeyPackageNeed {
-                issuer_slot_hex: "aa".into(),
-                need: 10,
-                requested_at: Some(100),
-            })
+            Some(need("aa", 10, Some(100)))
         );
         assert_eq!(
             store
                 .private_key_package_need_for_ciphersuite("aa", 0x0020)
                 .unwrap(),
-            Some(PrivateKeyPackageNeed {
-                issuer_slot_hex: "aa".into(),
-                need: 25,
-                requested_at: None,
-            })
+            Some(need("aa", 25, None))
         );
         assert_eq!(
             store
                 .list_private_key_package_needs_for_issuer("aa")
                 .unwrap(),
             vec![
-                (
-                    0x0001,
-                    PrivateKeyPackageNeed {
-                        issuer_slot_hex: "aa".into(),
-                        need: 10,
-                        requested_at: Some(100),
-                    }
-                ),
-                (
-                    0x0020,
-                    PrivateKeyPackageNeed {
-                        issuer_slot_hex: "aa".into(),
-                        need: 25,
-                        requested_at: None,
-                    }
-                ),
+                (0x0001, need("aa", 10, Some(100))),
+                (0x0020, need("aa", 25, None)),
             ]
         );
         // Deleting only 0x0001 leaves 0x0020 intact.
@@ -851,11 +806,7 @@ mod tests {
             store
                 .private_key_package_need_for_ciphersuite("aa2", 0x0020)
                 .unwrap(),
-            Some(PrivateKeyPackageNeed {
-                issuer_slot_hex: "aa2".into(),
-                need: 5,
-                requested_at: Some(50),
-            })
+            Some(need("aa2", 5, Some(50)))
         );
     }
 
