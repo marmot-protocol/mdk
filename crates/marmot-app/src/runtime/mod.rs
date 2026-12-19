@@ -9607,10 +9607,23 @@ impl AccountManager {
                 let creates_new_private_key =
                     request.identity.is_none() && request.import_nsec.is_none();
                 let directory_bootstrap_relays = directory_bootstrap_relays_for_setup(&request);
-                if let Some(nsec) = request.import_nsec.as_deref()
-                    && self.legacy_incomplete_account_for_import(nsec)?
-                {
-                    return Err(AppError::AccountSetupRecoveryRequired);
+                if let Some(nsec) = request.import_nsec.as_deref() {
+                    // The check opens the account database and may adopt a
+                    // pending KeyPackage into the setup journal. A removal that
+                    // has evicted the caches but not yet renamed the account
+                    // directory must not have its deleted handle cached again,
+                    // so hold `worker_transactions` from resolving the account
+                    // through adoption and the journal write (mdk#3801).
+                    let requires_recovery = {
+                        let _worker_transaction = self.worker_transactions.lock().await;
+                        // The wait can span a shutdown; stop before the check
+                        // can write recovery state.
+                        self.shared.lifecycle().ensure_running()?;
+                        self.legacy_incomplete_account_for_import(nsec)?
+                    };
+                    if requires_recovery {
+                        return Err(AppError::AccountSetupRecoveryRequired);
+                    }
                 }
                 let identity_key: Option<&str> = request
                     .import_nsec
