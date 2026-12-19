@@ -116,6 +116,21 @@ enum LinkMembership {
     Ineligible,
 }
 
+fn founding_siblings(
+    exchange: &Exchange,
+    excluded: &HashSet<DeviceSlotId>,
+) -> impl Iterator<Item = DeviceSlotId> {
+    exchange.siblings().into_iter().filter(|slot| {
+        let entry = &exchange.roster.devices[slot];
+        !excluded.contains(slot)
+            && matches!(
+                entry.status,
+                DeviceStatusV1::Active | DeviceStatusV1::Inactive
+            )
+            && exchange.link_made(slot)
+    })
+}
+
 impl AppClient {
     /// One pass; a failure waits for the next one. Return how many Add
     /// attempts used the per-pass budget, so gap filling shares its remainder.
@@ -316,34 +331,14 @@ impl AppClient {
                 {
                     continue;
                 }
-                match self.group_quiet(&chat) {
+                match self.ready_for_sibling_add(
+                    &chat,
+                    &exchange.roster,
+                    &device.slot,
+                    &mut awaiting_acceptance,
+                ) {
                     Ok(true) => {}
                     Ok(false) => continue,
-                    Err(error) => {
-                        first_error.get_or_insert(error);
-                        continue;
-                    }
-                }
-                if awaiting_acceptance.contains(&chat) {
-                    continue;
-                }
-                match self.record_unrecorded_acceptance(&chat) {
-                    Ok(false) => {}
-                    Ok(true) => {
-                        awaiting_acceptance.insert(chat.clone());
-                        continue;
-                    }
-                    Err(error) => {
-                        first_error.get_or_insert(error);
-                        continue;
-                    }
-                }
-                match self.sibling_holds_decision(&chat, &exchange.roster, &device.slot) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        self.device_group_work_changed = true;
-                        continue;
-                    }
                     Err(error) => {
                         first_error.get_or_insert(error);
                         continue;
@@ -421,6 +416,27 @@ impl AppClient {
         first_error.map_or(Ok(()), Err)
     }
 
+    fn ready_for_sibling_add(
+        &mut self,
+        chat: &GroupId,
+        roster: &DeviceRosterV1,
+        slot: &DeviceSlotId,
+        awaiting_acceptance: &mut HashSet<GroupId>,
+    ) -> Result<bool, AppError> {
+        if !self.group_quiet(chat)? || awaiting_acceptance.contains(chat) {
+            return Ok(false);
+        }
+        if self.record_unrecorded_acceptance(chat)? {
+            awaiting_acceptance.insert(chat.clone());
+            return Ok(false);
+        }
+        if !self.sibling_holds_decision(chat, roster, slot)? {
+            self.device_group_work_changed = true;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     /// Creator ciphersuite candidates ordered from highest to lowest preference
     /// (`foundation/key-packages.md#selection-and-lifecycle` step 3), intersected
     /// with the suites advertised by every non-excluded linked own-account sibling
@@ -479,17 +495,7 @@ impl AppClient {
             return classical_fallback;
         };
         let mut allowed = preferred.clone();
-        for slot in exchange.siblings() {
-            let entry = &exchange.roster.devices[&slot];
-            if excluded.contains(&slot)
-                || !matches!(
-                    entry.status,
-                    DeviceStatusV1::Active | DeviceStatusV1::Inactive
-                )
-                || !exchange.link_made(&slot)
-            {
-                continue;
-            }
+        for slot in founding_siblings(&exchange, &excluded) {
             match self.runtime.sibling_leaf_advertised_ciphersuites(
                 &exchange.group_id,
                 &exchange.roster,
@@ -606,9 +612,7 @@ impl AppClient {
         let failed_idx = match mismatch_idx {
             Some(idx) => Some(idx),
             None => self
-                .app
-                .account_storage(&self.state.label)?
-                .app_storage()
+                .app_storage()?
                 .take_received_private_key_packages_exact_all(&candidates, unix_now_seconds())?,
         };
         if let Some(idx) = failed_idx {
@@ -694,17 +698,7 @@ impl AppClient {
         fixed.extend(optional_components.iter().map(|entry| entry.component_id));
         let mut selection = PrivateKeyPackageSelection::default();
         let mut selected = Vec::new();
-        for slot in exchange.siblings() {
-            let entry = &exchange.roster.devices[&slot];
-            if excluded.contains(&slot)
-                || !matches!(
-                    entry.status,
-                    DeviceStatusV1::Active | DeviceStatusV1::Inactive
-                )
-                || !exchange.link_made(&slot)
-            {
-                continue;
-            }
+        for slot in founding_siblings(&exchange, &excluded) {
             let now = unix_now_seconds();
             let stock =
                 self.prepared_private_key_packages(&slot, &exchange, now, &mut selection)?;
@@ -747,7 +741,7 @@ impl AppClient {
         exchange: &Exchange,
     ) -> Result<std::collections::HashSet<DeviceSlotId>, AppError> {
         let group_id_hex = hex::encode(exchange.group_id.as_slice());
-        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let storage = self.app_storage()?;
         let links = storage
             .device_links()?
             .into_iter()
@@ -798,7 +792,7 @@ impl AppClient {
         now: u64,
     ) -> Result<Vec<NewDevice>, AppError> {
         let group_id_hex = hex::encode(exchange.group_id.as_slice());
-        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let storage = self.app_storage()?;
         let excluded = self.excluded_sibling_slots(exchange)?;
         Ok(storage
             .device_links()?
@@ -880,9 +874,7 @@ impl AppClient {
     /// [`Self::sibling_commit_chats`], in the order the chat list shows them.
     fn sibling_commit_chats_in_list_order(&self) -> Result<(Vec<GroupId>, bool), AppError> {
         let order: std::collections::HashMap<String, usize> = self
-            .app
-            .account_storage(&self.state.label)?
-            .app_storage()
+            .app_storage()?
             .chat_list_rows(ChatListQuery {
                 include_archived: true,
             })?

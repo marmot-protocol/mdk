@@ -1,6 +1,39 @@
 use super::*;
 use storage_sqlite::SqliteTimingOperation;
 
+fn batch_host(
+    account: &Account,
+    clock: &Clock,
+    relay: &Arc<ModelRelay>,
+    routes: &[Route],
+    t0: u64,
+) -> Arc<TestHost> {
+    let host = TestHost::new(
+        account,
+        clock,
+        routes.iter().map(|r| required(r, &[RELAY])).collect(),
+        &[relay],
+    );
+    for route in routes {
+        account.goal(route, t0 - HOUR);
+        host.tails.stand(route, RELAY, t0);
+    }
+    host
+}
+
+fn count_writes(account: &Account) -> Arc<AtomicUsize> {
+    let writes = Arc::new(AtomicUsize::new(0));
+    let writes_obs = Arc::clone(&writes);
+    account
+        ._storage
+        .set_timing_observer(Some(Arc::new(move |op, _, _| {
+            if op == SqliteTimingOperation::WriteBegin {
+                writes_obs.fetch_add(1, Ordering::SeqCst);
+            }
+        })));
+    writes
+}
+
 /// Verifies Slice B transaction batching and rollback safety (#4446):
 /// 1. A 4-route proven batch (with non-zero bytes and slicing width updates)
 ///    settles in a single SQLite `WriteBegin` transaction (not 1 + 4 + 4).
@@ -31,25 +64,8 @@ async fn recovery_runner_batch_settle_uses_one_write_tx_and_preserves_open_attem
             .with_events(events)
             .with_group_batching()
             .build();
-        let host = TestHost::new(
-            &account,
-            &clock,
-            routes.iter().map(|r| required(r, &[RELAY])).collect(),
-            &[&relay],
-        );
-        for route in &routes {
-            account.goal(route, floor);
-            host.tails.stand(route, RELAY, t0);
-        }
-        let writes = Arc::new(AtomicUsize::new(0));
-        let writes_obs = Arc::clone(&writes);
-        account
-            ._storage
-            .set_timing_observer(Some(Arc::new(move |op, _, _| {
-                if op == SqliteTimingOperation::WriteBegin {
-                    writes_obs.fetch_add(1, Ordering::SeqCst);
-                }
-            })));
+        let host = batch_host(&account, &clock, &relay, &routes, t0);
+        let writes = count_writes(&account);
 
         let (mut runner, _handle) = runner(&host, test_policy());
         let open = runner.open_attempts();
@@ -82,16 +98,7 @@ async fn recovery_runner_batch_settle_uses_one_write_tx_and_preserves_open_attem
         let relay = ModelRelay::new(RELAY, caps(500, false))
             .with_group_batching()
             .build();
-        let host = TestHost::new(
-            &account,
-            &clock,
-            routes.iter().map(|r| required(r, &[RELAY])).collect(),
-            &[&relay],
-        );
-        for route in &routes {
-            account.goal(route, floor);
-            host.tails.stand(route, RELAY, t0);
-        }
+        let host = batch_host(&account, &clock, &relay, &routes, t0);
         let faults = account.fault_connection();
         faults
             .execute_batch(&format!(
@@ -130,15 +137,7 @@ async fn recovery_runner_batch_settle_uses_one_write_tx_and_preserves_open_attem
                 "failed outer refund transaction must retain open attempt keys for retry"
             );
         }
-        let writes = Arc::new(AtomicUsize::new(0));
-        let writes_obs = Arc::clone(&writes);
-        account
-            ._storage
-            .set_timing_observer(Some(Arc::new(move |op, _, _| {
-                if op == SqliteTimingOperation::WriteBegin {
-                    writes_obs.fetch_add(1, Ordering::SeqCst);
-                }
-            })));
+        let writes = count_writes(&account);
         open.refund(&account.app, &test_policy().unit, clock.now());
         assert!(open.is_empty());
         assert_eq!(
@@ -160,15 +159,7 @@ async fn recovery_runner_batch_settle_uses_one_write_tx_and_preserves_open_attem
         let host = TestHost::new(&account, &clock, vec![required(&g1, &[RELAY])], &[&relay]);
         account.goal(&g1, floor);
         host.tails.stand(&g1, RELAY, t0);
-        let writes = Arc::new(AtomicUsize::new(0));
-        let writes_obs = Arc::clone(&writes);
-        account
-            ._storage
-            .set_timing_observer(Some(Arc::new(move |op, _, _| {
-                if op == SqliteTimingOperation::WriteBegin {
-                    writes_obs.fetch_add(1, Ordering::SeqCst);
-                }
-            })));
+        let writes = count_writes(&account);
         let (mut runner, _handle) = runner(&host, test_policy());
         let summary = ran(runner.step().await);
         assert_eq!(summary.outcome, Outcome::Advanced);

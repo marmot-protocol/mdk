@@ -116,7 +116,7 @@ impl AppClient {
         &mut self,
         f: impl FnOnce(&mut Self) -> Result<T, AppError>,
     ) -> Result<T, AppError> {
-        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let storage = self.app_storage()?;
         let outermost = !storage.is_current_thread_transaction_owner();
         let snapshot = outermost.then(|| AppStorageTxSnapshot::capture(self));
         let result = storage.with_transaction(|| f(self));
@@ -141,7 +141,7 @@ impl AppClient {
         &self,
         f: impl FnOnce(&Self) -> Result<T, AppError>,
     ) -> Result<T, AppError> {
-        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let storage = self.app_storage()?;
         storage.with_transaction(|| f(self))
     }
 
@@ -303,9 +303,7 @@ impl AppClient {
     ) -> Result<bool, AppError> {
         let group_id_hex = hex::encode(group_id.as_slice());
         Ok(self
-            .app
-            .account_storage(&self.state.label)?
-            .app_storage()
+            .app_storage()?
             .local_group_deletion_frontier(&group_id_hex)?
             .is_some())
     }
@@ -372,7 +370,7 @@ impl AppClient {
         &self,
         effects: &marmot_session::AccountDeviceEffects,
     ) -> Result<(), AppError> {
-        let storage = self.app.account_storage(&self.state.label)?;
+        let storage = self.account_storage()?;
         for event in &effects.events {
             let cgka_traits::engine::GroupEvent::GroupStateChanged {
                 group_id,
@@ -472,7 +470,7 @@ impl AppClient {
         if super::group_is_terminal(&self.runtime, group_id) {
             return Ok(Vec::new());
         }
-        let storage = self.app.account_storage(&self.state.label)?;
+        let storage = self.account_storage()?;
         let stored_fallback = || -> Result<Vec<TransportGroupSubscription>, AppError> {
             let Some(current) = storage
                 .app_storage()
@@ -623,7 +621,7 @@ impl AppClient {
         group_id: &GroupId,
     ) -> Result<bool, AppError> {
         let group_id_hex = hex::encode(group_id.as_slice());
-        let storage = self.app.account_storage(&self.state.label)?;
+        let storage = self.account_storage()?;
         let admission = storage.invitation_admission(group_id)?;
         let invitation = storage
             .app_storage()
@@ -753,9 +751,7 @@ impl AppClient {
                     continue;
                 }
                 if self
-                    .app
-                    .account_storage(&self.state.label)?
-                    .app_storage()
+                    .app_storage()?
                     .local_group_deletion_frontier(&group_id_hex)?
                     .is_some()
                 {
@@ -893,11 +889,7 @@ impl AppClient {
         self.reconcile_disband_drafts();
         // A crash between the engine refusing a queued send and the host
         // seeing the refusal leaves its row to retract here.
-        let refused = self
-            .app
-            .account_storage(&self.state.label)?
-            .app_storage()
-            .groups_with_refused_live_local_sends()?;
+        let refused = self.app_storage()?.groups_with_refused_live_local_sends()?;
         for group_id_hex in refused {
             let update = self
                 .app
@@ -919,9 +911,7 @@ impl AppClient {
         group_id: &GroupId,
     ) -> Result<(), AppError> {
         let group_id_hex = hex::encode(group_id.as_slice());
-        self.app
-            .account_storage(&self.state.label)?
-            .app_storage()
+        self.app_storage()?
             .mark_group_reinitialized_and_retire_push(&group_id_hex)?;
         self.push_repairs.forget_group(group_id);
         self.link_chat_add_failed_until
@@ -1014,9 +1004,7 @@ impl AppClient {
         let pred_accepted = if let Some(pred) = self.state.groups.get_hex(&pred_hex) {
             !pred.pending_confirmation
         } else {
-            self.app
-                .account_storage(&self.state.label)?
-                .app_storage()
+            self.app_storage()?
                 .account_groups(Some(&pred_hex))?
                 .pop()
                 .is_some_and(|pred| !pred.pending_confirmation)
@@ -1031,9 +1019,7 @@ impl AppClient {
         }
         let group_id_hex = hex::encode(group_id.as_slice());
         let stored_succ = if pre_join_group.is_none() {
-            self.app
-                .account_storage(&self.state.label)?
-                .app_storage()
+            self.app_storage()?
                 .account_groups(Some(&group_id_hex))?
                 .pop()
         } else {
@@ -1085,10 +1071,7 @@ impl AppClient {
         let Some(origin) = self.verified_reinit_origin(group_id)? else {
             return Ok((None, GroupConfirmationProjection::Accepted));
         };
-        let admission = self
-            .app
-            .account_storage(&self.state.label)?
-            .invitation_admission(group_id)?;
+        let admission = self.account_storage()?.invitation_admission(group_id)?;
         let created_locally = admission.as_ref().is_some_and(|adm| adm.created_locally);
         let via_welcome = admission
             .and_then(|adm| adm.via_welcome)
@@ -1229,7 +1212,7 @@ impl AppClient {
     pub(crate) fn stitch_reinit_continuity_and_sync(
         &mut self,
     ) -> Result<Vec<AppProjectionUpdate>, AppError> {
-        let storage = self.app.account_storage(&self.state.label)?;
+        let storage = self.account_storage()?;
         let stitched_at = i64::try_from(unix_now_seconds()).unwrap_or(i64::MAX);
         let policy = self.app.timeline_read_policy(&self.state.label);
         let stitched = policy.commit_timeline_change(|| {
@@ -1452,6 +1435,13 @@ impl AppClient {
             .map(|(updates, _)| updates)
     }
 
+    fn defer_published_groups(&mut self, effects: &marmot_session::AccountDeviceEffects) {
+        for published in &effects.published_app_messages {
+            self.pending_convergence_groups
+                .insert(published.group_id.clone());
+        }
+    }
+
     /// The status proves all source rows finalized; acknowledgement may still
     /// be retried independently through the durable accepted fanout.
     pub(super) fn finalize_published_app_message_source_retention_with_status(
@@ -1465,34 +1455,29 @@ impl AppClient {
         for published in &effects.published_app_messages {
             let group_id_hex = hex::encode(published.group_id.as_slice());
             let source_message_id_hex = hex::encode(published.message_id.as_slice());
-            let finalized = self
-                .app
-                .account_storage(&self.state.label)
-                .and_then(|storage| {
-                    storage.with_transaction(|storage| {
-                        let finalized = self.app.finalize_account_app_event_source_retention(
-                            &self.state.label,
-                            &group_id_hex,
-                            &published.app_event_id,
-                            Some(source_message_id_hex.as_str()),
-                            published.source_epoch.0,
-                            published.retention,
-                            published.authority,
-                        )?;
-                        // Revive after the source write, so the revival reprojects the
-                        // finalized row and its update supersedes the finalize update.
-                        let revived = self.revive_published_local_send(published, &group_id_hex)?;
-                        // Check after revival so a delete whose first publish failed
-                        // (`local_publish_failed`) is recognized as active and scrubbed
-                        // once this outer transaction commits.
-                        let is_delete_control =
-                            storage.app_storage().is_delete_or_remove_app_event(
-                                &group_id_hex,
-                                &published.app_event_id,
-                            )?;
-                        Ok::<_, AppError>((finalized.into_iter().chain(revived), is_delete_control))
-                    })
-                });
+            let finalized = self.account_storage().and_then(|storage| {
+                storage.with_transaction(|storage| {
+                    let finalized = self.app.finalize_account_app_event_source_retention(
+                        &self.state.label,
+                        &group_id_hex,
+                        &published.app_event_id,
+                        Some(source_message_id_hex.as_str()),
+                        published.source_epoch.0,
+                        published.retention,
+                        published.authority,
+                    )?;
+                    // Revive after the source write, so the revival reprojects the
+                    // finalized row and its update supersedes the finalize update.
+                    let revived = self.revive_published_local_send(published, &group_id_hex)?;
+                    // Check after revival so a delete whose first publish failed
+                    // (`local_publish_failed`) is recognized as active and scrubbed
+                    // once this outer transaction commits.
+                    let is_delete_control = storage
+                        .app_storage()
+                        .is_delete_or_remove_app_event(&group_id_hex, &published.app_event_id)?;
+                    Ok::<_, AppError>((finalized.into_iter().chain(revived), is_delete_control))
+                })
+            });
             match finalized {
                 Ok((row_updates, is_delete_control)) => {
                     updates.extend(row_updates);
@@ -1505,10 +1490,7 @@ impl AppClient {
                         // Keep the accepted fanout durable until logical
                         // erasure commits; replaying it never republishes
                         // network bytes.
-                        for published in &effects.published_app_messages {
-                            self.pending_convergence_groups
-                                .insert(published.group_id.clone());
-                        }
+                        self.defer_published_groups(effects);
                         tracing::warn!(
                             target: "marmot_app::client::projection",
                             method = "finalize_published_app_message_source_retention",
@@ -1521,10 +1503,7 @@ impl AppClient {
                 Err(error) => {
                     // Keep the accepted fanouts durable until projection can
                     // be repaired. Replaying them does not publish again.
-                    for published in &effects.published_app_messages {
-                        self.pending_convergence_groups
-                            .insert(published.group_id.clone());
-                    }
+                    self.defer_published_groups(effects);
                     tracing::warn!(
                         target: "marmot_app::client::projection",
                         method = "finalize_published_app_message_source_retention",
@@ -1552,10 +1531,7 @@ impl AppClient {
             // cleanup-only replay runs without waiting for unrelated traffic;
             // resume recognizes this terminal fanout and never republishes its
             // network bytes.
-            for published in &effects.published_app_messages {
-                self.pending_convergence_groups
-                    .insert(published.group_id.clone());
-            }
+            self.defer_published_groups(effects);
             tracing::warn!(
                 target: "marmot_app::client::projection",
                 method = "finalize_published_app_message_source_retention",
@@ -1592,9 +1568,7 @@ impl AppClient {
         group_id_hex: &str,
     ) -> Result<Option<crate::AppProjectionUpdate>, AppError> {
         if !self
-            .app
-            .account_storage(&self.state.label)?
-            .app_storage()
+            .app_storage()?
             .local_publish_failure_is_clearable(group_id_hex, &published.app_event_id)?
         {
             return Ok(None);
@@ -1662,7 +1636,7 @@ impl AppClient {
         // terminal predecessor never passes unlimited cutoffs to an active
         // successor.
         let requested_hex = hex::encode(group_id.as_slice());
-        let storage = self.app.account_storage(&self.state.label).ok()?;
+        let storage = self.account_storage().ok()?;
         let head_hex = storage
             .app_storage()
             .resolve_reinit_lineage_head_hex_rw(&requested_hex)
@@ -1993,52 +1967,49 @@ impl AppClient {
                 // Adopt a freshly selected origin and undo only a provisional fork
                 // withdrawal in the same transaction. A retained loser must never
                 // repoint that row when its projection is replayed later.
-                let result = self
-                    .app
-                    .account_storage(&self.state.label)
-                    .and_then(|storage| {
-                        storage.with_transaction(|storage| {
-                            let canonical = if let Some(origin) = origin_commit_id {
-                                match storage.get_message(origin) {
-                                    Ok(record) => {
-                                        if record.group_id != *group_id
-                                            || !matches!(
-                                                record.state,
-                                                cgka_traits::MessageState::Processed
-                                                    | cgka_traits::MessageState::Sent
-                                            )
-                                        {
-                                            return Ok(None);
-                                        }
-                                        true
+                let result = self.account_storage().and_then(|storage| {
+                    storage.with_transaction(|storage| {
+                        let canonical = if let Some(origin) = origin_commit_id {
+                            match storage.get_message(origin) {
+                                Ok(record) => {
+                                    if record.group_id != *group_id
+                                        || !matches!(
+                                            record.state,
+                                            cgka_traits::MessageState::Processed
+                                                | cgka_traits::MessageState::Sent
+                                        )
+                                    {
+                                        return Ok(None);
                                     }
-                                    // Older/pruned history can still be displayed, but
-                                    // has no durable proof authorizing a revival.
-                                    Err(cgka_traits::StorageError::NotFound) => false,
-                                    Err(error) => return Err(error.into()),
+                                    true
                                 }
-                            } else {
-                                false
-                            };
-                            let recorded = self.app.record_account_app_event_at(
+                                // Older/pruned history can still be displayed, but
+                                // has no durable proof authorizing a revival.
+                                Err(cgka_traits::StorageError::NotFound) => false,
+                                Err(error) => return Err(error.into()),
+                            }
+                        } else {
+                            false
+                        };
+                        let recorded = self.app.record_account_app_event_at(
+                            &self.state.label,
+                            &projection,
+                            recorded_at,
+                        )?;
+                        let revived = if canonical {
+                            self.app.revalidate_timeline_origin_commit(
                                 &self.state.label,
-                                &projection,
-                                recorded_at,
-                            )?;
-                            let revived = if canonical {
-                                self.app.revalidate_timeline_origin_commit(
-                                    &self.state.label,
-                                    projection
-                                        .origin_commit_id
-                                        .as_deref()
-                                        .expect("canonical origin"),
-                                )?
-                            } else {
-                                None
-                            };
-                            Ok(Some(revived.unwrap_or(recorded)))
-                        })
-                    });
+                                projection
+                                    .origin_commit_id
+                                    .as_deref()
+                                    .expect("canonical origin"),
+                            )?
+                        } else {
+                            None
+                        };
+                        Ok(Some(revived.unwrap_or(recorded)))
+                    })
+                });
                 match result {
                     Ok(Some(update)) => updates.push(update),
                     Ok(None) => {}
@@ -2178,188 +2149,35 @@ pub(crate) fn build_group_system_projection(
     })
 }
 
-fn read_marker_error_code(error: &AppError) -> &'static str {
-    if error.as_oversized_event().is_some() {
-        return "read_marker_failed:event_too_large";
-    }
+fn read_marker_error_code(error: &AppError) -> impl std::fmt::Display {
     // An engine failure gets one code whichever lower-stack layer carried it
-    // (mdk#2602).
-    if let Some(engine) = error.as_engine_error() {
-        return match engine {
-            cgka_traits::EngineError::Storage(_) => "read_marker_failed:storage",
-            cgka_traits::EngineError::UnknownGroup(_) => "read_marker_failed:unknown_group",
-            _ => "read_marker_failed:session",
-        };
-    }
-    match error {
-        AppError::InvalidAppComponent(_) => "read_marker_failed:invalid_app_component",
-        AppError::ProductAnalytics(_) => "read_marker_failed:usage_diagnostics",
-        AppError::Nip46(_) => "read_marker_failed:nip46",
-        AppError::Account(_) => "read_marker_failed:account",
-        AppError::AccountHome(_) => "read_marker_failed:account_home",
-        AppError::Session(_) | AppError::IncompatibleKeyPackage(_) => "read_marker_failed:session",
-        AppError::Storage(_) => "read_marker_failed:storage",
-        AppError::Transport(_) => "read_marker_failed:transport",
-        AppError::Io(_) => "read_marker_failed:io",
-        AppError::Json(_) => "read_marker_failed:json",
-        AppError::Sqlite(_) => "read_marker_failed:sqlite",
-        AppError::Hex(_) => "read_marker_failed:hex",
-        AppError::MissingKeyPackage { .. } => "read_marker_failed:missing_key_package",
-        AppError::MissingMemberInboxRoute(_) => "read_marker_failed:missing_member_inbox_route",
-        AppError::DirectoryLookupIncomplete(_) => "read_marker_failed:directory_lookup_incomplete",
-        AppError::GroupCreateIncludesCreator => "read_marker_failed:group_create_includes_creator",
-        AppError::GroupCreateAdminNotMember => "read_marker_failed:group_create_admin_not_member",
-        AppError::GroupInviteIncludesInviter => "read_marker_failed:group_invite_includes_inviter",
-        AppError::DeviceGroupRefused(_) => "read_marker_failed:device_group_refused",
-        AppError::ExperimentalDeviceGroupsRequired => {
-            "read_marker_failed:experimental_device_groups_required"
+    // (mdk#2602). Read markers keep broad categories even where diagnostics
+    // distinguish individual backend errors.
+    let kind = if error.as_oversized_event().is_some() {
+        "event_too_large"
+    } else if let Some(engine) = error.as_engine_error() {
+        match engine {
+            cgka_traits::EngineError::Storage(_) => "storage",
+            cgka_traits::EngineError::UnknownGroup(_) => "unknown_group",
+            _ => "session",
         }
-        AppError::UnknownGroup(_) => "read_marker_failed:unknown_group",
-        AppError::GroupInviteNotPending => "read_marker_failed:group_invite_not_pending",
-        AppError::PeerPqKeyUnconfirmed => "read_marker_failed:peer_pq_key_unconfirmed",
-        AppError::CreatedGroupProjectionUnavailable(_) => {
-            "read_marker_failed:created_group_projection_unavailable"
+    } else {
+        match error {
+            AppError::Account(_) => "account",
+            AppError::AccountHome(_) => "account_home",
+            AppError::Storage(_) => "storage",
+            AppError::Sqlite(_) => "sqlite",
+            AppError::FullHistoryRepairIncomplete { .. } => "history_repair_incomplete",
+            _ => error.privacy_safe_kind(),
         }
-        AppError::CreatedGroupMemberReportUnavailable(_) => {
-            "read_marker_failed:created_group_member_report_unavailable"
-        }
-        AppError::InvalidGroupMembershipPage(_) => {
-            "read_marker_failed:invalid_group_membership_page"
-        }
-        AppError::ChatPresentationNotReady => "read_marker_failed:chat_presentation_not_ready",
-        AppError::InvalidChatListQuery(_) => "read_marker_failed:invalid_chat_list_query",
-        AppError::DirectConversationIndexNotReady => {
-            "read_marker_failed:direct_conversation_index_not_ready"
-        }
-        AppError::InvalidCachedIdentityPage(_) => "read_marker_failed:invalid_cached_identity_page",
-        AppError::InvalidPublicEventReferences(_) => {
-            "read_marker_failed:invalid_public_event_references"
-        }
-        AppError::InvalidChatPin(_) => "read_marker_failed:invalid_chat_pin",
-        AppError::GroupDisbanding(_) => "read_marker_failed:group_disbanding",
-        AppError::GroupRemoved(_) => "read_marker_failed:group_removed",
-        AppError::GroupCatchingUp(_) => "read_marker_failed:group_catching_up",
-        AppError::GroupCommitUndelivered(_) => "read_marker_failed:group_commit_undelivered",
-        AppError::GroupCommitPending(_) => "read_marker_failed:group_commit_pending",
-        AppError::MessageDraftRevisionConflict => {
-            "read_marker_failed:message_draft_revision_conflict"
-        }
-        AppError::InvalidMessageDraft(_) => "read_marker_failed:invalid_message_draft",
-        AppError::Publish(_) => "read_marker_failed:publish",
-        AppError::EventTooLarge { .. } => "read_marker_failed:event_too_large",
-        AppError::NoUsableRelay => "read_marker_failed:no_usable_relay",
-        AppError::MissingDefaultRelays => "read_marker_failed:missing_default_relays",
-        AppError::MissingRelayLists(_) => "read_marker_failed:missing_relay_lists",
-        AppError::FollowListUnavailable => "read_marker_failed:follow_list_unavailable",
-        AppError::FollowListTooLarge => "read_marker_failed:follow_list_too_large",
-        AppError::RelayDirectory(_) => "read_marker_failed:relay_directory",
-        AppError::AccountCatchUp(_) => "read_marker_failed:account_catch_up",
-        AppError::InvalidPublicKey => "read_marker_failed:invalid_public_key",
-        AppError::UnexpectedPrivateKey => "read_marker_failed:unexpected_private_key",
-        AppError::IdentityKeyMismatch => "read_marker_failed:identity_key_mismatch",
-        AppError::ExternalSignerUnavailable(_) => "read_marker_failed:external_signer_unavailable",
-        AppError::ExternalSignerUnanswered(_) => "read_marker_failed:external_signer_unanswered",
-        AppError::ExternalSignerMismatch => "read_marker_failed:external_signer_mismatch",
-        AppError::ExternalSignerRejected => "read_marker_failed:external_signer_rejected",
-        AppError::InvalidKeyPackageEvent(_) => "read_marker_failed:invalid_key_package_event",
-        AppError::MissingDirectoryEntry(_) => "read_marker_failed:missing_directory_entry",
-        AppError::InvalidDirectorySearch(_) => "read_marker_failed:invalid_directory_search",
-        AppError::InvalidGroupProfile(_) => "read_marker_failed:invalid_group_profile",
-        AppError::InvalidNostrRouting(_) => "read_marker_failed:invalid_nostr_routing",
-        AppError::InvalidGroupAvatarUrl(_) => "read_marker_failed:invalid_group_avatar_url",
-        AppError::InvalidEncryptedMedia(_) => "read_marker_failed:invalid_encrypted_media",
-        AppError::MediaReferenceStaleEpoch { .. } => {
-            "read_marker_failed:media_reference_stale_epoch"
-        }
-        AppError::MediaReferenceEpochUnsettled { .. } => {
-            "read_marker_failed:media_reference_epoch_unsettled"
-        }
-        AppError::MediaAttachmentRejected(_) => "read_marker_failed:media_attachment_rejected",
-        AppError::MediaUnfetchable(_) => "read_marker_failed:media_unfetchable",
-        AppError::MediaDownloadFailed(_) => "read_marker_failed:media_download_failed",
-        AppError::HeldForBlockedAccount => "read_marker_failed:held_for_blocked_account",
-        AppError::BlobStore(_) => "read_marker_failed:blob_store",
-        AppError::RatchetTreeBlobUploadFailed => {
-            "read_marker_failed:ratchet_tree_blob_upload_failed"
-        }
-        AppError::MediaUploadTimedOut => "read_marker_failed:media_upload_timed_out",
-        AppError::UnsafeMediaFetch(_) => "read_marker_failed:unsafe_media_fetch",
-        AppError::InvalidSticker(_) => "read_marker_failed:invalid_sticker",
-        AppError::StickerNotFound => "read_marker_failed:sticker_not_found",
-        AppError::StickerRelay(_) => "read_marker_failed:sticker_relay",
-        AppError::StickerImport(_) => "read_marker_failed:sticker_import",
-        AppError::StickerExternalSignerImportUnsupported => {
-            "read_marker_failed:sticker_external_signer_import_unsupported"
-        }
-        AppError::InvalidEmojiSet(_) => "read_marker_failed:invalid_emoji_set",
-        AppError::EmojiSetNotFound => "read_marker_failed:emoji_set_not_found",
-        AppError::EmojiSetNetwork(_) => "read_marker_failed:emoji_set_network",
-        AppError::EmojiImageTooLarge(_) => "read_marker_failed:emoji_image_too_large",
-        AppError::EmojiImageUnsupported(_) => "read_marker_failed:emoji_image_unsupported",
-        AppError::EmojiSetLimit(_) => "read_marker_failed:emoji_set_limit",
-        AppError::EmojiSetChanged { .. } => "read_marker_failed:emoji_set_changed",
-        AppError::EmojiSetInstallCancelled => "read_marker_failed:emoji_set_install_cancelled",
-        AppError::InvalidAppMessagePayload(_) => "read_marker_failed:invalid_app_message_payload",
-        AppError::InvalidPushToken(_) => "read_marker_failed:invalid_push_token",
-        AppError::InvalidPushServer(_) => "read_marker_failed:invalid_push_server",
-        AppError::InvalidPushGossip(_) => "read_marker_failed:invalid_push_gossip",
-        AppError::InvalidRelayTelemetrySettings(_) => {
-            "read_marker_failed:invalid_relay_telemetry_settings"
-        }
-        AppError::InvalidAuditLogFile(_) => "read_marker_failed:invalid_audit_log_file",
-        AppError::AuditLogUpload(_) => "read_marker_failed:audit_log_upload",
-        AppError::NotificationsDisabled => "read_marker_failed:notifications_disabled",
-        AppError::SqlcipherKeyDerivation(_) => "read_marker_failed:sqlcipher_key_derivation",
-        AppError::BlockingTask(_) => "read_marker_failed:blocking_task",
-        AppError::FullHistoryRepairIncomplete { .. } => {
-            "read_marker_failed:history_repair_incomplete"
-        }
-        AppError::RuntimeBusy => "read_marker_failed:runtime_busy",
-        AppError::AccountSessionBusy => "read_marker_failed:account_session_busy",
-        AppError::AccountWorkerBusy => "read_marker_failed:account_worker_busy",
-        AppError::AccountWorkerResponseTimedOut => {
-            "read_marker_failed:account_worker_response_timed_out"
-        }
-        AppError::AccountSetupRecoveryRequired => {
-            "read_marker_failed:account_setup_recovery_required"
-        }
-        AppError::OnboardingActionUnavailable => "read_marker_failed:onboarding_action_unavailable",
-        AppError::OnboardingRequired => "read_marker_failed:onboarding_required",
-        AppError::AccountSetupRetryRequired => "read_marker_failed:account_setup_retry_required",
-        AppError::AccountSetupResetNotApplicable => {
-            "read_marker_failed:account_setup_reset_not_applicable"
-        }
-        AppError::AccountSetupKeyPackageRecoveryAvailable => {
-            "read_marker_failed:account_setup_key_package_recovery_available"
-        }
-        AppError::AttachmentModeRequired => "read_marker_failed:attachment_mode_required",
-        AppError::AttachmentAccountSignedOut => "read_marker_failed:attachment_account_signed_out",
-        AppError::RuntimeStopping => "read_marker_failed:runtime_stopping",
-        AppError::RelayCheckRunning => "read_marker_failed:relay_check_running",
-        AppError::ReactionNotFound => "read_marker_failed:reaction_not_found",
-        AppError::TransportClosed => "read_marker_failed:transport_closed",
-        AppError::UserBlocked => "read_marker_failed:user_blocked",
-        AppError::BlockListUnavailable => "read_marker_failed:block_list_unavailable",
-        AppError::BlockPublicationUncertain => "read_marker_failed:block_publication_uncertain",
-        AppError::ModerationReportingNotConfigured => {
-            "read_marker_failed:moderation_reporting_not_configured"
-        }
-        AppError::InvalidModerationReportConfig(_) => {
-            "read_marker_failed:invalid_moderation_report_config"
-        }
-        AppError::InvalidReportedPublicKey => "read_marker_failed:invalid_reported_public_key",
-        AppError::CannotReportSelf => "read_marker_failed:cannot_report_self",
-        AppError::ModerationReportRateLimited => {
-            "read_marker_failed:moderation_report_rate_limited"
-        }
-        AppError::InvalidEditTarget => "read_marker_failed:invalid_edit_target",
-    }
+    };
+    std::fmt::from_fn(move |f| write!(f, "read_marker_failed:{kind}"))
 }
 
 impl super::AppClient {
     pub(crate) fn backfill_content_reports(&mut self) -> Result<(), crate::AppError> {
         let started = std::time::Instant::now();
-        let storage = match self.app.account_storage(&self.state.label) {
+        let storage = match self.account_storage() {
             Ok(storage) => storage,
             Err(error) => {
                 self.record_v5_content_report_backfill(Err(&error), started.elapsed());
@@ -2408,7 +2226,7 @@ mod read_marker_error_code_tests {
         let mismatches: Vec<String> = lower_stack_rows()
             .into_iter()
             .filter_map(|row| {
-                let actual = read_marker_error_code(&row.error);
+                let actual = read_marker_error_code(&row.error).to_string();
                 let expected = row.expected.read_marker_code;
                 (actual != expected).then(|| format!("{}: {actual}, expected {expected}", row.name))
             })
@@ -2419,6 +2237,75 @@ mod read_marker_error_code_tests {
 
 #[cfg(test)]
 mod deleted_event_scrub_tests {
+    use super::super::fixture;
+    use storage_sqlite::{SqliteAppStorage, StoredAppEvent};
+
+    fn media_tags(blob: &str) -> Vec<Vec<String>> {
+        vec![vec![
+            "imeta".to_owned(),
+            format!(
+                "v {}",
+                cgka_traits::app_components::ENCRYPTED_MEDIA_FORMAT_V2
+            ),
+            format!("url https://blossom.example/{blob}"),
+        ]]
+    }
+
+    struct DeletedMessage<'a> {
+        group_hex: &'a str,
+        sender: &'a str,
+        direction: &'static str,
+        epoch: u64,
+        recorded_at: u64,
+    }
+
+    impl<'a> DeletedMessage<'a> {
+        fn received(group_hex: &'a str, sender: &'a str, epoch: u64) -> Self {
+            Self {
+                group_hex,
+                sender,
+                direction: "received",
+                epoch,
+                recorded_at: 1_000,
+            }
+        }
+
+        fn record(
+            self,
+            storage: &SqliteAppStorage,
+            id: &str,
+            body: &str,
+            tags: Vec<Vec<String>>,
+            (delete_id, delete_source, deleted_at): (&str, Option<String>, u64),
+        ) {
+            let mut event = StoredAppEvent {
+                group_id_hex: self.group_hex.to_owned(),
+                message_id_hex: id.to_owned(),
+                source_message_id_hex: Some(format!("src-{id}")),
+                source_epoch: Some(self.epoch),
+                direction: self.direction.to_owned(),
+                sender: self.sender.to_owned(),
+                plaintext: body.to_owned(),
+                kind: cgka_traits::MARMOT_APP_EVENT_KIND_CHAT,
+                tags,
+                recorded_at: self.recorded_at,
+                received_at: self.recorded_at,
+                origin_commit_id: None,
+                moderation_grant: false,
+            };
+            storage.record_app_event(&event).unwrap();
+            event.kind = cgka_traits::MARMOT_APP_EVENT_KIND_DELETE;
+            event.tags = vec![vec!["e".to_owned(), event.message_id_hex]];
+            event.message_id_hex = delete_id.to_owned();
+            event.source_epoch = delete_source.as_ref().map(|_| self.epoch);
+            event.source_message_id_hex = delete_source;
+            event.plaintext.clear();
+            event.recorded_at = deleted_at;
+            event.received_at = deleted_at;
+            storage.record_app_event(&event).unwrap();
+        }
+    }
+
     /// Regression for #4433: invoking settled scrub with a terminal ReInit
     /// predecessor group ID must still resolve the active successor head before
     /// computing scrub horizons, so predecessor deletions scrub while active
@@ -2430,28 +2317,12 @@ mod deleted_event_scrub_tests {
         use cgka_traits::storage::GroupStorage;
         use cgka_traits::transport::Timestamp;
         use cgka_traits::types::EpochId;
-        use std::sync::Arc;
-        use storage_sqlite::StoredAppEvent;
 
         let dir = tempfile::tempdir().unwrap();
-        marmot_account::AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = crate::MarmotApp::with_relay(dir.path(), "wss://scrub-reinit.example")
-            .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
+        let (app, _, _) = fixture::app(&dir, "wss://scrub-reinit.example");
         let mut client = app.client("alice").await.unwrap();
-        let pred_id = client
-            .create_group("pred", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("pred group");
-        let succ_id = client
-            .create_group("succ", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("succ group");
+        let pred_id = fixture::group(&mut client, "pred").await;
+        let succ_id = fixture::group(&mut client, "succ").await;
         let pred_hex = hex::encode(pred_id.as_slice());
         let succ_hex = hex::encode(succ_id.as_slice());
 
@@ -2481,42 +2352,14 @@ mod deleted_event_scrub_tests {
 
         let peer = "bb".repeat(32);
         let app_storage = storage.app_storage();
-        let record_msg = |group_hex: &str, id: &str, kind: u64, epoch: u64, pt: &str, tags| {
-            app_storage
-                .record_app_event(&StoredAppEvent {
-                    group_id_hex: group_hex.to_owned(),
-                    message_id_hex: id.to_owned(),
-                    source_message_id_hex: Some(format!("src-{id}")),
-                    source_epoch: Some(epoch),
-                    direction: "received".to_owned(),
-                    sender: peer.clone(),
-                    plaintext: pt.to_owned(),
-                    kind,
-                    tags,
-                    recorded_at: 1_000,
-                    received_at: 1_000,
-                    origin_commit_id: None,
-                    moderation_grant: false,
-                })
-                .unwrap();
-        };
 
         // Predecessor has a deleted message (must scrub because predecessor hop is terminal).
-        record_msg(
-            &pred_hex,
+        DeletedMessage::received(&pred_hex, &peer, 1).record(
+            &app_storage,
             "m-pred",
-            cgka_traits::MARMOT_APP_EVENT_KIND_CHAT,
-            1,
             "terminal predecessor secret",
             Vec::new(),
-        );
-        record_msg(
-            &pred_hex,
-            "d-pred",
-            cgka_traits::MARMOT_APP_EVENT_KIND_DELETE,
-            1,
-            "",
-            vec![vec!["e".to_owned(), "m-pred".to_owned()]],
+            ("d-pred", Some("src-d-pred".to_owned()), 1_000),
         );
 
         // Active successor has an unsettled deletion within rollback horizon and
@@ -2533,28 +2376,12 @@ mod deleted_event_scrub_tests {
                 &[0x42; 32],
             )
             .unwrap();
-        record_msg(
-            &succ_hex,
+        DeletedMessage::received(&succ_hex, &peer, succ_epoch).record(
+            &app_storage,
             "m-succ-media",
-            cgka_traits::MARMOT_APP_EVENT_KIND_CHAT,
-            succ_epoch,
             "locally deleted attachment",
-            vec![vec![
-                "imeta".to_owned(),
-                format!(
-                    "v {}",
-                    cgka_traits::app_components::ENCRYPTED_MEDIA_FORMAT_V2
-                ),
-                "url https://blossom.example/succ-media".to_owned(),
-            ]],
-        );
-        record_msg(
-            &succ_hex,
-            "d-succ-media",
-            cgka_traits::MARMOT_APP_EVENT_KIND_DELETE,
-            succ_epoch,
-            "",
-            vec![vec!["e".to_owned(), "m-succ-media".to_owned()]],
+            media_tags("succ-media"),
+            ("d-succ-media", Some("src-d-succ-media".to_owned()), 1_000),
         );
         let local_scrub = app_storage
             .scrub_deleted_app_events_by_control(&succ_hex, "d-succ-media", None)
@@ -2562,21 +2389,12 @@ mod deleted_event_scrub_tests {
         assert_eq!(local_scrub.scrubbed_events, 1);
         assert_eq!(local_scrub.pruned_media_epoch_secrets, 0);
 
-        record_msg(
-            &succ_hex,
+        DeletedMessage::received(&succ_hex, &peer, succ_epoch).record(
+            &app_storage,
             "m-succ",
-            cgka_traits::MARMOT_APP_EVENT_KIND_CHAT,
-            succ_epoch,
             "active successor unsettled secret",
             Vec::new(),
-        );
-        record_msg(
-            &succ_hex,
-            "d-succ",
-            cgka_traits::MARMOT_APP_EVENT_KIND_DELETE,
-            succ_epoch,
-            "",
-            vec![vec!["e".to_owned(), "m-succ".to_owned()]],
+            ("d-succ", Some("src-d-succ".to_owned()), 1_000),
         );
 
         // Trigger scrub using the terminal predecessor's ID.
@@ -2636,22 +2454,10 @@ mod deleted_event_scrub_tests {
     /// plaintext and unreferenced media secrets.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reconcile_live_engine_groups_scrubs_standalone_terminal_groups() {
-        use std::sync::Arc;
-        use storage_sqlite::StoredAppEvent;
-
         let dir = tempfile::tempdir().unwrap();
-        marmot_account::AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = crate::MarmotApp::with_relay(dir.path(), "wss://scrub-terminal.example")
-            .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
+        let (app, _, _) = fixture::app(&dir, "wss://scrub-terminal.example");
         let mut client = app.client("alice").await.unwrap();
-        let group_id = client
-            .create_group("standalone terminal", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("group");
+        let group_id = fixture::group(&mut client, "standalone terminal").await;
         let group_hex = hex::encode(group_id.as_slice());
         let epoch = client.runtime.group_record(&group_id).unwrap().epoch.0;
         let peer = "cc".repeat(32);
@@ -2671,47 +2477,13 @@ mod deleted_event_scrub_tests {
                 &[0x55; 32],
             )
             .unwrap();
-        app_storage
-            .record_app_event(&StoredAppEvent {
-                group_id_hex: group_hex.clone(),
-                message_id_hex: "m-term".to_owned(),
-                source_message_id_hex: Some("src-m-term".to_owned()),
-                source_epoch: Some(epoch),
-                direction: "received".to_owned(),
-                sender: peer.clone(),
-                plaintext: "terminal secret that must scrub on reopen".to_owned(),
-                kind: cgka_traits::MARMOT_APP_EVENT_KIND_CHAT,
-                tags: vec![vec![
-                    "imeta".to_owned(),
-                    format!(
-                        "v {}",
-                        cgka_traits::app_components::ENCRYPTED_MEDIA_FORMAT_V2
-                    ),
-                    "url https://blossom.example/term".to_owned(),
-                ]],
-                recorded_at: 1_000,
-                received_at: 1_000,
-                origin_commit_id: None,
-                moderation_grant: false,
-            })
-            .unwrap();
-        app_storage
-            .record_app_event(&StoredAppEvent {
-                group_id_hex: group_hex.clone(),
-                message_id_hex: "d-term".to_owned(),
-                source_message_id_hex: Some("src-d-term".to_owned()),
-                source_epoch: Some(epoch),
-                direction: "received".to_owned(),
-                sender: peer,
-                plaintext: String::new(),
-                kind: cgka_traits::MARMOT_APP_EVENT_KIND_DELETE,
-                tags: vec![vec!["e".to_owned(), "m-term".to_owned()]],
-                recorded_at: 1_001,
-                received_at: 1_001,
-                origin_commit_id: None,
-                moderation_grant: false,
-            })
-            .unwrap();
+        DeletedMessage::received(&group_hex, &peer, epoch).record(
+            &app_storage,
+            "m-term",
+            "terminal secret that must scrub on reopen",
+            media_tags("term"),
+            ("d-term", Some("src-d-term".to_owned()), 1_001),
+        );
         let mut record = client.runtime.group_record(&group_id).unwrap();
         record.removed = true;
         storage.put_group(&record).unwrap();
@@ -2742,7 +2514,7 @@ mod deleted_event_scrub_tests {
         assert!(row.deleted);
         assert_eq!(row.plaintext, "");
         assert_eq!(
-            raw_app_event_scrub_columns(&app, "alice", &group_hex, "m-term"),
+            raw_app_event_scrub_columns(&app, &group_hex, "m-term"),
             (String::new(), "[]".to_owned(), 1),
             "raw app_events columns must be scrubbed on reopen"
         );
@@ -2757,22 +2529,10 @@ mod deleted_event_scrub_tests {
 
     fn raw_app_event_scrub_columns(
         app: &crate::MarmotApp,
-        label: &str,
         group_id_hex: &str,
         message_id_hex: &str,
     ) -> (String, String, i64) {
-        let path = app.account_storage_path(label);
-        let keys = app.account_home().load_signing_keys(label).unwrap();
-        let key = app
-            .sqlcipher_key(label, &keys, &path, crate::SqlcipherDatabaseKind::Session)
-            .unwrap();
-        let conn = rusqlite::Connection::open(&path).unwrap();
-        storage_sqlite::open_hardened_sqlcipher(
-            &conn,
-            &key,
-            storage_sqlite::SqlCipherHardening::cipher_only(),
-        )
-        .unwrap();
+        let conn = fixture::session_connection(app, false);
         conn.query_row(
             "SELECT plaintext, tags_json, content_scrubbed
              FROM app_events
@@ -2789,22 +2549,10 @@ mod deleted_event_scrub_tests {
     /// `app_events` plaintext and tags once finalized.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn retry_group_convergence_scrubs_queued_local_delete() {
-        use std::sync::Arc;
-
         let dir = tempfile::tempdir().unwrap();
-        marmot_account::AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let relay = Arc::new(crate::tests::ScriptedPushRelayClient::default());
-        let app = crate::MarmotApp::with_relay(dir.path(), "wss://scrub-retry.example")
-            .with_test_relay_client(relay.clone());
+        let (app, relay, _) = fixture::app(&dir, "wss://scrub-retry.example");
         let mut client = app.client("alice").await.unwrap();
-        let group_id = client
-            .create_group("retry delete", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("group");
+        let group_id = fixture::group(&mut client, "retry delete").await;
         let group_hex = hex::encode(group_id.as_slice());
 
         let msg_id = client
@@ -2826,7 +2574,7 @@ mod deleted_event_scrub_tests {
             cgka_traits::SendAcceptDisposition::CompletionUnknown,
         );
         assert_eq!(
-            raw_app_event_scrub_columns(&app, "alice", &group_hex, &msg_id),
+            raw_app_event_scrub_columns(&app, &group_hex, &msg_id),
             ("queued delete secret body".to_owned(), "[]".to_owned(), 0),
         );
 
@@ -2846,7 +2594,7 @@ mod deleted_event_scrub_tests {
             "retry_group_convergence must publish and retire the queued delete fanout"
         );
         assert_eq!(
-            raw_app_event_scrub_columns(&app, "alice", &group_hex, &msg_id),
+            raw_app_event_scrub_columns(&app, &group_hex, &msg_id),
             (String::new(), "[]".to_owned(), 1),
         );
     }
@@ -2858,64 +2606,33 @@ mod deleted_event_scrub_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn finalize_published_delete_scrubs_revived_local_delete() {
         use cgka_traits::app_event::AppMessageRetentionDecision;
-        use std::sync::Arc;
-        use storage_sqlite::StoredAppEvent;
 
         let dir = tempfile::tempdir().unwrap();
-        let account = marmot_account::AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = crate::MarmotApp::with_relay(dir.path(), "wss://scrub-finalize.example")
-            .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
+        let (app, _, account) = fixture::app(&dir, "wss://scrub-finalize.example");
         let mut client = app.client("alice").await.unwrap();
-        let group_id = client
-            .create_group("revived delete", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("group");
+        let group_id = fixture::group(&mut client, "revived delete").await;
         let group_hex = hex::encode(group_id.as_slice());
         let epoch = client.runtime.group_record(&group_id).unwrap().epoch.0;
         let storage = app.account_storage("alice").unwrap();
         let app_storage = storage.app_storage();
 
-        app_storage
-            .record_app_event(&StoredAppEvent {
-                group_id_hex: group_hex.clone(),
-                message_id_hex: "m-revived".to_owned(),
-                source_message_id_hex: Some("src-m-revived".to_owned()),
-                source_epoch: Some(epoch),
-                direction: "sent".to_owned(),
-                sender: account.account_id_hex.clone(),
-                plaintext: "revived delete secret body".to_owned(),
-                kind: cgka_traits::MARMOT_APP_EVENT_KIND_CHAT,
-                tags: vec![vec![
-                    "imeta".to_owned(),
-                    "url https://blossom.example/secret-blob".to_owned(),
-                ]],
-                recorded_at: 1_000,
-                received_at: 1_000,
-                origin_commit_id: None,
-                moderation_grant: false,
-            })
-            .unwrap();
-        app_storage
-            .record_app_event(&StoredAppEvent {
-                group_id_hex: group_hex.clone(),
-                message_id_hex: "d-revived".to_owned(),
-                source_message_id_hex: None,
-                source_epoch: None,
-                direction: "sent".to_owned(),
-                sender: account.account_id_hex.clone(),
-                plaintext: String::new(),
-                kind: cgka_traits::MARMOT_APP_EVENT_KIND_DELETE,
-                tags: vec![vec!["e".to_owned(), "m-revived".to_owned()]],
-                recorded_at: 1_005,
-                received_at: 1_005,
-                origin_commit_id: None,
-                moderation_grant: false,
-            })
-            .unwrap();
+        DeletedMessage {
+            group_hex: &group_hex,
+            sender: &account.account_id_hex,
+            direction: "sent",
+            epoch,
+            recorded_at: 1_000,
+        }
+        .record(
+            &app_storage,
+            "m-revived",
+            "revived delete secret body",
+            vec![vec![
+                "imeta".to_owned(),
+                "url https://blossom.example/secret-blob".to_owned(),
+            ]],
+            ("d-revived", None, 1_005),
+        );
         assert!(
             app_storage
                 .invalidate_app_event_by_message_id(&group_hex, "d-revived", "local_publish_failed")
@@ -2942,7 +2659,7 @@ mod deleted_event_scrub_tests {
         assert!(finalized);
 
         assert_eq!(
-            raw_app_event_scrub_columns(&app, "alice", &group_hex, "m-revived"),
+            raw_app_event_scrub_columns(&app, &group_hex, "m-revived"),
             (String::new(), "[]".to_owned(), 1),
             "revived delete must scrub raw app_events immediately"
         );
@@ -2971,22 +2688,11 @@ mod deleted_event_scrub_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn batch_disband_with_queued_delete_withdrawal_preserves_restored_message() {
         use cgka_traits::engine::{AppMessageInvalidationReason, GroupEvent, GroupStateChange};
-        use std::sync::Arc;
-        use storage_sqlite::StoredAppEvent;
 
         let dir = tempfile::tempdir().unwrap();
-        let account = marmot_account::AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = crate::MarmotApp::with_relay(dir.path(), "wss://scrub-disband-batch.example")
-            .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
+        let (app, _, account) = fixture::app(&dir, "wss://scrub-disband-batch.example");
         let mut client = app.client("alice").await.unwrap();
-        let group_id = client
-            .create_group("rival disband", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("group");
+        let group_id = fixture::group(&mut client, "rival disband").await;
         let group_hex = hex::encode(group_id.as_slice());
         let epoch = client.runtime.group_record(&group_id).unwrap().epoch.0;
         let peer = "bb".repeat(32);
@@ -3031,40 +2737,13 @@ mod deleted_event_scrub_tests {
                 "src-d-kept".to_owned(),
             ),
         ] {
-            app_storage
-                .record_app_event(&StoredAppEvent {
-                    group_id_hex: group_hex.clone(),
-                    message_id_hex: id.to_owned(),
-                    source_message_id_hex: Some(format!("src-{id}")),
-                    source_epoch: Some(epoch),
-                    direction: "received".to_owned(),
-                    sender: peer.clone(),
-                    plaintext: body.to_owned(),
-                    kind: cgka_traits::MARMOT_APP_EVENT_KIND_CHAT,
-                    tags,
-                    recorded_at: 1_000,
-                    received_at: 1_000,
-                    origin_commit_id: None,
-                    moderation_grant: false,
-                })
-                .unwrap();
-            app_storage
-                .record_app_event(&StoredAppEvent {
-                    group_id_hex: group_hex.clone(),
-                    message_id_hex: del_id.to_owned(),
-                    source_message_id_hex: Some(del_src),
-                    source_epoch: Some(epoch),
-                    direction: "received".to_owned(),
-                    sender: peer.clone(),
-                    plaintext: String::new(),
-                    kind: cgka_traits::MARMOT_APP_EVENT_KIND_DELETE,
-                    tags: vec![vec!["e".to_owned(), id.to_owned()]],
-                    recorded_at: 1_001,
-                    received_at: 1_001,
-                    origin_commit_id: None,
-                    moderation_grant: false,
-                })
-                .unwrap();
+            DeletedMessage::received(&group_hex, &peer, epoch).record(
+                &app_storage,
+                id,
+                body,
+                tags,
+                (del_id, Some(del_src), 1_001),
+            );
         }
 
         let effects = marmot_session::AccountDeviceEffects {
@@ -3100,7 +2779,7 @@ mod deleted_event_scrub_tests {
         assert_eq!(restored.plaintext, "plaintext whose delete loses the fork");
         assert_eq!(restored.tags, restored_tags);
         assert_eq!(
-            raw_app_event_scrub_columns(&app, "alice", &group_hex, "m-restored"),
+            raw_app_event_scrub_columns(&app, &group_hex, "m-restored"),
             (
                 "plaintext whose delete loses the fork".to_owned(),
                 serde_json::to_string(&restored_tags).unwrap(),
@@ -3110,7 +2789,7 @@ mod deleted_event_scrub_tests {
 
         // Non-withdrawn deleted message in the disbanded group must still scrub.
         assert_eq!(
-            raw_app_event_scrub_columns(&app, "alice", &group_hex, "m-kept-deleted"),
+            raw_app_event_scrub_columns(&app, &group_hex, "m-kept-deleted"),
             (String::new(), "[]".to_owned(), 1),
         );
     }
@@ -3125,23 +2804,12 @@ mod deleted_event_scrub_tests {
     async fn batch_long_rival_epoch_jump_with_queued_delete_withdrawal_preserves_restored_message()
     {
         use cgka_traits::engine::{AppMessageInvalidationReason, GroupEvent};
-        use std::sync::Arc;
-        use storage_sqlite::StoredAppEvent;
 
         for split_batches in [false, true] {
             let dir = tempfile::tempdir().unwrap();
-            marmot_account::AccountHome::open(dir.path())
-                .create_account("alice")
-                .unwrap();
-            let app = crate::MarmotApp::with_relay(dir.path(), "wss://scrub-reorg-batch.example")
-                .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
+            let (app, _, _) = fixture::app(&dir, "wss://scrub-reorg-batch.example");
             let mut client = app.client("alice").await.unwrap();
-            let group_id = client
-                .create_group("long rival reorg", &[])
-                .await
-                .unwrap()
-                .operation
-                .expect("group");
+            let group_id = fixture::group(&mut client, "long rival reorg").await;
             let group_hex = hex::encode(group_id.as_slice());
             let base_epoch = client.runtime.group_record(&group_id).unwrap().epoch.0;
             let jumped_epoch = base_epoch + 7;
@@ -3178,40 +2846,13 @@ mod deleted_event_scrub_tests {
                     "src-d-reorg-settled".to_owned(),
                 ),
             ] {
-                app_storage
-                    .record_app_event(&StoredAppEvent {
-                        group_id_hex: group_hex.clone(),
-                        message_id_hex: id.to_owned(),
-                        source_message_id_hex: Some(format!("src-{id}")),
-                        source_epoch: Some(base_epoch + 1),
-                        direction: "received".to_owned(),
-                        sender: peer.clone(),
-                        plaintext: body.to_owned(),
-                        kind: cgka_traits::MARMOT_APP_EVENT_KIND_CHAT,
-                        tags,
-                        recorded_at: 1_000,
-                        received_at: 1_000,
-                        origin_commit_id: None,
-                        moderation_grant: false,
-                    })
-                    .unwrap();
-                app_storage
-                    .record_app_event(&StoredAppEvent {
-                        group_id_hex: group_hex.clone(),
-                        message_id_hex: del_id.to_owned(),
-                        source_message_id_hex: Some(del_src),
-                        source_epoch: Some(base_epoch + 1),
-                        direction: "received".to_owned(),
-                        sender: peer.clone(),
-                        plaintext: String::new(),
-                        kind: cgka_traits::MARMOT_APP_EVENT_KIND_DELETE,
-                        tags: vec![vec!["e".to_owned(), id.to_owned()]],
-                        recorded_at: 1_001,
-                        received_at: 1_001,
-                        origin_commit_id: None,
-                        moderation_grant: false,
-                    })
-                    .unwrap();
+                DeletedMessage::received(&group_hex, &peer, base_epoch + 1).record(
+                    &app_storage,
+                    id,
+                    body,
+                    tags,
+                    (del_id, Some(del_src), 1_001),
+                );
             }
 
             let epoch_evt = GroupEvent::EpochChanged {
@@ -3265,7 +2906,7 @@ mod deleted_event_scrub_tests {
             );
             assert_eq!(restored.tags, restored_tags);
             assert_eq!(
-                raw_app_event_scrub_columns(&app, "alice", &group_hex, "m-reorg-restored"),
+                raw_app_event_scrub_columns(&app, &group_hex, "m-reorg-restored"),
                 (
                     "plaintext restored after 7-commit rival".to_owned(),
                     serde_json::to_string(&restored_tags).unwrap(),
@@ -3273,7 +2914,7 @@ mod deleted_event_scrub_tests {
                 ),
             );
             assert_eq!(
-                raw_app_event_scrub_columns(&app, "alice", &group_hex, "m-reorg-settled"),
+                raw_app_event_scrub_columns(&app, &group_hex, "m-reorg-settled"),
                 (String::new(), "[]".to_owned(), 1),
                 "split_batches={split_batches}: non-withdrawn settled delete must scrub after batch"
             );
@@ -3288,23 +2929,10 @@ mod deleted_event_scrub_tests {
     /// remote unsettled deletes (SC-083).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn failed_local_delete_scrub_preserves_fanout_and_recovers_on_retry_and_reopen() {
-        use std::sync::Arc;
-        use storage_sqlite::StoredAppEvent;
-
         let dir = tempfile::tempdir().unwrap();
-        let account = marmot_account::AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let relay = Arc::new(crate::tests::ScriptedPushRelayClient::default());
-        let app = crate::MarmotApp::with_relay(dir.path(), "wss://scrub-retry-fault.example")
-            .with_test_relay_client(relay.clone());
+        let (app, relay, account) = fixture::app(&dir, "wss://scrub-retry-fault.example");
         let mut client = app.client("alice").await.unwrap();
-        let group_id = client
-            .create_group("scrub retry fault", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("group");
+        let group_id = fixture::group(&mut client, "scrub retry fault").await;
         let group_hex = hex::encode(group_id.as_slice());
 
         // Path A: queued local delete hits a transient SQLite failure during
@@ -3325,19 +2953,7 @@ mod deleted_event_scrub_tests {
             cgka_traits::SendAcceptDisposition::CompletionUnknown,
         );
 
-        let path = app.account_storage_path("alice");
-        let keys = app.account_home().load_signing_keys("alice").unwrap();
-        let key = app
-            .sqlcipher_key("alice", &keys, &path, crate::SqlcipherDatabaseKind::Session)
-            .unwrap();
-        storage_sqlite::expect_uncounted_writes_for_test(&path);
-        let fault_conn = rusqlite::Connection::open(&path).unwrap();
-        storage_sqlite::open_hardened_sqlcipher(
-            &fault_conn,
-            &key,
-            storage_sqlite::SqlCipherHardening::cipher_only(),
-        )
-        .unwrap();
+        let fault_conn = fixture::session_connection(&app, true);
         fault_conn
             .execute_batch(
                 "CREATE TRIGGER fail_local_scrub
@@ -3362,7 +2978,7 @@ mod deleted_event_scrub_tests {
             "accepted delete fanout must stay unacknowledged when scrub fails"
         );
         assert_eq!(
-            raw_app_event_scrub_columns(&app, "alice", &group_hex, &msg_id),
+            raw_app_event_scrub_columns(&app, &group_hex, &msg_id),
             (
                 "local delete surviving transient scrub error".to_owned(),
                 "[]".to_owned(),
@@ -3386,7 +3002,7 @@ mod deleted_event_scrub_tests {
             "accepted delete fanout must retire once scrub commits"
         );
         assert_eq!(
-            raw_app_event_scrub_columns(&app, "alice", &group_hex, &msg_id),
+            raw_app_event_scrub_columns(&app, &group_hex, &msg_id),
             (String::new(), "[]".to_owned(), 1),
         );
 
@@ -3406,94 +3022,48 @@ mod deleted_event_scrub_tests {
                 &[0x77; 32],
             )
             .unwrap();
-        app_storage
-            .record_app_event(&StoredAppEvent {
-                group_id_hex: group_hex.clone(),
-                message_id_hex: "m-reopen-local".to_owned(),
-                source_message_id_hex: Some("src-m-reopen-local".to_owned()),
-                source_epoch: Some(epoch),
-                direction: "sent".to_owned(),
-                sender: account.account_id_hex.clone(),
-                plaintext: "local delete missed before crash".to_owned(),
-                kind: cgka_traits::MARMOT_APP_EVENT_KIND_CHAT,
-                tags: vec![vec![
-                    "imeta".to_owned(),
-                    format!(
-                        "v {}",
-                        cgka_traits::app_components::ENCRYPTED_MEDIA_FORMAT_V2
-                    ),
-                    "url https://blossom.example/reopen-local".to_owned(),
-                ]],
-                recorded_at: 2_000,
-                received_at: 2_000,
-                origin_commit_id: None,
-                moderation_grant: false,
-            })
-            .unwrap();
-        app_storage
-            .record_app_event(&StoredAppEvent {
-                group_id_hex: group_hex.clone(),
-                message_id_hex: "d-reopen-local".to_owned(),
-                source_message_id_hex: Some("src-d-reopen-local".to_owned()),
-                source_epoch: Some(epoch),
-                direction: "sent".to_owned(),
-                sender: account.account_id_hex.clone(),
-                plaintext: String::new(),
-                kind: cgka_traits::MARMOT_APP_EVENT_KIND_DELETE,
-                tags: vec![vec!["e".to_owned(), "m-reopen-local".to_owned()]],
-                recorded_at: 2_001,
-                received_at: 2_001,
-                origin_commit_id: None,
-                moderation_grant: false,
-            })
-            .unwrap();
+        DeletedMessage {
+            group_hex: &group_hex,
+            sender: &account.account_id_hex,
+            direction: "sent",
+            epoch,
+            recorded_at: 2_000,
+        }
+        .record(
+            &app_storage,
+            "m-reopen-local",
+            "local delete missed before crash",
+            media_tags("reopen-local"),
+            (
+                "d-reopen-local",
+                Some("src-d-reopen-local".to_owned()),
+                2_001,
+            ),
+        );
         let peer = "dd".repeat(32);
-        app_storage
-            .record_app_event(&StoredAppEvent {
-                group_id_hex: group_hex.clone(),
-                message_id_hex: "m-reopen-peer".to_owned(),
-                source_message_id_hex: Some("src-m-reopen-peer".to_owned()),
-                source_epoch: Some(epoch),
-                direction: "received".to_owned(),
-                sender: peer.clone(),
-                plaintext: "peer delete inside rollback horizon".to_owned(),
-                kind: cgka_traits::MARMOT_APP_EVENT_KIND_CHAT,
-                tags: Vec::new(),
-                recorded_at: 2_002,
-                received_at: 2_002,
-                origin_commit_id: None,
-                moderation_grant: false,
-            })
-            .unwrap();
-        app_storage
-            .record_app_event(&StoredAppEvent {
-                group_id_hex: group_hex.clone(),
-                message_id_hex: "d-reopen-peer".to_owned(),
-                source_message_id_hex: Some("src-d-reopen-peer".to_owned()),
-                source_epoch: Some(epoch),
-                direction: "received".to_owned(),
-                sender: peer,
-                plaintext: String::new(),
-                kind: cgka_traits::MARMOT_APP_EVENT_KIND_DELETE,
-                tags: vec![vec!["e".to_owned(), "m-reopen-peer".to_owned()]],
-                recorded_at: 2_003,
-                received_at: 2_003,
-                origin_commit_id: None,
-                moderation_grant: false,
-            })
-            .unwrap();
+        DeletedMessage {
+            recorded_at: 2_002,
+            ..DeletedMessage::received(&group_hex, &peer, epoch)
+        }
+        .record(
+            &app_storage,
+            "m-reopen-peer",
+            "peer delete inside rollback horizon",
+            Vec::new(),
+            ("d-reopen-peer", Some("src-d-reopen-peer".to_owned()), 2_003),
+        );
         drop(client);
 
         let mut reopened = app.client("alice").await.unwrap();
         reopened.reconcile_live_engine_groups().unwrap();
 
         assert_eq!(
-            raw_app_event_scrub_columns(&app, "alice", &group_hex, "m-reopen-local"),
+            raw_app_event_scrub_columns(&app, &group_hex, "m-reopen-local"),
             (String::new(), "[]".to_owned(), 1),
             "published own delete must scrub on reopen without epoch advancement"
         );
         assert_eq!(
-            raw_app_event_scrub_columns(&app, "alice", &group_hex, "m-reopen-peer"),
+            raw_app_event_scrub_columns(&app, &group_hex, "m-reopen-peer"),
             (
                 "peer delete inside rollback horizon".to_owned(),
                 "[]".to_owned(),

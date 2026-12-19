@@ -158,7 +158,7 @@ impl AppClient {
         {
             return Ok(None);
         }
-        let account = self.app.account_storage(&self.state.label)?;
+        let account = self.account_storage()?;
         let Some(admission) = account.invitation_admission(group_id)? else {
             return Ok(None);
         };
@@ -192,7 +192,7 @@ impl AppClient {
         &self,
         group_id: &GroupId,
     ) -> Result<bool, AppError> {
-        let account = self.app.account_storage(&self.state.label)?;
+        let account = self.account_storage()?;
         let Some(admission) = account.invitation_admission(group_id)? else {
             return Ok(true);
         };
@@ -221,7 +221,7 @@ impl AppClient {
         if group.self_membership != SelfMembership::Member || !group.pending_confirmation {
             return Ok(None);
         }
-        let account = self.app.account_storage(&self.state.label)?;
+        let account = self.account_storage()?;
         let Some(admission) = account.invitation_admission(group_id)? else {
             return Ok(None);
         };
@@ -251,7 +251,7 @@ impl AppClient {
         chat: &str,
         admission: &cgka_traits::group::InvitationAdmission,
     ) -> Result<(), AppError> {
-        let account = self.app.account_storage(&self.state.label)?;
+        let account = self.account_storage()?;
         account
             .app_storage()
             .owe_installed_invitation_decision(chat, &admission.generation)?;
@@ -278,7 +278,7 @@ impl AppClient {
         if !self.app.device_groups_enabled() || self.is_device_group(group_id)? {
             return Ok(());
         }
-        let account = self.app.account_storage(&self.state.label)?;
+        let account = self.account_storage()?;
         let Some(admission) = account.invitation_admission(group_id)? else {
             return Ok(());
         };
@@ -317,7 +317,7 @@ impl AppClient {
         if !self.app.device_groups_enabled() || self.is_device_group(group_id)? {
             return Ok(());
         }
-        let account = self.app.account_storage(&self.state.label)?;
+        let account = self.account_storage()?;
         let chat = hex::encode(group_id.as_slice());
         match account.invitation_admission(group_id)? {
             // An unidentified copy stays local-only. Only the sibling that
@@ -364,7 +364,7 @@ impl AppClient {
         if group.pending_confirmation {
             return Ok(false);
         }
-        let account = self.app.account_storage(&self.state.label)?;
+        let account = self.account_storage()?;
         let Some(admission) = account.invitation_admission(group_id)? else {
             return Ok(false);
         };
@@ -403,7 +403,7 @@ impl AppClient {
         roster: &DeviceRosterV1,
         sibling: &DeviceSlotId,
     ) -> Result<bool, AppError> {
-        let account = self.app.account_storage(&self.state.label)?;
+        let account = self.account_storage()?;
         let Some(admission) = account.invitation_admission(chat)? else {
             return Ok(true);
         };
@@ -447,8 +447,7 @@ impl AppClient {
                     | EngineError::AppMessageEpochMismatch { .. }
             )
         ) && self
-            .app
-            .account_storage(&self.state.label)
+            .account_storage()
             .and_then(|account| Ok(account.app_storage().unsent_invitation_decisions()?))
             .is_ok_and(|unsent| !unsent.is_empty());
         self.invitation_answers_await_epoch |= waiting;
@@ -461,7 +460,7 @@ impl AppClient {
         if !self.app.device_groups_enabled() || self.is_device_group(group_id)? {
             return Ok(());
         }
-        let account = self.app.account_storage(&self.state.label)?;
+        let account = self.account_storage()?;
         if let Some(admission) = account.invitation_admission(group_id)?
             && admission.created_locally
         {
@@ -477,7 +476,7 @@ impl AppClient {
         &self,
         group_id: &GroupId,
     ) -> Result<Option<AppGroupRecord>, AppError> {
-        let account = self.app.account_storage(&self.state.label)?;
+        let account = self.account_storage()?;
         let Some(admission) = account.invitation_admission(group_id)? else {
             return Ok(None);
         };
@@ -506,7 +505,7 @@ impl AppClient {
         &self,
         group_id: &GroupId,
     ) -> Result<Option<AppGroupRecord>, AppError> {
-        let account = self.app.account_storage(&self.state.label)?;
+        let account = self.account_storage()?;
         if account.leave_request(group_id)?.is_some() {
             return Ok(None);
         }
@@ -540,8 +539,7 @@ impl AppClient {
         generation: &[u8; 32],
     ) -> Result<bool, AppError> {
         Ok(self
-            .app
-            .account_storage(&self.state.label)?
+            .account_storage()?
             .invitation_admission(group_id)?
             .is_some_and(|admission| admission.generation == *generation))
     }
@@ -553,7 +551,7 @@ impl AppClient {
         expected: &InvitationDecision,
     ) -> Result<bool, AppError> {
         let group_id = GroupId::new(hex::decode(&expected.group_id_hex)?);
-        let account = self.app.account_storage(&self.state.label)?;
+        let account = self.account_storage()?;
         if !self.invitation_generation_matches(&group_id, &expected.generation)? {
             return Ok(false);
         }
@@ -628,7 +626,7 @@ impl AppClient {
     /// passes on its own is held, and maintenance retries it 15 s later
     /// (mdk#3265); work that waits for an event is not.
     async fn try_invitation_decisions(&mut self) -> Result<(), AppError> {
-        let account = self.app.account_storage(&self.state.label)?;
+        let account = self.account_storage()?;
         let storage = account.app_storage();
         let mut first_error = None;
         let mut held = false;
@@ -662,7 +660,7 @@ impl AppClient {
     ) -> Result<bool, AppError> {
         let decision = &work.decision;
         let group_id = GroupId::new(hex::decode(&decision.group_id_hex)?);
-        let account = self.app.account_storage(&self.state.label)?;
+        let account = self.account_storage()?;
         let storage = account.app_storage();
         if !self.invitation_generation_matches(&group_id, &decision.generation)? {
             // Retain the value, with no work until an exact native admission
