@@ -358,14 +358,15 @@ impl HistoryBundleBuilder {
         after: Option<ChatPosition>,
         budget: usize,
     ) -> Self {
-        let start = after.clone().unwrap_or(ChatPosition {
+        let started = after.is_some();
+        let start = after.unwrap_or(ChatPosition {
             epoch: 0,
             at: 0,
             id: String::new(),
         });
         Self {
             bundle: HistoryBundle::new(chat, lineage, start.clone(), start),
-            started: after.is_some(),
+            started,
             taken: false,
             capacity: budget.saturating_sub(HistoryBundle::header_bound(chat, lineage)),
             used: 0,
@@ -387,8 +388,9 @@ impl HistoryBundleBuilder {
         }
         if let Some(event) = event {
             let len = event.encoded_len();
-            if !event.is_well_formed() || len > self.capacity {
-                self.oversized |= event.is_well_formed();
+            let valid = event.is_well_formed();
+            if !valid || len > self.capacity {
+                self.oversized |= valid;
                 tracing::warn!(
                     target: TRACE_TARGET,
                     method = "take",

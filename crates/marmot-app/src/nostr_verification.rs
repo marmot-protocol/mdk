@@ -88,21 +88,19 @@ mod tests {
         let json = event.as_json();
         assert!(verify_public_nostr_event_json(&json));
 
-        let mut changed: serde_json::Value = serde_json::from_str(&json).unwrap();
-        changed["content"] = "mutated".into();
-        assert!(!verify_public_nostr_event_json(&changed.to_string()));
-
-        let mut changed: serde_json::Value = serde_json::from_str(&json).unwrap();
-        changed["id"] = "00".repeat(32).into();
-        assert!(!verify_public_nostr_event_json(&changed.to_string()));
-
-        let mut changed: serde_json::Value = serde_json::from_str(&json).unwrap();
-        changed["sig"] = "00".repeat(64).into();
-        assert!(!verify_public_nostr_event_json(&changed.to_string()));
-
-        let mut changed: serde_json::Value = serde_json::from_str(&json).unwrap();
-        changed["pubkey"] = "00".repeat(32).into();
-        assert!(!verify_public_nostr_event_json(&changed.to_string()));
+        for (field, value) in [
+            ("content", "mutated".to_owned()),
+            ("id", "00".repeat(32)),
+            ("sig", "00".repeat(64)),
+            ("pubkey", "00".repeat(32)),
+        ] {
+            let mut changed: serde_json::Value = serde_json::from_str(&json).unwrap();
+            changed[field] = value.into();
+            assert!(
+                !verify_public_nostr_event_json(&changed.to_string()),
+                "changed {field}"
+            );
+        }
 
         assert!(!verify_public_nostr_event_json("not json"));
         assert!(!verify_public_nostr_event_json("{}"));

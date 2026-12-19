@@ -12,15 +12,12 @@ pub(crate) fn canonical_media_type_v1(value: &str) -> Result<String, AppError> {
         .unwrap_or_default()
         .trim_matches(|c: char| c.is_ascii_whitespace())
         .to_ascii_lowercase();
-    if media_type.is_empty() || !media_type.contains('/') {
+    if !media_type.contains('/') {
         return Err(AppError::InvalidEncryptedMedia(
             "media type must be a MIME type".into(),
         ));
     }
-    Ok(match media_type.as_str() {
-        "image/jpg" => "image/jpeg".to_owned(),
-        other => other.to_owned(),
-    })
+    Ok(normalize_jpeg(media_type))
 }
 
 pub(crate) fn canonical_media_type_v2(value: &str) -> Result<String, AppError> {
@@ -46,31 +43,19 @@ pub(crate) fn canonical_media_type_v2(value: &str) -> Result<String, AppError> {
             "media type is not a canonicalizable MIME type".into(),
         ));
     }
-    Ok(match media_type.as_str() {
-        "image/jpg" => "image/jpeg".to_owned(),
-        other => other.to_owned(),
-    })
+    Ok(normalize_jpeg(media_type))
+}
+
+fn normalize_jpeg(media_type: String) -> String {
+    if media_type == "image/jpg" {
+        "image/jpeg".to_owned()
+    } else {
+        media_type
+    }
 }
 
 fn is_http_token_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric()
-        || matches!(
-            byte,
-            b'!' | b'#'
-                | b'$'
-                | b'%'
-                | b'&'
-                | b'\''
-                | b'*'
-                | b'+'
-                | b'-'
-                | b'.'
-                | b'^'
-                | b'_'
-                | b'`'
-                | b'|'
-                | b'~'
-        )
+    byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
 }
 
 pub(crate) fn validate_sha256_hex(value: &str, label: &str) -> Result<(), AppError> {
@@ -157,33 +142,31 @@ pub(crate) fn derive_media_file_key(
         AppError::InvalidEncryptedMedia("invalid encrypted-media component secret".into())
     })?;
     let mut key = [0_u8; 32];
-    hkdf.expand(
-        &media_key_info(version, file_hash, media_type, file_name),
+    hkdf.expand_multi_info(
+        &media_context(version, file_hash, media_type, file_name, b"\0key"),
         &mut key,
     )
     .map_err(|_| AppError::InvalidEncryptedMedia("media key derivation failed".into()))?;
     Ok(key)
 }
 
-fn media_key_info(
+fn media_context<'a>(
     version: EncryptedMediaVersion,
-    file_hash: &[u8; 32],
-    media_type: &str,
-    file_name: &str,
-) -> Vec<u8> {
-    let version = version.as_str();
-    let mut info =
-        Vec::with_capacity(version.len() + 1 + 32 + 1 + media_type.len() + 1 + file_name.len() + 4);
-    info.extend_from_slice(version.as_bytes());
-    info.push(0);
-    info.extend_from_slice(file_hash);
-    info.push(0);
-    info.extend_from_slice(media_type.as_bytes());
-    info.push(0);
-    info.extend_from_slice(file_name.as_bytes());
-    info.push(0);
-    info.extend_from_slice(b"key");
-    info
+    file_hash: &'a [u8; 32],
+    media_type: &'a str,
+    file_name: &'a str,
+    suffix: &'a [u8],
+) -> [&'a [u8]; 8] {
+    [
+        version.as_str().as_bytes(),
+        b"\0",
+        file_hash,
+        b"\0",
+        media_type.as_bytes(),
+        b"\0",
+        file_name.as_bytes(),
+        suffix,
+    ]
 }
 
 pub(crate) fn media_aad(
@@ -192,15 +175,5 @@ pub(crate) fn media_aad(
     media_type: &str,
     file_name: &str,
 ) -> Vec<u8> {
-    let version = version.as_str();
-    let mut aad =
-        Vec::with_capacity(version.len() + 1 + 32 + 1 + media_type.len() + 1 + file_name.len());
-    aad.extend_from_slice(version.as_bytes());
-    aad.push(0);
-    aad.extend_from_slice(file_hash);
-    aad.push(0);
-    aad.extend_from_slice(media_type.as_bytes());
-    aad.push(0);
-    aad.extend_from_slice(file_name.as_bytes());
-    aad
+    media_context(version, file_hash, media_type, file_name, b"").concat()
 }

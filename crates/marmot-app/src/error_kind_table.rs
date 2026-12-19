@@ -56,6 +56,34 @@ const SIGNER_REJECTED: HostAnswers = HostAnswers {
     read_marker_code: "read_marker_failed:external_signer_rejected",
 };
 
+fn storage_answers(
+    status: &'static str,
+    sync_class: SyncErrorClass,
+    privacy_kind: &'static str,
+) -> HostAnswers {
+    HostAnswers {
+        marmotkit: status,
+        c_status: status,
+        cli_code: "engine_error",
+        sync_class,
+        privacy_kind,
+        wipe_reason: "local storage error",
+        read_marker_code: "read_marker_failed:storage",
+    }
+}
+
+fn session_answers(privacy_kind: &'static str, sync_class: SyncErrorClass) -> HostAnswers {
+    HostAnswers {
+        marmotkit: "Runtime",
+        c_status: "Runtime",
+        cli_code: "engine_error",
+        sync_class,
+        privacy_kind,
+        wipe_reason: "session error",
+        read_marker_code: "read_marker_failed:session",
+    }
+}
+
 /// A storage failure kind: its name, how to build one, and its answers.
 type StorageKind = (&'static str, fn() -> StorageError, HostAnswers);
 
@@ -66,67 +94,35 @@ pub fn lower_stack_rows() -> Vec<ErrorKindRow> {
         (
             "busy",
             || StorageError::Busy("database is locked".into()),
-            HostAnswers {
-                marmotkit: "StorageBusy",
-                c_status: "StorageBusy",
-                cli_code: "engine_error",
-                sync_class: SyncErrorClass::StorageBusy,
-                privacy_kind: "storage_busy",
-                wipe_reason: "local storage error",
-                read_marker_code: "read_marker_failed:storage",
-            },
+            storage_answers("StorageBusy", SyncErrorClass::StorageBusy, "storage_busy"),
         ),
         (
             "closed",
             || StorageError::Closed("closed for suspension".into()),
-            HostAnswers {
-                marmotkit: "StorageClosed",
-                c_status: "StorageClosed",
-                cli_code: "engine_error",
-                sync_class: SyncErrorClass::Storage,
-                privacy_kind: "storage_closed",
-                wipe_reason: "local storage error",
-                read_marker_code: "read_marker_failed:storage",
-            },
+            storage_answers("StorageClosed", SyncErrorClass::Storage, "storage_closed"),
         ),
         (
             "full",
             || StorageError::Capacity("disk full".into()),
-            HostAnswers {
-                marmotkit: "StorageFull",
-                c_status: "StorageFull",
-                cli_code: "engine_error",
-                sync_class: SyncErrorClass::StorageCapacity,
-                privacy_kind: "storage_capacity",
-                wipe_reason: "local storage error",
-                read_marker_code: "read_marker_failed:storage",
-            },
+            storage_answers(
+                "StorageFull",
+                SyncErrorClass::StorageCapacity,
+                "storage_capacity",
+            ),
         ),
         (
             "corruption",
             || StorageError::Corruption("malformed page".into()),
-            HostAnswers {
-                marmotkit: "Runtime",
-                c_status: "Runtime",
-                cli_code: "engine_error",
-                sync_class: SyncErrorClass::StorageCorruption,
-                privacy_kind: "storage_corruption",
-                wipe_reason: "local storage error",
-                read_marker_code: "read_marker_failed:storage",
-            },
+            storage_answers(
+                "Runtime",
+                SyncErrorClass::StorageCorruption,
+                "storage_corruption",
+            ),
         ),
         (
             "other",
             || StorageError::Backend("io failure".into()),
-            HostAnswers {
-                marmotkit: "Runtime",
-                c_status: "Runtime",
-                cli_code: "engine_error",
-                sync_class: SyncErrorClass::Storage,
-                privacy_kind: "storage_backend",
-                wipe_reason: "local storage error",
-                read_marker_code: "read_marker_failed:storage",
-            },
+            storage_answers("Runtime", SyncErrorClass::Storage, "storage_backend"),
         ),
     ];
     for (kind, storage, expected) in storage_kinds {
@@ -168,30 +164,14 @@ pub fn lower_stack_rows() -> Vec<ErrorKindRow> {
         &mut rows,
         "invalid welcome",
         || EngineError::InvalidWelcome,
-        HostAnswers {
-            marmotkit: "Runtime",
-            c_status: "Runtime",
-            cli_code: "engine_error",
-            sync_class: SyncErrorClass::Protocol,
-            privacy_kind: "invalid_welcome",
-            wipe_reason: "session error",
-            read_marker_code: "read_marker_failed:session",
-        },
+        session_answers("invalid_welcome", SyncErrorClass::Protocol),
     );
 
     push_engine_wrappings(
         &mut rows,
         "serialization failure",
         || EngineError::Serialize("encoding failed".into()),
-        HostAnswers {
-            marmotkit: "Runtime",
-            c_status: "Runtime",
-            cli_code: "engine_error",
-            sync_class: SyncErrorClass::Protocol,
-            privacy_kind: "serialize",
-            wipe_reason: "session error",
-            read_marker_code: "read_marker_failed:session",
-        },
+        session_answers("serialize", SyncErrorClass::Protocol),
     );
     rows.push(row(
         "invalid device roster edit".into(),
@@ -251,29 +231,13 @@ pub fn lower_stack_rows() -> Vec<ErrorKindRow> {
                 "signing failed: request account identity does not match local Nostr key".into(),
             )
         },
-        HostAnswers {
-            marmotkit: "Runtime",
-            c_status: "Runtime",
-            cli_code: "engine_error",
-            sync_class: SyncErrorClass::Protocol,
-            privacy_kind: "invalid_account_identity_proof",
-            wipe_reason: "session error",
-            read_marker_code: "read_marker_failed:session",
-        },
+        session_answers("invalid_account_identity_proof", SyncErrorClass::Protocol),
     );
     push_engine_wrappings(
         &mut rows,
         "identity failure at session open",
         || EngineError::Other("signing failed: signer unavailable".into()),
-        HostAnswers {
-            marmotkit: "Runtime",
-            c_status: "Runtime",
-            cli_code: "engine_error",
-            sync_class: SyncErrorClass::Unknown,
-            privacy_kind: "other",
-            wipe_reason: "session error",
-            read_marker_code: "read_marker_failed:session",
-        },
+        session_answers("other", SyncErrorClass::Unknown),
     );
     let size_refusal = || {
         let mut failure = cgka_traits::TransportPublishFailure::with_endpoint_failures(

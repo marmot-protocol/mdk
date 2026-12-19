@@ -225,11 +225,7 @@ pub(super) fn restore_data(
         version: record.permission_version,
         grants: record.permissions,
     });
-    if data
-        .approved
-        .as_ref()
-        .is_some_and(Nip46Permissions::is_current)
-    {
+    if data.require_approval().is_ok() {
         data.status.state = Nip46State::Unavailable;
         data.status.last_error = None;
     }
@@ -238,15 +234,8 @@ pub(super) fn restore_data(
 pub(super) fn uri(data: &Data, relays: &[RelayUrl]) -> Result<String> {
     let keys = data.keys.as_ref().ok_or(Nip46Error::LoggedOut)?;
     let client = data.client_pairing && data.remote.is_none();
-    if client
-        && !data
-            .approved
-            .as_ref()
-            .is_some_and(Nip46Permissions::is_current)
-    {
-        return Err(Nip46Error::PermissionApprovalRequired);
-    }
     let key = if client {
+        data.require_approval()?;
         keys.public_key()
     } else {
         data.remote.ok_or(Nip46Error::Unavailable)?

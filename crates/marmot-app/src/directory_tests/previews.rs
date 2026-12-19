@@ -109,6 +109,33 @@ fn nevent_by(id: nostr::prelude::EventId, author: &Keys) -> String {
         .unwrap()
 }
 
+fn resolve(
+    runtime: &crate::MarmotAppRuntime,
+    reference: &str,
+) -> impl Future<Output = PublicEventPreviewRead> {
+    crate::client::boxed(|| async move {
+        runtime
+            .resolve_public_event_preview("alice", reference)
+            .await
+            .unwrap()
+    })
+}
+
+fn assert_retryable(
+    runtime: &crate::MarmotAppRuntime,
+    reference: &str,
+) -> impl Future<Output = ()> {
+    crate::client::boxed(|| async move {
+        let resolved = resolve(runtime, reference).await;
+        assert_eq!(resolved.preview, PublicEventPreview::Missing);
+        assert_uncached(runtime, reference);
+    })
+}
+
+fn deletion(keys: &Keys, at: u64, event: &Event) -> Event {
+    signed(keys, 5, at, "", vec![tag(&["e", &event.id.to_hex()])])
+}
+
 /// Nothing is stored for `reference`.
 fn assert_uncached(runtime: &crate::MarmotAppRuntime, reference: &str) {
     assert_eq!(
@@ -162,33 +189,15 @@ async fn public_event_preview_cache_round_trips_across_runtime_restart() {
         .to_bech32()
         .unwrap();
     let missing_ref = "ab".repeat(32);
-    assert_eq!(
-        runtime
-            .cached_public_event_previews("alice", std::slice::from_ref(&note_ref))
-            .unwrap()[0]
-            .preview,
-        PublicEventPreview::Missing
-    );
-    let resolved = runtime
-        .resolve_public_event_preview("alice", &note_ref)
-        .await
-        .unwrap();
+    assert_uncached(&runtime, &note_ref);
+    let resolved = resolve(&runtime, &note_ref).await;
     assert_eq!(resolved.reference, note_ref);
     assert_eq!(present_json(&resolved), note);
-    let resolved = runtime
-        .resolve_public_event_preview("alice", &article_ref)
-        .await
-        .unwrap();
+    let resolved = resolve(&runtime, &article_ref).await;
     assert_eq!(present_json(&resolved), newer);
-    let resolved = runtime
-        .resolve_public_event_preview("alice", &regretted_ref)
-        .await
-        .unwrap();
+    let resolved = resolve(&runtime, &regretted_ref).await;
     assert_eq!(resolved.preview, PublicEventPreview::Deleted);
-    let resolved = runtime
-        .resolve_public_event_preview("alice", "not a reference")
-        .await
-        .unwrap();
+    let resolved = resolve(&runtime, "not a reference").await;
     assert_eq!(resolved.preview, PublicEventPreview::Unsupported);
 
     // Each account has its own cache.
@@ -250,16 +259,10 @@ async fn public_event_preview_cache_round_trips_across_runtime_restart() {
     assert_eq!(after, before);
     assert_eq!(present_json(&after[1]), newer);
     // A cached event-ID preview resolves locally without a relay.
-    let resolved = runtime
-        .resolve_public_event_preview("alice", &note_ref)
-        .await
-        .unwrap();
+    let resolved = resolve(&runtime, &note_ref).await;
     assert_eq!(present_json(&resolved), note);
     // A failed fetch is not stored as a miss, and keeps nothing.
-    let resolved = runtime
-        .resolve_public_event_preview("alice", &missing_ref)
-        .await
-        .unwrap();
+    let resolved = resolve(&runtime, &missing_ref).await;
     assert_eq!(resolved.preview, PublicEventPreview::Missing);
     runtime.shutdown_and_close().await.unwrap();
 }
@@ -301,10 +304,7 @@ async fn deletion_follow_ups_reach_the_verified_author() {
     publish(&relay, &on_relay).await;
     publish(&stale, &[&note, &article, &v2]).await;
 
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
+    let dir = alice_home();
     let app = app_with_indexers(
         dir.path(),
         vec![relay.url().await.to_string(), stale.url().await.to_string()],
@@ -323,26 +323,17 @@ async fn deletion_follow_ups_reach_the_verified_author() {
         .unwrap();
 
     for reference in [nevent(note.id), nevent(article.id)] {
-        let resolved = runtime
-            .resolve_public_event_preview("alice", &reference)
-            .await
-            .unwrap();
+        let resolved = resolve(&runtime, &reference).await;
         assert_eq!(resolved.preview, PublicEventPreview::Deleted);
     }
-    let resolved = runtime
-        .resolve_public_event_preview("alice", &naddr_ref)
-        .await
-        .unwrap();
+    let resolved = resolve(&runtime, &naddr_ref).await;
     assert_eq!(present_json(&resolved), v1);
     runtime.shutdown_and_close().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cached_reads_reject_oversized_batches() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
+    let dir = alice_home();
     let app = MarmotApp::with_relay(dir.path(), "ws://127.0.0.1:1");
     let runtime = app.runtime();
     let references = vec!["ab".repeat(32); MAX_PUBLIC_EVENT_REFERENCES + 1];
@@ -415,15 +406,7 @@ async fn hintless_references_resolve_from_discovery_indexers() {
     let by_hex = signed(&keys, 1, base + 1, "also only on the indexer", Vec::new());
     let on_operational = signed(&keys, 1, base + 2, "operational", Vec::new());
     let on_hint = signed(&keys, 1, base + 3, "hinted", Vec::new());
-    let deletes = |event: &Event| {
-        signed(
-            &keys,
-            5,
-            base + 10,
-            "",
-            vec![tag(&["e", &event.id.to_hex()])],
-        )
-    };
+    let deletes = |event: &Event| deletion(&keys, base + 10, event);
     let (late_operational, late_hint) = (deletes(&on_operational), deletes(&on_hint));
     publish(&operational, &[&on_operational]).await;
     publish(&hint, &[&on_hint]).await;
@@ -452,10 +435,7 @@ async fn hintless_references_resolve_from_discovery_indexers() {
         (by_hex.id.to_hex(), &by_hex),
         (on_operational.id.to_bech32().unwrap(), &on_operational),
     ] {
-        let resolved = runtime
-            .resolve_public_event_preview("alice", &reference)
-            .await
-            .unwrap();
+        let resolved = resolve(&runtime, &reference).await;
         assert_eq!(&present_json(&resolved), expected, "{reference}");
     }
     // Decision 3A (mdk#4225): sender-supplied relay hints are dropped from
@@ -465,10 +445,7 @@ async fn hintless_references_resolve_from_discovery_indexers() {
         .relays([hint.url().await])
         .to_bech32()
         .unwrap();
-    let hinted = runtime
-        .resolve_public_event_preview("alice", &hinted_ref)
-        .await
-        .unwrap();
+    let hinted = resolve(&runtime, &hinted_ref).await;
     assert_eq!(hinted.preview, PublicEventPreview::Missing);
     runtime.shutdown_and_close().await.unwrap();
 }
@@ -531,15 +508,6 @@ async fn authors_route_lookups_to_their_write_relays() {
         .unwrap();
     let runtime = app.runtime();
 
-    let resolve = |reference: String| {
-        let runtime = runtime.clone();
-        async move {
-            runtime
-                .resolve_public_event_preview("alice", &reference)
-                .await
-                .unwrap()
-        }
-    };
     // mdk#4225 (Decision 3A): automatic event-preview refreshes never dial
     // author-advertised NIP-65 write relays (whether from indexers or local
     // cache), so events hosted only on external author relays stay Missing.
@@ -550,17 +518,13 @@ async fn authors_route_lookups_to_their_write_relays() {
         nevent_by(borrowed.id, &forger),
     ] {
         assert_eq!(
-            resolve(reference).await.preview,
+            resolve(&runtime, &reference).await.preview,
             PublicEventPreview::Missing
         );
     }
     let absent = signed(&author, 1, base + 4, "never published", Vec::new());
     let reference = nevent_by(absent.id, &forger);
-    assert_eq!(
-        resolve(reference.clone()).await.preview,
-        PublicEventPreview::Missing
-    );
-    assert_uncached(&runtime, &reference);
+    assert_retryable(&runtime, &reference).await;
     runtime.shutdown_and_close().await.unwrap();
 }
 
@@ -589,12 +553,7 @@ async fn uncached_author_relay_lists_come_only_from_indexers() {
     );
     let runtime = app.runtime();
     let reference = nevent_by(note.id, &author);
-    let resolved = runtime
-        .resolve_public_event_preview("alice", &reference)
-        .await
-        .unwrap();
-    assert_eq!(resolved.preview, PublicEventPreview::Missing);
-    assert_uncached(&runtime, &reference);
+    assert_retryable(&runtime, &reference).await;
     runtime.shutdown_and_close().await.unwrap();
 }
 
@@ -630,12 +589,7 @@ async fn unfinished_supplementary_reads_leave_references_retryable() {
     );
     let runtime = app.runtime();
     let reference = on_indexer.id.to_hex();
-    let resolved = runtime
-        .resolve_public_event_preview("alice", &reference)
-        .await
-        .unwrap();
-    assert_eq!(resolved.preview, PublicEventPreview::Missing);
-    assert_uncached(&runtime, &reference);
+    assert_retryable(&runtime, &reference).await;
     runtime.shutdown_and_close().await.unwrap();
 
     // One indexer unreachable: the relay list read is partial, so the write
@@ -647,18 +601,10 @@ async fn unfinished_supplementary_reads_leave_references_retryable() {
         vec![unreachable, url(&indexer).await],
     );
     let runtime = app.runtime();
-    let resolved = runtime
-        .resolve_public_event_preview("alice", &nevent_by(on_indexer.id, &author))
-        .await
-        .unwrap();
+    let resolved = resolve(&runtime, &nevent_by(on_indexer.id, &author)).await;
     assert_eq!(present_json(&resolved), on_indexer);
     let reference = nevent_by(on_author_relay.id, &author);
-    let resolved = runtime
-        .resolve_public_event_preview("alice", &reference)
-        .await
-        .unwrap();
-    assert_eq!(resolved.preview, PublicEventPreview::Missing);
-    assert_uncached(&runtime, &reference);
+    assert_retryable(&runtime, &reference).await;
     let recorded = app
         .directory()
         .directory_entry_for_test(&author.public_key().to_hex())
@@ -680,15 +626,7 @@ async fn deletions_count_across_every_queried_relay() {
     let indexer_b = MockRelay::run().await.unwrap();
     let author = Keys::generate();
     let base = Timestamp::now().as_secs() - 1_000;
-    let deletes = |event: &Event| {
-        signed(
-            &author,
-            5,
-            base + 10,
-            "",
-            vec![tag(&["e", &event.id.to_hex()])],
-        )
-    };
+    let deletes = |event: &Event| deletion(&author, base + 10, event);
     let deleted_on_operational = signed(&author, 1, base, "one", Vec::new());
     let deleted_on_indexer = signed(&author, 1, base + 1, "two", Vec::new());
     publish(&operational, &[&deletes(&deleted_on_operational)]).await;
@@ -706,10 +644,7 @@ async fn deletions_count_across_every_queried_relay() {
         deleted_on_operational.id.to_hex(),
         nevent_by(deleted_on_indexer.id, &author),
     ] {
-        let resolved = runtime
-            .resolve_public_event_preview("alice", &reference)
-            .await
-            .unwrap();
+        let resolved = resolve(&runtime, &reference).await;
         assert_eq!(resolved.preview, PublicEventPreview::Deleted, "{reference}");
     }
     runtime.shutdown_and_close().await.unwrap();
@@ -810,17 +745,11 @@ fn supplementary_relays_put_indexers_first_within_the_cap() {
     // Relays are compared by identity, not spelling, before either cap: other
     // spellings of indexers or queried relays never take an author slot, so
     // the real write relay after them is still asked.
+    let mut duplicates = indexers.to_vec();
+    duplicates.extend(["wss://INDEX1.example:443/", "wss://relay.example/"]);
     assert_eq!(
         plan(
-            &[
-                "wss://index1.example",
-                "wss://index2.example",
-                "wss://index3.example",
-                "wss://index4.example",
-                "wss://index5.example",
-                "wss://INDEX1.example:443/",
-                "wss://relay.example/",
-            ],
+            &duplicates,
             &[
                 "wss://index1.example/",
                 "wss://Index2.Example",
@@ -829,14 +758,7 @@ fn supplementary_relays_put_indexers_first_within_the_cap() {
                 "wss://write1.example",
             ],
         ),
-        canonical(&[
-            "wss://index1.example",
-            "wss://index2.example",
-            "wss://index3.example",
-            "wss://index4.example",
-            "wss://index5.example",
-            "wss://write1.example",
-        ])
+        canonical(&expected[..indexers.len() + 1])
     );
 }
 
@@ -876,10 +798,7 @@ async fn relay_list_reads_hold_one_version_from_every_indexer() {
     }
     let app = app_with_indexers(dir.path(), vec![url(&operational).await], indexer_urls);
     let runtime = app.runtime();
-    let resolved = runtime
-        .resolve_public_event_preview("alice", &nevent_by(note.id, &author))
-        .await
-        .unwrap();
+    let resolved = resolve(&runtime, &nevent_by(note.id, &author)).await;
     assert_eq!(
         resolved.preview,
         PublicEventPreview::Missing,
@@ -912,12 +831,7 @@ async fn neutral_deployments_never_dial_indexers() {
     );
     let runtime = app.runtime();
     let reference = "ab".repeat(32);
-    let resolved = runtime
-        .resolve_public_event_preview("alice", &reference)
-        .await
-        .unwrap();
-    assert_eq!(resolved.preview, PublicEventPreview::Missing);
-    assert_uncached(&runtime, &reference);
+    assert_retryable(&runtime, &reference).await;
     runtime.shutdown_and_close().await.unwrap();
 }
 
@@ -961,10 +875,7 @@ async fn future_dated_relay_lists_never_pick_the_write_relays() {
         vec![url(&current).await, url(&future).await],
     );
     let runtime = app.runtime();
-    let resolved = runtime
-        .resolve_public_event_preview("alice", &nevent_by(note.id, &author))
-        .await
-        .unwrap();
+    let resolved = resolve(&runtime, &nevent_by(note.id, &author)).await;
     assert_eq!(
         resolved.preview,
         PublicEventPreview::Missing,

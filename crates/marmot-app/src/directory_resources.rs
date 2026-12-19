@@ -78,16 +78,10 @@ impl MarmotApp {
     /// lookups off the public indexers, as onboarding does.
     fn member_discovery_indexers(&self) -> Vec<TransportEndpoint> {
         let loopback = self
-            .relay_endpoints()
+            .inner
+            .relay_urls
             .iter()
-            .map(|endpoint| endpoint.0.as_str())
-            .chain(
-                self.inner
-                    .config
-                    .directory_relay_urls
-                    .iter()
-                    .map(String::as_str),
-            )
+            .chain(&self.inner.config.directory_relay_urls)
             .any(|endpoint| {
                 url::Url::parse(endpoint).is_ok_and(|url| {
                     url.host()
@@ -333,14 +327,15 @@ impl MarmotApp {
         local_signing: bool,
     ) -> Result<DirectoryCache, AppError> {
         self.ensure_storage_open("directory cache")?;
-        if let Some(cache) = self
-            .inner
-            .directory_caches
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(label)
-            .cloned()
-        {
+        let cached = || {
+            self.inner
+                .directory_caches
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(label)
+                .cloned()
+        };
+        if let Some(cache) = cached() {
             return Ok(cache);
         }
         let lifecycle = self.begin_storage_open("directory cache")?;
@@ -353,14 +348,7 @@ impl MarmotApp {
         let path = self.directory_cache_path(label);
         let lock = crate::sqlcipher::database_open_lock(&path);
         let database = lock.lock();
-        if let Some(cache) = self
-            .inner
-            .directory_caches
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(label)
-            .cloned()
-        {
+        if let Some(cache) = cached() {
             return Ok(cache);
         }
         let key = if local_signing {
@@ -392,10 +380,13 @@ impl MarmotApp {
             .directory_caches
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Ok(caches
-            .entry(label.to_owned())
-            .or_insert_with(|| cache.clone())
-            .clone())
+        Ok(caches.entry(label.to_owned()).or_insert(cache).clone())
+    }
+
+    fn active_directory_accounts(&self) -> Result<Vec<AccountSummary>, AppError> {
+        let mut accounts = self.account_home().accounts()?;
+        accounts.retain(|account| account.is_active_signing());
+        Ok(accounts)
     }
 
     pub(crate) fn directory_caches(&self) -> Result<Vec<DirectoryCache>, AppError> {
@@ -403,12 +394,7 @@ impl MarmotApp {
         self.inner
             .directory_handle_acquire_count
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let accounts = self
-            .account_home()
-            .accounts()?
-            .into_iter()
-            .filter(|account| account.is_active_signing())
-            .collect::<Vec<_>>();
+        let accounts = self.active_directory_accounts()?;
         self.clean_future_dated_directory_caches_once(&accounts)?;
 
         let mut caches = Vec::with_capacity(accounts.len());
@@ -428,11 +414,8 @@ impl MarmotApp {
         &self,
         caches: &[DirectoryCache],
     ) -> Result<(), AppError> {
-        if self
-            .inner
-            .legacy_directory_cache_checked
-            .load(Ordering::Acquire)
-        {
+        let checked = &self.inner.legacy_directory_cache_checked;
+        if checked.load(Ordering::Acquire) {
             return Ok(());
         }
         let _guard = self
@@ -440,11 +423,7 @@ impl MarmotApp {
             .legacy_directory_cache_migration_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if self
-            .inner
-            .legacy_directory_cache_checked
-            .load(Ordering::Acquire)
-        {
+        if checked.load(Ordering::Acquire) {
             return Ok(());
         }
         let legacy_path = self.legacy_directory_cache_path();
@@ -453,9 +432,7 @@ impl MarmotApp {
             .transpose()?;
 
         let Some(entries) = legacy_entries else {
-            self.inner
-                .legacy_directory_cache_checked
-                .store(true, Ordering::Release);
+            checked.store(true, Ordering::Release);
             return Ok(());
         };
 
@@ -481,26 +458,18 @@ impl MarmotApp {
             }
         }
         for entry in &entries {
-            if shared_storage
-                .public_directory_user(&entry.account_id_hex)?
-                .is_none()
-            {
-                return Err(AppError::MissingDirectoryEntry(
-                    entry.account_id_hex.clone(),
-                ));
+            let id = &entry.account_id_hex;
+            if shared_storage.public_directory_user(id)?.is_none() {
+                return Err(AppError::MissingDirectoryEntry(id.clone()));
             }
             for cache in caches {
-                if cache.entry(&entry.account_id_hex)?.is_none() {
-                    return Err(AppError::MissingDirectoryEntry(
-                        entry.account_id_hex.clone(),
-                    ));
+                if cache.entry(id)?.is_none() {
+                    return Err(AppError::MissingDirectoryEntry(id.clone()));
                 }
             }
         }
         remove_sqlite_file_set(&legacy_path)?;
-        self.inner
-            .legacy_directory_cache_checked
-            .store(true, Ordering::Release);
+        checked.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -508,11 +477,8 @@ impl MarmotApp {
         &self,
         accounts: &[AccountSummary],
     ) -> Result<(), AppError> {
-        if self
-            .inner
-            .future_dated_directory_cache_cleaned
-            .load(Ordering::Acquire)
-        {
+        let cleaned = &self.inner.future_dated_directory_cache_cleaned;
+        if cleaned.load(Ordering::Acquire) {
             return Ok(());
         }
         // Every cache open runs this first, so holding one lock from the
@@ -525,32 +491,22 @@ impl MarmotApp {
         let _cleanup = CLEANUP
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if self
-            .inner
-            .future_dated_directory_cache_cleaned
-            .load(Ordering::Acquire)
-        {
+        if cleaned.load(Ordering::Acquire) {
             return Ok(());
         }
         let marker_path = self
             .inner
             .root
             .join(DIRECTORY_FUTURE_CREATED_AT_CLEANUP_MARKER);
-        if marker_path.exists() {
-            self.inner
-                .future_dated_directory_cache_cleaned
-                .store(true, Ordering::Release);
-            return Ok(());
+        if !marker_path.exists() {
+            fs_private::create_missing_dirs_private(&self.inner.root)?;
+            remove_sqlite_file_set(&self.legacy_directory_cache_path())?;
+            for account in accounts {
+                remove_sqlite_file_set(&self.directory_cache_path(&account.label))?;
+            }
+            fs_private::write_private(&marker_path, b"done\n")?;
         }
-        fs_private::create_missing_dirs_private(&self.inner.root)?;
-        remove_sqlite_file_set(&self.legacy_directory_cache_path())?;
-        for account in accounts {
-            remove_sqlite_file_set(&self.directory_cache_path(&account.label))?;
-        }
-        fs_private::write_private(&marker_path, b"done\n")?;
-        self.inner
-            .future_dated_directory_cache_cleaned
-            .store(true, Ordering::Release);
+        cleaned.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -562,13 +518,7 @@ impl MarmotApp {
         {
             return Ok(());
         }
-        let accounts = self
-            .account_home()
-            .accounts()?
-            .into_iter()
-            .filter(|account| account.is_active_signing())
-            .collect::<Vec<_>>();
-        self.clean_future_dated_directory_caches_once(&accounts)
+        self.clean_future_dated_directory_caches_once(&self.active_directory_accounts()?)
     }
 }
 
@@ -599,45 +549,31 @@ mod observer_tests {
         app.inner_mut().product_analytics = marmot_observability::test_product_collector();
         app.set_usage_diagnostics_consent(true).unwrap();
 
-        let counts = DirectoryObserver::begin(
-            &app,
+        let begin = |family, operation, unit| {
+            DirectoryObserver::begin(&app, family, operation, unit).unwrap()
+        };
+        let counts = DirectoryObservation::counts_only(begin(
             ObservedFamily::Directory,
             "key_package",
             ObservedUnit::Attempt,
-        )
-        .map(DirectoryObservation::counts_only)
-        .unwrap();
+        ));
         DirectoryObservation::count(&counts, "success", ObservedUnit::Attempt, 2);
         DirectoryObservation::directory_sample(&counts, "success", "cache", 3);
         drop(counts);
         DirectoryObservation::finish(
-            DirectoryObserver::begin(
-                &app,
-                ObservedFamily::KeyPackage,
-                "lookup",
-                ObservedUnit::Action,
-            )
-            .unwrap(),
+            begin(ObservedFamily::KeyPackage, "lookup", ObservedUnit::Action),
             "usable",
         );
-        DirectoryObservation::discard(
-            DirectoryObserver::begin(
-                &app,
-                ObservedFamily::KeyPackage,
-                "lookup",
-                ObservedUnit::Attempt,
-            )
-            .unwrap(),
-        );
-        drop(
-            DirectoryObserver::begin(
-                &app,
-                ObservedFamily::Directory,
-                "relay_list",
-                ObservedUnit::Attempt,
-            )
-            .unwrap(),
-        );
+        DirectoryObservation::discard(begin(
+            ObservedFamily::KeyPackage,
+            "lookup",
+            ObservedUnit::Attempt,
+        ));
+        drop(begin(
+            ObservedFamily::Directory,
+            "relay_list",
+            ObservedUnit::Attempt,
+        ));
 
         let key_package = summaries(&app, "mdk_directory_summary", "key_package");
         assert!(

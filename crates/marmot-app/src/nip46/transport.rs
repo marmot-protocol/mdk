@@ -214,13 +214,7 @@ impl Transport {
         let (relays, client, verified, user, remote, pairing) = {
             let mut data = lock(&shared.data);
             Shared::check(&data, context.generation)?;
-            if !data
-                .approved
-                .as_ref()
-                .is_some_and(Nip46Permissions::is_current)
-            {
-                return Err(Nip46Error::PermissionApprovalRequired);
-            }
+            data.require_approval()?;
             if !data.verified {
                 data.status.state = if data.user.is_some() {
                     Nip46State::Reconnecting

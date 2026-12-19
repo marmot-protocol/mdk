@@ -27,8 +27,8 @@ use super::file_transfer::{
     MediaFileTransferControl,
 };
 use super::{
-    BlossomHttpTransport, EncryptedMediaVersion, MediaAttachmentReference, MediaLocator,
-    MediaOperationPolicy, MediaUploadAttachmentResult, MediaUploadResult,
+    BlossomHttpTransport, EncryptedMediaVersion, MediaOperationPolicy, MediaUploadAttachmentResult,
+    MediaUploadResult,
 };
 use crate::{AccountMediaStore, AppError, MarmotApp};
 
@@ -38,10 +38,7 @@ pub(crate) struct StagedSource {
     pub(crate) file: FileId,
     pub(crate) len: u64,
     pub(crate) digest: [u8; 32],
-    pub(crate) file_name: String,
-    pub(crate) media_type: String,
-    pub(crate) dim: Option<String>,
-    pub(crate) thumbhash: Option<String>,
+    descriptor: OutgoingDescriptor,
 }
 
 /// The descriptor fields of one attachment, validated and canonical.
@@ -64,7 +61,7 @@ impl OutgoingDescriptor {
             EncryptedMediaVersion::V1 => file_name.trim().to_owned(),
             EncryptedMediaVersion::V2 => file_name,
         };
-        super::validate_outbound_file_name(&file_name, version)?;
+        super::validate_file_name(&file_name, version)?;
         let media_type = match version {
             EncryptedMediaVersion::V1 => super::crypto::canonical_media_type_v1(media_type)?,
             EncryptedMediaVersion::V2 => super::crypto::canonical_media_type_v2(media_type)?,
@@ -82,10 +79,7 @@ impl OutgoingDescriptor {
             file,
             len,
             digest,
-            file_name: self.file_name,
-            media_type: self.media_type,
-            dim: self.dim,
-            thumbhash: self.thumbhash,
+            descriptor: self,
         }
     }
 }
@@ -687,15 +681,15 @@ pub(crate) async fn upload_staged<C: MediaCatalog + 'static>(
                 media_secret,
                 policy.version,
                 &source.digest,
-                &source.media_type,
-                &source.file_name,
+                &source.descriptor.media_type,
+                &source.descriptor.file_name,
             )?),
             nonce,
             aad: super::crypto::media_aad(
                 policy.version,
                 &source.digest,
-                &source.media_type,
-                &source.file_name,
+                &source.descriptor.media_type,
+                &source.descriptor.file_name,
             ),
         };
         let (pass_media, pass_wire, pass_control) = (media.clone(), wire.clone(), control.clone());
@@ -767,26 +761,13 @@ pub(crate) async fn upload_staged<C: MediaCatalog + 'static>(
                 )));
             }
         };
-        let reference = MediaAttachmentReference {
-            locators: vec![MediaLocator {
-                kind: "blossom-v1".into(),
-                value: url,
-            }],
-            ciphertext_sha256: hex::encode(digest),
-            plaintext_sha256: hex::encode(source.digest),
-            nonce_hex: hex::encode(nonce),
-            file_name: source.file_name,
-            media_type: source.media_type,
-            version: policy.version.as_str().to_owned(),
+        let reference = source.descriptor.into_reference(
+            policy,
             source_epoch,
-            source_epoch_identity: None,
-            dim: source.dim,
-            thumbhash: source.thumbhash,
-        };
-        reference.validate_outbound(
-            policy.version,
-            policy.allowed_locator_kinds,
-            policy.allow_loopback_http,
+            nonce,
+            source.digest,
+            hex::encode(digest),
+            url,
         )?;
         attachments.push(MediaUploadAttachmentResult {
             reference,
@@ -1198,6 +1179,17 @@ pub(crate) fn stage_draft_sources(
         .map_err(|error| crate::drafts::revision_error(error, request.revision.group_id_hex()))?;
     let cancelled = || control.is_cancelled();
     let mut total = 0u64;
+    let mut account_for_attachment = |len: u64| -> Result<(), AppError> {
+        total = total
+            .checked_add(len.saturating_add(MEDIA_AEAD_TAG_BYTES))
+            .filter(|total| *total <= MAX_FILE_MEDIA_CIPHERTEXT_BYTES)
+            .ok_or_else(|| {
+                AppError::InvalidEncryptedMedia("file attachments exceed transfer bound".into())
+            })?;
+        Ok(())
+    };
+    let digest_mismatch =
+        || AppError::InvalidMessageDraft("draft attachment no longer matches its digest".into());
     let mut staged = Vec::with_capacity(sources.len());
     for source in sources {
         control.check()?;
@@ -1214,14 +1206,7 @@ pub(crate) fn stage_draft_sources(
             storage_sqlite::MessageDraftUploadBody::Inline(mut bytes) => {
                 super::sanitize_attachment_plaintext_in_place(&mut bytes)?;
                 let sanitized_len = bytes.len() as u64;
-                total = total
-                    .checked_add(sanitized_len.saturating_add(MEDIA_AEAD_TAG_BYTES))
-                    .filter(|total| *total <= MAX_FILE_MEDIA_CIPHERTEXT_BYTES)
-                    .ok_or_else(|| {
-                        AppError::InvalidEncryptedMedia(
-                            "file attachments exceed transfer bound".into(),
-                        )
-                    })?;
+                account_for_attachment(sanitized_len)?;
                 let (file, digest) = staging.stage(tokens, sanitized_len, |media, target| {
                     stage_body(
                         media,
@@ -1244,9 +1229,7 @@ pub(crate) fn stage_draft_sources(
                         )
                     })?;
                 if reader.plaintext_bytes() != len {
-                    return Err(AppError::InvalidMessageDraft(
-                        "draft attachment no longer matches its digest".into(),
-                    ));
+                    return Err(digest_mismatch());
                 }
                 let plan = {
                     let mut src = super::image_sanitize::MediaReaderSource::new(&mut reader);
@@ -1254,14 +1237,7 @@ pub(crate) fn stage_draft_sources(
                         .map_err(|err| AppError::InvalidEncryptedMedia(err.message().into()))?
                 };
                 let sanitized_len = plan.output_len(len);
-                total = total
-                    .checked_add(sanitized_len.saturating_add(MEDIA_AEAD_TAG_BYTES))
-                    .filter(|total| *total <= MAX_FILE_MEDIA_CIPHERTEXT_BYTES)
-                    .ok_or_else(|| {
-                        AppError::InvalidEncryptedMedia(
-                            "file attachments exceed transfer bound".into(),
-                        )
-                    })?;
+                account_for_attachment(sanitized_len)?;
                 match plan {
                     super::image_sanitize::SanitizePlan::NotImage
                     | super::image_sanitize::SanitizePlan::Unchanged { .. } => {
@@ -1277,9 +1253,7 @@ pub(crate) fn stage_draft_sources(
                             // digest means the draft's file is not what was staged.
                             if staged != digest {
                                 let _ = media.release_staged(target, file);
-                                return Err(AppError::InvalidMessageDraft(
-                                    "draft attachment no longer matches its digest".into(),
-                                ));
+                                return Err(digest_mismatch());
                             }
                             Ok((file, staged))
                         })?;
@@ -1291,9 +1265,7 @@ pub(crate) fn stage_draft_sources(
                         if media_reader_raw_sha256(&mut reader, len, || control.check())?
                             != Some(digest)
                         {
-                            return Err(AppError::InvalidMessageDraft(
-                                "draft attachment no longer matches its digest".into(),
-                            ));
+                            return Err(digest_mismatch());
                         }
                         let (file, staged) =
                             staging.stage(tokens, sanitized_len, |media, target| {
