@@ -458,6 +458,23 @@ fn uncover_on_route_tx(
     }
 }
 
+fn coverage_goal_tx(
+    conn: &Connection,
+    route: &TransportReconciliationRoute,
+) -> StorageResult<Option<u64>> {
+    let (kind, id) = route.storage_key();
+    conn.query_row_cached(
+        "SELECT since_seconds FROM account_recovery_coverage_goals
+             WHERE route_kind = ?1 AND route_id = ?2",
+        params![kind, id],
+        |row| row.get::<_, i64>(0),
+    )
+    .optional()
+    .storage()?
+    .map(i64_to_u64)
+    .transpose()
+}
+
 /// The seconds an evidence un-cover of `second` opens below `route`'s
 /// rejoined copy's floor: those after it and below both the floor and the
 /// route's goal (the floor alone when it has none). `None` on a route no
@@ -468,18 +485,7 @@ fn evidence_opens_tx(
     second: u64,
 ) -> StorageResult<Option<RecoveryCoverageRange>> {
     let floor = copy_floor_tx(conn, route, CopyFloorReason::Clamp)?;
-    let (kind, id) = route.storage_key();
-    let goal = conn
-        .query_row_cached(
-            "SELECT since_seconds FROM account_recovery_coverage_goals
-             WHERE route_kind = ?1 AND route_id = ?2",
-            params![kind, id],
-            |row| row.get::<_, i64>(0),
-        )
-        .optional()
-        .storage()?
-        .map(i64_to_u64)
-        .transpose()?;
+    let goal = coverage_goal_tx(conn, route)?;
     let below = goal.map_or(floor, |goal| goal.min(floor));
     Ok(match (second.checked_add(1), below.checked_sub(1)) {
         (Some(since), Some(until)) if since <= until => Some(RecoveryCoverageRange {
@@ -719,16 +725,7 @@ pub(crate) fn uncover_route_tx(
     reason: CopyFloorReason,
     now_seconds: u64,
 ) -> StorageResult<()> {
-    uncover_on_route_tx(
-        conn,
-        route,
-        None,
-        floor_seconds,
-        None,
-        Reach::Reason(reason),
-        true,
-        now_seconds,
-    )
+    uncover_route_relays_tx(conn, route, &[], floor_seconds, reason, now_seconds)
 }
 
 /// Like [`uncover_route_tx`], but removes stored coverage only for `relays`
@@ -823,6 +820,16 @@ pub(crate) fn uncover_second_tx(
     )
 }
 
+fn pruned_through_tx(conn: &Connection) -> StorageResult<i64> {
+    conn.query_row_cached(
+        "SELECT pruned_through FROM account_recovery_coverage_uncover_state
+                 WHERE singleton = 1",
+        [],
+        |row| row.get(0),
+    )
+    .storage()
+}
+
 /// [`SqliteAppStorage::record_recovery_coverage_since`] inside the caller's
 /// transaction.
 pub(crate) fn record_coverage_since_tx(
@@ -841,15 +848,7 @@ pub(crate) fn record_coverage_since_tx(
         return Ok(true);
     }
     let mark = integer(mark.0)?;
-    let pruned: i64 = conn
-        .query_row_cached(
-            "SELECT pruned_through FROM account_recovery_coverage_uncover_state
-                 WHERE singleton = 1",
-            [],
-            |row| row.get(0),
-        )
-        .storage()?;
-    if pruned > mark {
+    if pruned_through_tx(conn)? > mark {
         return Ok(false);
     }
     let uncovered = conn
@@ -982,15 +981,7 @@ impl SqliteAppStorage {
     ) -> StorageResult<Option<Vec<TransportReconciliationRoute>>> {
         let conn = self.lock()?;
         let mark = integer(mark.0)?;
-        let pruned: i64 = conn
-            .query_row_cached(
-                "SELECT pruned_through FROM account_recovery_coverage_uncover_state
-                 WHERE singleton = 1",
-                [],
-                |row| row.get(0),
-            )
-            .storage()?;
-        if pruned > mark {
+        if pruned_through_tx(&conn)? > mark {
             return Ok(None);
         }
         let rows = conn
@@ -1156,18 +1147,7 @@ impl SqliteAppStorage {
         &self,
         route: &TransportReconciliationRoute,
     ) -> StorageResult<Option<u64>> {
-        let (kind, id) = route.storage_key();
-        self.lock()?
-            .query_row_cached(
-                "SELECT since_seconds FROM account_recovery_coverage_goals
-                 WHERE route_kind = ?1 AND route_id = ?2",
-                params![kind, id],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()
-            .storage()?
-            .map(i64_to_u64)
-            .transpose()
+        coverage_goal_tx(&*self.lock()?, route)
     }
 
     /// Every route with a goal.
@@ -1338,6 +1318,16 @@ mod tests {
 
     const RELAY_A: &str = "wss://a.example";
     const RELAY_B: &str = "wss://b.example";
+
+    fn prune_expired_log(storage: &SqliteAccountStorage) {
+        let later = i64_to_u64(crate::base::codec::unix_now_seconds_i64()).unwrap()
+            + UNCOVER_LOG_RETENTION_SECS
+            + 1;
+        storage
+            .connection
+            .with_transaction(|| prune_uncover_log_tx(&*storage.lock()?, Some(later)))
+            .unwrap();
+    }
 
     fn range(since: u64, until: u64) -> RecoveryCoverageRange {
         RecoveryCoverageRange {
@@ -2628,13 +2618,7 @@ mod tests {
             "account-wide loss names every route"
         );
         let current = app.recovery_coverage_mark().unwrap();
-        let later = i64_to_u64(crate::base::codec::unix_now_seconds_i64()).unwrap()
-            + UNCOVER_LOG_RETENTION_SECS
-            + 1;
-        storage
-            .connection
-            .with_transaction(|| prune_uncover_log_tx(&*storage.lock()?, Some(later)))
-            .unwrap();
+        prune_expired_log(&storage);
         assert_eq!(
             app.recovery_coverage_lost_since(start).unwrap(),
             None,
@@ -2662,13 +2646,7 @@ mod tests {
         )
         .unwrap();
         let current = app.recovery_coverage_mark().unwrap();
-        let later = i64_to_u64(crate::base::codec::unix_now_seconds_i64()).unwrap()
-            + UNCOVER_LOG_RETENTION_SECS
-            + 1;
-        storage
-            .connection
-            .with_transaction(|| prune_uncover_log_tx(&*storage.lock()?, Some(later)))
-            .unwrap();
+        prune_expired_log(&storage);
         assert!(
             !app.record_recovery_coverage_since(&[slice(&route, 100, 900)], 1_000, stale)
                 .unwrap()

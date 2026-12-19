@@ -69,29 +69,43 @@ impl ScrubDeletedAppEventsResult {
 }
 
 struct ScrubTarget {
-    group_id_hex: String,
-    message_id_hex: String,
     kind: u64,
     kept_tags_json: String,
 }
 
 struct SyntheticTimelineScrubTarget {
-    group_id_hex: String,
-    message_id_hex: String,
     sender: String,
     recorded_at: i64,
     received_at: i64,
     kept_tags_json: String,
 }
 
+#[derive(Default)]
 struct ScrubPlan {
     head_hex: String,
-    targets: Vec<ScrubTarget>,
-    synthetic_timeline_targets: Vec<SyntheticTimelineScrubTarget>,
+    targets: BTreeMap<(String, String), ScrubTarget>,
+    synthetic_timeline_targets: BTreeMap<(String, String), SyntheticTimelineScrubTarget>,
     retire_epochs_by_hop: BTreeMap<String, BTreeSet<i64>>,
 }
 
 impl ScrubPlan {
+    fn for_group(tx: &Connection, group_id_hex: &str) -> StorageResult<(Vec<String>, Self)> {
+        let group_id_hex = canonical_group_id_hex(group_id_hex);
+        let chain =
+            crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(tx, group_id_hex.as_ref())?;
+        let head_hex = chain
+            .last()
+            .cloned()
+            .unwrap_or_else(|| group_id_hex.into_owned());
+        Ok((
+            chain,
+            Self {
+                head_hex,
+                ..Self::default()
+            },
+        ))
+    }
+
     fn is_empty(&self) -> bool {
         self.targets.is_empty()
             && self.synthetic_timeline_targets.is_empty()
@@ -133,6 +147,15 @@ pub(crate) fn has_control_scrub_work_tx(
     Ok(!plan.is_empty())
 }
 
+fn assert_secure_delete(tx: &Connection) {
+    debug_assert_eq!(
+        tx.query_row_cached("PRAGMA secure_delete", [], |row| row.get::<_, i64>(0))
+            .unwrap_or(0),
+        1,
+        "secure_delete must be ON before the scrub transaction is opened"
+    );
+}
+
 /// Scrub all settled deleted targets (and their dependent edits) across
 /// `group_id_hex`'s `ReInit` lineage chain. Caller must enable
 /// `PRAGMA secure_delete = ON` before opening the `IMMEDIATE` transaction.
@@ -142,12 +165,7 @@ pub(crate) fn scrub_settled_deleted_app_events_tx(
     settled_before_epoch: Option<u64>,
     retire_media_before_epoch: Option<u64>,
 ) -> StorageResult<ScrubDeletedAppEventsResult> {
-    debug_assert_eq!(
-        tx.query_row_cached("PRAGMA secure_delete", [], |row| row.get::<_, i64>(0))
-            .unwrap_or(0),
-        1,
-        "secure_delete must be ON before the scrub transaction is opened"
-    );
+    assert_secure_delete(tx);
     let plan = resolve_settled_scrub_plan_tx(
         tx,
         group_id_hex,
@@ -167,12 +185,7 @@ pub(crate) fn scrub_deleted_app_events_by_control_tx(
     control_message_id_hex: &str,
     retire_media_before_epoch: Option<u64>,
 ) -> StorageResult<ScrubDeletedAppEventsResult> {
-    debug_assert_eq!(
-        tx.query_row_cached("PRAGMA secure_delete", [], |row| row.get::<_, i64>(0))
-            .unwrap_or(0),
-        1,
-        "secure_delete must be ON before the scrub transaction is opened"
-    );
+    assert_secure_delete(tx);
     let plan = resolve_control_scrub_plan_tx(
         tx,
         group_id_hex,
@@ -287,12 +300,7 @@ fn resolve_settled_scrub_plan_tx(
     settled_before_epoch: Option<u64>,
     retire_media_before_epoch: Option<u64>,
 ) -> StorageResult<ScrubPlan> {
-    let group_id_hex = canonical_group_id_hex(group_id_hex);
-    let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(tx, group_id_hex.as_ref())?;
-    let head_hex = chain
-        .last()
-        .cloned()
-        .unwrap_or_else(|| group_id_hex.into_owned());
+    let (chain, mut plan) = ScrubPlan::for_group(tx, group_id_hex)?;
     let mut controls = Vec::new();
     let chain_t_clause = crate::app::reinit_lineage::group_in_clause("t.group_id_hex", chain.len());
     let chain_em_clause =
@@ -380,7 +388,7 @@ fn resolve_settled_scrub_plan_tx(
         // >= 0`) never satisfy `c.source_epoch < 0` while published local
         // deletes (`direction = 'sent' AND source_message_id_hex IS NOT NULL`)
         // still recover across restarts without waiting for epoch advance.
-        let cutoff_i64 = hop_cutoff_i64(hop, &head_hex, settled_before_epoch)?.unwrap_or(0);
+        let cutoff_i64 = hop_cutoff_i64(hop, &plan.head_hex, settled_before_epoch)?.unwrap_or(0);
         let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(2 + chain.len() * 4);
         values.push(rusqlite::types::Value::Text(hop.clone()));
         values.push(rusqlite::types::Value::Integer(cutoff_i64));
@@ -396,27 +404,16 @@ fn resolve_settled_scrub_plan_tx(
         controls.extend(hop_controls);
     }
 
-    let mut targets_by_key = BTreeMap::<(String, String), ScrubTarget>::new();
-    let mut synthetic_by_key = BTreeMap::<(String, String), SyntheticTimelineScrubTarget>::new();
-    let mut retire_epochs_by_hop = BTreeMap::<String, BTreeSet<i64>>::new();
     for control in &controls {
-        collect_targets_for_control_tx(
-            tx,
-            &chain,
-            &head_hex,
-            control,
-            retire_media_before_epoch,
-            &mut targets_by_key,
-            &mut synthetic_by_key,
-            &mut retire_epochs_by_hop,
-        )?;
+        collect_targets_for_control_tx(tx, &chain, control, retire_media_before_epoch, &mut plan)?;
     }
 
     // Also retire any retention-managed epoch secrets whose last reference was
     // already cleared earlier (e.g. an immediate local delete while the epoch
     // was still active) now that the epoch has passed the retirement horizon.
     for hop in &chain {
-        let Some(media_cutoff_i64) = hop_cutoff_i64(hop, &head_hex, retire_media_before_epoch)?
+        let Some(media_cutoff_i64) =
+            hop_cutoff_i64(hop, &plan.head_hex, retire_media_before_epoch)?
         else {
             continue;
         };
@@ -440,19 +437,14 @@ fn resolve_settled_scrub_plan_tx(
             .collect::<Result<Vec<_>, _>>()
             .storage()?;
         if !epochs.is_empty() {
-            retire_epochs_by_hop
+            plan.retire_epochs_by_hop
                 .entry(hop.clone())
                 .or_default()
                 .extend(epochs);
         }
     }
 
-    Ok(ScrubPlan {
-        head_hex,
-        targets: targets_by_key.into_values().collect(),
-        synthetic_timeline_targets: synthetic_by_key.into_values().collect(),
-        retire_epochs_by_hop,
-    })
+    Ok(plan)
 }
 
 fn resolve_control_scrub_plan_tx(
@@ -461,81 +453,60 @@ fn resolve_control_scrub_plan_tx(
     control_message_id_hex: &str,
     retire_media_before_epoch: Option<u64>,
 ) -> StorageResult<ScrubPlan> {
-    let group_id_hex = canonical_group_id_hex(group_id_hex);
-    let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(tx, group_id_hex.as_ref())?;
-    let head_hex = chain
-        .last()
-        .cloned()
-        .unwrap_or_else(|| group_id_hex.into_owned());
-    let mut control = None;
+    let (chain, mut plan) = ScrubPlan::for_group(tx, group_id_hex)?;
     for hop in chain.iter().rev() {
-        if let Some(event) = raw_app_event_tx(tx, hop, control_message_id_hex)? {
-            control = Some(event);
+        if let Some(control) = raw_app_event_tx(tx, hop, control_message_id_hex)? {
+            if !control.invalidated
+                && matches!(
+                    control.kind,
+                    MARMOT_APP_EVENT_KIND_DELETE | MARMOT_APP_EVENT_KIND_REMOVE
+                )
+            {
+                collect_targets_for_control_tx(
+                    tx,
+                    &chain,
+                    &control,
+                    retire_media_before_epoch,
+                    &mut plan,
+                )?;
+            }
             break;
         }
     }
-    let Some(control) = control else {
-        return Ok(ScrubPlan {
-            head_hex,
-            targets: Vec::new(),
-            synthetic_timeline_targets: Vec::new(),
-            retire_epochs_by_hop: BTreeMap::new(),
-        });
-    };
-    if control.invalidated
-        || !matches!(
-            control.kind,
-            MARMOT_APP_EVENT_KIND_DELETE | MARMOT_APP_EVENT_KIND_REMOVE
-        )
-    {
-        return Ok(ScrubPlan {
-            head_hex,
-            targets: Vec::new(),
-            synthetic_timeline_targets: Vec::new(),
-            retire_epochs_by_hop: BTreeMap::new(),
-        });
-    }
-    let mut targets_by_key = BTreeMap::<(String, String), ScrubTarget>::new();
-    let mut synthetic_by_key = BTreeMap::<(String, String), SyntheticTimelineScrubTarget>::new();
-    let mut retire_epochs_by_hop = BTreeMap::<String, BTreeSet<i64>>::new();
-    collect_targets_for_control_tx(
-        tx,
-        &chain,
-        &head_hex,
-        &control,
-        retire_media_before_epoch,
-        &mut targets_by_key,
-        &mut synthetic_by_key,
-        &mut retire_epochs_by_hop,
-    )?;
-    Ok(ScrubPlan {
-        head_hex,
-        targets: targets_by_key.into_values().collect(),
-        synthetic_timeline_targets: synthetic_by_key.into_values().collect(),
-        retire_epochs_by_hop,
-    })
+    Ok(plan)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal collector threading lineage, horizon, and target maps"
-)]
+fn collect_edits_tx(
+    tx: &Connection,
+    chain: &[String],
+    target_id: &str,
+    retire_media_before_epoch: Option<u64>,
+    plan: &mut ScrubPlan,
+    authorized: impl Fn(&RawAppEvent) -> bool,
+) -> StorageResult<()> {
+    for (hop, id) in edit_events_targeting_message_in_chain_tx(tx, chain, target_id)? {
+        if let Some((edit, false)) = raw_app_event_with_scrubbed_tx(tx, &hop, &id)?
+            && authorized(&edit)
+        {
+            insert_scrub_target(tx, &edit, "[]".to_owned(), retire_media_before_epoch, plan)?;
+        }
+    }
+    Ok(())
+}
+
 fn collect_targets_for_control_tx(
     tx: &Connection,
     chain: &[String],
-    head_hex: &str,
     control: &RawAppEvent,
     retire_media_before_epoch: Option<u64>,
-    targets_by_key: &mut BTreeMap<(String, String), ScrubTarget>,
-    synthetic_by_key: &mut BTreeMap<(String, String), SyntheticTimelineScrubTarget>,
-    retire_epochs_by_hop: &mut BTreeMap<String, BTreeSet<i64>>,
+    plan: &mut ScrubPlan,
 ) -> StorageResult<()> {
     let target_ids: BTreeSet<String> = match control.kind {
         MARMOT_APP_EVENT_KIND_REMOVE => {
             if !control.moderation_grant {
                 return Ok(());
             }
-            removal_validation::targets(tx, head_hex, Some(&control.message_id_hex))?
+            removal_validation::targets(tx, &plan.head_hex, Some(&control.message_id_hex))?
                 .remove(&control.message_id_hex)
                 .unwrap_or_default()
         }
@@ -558,32 +529,20 @@ fn collect_targets_for_control_tx(
             // edits targeting `target_id`, plus a synthetic `message_timeline`
             // row keyed by `target_id`.
             if control.kind == MARMOT_APP_EVENT_KIND_DELETE {
-                for (edit_hop, edit_id) in
-                    edit_events_targeting_message_in_chain_tx(tx, chain, target_id)?
-                {
-                    let Some((edit, scrubbed)) =
-                        raw_app_event_with_scrubbed_tx(tx, &edit_hop, &edit_id)?
-                    else {
-                        continue;
-                    };
-                    if !scrubbed && (edit.sender == control.sender || control.moderation_grant) {
-                        insert_scrub_target(
-                            tx,
-                            &edit,
-                            "[]".to_owned(),
-                            head_hex,
-                            retire_media_before_epoch,
-                            targets_by_key,
-                            retire_epochs_by_hop,
-                        )?;
-                    }
-                }
+                collect_edits_tx(
+                    tx,
+                    chain,
+                    target_id,
+                    retire_media_before_epoch,
+                    plan,
+                    |edit| edit.sender == control.sender || control.moderation_grant,
+                )?;
                 collect_synthetic_held_agent_item_timeline_targets_tx(
                     tx,
                     chain,
                     target_id,
                     control,
-                    synthetic_by_key,
+                    &mut plan.synthetic_timeline_targets,
                 )?;
             }
             continue;
@@ -593,11 +552,12 @@ fn collect_targets_for_control_tx(
             if !control_authorizes_target(control, &target) {
                 continue;
             }
+            let modifier = matches!(
+                target.kind,
+                MARMOT_APP_EVENT_KIND_EDIT | MARMOT_APP_EVENT_KIND_REACTION
+            );
             if !already_scrubbed {
-                let kept_tags = if matches!(
-                    target.kind,
-                    MARMOT_APP_EVENT_KIND_EDIT | MARMOT_APP_EVENT_KIND_REACTION
-                ) {
+                let kept_tags = if modifier {
                     Vec::new()
                 } else {
                     scrubbed_structural_tags(target.kind, &target.tags)
@@ -606,40 +566,23 @@ fn collect_targets_for_control_tx(
                     tx,
                     &target,
                     tags_json(&kept_tags)?,
-                    head_hex,
                     retire_media_before_epoch,
-                    targets_by_key,
-                    retire_epochs_by_hop,
+                    plan,
                 )?;
             }
             // Also scrub any unscrubbed `kind: 1009` edits targeting this
             // deleted message (including cross-hop ReInit edits and
             // invalidated/superseded edits, even if the target itself was
             // already scrubbed earlier).
-            if !matches!(
-                target.kind,
-                MARMOT_APP_EVENT_KIND_EDIT | MARMOT_APP_EVENT_KIND_REACTION
-            ) {
-                for (edit_hop, edit_id) in
-                    edit_events_targeting_message_in_chain_tx(tx, chain, target_id)?
-                {
-                    let Some((edit, edit_scrubbed)) =
-                        raw_app_event_with_scrubbed_tx(tx, &edit_hop, &edit_id)?
-                    else {
-                        continue;
-                    };
-                    if !edit_scrubbed {
-                        insert_scrub_target(
-                            tx,
-                            &edit,
-                            "[]".to_owned(),
-                            head_hex,
-                            retire_media_before_epoch,
-                            targets_by_key,
-                            retire_epochs_by_hop,
-                        )?;
-                    }
-                }
+            if !modifier {
+                collect_edits_tx(
+                    tx,
+                    chain,
+                    target_id,
+                    retire_media_before_epoch,
+                    plan,
+                    |_| true,
+                )?;
             }
         }
     }
@@ -672,18 +615,18 @@ fn insert_scrub_target(
     tx: &Connection,
     target: &RawAppEvent,
     kept_tags_json: String,
-    head_hex: &str,
     retire_media_before_epoch: Option<u64>,
-    targets_by_key: &mut BTreeMap<(String, String), ScrubTarget>,
-    retire_epochs_by_hop: &mut BTreeMap<String, BTreeSet<i64>>,
+    plan: &mut ScrubPlan,
 ) -> StorageResult<()> {
     let key = (target.group_id_hex.clone(), target.message_id_hex.clone());
-    if targets_by_key.contains_key(&key) {
+    let std::collections::btree_map::Entry::Vacant(slot) = plan.targets.entry(key) else {
         return Ok(());
-    }
-    if let Some(media_cutoff_i64) =
-        hop_cutoff_i64(&target.group_id_hex, head_hex, retire_media_before_epoch)?
-    {
+    };
+    if let Some(media_cutoff_i64) = hop_cutoff_i64(
+        &target.group_id_hex,
+        &plan.head_hex,
+        retire_media_before_epoch,
+    )? {
         let ref_epochs = encrypted_media_secret_reference_epochs_for_message_tx(
             tx,
             &target.group_id_hex,
@@ -691,22 +634,17 @@ fn insert_scrub_target(
         )?;
         for epoch in ref_epochs {
             if epoch < media_cutoff_i64 {
-                retire_epochs_by_hop
+                plan.retire_epochs_by_hop
                     .entry(target.group_id_hex.clone())
                     .or_default()
                     .insert(epoch);
             }
         }
     }
-    targets_by_key.insert(
-        key,
-        ScrubTarget {
-            group_id_hex: target.group_id_hex.clone(),
-            message_id_hex: target.message_id_hex.clone(),
-            kind: target.kind,
-            kept_tags_json,
-        },
-    );
+    slot.insert(ScrubTarget {
+        kind: target.kind,
+        kept_tags_json,
+    });
     Ok(())
 }
 
@@ -753,10 +691,7 @@ fn execute_scrub_plan_tx(
     let mut seen_candidate_files = BTreeSet::<[u8; 16]>::new();
     let mut scrubbed_events = 0usize;
 
-    for target in &plan.targets {
-        let group = target.group_id_hex.as_str();
-        let msg = target.message_id_hex.as_str();
-
+    for ((group, msg), target) in &plan.targets {
         // 1. Collect any media_files referenced by attachment_acquisition or
         //    outgoing_attachment_uploads for this message before detaching them.
         collect_candidate_media_files_tx(
@@ -850,9 +785,7 @@ fn execute_scrub_plan_tx(
         )?;
     }
 
-    for syn in &plan.synthetic_timeline_targets {
-        let group = syn.group_id_hex.as_str();
-        let msg = syn.message_id_hex.as_str();
+    for ((group, msg), syn) in &plan.synthetic_timeline_targets {
         collect_candidate_media_files_tx(
             tx,
             group,
@@ -928,9 +861,9 @@ fn collect_synthetic_held_agent_item_timeline_targets_tx(
 ) -> StorageResult<()> {
     for hop in chain {
         let key = (hop.clone(), target_id.to_owned());
-        if synthetic_by_key.contains_key(&key) {
+        let std::collections::btree_map::Entry::Vacant(slot) = synthetic_by_key.entry(key) else {
             continue;
-        }
+        };
         let row = tx
             .query_row_cached(
                 "SELECT sender, tags_json, timeline_at, received_at
@@ -968,17 +901,12 @@ fn collect_synthetic_held_agent_item_timeline_targets_tx(
         // `target_id` in the lineage; always persist a scrubbed tombstone row
         // and clear the synthetic projection so rebuilds and late arrivals stay
         // consistent even if `message_timeline` had no extra sensitive tags.
-        synthetic_by_key.insert(
-            key,
-            SyntheticTimelineScrubTarget {
-                group_id_hex: hop.clone(),
-                message_id_hex: target_id.to_owned(),
-                sender,
-                recorded_at: timeline_at,
-                received_at,
-                kept_tags_json,
-            },
-        );
+        slot.insert(SyntheticTimelineScrubTarget {
+            sender,
+            recorded_at: timeline_at,
+            received_at,
+            kept_tags_json,
+        });
     }
     Ok(())
 }
@@ -1008,32 +936,27 @@ fn scrub_materialized_row_tx(
         params![group, msg],
     )
     .storage()?;
-    let updated = if mark_deleted {
-        tx.execute_cached(
-            "UPDATE message_timeline
+    let sql = if mark_deleted {
+        "UPDATE message_timeline
              SET deleted = 1,
                  plaintext = '',
                  tags_json = ?3,
                  media_json = NULL,
                  reactions_json = '{\"by_emoji\":{},\"user_reactions\":[]}',
                  edit_json = NULL
-             WHERE group_id_hex = ?1 AND message_id_hex = ?2",
-            params![group, msg, kept_tags_json],
-        )
-        .storage()?
+             WHERE group_id_hex = ?1 AND message_id_hex = ?2"
     } else {
-        tx.execute_cached(
-            "UPDATE message_timeline
+        "UPDATE message_timeline
              SET plaintext = '',
                  tags_json = ?3,
                  media_json = NULL,
                  reactions_json = '{\"by_emoji\":{},\"user_reactions\":[]}',
                  edit_json = NULL
-             WHERE group_id_hex = ?1 AND message_id_hex = ?2",
-            params![group, msg, kept_tags_json],
-        )
-        .storage()?
+             WHERE group_id_hex = ?1 AND message_id_hex = ?2"
     };
+    let updated = tx
+        .execute_cached(sql, params![group, msg, kept_tags_json])
+        .storage()?;
 
     tx.execute_cached(
         "DELETE FROM attachment_history

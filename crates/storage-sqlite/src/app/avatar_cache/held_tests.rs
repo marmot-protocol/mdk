@@ -177,6 +177,38 @@ fn decline_and_removal_drop_queued_avatar_work() {
     assert!(claimable(&app).is_none());
 }
 
+fn request_member_avatar(app: &SqliteAppStorage) -> ChatPresentationVersion {
+    let version = ChatPresentationVersion {
+        store_epoch: vec![3; 16],
+        revision: 1,
+    };
+    app.request_identity_avatar_acquisition(GROUP, &peer(), &remote("member"), &version)
+        .unwrap();
+    version
+}
+
+fn refresh_member_avatar(
+    app: &SqliteAppStorage,
+    version: ChatPresentationVersion,
+) -> AvatarIdentityDemand {
+    let identity = app.requested_avatar_identities_after("").unwrap().remove(0);
+    let newer = ChatPresentationVersion {
+        revision: 2,
+        ..version
+    };
+    app.maintain_identity_avatar_acquisition(&identity, &remote("member-changed"), &newer)
+        .unwrap();
+    identity
+}
+
+fn block_peer(conn: &rusqlite::Connection) {
+    conn.execute(
+        "INSERT INTO user_blocks(public_key, is_private, created_at_ms) VALUES (?1, 0, 1)",
+        [peer()],
+    )
+    .unwrap();
+}
+
 #[test]
 fn blocked_peer_avatar_waits_until_unblocked() {
     let store = SqliteAccountStorage::in_memory().unwrap();
@@ -185,29 +217,11 @@ fn blocked_peer_avatar_waits_until_unblocked() {
     select(&app, remote("peer"), 1);
     // The host also registered the peer's own avatar, as a conversation
     // header does.
-    let version = ChatPresentationVersion {
-        store_epoch: vec![3; 16],
-        revision: 1,
-    };
-    app.request_identity_avatar_acquisition(GROUP, &peer(), &remote("member"), &version)
-        .unwrap();
-    store
-        .lock()
-        .unwrap()
-        .execute(
-            "INSERT INTO user_blocks(public_key, is_private, created_at_ms) VALUES (?1, 0, 1)",
-            [peer()],
-        )
-        .unwrap();
+    let version = request_member_avatar(&app);
+    block_peer(&store.lock().unwrap());
     assert!(claimable(&app).is_none());
     select(&app, remote("changed"), 2);
-    let identity = app.requested_avatar_identities_after("").unwrap().remove(0);
-    let newer = ChatPresentationVersion {
-        revision: 2,
-        ..version
-    };
-    app.maintain_identity_avatar_acquisition(&identity, &remote("member-changed"), &newer)
-        .unwrap();
+    refresh_member_avatar(&app, version);
     assert!(claimable(&app).is_none());
     store
         .lock()
@@ -225,27 +239,9 @@ fn blocked_member_identity_waits_in_an_unheld_chat() {
     // A group image, so the chat itself is not held by the block.
     select(&app, encrypted("group"), 1);
     assert!(claimable(&app) == Some(encrypted("group")));
-    let version = ChatPresentationVersion {
-        store_epoch: vec![3; 16],
-        revision: 1,
-    };
-    app.request_identity_avatar_acquisition(GROUP, &peer(), &remote("member"), &version)
-        .unwrap();
-    store
-        .lock()
-        .unwrap()
-        .execute(
-            "INSERT INTO user_blocks(public_key, is_private, created_at_ms) VALUES (?1, 0, 1)",
-            [peer()],
-        )
-        .unwrap();
-    let identity = app.requested_avatar_identities_after("").unwrap().remove(0);
-    let newer = ChatPresentationVersion {
-        revision: 2,
-        ..version
-    };
-    app.maintain_identity_avatar_acquisition(&identity, &remote("member-changed"), &newer)
-        .unwrap();
+    let version = request_member_avatar(&app);
+    block_peer(&store.lock().unwrap());
+    refresh_member_avatar(&app, version);
     assert!(claimable(&app).is_none());
 }
 
@@ -261,23 +257,12 @@ fn bootstrap_and_identity_maintenance_queue_nothing_for_a_pending_invitation() {
         "INSERT INTO avatar_acquisition_bootstrap(group_id_hex) VALUES (?1)",
     );
     assert!(claimable(&app).is_none());
-    let version = ChatPresentationVersion {
-        store_epoch: vec![3; 16],
-        revision: 1,
-    };
-    app.request_identity_avatar_acquisition(GROUP, &peer(), &remote("member"), &version)
-        .unwrap();
+    let version = request_member_avatar(&app);
     assert!(
         claimable(&app) == Some(remote("member")),
         "a host-registered identity is the host's request"
     );
-    let identity = app.requested_avatar_identities_after("").unwrap().remove(0);
-    let newer = ChatPresentationVersion {
-        revision: 2,
-        ..version
-    };
-    app.maintain_identity_avatar_acquisition(&identity, &remote("member-changed"), &newer)
-        .unwrap();
+    let identity = refresh_member_avatar(&app, version);
     assert!(app.avatar_reference(&identity.owner).unwrap().is_some());
     assert!(claimable(&app).is_none());
 }
@@ -291,28 +276,13 @@ fn host_requests_never_fetch_a_blocked_accounts_avatar() {
     let app = store.app_storage();
     seed(&store, false);
     select(&app, remote("peer"), 1);
-    let version = ChatPresentationVersion {
-        store_epoch: vec![3; 16],
-        revision: 1,
-    };
-    let block = || {
-        store
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO user_blocks(public_key, is_private, created_at_ms) VALUES (?1, 0, 1)",
-                [peer()],
-            )
-            .unwrap();
-    };
     // Fetched and due for refresh before the block.
     let job = app.claim_avatar_acquisition(0).unwrap().unwrap();
     assert!(app.settle_avatar_acquisition(&job, Some(5)).unwrap());
-    block();
+    block_peer(&store.lock().unwrap());
     // A stale screen asks again for the peer's picture and its own avatar.
     host_request(&app, &remote("peer"));
-    app.request_identity_avatar_acquisition(GROUP, &peer(), &remote("member"), &version)
-        .unwrap();
+    request_member_avatar(&app);
     assert!(
         app.claim_avatar_acquisition(u64::MAX >> 2)
             .unwrap()
@@ -355,20 +325,11 @@ fn a_blocked_members_avatar_stays_held_without_its_registration() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
     seed(&store, false);
-    let version = ChatPresentationVersion {
-        store_epoch: vec![3; 16],
-        revision: 1,
-    };
-    app.request_identity_avatar_acquisition(GROUP, &peer(), &remote("member"), &version)
-        .unwrap();
+    request_member_avatar(&app);
     let conn = store.lock().unwrap();
     conn.execute("DELETE FROM avatar_identity_demand", [])
         .unwrap();
-    conn.execute(
-        "INSERT INTO user_blocks(public_key, is_private, created_at_ms) VALUES (?1, 0, 1)",
-        [peer()],
-    )
-    .unwrap();
+    block_peer(&conn);
     drop(conn);
     assert!(
         app.claim_avatar_acquisition(u64::MAX >> 2)

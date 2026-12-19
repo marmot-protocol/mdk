@@ -124,6 +124,17 @@ fn filtered_empty_page_keeps_its_authoritative_continuation() {
         Err(AccountAttachmentHistoryError::CursorMismatch)
     ));
 }
+fn assert_cursor_fenced(s_app: &SqliteAppStorage, first: &AccountAttachmentPage) {
+    assert!(matches!(
+        s_app.account_attachment_history_page(
+            &AccountAttachmentQuery::default(),
+            1,
+            first.next_cursor.as_ref()
+        ),
+        Err(AccountAttachmentHistoryError::RestartRequired)
+    ));
+}
+
 #[test]
 fn every_source_visibility_role_and_incarnation_change_fences_old_pages() {
     for mutation in [
@@ -141,14 +152,7 @@ fn every_source_visibility_role_and_incarnation_change_fences_old_pages() {
             .account_attachment_history_page(&AccountAttachmentQuery::default(), 1, None)
             .unwrap();
         s.lock().unwrap().execute_batch(mutation).unwrap();
-        assert!(matches!(
-            s_app.account_attachment_history_page(
-                &AccountAttachmentQuery::default(),
-                1,
-                first.next_cursor.as_ref()
-            ),
-            Err(AccountAttachmentHistoryError::RestartRequired)
-        ));
+        assert_cursor_fenced(&s_app, &first);
         assert_ne!(
             s_app.account_attachment_history_version().unwrap(),
             first.version
@@ -292,28 +296,43 @@ fn account_seek_uses_index_without_a_history_sized_sort() {
     );
 }
 
+fn expiring_attachment(id: u64) -> crate::StoredAppEvent {
+    crate::StoredAppEvent {
+        group_id_hex: "aa".into(),
+        message_id_hex: format!("{id:064x}"),
+        source_message_id_hex: Some(format!("{id:064x}")),
+        source_epoch: Some(0),
+        direction: "received".into(),
+        sender: "11".repeat(32),
+        plaintext: "private".into(),
+        kind: 9,
+        tags: vec![vec!["imeta".into(), "v future".into()]],
+        recorded_at: id,
+        received_at: id,
+        origin_commit_id: None,
+        moderation_grant: false,
+    }
+}
+
+fn assert_expiry_fences_cursor(s_app: &SqliteAppStorage, first: &AccountAttachmentPage) {
+    assert_eq!(first.version.next_expiry, Some(11));
+    assert!(matches!(
+        s_app.account_attachment_history_page_at(
+            &AccountAttachmentQuery::default(),
+            1,
+            first.next_cursor.as_ref(),
+            11
+        ),
+        Err(AccountAttachmentHistoryError::RestartRequired)
+    ));
+}
+
 #[test]
 fn expiry_fences_existing_cursors_before_maintenance_erases_sources() {
     let s = SqliteAccountStorage::in_memory().unwrap();
     let s_app = s.app_storage();
     for id in [1u64, 2] {
-        s_app
-            .record_app_event(&crate::StoredAppEvent {
-                group_id_hex: "aa".into(),
-                message_id_hex: format!("{id:064x}"),
-                source_message_id_hex: Some(format!("{id:064x}")),
-                source_epoch: Some(0),
-                direction: "received".into(),
-                sender: "11".repeat(32),
-                plaintext: "private".into(),
-                kind: 9,
-                tags: vec![vec!["imeta".into(), "v future".into()]],
-                recorded_at: id,
-                received_at: id,
-                origin_commit_id: None,
-                moderation_grant: false,
-            })
-            .unwrap();
+        s_app.record_app_event(&expiring_attachment(id)).unwrap();
     }
     s.lock()
         .unwrap()
@@ -325,16 +344,7 @@ fn expiry_fences_existing_cursors_before_maintenance_erases_sources() {
     let first = s_app
         .account_attachment_history_page_at(&AccountAttachmentQuery::default(), 1, None, 10)
         .unwrap();
-    assert_eq!(first.version.next_expiry, Some(11));
-    assert!(matches!(
-        s_app.account_attachment_history_page_at(
-            &AccountAttachmentQuery::default(),
-            1,
-            first.next_cursor.as_ref(),
-            11
-        ),
-        Err(AccountAttachmentHistoryError::RestartRequired)
-    ));
+    assert_expiry_fences_cursor(&s_app, &first);
     let fresh = s_app
         .account_attachment_history_page_at(&AccountAttachmentQuery::default(), 10, None, 11)
         .unwrap();
@@ -420,14 +430,7 @@ fn blocked_senders_and_blocked_welcomers_are_excluded_and_fence_existing_pages()
         .unwrap()
         .execute("INSERT INTO user_blocks VALUES(?1,0,0)", ["11".repeat(32)])
         .unwrap();
-    assert!(matches!(
-        s_app.account_attachment_history_page(
-            &AccountAttachmentQuery::default(),
-            1,
-            first.next_cursor.as_ref()
-        ),
-        Err(AccountAttachmentHistoryError::RestartRequired)
-    ));
+    assert_cursor_fenced(&s_app, &first);
     assert!(
         s_app
             .account_attachment_history_page(&AccountAttachmentQuery::default(), 100, None)
@@ -455,14 +458,7 @@ fn blocked_senders_and_blocked_welcomers_are_excluded_and_fence_existing_pages()
         .unwrap()
         .execute("INSERT INTO user_blocks VALUES(?1,0,0)", ["22".repeat(32)])
         .unwrap();
-    assert!(matches!(
-        s_app.account_attachment_history_page(
-            &AccountAttachmentQuery::default(),
-            1,
-            first.next_cursor.as_ref()
-        ),
-        Err(AccountAttachmentHistoryError::RestartRequired)
-    ));
+    assert_cursor_fenced(&s_app, &first);
     let page = s_app
         .account_attachment_history_page(&AccountAttachmentQuery::default(), 100, None)
         .unwrap();
@@ -505,21 +501,7 @@ fn record_time_retention_copies_expiry_before_any_maintenance_or_update() {
     for id in [1u64, 2] {
         s_app
             .record_app_event_with_source(
-                &crate::StoredAppEvent {
-                    group_id_hex: "aa".into(),
-                    message_id_hex: format!("{id:064x}"),
-                    source_message_id_hex: Some(format!("{id:064x}")),
-                    source_epoch: Some(0),
-                    direction: "received".into(),
-                    sender: "11".repeat(32),
-                    plaintext: "private".into(),
-                    kind: 9,
-                    tags: vec![vec!["imeta".into(), "v future".into()]],
-                    recorded_at: id,
-                    received_at: id,
-                    origin_commit_id: None,
-                    moderation_grant: false,
-                },
+                &expiring_attachment(id),
                 Some(cgka_traits::app_event::AppMessageRetentionDecision::new(
                     id, 10,
                 )),
@@ -541,16 +523,7 @@ fn record_time_retention_copies_expiry_before_any_maintenance_or_update() {
         .account_attachment_history_page_at(&AccountAttachmentQuery::default(), 1, None, 10)
         .unwrap();
     assert_eq!(first.entries.len(), 1);
-    assert_eq!(first.version.next_expiry, Some(11));
-    assert!(matches!(
-        s_app.account_attachment_history_page_at(
-            &AccountAttachmentQuery::default(),
-            1,
-            first.next_cursor.as_ref(),
-            11
-        ),
-        Err(AccountAttachmentHistoryError::RestartRequired)
-    ));
+    assert_expiry_fences_cursor(&s_app, &first);
     let remaining = s_app
         .account_attachment_history_page_at(&AccountAttachmentQuery::default(), 10, None, 11)
         .unwrap();

@@ -41,6 +41,23 @@ pub(super) fn rollback_group_state(
     rollback_with_scope(store, group_id, name, RestoreScope::GroupState)
 }
 
+fn snapshot_bytes(
+    conn: &rusqlite::Connection,
+    group_id: &GroupId,
+    name: &str,
+) -> StorageResult<SensitiveBytes> {
+    conn.query_row_cached(
+        "SELECT snapshot FROM cgka_group_snapshots
+                 WHERE group_id = ?1 AND name = ?2",
+        params![group_id.as_slice(), name],
+        |row| row.get::<_, Vec<u8>>(0),
+    )
+    .optional()
+    .storage()?
+    .map(SensitiveBytes::new)
+    .ok_or_else(|| StorageError::SnapshotMissing(name.to_string()))
+}
+
 /// Load a named snapshot's canonical group state into an isolated, ephemeral
 /// in-memory `SqliteOpenMlsStorage` without mutating `store` or taking a
 /// SQLite write lock.
@@ -53,20 +70,7 @@ pub(super) fn load_group_state_readonly(
 > {
     #[cfg(any(test, feature = "test-support"))]
     store.connection.snapshot_restore_fault(group_id, name)?;
-    let snapshot_blob = {
-        let conn = store.lock()?;
-        SensitiveBytes::new(
-            conn.query_row_cached(
-                "SELECT snapshot FROM cgka_group_snapshots
-                 WHERE group_id = ?1 AND name = ?2",
-                params![group_id.as_slice(), name],
-                |row| row.get::<_, Vec<u8>>(0),
-            )
-            .optional()
-            .storage()?
-            .ok_or_else(|| StorageError::SnapshotMissing(name.to_string()))?,
-        )
-    };
+    let snapshot_blob = snapshot_bytes(&*store.lock()?, group_id, name)?;
     let snapshot = snapshot_format::decode(snapshot_blob.as_slice())?;
     let openmls = build_ephemeral_openmls_storage(&snapshot.openmls_values)?;
     Ok(cgka_traits::storage::GroupStateImage {
@@ -95,21 +99,7 @@ pub(super) fn build_ephemeral_openmls_storage(
         )
         .storage()?;
         let tx = conn.transaction().storage()?;
-        for value in values {
-            tx.execute_cached(
-                "INSERT INTO openmls_values
-                    (provider_version, label, storage_key, group_key, value)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    openmls_traits::storage::CURRENT_VERSION,
-                    value.label,
-                    value.storage_key,
-                    value.group_key,
-                    value.value.as_slice()
-                ],
-            )
-            .storage()?;
-        }
+        insert_openmls_values(&tx, values)?;
         tx.commit().storage()?;
     }
     crate::protocol::openmls_storage::SqliteOpenMlsStorage::new(shared)
@@ -159,17 +149,7 @@ fn rollback_snapshot(
     mls_group_key: &[u8],
     scope: RestoreScope,
 ) -> StorageResult<()> {
-    let snapshot_blob = SensitiveBytes::new(
-        conn.query_row_cached(
-            "SELECT snapshot FROM cgka_group_snapshots
-                 WHERE group_id = ?1 AND name = ?2",
-            params![group_id.as_slice(), name],
-            |row| row.get::<_, Vec<u8>>(0),
-        )
-        .optional()
-        .storage()?
-        .ok_or_else(|| StorageError::SnapshotMissing(name.to_string()))?,
-    );
+    let snapshot_blob = snapshot_bytes(conn, group_id, name)?;
     let snapshot = snapshot_format::decode(snapshot_blob.as_slice())?;
     restore_snapshot(conn, group_id, &snapshot, mls_group_key, scope)
 }
@@ -398,6 +378,13 @@ fn openmls_values(
         params![openmls_traits::storage::CURRENT_VERSION, mls_group_key],
     )
     .storage()?;
+    insert_openmls_values(conn, values)
+}
+
+fn insert_openmls_values(
+    conn: &rusqlite::Connection,
+    values: &[OpenMlsValueSnapshot],
+) -> StorageResult<()> {
     for value in values {
         conn.execute_cached(
             "INSERT INTO openmls_values

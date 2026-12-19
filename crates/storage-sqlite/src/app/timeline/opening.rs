@@ -448,6 +448,34 @@ fn neighbor_key(
 ) -> StorageResult<Option<OwnedTimelineOrderKey>> {
     let op = if next { ">" } else { "<" };
     let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(conn, group)?;
+    let query_key = |sql: &str,
+                     values: Vec<rusqlite::types::Value>|
+     -> StorageResult<Option<OwnedTimelineOrderKey>> {
+        let key = conn
+            .query_row_cached(sql, params_from_iter(values), |row| {
+                Ok((
+                    row.get::<_, u8>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, u8>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            })
+            .optional()
+            .storage()?;
+        key.map(|(class, primary, phase, at, seq, id)| {
+            Ok((
+                class,
+                i64_to_u64(primary)?,
+                phase,
+                i64_to_u64(at)?,
+                i64_to_u64(seq)?,
+                id,
+            ))
+        })
+        .transpose()
+    };
     if chain.len() == 1 {
         let order = if next {
             TIMELINE_GROUP_ORDER_BY_ASC
@@ -462,58 +490,27 @@ fn neighbor_key(
         );
         let mut values = vec![rusqlite::types::Value::Text(group.to_owned())];
         values.extend(canonical_cursor_params(key)?);
-        let key = conn
-            .query_row_cached(&sql, params_from_iter(values), |row| {
-                Ok((
-                    row.get::<_, u8>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, u8>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, i64>(4)?,
-                    row.get::<_, String>(5)?,
-                ))
-            })
-            .optional()
-            .storage()?;
-        return key
-            .map(|(class, primary, phase, at, seq, id)| {
-                Ok((
-                    class,
-                    i64_to_u64(primary)?,
-                    phase,
-                    i64_to_u64(at)?,
-                    i64_to_u64(seq)?,
-                    id,
-                ))
-            })
-            .transpose();
+        return query_key(&sql, values);
     }
 
     let dir = if next { "ASC" } else { "DESC" };
     let mut values = Vec::new();
-    let select_class = crate::app::reinit_lineage::hop_order_class_expr(
-        &chain,
-        "timeline",
-        "timeline_order_class",
-        &mut values,
-    );
+    let hop_class = |values: &mut Vec<rusqlite::types::Value>| {
+        crate::app::reinit_lineage::hop_order_class_expr(
+            &chain,
+            "timeline",
+            "timeline_order_class",
+            values,
+        )
+    };
+    let select_class = hop_class(&mut values);
     let placeholders = in_placeholders(chain.len());
     for g in &chain {
         values.push(rusqlite::types::Value::Text(g.clone()));
     }
-    let where_class = crate::app::reinit_lineage::hop_order_class_expr(
-        &chain,
-        "timeline",
-        "timeline_order_class",
-        &mut values,
-    );
+    let where_class = hop_class(&mut values);
     values.extend(canonical_cursor_params(key)?);
-    let order_class = crate::app::reinit_lineage::hop_order_class_expr(
-        &chain,
-        "timeline",
-        "timeline_order_class",
-        &mut values,
-    );
+    let order_class = hop_class(&mut values);
     let sql = format!(
         "SELECT {select_class} AS effective_class, timeline.timeline_order_primary, timeline.timeline_order_phase,
                 timeline.timeline_order_at, timeline.timeline_order_seq, timeline.message_id_hex
@@ -524,30 +521,7 @@ fn neighbor_key(
                   timeline.timeline_order_at {dir}, timeline.timeline_order_seq {dir}, timeline.message_id_hex {dir}
          LIMIT 1"
     );
-    let key = conn
-        .query_row_cached(&sql, params_from_iter(values), |row| {
-            Ok((
-                row.get::<_, u8>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, u8>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, i64>(4)?,
-                row.get::<_, String>(5)?,
-            ))
-        })
-        .optional()
-        .storage()?;
-    key.map(|(class, primary, phase, at, seq, id)| {
-        Ok((
-            class,
-            i64_to_u64(primary)?,
-            phase,
-            i64_to_u64(at)?,
-            i64_to_u64(seq)?,
-            id,
-        ))
-    })
-    .transpose()
+    query_key(&sql, values)
 }
 
 pub(super) fn validate_window_query(

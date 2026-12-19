@@ -788,28 +788,40 @@ fn mute_times_round_to_whole_seconds_without_a_spurious_change() {
     assert_eq!(sync(&store, &[], &rule).recorded, 0);
 }
 
-#[test]
-fn reinit_lineage_excludes_superseded_hops_shifts_read_positions_and_remaps_incoming_items() {
+fn stitch_groups(
+    store: &SqliteAccountStorage,
+    g1: &str,
+    g2: &str,
+    epoch: u64,
+    authenticated_at: u64,
+    stitched_at: i64,
+) {
     use cgka_traits::group::GroupReInitLineageEdge;
     use cgka_traits::storage::GroupStorage;
     use cgka_traits::transport::Timestamp;
     use cgka_traits::types::{EpochId, GroupId};
+    store
+        .record_group_reinit_lineage(&GroupReInitLineageEdge {
+            predecessor_group_id: GroupId::new(hex::decode(g1).unwrap()),
+            successor_group_id: GroupId::new(hex::decode(g2).unwrap()),
+            old_group_epoch: EpochId(epoch),
+            new_ciphersuite: 0x0021,
+            authenticated_at: Timestamp(authenticated_at),
+        })
+        .unwrap();
+    store
+        .stitch_all_pending_reinit_continuity(stitched_at)
+        .unwrap();
+}
 
+#[test]
+fn reinit_lineage_excludes_superseded_hops_shifts_read_positions_and_remaps_incoming_items() {
     let g1 = "01".repeat(16);
     let g2 = "02".repeat(16);
     let store = started_store(&[(&g1, false), (&g2, false)]);
     let app = store.app_storage();
 
-    store
-        .record_group_reinit_lineage(&GroupReInitLineageEdge {
-            predecessor_group_id: GroupId::new(hex::decode(&g1).unwrap()),
-            successor_group_id: GroupId::new(hex::decode(&g2).unwrap()),
-            old_group_epoch: EpochId(4),
-            new_ciphersuite: 0x0021,
-            authenticated_at: Timestamp(100),
-        })
-        .unwrap();
-    store.stitch_all_pending_reinit_continuity(120).unwrap();
+    stitch_groups(&store, &g1, &g2, 4, 100, 120);
 
     app.record_app_event(&delivered_chat(&g1, 1, 2, 100))
         .unwrap();
@@ -897,11 +909,6 @@ fn reinit_lineage_excludes_superseded_hops_shifts_read_positions_and_remaps_inco
 
 #[test]
 fn reinit_archived_pin_drops_pin_position_clears_observed_for_unarchive_and_notifies_read() {
-    use cgka_traits::group::GroupReInitLineageEdge;
-    use cgka_traits::storage::GroupStorage;
-    use cgka_traits::transport::Timestamp;
-    use cgka_traits::types::{EpochId, GroupId};
-
     let g1 = "21".repeat(32);
     let g2 = "22".repeat(32);
     let store = started_store(&[(&g1, false), (&g2, false)]);
@@ -918,16 +925,7 @@ fn reinit_archived_pin_drops_pin_position_clears_observed_for_unarchive_and_noti
         .unwrap();
     save_groups(&store, &[(&g1, false), (&g2, true)]);
 
-    store
-        .record_group_reinit_lineage(&GroupReInitLineageEdge {
-            predecessor_group_id: GroupId::new(hex::decode(&g1).unwrap()),
-            successor_group_id: GroupId::new(hex::decode(&g2).unwrap()),
-            old_group_epoch: EpochId(1),
-            new_ciphersuite: 0x0021,
-            authenticated_at: Timestamp(300),
-        })
-        .unwrap();
-    store.stitch_all_pending_reinit_continuity(310).unwrap();
+    stitch_groups(&store, &g1, &g2, 1, 300, 310);
 
     // Archived head has no chat_pin_positions row and clears `observed` so winning Pin(true) waits
     // unobserved until unarchived without triggering a spurious Pin(false) broadcast.
@@ -965,11 +963,6 @@ fn reinit_archived_pin_drops_pin_position_clears_observed_for_unarchive_and_noti
 
 #[test]
 fn reinit_conflicting_small_state_mute_and_pin_preserve_higher_version_winner_across_sync() {
-    use cgka_traits::group::GroupReInitLineageEdge;
-    use cgka_traits::storage::GroupStorage;
-    use cgka_traits::transport::Timestamp;
-    use cgka_traits::types::{EpochId, GroupId};
-
     let rule = TestRule::new();
 
     // Case 1: G1 has synced v5 MutedUntil(MUTE_UNTIL) and G2 has synced v2 Muted (indefinite).
@@ -1002,16 +995,7 @@ fn reinit_conflicting_small_state_mute_and_pin_preserve_higher_version_winner_ac
         assert!(g2_settings.muted);
         assert_eq!(g2_settings.muted_until_ms, None);
 
-        store
-            .record_group_reinit_lineage(&GroupReInitLineageEdge {
-                predecessor_group_id: GroupId::new(hex::decode(&g1).unwrap()),
-                successor_group_id: GroupId::new(hex::decode(&g2).unwrap()),
-                old_group_epoch: EpochId(3),
-                new_ciphersuite: 0x0021,
-                authenticated_at: Timestamp(300),
-            })
-            .unwrap();
-        store.stitch_all_pending_reinit_continuity(310).unwrap();
+        stitch_groups(&store, &g1, &g2, 3, 300, 310);
 
         let head_settings = app.chat_notification_settings(&g2).unwrap();
         assert!(head_settings.muted);
@@ -1052,16 +1036,7 @@ fn reinit_conflicting_small_state_mute_and_pin_preserve_higher_version_winner_ac
         assert!(app.chat_notification_settings(&g1).unwrap().muted);
         assert!(!app.chat_notification_settings(&g2).unwrap().muted);
 
-        store
-            .record_group_reinit_lineage(&GroupReInitLineageEdge {
-                predecessor_group_id: GroupId::new(hex::decode(&g1).unwrap()),
-                successor_group_id: GroupId::new(hex::decode(&g2).unwrap()),
-                old_group_epoch: EpochId(3),
-                new_ciphersuite: 0x0021,
-                authenticated_at: Timestamp(300),
-            })
-            .unwrap();
-        store.stitch_all_pending_reinit_continuity(310).unwrap();
+        stitch_groups(&store, &g1, &g2, 3, 300, 310);
 
         assert!(!app.chat_notification_settings(&g2).unwrap().muted);
         let next = sync(&store, &[], &rule);
@@ -1095,16 +1070,7 @@ fn reinit_conflicting_small_state_mute_and_pin_preserve_higher_version_winner_ac
         );
         assert_eq!(pins(&store), vec![g2.clone()]);
 
-        store
-            .record_group_reinit_lineage(&GroupReInitLineageEdge {
-                predecessor_group_id: GroupId::new(hex::decode(&g1).unwrap()),
-                successor_group_id: GroupId::new(hex::decode(&g2).unwrap()),
-                old_group_epoch: EpochId(3),
-                new_ciphersuite: 0x0021,
-                authenticated_at: Timestamp(300),
-            })
-            .unwrap();
-        store.stitch_all_pending_reinit_continuity(310).unwrap();
+        stitch_groups(&store, &g1, &g2, 3, 300, 310);
 
         assert!(pins(&store).is_empty());
         let next = sync(&store, &[], &rule);
@@ -1119,25 +1085,9 @@ fn reinit_conflicting_small_state_mute_and_pin_preserve_higher_version_winner_ac
 #[test]
 fn reinit_predecessor_read_exports_and_syncs_across_two_stitched_stores_and_supersedes_on_head_read()
  {
-    use cgka_traits::group::GroupReInitLineageEdge;
-    use cgka_traits::storage::GroupStorage;
-    use cgka_traits::transport::Timestamp;
-    use cgka_traits::types::{EpochId, GroupId};
-
     let g1 = "31".repeat(32);
     let g2 = "32".repeat(32);
-    let stitch = |store: &SqliteAccountStorage| {
-        store
-            .record_group_reinit_lineage(&GroupReInitLineageEdge {
-                predecessor_group_id: GroupId::new(hex::decode(&g1).unwrap()),
-                successor_group_id: GroupId::new(hex::decode(&g2).unwrap()),
-                old_group_epoch: EpochId(5),
-                new_ciphersuite: 0x0021,
-                authenticated_at: Timestamp(300),
-            })
-            .unwrap();
-        store.stitch_all_pending_reinit_continuity(310).unwrap();
-    };
+    let stitch = |store: &SqliteAccountStorage| stitch_groups(store, &g1, &g2, 5, 300, 310);
     let seed_messages = |store: &SqliteAccountStorage| {
         let app = store.app_storage();
         app.record_app_event(&delivered_chat(&g1, 1, 5, 100))
@@ -1177,16 +1127,19 @@ fn reinit_predecessor_read_exports_and_syncs_across_two_stitched_stores_and_supe
             .get(&g2)
             .is_some_and(|kinds| kinds.contains(&SmallStateItemName::Read))
     );
-    let (b_read_msg, b_read_class): (Option<String>, Option<i64>) = store_b
-        .lock()
-        .unwrap()
-        .query_row(
-            "SELECT last_read_message_id_hex, last_read_order_class
+    let read_position = || -> (Option<String>, Option<i64>) {
+        store_b
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT last_read_message_id_hex, last_read_order_class
              FROM conversation_read_state WHERE group_id_hex = ?1",
-            rusqlite::params![&g2],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap();
+                rusqlite::params![&g2],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+    };
+    let (b_read_msg, b_read_class) = read_position();
     assert_eq!(b_read_msg.as_deref(), Some(message(1).as_str()));
     assert_eq!(b_read_class, Some(1));
     assert_eq!(sync(&store_b, &[], &rule).recorded, 0);
@@ -1228,16 +1181,7 @@ fn reinit_predecessor_read_exports_and_syncs_across_two_stitched_stores_and_supe
             .get(&g2)
             .is_some_and(|kinds| kinds.contains(&SmallStateItemName::Read))
     );
-    let (b_read_msg_2, b_read_class_2): (Option<String>, Option<i64>) = store_b
-        .lock()
-        .unwrap()
-        .query_row(
-            "SELECT last_read_message_id_hex, last_read_order_class
-             FROM conversation_read_state WHERE group_id_hex = ?1",
-            rusqlite::params![&g2],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap();
+    let (b_read_msg_2, b_read_class_2) = read_position();
     assert_eq!(b_read_msg_2.as_deref(), Some(message(3).as_str()));
     assert_eq!(b_read_class_2, Some(5));
 

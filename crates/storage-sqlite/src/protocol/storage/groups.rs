@@ -303,7 +303,7 @@ mod tests {
     use crate::{SqliteAccountStorage, TransportReconciliationItem, TransportReconciliationRoute};
     use cgka_traits::capabilities::Capability;
     use cgka_traits::engine::GroupEvent;
-    use cgka_traits::group::{DisbandTombstone, ProtocolProfile};
+    use cgka_traits::group::{DisbandTombstone, Group, ProtocolProfile};
     use cgka_traits::storage::{
         ConvergencePolicyStorage, GroupStorage, MessageStorage, OutboundIntentStorage,
         StorageError, StorageProvider, TransportGroupRoute,
@@ -581,12 +581,11 @@ mod tests {
         assert_eq!(store.get_group(&group.id).unwrap(), group);
     }
 
-    #[test]
-    fn pre_profile_group_record_reopens_as_legacy() {
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        let group = sample_group(gid(1), 7, 3);
-        let mut record = serde_json::to_value(&group).unwrap();
-        record.as_object_mut().unwrap().remove("protocol_profile");
+    fn insert_profile_record(
+        store: &SqliteAccountStorage,
+        group: &Group,
+        record: serde_json::Value,
+    ) {
         let bytes = serde_json::to_vec(&record).unwrap();
         store
             .lock()
@@ -596,6 +595,15 @@ mod tests {
                 rusqlite::params![group.id.as_slice(), 7, bytes],
             )
             .unwrap();
+    }
+
+    #[test]
+    fn pre_profile_group_record_reopens_as_legacy() {
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        let group = sample_group(gid(1), 7, 3);
+        let mut record = serde_json::to_value(&group).unwrap();
+        record.as_object_mut().unwrap().remove("protocol_profile");
+        insert_profile_record(&store, &group, record);
 
         let reopened = store.get_group(&group.id).unwrap();
         assert_eq!(reopened, group);
@@ -607,15 +615,7 @@ mod tests {
         let group = sample_group(gid(1), 7, 3);
         let mut record = serde_json::to_value(&group).unwrap();
         record["protocol_profile"] = serde_json::json!("nope");
-        let bytes = serde_json::to_vec(&record).unwrap();
-        store
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO cgka_groups (id, epoch, record) VALUES (?1, ?2, ?3)",
-                rusqlite::params![group.id.as_slice(), 7, bytes],
-            )
-            .unwrap();
+        insert_profile_record(&store, &group, record);
 
         let error = store
             .get_group(&group.id)
@@ -626,9 +626,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn group_update_preserves_foreign_key_owned_rows() {
-        let store = SqliteAccountStorage::in_memory().unwrap();
+    fn group_with_dependents(store: &SqliteAccountStorage) -> Group {
         let group = sample_group(gid(1), 0, 1);
         store.put_group(&group).unwrap();
         let message = sample_message(mid(1), group.id.clone(), 0);
@@ -637,7 +635,7 @@ mod tests {
             .put_pending_application_event(&GroupEvent::MessageReceived {
                 authority: None,
                 group_id: group.id.clone(),
-                message_id: message.id.clone(),
+                message_id: message.id,
                 sender: MemberId::new(vec![7; 32]),
                 sender_leaf_index: None,
                 epoch: EpochId(0),
@@ -650,6 +648,25 @@ mod tests {
             .put_queued_outbound_intent(&sample_queued_intent(mid(2), group.id.clone()))
             .unwrap();
         store.put_convergence_policy(&group.id, b"policy").unwrap();
+        group
+    }
+
+    fn write_epoch_zero_state(
+        store: &SqliteAccountStorage,
+        group: &Group,
+    ) -> openmls::group::GroupId {
+        let mls_group_id = openmls::group::GroupId::from_slice(group.id.as_slice());
+        store
+            .mls_storage()
+            .write_group_state(&mls_group_id, &TestGroupState(b"epoch-0".to_vec()))
+            .unwrap();
+        mls_group_id
+    }
+
+    #[test]
+    fn group_update_preserves_foreign_key_owned_rows() {
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        let group = group_with_dependents(&store);
         store.create_group_snapshot(&group.id, "anchor").unwrap();
 
         store.put_group(&sample_group(gid(1), 1, 1)).unwrap();
@@ -669,33 +686,8 @@ mod tests {
     #[test]
     fn group_delete_cascades_messages_queued_policy_and_openmls_group_state() {
         let store = SqliteAccountStorage::in_memory().unwrap();
-        let group = sample_group(gid(1), 0, 1);
-        store.put_group(&group).unwrap();
-        store
-            .put_message(&sample_message(mid(1), group.id.clone(), 0))
-            .unwrap();
-        store
-            .put_pending_application_event(&GroupEvent::MessageReceived {
-                authority: None,
-                group_id: group.id.clone(),
-                message_id: mid(1),
-                sender: MemberId::new(vec![7; 32]),
-                sender_leaf_index: None,
-                epoch: EpochId(0),
-                payload: b"authenticated chat".to_vec(),
-                retention: None,
-                encrypted_media_secret: None,
-            })
-            .unwrap();
-        store
-            .put_queued_outbound_intent(&sample_queued_intent(mid(2), group.id.clone()))
-            .unwrap();
-        store.put_convergence_policy(&group.id, b"policy").unwrap();
-        let mls_group_id = openmls::group::GroupId::from_slice(group.id.as_slice());
-        store
-            .mls_storage()
-            .write_group_state(&mls_group_id, &TestGroupState(b"epoch-0".to_vec()))
-            .unwrap();
+        let group = group_with_dependents(&store);
+        let mls_group_id = write_epoch_zero_state(&store, &group);
         store
             .put_transport_group_route(&[0xCC; 32], &group.id, EpochId(1))
             .unwrap();
@@ -732,11 +724,7 @@ mod tests {
         let store = SqliteAccountStorage::in_memory().unwrap();
         let group = sample_group(gid(1), 0, 1);
         store.put_group(&group).unwrap();
-        let mls_group_id = openmls::group::GroupId::from_slice(group.id.as_slice());
-        store
-            .mls_storage()
-            .write_group_state(&mls_group_id, &TestGroupState(b"epoch-0".to_vec()))
-            .unwrap();
+        let mls_group_id = write_epoch_zero_state(&store, &group);
 
         let result: Result<(), StorageError> = store.with_transaction(|storage| {
             storage.delete_group(&group.id)?;

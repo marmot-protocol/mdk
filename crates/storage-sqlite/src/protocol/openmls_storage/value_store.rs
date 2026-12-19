@@ -356,6 +356,62 @@ impl SqliteOpenMlsStorage {
         Ok(())
     }
 
+    fn mutate_value(
+        &self,
+        label: OpenMlsValueLabel,
+        key: Vec<u8>,
+        group_key: Option<&[u8]>,
+        update: impl Fn(
+            &rusqlite::Connection,
+            &[u8],
+            Option<&[u8]>,
+        ) -> Result<(), SqliteOpenMlsStorageError>,
+    ) -> Result<(), SqliteOpenMlsStorageError> {
+        let storage_key = build_key(label.as_bytes(), key.clone());
+        let legacy_storage_key = build_key_legacy(label.as_bytes(), key);
+        let apply = |conn: &rusqlite::Connection| -> Result<bool, SqliteOpenMlsStorageError> {
+            let has_legacy = self.has_legacy_rows(conn)?;
+            self.note_write(group_key);
+            update(
+                conn,
+                &storage_key,
+                has_legacy.then_some(legacy_storage_key.as_slice()),
+            )?;
+            Ok(has_legacy)
+        };
+        // Retry only the whole transaction. An engine-owned transaction handles
+        // its own retry and rollback (#484).
+        if self.connection.is_current_thread_transaction_owner() {
+            let conn = self.lock()?;
+            apply(&conn)?;
+            return Ok(());
+        }
+        retry_on_busy(|| {
+            let mut conn = self.lock()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let has_legacy = apply(&tx)?;
+            tx.commit()?;
+            let _ = self.cache_committed_absence(&conn, has_legacy);
+            Ok(())
+        })
+    }
+
+    fn mutate_list(
+        &self,
+        label: OpenMlsValueLabel,
+        key: Vec<u8>,
+        group_key: Option<&[u8]>,
+        update: impl Fn(&mut SerializedList) -> Result<(), SqliteOpenMlsStorageError>,
+    ) -> Result<(), SqliteOpenMlsStorageError> {
+        self.mutate_value(label, key, group_key, |conn, current, legacy| {
+            let mut list =
+                list_values_with_legacy_fallback_on_connection(conn, current, legacy, label)?;
+            update(&mut list)?;
+            let encoded = serialize_buffer(label, &list)?;
+            write_value_on_connection(conn, label, current, legacy, group_key, encoded.as_slice())
+        })
+    }
+
     fn write_serialized_value(
         &self,
         label: OpenMlsValueLabel,
@@ -363,43 +419,16 @@ impl SqliteOpenMlsStorage {
         group_key: Option<Vec<u8>>,
         value: &SerializedBuffer,
     ) -> Result<(), SqliteOpenMlsStorageError> {
-        let storage_key = build_key(label.as_bytes(), key.clone());
-        let legacy_storage_key = build_key_legacy(label.as_bytes(), key);
-        if self.connection.is_current_thread_transaction_owner() {
-            let conn = self.lock()?;
-            let has_legacy = self.has_legacy_rows(&conn)?;
-            self.note_write(group_key.as_deref());
+        self.mutate_value(label, key, group_key.as_deref(), |conn, current, legacy| {
             write_value_on_connection(
-                &conn,
+                conn,
                 label,
-                storage_key.as_slice(),
-                has_legacy.then_some(legacy_storage_key.as_slice()),
+                current,
+                legacy,
                 group_key.as_deref(),
                 value.as_slice(),
-            )?;
-            Ok(())
-        } else {
-            // Own a fresh transaction so the new row and legacy cleanup commit
-            // together; retry the whole idempotent write on transient lock
-            // contention (issue #484).
-            retry_on_busy(|| {
-                let mut conn = self.lock()?;
-                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let has_legacy = self.has_legacy_rows(&tx)?;
-                self.note_write(group_key.as_deref());
-                write_value_on_connection(
-                    &tx,
-                    label,
-                    storage_key.as_slice(),
-                    has_legacy.then_some(legacy_storage_key.as_slice()),
-                    group_key.as_deref(),
-                    value.as_slice(),
-                )?;
-                tx.commit()?;
-                let _ = self.cache_committed_absence(&conn, has_legacy);
-                Ok(())
-            })
-        }
+            )
+        })
     }
 
     pub(in crate::protocol::openmls_storage) fn write_json<T: Serialize + ?Sized>(
@@ -455,45 +484,9 @@ impl SqliteOpenMlsStorage {
         group_key: Option<Vec<u8>>,
         value: &T,
     ) -> Result<(), SqliteOpenMlsStorageError> {
-        let storage_key = build_key(label.as_bytes(), key.clone());
-        let legacy_storage_key = build_key_legacy(label.as_bytes(), key);
-        if self.connection.is_current_thread_transaction_owner() {
-            // Inside a broader engine-owned OpenMLS transaction: execute directly
-            // and let the owning transaction handle retry/rollback. Retrying a
-            // single statement inside someone else's transaction would corrupt it.
-            let conn = self.lock()?;
-            let has_legacy = self.has_legacy_rows(&conn)?;
-            self.note_write(group_key.as_deref());
-            append_entity_on_connection(
-                &conn,
-                label,
-                storage_key,
-                has_legacy.then_some(legacy_storage_key.as_slice()),
-                group_key.as_deref(),
-                value,
-            )?;
-            Ok(())
-        } else {
-            // Own a fresh transaction: the whole read-modify-write is idempotent,
-            // so retry it on transient lock contention (issue #484).
-            retry_on_busy(|| {
-                let mut conn = self.lock()?;
-                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let has_legacy = self.has_legacy_rows(&tx)?;
-                self.note_write(group_key.as_deref());
-                append_entity_on_connection(
-                    &tx,
-                    label,
-                    storage_key.clone(),
-                    has_legacy.then_some(legacy_storage_key.as_slice()),
-                    group_key.as_deref(),
-                    value,
-                )?;
-                tx.commit()?;
-                let _ = self.cache_committed_absence(&conn, has_legacy);
-                Ok(())
-            })
-        }
+        self.mutate_list(label, key, group_key.as_deref(), |list| {
+            list.push(label, value)
+        })
     }
 
     pub(in crate::protocol::openmls_storage) fn remove_entity<T: Entity<CURRENT_VERSION>>(
@@ -508,60 +501,29 @@ impl SqliteOpenMlsStorage {
             encode_legacy_v2(label, value)?,
             encode_legacy_json(label, value)?,
         ];
-        let storage_key = build_key(label.as_bytes(), key.clone());
-        let legacy_storage_key = build_key_legacy(label.as_bytes(), key);
-        if self.connection.is_current_thread_transaction_owner() {
-            // Inside a broader engine-owned OpenMLS transaction: see append_entity.
-            let conn = self.lock()?;
-            let has_legacy = self.has_legacy_rows(&conn)?;
-            self.note_write(group_key.as_deref());
-            remove_entity_on_connection(
-                &conn,
-                label,
-                storage_key,
-                has_legacy.then_some(legacy_storage_key.as_slice()),
-                group_key.as_deref(),
-                &encoded,
-            )?;
+        self.mutate_list(label, key, group_key.as_deref(), |list| {
+            list.remove_matching(&encoded);
             Ok(())
-        } else {
-            retry_on_busy(|| {
-                let mut conn = self.lock()?;
-                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let has_legacy = self.has_legacy_rows(&tx)?;
-                self.note_write(group_key.as_deref());
-                remove_entity_on_connection(
-                    &tx,
-                    label,
-                    storage_key.clone(),
-                    has_legacy.then_some(legacy_storage_key.as_slice()),
-                    group_key.as_deref(),
-                    &encoded,
-                )?;
-                tx.commit()?;
-                let _ = self.cache_committed_absence(&conn, has_legacy);
-                Ok(())
-            })
-        }
+        })
     }
 
-    fn read_raw_list(
+    fn read_with_legacy_fallback<T>(
         &self,
         label: OpenMlsValueLabel,
-        key: &[u8],
-    ) -> Result<Option<SerializedList>, SqliteOpenMlsStorageError> {
-        let storage_key = build_key(label.as_bytes(), key.to_vec());
-        let legacy_storage_key = build_key_legacy(label.as_bytes(), key.to_vec());
+        key: Vec<u8>,
+        decode_value: impl FnOnce(&[u8]) -> Result<T, SqliteOpenMlsStorageError>,
+    ) -> Result<Option<T>, SqliteOpenMlsStorageError> {
+        let storage_key = build_key(label.as_bytes(), key.clone());
         let conn = self.lock()?;
         let value = match read_value_on_connection(&conn, &storage_key, label)? {
-            Some(value) => Some(value),
             None if self.has_legacy_rows(&conn)? => {
-                read_value_on_connection(&conn, &legacy_storage_key, label)?
+                let legacy = build_key_legacy(label.as_bytes(), key);
+                read_value_on_connection(&conn, &legacy, label)?
             }
-            None => None,
+            value => value,
         };
         value
-            .map(|value| SerializedList::deserialize(label, value.as_slice()))
+            .map(|value| decode_value(value.as_slice()))
             .transpose()
     }
 
@@ -578,17 +540,7 @@ impl SqliteOpenMlsStorage {
         label: OpenMlsValueLabel,
         key: Vec<u8>,
     ) -> Result<Option<T>, SqliteOpenMlsStorageError> {
-        let storage_key = build_key(label.as_bytes(), key.clone());
-        let legacy_storage_key = build_key_legacy(label.as_bytes(), key);
-        let conn = self.lock()?;
-        let value = match read_value_on_connection(&conn, &storage_key, label)? {
-            Some(value) => Some(value),
-            None if self.has_legacy_rows(&conn)? => {
-                read_value_on_connection(&conn, &legacy_storage_key, label)?
-            }
-            None => None,
-        };
-        value.map(|value| decode(value.as_slice())).transpose()
+        self.read_with_legacy_fallback(label, key, decode)
     }
 
     pub(in crate::protocol::openmls_storage) fn read_group_entity<
@@ -607,7 +559,9 @@ impl SqliteOpenMlsStorage {
         label: OpenMlsValueLabel,
         key: Vec<u8>,
     ) -> Result<Vec<T>, SqliteOpenMlsStorageError> {
-        match self.read_raw_list(label, &key)? {
+        match self.read_with_legacy_fallback(label, key, |bytes| {
+            SerializedList::deserialize(label, bytes)
+        })? {
             Some(SerializedList::Public(values)) => {
                 values.into_iter().map(|value| decode(&value)).collect()
             }
@@ -635,35 +589,13 @@ impl SqliteOpenMlsStorage {
         key: Vec<u8>,
         group_key: Option<&[u8]>,
     ) -> Result<(), SqliteOpenMlsStorageError> {
-        let storage_key = build_key(label.as_bytes(), key.clone());
-        let legacy_storage_key = build_key_legacy(label.as_bytes(), key);
-        if self.connection.is_current_thread_transaction_owner() {
-            let conn = self.lock()?;
-            let has_legacy = self.has_legacy_rows(&conn)?;
-            self.note_write(group_key);
-            delete_value_on_connection(&conn, storage_key.as_slice())?;
-            if has_legacy {
-                delete_value_on_connection(&conn, legacy_storage_key.as_slice())?;
+        self.mutate_value(label, key, group_key, |conn, current, legacy| {
+            delete_value_on_connection(conn, current)?;
+            if let Some(key) = legacy {
+                delete_value_on_connection(conn, key)?;
             }
             Ok(())
-        } else {
-            // Own a fresh transaction so the new-format row and legacy row are
-            // removed atomically; retry the whole idempotent delete on transient
-            // lock contention (issue #484).
-            retry_on_busy(|| {
-                let mut conn = self.lock()?;
-                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let has_legacy = self.has_legacy_rows(&tx)?;
-                self.note_write(group_key);
-                delete_value_on_connection(&tx, storage_key.as_slice())?;
-                if has_legacy {
-                    delete_value_on_connection(&tx, legacy_storage_key.as_slice())?;
-                }
-                tx.commit()?;
-                let _ = self.cache_committed_absence(&conn, has_legacy);
-                Ok(())
-            })
-        }
+        })
     }
 
     pub(in crate::protocol::openmls_storage) fn delete_group_value<
@@ -785,73 +717,6 @@ fn list_values_with_legacy_fallback_on_connection(
             ValueSensitivity::Secret => SerializedList::Secret(Vec::new()),
         })
     }
-}
-
-fn write_list_on_connection(
-    conn: &rusqlite::Connection,
-    label: OpenMlsValueLabel,
-    storage_key: &[u8],
-    group_key: Option<&[u8]>,
-    list: &SerializedList,
-) -> Result<(), SqliteOpenMlsStorageError> {
-    let encoded = serialize_buffer(label, list)?;
-    conn.execute_cached(
-        "INSERT OR REPLACE INTO openmls_values
-            (provider_version, label, storage_key, group_key, value)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![
-            CURRENT_VERSION,
-            label.as_bytes(),
-            storage_key,
-            group_key,
-            encoded.as_slice()
-        ],
-    )?;
-    Ok(())
-}
-
-fn append_entity_on_connection<T: Entity<CURRENT_VERSION>>(
-    conn: &rusqlite::Connection,
-    label: OpenMlsValueLabel,
-    storage_key: Vec<u8>,
-    legacy_storage_key: Option<&[u8]>,
-    group_key: Option<&[u8]>,
-    value: &T,
-) -> Result<(), SqliteOpenMlsStorageError> {
-    let mut list = list_values_with_legacy_fallback_on_connection(
-        conn,
-        storage_key.as_slice(),
-        legacy_storage_key,
-        label,
-    )?;
-    list.push(label, value)?;
-    write_list_on_connection(conn, label, storage_key.as_slice(), group_key, &list)?;
-    if let Some(key) = legacy_storage_key {
-        delete_value_on_connection(conn, key)?;
-    }
-    Ok(())
-}
-
-fn remove_entity_on_connection(
-    conn: &rusqlite::Connection,
-    label: OpenMlsValueLabel,
-    storage_key: Vec<u8>,
-    legacy_storage_key: Option<&[u8]>,
-    group_key: Option<&[u8]>,
-    encoded: &[SerializedBuffer],
-) -> Result<(), SqliteOpenMlsStorageError> {
-    let mut list = list_values_with_legacy_fallback_on_connection(
-        conn,
-        storage_key.as_slice(),
-        legacy_storage_key,
-        label,
-    )?;
-    list.remove_matching(encoded);
-    write_list_on_connection(conn, label, storage_key.as_slice(), group_key, &list)?;
-    if let Some(key) = legacy_storage_key {
-        delete_value_on_connection(conn, key)?;
-    }
-    Ok(())
 }
 
 fn delete_value_on_connection(

@@ -111,48 +111,31 @@ pub async fn drive_subject_to_quiescence(
     // prevents legacy harness adapters from substituting their historical
     // far-future one-shot drain shortcut without relying on a magic time delta.
     subject.activate_virtual_time()?;
-    let initial = subject.structural_progress()?;
-    let started_at = initial.current_monotonic_ms;
-    let mut snapshot = initial;
+    let mut snapshot = subject.structural_progress()?;
+    let started_at = snapshot.current_monotonic_ms;
     let mut iterations = 0u32;
     let mut work_units = 0u64;
 
-    loop {
+    let status = loop {
         if snapshot.is_quiescent() {
-            return Ok(observation(
-                step_index,
-                policy,
-                QuiescenceStatus::Quiescent,
-                iterations,
-                work_units,
-                started_at,
-                snapshot,
-            ));
+            break QuiescenceStatus::Quiescent;
         }
-        if !snapshot.terminal_blockers.is_empty() {
-            return Ok(blocked_observation(
-                step_index, policy, iterations, work_units, started_at, snapshot,
-            ));
-        }
-        if (snapshot.outbound_awaiting_acknowledgement > 0
-            && policy.outbound == QuiescenceOutboundPolicy::Manual)
+        if !snapshot.terminal_blockers.is_empty()
+            || (snapshot.outbound_awaiting_acknowledgement > 0
+                && policy.outbound == QuiescenceOutboundPolicy::Manual)
             || (snapshot.transport_queued_messages > 0
                 && policy.transport == QuiescenceTransportPolicy::Manual)
         {
-            return Ok(blocked_observation(
-                step_index, policy, iterations, work_units, started_at, snapshot,
-            ));
+            break QuiescenceStatus::Blocked {
+                subsystems: blocker_names(&snapshot),
+            };
         }
+        let timeout = |watchdog| QuiescenceStatus::TimedOut {
+            watchdog,
+            subsystems: blocker_names(&snapshot),
+        };
         if iterations >= policy.max_iterations {
-            return Ok(timeout_observation(
-                step_index,
-                policy,
-                QuiescenceWatchdog::Iterations,
-                iterations,
-                work_units,
-                started_at,
-                snapshot,
-            ));
+            break timeout(QuiescenceWatchdog::Iterations);
         }
 
         let will_ack = snapshot.outbound_awaiting_acknowledgement > 0
@@ -181,15 +164,7 @@ pub async fn drive_subject_to_quiescence(
             0
         });
         if planned_work > 0 && work_units.saturating_add(planned_work) > policy.max_work_units {
-            return Ok(timeout_observation(
-                step_index,
-                policy,
-                QuiescenceWatchdog::WorkUnits,
-                iterations,
-                work_units,
-                started_at,
-                snapshot,
-            ));
+            break timeout(QuiescenceWatchdog::WorkUnits);
         }
         if will_ack {
             for client in clients {
@@ -224,26 +199,10 @@ pub async fn drive_subject_to_quiescence(
             let delta = next_wake.saturating_sub(snapshot.current_monotonic_ms);
             let advanced = snapshot.current_monotonic_ms.saturating_sub(started_at);
             if advanced.saturating_add(delta) > policy.max_virtual_time_ms {
-                return Ok(timeout_observation(
-                    step_index,
-                    policy,
-                    QuiescenceWatchdog::VirtualTime,
-                    iterations,
-                    work_units,
-                    started_at,
-                    snapshot,
-                ));
+                break timeout(QuiescenceWatchdog::VirtualTime);
             }
             if work_units.saturating_add(1) > policy.max_work_units {
-                return Ok(timeout_observation(
-                    step_index,
-                    policy,
-                    QuiescenceWatchdog::WorkUnits,
-                    iterations,
-                    work_units,
-                    started_at,
-                    snapshot,
-                ));
+                break timeout(QuiescenceWatchdog::WorkUnits);
             }
             subject.advance_time(delta).await?;
             subject.tick(clients).await?;
@@ -253,76 +212,19 @@ pub async fn drive_subject_to_quiescence(
             continue;
         }
 
-        return Ok(blocked_observation(
-            step_index, policy, iterations, work_units, started_at, snapshot,
-        ));
-    }
-}
-
-fn observation(
-    step_index: usize,
-    policy: &QuiescencePolicy,
-    status: QuiescenceStatus,
-    iterations: u32,
-    work_units: u64,
-    started_at: u64,
-    final_progress: SubjectProgressSnapshot,
-) -> QuiescenceObservation {
-    QuiescenceObservation {
+        break QuiescenceStatus::Blocked {
+            subsystems: blocker_names(&snapshot),
+        };
+    };
+    Ok(QuiescenceObservation {
         step_index,
         policy: policy.clone(),
         status,
         iterations,
         work_units,
-        virtual_time_advanced_ms: final_progress
-            .current_monotonic_ms
-            .saturating_sub(started_at),
-        final_progress,
-    }
-}
-
-fn blocked_observation(
-    step_index: usize,
-    policy: &QuiescencePolicy,
-    iterations: u32,
-    work_units: u64,
-    started_at: u64,
-    final_progress: SubjectProgressSnapshot,
-) -> QuiescenceObservation {
-    let subsystems = blocker_names(&final_progress);
-    observation(
-        step_index,
-        policy,
-        QuiescenceStatus::Blocked { subsystems },
-        iterations,
-        work_units,
-        started_at,
-        final_progress,
-    )
-}
-
-fn timeout_observation(
-    step_index: usize,
-    policy: &QuiescencePolicy,
-    watchdog: QuiescenceWatchdog,
-    iterations: u32,
-    work_units: u64,
-    started_at: u64,
-    final_progress: SubjectProgressSnapshot,
-) -> QuiescenceObservation {
-    let subsystems = blocker_names(&final_progress);
-    observation(
-        step_index,
-        policy,
-        QuiescenceStatus::TimedOut {
-            watchdog,
-            subsystems,
-        },
-        iterations,
-        work_units,
-        started_at,
-        final_progress,
-    )
+        virtual_time_advanced_ms: snapshot.current_monotonic_ms.saturating_sub(started_at),
+        final_progress: snapshot,
+    })
 }
 
 fn blocker_names(snapshot: &SubjectProgressSnapshot) -> Vec<String> {

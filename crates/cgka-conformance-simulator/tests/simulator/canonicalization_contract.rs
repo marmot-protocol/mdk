@@ -75,49 +75,23 @@ fn commit_edge(
     resulting_epoch: u64,
     tip_digest: u8,
 ) -> PeeledMessage {
-    commit_edge_with_proposals(
+    commit_with_proposals(
         id,
-        branch_id,
-        parent_branch_id,
-        fork_epoch,
-        resulting_epoch,
-        tip_digest,
+        CommitEdge {
+            branch_id,
+            parent_branch_id,
+            fork_epoch,
+            source_epoch: fork_epoch,
+            resulting_epoch,
+            tip_digest,
+        },
         &[],
     )
 }
 
-fn commit_edge_with_proposals(
-    id: &str,
-    branch_id: &str,
-    parent_branch_id: Option<&str>,
-    fork_epoch: u64,
-    resulting_epoch: u64,
-    tip_digest: u8,
-    consumed_proposal_ids: &[&str],
-) -> PeeledMessage {
-    PeeledMessage {
-        message_id: id.into(),
-        group_id: "group".into(),
-        sender: b"alice".to_vec(),
-        source_epoch: fork_epoch,
-        kind: PeeledMessageKind::Commit {
-            branch_id: branch_id.into(),
-            parent_branch_id: parent_branch_id.map(str::to_owned),
-            fork_epoch,
-            resulting_epoch,
-            tip_priority: CommitOrderingPriority::Ordinary,
-            tip_digest: digest(tip_digest),
-            consumed_proposal_ids: consumed_proposal_ids
-                .iter()
-                .map(|proposal_id| (*proposal_id).to_owned())
-                .collect(),
-        },
-    }
-}
-
-struct ChildCommitEdge<'a> {
+struct CommitEdge<'a> {
     branch_id: &'a str,
-    parent_branch_id: &'a str,
+    parent_branch_id: Option<&'a str>,
     fork_epoch: u64,
     source_epoch: u64,
     resulting_epoch: u64,
@@ -133,11 +107,11 @@ fn child_commit_edge(
     resulting_epoch: u64,
     tip_digest: u8,
 ) -> PeeledMessage {
-    child_commit_edge_with_proposals(
+    commit_with_proposals(
         id,
-        ChildCommitEdge {
+        CommitEdge {
             branch_id,
-            parent_branch_id,
+            parent_branch_id: Some(parent_branch_id),
             fork_epoch,
             source_epoch,
             resulting_epoch,
@@ -147,9 +121,9 @@ fn child_commit_edge(
     )
 }
 
-fn child_commit_edge_with_proposals(
+fn commit_with_proposals(
     id: &str,
-    edge: ChildCommitEdge<'_>,
+    edge: CommitEdge<'_>,
     consumed_proposal_ids: &[&str],
 ) -> PeeledMessage {
     PeeledMessage {
@@ -159,7 +133,7 @@ fn child_commit_edge_with_proposals(
         source_epoch: edge.source_epoch,
         kind: PeeledMessageKind::Commit {
             branch_id: edge.branch_id.into(),
-            parent_branch_id: Some(edge.parent_branch_id.into()),
+            parent_branch_id: edge.parent_branch_id.map(str::to_owned),
             fork_epoch: edge.fork_epoch,
             resulting_epoch: edge.resulting_epoch,
             tip_priority: CommitOrderingPriority::Ordinary,
@@ -344,12 +318,8 @@ fn duplicate_commit_proposal_and_app_message_return_already_seen() {
     );
 }
 
-/// The losing branch is inside the rewind horizon, so a later pass holding
-/// deeper evidence can still adopt it. The application that rode it is parked
-/// with that branch's commits rather than withdrawn.
-#[test]
-fn app_message_on_a_losing_but_eligible_branch_is_parked_for_revival() {
-    let result = canonicalize(input(
+fn losing_branch_application() -> CanonicalizationInput {
+    input(
         vec![app_message(
             "losing-app",
             "mallory",
@@ -358,7 +328,15 @@ fn app_message_on_a_losing_but_eligible_branch_is_parked_for_revival() {
             Some("stored-payload"),
         )],
         vec![branch("live", 1, 3, 0x00), branch("losing", 1, 2, 0xff)],
-    ));
+    )
+}
+
+/// The losing branch is inside the rewind horizon, so a later pass holding
+/// deeper evidence can still adopt it. The application that rode it is parked
+/// with that branch's commits rather than withdrawn.
+#[test]
+fn app_message_on_a_losing_but_eligible_branch_is_parked_for_revival() {
+    let result = canonicalize(losing_branch_application());
 
     assert_eq!(result.selected_branch_id.as_deref(), Some("live"));
     assert_eq!(result.invalidated_app_messages, vec![]);
@@ -381,16 +359,7 @@ fn losing_branch_app_message_is_invalidated_with_payload_ref() {
         // The anchor has moved past both forks, so the rival branch can no
         // longer be materialized from retained state.
         state: state(3, 2),
-        ..input(
-            vec![app_message(
-                "losing-app",
-                "mallory",
-                2,
-                &["losing"],
-                Some("stored-payload"),
-            )],
-            vec![branch("live", 1, 3, 0x00), branch("losing", 1, 2, 0xff)],
-        )
+        ..losing_branch_application()
     });
 
     assert_eq!(result.selected_branch_id.as_deref(), Some("live"));
@@ -412,11 +381,11 @@ fn proposals_are_accepted_only_when_consumed_by_canonical_commits() {
             proposal("accepted-proposal", "live-parent"),
             proposal("pending-proposal", "live-parent"),
             proposal("losing-proposal", "losing-parent"),
-            child_commit_edge_with_proposals(
+            commit_with_proposals(
                 "live-commit",
-                ChildCommitEdge {
+                CommitEdge {
                     branch_id: "live-tip",
-                    parent_branch_id: "live-parent",
+                    parent_branch_id: Some("live-parent"),
                     fork_epoch: 1,
                     source_epoch: 3,
                     resulting_epoch: 4,
@@ -424,11 +393,11 @@ fn proposals_are_accepted_only_when_consumed_by_canonical_commits() {
                 },
                 &["accepted-proposal"],
             ),
-            child_commit_edge_with_proposals(
+            commit_with_proposals(
                 "losing-commit",
-                ChildCommitEdge {
+                CommitEdge {
                     branch_id: "losing-tip",
-                    parent_branch_id: "losing-parent",
+                    parent_branch_id: Some("losing-parent"),
                     fork_epoch: 1,
                     source_epoch: 3,
                     resulting_epoch: 4,
@@ -506,11 +475,11 @@ fn canonical_commit_can_close_multiple_proposal_dependencies_atomically() {
         vec![
             proposal("proposal-a", "live-parent"),
             proposal("proposal-b", "live-parent"),
-            child_commit_edge_with_proposals(
+            commit_with_proposals(
                 "multi-dependency-commit",
-                ChildCommitEdge {
+                CommitEdge {
                     branch_id: "live-tip",
-                    parent_branch_id: "live-parent",
+                    parent_branch_id: Some("live-parent"),
                     fork_epoch: 1,
                     source_epoch: 3,
                     resulting_epoch: 4,
