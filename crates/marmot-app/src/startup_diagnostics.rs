@@ -163,18 +163,10 @@ impl Active {
     /// Refresh monotonic durations without changing the stored phase or operation identity.
     fn snapshot(&self) -> NativeStartupObservation {
         let mut value = self.observation.clone();
-        value.elapsed_ms = self
-            .started
-            .elapsed()
-            .as_millis()
-            .try_into()
-            .unwrap_or(u64::MAX);
-        value.stage_elapsed_ms = self
-            .stage_started
-            .elapsed()
-            .as_millis()
-            .try_into()
-            .unwrap_or(u64::MAX);
+        let elapsed_ms =
+            |start: Instant| start.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
+        value.elapsed_ms = elapsed_ms(self.started);
+        value.stage_elapsed_ms = elapsed_ms(self.stage_started);
         value
     }
 }
@@ -186,15 +178,21 @@ pub(crate) struct NativeStartupProbe {
     generation: u64,
 }
 impl NativeStartupProbe {
+    fn current_state(&self) -> Option<std::sync::MutexGuard<'_, State>> {
+        let state = self
+            .owner
+            .as_ref()?
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        (state.enabled && state.generation == self.generation).then_some(state)
+    }
+
     /// Commit a cache miss to history, including its initial admission and current cache-wait timing.
     pub(crate) fn record_history(&self) {
-        let Some(owner) = &self.owner else {
+        let Some(mut state) = self.current_state() else {
             return;
         };
-        let mut state = owner.0.lock().unwrap_or_else(|e| e.into_inner());
-        if !state.enabled || state.generation != self.generation {
-            return;
-        }
         let Some(active) = state
             .active
             .iter_mut()
@@ -218,13 +216,9 @@ impl NativeStartupProbe {
     /// Publish fixed progress only while this scope belongs to the enabled capture generation.
     /// `completed` counts committed migration entries; failed migrations retain their version at retirement.
     pub(crate) fn progress(&self, stage: NativeStartupStage, version: Option<u32>, completed: u32) {
-        let Some(owner) = &self.owner else {
+        let Some(mut state) = self.current_state() else {
             return;
         };
-        let mut state = owner.0.lock().unwrap_or_else(|e| e.into_inner());
-        if !state.enabled || state.generation != self.generation {
-            return;
-        }
         let Some(active) = state
             .active
             .iter_mut()

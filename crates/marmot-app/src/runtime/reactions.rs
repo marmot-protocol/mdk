@@ -104,22 +104,17 @@ mod tests {
     /// Exercise the actual account-scoped materialized read, additions, retractions and target guards.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn complete_details_follow_materialized_changes_and_visibility() {
-        use crate::MarmotApp;
         use storage_sqlite::StoredAppEvent;
 
         let root = tempfile::tempdir().unwrap();
-        let app = MarmotApp::with_relays(root.path(), vec![]);
-        let account = app.account_home().create_account("alice").unwrap();
+        let (app, account) = crate::runtime::tests::relayless_alice(root.path());
         app.account_home().create_account("other").unwrap();
         let runtime = app.runtime();
         let group = "11".repeat(16);
         let target = "01".repeat(32);
-        assert!(
-            runtime
-                .message_reactions("alice", &group, &target)
-                .unwrap()
-                .is_empty()
-        );
+        let reactions =
+            |message: &str| runtime.message_reactions("alice", &group, message).unwrap();
+        assert!(reactions(&target).is_empty());
         let storage = app.account_storage("alice").unwrap().app_storage();
         let mut event = StoredAppEvent {
             group_id_hex: group.clone(),
@@ -146,7 +141,7 @@ mod tests {
             event.plaintext = emoji.into();
             storage.record_app_event(&event).unwrap();
         }
-        let participants = runtime.message_reactions("alice", &group, &target).unwrap();
+        let participants = reactions(&target);
         assert_eq!(participants.len(), 4);
         assert_eq!(participants.iter().filter(|r| r.emoji == "👍").count(), 3);
         assert!(
@@ -164,13 +159,7 @@ mod tests {
         event.message_id_hex = "06".repeat(32);
         event.recorded_at = 6;
         storage.record_app_event(&event).unwrap();
-        assert_eq!(
-            runtime
-                .message_reactions("alice", &group, &target)
-                .unwrap()
-                .len(),
-            4
-        );
+        assert_eq!(reactions(&target).len(), 4);
         // Retract both copies; the other emoji and its three participants remain.
         event.kind = 5;
         event.message_id_hex = "07".repeat(32);
@@ -179,13 +168,7 @@ mod tests {
             vec!["e".into(), "06".repeat(32)],
         ];
         storage.record_app_event(&event).unwrap();
-        assert_eq!(
-            runtime
-                .message_reactions("alice", &group, &target)
-                .unwrap()
-                .len(),
-            3
-        );
+        assert_eq!(reactions(&target).len(), 3);
         assert!(
             runtime
                 .message_reactions("other", &group, &target)
@@ -208,34 +191,17 @@ mod tests {
                 &|_, _| false,
             )
             .unwrap();
-        assert_eq!(
-            runtime
-                .message_reactions("alice", &group, &target)
-                .unwrap()
-                .len(),
-            2
-        );
+        assert_eq!(reactions(&target).len(), 2);
         block_list.event_id = "02".repeat(32);
         block_list.event_created_at = 2;
         storage
             .adopt_block_list(&block_list, &[], 2, &account.account_id_hex, &|_, _| false)
             .unwrap();
-        assert_eq!(
-            runtime
-                .message_reactions("alice", &group, &target)
-                .unwrap()
-                .len(),
-            3
-        );
+        assert_eq!(reactions(&target).len(), 3);
         storage
             .invalidate_app_event_by_message_id(&group, &target, "losing branch")
             .unwrap();
-        assert!(
-            runtime
-                .message_reactions("alice", &group, &target)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(reactions(&target).is_empty());
         // A separate deleted target and retention-pruned target cannot disclose reactors.
         for (message, prune) in [("08".repeat(32), false), ("09".repeat(32), true)] {
             event.kind = 9;
@@ -248,13 +214,7 @@ mod tests {
             event.tags = vec![vec!["e".into(), message.clone()]];
             event.plaintext = "👍".into();
             storage.record_app_event(&event).unwrap();
-            assert_eq!(
-                runtime
-                    .message_reactions("alice", &group, &message)
-                    .unwrap()
-                    .len(),
-                1
-            );
+            assert_eq!(reactions(&message).len(), 1);
             if prune {
                 storage
                     .prune_app_events_before(&group, 100, &account.account_id_hex, &|_, _| false)
@@ -264,12 +224,7 @@ mod tests {
                 event.message_id_hex = "0b".repeat(32);
                 storage.record_app_event(&event).unwrap();
             }
-            assert!(
-                runtime
-                    .message_reactions("alice", &group, &message)
-                    .unwrap()
-                    .is_empty()
-            );
+            assert!(reactions(&message).is_empty());
         }
         runtime.shutdown_and_close().await.unwrap();
     }

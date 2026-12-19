@@ -6,6 +6,52 @@
 use super::*;
 use std::sync::{Arc, Barrier};
 
+fn race<T: Send>(run: impl Fn(u8) -> T + Sync) -> [T; 8] {
+    let barrier = Barrier::new(8);
+    std::thread::scope(|scope| {
+        let tasks = std::array::from_fn(|i| {
+            let (barrier, run) = (&barrier, &run);
+            scope.spawn(move || {
+                barrier.wait();
+                run(i as u8 + 1)
+            })
+        });
+        tasks.map(|task| task.join().unwrap())
+    })
+}
+
+type SaltAttempt = (u8, Result<(), AppError>, [u8; SQLCIPHER_SALT_LEN]);
+fn assert_salt_winner(results: [SaltAttempt; 8]) {
+    let winners = results
+        .iter()
+        .filter(|(_, result, _)| result.is_ok())
+        .collect::<Vec<_>>();
+    assert_eq!(winners.len(), 1);
+    let winning_byte = winners[0].0;
+    for (_, result, salt) in results {
+        if let Err(error) = result {
+            assert!(
+                matches!(error, AppError::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists)
+            );
+        }
+        assert_eq!(salt, [winning_byte; SQLCIPHER_SALT_LEN]);
+    }
+}
+
+fn scripted_app(root: &Path) -> MarmotApp {
+    MarmotApp::with_relay(root, "wss://relay.example")
+        .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()))
+}
+
+fn setup_request() -> crate::AccountSetupRequest {
+    use cgka_traits::TransportEndpoint;
+    crate::AccountSetupRequest {
+        default_relays: vec![TransportEndpoint("wss://relay.example".into())],
+        bootstrap_relays: vec![TransportEndpoint("wss://relay.example".into())],
+        ..Default::default()
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn android_publication_does_not_unlink_a_reused_staging_name() {
@@ -36,44 +82,17 @@ fn android_publication_competing_salts_preserve_database_reopenability() {
     let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
     app.account_home().create_account("new").unwrap();
     let salt_path = sqlcipher_salt_path(&app.account_storage_path("new"));
-    let barrier = Barrier::new(8);
-    let results = std::thread::scope(|scope| {
-        let tasks: Vec<_> = (1..=8u8)
-            .map(|byte| {
-                let (app, salt_path, barrier) = (&app, &salt_path, &barrier);
-                scope.spawn(move || {
-                    barrier.wait();
-                    let result = write_private_new_using(
-                        salt_path,
-                        hex::encode([byte; SQLCIPHER_SALT_LEN]).as_bytes(),
-                        fs_private::rename_noreplace_with_lock,
-                    );
-                    let salt = read_sqlcipher_salt(salt_path).unwrap();
-                    app.account_storage("new")
-                        .expect("every opener must use the winning salt");
-                    (byte, result, salt)
-                })
-            })
-            .collect();
-        tasks
-            .into_iter()
-            .map(|task| task.join().unwrap())
-            .collect::<Vec<_>>()
-    });
-    let winners: Vec<_> = results
-        .iter()
-        .filter(|(_, result, _)| result.is_ok())
-        .collect();
-    assert_eq!(winners.len(), 1);
-    let winning_byte = winners[0].0;
-    for (_, result, salt) in results {
-        if let Err(error) = result {
-            assert!(
-                matches!(error, AppError::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists)
-            );
-        }
-        assert_eq!(salt, [winning_byte; SQLCIPHER_SALT_LEN]);
-    }
+    assert_salt_winner(race(|byte| {
+        let result = write_private_new_using(
+            &salt_path,
+            hex::encode([byte; SQLCIPHER_SALT_LEN]).as_bytes(),
+            fs_private::rename_noreplace_with_lock,
+        );
+        let salt = read_sqlcipher_salt(&salt_path).unwrap();
+        app.account_storage("new")
+            .expect("every opener must use the winning salt");
+        (byte, result, salt)
+    }));
     let bytes = fs::read(&salt_path).unwrap();
     app.close_storage().unwrap();
     let reopened = MarmotApp::with_relay(dir.path(), "wss://relay.example");
@@ -134,23 +153,7 @@ fn concurrent_first_account_opens_preserve_reopenability() {
     let dir = tempfile::tempdir().unwrap();
     let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
     app.account_home().create_account("new").unwrap();
-    let barrier = Arc::new(Barrier::new(8));
-    let results = std::thread::scope(|scope| {
-        let tasks = (0..8)
-            .map(|_| {
-                let app = &app;
-                let barrier = &barrier;
-                scope.spawn(move || {
-                    barrier.wait();
-                    app.account_storage("new")
-                })
-            })
-            .collect::<Vec<_>>();
-        tasks
-            .into_iter()
-            .map(|task| task.join().unwrap())
-            .collect::<Vec<_>>()
-    });
+    let results = race(|_| app.account_storage("new"));
     for result in results {
         result.expect("all concurrent first opens must succeed");
     }
@@ -184,11 +187,9 @@ async fn generated_account_attention_waits_for_local_readiness() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn generated_account_without_setup_context_retries_the_same_identity() {
-    use crate::{AccountSetupRequest, MarmotAppRuntime};
-    use cgka_traits::TransportEndpoint;
+    use crate::MarmotAppRuntime;
     let dir = tempfile::tempdir().unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
+    let app = scripted_app(dir.path());
     // Simulate a crash after identity creation but before setup context is saved.
     let unfinished = app.account_home().create_nostr_account_for_setup().unwrap();
     let runtime = MarmotAppRuntime::new(app.clone());
@@ -202,14 +203,7 @@ async fn generated_account_without_setup_context_retries_the_same_identity() {
             .iter()
             .all(|account| !account.running)
     );
-    let retried = runtime
-        .create_identity(AccountSetupRequest {
-            default_relays: vec![TransportEndpoint("wss://relay.example".into())],
-            bootstrap_relays: vec![TransportEndpoint("wss://relay.example".into())],
-            ..AccountSetupRequest::default()
-        })
-        .await
-        .unwrap();
+    let retried = runtime.create_identity(setup_request()).await.unwrap();
     assert_eq!(retried.account.account_id_hex, unfinished.account_id_hex);
     assert_eq!(retried.account.label, unfinished.label);
     assert_eq!(runtime.accounts().managed_accounts().unwrap().len(), 1);
@@ -249,39 +243,12 @@ fn concurrent_first_directory_opens_share_one_handle() {
 fn concurrent_private_publication_exposes_only_complete_winning_bytes() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("salt");
-    let barrier = Barrier::new(8);
-    let results = std::thread::scope(|scope| {
-        let tasks = (1..=8u8)
-            .map(|byte| {
-                let (path, barrier) = (&path, &barrier);
-                scope.spawn(move || {
-                    barrier.wait();
-                    let result = write_sqlcipher_salt(path, &[byte; SQLCIPHER_SALT_LEN]);
-                    // A losing publisher may immediately consume the winner.
-                    let salt = read_sqlcipher_salt(path).unwrap();
-                    (byte, result, salt)
-                })
-            })
-            .collect::<Vec<_>>();
-        tasks
-            .into_iter()
-            .map(|task| task.join().unwrap())
-            .collect::<Vec<_>>()
-    });
-    let winners = results
-        .iter()
-        .filter(|(_, result, _)| result.is_ok())
-        .collect::<Vec<_>>();
-    assert_eq!(winners.len(), 1);
-    let winning_byte = winners[0].0;
-    for (_, result, salt) in results {
-        if let Err(error) = result {
-            assert!(
-                matches!(error, AppError::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists)
-            );
-        }
-        assert_eq!(salt, [winning_byte; SQLCIPHER_SALT_LEN]);
-    }
+    assert_salt_winner(race(|byte| {
+        let result = write_sqlcipher_salt(&path, &[byte; SQLCIPHER_SALT_LEN]);
+        // A losing publisher may immediately consume the winner.
+        let salt = read_sqlcipher_salt(&path).unwrap();
+        (byte, result, salt)
+    }));
     assert_eq!(
         fs::read_dir(dir.path()).unwrap().count(),
         1,
@@ -314,27 +281,21 @@ fn database_lock_is_stable_across_file_creation_and_parent_aliases() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn create_with_live_attention_survives_full_runtime_restart() {
-    use crate::{AccountSetupReadiness, AccountSetupRequest, MarmotAppRuntime};
-    use cgka_traits::TransportEndpoint;
+    use crate::{AccountSetupReadiness, MarmotAppRuntime};
     use std::time::Duration;
     let dir = tempfile::tempdir().unwrap();
-    let make_app = || {
-        MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()))
-    };
-    let app = make_app();
+    let app = scripted_app(dir.path());
     let runtime = MarmotAppRuntime::new(app.clone());
-    let request = || AccountSetupRequest {
-        default_relays: vec![TransportEndpoint("wss://relay.example".into())],
-        bootstrap_relays: vec![TransportEndpoint("wss://relay.example".into())],
-        ..AccountSetupRequest::default()
-    };
-    let first = runtime.create_identity(request()).await.unwrap().account;
+    let first = runtime
+        .create_identity(setup_request())
+        .await
+        .unwrap()
+        .account;
     let mut accounts = vec![first];
     let attention = runtime.subscribe_account_attention().await.unwrap();
     for _ in 0..3 {
         let created = runtime
-            .create_identity_local_ready(request())
+            .create_identity_local_ready(setup_request())
             .await
             .unwrap();
         assert!(!accounts.iter().any(|a| a.label == created.account.label));
@@ -357,7 +318,7 @@ async fn create_with_live_attention_survives_full_runtime_restart() {
         .collect::<Vec<_>>();
     drop(attention);
     runtime.shutdown_and_close().await.unwrap();
-    let fresh = make_app();
+    let fresh = scripted_app(dir.path());
     let restarted = MarmotAppRuntime::new(fresh.clone());
     restarted.start().await.unwrap();
     assert_eq!(
@@ -385,21 +346,12 @@ async fn create_with_live_attention_survives_full_runtime_restart() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unreadable_unfinished_account_is_preserved_while_healthy_account_starts() {
-    use crate::{AccountSetupRequest, MarmotAppRuntime};
-    use cgka_traits::TransportEndpoint;
+    use crate::MarmotAppRuntime;
     let dir = tempfile::tempdir().unwrap();
-    let make_app = || {
-        MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()))
-    };
-    let app = make_app();
+    let app = scripted_app(dir.path());
     let runtime = MarmotAppRuntime::new(app.clone());
     let original = runtime
-        .create_identity(AccountSetupRequest {
-            default_relays: vec![TransportEndpoint("wss://relay.example".into())],
-            bootstrap_relays: vec![TransportEndpoint("wss://relay.example".into())],
-            ..AccountSetupRequest::default()
-        })
+        .create_identity(setup_request())
         .await
         .unwrap()
         .account;
@@ -430,7 +382,7 @@ async fn unreadable_unfinished_account_is_preserved_while_healthy_account_starts
         .account_setup_state(&unfinished.label)
         .unwrap()
         .unwrap();
-    let fresh = make_app();
+    let fresh = scripted_app(dir.path());
     let restart = MarmotAppRuntime::new(fresh.clone());
     restart.start().await.unwrap();
     let accounts = restart.accounts().managed_accounts().unwrap();

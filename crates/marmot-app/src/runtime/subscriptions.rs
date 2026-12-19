@@ -43,13 +43,20 @@ pub struct RuntimeMessagesSubscription {
     pub(crate) stopping: watch::Receiver<bool>,
 }
 
+async fn recv_until_shutdown<T>(
+    updates: &mut mpsc::Receiver<T>,
+    stopping: &mut watch::Receiver<bool>,
+) -> Option<T> {
+    tokio::select! {
+        update = updates.recv() => update,
+        _ = wait_for_runtime_shutdown(stopping) => None,
+    }
+}
+
 impl RuntimeMessagesSubscription {
     pub async fn recv(&mut self) -> Option<RuntimeMessageUpdate> {
         loop {
-            let update = tokio::select! {
-                update = self.updates.recv() => update?,
-                _ = wait_for_runtime_shutdown(&mut self.stopping) => return None,
-            };
+            let update = recv_until_shutdown(&mut self.updates, &mut self.stopping).await?;
             // Recheck queued payloads: the producer may have enqueued this
             // before a block committed. Storage errors terminate the stream so
             // callers can resubscribe; they must not silently lose one update.
@@ -1367,10 +1374,7 @@ pub struct RuntimeChatsSubscription {
 
 impl RuntimeChatsSubscription {
     pub async fn recv(&mut self) -> Option<AppGroupRecord> {
-        tokio::select! {
-            update = self.updates.recv() => update,
-            _ = wait_for_runtime_shutdown(&mut self.stopping) => None,
-        }
+        recv_until_shutdown(&mut self.updates, &mut self.stopping).await
     }
 }
 
@@ -1504,10 +1508,7 @@ impl RuntimeChatListSubscription {
     }
 
     pub async fn recv(&mut self) -> Option<RuntimeChatListUpdate> {
-        tokio::select! {
-            update = self.updates.recv() => update,
-            _ = wait_for_runtime_shutdown(&mut self.stopping) => None,
-        }
+        recv_until_shutdown(&mut self.updates, &mut self.stopping).await
     }
 }
 
@@ -1519,10 +1520,7 @@ pub struct RuntimeGroupStateSubscription {
 
 impl RuntimeGroupStateSubscription {
     pub async fn recv(&mut self) -> Option<AppGroupRecord> {
-        tokio::select! {
-            update = self.updates.recv() => update,
-            _ = wait_for_runtime_shutdown(&mut self.stopping) => None,
-        }
+        recv_until_shutdown(&mut self.updates, &mut self.stopping).await
     }
 }
 
@@ -1533,10 +1531,7 @@ pub struct RuntimeNotificationsSubscription {
 
 impl RuntimeNotificationsSubscription {
     pub async fn recv(&mut self) -> Option<NotificationUpdate> {
-        tokio::select! {
-            update = self.updates.recv() => update,
-            _ = wait_for_runtime_shutdown(&mut self.stopping) => None,
-        }
+        recv_until_shutdown(&mut self.updates, &mut self.stopping).await
     }
 }
 
@@ -1562,7 +1557,59 @@ impl RuntimeEventsSubscription {
     }
 }
 
+fn lineage_generation(app: &MarmotApp) -> u64 {
+    app.inner
+        .reinit_lineage_generation
+        .load(std::sync::atomic::Ordering::Acquire)
+}
+
+async fn lineage_head(app: &MarmotApp, label: &str, group: &str) -> Result<String, AppError> {
+    let app = app.clone();
+    let label = label.to_owned();
+    let group = group.to_owned();
+    blocking_app_task(move || app.resolve_reinit_lineage_head_hex(&label, &group)).await
+}
+
+async fn refresh_timeline_head(
+    storage: &storage_sqlite::SqliteAccountStorage,
+    wanted: &mut String,
+    current_gen: u64,
+    last_gen: &mut u64,
+) -> bool {
+    let storage = storage.clone();
+    let group = wanted.clone();
+    let Ok(head) = blocking_app_task(move || {
+        Ok(storage
+            .app_storage()
+            .resolve_reinit_lineage_head_hex(&group)?)
+    })
+    .await
+    else {
+        return false;
+    };
+    *last_gen = current_gen;
+    if head == *wanted {
+        return false;
+    }
+    *wanted = head;
+    true
+}
+
 impl MarmotAppRuntime {
+    fn subscription_open_permit(
+        &self,
+        account_id: &str,
+        label: &str,
+    ) -> Result<super::RuntimeAccountOpenPermit, AppError> {
+        let permit = self.shared.lifecycle().begin_account_open(account_id)?;
+        if self.accounts.account_is_tearing_down(account_id) {
+            return Err(AppError::AccountHome(
+                marmot_account::AccountHomeError::UnknownAccount(label.to_owned()),
+            ));
+        }
+        Ok(permit)
+    }
+
     pub async fn subscribe_messages(
         &self,
         account_ref: &str,
@@ -1570,21 +1617,11 @@ impl MarmotAppRuntime {
     ) -> Result<RuntimeMessagesSubscription, AppError> {
         self.shared.lifecycle().ensure_running()?;
         let account = self.accounts.resolve(account_ref)?;
-        let account_id_hex = account.account_id_hex.clone();
-        let mut group_id_hex = query.group_id_hex.clone();
-        let kinds = query.kinds.clone();
-        let account_label = account.label.clone();
+        let account_id_hex = account.account_id_hex;
+        let account_label = account.label;
         let app = self.accounts.app.clone();
         let mut events = self.events.subscribe();
-        let open_permit = self
-            .shared
-            .lifecycle()
-            .begin_account_open(&account_id_hex)?;
-        if self.accounts.account_is_tearing_down(&account_id_hex) {
-            return Err(AppError::AccountHome(
-                marmot_account::AccountHomeError::UnknownAccount(account_label),
-            ));
-        }
+        let open_permit = self.subscription_open_permit(&account_id_hex, &account_label)?;
         let mut stopping = self.shared.lifecycle().subscribe_shutdown();
         // Lag recovery must NOT inherit the caller's initial-replay `limit`.
         // That limit caps the *initial* snapshot to the latest N rows; reusing
@@ -1602,10 +1639,7 @@ impl MarmotAppRuntime {
         // concurrent removal drains this open before evicting caches.
         let app_for_init = app.clone();
         let account_label_for_init = account_label.clone();
-        let mut last_lineage_gen = app
-            .inner
-            .reinit_lineage_generation
-            .load(std::sync::atomic::Ordering::Acquire);
+        let mut last_lineage_gen = lineage_generation(&app);
         let (subscription_policy_storage, snapshot, resolved_group_hex) =
             blocking_app_task(move || {
                 let _permit = open_permit;
@@ -1623,10 +1657,7 @@ impl MarmotAppRuntime {
                 Ok((storage, snapshot, resolved_hex))
             })
             .await?;
-        if let Some(resolved_hex) = resolved_group_hex {
-            group_id_hex = Some(resolved_hex.clone());
-            recovery_query.group_id_hex = Some(resolved_hex);
-        }
+        recovery_query.group_id_hex = resolved_group_hex;
         let mut seen_message_ids = MessageSubscriptionSeenIds::from_ids(
             snapshot
                 .iter()
@@ -1678,13 +1709,9 @@ impl MarmotAppRuntime {
                         let account_label_for_lookup = account_label.clone();
                         let account_id_for_lookup = account_id_hex.clone();
                         let mut query_for_lookup = recovery_query.clone();
-                        let current_gen = app
-                            .inner
-                            .reinit_lineage_generation
-                            .load(std::sync::atomic::Ordering::Acquire);
-                        let refresh_group_hex = group_id_hex.clone();
+                        let current_gen = lineage_generation(&app);
                         let (resolved_head, updates) = match blocking_app_task(move || {
-                            let resolved = if let Some(wanted) = &refresh_group_hex {
+                            let resolved = if let Some(wanted) = &query_for_lookup.group_id_hex {
                                 let head = app_for_lookup.resolve_reinit_lineage_head_hex(
                                     &account_label_for_lookup,
                                     wanted,
@@ -1708,10 +1735,7 @@ impl MarmotAppRuntime {
                             Err(_) => continue,
                         };
                         last_lineage_gen = current_gen;
-                        if let Some(head) = resolved_head {
-                            group_id_hex = Some(head.clone());
-                            recovery_query.group_id_hex = Some(head);
-                        }
+                        recovery_query.group_id_hex = resolved_head;
                         for (row_cursor, update) in updates {
                             let message = update.message();
                             // Suppress pre-existing history at or below the
@@ -1744,27 +1768,13 @@ impl MarmotAppRuntime {
                 if let MarmotAppEvent::ProjectionUpdated(proj) = &event
                     && proj.account_id_hex == account_id_hex
                     && proj.update.chat_list_trigger == ChatListUpdateTrigger::Removed
-                    && let Some(ref mut wanted_hex) = group_id_hex
+                    && let Some(ref mut wanted_hex) = recovery_query.group_id_hex
                     && proj.update.group_id_hex == *wanted_hex
                 {
-                    let current_gen = app
-                        .inner
-                        .reinit_lineage_generation
-                        .load(std::sync::atomic::Ordering::Acquire);
-                    let app_for_lookup = app.clone();
-                    let label_for_lookup = account_label.clone();
-                    let wanted_for_lookup = wanted_hex.clone();
-                    if let Ok(resolved) = blocking_app_task(move || {
-                        app_for_lookup
-                            .resolve_reinit_lineage_head_hex(&label_for_lookup, &wanted_for_lookup)
-                    })
-                    .await
-                    {
+                    let current_gen = lineage_generation(&app);
+                    if let Ok(head) = lineage_head(&app, &account_label, wanted_hex).await {
                         last_lineage_gen = current_gen;
-                        if resolved != *wanted_hex {
-                            *wanted_hex = resolved.clone();
-                            recovery_query.group_id_hex = Some(resolved);
-                        }
+                        *wanted_hex = head;
                     }
                     continue;
                 }
@@ -1777,31 +1787,15 @@ impl MarmotAppRuntime {
                 let message = update.message();
                 // The consumer owns the current-policy check, including buffered
                 // payloads. Do not discard updates here on storage errors.
-                if let Some(ref mut wanted_hex) = group_id_hex {
+                if let Some(ref mut wanted_hex) = recovery_query.group_id_hex {
                     let msg_hex = hex::encode(message.group_id.as_slice());
                     if msg_hex != *wanted_hex {
-                        let current_gen = app
-                            .inner
-                            .reinit_lineage_generation
-                            .load(std::sync::atomic::Ordering::Acquire);
-                        if current_gen != last_lineage_gen {
-                            let app_for_lookup = app.clone();
-                            let label_for_lookup = account_label.clone();
-                            let wanted_for_lookup = wanted_hex.clone();
-                            if let Ok(resolved) = blocking_app_task(move || {
-                                app_for_lookup.resolve_reinit_lineage_head_hex(
-                                    &label_for_lookup,
-                                    &wanted_for_lookup,
-                                )
-                            })
-                            .await
-                            {
-                                last_lineage_gen = current_gen;
-                                if resolved != *wanted_hex {
-                                    *wanted_hex = resolved.clone();
-                                    recovery_query.group_id_hex = Some(resolved);
-                                }
-                            }
+                        let current_gen = lineage_generation(&app);
+                        if current_gen != last_lineage_gen
+                            && let Ok(head) = lineage_head(&app, &account_label, wanted_hex).await
+                        {
+                            last_lineage_gen = current_gen;
+                            *wanted_hex = head;
                         }
                         if msg_hex != *wanted_hex {
                             continue;
@@ -1812,7 +1806,7 @@ impl MarmotAppRuntime {
                 // itself; the lag-recovery path applies it through the
                 // recovery query's SQL. Both must agree, or a kind-filtered
                 // subscriber would receive every live kind.
-                if !message_kind_filter_allows(kinds.as_deref(), message.kind) {
+                if !message_kind_filter_allows(recovery_query.kinds.as_deref(), message.kind) {
                     continue;
                 }
                 let message_id = message.message_id_hex.clone();
@@ -1839,8 +1833,8 @@ impl MarmotAppRuntime {
     ) -> Result<RuntimeTimelineMessagesSubscription, AppError> {
         self.shared.lifecycle().ensure_running()?;
         let account = self.accounts.resolve(account_ref)?;
-        let account_id_hex = account.account_id_hex.clone();
-        let account_label = account.label.clone();
+        let account_id_hex = account.account_id_hex;
+        let account_label = account.label;
         let mut group_id_hex = query.group_id_hex.clone();
         let app = self.accounts.app.clone();
         let policy = app.timeline_read_policy(&account_label);
@@ -1848,23 +1842,12 @@ impl MarmotAppRuntime {
         let mut events = self.events.subscribe();
         let mut block_changes = app.inner.block_list_updates.subscribe();
         let subscription_block_changes = block_changes.clone();
-        let open_permit = self
-            .shared
-            .lifecycle()
-            .begin_account_open(&account_id_hex)?;
-        if self.accounts.account_is_tearing_down(&account_id_hex) {
-            return Err(AppError::AccountHome(
-                marmot_account::AccountHomeError::UnknownAccount(account_label),
-            ));
-        }
+        let open_permit = self.subscription_open_permit(&account_id_hex, &account_label)?;
         let mut stopping = self.shared.lifecycle().subscribe_shutdown();
         let mut snapshot_query = query.clone();
         let app_for_init = app.clone();
         let account_label_for_init = account_label.clone();
-        let mut last_lineage_gen = app
-            .inner
-            .reinit_lineage_generation
-            .load(std::sync::atomic::Ordering::Acquire);
+        let mut last_lineage_gen = lineage_generation(&app);
         let (
             policy_storage,
             policy_store_epoch,
@@ -2002,26 +1985,16 @@ impl MarmotAppRuntime {
                 };
                 let Some(event) = event else {
                     let mut refresh = TimelineSubscriptionSignal::Refresh;
-                    if let Some(ref mut wanted) = group_id_hex {
-                        let current_gen = app
-                            .inner
-                            .reinit_lineage_generation
-                            .load(std::sync::atomic::Ordering::Acquire);
-                        let storage = policy_storage.clone();
-                        let wanted_for_lookup = wanted.clone();
-                        if let Ok(new_head) = blocking_app_task(move || {
-                            Ok(storage
-                                .app_storage()
-                                .resolve_reinit_lineage_head_hex(&wanted_for_lookup)?)
-                        })
+                    if let Some(ref mut wanted) = group_id_hex
+                        && refresh_timeline_head(
+                            &policy_storage,
+                            wanted,
+                            lineage_generation(&app),
+                            &mut last_lineage_gen,
+                        )
                         .await
-                        {
-                            last_lineage_gen = current_gen;
-                            if new_head != *wanted {
-                                *wanted = new_head;
-                                refresh = TimelineSubscriptionSignal::LineageRefresh;
-                            }
-                        }
+                    {
+                        refresh = TimelineSubscriptionSignal::LineageRefresh;
                     }
                     // We may have missed projections; ask the subscription to
                     // re-materialize its current window (head or scrolled-back).
@@ -2036,35 +2009,26 @@ impl MarmotAppRuntime {
                 if update.account_id_hex == account_id_hex
                     && let Some(ref mut wanted) = group_id_hex
                 {
-                    let current_gen = app
-                        .inner
-                        .reinit_lineage_generation
-                        .load(std::sync::atomic::Ordering::Acquire);
+                    let current_gen = lineage_generation(&app);
                     let removed_wanted = update.update.chat_list_trigger
                         == ChatListUpdateTrigger::Removed
                         && update.update.group_id_hex == *wanted;
-                    if removed_wanted || current_gen != last_lineage_gen {
-                        let storage = policy_storage.clone();
-                        let wanted_for_lookup = wanted.clone();
-                        if let Ok(new_head) = blocking_app_task(move || {
-                            Ok(storage
-                                .app_storage()
-                                .resolve_reinit_lineage_head_hex(&wanted_for_lookup)?)
-                        })
+                    if (removed_wanted || current_gen != last_lineage_gen)
+                        && refresh_timeline_head(
+                            &policy_storage,
+                            wanted,
+                            current_gen,
+                            &mut last_lineage_gen,
+                        )
                         .await
+                    {
+                        // Only the fenced refresh may change the window's route.
+                        if updates_tx
+                            .send(TimelineSubscriptionSignal::LineageRefresh)
+                            .await
+                            .is_err()
                         {
-                            last_lineage_gen = current_gen;
-                            if new_head != *wanted {
-                                *wanted = new_head;
-                                // Only the fenced refresh may change the window's route.
-                                if updates_tx
-                                    .send(TimelineSubscriptionSignal::LineageRefresh)
-                                    .await
-                                    .is_err()
-                                {
-                                    return;
-                                }
-                            }
+                            return;
                         }
                     }
                 }
@@ -2127,8 +2091,8 @@ impl MarmotAppRuntime {
     ) -> Result<RuntimeChatsSubscription, AppError> {
         self.shared.lifecycle().ensure_running()?;
         let account = self.accounts.resolve(account_ref)?;
-        let account_id_hex = account.account_id_hex.clone();
-        let account_label = account.label.clone();
+        let account_id_hex = account.account_id_hex;
+        let account_label = account.label;
         let app = self.accounts.app.clone();
         let mut events = self.events.subscribe();
         let mut block_changes = app.inner.block_list_updates.subscribe();
@@ -2322,8 +2286,8 @@ impl MarmotAppRuntime {
     ) -> Result<RuntimeChatListSubscription, AppError> {
         self.shared.lifecycle().ensure_running()?;
         let account = self.accounts.resolve(account_ref)?;
-        let account_id_hex = account.account_id_hex.clone();
-        let account_label = account.label.clone();
+        let account_id_hex = account.account_id_hex;
+        let account_label = account.label;
         let app = self.accounts.app.clone();
         let mut events = self.events.subscribe();
         let mut block_changes = app.inner.block_list_updates.subscribe();
@@ -2347,6 +2311,13 @@ impl MarmotAppRuntime {
         let mut mute_expiries = chat_list_mute_expiries(&snapshot);
         let (updates_tx, updates_rx) = mpsc::channel(APP_RUNTIME_SUBSCRIPTION_BUFFER);
         tokio::spawn(async move {
+            let reload = || {
+                let app_for_lookup = app.clone();
+                let account_label_for_lookup = account_label.clone();
+                blocking_app_task(move || {
+                    app_for_lookup.chat_list(&account_label_for_lookup, include_archived)
+                })
+            };
             loop {
                 let next_mute_expiry = mute_expiries.values().copied().min();
                 let expiry_wait = async {
@@ -2432,15 +2403,8 @@ impl MarmotAppRuntime {
                 let event = match event {
                     Ok(event) => event,
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        let app_for_lookup = app.clone();
-                        let account_label_for_lookup = account_label.clone();
-                        let rows = match blocking_app_task(move || {
-                            app_for_lookup.chat_list(&account_label_for_lookup, include_archived)
-                        })
-                        .await
-                        {
-                            Ok(rows) => rows,
-                            Err(_) => continue,
+                        let Ok(rows) = reload().await else {
+                            continue;
                         };
                         mute_expiries = chat_list_mute_expiries(&rows);
                         if !reconcile_chat_list_snapshot(
@@ -2457,137 +2421,85 @@ impl MarmotAppRuntime {
                     }
                     Err(broadcast::error::RecvError::Closed) => return,
                 };
-                if let Some(update) = projection_update_from_event(&event)
-                    && update.account_id_hex == account_id_hex
-                {
-                    if matches!(
-                        update.update.chat_list_trigger,
-                        ChatListUpdateTrigger::PinOrderChanged
-                            | ChatListUpdateTrigger::ArchiveChanged
-                    ) {
-                        let app_for_lookup = app.clone();
-                        let account_label_for_lookup = account_label.clone();
-                        let rows = match blocking_app_task(move || {
-                            app_for_lookup.chat_list(&account_label_for_lookup, include_archived)
-                        })
-                        .await
-                        {
-                            Ok(rows) => rows,
-                            Err(_) => continue,
+                let (row, group_id_hex, trigger) =
+                    if let MarmotAppEvent::ProjectionUpdated(update) = event {
+                        if update.account_id_hex != account_id_hex {
+                            continue;
+                        }
+                        if matches!(
+                            update.update.chat_list_trigger,
+                            ChatListUpdateTrigger::PinOrderChanged
+                                | ChatListUpdateTrigger::ArchiveChanged
+                        ) {
+                            let Ok(rows) = reload().await else {
+                                continue;
+                            };
+                            mute_expiries = chat_list_mute_expiries(&rows);
+                            if !send_atomic_chat_list_snapshot(
+                                &updates_tx,
+                                &mut row_fingerprints,
+                                update.update.chat_list_trigger,
+                                rows,
+                            )
+                            .await
+                            {
+                                return;
+                            }
+                            continue;
+                        }
+                        (
+                            update.update.chat_list_row,
+                            update.update.group_id_hex,
+                            update.update.chat_list_trigger,
+                        )
+                    } else {
+                        let Some((event_account_id_hex, group_id)) = chat_list_event_route(&event)
+                        else {
+                            continue;
                         };
-                        mute_expiries = chat_list_mute_expiries(&rows);
-                        if !send_atomic_chat_list_snapshot(
-                            &updates_tx,
-                            &mut row_fingerprints,
-                            update.update.chat_list_trigger,
-                            rows,
-                        )
-                        .await
-                        {
+                        if event_account_id_hex != account_id_hex {
+                            continue;
+                        }
+                        let group_id_hex = hex::encode(group_id.as_slice());
+                        if runtime_shutdown_requested(&stopping) {
                             return;
                         }
-                        continue;
-                    }
-                    let Some(row) = update.update.chat_list_row.clone() else {
-                        mute_expiries.remove(&update.update.group_id_hex);
-                        if !send_chat_list_remove_update(
-                            &updates_tx,
-                            &mut row_fingerprints,
-                            update.update.chat_list_trigger,
-                            &update.update.group_id_hex,
-                        )
-                        .await
-                        {
-                            return;
-                        }
-                        continue;
+                        let app = app.clone();
+                        let label = account_label.clone();
+                        let id = group_id_hex.clone();
+                        let Ok(row) =
+                            blocking_app_task(move || app.refresh_chat_list_row(&label, &id)).await
+                        else {
+                            continue;
+                        };
+                        let trigger = match &row {
+                            None => ChatListUpdateTrigger::SnapshotRefresh,
+                            Some(row) if !include_archived && row.archived => {
+                                ChatListUpdateTrigger::Removed
+                            }
+                            Some(_) => chat_list_trigger_from_event(&event),
+                        };
+                        (row, group_id_hex, trigger)
                     };
-                    remember_chat_list_mute_expiry(&mut mute_expiries, &row);
-                    if !include_archived && row.archived {
-                        mute_expiries.remove(&row.group_id_hex);
-                        if !send_chat_list_remove_update(
+                let sent = match row {
+                    Some(row) if include_archived || !row.archived => {
+                        remember_chat_list_mute_expiry(&mut mute_expiries, &row);
+                        send_chat_list_row_update(&updates_tx, &mut row_fingerprints, trigger, row)
+                            .await
+                    }
+                    hidden => {
+                        let id = hidden.map_or(group_id_hex, |row| row.group_id_hex);
+                        mute_expiries.remove(&id);
+                        send_chat_list_remove_update(
                             &updates_tx,
                             &mut row_fingerprints,
-                            update.update.chat_list_trigger,
-                            &row.group_id_hex,
+                            trigger,
+                            &id,
                         )
                         .await
-                        {
-                            return;
-                        }
-                        continue;
                     }
-                    if !send_chat_list_row_update(
-                        &updates_tx,
-                        &mut row_fingerprints,
-                        update.update.chat_list_trigger,
-                        row,
-                    )
-                    .await
-                    {
-                        return;
-                    }
-                    continue;
-                }
-                let Some((event_account_id_hex, group_id)) = chat_list_event_route(&event) else {
-                    continue;
                 };
-                if event_account_id_hex != account_id_hex {
-                    continue;
-                }
-                let group_id_hex = hex::encode(group_id.as_slice());
-                let app_for_lookup = app.clone();
-                let account_label_for_lookup = account_label.clone();
-                let group_id_hex_for_lookup = group_id_hex.clone();
-                if runtime_shutdown_requested(&stopping) {
-                    return;
-                }
-                let row = match blocking_app_task(move || {
-                    app_for_lookup
-                        .refresh_chat_list_row(&account_label_for_lookup, &group_id_hex_for_lookup)
-                })
-                .await
-                {
-                    Ok(row) => row,
-                    Err(_) => continue,
-                };
-                let Some(row) = row else {
-                    mute_expiries.remove(&group_id_hex);
-                    if !send_chat_list_remove_update(
-                        &updates_tx,
-                        &mut row_fingerprints,
-                        ChatListUpdateTrigger::SnapshotRefresh,
-                        &group_id_hex,
-                    )
-                    .await
-                    {
-                        return;
-                    }
-                    continue;
-                };
-                remember_chat_list_mute_expiry(&mut mute_expiries, &row);
-                if !include_archived && row.archived {
-                    mute_expiries.remove(&row.group_id_hex);
-                    if !send_chat_list_remove_update(
-                        &updates_tx,
-                        &mut row_fingerprints,
-                        ChatListUpdateTrigger::Removed,
-                        &row.group_id_hex,
-                    )
-                    .await
-                    {
-                        return;
-                    }
-                    continue;
-                }
-                if !send_chat_list_row_update(
-                    &updates_tx,
-                    &mut row_fingerprints,
-                    chat_list_trigger_from_event(&event),
-                    row,
-                )
-                .await
-                {
+                if !sent {
                     return;
                 }
             }
@@ -2606,22 +2518,18 @@ impl MarmotAppRuntime {
     ) -> Result<RuntimeGroupStateSubscription, AppError> {
         self.shared.lifecycle().ensure_running()?;
         let account = self.accounts.resolve(account_ref)?;
-        let account_id_hex = account.account_id_hex.clone();
-        let account_label = account.label.clone();
+        let account_id_hex = account.account_id_hex;
+        let account_label = account.label;
         let app = self.accounts.app.clone();
         let group_id_hex = normalize_group_id_hex_app(group_id_hex)?;
-        let _ = hex::decode(&group_id_hex)?;
         let mut events = self.events.subscribe();
         let mut stopping = self.shared.lifecycle().subscribe_shutdown();
         // Read before the snapshot so a stitch racing the snapshot still advances
         // the generation this loop compares against.
-        let mut last_lineage_gen = app
-            .inner
-            .reinit_lineage_generation
-            .load(std::sync::atomic::Ordering::Acquire);
+        let mut last_lineage_gen = lineage_generation(&app);
         let app_for_snapshot = app.clone();
         let account_label_for_snapshot = account_label.clone();
-        let group_id_hex_for_snapshot = group_id_hex.clone();
+        let group_id_hex_for_snapshot = group_id_hex;
         let snapshot = blocking_app_task(move || {
             app_for_snapshot
                 .group(&account_label_for_snapshot, &group_id_hex_for_snapshot)?
@@ -2639,76 +2547,28 @@ impl MarmotAppRuntime {
                     _ = wait_for_runtime_shutdown(&mut stopping) => return,
                     _ = updates_tx.closed() => return,
                     event = events.recv() => match event {
-                        Ok(event) => event,
-                        Err(broadcast::error::RecvError::Lagged(_)) => {
-                            let app_for_lookup = app.clone();
-                            let account_label_for_lookup = account_label.clone();
-                            let group_id_hex_for_lookup = group_id_hex.clone();
-                            let group = match blocking_app_task(move || {
-                                app_for_lookup
-                                    .group(&account_label_for_lookup, &group_id_hex_for_lookup)
-                            })
-                            .await
-                            {
-                                Ok(Some(group)) => group,
-                                Ok(None) => {
-                                    if !emit_missing_group_state(
-                                        &updates_tx,
-                                        &mut last_group,
-                                    )
-                                    .await
-                                    {
-                                        return;
-                                    }
-                                    continue;
-                                }
-                                Err(_) => continue,
-                            };
-                            if group.group_id_hex != group_id_hex
-                                && let Ok(bytes) = hex::decode(&group.group_id_hex)
-                            {
-                                group_id_hex = group.group_id_hex.clone();
-                                group_id = GroupId::new(bytes);
-                            }
-                            if group == last_group {
-                                continue;
-                            }
-                            last_group = group.clone();
-                            if updates_tx.send(group).await.is_err() {
-                                return;
-                            }
-                            continue;
-                        }
+                        Ok(event) => Some(event),
+                        Err(broadcast::error::RecvError::Lagged(_)) => None,
                         Err(broadcast::error::RecvError::Closed) => return,
                     },
                 };
-                let event_matches = |group_id: &GroupId, group_id_hex: &str| {
-                    runtime_group_event_route(&event)
-                        .is_some_and(|(acc, ev_gid)| acc == account_id_hex && ev_gid == group_id)
-                        || projection_update_from_event(&event).is_some_and(|u| {
+                let lookup_gen = if let Some(event) = event {
+                    let event_matches = |group_id: &GroupId, group_id_hex: &str| {
+                        runtime_group_event_route(&event).is_some_and(|(acc, ev_gid)| {
+                            acc == account_id_hex && ev_gid == group_id
+                        }) || projection_update_from_event(&event).is_some_and(|u| {
                             u.account_id_hex == account_id_hex
                                 && u.update.group_id_hex == group_id_hex
                         })
-                };
-                let mut matches = event_matches(&group_id, &group_id_hex);
-                if !matches {
-                    // A missed or failed head lookup must not strand this stream on a
-                    // superseded predecessor: re-resolve once per lineage generation.
-                    let current_gen = app
-                        .inner
-                        .reinit_lineage_generation
-                        .load(std::sync::atomic::Ordering::Acquire);
-                    if current_gen != last_lineage_gen {
-                        let app_for_lookup = app.clone();
-                        let label_for_lookup = account_label.clone();
-                        let wanted_for_lookup = group_id_hex.clone();
-                        if let Ok(head) = blocking_app_task(move || {
-                            app_for_lookup.resolve_reinit_lineage_head_hex(
-                                &label_for_lookup,
-                                &wanted_for_lookup,
-                            )
-                        })
-                        .await
+                    };
+                    let mut matches = event_matches(&group_id, &group_id_hex);
+                    if !matches {
+                        // A missed or failed head lookup must not strand this stream on a
+                        // superseded predecessor: re-resolve once per lineage generation.
+                        let current_gen = lineage_generation(&app);
+                        if current_gen != last_lineage_gen
+                            && let Ok(head) =
+                                lineage_head(&app, &account_label, &group_id_hex).await
                         {
                             last_lineage_gen = current_gen;
                             if head != group_id_hex
@@ -2720,18 +2580,17 @@ impl MarmotAppRuntime {
                             }
                         }
                     }
-                }
-                if !matches {
-                    continue;
-                }
-                let lookup_gen = app
-                    .inner
-                    .reinit_lineage_generation
-                    .load(std::sync::atomic::Ordering::Acquire);
+                    if !matches {
+                        continue;
+                    }
+                    Some(lineage_generation(&app))
+                } else {
+                    None
+                };
                 let app_for_lookup = app.clone();
                 let account_label_for_lookup = account_label.clone();
                 let group_id_hex_for_lookup = group_id_hex.clone();
-                if runtime_shutdown_requested(&stopping) {
+                if lookup_gen.is_some() && runtime_shutdown_requested(&stopping) {
                     return;
                 }
                 let group = match blocking_app_task(move || {
@@ -2749,7 +2608,9 @@ impl MarmotAppRuntime {
                     Err(_) => continue,
                 };
                 // `group()` resolved the current head as of `lookup_gen`.
-                last_lineage_gen = lookup_gen;
+                if let Some(generation) = lookup_gen {
+                    last_lineage_gen = generation;
+                }
                 if group.group_id_hex != group_id_hex
                     && let Ok(bytes) = hex::decode(&group.group_id_hex)
                 {
