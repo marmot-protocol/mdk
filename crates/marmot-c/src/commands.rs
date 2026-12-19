@@ -3034,6 +3034,67 @@ pub unsafe extern "C" fn marmot_upload_profile_image(
     })
 }
 
+/// Save a network policy on this client's root while it is open, writing a
+/// `MarmotNetworkPolicySave` to `out_saved`. `marmot_client_shutdown_and_close`
+/// waits for a save in progress, and a save after it starts is refused, so no
+/// save still holds the root once the close returns. Use this rather than
+/// `marmot_set_network_policy` once a client exists.
+///
+/// # Safety
+/// `client` must be a live handle; `policy` must point to a readable record
+/// whose strings are valid for the call; `out_saved` must be writable and is
+/// cleared before work begins.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn marmot_client_set_network_policy(
+    client: *const MarmotClient,
+    policy: *const crate::network::MarmotNetworkPolicy,
+    out_saved: *mut crate::network::MarmotNetworkPolicySave,
+) -> MarmotStatus {
+    ffi_guard(|| {
+        try_arg!(unsafe { crate::preflight_out(out_saved) });
+        let client = try_arg!(unsafe { client_ref(client) });
+        let policy = try_arg!(unsafe { crate::network::policy_from_c(policy) });
+        match client.marmot.set_network_policy(policy) {
+            Ok(saved) => match unsafe { write_out(out_saved, saved.into()) } {
+                Ok(()) => MarmotStatus::Ok,
+                Err(status) => status,
+            },
+            Err(error) => status_from_error(&error),
+        }
+    })
+}
+
+/// Read this client's saved network policy while it is open. NULL with OK
+/// means no saved override. Credentials are never returned. Free a non-NULL
+/// result with `marmot_network_status_free`.
+/// `marmot_client_shutdown_and_close` waits for the storage read, and a load
+/// after it starts is refused. Use this rather than
+/// `marmot_load_network_policy` once a client exists.
+///
+/// # Safety
+/// `client` must be a live handle; `out_policy` must be writable and is
+/// cleared before work begins.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn marmot_client_load_network_policy(
+    client: *const MarmotClient,
+    out_policy: *mut *mut crate::network::MarmotNetworkStatus,
+) -> MarmotStatus {
+    ffi_guard(|| {
+        try_arg!(unsafe { crate::preflight_out_ptr(out_policy) });
+        let client = try_arg!(unsafe { client_ref(client) });
+        match client.marmot.load_network_policy() {
+            Ok(policy) => {
+                let policy = policy.map_or(std::ptr::null_mut(), |policy| {
+                    crate::memory::boxed(crate::network::MarmotNetworkStatus::from(policy))
+                });
+                unsafe { out_policy.write(policy) };
+                MarmotStatus::Ok
+            }
+            Err(error) => status_from_error(&error),
+        }
+    })
+}
+
 /// Whether this client's storage has been closed (by
 /// `marmot_client_shutdown_and_close`). Writes to `out_closed`.
 ///
@@ -5822,4 +5883,108 @@ pub unsafe extern "C" fn marmot_revalidate_chat_list_query_ids(
             )
         }
     })
+}
+
+#[cfg(test)]
+mod network_policy_admission_tests {
+    use super::{marmot_client_load_network_policy, marmot_client_set_network_policy};
+    use crate::MarmotStatus;
+    use crate::network::{MarmotNetworkMode, MarmotNetworkPolicy, MarmotNetworkPolicySave};
+    use marmot_uniffi::{Marmot, MarmotKitError, SecretStore};
+    use std::sync::Arc;
+
+    /// The policy calls never reach the secret store.
+    struct NoSecrets;
+    impl SecretStore for NoSecrets {
+        fn has_secret_for_label(&self, _: String) -> Result<bool, MarmotKitError> {
+            Ok(false)
+        }
+        fn has_secret_for_account_id(&self, _: String) -> Result<bool, MarmotKitError> {
+            Ok(false)
+        }
+        fn write_secret(&self, _: String, _: String, _: String) -> Result<(), MarmotKitError> {
+            unreachable!("network policy tests store no account secret")
+        }
+        fn load_secret(&self, _: String, _: String) -> Result<String, MarmotKitError> {
+            unreachable!("network policy tests store no account secret")
+        }
+        fn remove_secret(&self, _: String, _: String) -> Result<(), MarmotKitError> {
+            unreachable!("network policy tests store no account secret")
+        }
+    }
+
+    fn policy(mode: MarmotNetworkMode) -> MarmotNetworkPolicy {
+        MarmotNetworkPolicy {
+            mode: mode as u32,
+            proxy_endpoint: c"127.0.0.1:9050".as_ptr(),
+            username: c"".as_ptr(),
+            password: c"".as_ptr(),
+            tor_egress: 0,
+        }
+    }
+
+    /// Once shutdown has started, but before storage closes, the client
+    /// methods refuse rather than reach the still-open store, and the saved
+    /// policy is unchanged.
+    #[test]
+    fn client_policy_calls_are_refused_once_shutdown_starts() {
+        let _guard = crate::memory::audit::test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let marmot = Marmot::new_with_options(
+            dir.path().to_str().unwrap().into(),
+            Vec::new(),
+            marmot_uniffi::RelayPolicyFfi::PublicOnly,
+            Some(Arc::new(NoSecrets)),
+            marmot_uniffi::marmot_deployment_white_noise(),
+        )
+        .unwrap();
+        let client = crate::MarmotClient { runtime, marmot };
+        let mut saved = MarmotNetworkPolicySave::Installed;
+        assert_eq!(
+            unsafe {
+                marmot_client_set_network_policy(
+                    &client,
+                    &policy(MarmotNetworkMode::Required),
+                    &mut saved,
+                )
+            },
+            MarmotStatus::Ok
+        );
+
+        // Non-terminal shutdown stops admission and leaves storage open: the
+        // window terminal shutdown spends before it closes storage.
+        client.block_on(client.marmot.shutdown());
+        assert!(!client.marmot.storage_is_closed());
+
+        assert_eq!(
+            unsafe {
+                marmot_client_set_network_policy(
+                    &client,
+                    &policy(MarmotNetworkMode::Off),
+                    &mut saved,
+                )
+            },
+            MarmotStatus::RuntimeStopping
+        );
+        let _ = crate::status::take_last_error();
+        let mut loaded = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { marmot_client_load_network_policy(&client, &mut loaded) },
+            MarmotStatus::RuntimeStopping
+        );
+        let _ = crate::status::take_last_error();
+        assert!(loaded.is_null());
+
+        client.block_on(client.marmot.shutdown_and_close()).unwrap();
+        drop(client);
+        let stored = marmot_uniffi::load_network_policy(dir.path().to_str().unwrap().into())
+            .unwrap()
+            .expect("the first save remains");
+        assert_eq!(stored.mode, marmot_uniffi::NetworkModeFfi::Required);
+    }
 }

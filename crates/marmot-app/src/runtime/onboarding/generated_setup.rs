@@ -689,11 +689,14 @@ mod selection_tests {
             dir.path(),
             Arc::new(marmot_account::LocalFileSecretStore::new(dir.path())),
         );
-        let runtime = MarmotAppRuntime::new(MarmotApp::with_relays_and_account_home(
-            dir.path(),
-            vec!["wss://original.example".into()],
-            home,
-        ));
+        let runtime = MarmotAppRuntime::new(
+            MarmotApp::with_relays_and_account_home(
+                dir.path(),
+                vec!["wss://original.example".into()],
+                home,
+            )
+            .unwrap(),
+        );
         let request = |relay: &str| AccountSetupRequest {
             default_relays: vec![TransportEndpoint(relay.into())],
             bootstrap_relays: vec![TransportEndpoint(relay.into())],

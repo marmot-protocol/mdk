@@ -179,7 +179,8 @@ wn reset --confirm
 - `export-nsec` exists for command-shape compatibility but returns `private_key_export_disabled`; this CLI never prints
   private keys.
 - `accounts create` is kept as a compatibility/repair surface; new setup flows should use `create-identity` or `login`.
-- `reset --confirm` deletes all local White Noise CLI data.
+- `reset --confirm` deletes local White Noise CLI data but keeps the home directory and its runtime lock file.
+  Stop the daemon and any other command using that home before resetting it.
 
 ### KeyPackages
 

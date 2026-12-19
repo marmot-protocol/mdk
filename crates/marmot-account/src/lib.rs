@@ -5,6 +5,9 @@
 //! account-device runtime that drives a session over a transport lives in
 //! `marmot-session`.
 
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod android_keyring_model;
 mod error;
 mod home;
 mod io;
@@ -18,4 +21,7 @@ pub use home::{
     EXTERNAL_SQLCIPHER_SECRET_FILE, ExternalSecretMode, ExternalSetupOrigin, Nip46Removal,
     Nip46SessionRecord, Nip46SessionWrite, NostrAccountImport, PendingCredentialCleanupReport,
 };
-pub use secret_store::{AccountSecretStore, KeychainSecretStore, LocalFileSecretStore};
+pub use secret_store::{
+    AccountSecretStore, KeychainSecretStore, LocalFileSecretStore, NetworkPolicyKey,
+    NetworkPolicyKeyStore,
+};

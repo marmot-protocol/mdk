@@ -2128,6 +2128,26 @@ impl MarmotAppRuntime {
         self.shared.lifecycle().is_stopping()
     }
 
+    /// [`MarmotApp::set_network_policy`] for runtime work: refused with
+    /// [`AppError::RuntimeStopping`] once shutdown has started, so a terminal
+    /// [`Self::shutdown_and_close`] cannot race a save into the root it is
+    /// releasing. An admitted save keeps the app's storage admission, which
+    /// the close waits for.
+    pub fn set_network_policy(
+        &self,
+        policy: &crate::NetworkPolicy,
+    ) -> Result<crate::NetworkPolicySave, AppError> {
+        self.shared.lifecycle().ensure_running()?;
+        self.accounts.app.set_network_policy(policy)
+    }
+
+    /// [`MarmotApp::load_network_policy`] with the same runtime admission as
+    /// [`Self::set_network_policy`].
+    pub fn load_network_policy(&self) -> Result<Option<crate::NetworkPolicy>, AppError> {
+        self.shared.lifecycle().ensure_running()?;
+        self.accounts.app.load_network_policy()
+    }
+
     /// Starts the runtime through local account readiness.
     ///
     /// A successful return guarantees that persisted account state is
@@ -11347,3 +11367,6 @@ pub use account_attachment_history::{
     AccountAttachmentCursor, AccountAttachmentEntry, AccountAttachmentPage,
     AccountAttachmentPageRead, AccountAttachmentQuery, AccountAttachmentVersion,
 };
+
+#[cfg(test)]
+mod network_policy_admission_tests;

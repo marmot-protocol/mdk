@@ -256,7 +256,8 @@ fn open_ranking_without_profile_relays_is_disabled_when_set_through_the_field() 
         vec!["wss://relay.example".into()],
         AccountHome::open(dir.path().join("with-home")),
         config,
-    );
+    )
+    .unwrap();
     assert_eq!(with_home.deployment().open_ranking, None);
 }
 
