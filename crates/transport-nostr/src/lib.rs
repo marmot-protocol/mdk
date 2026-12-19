@@ -338,81 +338,8 @@ impl Drop for ManagedSdkPublishClient {
     }
 }
 
-#[async_trait]
-impl NostrRelayClient for ManagedSdkPublishClient {
-    fn relay_notification_source(&self) -> Option<Arc<dyn NostrRelayNotificationSource>> {
-        self.inner.relay_notification_source()
-    }
-
-    fn relay_connection(
-        &self,
-        account: &MemberId,
-        endpoint: &TransportEndpoint,
-    ) -> Option<RelayConnection> {
-        self.inner.relay_connection(account, endpoint)
-    }
-
-    async fn reply_sent_nothing(
-        &self,
-        account: Option<&MemberId>,
-        endpoint: &TransportEndpoint,
-        subscription_id: &str,
-    ) -> bool {
-        self.inner
-            .reply_sent_nothing(account, endpoint, subscription_id)
-            .await
-    }
-
-    fn notification_loss(
-        &self,
-    ) -> Result<
-        tokio::sync::watch::Receiver<Option<NostrNotificationLoss>>,
-        NostrNotificationLossError,
-    > {
-        self.inner.notification_loss()
-    }
-
-    async fn notification_loss_for_account(
-        &self,
-        account_id: &MemberId,
-    ) -> Result<
-        tokio::sync::watch::Receiver<Option<NostrNotificationLoss>>,
-        NostrNotificationLossError,
-    > {
-        self.inner.notification_loss_for_account(account_id).await
-    }
-
-    async fn subscribe(
-        &self,
-        subscription: NostrSubscription,
-    ) -> Result<(), TransportAdapterError> {
-        self.inner.subscribe(subscription).await
-    }
-
-    async fn subscribe_reporting(
-        &self,
-        subscription: NostrSubscription,
-    ) -> Result<NostrSubscribeReport, TransportAdapterError> {
-        self.inner.subscribe_reporting(subscription).await
-    }
-
-    async fn unsubscribe(
-        &self,
-        subscription: NostrSubscription,
-    ) -> Result<(), TransportAdapterError> {
-        self.inner.unsubscribe(subscription).await
-    }
-
-    async fn unsubscribe_account(
-        &self,
-        account_id: &MemberId,
-        replacements: &[NostrSubscription],
-    ) -> Result<(), TransportAdapterError> {
-        self.inner
-            .unsubscribe_account(account_id, replacements)
-            .await
-    }
-
+known_limits::impl_publish_client! {
+    ManagedSdkPublishClient,
     async fn publish_event(
         &self,
         endpoints: &[TransportEndpoint],
@@ -422,13 +349,6 @@ impl NostrRelayClient for ManagedSdkPublishClient {
         self.inner
             .publish_event(endpoints, event, required_acks)
             .await
-    }
-
-    async fn connect_for_publish(
-        &self,
-        endpoint: &TransportEndpoint,
-    ) -> Result<(), TransportEndpointFailure> {
-        self.inner.connect_for_publish(endpoint).await
     }
 
     async fn publish_event_for_account(
@@ -3231,24 +3151,7 @@ impl RelayPlaneHealth {
             notification_forwarder_lagged_notifications: forwarder.lagged_notifications,
             notification_forwarder_panics: forwarder.panics,
             notification_forwarder_unexpected_exits: forwarder.unexpected_exits,
-            account_delivery_queue_depth: account_delivery.queue_depth,
-            account_delivery_max_queue_depth: account_delivery.max_queue_depth,
-            account_delivery_dropped: account_delivery.dropped,
-            account_delivery_spilled: account_delivery.spilled,
-            account_delivery_spill_already_seen: account_delivery.spill_already_seen,
-            account_delivery_recovery_attempts: account_delivery.recovery_attempts,
-            account_delivery_recovery_successes: account_delivery.recovery_successes,
-            account_delivery_recovery_failures: account_delivery.recovery_failures,
-            account_delivery_recovery_elapsed_ms: account_delivery.recovery_elapsed_ms,
-            directory_inflight_fetches: directory.inflight_fetches,
-            directory_active_subscriptions: directory.active_subscriptions,
-            directory_auth_required_routes: directory.auth_required_routes,
-            directory_completed_fetches: directory.completed_fetches,
-            directory_coalesced_waiters: directory.coalesced_waiters,
-            directory_failed_fetches: directory.failed_fetches,
-            directory_completed_subscription_syncs: directory.completed_subscription_syncs,
-            directory_subscriptions_created: directory.subscriptions_created,
-            directory_subscriptions_removed: directory.subscriptions_removed,
+            ..Self::from_directory(directory, account_delivery)
         }
     }
 

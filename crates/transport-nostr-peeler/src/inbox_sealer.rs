@@ -2440,58 +2440,58 @@ mod tests {
         )
     }
 
-    #[tokio::test]
-    async fn pq_welcome_442_round_trip_zero_signer_calls_ephemeral_seal_and_exact_sealed_len() {
-        #[derive(Debug)]
-        struct UnreachableSenderSigner;
+    #[derive(Debug)]
+    struct UnreachableSenderSigner;
 
-        impl crate::MarmotNostrSigner for UnreachableSenderSigner {
-            fn get_public_key(
-                &self,
-            ) -> crate::SignerFuture<'_, Result<PublicKey, crate::MarmotSignerError>> {
-                Box::pin(async { Err(crate::MarmotSignerError::new("must not call signer")) })
-            }
-
-            fn sign_event(
-                &self,
-                _unsigned: UnsignedEvent,
-            ) -> crate::SignerFuture<'_, Result<Event, crate::MarmotSignerError>> {
-                Box::pin(async { Err(crate::MarmotSignerError::new("must not call signer")) })
-            }
-
-            fn nip04_encrypt<'a>(
-                &'a self,
-                _public_key: &'a PublicKey,
-                _content: &'a str,
-            ) -> crate::SignerFuture<'a, Result<String, crate::MarmotSignerError>> {
-                Box::pin(async { Err(crate::MarmotSignerError::new("must not call signer")) })
-            }
-
-            fn nip04_decrypt<'a>(
-                &'a self,
-                _public_key: &'a PublicKey,
-                _payload: &'a str,
-            ) -> crate::SignerFuture<'a, Result<String, crate::MarmotSignerError>> {
-                Box::pin(async { Err(crate::MarmotSignerError::new("must not call signer")) })
-            }
-
-            fn nip44_encrypt<'a>(
-                &'a self,
-                _recipient: &'a PublicKey,
-                _plaintext: &'a str,
-            ) -> crate::SignerFuture<'a, Result<String, crate::MarmotSignerError>> {
-                Box::pin(async { Err(crate::MarmotSignerError::new("must not call signer")) })
-            }
-
-            fn nip44_decrypt<'a>(
-                &'a self,
-                _sender: &'a PublicKey,
-                _ciphertext: &'a str,
-            ) -> crate::SignerFuture<'a, Result<String, crate::MarmotSignerError>> {
-                Box::pin(async { Err(crate::MarmotSignerError::new("must not call signer")) })
-            }
+    impl crate::MarmotNostrSigner for UnreachableSenderSigner {
+        fn get_public_key(
+            &self,
+        ) -> crate::SignerFuture<'_, Result<PublicKey, crate::MarmotSignerError>> {
+            Box::pin(async { Err(crate::MarmotSignerError::new("must not call signer")) })
         }
 
+        fn sign_event(
+            &self,
+            _unsigned: UnsignedEvent,
+        ) -> crate::SignerFuture<'_, Result<Event, crate::MarmotSignerError>> {
+            Box::pin(async { Err(crate::MarmotSignerError::new("must not call signer")) })
+        }
+
+        fn nip04_encrypt<'a>(
+            &'a self,
+            _public_key: &'a PublicKey,
+            _content: &'a str,
+        ) -> crate::SignerFuture<'a, Result<String, crate::MarmotSignerError>> {
+            Box::pin(async { Err(crate::MarmotSignerError::new("must not call signer")) })
+        }
+
+        fn nip04_decrypt<'a>(
+            &'a self,
+            _public_key: &'a PublicKey,
+            _payload: &'a str,
+        ) -> crate::SignerFuture<'a, Result<String, crate::MarmotSignerError>> {
+            Box::pin(async { Err(crate::MarmotSignerError::new("must not call signer")) })
+        }
+
+        fn nip44_encrypt<'a>(
+            &'a self,
+            _recipient: &'a PublicKey,
+            _plaintext: &'a str,
+        ) -> crate::SignerFuture<'a, Result<String, crate::MarmotSignerError>> {
+            Box::pin(async { Err(crate::MarmotSignerError::new("must not call signer")) })
+        }
+
+        fn nip44_decrypt<'a>(
+            &'a self,
+            _sender: &'a PublicKey,
+            _ciphertext: &'a str,
+        ) -> crate::SignerFuture<'a, Result<String, crate::MarmotSignerError>> {
+            Box::pin(async { Err(crate::MarmotSignerError::new("must not call signer")) })
+        }
+    }
+
+    #[tokio::test]
+    async fn pq_welcome_442_round_trip_zero_signer_calls_ephemeral_seal_and_exact_sealed_len() {
         let receiver = Keys::generate();
         let receiver_member = MemberId::new(receiver.public_key().to_bytes().to_vec());
         let (target_a, local_a) = test_wrap_keypair(
@@ -2919,56 +2919,6 @@ mod tests {
 
     #[tokio::test]
     async fn pq_welcome_442_reinit_delivery_kind_2_cross_binding_fallback_and_strict_policy() {
-        #[derive(Debug)]
-        struct UnreachableSenderSigner;
-
-        impl crate::MarmotNostrSigner for UnreachableSenderSigner {
-            fn get_public_key(
-                &self,
-            ) -> crate::SignerFuture<'_, Result<PublicKey, crate::MarmotSignerError>> {
-                Box::pin(async { Err(crate::MarmotSignerError::new("must not call signer")) })
-            }
-
-            fn sign_event(
-                &self,
-                _unsigned: UnsignedEvent,
-            ) -> crate::SignerFuture<'_, Result<Event, crate::MarmotSignerError>> {
-                Box::pin(async { Err(crate::MarmotSignerError::new("must not call signer")) })
-            }
-
-            fn nip04_encrypt<'a>(
-                &'a self,
-                _public_key: &'a PublicKey,
-                _content: &'a str,
-            ) -> crate::SignerFuture<'a, Result<String, crate::MarmotSignerError>> {
-                Box::pin(async { Err(crate::MarmotSignerError::new("must not call signer")) })
-            }
-
-            fn nip04_decrypt<'a>(
-                &'a self,
-                _public_key: &'a PublicKey,
-                _payload: &'a str,
-            ) -> crate::SignerFuture<'a, Result<String, crate::MarmotSignerError>> {
-                Box::pin(async { Err(crate::MarmotSignerError::new("must not call signer")) })
-            }
-
-            fn nip44_encrypt<'a>(
-                &'a self,
-                _recipient: &'a PublicKey,
-                _plaintext: &'a str,
-            ) -> crate::SignerFuture<'a, Result<String, crate::MarmotSignerError>> {
-                Box::pin(async { Err(crate::MarmotSignerError::new("must not call signer")) })
-            }
-
-            fn nip44_decrypt<'a>(
-                &'a self,
-                _sender: &'a PublicKey,
-                _ciphertext: &'a str,
-            ) -> crate::SignerFuture<'a, Result<String, crate::MarmotSignerError>> {
-                Box::pin(async { Err(crate::MarmotSignerError::new("must not call signer")) })
-            }
-        }
-
         let sender = Keys::generate();
         let receiver = Keys::generate();
         let receiver_member = MemberId::new(receiver.public_key().to_bytes().to_vec());

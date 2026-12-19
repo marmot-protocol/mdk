@@ -598,17 +598,10 @@ async fn an_auth_hint_leaves_the_slice_owed() {
     );
 }
 
-/// A relay that answers each REQ whose number `challenged` lists with the
-/// oldest `before_auth` of the events its `since`/`until` match, a new AUTH
-/// challenge and NIP-67 `auth`, holding the rest back until the client
-/// authenticates again. Once authenticated it answers each other REQ with the
-/// newest `cap` of them: a cap it publishes nowhere. A REQ sent while it
-/// awaits AUTH is refused.
-async fn auth_gated_clamping_relay(
-    events: Vec<Event>,
-    challenged: &'static [usize],
-    before_auth: usize,
-    cap: usize,
+async fn auth_relay(
+    mut request: impl FnMut(&str, &serde_json::Value, &mut bool) -> Vec<serde_json::Value>
+    + Send
+    + 'static,
 ) -> (RelayUrl, tokio::task::JoinHandle<()>) {
     use futures::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message as Ws;
@@ -618,50 +611,14 @@ async fn auth_gated_clamping_relay(
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
         let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
-        let (mut reqs, mut authenticated) = (0, false);
+        let mut authenticated = false;
         while let Some(Ok(message)) = socket.next().await {
             let Ws::Text(text) = message else {
                 continue;
             };
             let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
             let replies = match (frame[0].as_str(), frame[1].as_str()) {
-                (Some("REQ"), Some(id)) => {
-                    reqs += 1;
-                    let filter = &frame[2];
-                    let since = filter["since"].as_u64().unwrap_or(0);
-                    let until = filter["until"].as_u64().unwrap_or(u64::MAX);
-                    let mut matched = events
-                        .iter()
-                        .filter(|event| (since..=until).contains(&event.created_at.as_secs()))
-                        .collect::<Vec<_>>();
-                    matched.sort_by_key(|event| std::cmp::Reverse(event.created_at));
-                    if challenged.contains(&reqs) {
-                        authenticated = false;
-                        let mut frames = matched
-                            .iter()
-                            .rev()
-                            .take(before_auth)
-                            .map(|event| serde_json::json!(["EVENT", id, event]))
-                            .collect::<Vec<_>>();
-                        frames.push(serde_json::json!(["AUTH", format!("challenge {reqs}")]));
-                        frames.push(serde_json::json!(["EOSE", id, ["auth"]]));
-                        frames
-                    } else if !authenticated {
-                        vec![serde_json::json!([
-                            "CLOSED",
-                            id,
-                            "auth-required: too early"
-                        ])]
-                    } else {
-                        let mut frames = matched
-                            .into_iter()
-                            .take(cap)
-                            .map(|event| serde_json::json!(["EVENT", id, event]))
-                            .collect::<Vec<_>>();
-                        frames.push(serde_json::json!(["EOSE", id]));
-                        frames
-                    }
-                }
+                (Some("REQ"), Some(id)) => request(id, &frame[2], &mut authenticated),
                 (Some("AUTH"), _) => {
                     authenticated = true;
                     vec![serde_json::json!(["OK", frame[1]["id"], true, ""])]
@@ -680,6 +637,58 @@ async fn auth_gated_clamping_relay(
         }
     });
     (url, server)
+}
+
+/// A relay that answers each REQ whose number `challenged` lists with the
+/// oldest `before_auth` of the events its `since`/`until` match, a new AUTH
+/// challenge and NIP-67 `auth`, holding the rest back until the client
+/// authenticates again. Once authenticated it answers each other REQ with the
+/// newest `cap` of them: a cap it publishes nowhere. A REQ sent while it
+/// awaits AUTH is refused.
+async fn auth_gated_clamping_relay(
+    events: Vec<Event>,
+    challenged: &'static [usize],
+    before_auth: usize,
+    cap: usize,
+) -> (RelayUrl, tokio::task::JoinHandle<()>) {
+    let mut reqs = 0;
+    auth_relay(move |id, filter, authenticated| {
+        reqs += 1;
+        let since = filter["since"].as_u64().unwrap_or(0);
+        let until = filter["until"].as_u64().unwrap_or(u64::MAX);
+        let mut matched = events
+            .iter()
+            .filter(|event| (since..=until).contains(&event.created_at.as_secs()))
+            .collect::<Vec<_>>();
+        matched.sort_by_key(|event| std::cmp::Reverse(event.created_at));
+        if challenged.contains(&reqs) {
+            *authenticated = false;
+            let mut frames = matched
+                .iter()
+                .rev()
+                .take(before_auth)
+                .map(|event| serde_json::json!(["EVENT", id, event]))
+                .collect::<Vec<_>>();
+            frames.push(serde_json::json!(["AUTH", format!("challenge {reqs}")]));
+            frames.push(serde_json::json!(["EOSE", id, ["auth"]]));
+            frames
+        } else if !*authenticated {
+            vec![serde_json::json!([
+                "CLOSED",
+                id,
+                "auth-required: too early"
+            ])]
+        } else {
+            let mut frames = matched
+                .into_iter()
+                .take(cap)
+                .map(|event| serde_json::json!(["EVENT", id, event]))
+                .collect::<Vec<_>>();
+            frames.push(serde_json::json!(["EOSE", id]));
+            frames
+        }
+    })
+    .await
 }
 
 /// An SDK client that authenticates, connected to `url`, and its sweep
@@ -884,9 +893,7 @@ async fn a_fresh_ask_challenged_again_stands_as_a_refusal() {
 /// identical REQ on the wire (mdk#3941).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn zero_item_auth_retry_does_not_discard_page_or_issue_third_req() {
-    use futures::{SinkExt, StreamExt};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio_tungstenite::tungstenite::Message as Ws;
 
     for (case, use_closed_refusal) in [
         ("closed_auth_required", true),
@@ -901,54 +908,26 @@ async fn zero_item_auth_retry_does_not_discard_page_or_issue_third_req() {
         let reqs_server = reqs.clone();
         let events_server = stored.clone();
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = RelayUrl::parse(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
-            let mut authenticated = false;
-            while let Some(Ok(message)) = socket.next().await {
-                let Ws::Text(text) = message else {
-                    continue;
+        let (url, server) = auth_relay(move |id, _, authenticated| {
+            reqs_server.fetch_add(1, Ordering::SeqCst);
+            if !*authenticated {
+                let terminal = if use_closed_refusal {
+                    serde_json::json!(["CLOSED", id, "auth-required: sign in"])
+                } else {
+                    serde_json::json!(["EOSE", id, ["auth"]])
                 };
-                let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
-                let replies = match (frame[0].as_str(), frame[1].as_str()) {
-                    (Some("REQ"), Some(id)) => {
-                        reqs_server.fetch_add(1, Ordering::SeqCst);
-                        if !authenticated {
-                            let terminal = if use_closed_refusal {
-                                serde_json::json!(["CLOSED", id, "auth-required: sign in"])
-                            } else {
-                                serde_json::json!(["EOSE", id, ["auth"]])
-                            };
-                            vec![serde_json::json!(["AUTH", "challenge-1"]), terminal]
-                        } else {
-                            let mut frames = events_server
-                                .iter()
-                                .rev()
-                                .map(|event| serde_json::json!(["EVENT", id, event]))
-                                .collect::<Vec<_>>();
-                            frames.push(serde_json::json!(["EOSE", id]));
-                            frames
-                        }
-                    }
-                    (Some("AUTH"), _) => {
-                        authenticated = true;
-                        vec![serde_json::json!(["OK", frame[1]["id"], true, ""])]
-                    }
-                    _ => Vec::new(),
-                };
-                for reply in replies {
-                    if socket
-                        .send(Ws::Text(reply.to_string().into()))
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
+                vec![serde_json::json!(["AUTH", "challenge-1"]), terminal]
+            } else {
+                let mut frames = events_server
+                    .iter()
+                    .rev()
+                    .map(|event| serde_json::json!(["EVENT", id, event]))
+                    .collect::<Vec<_>>();
+                frames.push(serde_json::json!(["EOSE", id]));
+                frames
             }
-        });
+        })
+        .await;
 
         let (sdk, relay) = authenticating_sweep(
             url,

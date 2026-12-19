@@ -2331,21 +2331,11 @@ async fn wait_for_directory_waiter(plane: &MarmotRelayPlane) {
     .expect("the second fetch joins the in-flight one");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn directory_fetches_coalesce_identical_inflight_requests() {
-    let relay = Arc::new(RecordingRelayClient::default());
-    let event = DirectoryRelayEventRecord {
-        endpoints: vec![TransportEndpoint("wss://relay.example".into())],
-        event: group_event("33", &[0x44; 32]),
-    };
-    let directory_fetcher = Arc::new(BlockingDirectoryFetcher {
-        fetch_count: AtomicUsize::new(0),
-        started: Notify::new(),
-        release: Notify::new(),
-        events: vec![event.clone()],
-    });
-    let relay_plane = relay_plane_with_directory_fetcher(relay, directory_fetcher.clone());
-    let endpoints = vec![TransportEndpoint(" wss://relay.example ".into())];
+async fn coalesced_directory_fetches(
+    relay_plane: &MarmotRelayPlane,
+    directory_fetcher: &BlockingDirectoryFetcher,
+    endpoints: Vec<TransportEndpoint>,
+) -> [JoinHandle<Result<Vec<DirectoryRelayEventRecord>, String>>; 2] {
     let query = DirectoryEventQuery::new(0, vec!["11".repeat(32)], 12);
 
     let first_plane = relay_plane.clone();
@@ -2364,7 +2354,27 @@ async fn directory_fetches_coalesce_identical_inflight_requests() {
             .fetch_directory_events(endpoints, vec![query])
             .await
     });
-    wait_for_directory_waiter(&relay_plane).await;
+    wait_for_directory_waiter(relay_plane).await;
+    [first, second]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn directory_fetches_coalesce_identical_inflight_requests() {
+    let relay = Arc::new(RecordingRelayClient::default());
+    let event = DirectoryRelayEventRecord {
+        endpoints: vec![TransportEndpoint("wss://relay.example".into())],
+        event: group_event("33", &[0x44; 32]),
+    };
+    let directory_fetcher = Arc::new(BlockingDirectoryFetcher {
+        fetch_count: AtomicUsize::new(0),
+        started: Notify::new(),
+        release: Notify::new(),
+        events: vec![event.clone()],
+    });
+    let relay_plane = relay_plane_with_directory_fetcher(relay, directory_fetcher.clone());
+    let endpoints = vec![TransportEndpoint(" wss://relay.example ".into())];
+    let [first, second] =
+        coalesced_directory_fetches(&relay_plane, &directory_fetcher, endpoints).await;
     directory_fetcher.release.notify_one();
 
     assert_eq!(first.await.unwrap().unwrap(), vec![event.clone()]);
@@ -2452,25 +2462,8 @@ async fn directory_fetch_owner_cancellation_does_not_orphan_waiters() {
     });
     let relay_plane = relay_plane_with_directory_fetcher(relay, directory_fetcher.clone());
     let endpoints = vec![TransportEndpoint("wss://relay.example".into())];
-    let query = DirectoryEventQuery::new(0, vec!["11".repeat(32)], 12);
-
-    let first_plane = relay_plane.clone();
-    let first_endpoints = endpoints.clone();
-    let first_query = query.clone();
-    let first = tokio::spawn(async move {
-        first_plane
-            .fetch_directory_events(first_endpoints, vec![first_query])
-            .await
-    });
-    directory_fetcher.started.notified().await;
-
-    let second_plane = relay_plane.clone();
-    let second = tokio::spawn(async move {
-        second_plane
-            .fetch_directory_events(endpoints, vec![query])
-            .await
-    });
-    wait_for_directory_waiter(&relay_plane).await;
+    let [first, second] =
+        coalesced_directory_fetches(&relay_plane, &directory_fetcher, endpoints).await;
     first.abort();
     let _ = first.await;
     directory_fetcher.release.notify_one();
@@ -2839,67 +2832,19 @@ async fn directory_fetches_reject_retired_relays_before_fetching() {
     assert_eq!(directory_fetcher.fetch_count.load(Ordering::SeqCst), 0);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn group_subscriptions_remain_account_scoped_for_shared_group_routes() {
-    let relay = Arc::new(RecordingRelayClient::default());
-    let relay_plane = MarmotRelayPlane::new(Some(Duration::from_secs(30)), relay.clone());
-    let alice = MemberId::new(vec![0xA1; 32]);
-    let bob = MemberId::new(vec![0xB2; 32]);
-    let group_id = GroupId::new(vec![0xC3; 32]);
-    let transport_group_id = vec![0xD4; 32];
-    let endpoint = TransportEndpoint("wss://relay.example".into());
-    let alice_adapter = relay_plane.account_adapter(alice.clone(), relay.clone());
-    let bob_adapter = relay_plane.account_adapter(bob.clone(), relay.clone());
-
-    alice_adapter
-        .activate_account(TransportAccountActivation {
-            account_id: alice.clone(),
-            inbox_endpoints: vec![endpoint.clone()],
-            group_subscriptions: vec![TransportGroupSubscription {
-                group_id: group_id.clone(),
-                transport_group_id: transport_group_id.clone(),
-                endpoints: vec![endpoint.clone()],
-                retained_since: None,
-            }],
-            since: Some(Timestamp(10)),
-        })
-        .await
-        .unwrap();
-    bob_adapter
-        .activate_account(TransportAccountActivation {
-            account_id: bob.clone(),
-            inbox_endpoints: vec![endpoint.clone()],
-            group_subscriptions: vec![TransportGroupSubscription {
-                group_id: group_id.clone(),
-                transport_group_id: transport_group_id.clone(),
-                endpoints: vec![endpoint.clone()],
-                retained_since: None,
-            }],
-            since: Some(Timestamp(10)),
-        })
-        .await
-        .unwrap();
-
-    let subscriptions = relay.subscriptions.lock().unwrap().clone();
-    let group_subscriptions = subscriptions
-        .iter()
-        .filter(|subscription| subscription.is_group_route())
-        .collect::<Vec<_>>();
-    assert_eq!(group_subscriptions.len(), 2);
-    assert!(
-        group_subscriptions
-            .iter()
-            .any(|subscription| subscription.account_id() == &alice)
-    );
-    assert!(
-        group_subscriptions
-            .iter()
-            .any(|subscription| subscription.account_id() == &bob)
-    );
+struct SharedGroup {
+    relay: Arc<RecordingRelayClient>,
+    relay_plane: MarmotRelayPlane,
+    alice: MemberId,
+    bob: MemberId,
+    alice_adapter: MarmotRelayPlaneAccountAdapter,
+    bob_adapter: MarmotRelayPlaneAccountAdapter,
+    group_id: GroupId,
+    transport_group_id: Vec<u8>,
+    endpoint: TransportEndpoint,
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn shared_group_event_is_delivered_to_each_matching_account_receiver() {
+async fn shared_group(since: Option<Timestamp>) -> SharedGroup {
     let relay = Arc::new(RecordingRelayClient::default());
     let relay_plane = MarmotRelayPlane::new(Some(Duration::from_secs(30)), relay.clone());
     let alice = MemberId::new(vec![0xA1; 32]);
@@ -2915,25 +2860,71 @@ async fn shared_group_event_is_delivered_to_each_matching_account_receiver() {
         endpoints: vec![endpoint.clone()],
         retained_since: None,
     };
+    for (account, adapter, route) in [
+        (&alice, &alice_adapter, subscription.clone()),
+        (&bob, &bob_adapter, subscription),
+    ] {
+        adapter
+            .activate_account(TransportAccountActivation {
+                account_id: account.clone(),
+                inbox_endpoints: vec![endpoint.clone()],
+                group_subscriptions: vec![route],
+                since,
+            })
+            .await
+            .unwrap();
+    }
+    SharedGroup {
+        relay,
+        relay_plane,
+        alice,
+        bob,
+        alice_adapter,
+        bob_adapter,
+        group_id,
+        transport_group_id,
+        endpoint,
+    }
+}
 
-    alice_adapter
-        .activate_account(TransportAccountActivation {
-            account_id: alice.clone(),
-            inbox_endpoints: vec![endpoint.clone()],
-            group_subscriptions: vec![subscription.clone()],
-            since: None,
-        })
-        .await
-        .unwrap();
-    bob_adapter
-        .activate_account(TransportAccountActivation {
-            account_id: bob.clone(),
-            inbox_endpoints: vec![endpoint.clone()],
-            group_subscriptions: vec![subscription],
-            since: None,
-        })
-        .await
-        .unwrap();
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn group_subscriptions_remain_account_scoped_for_shared_group_routes() {
+    let group = shared_group(Some(Timestamp(10))).await;
+    let SharedGroup {
+        relay, alice, bob, ..
+    } = &group;
+
+    let subscriptions = relay.subscriptions.lock().unwrap().clone();
+    let group_subscriptions = subscriptions
+        .iter()
+        .filter(|subscription| subscription.is_group_route())
+        .collect::<Vec<_>>();
+    assert_eq!(group_subscriptions.len(), 2);
+    assert!(
+        group_subscriptions
+            .iter()
+            .any(|subscription| subscription.account_id() == alice)
+    );
+    assert!(
+        group_subscriptions
+            .iter()
+            .any(|subscription| subscription.account_id() == bob)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shared_group_event_is_delivered_to_each_matching_account_receiver() {
+    let SharedGroup {
+        relay,
+        relay_plane,
+        alice,
+        bob,
+        alice_adapter,
+        bob_adapter,
+        group_id,
+        transport_group_id,
+        endpoint,
+    } = shared_group(None).await;
 
     let event = group_event("11", &transport_group_id);
     let message_id = event.to_transport_message().unwrap().id;
@@ -4048,11 +4039,14 @@ async fn replay_handoff_fences_cursor() {
     plane.shutdown().await;
 }
 
-/// A frame the adapter's fence holds is in no queue, yet a restart past it
-/// would never fetch it again: it caps the commit like a queued delivery,
-/// and stops capping once the owner's plan releases it.
-#[tokio::test]
-async fn fence_held_frame_caps_cursor() {
+async fn replay_held_frames(
+    frames: &[(&str, u64)],
+) -> (
+    MarmotRelayPlane,
+    MarmotRelayPlaneAccountAdapter,
+    Arc<RecordingRelayClient>,
+    TransportEndpoint,
+) {
     let relay = Arc::new(RecordingRelayClient::default());
     let plane = MarmotRelayPlane::new(Some(Duration::from_secs(30)), relay.clone());
     let account = MemberId::new(vec![0xA1; 32]);
@@ -4078,31 +4072,30 @@ async fn fence_held_frame_caps_cursor() {
     let group = issued_id(&relay, |subscription| {
         matches!(subscription, NostrSubscription::GroupBatch { .. })
     });
-    let created_at = OPENED_CURSOR + 500;
-    let mut event = group_event("fence-held-history", &transport_group_id);
-    event.created_at = created_at;
-    sign_group_event(&mut event);
-    // The relay's stored copy counts before its EOSE, as the notification
-    // consumer reports it.
-    plane
-        .inner
-        .transport
-        .adapter
-        .observe_relay_event(
-            &hex::decode(&event.id).unwrap(),
-            &endpoint,
-            Some(&group),
-            created_at,
-        )
-        .await;
-    plane
-        .handle_relay_event_for_test(NostrRelayEvent {
-            endpoint: endpoint.clone(),
-            subscription_id: Some(group),
-            event,
-        })
-        .await
-        .unwrap();
+    for &(name, created_at) in frames {
+        let mut event = group_event(name, &transport_group_id);
+        event.created_at = created_at;
+        sign_group_event(&mut event);
+        plane
+            .inner
+            .transport
+            .adapter
+            .observe_relay_event(
+                &hex::decode(&event.id).unwrap(),
+                &endpoint,
+                Some(&group),
+                created_at,
+            )
+            .await;
+        plane
+            .handle_relay_event_for_test(NostrRelayEvent {
+                endpoint: endpoint.clone(),
+                subscription_id: Some(group.clone()),
+                event,
+            })
+            .await
+            .unwrap();
+    }
     let issued = relay.subscriptions.lock().unwrap().clone();
     for subscription in issued {
         relay
@@ -4113,6 +4106,17 @@ async fn fence_held_frame_caps_cursor() {
         tokio::task::yield_now().await;
     }
     assert!(adapter.try_receive_account_delivery().is_none(), "held");
+    (plane, adapter, relay, endpoint)
+}
+
+/// A frame the adapter's fence holds is in no queue, yet a restart past it
+/// would never fetch it again: it caps the commit like a queued delivery,
+/// and stops capping once the owner's plan releases it.
+#[tokio::test]
+async fn fence_held_frame_caps_cursor() {
+    let created_at = OPENED_CURSOR + 500;
+    let (plane, adapter, relay, endpoint) =
+        replay_held_frames(&[("fence-held-history", created_at)]).await;
     let ticket = {
         let status = adapter.replay_admission().await;
         assert!(!status.pending, "a held frame is not pending admission");
@@ -4250,68 +4254,11 @@ async fn fence_held_frame_caps_cursor() {
 /// floor does not cover.
 #[tokio::test]
 async fn fence_held_frames_on_both_sides_of_the_floor_cap_at_the_upper() {
-    let relay = Arc::new(RecordingRelayClient::default());
-    let plane = MarmotRelayPlane::new(Some(Duration::from_secs(30)), relay.clone());
-    let account = MemberId::new(vec![0xA1; 32]);
-    let adapter = plane.account_adapter(account.clone(), relay.clone());
-    adapter.open_transport_cursor(Some(OPENED_CURSOR));
-    adapter.enable_replay_fencing().await;
-    let endpoint = TransportEndpoint("wss://relay.example/".into());
-    let transport_group_id = vec![0xD3; 32];
-    adapter
-        .activate_account(TransportAccountActivation {
-            account_id: account.clone(),
-            inbox_endpoints: vec![endpoint.clone()],
-            group_subscriptions: vec![TransportGroupSubscription {
-                group_id: GroupId::new(vec![0xC3; 16]),
-                transport_group_id: transport_group_id.clone(),
-                endpoints: vec![endpoint.clone()],
-                retained_since: None,
-            }],
-            since: Some(Timestamp(OPENED_CURSOR - 1_000)),
-        })
-        .await
-        .unwrap();
-    let group = issued_id(&relay, |subscription| {
-        matches!(subscription, NostrSubscription::GroupBatch { .. })
-    });
     let floor = OPENED_CURSOR - CURSOR_LOOKBACK;
     let below = floor - 500;
     let above = OPENED_CURSOR + 500;
-    for (name, created_at) in [("fence-held-below", below), ("fence-held-above", above)] {
-        let mut event = group_event(name, &transport_group_id);
-        event.created_at = created_at;
-        sign_group_event(&mut event);
-        plane
-            .inner
-            .transport
-            .adapter
-            .observe_relay_event(
-                &hex::decode(&event.id).unwrap(),
-                &endpoint,
-                Some(&group),
-                created_at,
-            )
-            .await;
-        plane
-            .handle_relay_event_for_test(NostrRelayEvent {
-                endpoint: endpoint.clone(),
-                subscription_id: Some(group.clone()),
-                event,
-            })
-            .await
-            .unwrap();
-    }
-    let issued = relay.subscriptions.lock().unwrap().clone();
-    for subscription in issued {
-        relay
-            .send_eose(&endpoint, subscription.subscription_id())
-            .await;
-    }
-    for _ in 0..20 {
-        tokio::task::yield_now().await;
-    }
-    assert!(adapter.try_receive_account_delivery().is_none(), "held");
+    let (plane, adapter, _, _) =
+        replay_held_frames(&[("fence-held-below", below), ("fence-held-above", above)]).await;
     {
         let status = adapter.replay_admission().await;
         assert_eq!(status.fence_held_since(0), Some(below));
@@ -5344,40 +5291,17 @@ async fn direct_and_runtime_kind_445_shape_rejection_are_both_malformed() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn published_group_event_is_fanned_out_to_matching_local_accounts() {
-    let relay = Arc::new(RecordingRelayClient::default());
-    let relay_plane = MarmotRelayPlane::new(Some(Duration::from_secs(30)), relay.clone());
-    let alice = MemberId::new(vec![0xA1; 32]);
-    let bob = MemberId::new(vec![0xB2; 32]);
-    let group_id = GroupId::new(vec![0xC3; 32]);
-    let transport_group_id = vec![0xD4; 32];
-    let endpoint = TransportEndpoint("wss://relay.example".into());
-    let alice_adapter = relay_plane.account_adapter(alice.clone(), relay.clone());
-    let bob_adapter = relay_plane.account_adapter(bob.clone(), relay.clone());
-    let subscription = TransportGroupSubscription {
-        group_id: group_id.clone(),
-        transport_group_id: transport_group_id.clone(),
-        endpoints: vec![endpoint.clone()],
-        retained_since: None,
-    };
-
-    alice_adapter
-        .activate_account(TransportAccountActivation {
-            account_id: alice.clone(),
-            inbox_endpoints: vec![endpoint.clone()],
-            group_subscriptions: vec![subscription.clone()],
-            since: None,
-        })
-        .await
-        .unwrap();
-    bob_adapter
-        .activate_account(TransportAccountActivation {
-            account_id: bob.clone(),
-            inbox_endpoints: vec![endpoint.clone()],
-            group_subscriptions: vec![subscription],
-            since: None,
-        })
-        .await
-        .unwrap();
+    let SharedGroup {
+        relay_plane,
+        alice,
+        bob,
+        alice_adapter,
+        bob_adapter,
+        group_id,
+        transport_group_id,
+        endpoint,
+        ..
+    } = shared_group(None).await;
 
     let message = group_event("33", &transport_group_id)
         .to_transport_message()
@@ -7169,12 +7093,41 @@ async fn live_notification_consumer_reports_relay_closed() {
     let _ = supervisor.await;
 }
 
+async fn accept_subscription(
+    listener: tokio::net::TcpListener,
+) -> (
+    tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    String,
+) {
+    use futures::SinkExt;
+    use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+    let (stream, _) = listener.accept().await.unwrap();
+    let mut socket = accept_async(stream).await.unwrap();
+    let subscription = loop {
+        let Message::Text(text) = socket.next().await.unwrap().unwrap() else {
+            continue;
+        };
+        let request: serde_json::Value = serde_json::from_str(&text).unwrap();
+        if request[0] == "REQ" {
+            break request[1].as_str().unwrap().to_owned();
+        }
+    };
+    socket
+        .send(Message::Text(
+            serde_json::json!(["EOSE", subscription]).to_string().into(),
+        ))
+        .await
+        .unwrap();
+    (socket, subscription)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn directory_wire_rejects_forgery_when_verified_ids_outlive_seen_state() {
     use futures::SinkExt;
     use nostr_sdk::prelude::{DatabaseEventStatus, Event};
     use tokio::net::TcpListener;
-    use tokio_tungstenite::{accept_async, tungstenite::Message};
+    use tokio_tungstenite::tungstenite::Message;
 
     let keys = Keys::generate();
     let seed = EventBuilder::new(Kind::Metadata, r#"{"name":"authentic"}"#)
@@ -7184,23 +7137,7 @@ async fn directory_wire_rejects_forgery_when_verified_ids_outlive_seen_state() {
     let endpoint = TransportEndpoint(format!("ws://{}", listener.local_addr().unwrap()));
     let (frames, mut batches) = mpsc::channel::<Vec<Event>>(4);
     let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        let mut socket = accept_async(stream).await.unwrap();
-        let subscription = loop {
-            let Message::Text(text) = socket.next().await.unwrap().unwrap() else {
-                continue;
-            };
-            let request: serde_json::Value = serde_json::from_str(&text).unwrap();
-            if request[0] == "REQ" {
-                break request[1].as_str().unwrap().to_owned();
-            }
-        };
-        socket
-            .send(Message::Text(
-                serde_json::json!(["EOSE", subscription]).to_string().into(),
-            ))
-            .await
-            .unwrap();
+        let (mut socket, subscription) = accept_subscription(listener).await;
         while let Some(batch) = batches.recv().await {
             for event in batch {
                 socket
@@ -7304,31 +7241,14 @@ async fn directory_wire_rejects_forgery_when_verified_ids_outlive_seen_state() {
 /// it drops.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dropping_the_last_plane_handle_releases_its_transport() {
-    use futures::SinkExt;
     use tokio::net::TcpListener;
-    use tokio_tungstenite::{accept_async, tungstenite::Message};
+    use tokio_tungstenite::tungstenite::Message;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = TransportEndpoint(format!("ws://{}", listener.local_addr().unwrap()));
     let (subscribed, is_subscribed) = tokio::sync::oneshot::channel();
     let relay = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        let mut socket = accept_async(stream).await.unwrap();
-        let subscription = loop {
-            let Message::Text(text) = socket.next().await.unwrap().unwrap() else {
-                continue;
-            };
-            let request: serde_json::Value = serde_json::from_str(&text).unwrap();
-            if request[0] == "REQ" {
-                break request[1].as_str().unwrap().to_owned();
-            }
-        };
-        socket
-            .send(Message::Text(
-                serde_json::json!(["EOSE", subscription]).to_string().into(),
-            ))
-            .await
-            .unwrap();
+        let (mut socket, _) = accept_subscription(listener).await;
         subscribed.send(()).unwrap();
         // Resolves once the plane's client closes the connection.
         while let Some(Ok(message)) = socket.next().await {
