@@ -27,21 +27,15 @@ async fn device_group_kinds_in_a_chat_are_ignored_and_never_sent_as_custom_event
     let mut bob = app.client("bob").await.unwrap();
     bob.publish_key_package().await.unwrap();
     let mut alice = app.client("alice").await.unwrap();
-    let chat = alice
-        .create_group("chat", &[&bob_id])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let chat = create_chat(&mut alice, "chat", &[&bob_id]).await;
     let chat_hex = hex::encode(chat.as_slice());
     let mut cursor = 0;
-    deliver_new(&mut bob, &relay, &mut cursor).await;
-    bob.sync().await.unwrap();
+    deliver_and_sync(&mut bob, &relay, &mut cursor).await;
     bob.accept_group_invite(&chat).unwrap();
 
     for kind in DEVICE_GROUP_KINDS {
         assert!(crate::is_reserved_app_event_kind(kind));
-        let before = relay.published_events.lock().unwrap().len();
+        let before = published_count(&relay);
         let refused = alice
             .send_custom_event(&chat, kind, Vec::new(), "{\"v\":1}".to_owned())
             .await;
@@ -49,7 +43,7 @@ async fn device_group_kinds_in_a_chat_are_ignored_and_never_sent_as_custom_event
             matches!(refused, Err(AppError::InvalidAppMessagePayload(_))),
             "kind {kind}: {refused:?}"
         );
-        assert_eq!(relay.published_events.lock().unwrap().len(), before);
+        assert_eq!(published_count(&relay), before);
         assert!(
             alice
                 .send_device_group_message(&chat, kind, "{\"v\":1}".to_owned())

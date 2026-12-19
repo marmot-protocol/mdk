@@ -6,7 +6,7 @@
 //! its own mark, and a device that can no longer catch up is offered the
 //! explicit reset (D112).
 
-use super::heartbeats::{age_heartbeat, devices_storage, entry_of, heartbeat_sent, listed};
+use super::heartbeats::{age_heartbeat, entry_of, heartbeat_sent, listed};
 use super::*;
 use crate::DeviceLinkOp;
 use crate::client::device_inactivity::{
@@ -96,10 +96,6 @@ fn age_sibling(reader: &mut AppClient, device: &AppClient, age: u64, last_caught
         .unwrap();
 }
 
-fn status_of(reader: &AppClient, group: &GroupId, device: &AppClient) -> DeviceStatusV1 {
-    roster(reader, group).devices[&slot_of(device)].status
-}
-
 /// A sibling is marked `inactive` once its clock reaches 30 days, but only
 /// on a pass that finds this device caught up: without the ledger's proof
 /// nothing is committed. The marked device clears its own mark once caught
@@ -116,9 +112,9 @@ async fn a_sibling_is_marked_after_thirty_caught_up_days_and_clears_its_own_mark
         60,
     );
 
-    let before = removal::published_count(&devices.relay);
+    let before = published_count(&devices.relay);
     devices.phone.run_due_maintenance().await.unwrap();
-    assert_eq!(removal::published_count(&devices.relay), before);
+    assert_eq!(published_count(&devices.relay), before);
     assert_eq!(
         status_of(&devices.phone, &group, &devices.laptop),
         DeviceStatusV1::Active
@@ -164,10 +160,10 @@ async fn a_sibling_is_marked_after_thirty_caught_up_days_and_clears_its_own_mark
         status_of(&devices.phone, &group, &devices.laptop),
         DeviceStatusV1::Active
     );
-    let before = removal::published_count(&devices.relay);
+    let before = published_count(&devices.relay);
     devices.phone.run_due_maintenance().await.unwrap();
     devices.phone.run_due_maintenance().await.unwrap();
-    assert_eq!(removal::published_count(&devices.relay), before);
+    assert_eq!(published_count(&devices.relay), before);
     assert_eq!(
         status_of(&devices.phone, &group, &devices.laptop),
         DeviceStatusV1::Active
@@ -409,12 +405,11 @@ async fn a_device_stuck_behind_a_missed_commit_is_offered_the_reset() {
         .rename_linked_device(&phone_slot, "Phone")
         .await
         .unwrap();
-    let mut cursor = removal::published_count(&devices.relay);
+    let mut cursor = published_count(&devices.relay);
     super::heartbeats::age_heartbeat(&devices.phone);
     devices.phone.run_due_maintenance().await.unwrap();
-    assert!(removal::published_count(&devices.relay) > cursor);
-    deliver_new(&mut devices.laptop, &devices.relay, &mut cursor).await;
-    devices.laptop.sync().await.unwrap();
+    assert!(published_count(&devices.relay) > cursor);
+    deliver_and_sync(&mut devices.laptop, &devices.relay, &mut cursor).await;
     assert_eq!(
         devices.laptop.runtime.group_record(&group).unwrap().epoch,
         epoch

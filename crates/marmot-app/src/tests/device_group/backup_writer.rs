@@ -14,8 +14,7 @@ use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 
 use super::backups::{answers, entropy_of, key_pair_of};
-use super::devices::exchange;
-use super::history_delivery::{LocalBlossom, local_blossom, send_text, storage};
+use super::history_delivery::{LocalBlossom, local_blossom, send_text};
 use super::*;
 use crate::backup_archive::{
     ArchiveKey, BackupHead, BackupIndex, BackupPointer, ListedBackup, PointerEntry, backup_address,
@@ -75,23 +74,36 @@ fn legacy_v1_words(entropy: [u8; RECOVERY_V1_ENTROPY_LEN]) -> Words {
     }
 }
 
+fn backup_deployment(blossom: &LocalBlossom) -> MarmotDeployment {
+    MarmotDeployment {
+        new_group_media_endpoints: vec![blossom.url.clone()],
+        ..MarmotDeployment::white_noise()
+    }
+}
+
+fn install_partial_pointer_relays(app: &MarmotApp) {
+    let id = account_id_hex(app);
+    let directory = app.directory();
+    let mut entry = directory
+        .directory_entry_for_account_id(&id)
+        .unwrap()
+        .unwrap_or_else(|| directory.empty_directory_record_for_test(&id));
+    entry.relay_lists.nip65.created_at = unix_now_seconds();
+    entry.relay_lists.nip65.relays = vec![
+        "wss://completed-empty.example".into(),
+        "wss://unfinished-pointer.example".into(),
+    ];
+    entry.relay_lists.refresh();
+    directory.save_directory_entry_for_test(&entry).unwrap();
+}
+
 /// Alice's phone and laptop on a deployment whose one Blossom server is
 /// `blossom`. The phone, with no device group, confirmed words and holds a
 /// chat with one message.
 async fn lone_writer(blossom: &LocalBlossom) -> (Devices, GroupId, Words) {
-    let mut devices = phone_and_laptop_on(MarmotDeployment {
-        new_group_media_endpoints: vec![blossom.url.clone()],
-        ..MarmotDeployment::white_noise()
-    })
-    .await;
+    let mut devices = phone_and_laptop_on(backup_deployment(blossom)).await;
     let words = confirm_words(&mut devices.phone).await;
-    let chat = devices
-        .phone
-        .create_group("team", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let chat = create_chat(&mut devices.phone, "team", &[]).await;
     send_text(&mut devices.phone, &chat, "before the backup").await;
     (devices, chat, words)
 }
@@ -100,15 +112,12 @@ async fn lone_writer(blossom: &LocalBlossom) -> (Devices, GroupId, Words) {
 /// itself as writer, and the laptop joins.
 async fn linked_writer(blossom: &LocalBlossom) -> (Devices, GroupId, GroupId, Words) {
     let (mut devices, chat, words) = lone_writer(blossom).await;
-    devices
-        .laptop
-        .dev_record_confirmed_device_link(devices.link.clone())
-        .unwrap();
-    let group = devices
-        .phone
-        .dev_create_device_group(devices.link.clone())
-        .await
-        .unwrap();
+    let group = found_device_group(
+        &mut devices.phone,
+        &mut devices.laptop,
+        devices.link.clone(),
+    )
+    .await;
     deliver_all(&mut devices.laptop, &devices.relay).await;
     assert_eq!(
         roster(&devices.laptop, &group).account.backup_writer,
@@ -206,9 +215,19 @@ async fn age_backups(device: &AppClient, relay: &ScriptedPushRelayClient, key: &
     publish_pointer(device, relay, key, backups).await;
 }
 
+fn age_phone_writer(app: &MarmotApp, words: &Words, laptop_slot: [u8; 32], phone_slot: [u8; 32]) {
+    let ledger = alice_storage(app);
+    ledger
+        .note_backup_writer(&words.public, &laptop_slot, 0)
+        .unwrap();
+    ledger
+        .note_backup_writer(&words.public, &phone_slot, unix_now_seconds() - 8 * DAY)
+        .unwrap();
+}
+
 /// Make `device`'s next backup pass due now.
 fn due_now(device: &AppClient) {
-    let ledger = storage(&device.app);
+    let ledger = alice_storage(&device.app);
     let schedule = ledger.backup_schedule().unwrap();
     ledger
         .schedule_backup_pass(BackupSchedule {
@@ -220,7 +239,7 @@ fn due_now(device: &AppClient) {
 
 /// Make every delete `device` owes under `key` due now.
 fn deletes_due_now(device: &AppClient, key: &[u8]) {
-    let ledger = storage(&device.app);
+    let ledger = alice_storage(&device.app);
     for blob in ledger.due_condemned_backup_blobs(key, ANY_TIME).unwrap() {
         ledger
             .defer_condemned_backup_blob(&blob.sha256, &blob.server, 0)
@@ -229,7 +248,7 @@ fn deletes_due_now(device: &AppClient, key: &[u8]) {
 }
 
 fn condemned(device: &AppClient, key: &[u8]) -> BTreeSet<String> {
-    storage(&device.app)
+    alice_storage(&device.app)
         .due_condemned_backup_blobs(key, ANY_TIME)
         .unwrap()
         .into_iter()
@@ -309,7 +328,7 @@ async fn the_writer_lists_its_backup_once_a_relay_accepts_the_pointer() {
         .set_chat_pinned("alice", &chat_hex, true)
         .unwrap();
     devices.phone.sync_small_state(&[]).unwrap();
-    let ledger = storage(&devices.phone_app);
+    let ledger = alice_storage(&devices.phone_app);
     let items = ledger.small_state_items().unwrap();
     assert!(!items.is_empty());
 
@@ -438,7 +457,7 @@ async fn a_refused_pointer_goes_out_again(too_large: bool) {
         "device_group_refused"
     };
     assert_eq!(phone.drive_backup_pass().await, Some(logged));
-    let ledger = storage(&devices.phone_app);
+    let ledger = alice_storage(&devices.phone_app);
     let runs = ledger.backup_runs().unwrap();
     assert_eq!(runs.len(), 1);
     assert!(runs[0].head.is_some());
@@ -478,7 +497,7 @@ async fn a_run_that_never_counts_is_deleted_later() {
     due_now(&phone);
     phone.drive_backup_pass().await;
     relay.allow_all_publish_kinds();
-    let ledger = storage(&devices.phone_app);
+    let ledger = alice_storage(&devices.phone_app);
     let [unlisted] = <[_; 1]>::try_from(ledger.backup_runs().unwrap()).unwrap();
     let unlisted_blobs = &held(&blossom) - &first_blobs;
     ledger
@@ -531,7 +550,7 @@ fn condemn_two(
     condemned_at: u64,
 ) -> (String, String) {
     let (first, second) = ("aa".repeat(32), "bb".repeat(32));
-    storage(&device.app)
+    alice_storage(&device.app)
         .condemn_backup_blobs(
             key,
             &[0xc5; 16],
@@ -655,7 +674,7 @@ async fn an_unanswered_signer_stops_the_deletes_of_a_pass() {
     };
     assert_eq!(phone.drive_backup_pass_signed_by(stub()).await, None);
     assert_eq!(signer.signs.load(Ordering::SeqCst), 1);
-    let ledger = storage(&devices.phone_app);
+    let ledger = alice_storage(&devices.phone_app);
     assert_eq!(ledger.backup_schedule().unwrap().failed_passes, 0);
     assert!(
         ledger
@@ -732,7 +751,7 @@ async fn a_declined_delete_neither_blocks_the_backup_nor_asks_again() {
     );
     assert_eq!(declined.load(Ordering::SeqCst), 1);
     assert!(
-        storage(&devices.phone_app)
+        alice_storage(&devices.phone_app)
             .due_condemned_backup_blobs(&key, crate::unix_now_seconds())
             .unwrap()
             .is_empty(),
@@ -1003,7 +1022,7 @@ async fn far_future_floor_blocks_rotated_recovery_key_without_upload_sign_or_adv
         "far-future floor must block uploads before write_backup"
     );
     assert!(
-        storage(&phone.app).backup_runs().unwrap().is_empty(),
+        alice_storage(&phone.app).backup_runs().unwrap().is_empty(),
         "far-future floor must not record a backup run"
     );
     assert_eq!(
@@ -1186,7 +1205,7 @@ async fn partial_relay_discovery_never_condemns_deletes_or_truncates_pointer() {
     // an empty partial view would have deleted it!
     let live_blob_hash = first.head.sha256.clone();
     let live_backup_id: [u8; 16] = hex::decode(&first.id).unwrap().try_into().unwrap();
-    storage(&devices.phone_app)
+    alice_storage(&devices.phone_app)
         .condemn_backup_blobs(
             &words.public,
             &live_backup_id,
@@ -1199,19 +1218,7 @@ async fn partial_relay_discovery_never_condemns_deletes_or_truncates_pointer() {
     // pointer if it accepted the empty partial view.
     age_backups(&devices.phone, &devices.relay, &words.public, 2 * DAY).await;
 
-    let account = devices.phone_app.account_home().account("alice").unwrap();
-    let directory = devices.phone_app.directory();
-    let mut entry = directory
-        .directory_entry_for_account_id(&account.account_id_hex)
-        .unwrap()
-        .unwrap_or_else(|| directory.empty_directory_record_for_test(&account.account_id_hex));
-    entry.relay_lists.nip65.created_at = unix_now_seconds();
-    entry.relay_lists.nip65.relays = vec![
-        "wss://completed-empty.example".into(),
-        "wss://unfinished-pointer.example".into(),
-    ];
-    entry.relay_lists.refresh();
-    directory.save_directory_entry_for_test(&entry).unwrap();
+    install_partial_pointer_relays(&devices.phone_app);
 
     devices.phone.app.inner_mut().relay_plane =
         MarmotRelayPlane::new_with_directory_fetcher_for_test(
@@ -1294,7 +1301,7 @@ async fn failed_backup_discovery_honors_retry_backoff_with_due_condemned_blobs()
     devices.phone.drive_backup_pass().await;
     let first = pointer(&devices.relay, &words.public).remove(0);
     let live_backup_id: [u8; 16] = hex::decode(&first.id).unwrap().try_into().unwrap();
-    storage(&devices.phone_app)
+    alice_storage(&devices.phone_app)
         .condemn_backup_blobs(
             &words.public,
             &live_backup_id,
@@ -1306,7 +1313,7 @@ async fn failed_backup_discovery_honors_retry_backoff_with_due_condemned_blobs()
 
     // First verify normal succeeded schedule (failed_passes == 0) keeps due-delete
     // wakeups and admission working while next_pass_at is far in the future.
-    storage(&devices.phone_app)
+    alice_storage(&devices.phone_app)
         .schedule_backup_pass(BackupSchedule {
             next_pass_at: unix_now_seconds() + DAY,
             failed_passes: 0,
@@ -1322,19 +1329,7 @@ async fn failed_backup_discovery_honors_retry_backoff_with_due_condemned_blobs()
         "normal succeeded schedule must still admit due-delete passes"
     );
 
-    let account = devices.phone_app.account_home().account("alice").unwrap();
-    let directory = devices.phone_app.directory();
-    let mut entry = directory
-        .directory_entry_for_account_id(&account.account_id_hex)
-        .unwrap()
-        .unwrap_or_else(|| directory.empty_directory_record_for_test(&account.account_id_hex));
-    entry.relay_lists.nip65.created_at = unix_now_seconds();
-    entry.relay_lists.nip65.relays = vec![
-        "wss://completed-empty.example".into(),
-        "wss://unfinished-pointer.example".into(),
-    ];
-    entry.relay_lists.refresh();
-    directory.save_directory_entry_for_test(&entry).unwrap();
+    install_partial_pointer_relays(&devices.phone_app);
 
     let fetches = Arc::new(AtomicUsize::new(0));
     let failing_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
@@ -1361,7 +1356,7 @@ async fn failed_backup_discovery_honors_retry_backoff_with_due_condemned_blobs()
         devices.phone.drive_backup_pass().await,
         Some("device_group_refused")
     );
-    let schedule = storage(&devices.phone_app).backup_schedule().unwrap();
+    let schedule = alice_storage(&devices.phone_app).backup_schedule().unwrap();
     assert_eq!(schedule.failed_passes, 1);
     assert!(schedule.next_pass_at > unix_now_seconds());
     assert!(
@@ -1379,7 +1374,7 @@ async fn failed_backup_discovery_honors_retry_backoff_with_due_condemned_blobs()
     let phone_app = devices.phone_app.clone();
     drop(devices.phone);
     fetches.store(0, Ordering::SeqCst);
-    storage(&phone_app)
+    alice_storage(&phone_app)
         .schedule_backup_pass(BackupSchedule::default())
         .unwrap();
     let runtime = MarmotAppRuntime::new(phone_app.clone());
@@ -1405,7 +1400,10 @@ async fn failed_backup_discovery_honors_retry_backoff_with_due_condemned_blobs()
         "failed discovery with due condemned blobs must not repeat relay reads on completion"
     );
     assert_eq!(
-        storage(&phone_app).backup_schedule().unwrap().failed_passes,
+        alice_storage(&phone_app)
+            .backup_schedule()
+            .unwrap()
+            .failed_passes,
         1
     );
     runtime.shutdown().await;
@@ -1455,7 +1453,7 @@ async fn a_key_that_seals_nothing_gets_no_backup() {
     let blossom = local_blossom();
     let (devices, _chat, _words) = lone_writer(&blossom).await;
     let mut phone = devices.phone;
-    storage(&devices.phone_app)
+    alice_storage(&devices.phone_app)
         .keep_recovery_key(&[0x04; 33])
         .unwrap();
     due_now(&phone);
@@ -1464,7 +1462,7 @@ async fn a_key_that_seals_nothing_gets_no_backup() {
     let after = unix_now_seconds();
     assert!(held(&blossom).is_empty());
     assert_eq!(pointers_published(&devices.relay), 0);
-    let schedule = storage(&phone.app).backup_schedule().unwrap();
+    let schedule = alice_storage(&phone.app).backup_schedule().unwrap();
     assert!((before + DAY..=after + DAY).contains(&schedule.next_pass_at));
     assert_eq!(schedule.failed_passes, 0);
 }
@@ -1491,7 +1489,7 @@ async fn new_words_mid_pass_abandon_the_run_before_its_pointer() {
     let new = confirm_words(&mut phone).await;
     phone.finish_backup_pass(outcome).await;
     assert_eq!(pointers_published(&relay), published);
-    assert!(storage(&phone.app).backup_runs().unwrap().is_empty());
+    assert!(alice_storage(&phone.app).backup_runs().unwrap().is_empty());
 
     deletes_due_now(&phone, &old.public);
     due_now(&phone);
@@ -1512,30 +1510,16 @@ async fn a_sibling_takes_over_a_quiet_or_leaving_writer() {
         let (mut devices, group, _chat, words) = linked_writer(&blossom).await;
         let (phone_slot, laptop_slot) = (slot_of(&devices.phone), slot_of(&devices.laptop));
         let writer = |device: &AppClient| roster(device, &group).account.backup_writer;
-        let start = devices.relay.published_events.lock().unwrap().len();
-        let mut cursors = (start, start);
+        let mut cursors = relay_cursors(&devices.relay);
 
         devices.laptop.drive_backup_pass().await;
         assert_eq!(writer(&devices.laptop), Some(phone_slot));
 
-        let ledger = storage(&devices.laptop_app);
-        ledger
-            .note_backup_writer(&words.public, &laptop_slot, 0)
-            .unwrap();
-        ledger
-            .note_backup_writer(&words.public, &phone_slot, unix_now_seconds() - 8 * DAY)
-            .unwrap();
+        age_phone_writer(&devices.laptop_app, &words, laptop_slot, phone_slot);
         due_now(&devices.laptop);
         devices.laptop.drive_backup_pass().await;
         assert_eq!(writer(&devices.laptop), Some(laptop_slot));
-        exchange(
-            &mut devices.phone,
-            &mut devices.laptop,
-            &devices.relay,
-            &group,
-            &mut cursors,
-        )
-        .await;
+        devices.exchange(&group, &mut cursors).await;
         assert_eq!(writer(&devices.phone), Some(laptop_slot));
 
         let edit = devices
@@ -1547,14 +1531,7 @@ async fn a_sibling_takes_over_a_quiet_or_leaving_writer() {
             .await
             .unwrap();
         assert!(matches!(edit, DeviceRosterEdit::Committed(_)));
-        exchange(
-            &mut devices.phone,
-            &mut devices.laptop,
-            &devices.relay,
-            &group,
-            &mut cursors,
-        )
-        .await;
+        devices.exchange(&group, &mut cursors).await;
         devices.phone.drive_backup_takeover().await;
         assert_eq!(writer(&devices.phone), Some(phone_slot));
     }
@@ -1568,28 +1545,14 @@ async fn a_writer_named_again_gets_a_fresh_week() {
     let (mut devices, group, _chat, words) = linked_writer(&blossom).await;
     let (phone_slot, laptop_slot) = (slot_of(&devices.phone), slot_of(&devices.laptop));
     let writer = |device: &AppClient| roster(device, &group).account.backup_writer;
-    let start = devices.relay.published_events.lock().unwrap().len();
-    let mut cursors = (start, start);
+    let mut cursors = relay_cursors(&devices.relay);
 
-    let ledger = storage(&devices.laptop_app);
-    ledger
-        .note_backup_writer(&words.public, &laptop_slot, 0)
-        .unwrap();
-    ledger
-        .note_backup_writer(&words.public, &phone_slot, unix_now_seconds() - 8 * DAY)
-        .unwrap();
+    age_phone_writer(&devices.laptop_app, &words, laptop_slot, phone_slot);
     due_now(&devices.laptop);
     devices.laptop.drive_backup_pass().await;
     assert_eq!(writer(&devices.laptop), Some(laptop_slot));
     devices.laptop.drive_backup_takeover().await;
-    exchange(
-        &mut devices.phone,
-        &mut devices.laptop,
-        &devices.relay,
-        &group,
-        &mut cursors,
-    )
-    .await;
+    devices.exchange(&group, &mut cursors).await;
 
     let edit = devices
         .phone
@@ -1600,14 +1563,7 @@ async fn a_writer_named_again_gets_a_fresh_week() {
         .await
         .unwrap();
     assert!(matches!(edit, DeviceRosterEdit::Committed(_)));
-    exchange(
-        &mut devices.phone,
-        &mut devices.laptop,
-        &devices.relay,
-        &group,
-        &mut cursors,
-    )
-    .await;
+    devices.exchange(&group, &mut cursors).await;
     assert_eq!(writer(&devices.laptop), Some(phone_slot));
     devices.laptop.drive_backup_takeover().await;
     due_now(&devices.laptop);
@@ -1622,30 +1578,16 @@ async fn a_former_writer_abandons_its_unlisted_run() {
     let blossom = local_blossom();
     let (mut devices, group, _chat, words) = linked_writer(&blossom).await;
     let (phone_slot, laptop_slot) = (slot_of(&devices.phone), slot_of(&devices.laptop));
-    let start = devices.relay.published_events.lock().unwrap().len();
-    let mut cursors = (start, start);
+    let mut cursors = relay_cursors(&devices.relay);
     devices.relay.fail_publishes_of_kind(KIND_BACKUP_POINTER);
     devices.phone.drive_backup_pass().await;
     let uploaded = held(&blossom);
     assert!(!uploaded.is_empty());
 
-    let ledger = storage(&devices.laptop_app);
-    ledger
-        .note_backup_writer(&words.public, &laptop_slot, 0)
-        .unwrap();
-    ledger
-        .note_backup_writer(&words.public, &phone_slot, unix_now_seconds() - 8 * DAY)
-        .unwrap();
+    age_phone_writer(&devices.laptop_app, &words, laptop_slot, phone_slot);
     due_now(&devices.laptop);
     devices.laptop.drive_backup_pass().await;
-    exchange(
-        &mut devices.phone,
-        &mut devices.laptop,
-        &devices.relay,
-        &group,
-        &mut cursors,
-    )
-    .await;
+    devices.exchange(&group, &mut cursors).await;
     assert_eq!(
         roster(&devices.phone, &group).account.backup_writer,
         Some(laptop_slot)
@@ -1654,7 +1596,7 @@ async fn a_former_writer_abandons_its_unlisted_run() {
     due_now(&devices.phone);
     devices.phone.drive_backup_pass().await;
     assert!(
-        storage(&devices.phone_app)
+        alice_storage(&devices.phone_app)
             .backup_runs()
             .unwrap()
             .is_empty()
@@ -1727,7 +1669,7 @@ async fn a_due_backup_request_waits_through_startup() {
         ..
     } = devices;
     drop(phone);
-    let ledger = storage(&phone_app);
+    let ledger = alice_storage(&phone_app);
     let unfinished_run = [0xe1; 16];
     ledger
         .begin_backup_run(&unfinished_run, &words.public, 1)
@@ -1860,15 +1802,8 @@ async fn the_runtime_writes_a_due_backup() {
         ..
     } = devices;
     drop(phone);
-    let account_id = phone_app
-        .account_home()
-        .account("alice")
-        .unwrap()
-        .account_id_hex;
-    let deployment = MarmotDeployment {
-        new_group_media_endpoints: vec![blossom.url.clone()],
-        ..MarmotDeployment::white_noise()
-    };
+    let account_id = account_id_hex(&phone_app);
+    let deployment = backup_deployment(&blossom);
     // Each runtime shutdown terminates its `MarmotApp`'s relay plane, so each
     // subsequent runtime reopens a fresh `MarmotApp` on the same directory.
     let reopen_phone_app = || {
@@ -1876,7 +1811,7 @@ async fn the_runtime_writes_a_due_backup() {
         remember_test_member_inbox(&app, &account_id, "wss://relay.example");
         app
     };
-    let ledger = storage(&phone_app);
+    let ledger = alice_storage(&phone_app);
     let old_run = [0xe1; 16];
     ledger.begin_backup_run(&old_run, &[0xf2; 32], 1).unwrap();
     let before = ledger.backup_runs().unwrap();
@@ -2117,32 +2052,19 @@ async fn the_runtime_writes_a_due_backup() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unreplaced_v1_roster_key_keeps_writing_v1_until_replaced_with_v2_words() {
     let blossom = local_blossom();
-    let mut devices = phone_and_laptop_on(MarmotDeployment {
-        new_group_media_endpoints: vec![blossom.url.clone()],
-        ..MarmotDeployment::white_noise()
-    })
-    .await;
+    let mut devices = phone_and_laptop_on(backup_deployment(&blossom)).await;
     let v1_words = legacy_v1_words([0x12; RECOVERY_V1_ENTROPY_LEN]);
-    storage(&devices.phone_app)
+    alice_storage(&devices.phone_app)
         .keep_recovery_key(&v1_words.public)
         .unwrap();
-    let chat = devices
-        .phone
-        .create_group("v1-then-v2", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let chat = create_chat(&mut devices.phone, "v1-then-v2", &[]).await;
     send_text(&mut devices.phone, &chat, "under v1 key").await;
-    devices
-        .laptop
-        .dev_record_confirmed_device_link(devices.link.clone())
-        .unwrap();
-    let group = devices
-        .phone
-        .dev_create_device_group(devices.link.clone())
-        .await
-        .unwrap();
+    let group = found_device_group(
+        &mut devices.phone,
+        &mut devices.laptop,
+        devices.link.clone(),
+    )
+    .await;
     assert_eq!(
         roster(&devices.phone, &group).account.recovery_public_key,
         Some(v1_words.public.clone())
