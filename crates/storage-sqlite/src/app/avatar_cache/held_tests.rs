@@ -35,7 +35,9 @@ fn encrypted(key: &str) -> SelectedAvatar {
 }
 
 /// A two-account chat; `pending` makes it an invitation not yet accepted.
-fn seed(store: &SqliteAccountStorage, pending: bool) {
+fn chat(pending: bool) -> (SqliteAccountStorage, SqliteAppStorage) {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
     let conn = store.lock().unwrap();
     conn.execute(
         "INSERT INTO account_groups(group_id_hex, endpoint, profile_name, updated_at, member_count, pending_confirmation)
@@ -50,10 +52,9 @@ fn seed(store: &SqliteAccountStorage, pending: bool) {
     )
     .unwrap();
     drop(conn);
-    store
-        .app_storage()
-        .set_chat_presentation_members(GROUP, &["aa".repeat(32), peer()])
+    app.set_chat_presentation_members(GROUP, &["aa".repeat(32), peer()])
         .unwrap();
+    (store, app)
 }
 
 /// Commits `avatar` as the chat's selected presentation: the peer's picture
@@ -108,12 +109,45 @@ fn host_request(app: &SqliteAppStorage, avatar: &SelectedAvatar) {
     assert!(requested.reference.is_some());
 }
 
+fn request_member(app: &SqliteAppStorage) -> ChatPresentationVersion {
+    let version = ChatPresentationVersion {
+        store_epoch: vec![3; 16],
+        revision: 1,
+    };
+    app.request_identity_avatar_acquisition(GROUP, &peer(), &remote("member"), &version)
+        .unwrap();
+    version
+}
+
+fn refresh_member(
+    app: &SqliteAppStorage,
+    version: ChatPresentationVersion,
+) -> AvatarIdentityDemand {
+    let identity = app.requested_avatar_identities_after("").unwrap().remove(0);
+    let newer = ChatPresentationVersion {
+        revision: 2,
+        ..version
+    };
+    app.maintain_identity_avatar_acquisition(&identity, &remote("member-changed"), &newer)
+        .unwrap();
+    identity
+}
+
+fn block_peer(store: &SqliteAccountStorage) {
+    store
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO user_blocks(public_key, is_private, created_at_ms) VALUES (?1, 0, 1)",
+            [peer()],
+        )
+        .unwrap();
+}
+
 #[test]
 fn pending_invitation_avatar_waits_for_a_host_request() {
     for avatar in [remote("peer"), encrypted("group")] {
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        let app = store.app_storage();
-        seed(&store, true);
+        let (_store, app) = chat(true);
         select(&app, avatar.clone(), 1);
         assert!(app.chat_avatar_reference(GROUP).unwrap().is_some());
         assert!(claimable(&app).is_none());
@@ -125,9 +159,7 @@ fn pending_invitation_avatar_waits_for_a_host_request() {
 
 #[test]
 fn accepting_an_invitation_queues_its_avatar() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, true);
+    let (store, app) = chat(true);
     select(&app, remote("peer"), 1);
     assert!(claimable(&app).is_none());
     // The projection accepts through an upsert, whose ABORT policy a trigger's
@@ -147,9 +179,7 @@ fn accepting_an_invitation_queues_its_avatar() {
 
 #[test]
 fn decline_and_removal_drop_queued_avatar_work() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, true);
+    let (store, app) = chat(true);
     select(&app, remote("peer"), 1);
     host_request(&app, &remote("peer"));
     // A decline records the Leave before it clears the invitation.
@@ -166,9 +196,7 @@ fn decline_and_removal_drop_queued_avatar_work() {
         .unwrap();
     assert!(claimable(&app).is_none());
 
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, false);
+    let (store, app) = chat(false);
     select(&app, encrypted("group"), 1);
     execute(
         &store,
@@ -179,35 +207,15 @@ fn decline_and_removal_drop_queued_avatar_work() {
 
 #[test]
 fn blocked_peer_avatar_waits_until_unblocked() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, false);
+    let (store, app) = chat(false);
     select(&app, remote("peer"), 1);
     // The host also registered the peer's own avatar, as a conversation
     // header does.
-    let version = ChatPresentationVersion {
-        store_epoch: vec![3; 16],
-        revision: 1,
-    };
-    app.request_identity_avatar_acquisition(GROUP, &peer(), &remote("member"), &version)
-        .unwrap();
-    store
-        .lock()
-        .unwrap()
-        .execute(
-            "INSERT INTO user_blocks(public_key, is_private, created_at_ms) VALUES (?1, 0, 1)",
-            [peer()],
-        )
-        .unwrap();
+    let version = request_member(&app);
+    block_peer(&store);
     assert!(claimable(&app).is_none());
     select(&app, remote("changed"), 2);
-    let identity = app.requested_avatar_identities_after("").unwrap().remove(0);
-    let newer = ChatPresentationVersion {
-        revision: 2,
-        ..version
-    };
-    app.maintain_identity_avatar_acquisition(&identity, &remote("member-changed"), &newer)
-        .unwrap();
+    refresh_member(&app, version);
     assert!(claimable(&app).is_none());
     store
         .lock()
@@ -219,41 +227,19 @@ fn blocked_peer_avatar_waits_until_unblocked() {
 
 #[test]
 fn blocked_member_identity_waits_in_an_unheld_chat() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, false);
+    let (store, app) = chat(false);
     // A group image, so the chat itself is not held by the block.
     select(&app, encrypted("group"), 1);
     assert!(claimable(&app) == Some(encrypted("group")));
-    let version = ChatPresentationVersion {
-        store_epoch: vec![3; 16],
-        revision: 1,
-    };
-    app.request_identity_avatar_acquisition(GROUP, &peer(), &remote("member"), &version)
-        .unwrap();
-    store
-        .lock()
-        .unwrap()
-        .execute(
-            "INSERT INTO user_blocks(public_key, is_private, created_at_ms) VALUES (?1, 0, 1)",
-            [peer()],
-        )
-        .unwrap();
-    let identity = app.requested_avatar_identities_after("").unwrap().remove(0);
-    let newer = ChatPresentationVersion {
-        revision: 2,
-        ..version
-    };
-    app.maintain_identity_avatar_acquisition(&identity, &remote("member-changed"), &newer)
-        .unwrap();
+    let version = request_member(&app);
+    block_peer(&store);
+    refresh_member(&app, version);
     assert!(claimable(&app).is_none());
 }
 
 #[test]
 fn bootstrap_and_identity_maintenance_queue_nothing_for_a_pending_invitation() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, true);
+    let (store, app) = chat(true);
     select(&app, remote("peer"), 1);
     // A chat stored before this account had any avatar work.
     execute(
@@ -261,23 +247,12 @@ fn bootstrap_and_identity_maintenance_queue_nothing_for_a_pending_invitation() {
         "INSERT INTO avatar_acquisition_bootstrap(group_id_hex) VALUES (?1)",
     );
     assert!(claimable(&app).is_none());
-    let version = ChatPresentationVersion {
-        store_epoch: vec![3; 16],
-        revision: 1,
-    };
-    app.request_identity_avatar_acquisition(GROUP, &peer(), &remote("member"), &version)
-        .unwrap();
+    let version = request_member(&app);
     assert!(
         claimable(&app) == Some(remote("member")),
         "a host-registered identity is the host's request"
     );
-    let identity = app.requested_avatar_identities_after("").unwrap().remove(0);
-    let newer = ChatPresentationVersion {
-        revision: 2,
-        ..version
-    };
-    app.maintain_identity_avatar_acquisition(&identity, &remote("member-changed"), &newer)
-        .unwrap();
+    let identity = refresh_member(&app, version);
     assert!(app.avatar_reference(&identity.owner).unwrap().is_some());
     assert!(claimable(&app).is_none());
 }
@@ -287,32 +262,15 @@ fn bootstrap_and_identity_maintenance_queue_nothing_for_a_pending_invitation() {
 /// and refreshes nothing until the account is unblocked.
 #[test]
 fn host_requests_never_fetch_a_blocked_accounts_avatar() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, false);
+    let (store, app) = chat(false);
     select(&app, remote("peer"), 1);
-    let version = ChatPresentationVersion {
-        store_epoch: vec![3; 16],
-        revision: 1,
-    };
-    let block = || {
-        store
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO user_blocks(public_key, is_private, created_at_ms) VALUES (?1, 0, 1)",
-                [peer()],
-            )
-            .unwrap();
-    };
     // Fetched and due for refresh before the block.
     let job = app.claim_avatar_acquisition(0).unwrap().unwrap();
     assert!(app.settle_avatar_acquisition(&job, Some(5)).unwrap());
-    block();
+    block_peer(&store);
     // A stale screen asks again for the peer's picture and its own avatar.
     host_request(&app, &remote("peer"));
-    app.request_identity_avatar_acquisition(GROUP, &peer(), &remote("member"), &version)
-        .unwrap();
+    request_member(&app);
     assert!(
         app.claim_avatar_acquisition(u64::MAX >> 2)
             .unwrap()
@@ -352,15 +310,8 @@ fn host_requests_never_fetch_a_blocked_accounts_avatar() {
 /// its asset and queued refresh stay.
 #[test]
 fn a_blocked_members_avatar_stays_held_without_its_registration() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, false);
-    let version = ChatPresentationVersion {
-        store_epoch: vec![3; 16],
-        revision: 1,
-    };
-    app.request_identity_avatar_acquisition(GROUP, &peer(), &remote("member"), &version)
-        .unwrap();
+    let (store, app) = chat(false);
+    request_member(&app);
     let conn = store.lock().unwrap();
     conn.execute("DELETE FROM avatar_identity_demand", [])
         .unwrap();
@@ -383,9 +334,7 @@ fn a_blocked_members_avatar_stays_held_without_its_registration() {
 /// avatars remain claimable regardless of public-avatar host/sender policy.
 #[test]
 fn remote_image_avatars_respect_automatic_fetch_policy_filter() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, false);
+    let (store, app) = chat(false);
     let version = ChatPresentationVersion {
         store_epoch: vec![4; 16],
         revision: 1,
@@ -415,92 +364,66 @@ fn remote_image_avatars_respect_automatic_fetch_policy_filter() {
         host_policy: crate::AutoFetchHostPolicy::TrustedServersOnly,
         trusted_origins: vec!["https://media.trusted.example".into()],
     };
+    let allowed = |peer: &str, url: &str, filter: &crate::AvatarWorkFilter| {
+        app.avatar_remote_image_allowed(GROUP, Some(peer), url, filter)
+            .unwrap()
+    };
+    let claim = |filter: &crate::AvatarWorkFilter| {
+        app.claim_avatar_acquisition_filtered(u64::MAX >> 2, filter)
+            .unwrap()
+    };
     // Untrusted host + untrusted sender -> held (not scheduled, not claimed).
     assert_eq!(
         app.avatar_work_schedule_filtered(&strict_filter).unwrap(),
         (None, false)
     );
-    assert!(
-        app.claim_avatar_acquisition_filtered(u64::MAX >> 2, &strict_filter)
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        !app.avatar_remote_image_allowed(
-            GROUP,
-            Some(&untrusted_peer),
-            "https://attacker.example/avatar.png",
-            &strict_filter,
-        )
-        .unwrap()
-    );
+    assert!(claim(&strict_filter).is_none());
+    assert!(!allowed(
+        &untrusted_peer,
+        "https://attacker.example/avatar.png",
+        &strict_filter
+    ));
 
     // Deployment-trusted host under AllMembers + TrustedServersOnly -> allowed.
     app.request_identity_avatar_acquisition(GROUP, &untrusted_peer, &trusted_host_remote, &version)
         .unwrap();
-    assert!(
-        app.avatar_remote_image_allowed(
-            GROUP,
-            Some(&untrusted_peer),
-            "https://media.trusted.example/avatar.png",
-            &strict_filter,
-        )
-        .unwrap()
-    );
-    let claimed = app
-        .claim_avatar_acquisition_filtered(u64::MAX >> 2, &strict_filter)
-        .unwrap()
-        .unwrap();
+    assert!(allowed(
+        &untrusted_peer,
+        "https://media.trusted.example/avatar.png",
+        &strict_filter
+    ));
+    let claimed = claim(&strict_filter).unwrap();
     assert!(claimed.descriptor == trusted_host_remote);
 
     // Prefix lookalike host must NOT match trusted origin.
-    assert!(
-        !app.avatar_remote_image_allowed(
-            GROUP,
-            Some(&untrusted_peer),
-            "https://media.trusted.example.evil.com/avatar.png",
-            &strict_filter,
-        )
-        .unwrap()
-    );
+    assert!(!allowed(
+        &untrusted_peer,
+        "https://media.trusted.example.evil.com/avatar.png",
+        &strict_filter
+    ));
 
     // TrustedOnly: requires explicit sender trust (or own account), even on a trusted host.
     let trusted_only_filter = crate::AvatarWorkFilter {
         sender_audience: crate::AutoFetchSenderAudience::TrustedOnly,
         ..strict_filter.clone()
     };
-    assert!(
-        !app.avatar_remote_image_allowed(
-            GROUP,
-            Some(&untrusted_peer),
-            "https://media.trusted.example/avatar.png",
-            &trusted_only_filter,
-        )
-        .unwrap()
-    );
-    assert!(
-        app.avatar_remote_image_allowed(
-            GROUP,
-            Some(&own_account),
-            "https://attacker.example/own.png",
-            &trusted_only_filter,
-        )
-        .unwrap()
-    );
+    assert!(!allowed(
+        &untrusted_peer,
+        "https://media.trusted.example/avatar.png",
+        &trusted_only_filter
+    ));
+    assert!(allowed(
+        &own_account,
+        "https://attacker.example/own.png",
+        &trusted_only_filter
+    ));
 
     app.request_identity_avatar_acquisition(GROUP, &trusted_peer, &trusted_sender_remote, &version)
         .unwrap();
-    assert!(
-        app.claim_avatar_acquisition_filtered(u64::MAX >> 2, &trusted_only_filter)
-            .unwrap()
-            .is_none()
-    );
+    assert!(claim(&trusted_only_filter).is_none());
     app.set_trusted_fetch_sender(&trusted_peer, true, 10)
         .unwrap();
-    let claimed_trusted = app
-        .claim_avatar_acquisition_filtered(u64::MAX >> 2, &trusted_only_filter)
-        .unwrap()
-        .unwrap();
+    let claimed_trusted = claim(&trusted_only_filter).unwrap();
     assert!(claimed_trusted.descriptor == trusted_sender_remote);
 
     // include_public = false (e.g. Restricted/Lockdown Mode or remote_avatars = Never):
@@ -521,10 +444,7 @@ fn remote_image_avatars_respect_automatic_fetch_policy_filter() {
         include_public: false,
         ..trusted_only_filter
     };
-    let claimed_group = app
-        .claim_avatar_acquisition_filtered(u64::MAX >> 2, &restricted_filter)
-        .unwrap()
-        .unwrap();
+    let claimed_group = claim(&restricted_filter).unwrap();
     assert!(claimed_group.descriptor == encrypted);
 
     // sync_avatar_policy_holds persists policy_held = 1 (due = NULL) so snapshots
@@ -533,24 +453,29 @@ fn remote_image_avatars_respect_automatic_fetch_policy_filter() {
     let held_peer = "77".repeat(32);
     app.request_identity_avatar_acquisition(GROUP, &held_peer, &untrusted_remote, &version)
         .unwrap();
-    assert!(app.sync_avatar_policy_holds(20, &strict_filter).unwrap());
-    let held_view = app
-        .avatar_target_presentation(GROUP, Some(&held_peer), &untrusted_remote, 20)
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        held_view.acquisition,
-        Some(AvatarAcquisitionState::HeldForPolicy)
+    let sync =
+        |now, filter: &crate::AvatarWorkFilter, peer: &str, avatar: &SelectedAvatar, expected| {
+            assert!(app.sync_avatar_policy_holds(now, filter).unwrap());
+            let view = app
+                .avatar_target_presentation(GROUP, Some(peer), avatar, now)
+                .unwrap()
+                .unwrap();
+            assert_eq!(view.acquisition, Some(expected));
+        };
+    sync(
+        20,
+        &strict_filter,
+        &held_peer,
+        &untrusted_remote,
+        AvatarAcquisitionState::HeldForPolicy,
     );
     let allow_all_filter = crate::AvatarWorkFilter::allow_all_public();
-    assert!(app.sync_avatar_policy_holds(25, &allow_all_filter).unwrap());
-    let released_view = app
-        .avatar_target_presentation(GROUP, Some(&held_peer), &untrusted_remote, 25)
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        released_view.acquisition,
-        Some(AvatarAcquisitionState::Queued)
+    sync(
+        25,
+        &allow_all_filter,
+        &held_peer,
+        &untrusted_remote,
+        AvatarAcquisitionState::Queued,
     );
 
     // Regression for review-local R3 (`claude #1`): holding and releasing a
@@ -583,21 +508,19 @@ fn remote_image_avatars_respect_automatic_fetch_policy_filter() {
         include_public: false,
         ..strict_filter.clone()
     };
-    assert!(app.sync_avatar_policy_holds(30, &offline_filter).unwrap());
-    assert_eq!(
-        app.avatar_target_presentation(GROUP, Some(&idle_peer), &idle_remote, 30)
-            .unwrap()
-            .unwrap()
-            .acquisition,
-        Some(AvatarAcquisitionState::HeldForPolicy)
+    sync(
+        30,
+        &offline_filter,
+        &idle_peer,
+        &idle_remote,
+        AvatarAcquisitionState::HeldForPolicy,
     );
-    assert!(app.sync_avatar_policy_holds(35, &strict_filter).unwrap());
-    assert_eq!(
-        app.avatar_target_presentation(GROUP, Some(&idle_peer), &idle_remote, 35)
-            .unwrap()
-            .unwrap()
-            .acquisition,
-        Some(AvatarAcquisitionState::Idle)
+    sync(
+        35,
+        &strict_filter,
+        &idle_peer,
+        &idle_remote,
+        AvatarAcquisitionState::Idle,
     );
     let (state_after, due_after): (i64, Option<i64>) = store
         .lock()
