@@ -147,22 +147,15 @@ pub struct PresentedChatListUpdateFfi {
     pub snapshot: PresentedChatListSnapshotFfi,
 }
 
-macro_rules! impl_redacted_fmt {
-    ($($ty:ty),* $(,)?) => {$(impl std::fmt::Debug for $ty {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.debug_struct(stringify!($ty)).finish_non_exhaustive() }
-    })*};
-}
-impl_redacted_fmt!(
-    SelectedChatPreviewFfi,
-    ChatListDraftPreviewFfi,
-    PresentationTextFfi,
-    SelectedAvatarFfi,
-    ConversationPresentationFfi,
-    PresentationVersionFfi,
-    PresentedChatRowFfi,
-    PresentedChatListSnapshotFfi,
-    PresentedChatListUpdateFfi
-);
+redact!(SelectedChatPreviewFfi);
+redact!(ChatListDraftPreviewFfi);
+redact!(PresentationTextFfi);
+redact!(SelectedAvatarFfi);
+redact!(ConversationPresentationFfi);
+redact!(PresentationVersionFfi);
+redact!(PresentedChatRowFfi);
+redact!(PresentedChatListSnapshotFfi);
+redact!(PresentedChatListUpdateFfi);
 impl From<app::PresentationText> for PresentationTextFfi {
     fn from(v: app::PresentationText) -> Self {
         match v {

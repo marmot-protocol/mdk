@@ -644,6 +644,46 @@ pub use commands::moderation::*;
 pub use commands::AttachmentTransferSubscription;
 
 #[cfg(test)]
+fn timeline_record() -> marmot_app::TimelineMessageRecord {
+    marmot_app::TimelineMessageRecord {
+        client_token: None,
+        has_reports: false,
+        group_system: None,
+        poll: None,
+        edit: None,
+        message_id_hex: String::new(),
+        source_message_id_hex: None,
+        source_epoch: None,
+        retention_seconds: None,
+        retention_expires_at: None,
+        direction: String::new(),
+        group_id_hex: String::new(),
+        sender: String::new(),
+        plaintext: String::new(),
+        kind: cgka_traits::app_event::MARMOT_APP_EVENT_KIND_CHAT,
+        tags: Vec::new(),
+        timeline_at: 1,
+        received_at: 1,
+        reply_to_message_id_hex: None,
+        reply_preview: None,
+        thread: None,
+        media: None,
+        reactions: marmot_app::TimelineReactionSummary::default(),
+        deleted: false,
+        deletion_source: Default::default(),
+        deleted_by_message_id_hex: None,
+        invalidation_status: None,
+        recipient_confirmed: false,
+        imported_from: None,
+        history_import_provenance: None,
+        agent_item: None,
+        timeline_order_seq: 0,
+        lineage_hop_index: 0,
+        agent_item_first_event_missing: false,
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
