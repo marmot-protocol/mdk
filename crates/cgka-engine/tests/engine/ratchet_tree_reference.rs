@@ -10,10 +10,7 @@
     reason = "integration tests inspect stored records and OpenMLS state directly"
 )]
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::Arc;
 
 use cgka_engine::DEFAULT_CIPHERSUITE;
 use cgka_engine::RatchetTreeFetchInspection;
@@ -29,10 +26,8 @@ use cgka_traits::app_components::DeviceSlotId;
 use cgka_traits::engine::{CgkaEngine as _, CreateGroupRequest, ForwardedInvitation, SendResult};
 use cgka_traits::error::EngineError;
 use cgka_traits::group::ProtocolProfile;
-use cgka_traits::group_context::GroupContextSnapshot;
 use cgka_traits::ingest::{IngestOutcome, InputRejectionCategory, PeeledContent, PeeledMessage};
-use cgka_traits::maintenance::{KeyPackageLifecycleState, OsEntropy, WallClock};
-use cgka_traits::peeler::{PreparedGroupMessage, TransportPeeler};
+use cgka_traits::maintenance::{KeyPackageLifecycleState, OsEntropy};
 use cgka_traits::ratchet_tree_reference::{
     OutboundRatchetTreeBlobState, OutboundRatchetTreeMode, RATCHET_TREE_AEAD_AAD,
     RATCHET_TREE_EXPORTER_CONTEXT, RATCHET_TREE_EXPORTER_LABEL,
@@ -44,9 +39,7 @@ use cgka_traits::storage::{
     AccountDeviceSignerStorage as _, DeviceGroupWelcomeStorage as _, DisbandTombstoneStorage as _,
     GroupStorage as _, KeyPackageBundleStorage as _, MessageStorage as _, StorageProvider as _,
 };
-use cgka_traits::transport::{
-    EncryptedPayload, TransportEnvelope, TransportMessage, TransportSource,
-};
+use cgka_traits::transport::TransportMessage;
 use cgka_traits::types::{GroupId, MemberId, MessageId};
 use cgka_traits::welcome::SiblingWelcomeJoin;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -67,86 +60,115 @@ use tls_codec::Serialize as _;
 
 use crate::support;
 use crate::support::raw_inbox::raw_welcome_message;
+use support::{FixedClock, builder, group_request, pad32, sha256_id};
 
 const APP_TIME: u64 = 1_700_000_000;
 const SLOT: DeviceSlotId = [0x42; 32];
 const OTHER_SLOT: DeviceSlotId = [0x43; 32];
 
-fn pad32(name: &[u8]) -> Vec<u8> {
-    use k256::schnorr::SigningKey;
+const MOCK_PEELER: support::MockPeeler = support::MockPeeler::Routed("mock");
 
-    let mut counter = 0u64;
-    loop {
-        let mut material = [0u8; 32];
-        let mut hasher = Sha256::new();
-        hasher.update(b"cgka-engine-test-identity-v1");
-        hasher.update(name);
-        hasher.update(counter.to_be_bytes());
-        material.copy_from_slice(&hasher.finalize());
-        if let Ok(sk) = SigningKey::from_slice(&material) {
-            return sk.verifying_key().to_bytes().to_vec();
+fn remove_bob(
+    storage: &SqliteAccountStorage,
+    rgid: &GroupId,
+    alice_id: &MemberId,
+    bob_id: &MemberId,
+) {
+    let crypto = new_crypto();
+    let provider =
+        EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, storage.mls_storage());
+    let mls_gid = openmls::group::GroupId::from_slice(rgid.as_slice());
+    let mut mls_group = MlsGroup::load(provider.storage(), &mls_gid)
+        .unwrap()
+        .unwrap();
+    let binding = storage.account_device_signer(alice_id).unwrap().unwrap();
+    let signer = SignatureKeyPair::read(
+        storage.mls_storage(),
+        &binding.mls_signature_public_key,
+        DEFAULT_CIPHERSUITE.signature_algorithm(),
+    )
+    .unwrap();
+    let bob_index = mls_group
+        .members()
+        .find(|m| m.credential.serialized_content() == bob_id.as_slice())
+        .map(|m| m.index)
+        .expect("bob member index");
+    mls_group
+        .remove_members(&provider, &signer, &[bob_index])
+        .unwrap();
+    mls_group.merge_pending_commit(&provider).unwrap();
+}
+
+fn client_builder(
+    storage: SqliteAccountStorage,
+    seed: &[u8],
+) -> EngineBuilder<SqliteAccountStorage> {
+    builder(storage, seed)
+        .protocol_profile(ProtocolProfile::Current)
+        .maintenance_sources(Arc::new(FixedClock::at(APP_TIME)), Arc::new(OsEntropy))
+        .peeler(Box::new(MOCK_PEELER))
+}
+
+fn external_invite(
+    alice: &mut Engine<SqliteAccountStorage>,
+    gid: &GroupId,
+    key_packages: Vec<cgka_traits::engine::KeyPackage>,
+    initial_admins: Vec<MemberId>,
+) -> SendResult {
+    alice
+        .send_host_change_with_ratchet_tree_mode_and_audit_context(
+            cgka_traits::engine::SendIntent::Invite {
+                group_id: gid.clone(),
+                key_packages,
+                initial_admins,
+            },
+            OutboundRatchetTreeMode::ExternalReference,
+            None,
+        )
+        .unwrap()
+}
+
+impl ExternalTreeAddArtifacts {
+    fn welcome(
+        &self,
+        tag: &[u8],
+        sender: MemberId,
+        recipient: MemberId,
+        created_at: Timestamp,
+    ) -> (TransportMessage, PeeledMessage) {
+        peeled_external_welcome(
+            tag,
+            Some(sender),
+            recipient,
+            self.welcome_bytes.clone(),
+            created_at,
+            None,
+            Some(self.reference.clone()),
+        )
+    }
+
+    #[track_caller]
+    fn inspect_key(
+        &self,
+        bob: &Engine<SqliteAccountStorage>,
+        gid: &GroupId,
+        msg: &TransportMessage,
+        peeled: &PeeledMessage,
+        expected: &str,
+    ) -> RatchetTreeBlobKey {
+        match bob
+            .inspect_welcome_for_ratchet_tree_fetch(msg, peeled)
+            .unwrap()
+        {
+            RatchetTreeFetchInspection::Ready {
+                group_id, tree_key, ..
+            } => {
+                assert_eq!(&group_id, gid);
+                assert_eq!(tree_key, self.tree_key);
+                tree_key
+            }
+            other => panic!("{expected}, got {other:?}"),
         }
-        counter += 1;
-    }
-}
-
-fn sha256_id(bytes: &[u8]) -> MessageId {
-    MessageId::new(Sha256::digest(bytes).to_vec())
-}
-
-#[derive(Clone, Default)]
-struct FixedClock(Arc<AtomicU64>);
-
-impl FixedClock {
-    fn at(ts: u64) -> Self {
-        Self(Arc::new(AtomicU64::new(ts)))
-    }
-}
-
-impl WallClock for FixedClock {
-    fn now(&self) -> Timestamp {
-        Timestamp(self.0.load(Ordering::SeqCst))
-    }
-
-    fn now_ms(&self) -> u64 {
-        self.0.load(Ordering::SeqCst).saturating_mul(1_000)
-    }
-}
-
-struct MockPeeler;
-
-impl TransportPeeler for MockPeeler {
-    fn peel_group_message(
-        &self,
-        msg: &PreparedGroupMessage<'_>,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<PeeledMessage, cgka_traits::error::PeelerError> {
-        Ok(PeeledMessage {
-            id: msg.message.id.clone(),
-            group_id: None,
-            sender: None,
-            content: PeeledContent::MlsMessage {
-                bytes: msg.message.payload.clone(),
-            },
-            origin: msg.message.clone(),
-        })
-    }
-
-    fn wrap_group_message(
-        &self,
-        payload: &EncryptedPayload,
-        ctx: &GroupContextSnapshot,
-    ) -> Result<TransportMessage, cgka_traits::error::PeelerError> {
-        Ok(TransportMessage {
-            id: sha256_id(&payload.ciphertext),
-            payload: payload.ciphertext.clone(),
-            timestamp: Timestamp(0),
-            causal_deps: vec![],
-            source: TransportSource("mock".into()),
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: ctx.transport_group_id().unwrap_or_default().to_vec(),
-            },
-        })
     }
 }
 
@@ -156,14 +178,12 @@ fn build_client_with_suite(
 ) -> (Engine<SqliteAccountStorage>, SqliteAccountStorage) {
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let clock = FixedClock::at(APP_TIME);
-    let engine = EngineBuilder::new(storage.clone())
-        .identity(pad32(seed))
-        .account_identity_proof_signer(support::proof_signer(seed))
+    let engine = builder(storage.clone(), seed)
         .protocol_profile(ProtocolProfile::Current)
         .ciphersuite(suite)
         .supported_ciphersuites([suite])
         .maintenance_sources(Arc::new(clock), Arc::new(OsEntropy))
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(MOCK_PEELER))
         .build()
         .unwrap();
     (engine, storage)
@@ -358,14 +378,7 @@ fn blob_crypto_distinguishes_hash_or_size_mismatch_from_invalid_blob() {
     let (mut bob, _) = build_client(b"blob-bob");
     let bob_kp = bob.fresh_key_package().unwrap();
     let (gid, _) = alice
-        .create_group(CreateGroupRequest {
-            name: "blob-test".into(),
-            description: String::new(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("blob-test", vec![bob_kp]))
         .unwrap();
     let crypto = new_crypto();
     let provider =
@@ -503,14 +516,7 @@ fn non_consuming_prefetch_exporter_parity_and_join_classical() {
     // Create a group with Alice + Charlie first so Alice adds Bob via an Add Commit.
     let charlie_kp = charlie.fresh_key_package().unwrap();
     let (gid, _) = alice
-        .create_group(CreateGroupRequest {
-            name: "rtr-chat".into(),
-            description: String::new(),
-            members: vec![charlie_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("rtr-chat", vec![charlie_kp]))
         .unwrap();
 
     // Generate a genuine NON-last-resort KeyPackageBundle directly in Bob's MLS
@@ -573,30 +579,15 @@ fn non_consuming_prefetch_exporter_parity_and_join_classical() {
         &[&non_last_resort_bytes],
         DEFAULT_CIPHERSUITE,
     );
-    let (msg, peeled) = peeled_external_welcome(
+    let (msg, peeled) = artifacts.welcome(
         b"honest-0001",
-        Some(alice.self_id()),
+        alice.self_id(),
         bob.self_id(),
-        artifacts.welcome_bytes.clone(),
         Timestamp(APP_TIME),
-        None,
-        Some(artifacts.reference.clone()),
     );
 
     // Pre-fetch inspection twice: derives matching tree_key AND leaves non-last-resort KP untouched.
-    let key1 = match bob
-        .inspect_welcome_for_ratchet_tree_fetch(&msg, &peeled)
-        .unwrap()
-    {
-        RatchetTreeFetchInspection::Ready {
-            group_id, tree_key, ..
-        } => {
-            assert_eq!(group_id, gid);
-            assert_eq!(tree_key, artifacts.tree_key);
-            tree_key
-        }
-        other => panic!("expected Ready, got {other:?}"),
-    };
+    let key1 = artifacts.inspect_key(&bob, &gid, &msg, &peeled, "expected Ready");
     let present: Option<KeyPackageBundle> =
         OpenMlsStorageProvider::key_package(bob_storage.mls_storage(), &non_last_resort_ref)
             .unwrap();
@@ -639,40 +630,24 @@ fn non_consuming_prefetch_exporter_parity_and_join_pq_0x0020() {
 
     let charlie_kp = charlie.fresh_key_package_for_ciphersuite(suite).unwrap();
     let (gid, _) = alice
-        .create_group(CreateGroupRequest {
-            name: "rtr-pq".into(),
-            description: String::new(),
-            members: vec![charlie_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("rtr-pq", vec![charlie_kp]))
         .unwrap();
     let bob_kp = bob.fresh_key_package_for_ciphersuite(suite).unwrap();
     let artifacts =
         commit_treeless_add_and_export_blob(&alice, &alice_storage, &gid, &[bob_kp.bytes()], suite);
-    let (msg, peeled) = peeled_external_welcome(
+    let (msg, peeled) = artifacts.welcome(
         b"honest-pq",
-        Some(alice.self_id()),
+        alice.self_id(),
         bob.self_id(),
-        artifacts.welcome_bytes.clone(),
         Timestamp(APP_TIME),
-        None,
-        Some(artifacts.reference.clone()),
     );
-    let inspected_key = match bob
-        .inspect_welcome_for_ratchet_tree_fetch(&msg, &peeled)
-        .unwrap()
-    {
-        RatchetTreeFetchInspection::Ready {
-            group_id, tree_key, ..
-        } => {
-            assert_eq!(group_id, gid);
-            assert_eq!(tree_key, artifacts.tree_key);
-            tree_key
-        }
-        other => panic!("expected Ready on 0x0020 PQ Welcome, got {other:?}"),
-    };
+    let inspected_key = artifacts.inspect_key(
+        &bob,
+        &gid,
+        &msg,
+        &peeled,
+        "expected Ready on 0x0020 PQ Welcome",
+    );
     let tree_bytes =
         decrypt_and_verify_ratchet_tree_blob(&artifacts.blob, &artifacts.reference, &inspected_key)
             .unwrap();
@@ -692,14 +667,7 @@ fn prefetch_rejections_preserve_honest_redelivery_and_check_reset_date_pre_fetch
 
     let charlie_kp = charlie.fresh_key_package().unwrap();
     let (gid, _) = alice
-        .create_group(CreateGroupRequest {
-            name: "pref-chat".into(),
-            description: String::new(),
-            members: vec![charlie_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("pref-chat", vec![charlie_kp]))
         .unwrap();
 
     // R11: multi-recipient Welcome with reference -> rejected pre-fetch (do not merge multi so single
@@ -709,14 +677,7 @@ fn prefetch_rejections_preserve_honest_redelivery_and_check_reset_date_pre_fetch
     let (mut dave, _) = build_client(b"pref-dave");
     let dave_kp = dave.fresh_key_package().unwrap();
     let (multi_gid, _) = alice
-        .create_group(CreateGroupRequest {
-            name: "r11-chat".into(),
-            description: String::new(),
-            members: vec![bob_r11_kp.clone()],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("r11-chat", vec![bob_r11_kp.clone()]))
         .unwrap();
     let bob_kp1 = bob.fresh_key_package().unwrap();
     let multi = commit_treeless_add_and_export_blob(
@@ -895,14 +856,7 @@ fn sibling_welcome_v4_codec_prefetch_hold_and_join() {
 
     let bob_kp = bob.fresh_key_package().unwrap();
     let (gid, _) = phone
-        .create_group(CreateGroupRequest {
-            name: "sib-chat".into(),
-            description: String::new(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("sib-chat", vec![bob_kp]))
         .unwrap();
 
     laptop
@@ -1091,14 +1045,7 @@ fn prefetch_rejects_disband_tombstone_missing_caps_and_device_group_expectation_
 
     let charlie_kp = charlie.fresh_key_package().unwrap();
     let (gid, _) = alice
-        .create_group(CreateGroupRequest {
-            name: "policy-chat".into(),
-            description: String::new(),
-            members: vec![charlie_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("policy-chat", vec![charlie_kp]))
         .unwrap();
     let bob_kp = bob.fresh_key_package().unwrap();
     let single = commit_treeless_add_and_export_blob(
@@ -1157,36 +1104,20 @@ fn prefetch_rejects_disband_tombstone_missing_caps_and_device_group_expectation_
         },
     );
     let alice2_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let mut alice2 = EngineBuilder::new(alice2_storage.clone())
-        .identity(pad32(b"cap-alice2"))
-        .account_identity_proof_signer(support::proof_signer(b"cap-alice2"))
-        .protocol_profile(ProtocolProfile::Current)
+    let mut alice2 = client_builder(alice2_storage.clone(), b"cap-alice2")
         .feature_registry(reg.clone())
-        .maintenance_sources(Arc::new(FixedClock::at(APP_TIME)), Arc::new(OsEntropy))
-        .peeler(Box::new(MockPeeler))
         .build()
         .unwrap();
     let bob_has_cap_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let mut bob_has_cap = EngineBuilder::new(bob_has_cap_storage)
-        .identity(pad32(b"cap-bob"))
-        .account_identity_proof_signer(support::proof_signer(b"cap-bob"))
-        .protocol_profile(ProtocolProfile::Current)
+    let mut bob_has_cap = client_builder(bob_has_cap_storage, b"cap-bob")
         .feature_registry(reg)
-        .maintenance_sources(Arc::new(FixedClock::at(APP_TIME)), Arc::new(OsEntropy))
-        .peeler(Box::new(MockPeeler))
         .build()
         .unwrap();
-    let charlie2 = build_client(b"cap-charlie2").0;
     let kp_with_cap = bob_has_cap.fresh_key_package().unwrap();
-    drop(charlie2);
     let (cap_gid, _) = alice2
         .create_group(CreateGroupRequest {
-            name: "cap-chat".into(),
-            description: String::new(),
-            members: vec![kp_with_cap],
             required_features: vec![custom_feat],
-            app_components: vec![],
-            initial_admins: vec![],
+            ..group_request("cap-chat", vec![kp_with_cap])
         })
         .unwrap();
     drop(bob_has_cap);
@@ -1201,13 +1132,8 @@ fn prefetch_rejects_disband_tombstone_missing_caps_and_device_group_expectation_
                 description: "test ext",
             },
         );
-        let mut bob_temp = EngineBuilder::new(bob_lacks_storage.clone())
-            .identity(pad32(b"cap-bob-temp"))
-            .account_identity_proof_signer(support::proof_signer(b"cap-bob-temp"))
-            .protocol_profile(ProtocolProfile::Current)
+        let mut bob_temp = client_builder(bob_lacks_storage.clone(), b"cap-bob-temp")
             .feature_registry(reg_only)
-            .maintenance_sources(Arc::new(FixedClock::at(APP_TIME)), Arc::new(OsEntropy))
-            .peeler(Box::new(MockPeeler))
             .build()
             .unwrap();
         let kp_temp = bob_temp.fresh_key_package().unwrap();
@@ -1219,12 +1145,7 @@ fn prefetch_rejects_disband_tombstone_missing_caps_and_device_group_expectation_
             DEFAULT_CIPHERSUITE,
         );
         drop(bob_temp);
-        let bob_reopened = EngineBuilder::new(bob_lacks_storage)
-            .identity(pad32(b"cap-bob-temp"))
-            .account_identity_proof_signer(support::proof_signer(b"cap-bob-temp"))
-            .protocol_profile(ProtocolProfile::Current)
-            .maintenance_sources(Arc::new(FixedClock::at(APP_TIME)), Arc::new(OsEntropy))
-            .peeler(Box::new(MockPeeler))
+        let bob_reopened = client_builder(bob_lacks_storage, b"cap-bob-temp")
             .build()
             .unwrap();
         let (cap_msg2, cap_peeled2) = peeled_external_welcome(
@@ -1321,13 +1242,8 @@ fn prepared_rejoin_retire_and_reject_delivery_preserve_honest_redelivery_and_0xf
         },
     );
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let mut alice = EngineBuilder::new(storage.clone())
-        .identity(pad32(b"0xf2e1-alice"))
-        .account_identity_proof_signer(support::proof_signer(b"0xf2e1-alice"))
-        .protocol_profile(ProtocolProfile::Current)
+    let mut alice = client_builder(storage.clone(), b"0xf2e1-alice")
         .feature_registry(reg)
-        .maintenance_sources(Arc::new(FixedClock::at(APP_TIME)), Arc::new(OsEntropy))
-        .peeler(Box::new(MockPeeler))
         .build()
         .unwrap();
     let kp = alice.fresh_key_package().unwrap();
@@ -1356,12 +1272,8 @@ fn prepared_rejoin_retire_and_reject_delivery_preserve_honest_redelivery_and_0xf
     assert!(
         alice
             .create_group(CreateGroupRequest {
-                name: "forbid-req".into(),
-                description: String::new(),
-                members: vec![bob_kp],
                 required_features: vec![RATCHET_TREE_REFERENCE_FEATURE],
-                app_components: vec![],
-                initial_admins: vec![],
+                ..group_request("forbid-req", vec![bob_kp])
             })
             .is_err(),
         "0xf2e1 must never enter RequiredCapabilities"
@@ -1379,13 +1291,8 @@ fn prepared_rejoin_retire_and_reject_delivery_preserve_honest_redelivery_and_0xf
         },
     );
     let required_alice_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let mut required_alice = EngineBuilder::new(required_alice_storage)
-        .identity(pad32(b"0xf2e1-req-alice"))
-        .account_identity_proof_signer(support::proof_signer(b"0xf2e1-req-alice"))
-        .protocol_profile(ProtocolProfile::Current)
+    let mut required_alice = client_builder(required_alice_storage, b"0xf2e1-req-alice")
         .feature_registry(required_reg)
-        .maintenance_sources(Arc::new(FixedClock::at(APP_TIME)), Arc::new(OsEntropy))
-        .peeler(Box::new(MockPeeler))
         .build()
         .unwrap();
     let bob_kp_req = build_client(b"0xf2e1-req-bob")
@@ -1394,27 +1301,13 @@ fn prepared_rejoin_retire_and_reject_delivery_preserve_honest_redelivery_and_0xf
         .unwrap();
     assert!(
         required_alice
-            .create_group(CreateGroupRequest {
-                name: "forbid-registry-req".into(),
-                description: String::new(),
-                members: vec![bob_kp_req],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            })
+            .create_group(group_request("forbid-registry-req", vec![bob_kp_req]))
             .is_err(),
         "0xf2e1 registered as Required must never enter RequiredCapabilities"
     );
 
     let (gid, _) = alice
-        .create_group(CreateGroupRequest {
-            name: "upgrade-check".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("upgrade-check", vec![]))
         .unwrap();
     let upgradeable = alice.upgradeable_capabilities(&gid).unwrap();
     assert!(
@@ -1430,14 +1323,7 @@ fn prepared_rejoin_retire_and_reject_delivery_preserve_honest_redelivery_and_0xf
     let carol_kp = carol.fresh_key_package().unwrap();
     let bob_kp1 = bob.fresh_key_package().unwrap();
     let (rgid, welcomes) = alice
-        .create_group(CreateGroupRequest {
-            name: "rejoin-test".into(),
-            description: String::new(),
-            members: vec![bob_kp1, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("rejoin-test", vec![bob_kp1, carol_kp]))
         .unwrap();
     let w0 = match welcomes {
         SendResult::FoundingGroupCreated { welcomes } => welcomes.into_iter().next().unwrap(),
@@ -1468,32 +1354,7 @@ fn prepared_rejoin_retire_and_reject_delivery_preserve_honest_redelivery_and_0xf
     // Remove Bob in Alice's OpenMLS group before re-adding him so OpenMLS creates
     // a fresh Add Commit whose Welcome triggers a rejoin offer on Bob's stale copy.
     {
-        let crypto = new_crypto();
-        let provider =
-            EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, storage.mls_storage());
-        let mls_gid = openmls::group::GroupId::from_slice(rgid.as_slice());
-        let mut mls_group = MlsGroup::load(provider.storage(), &mls_gid)
-            .unwrap()
-            .unwrap();
-        let binding = storage
-            .account_device_signer(&alice.self_id())
-            .unwrap()
-            .unwrap();
-        let signer = SignatureKeyPair::read(
-            storage.mls_storage(),
-            &binding.mls_signature_public_key,
-            DEFAULT_CIPHERSUITE.signature_algorithm(),
-        )
-        .unwrap();
-        let bob_index = mls_group
-            .members()
-            .find(|m| m.credential.serialized_content() == bob.self_id().as_slice())
-            .map(|m| m.index)
-            .expect("bob member index");
-        mls_group
-            .remove_members(&provider, &signer, &[bob_index])
-            .unwrap();
-        mls_group.merge_pending_commit(&provider).unwrap();
+        remove_bob(&storage, &rgid, &alice.self_id(), &bob.self_id());
     }
 
     let bob_kp2 = bob.fresh_key_package().unwrap();
@@ -1504,14 +1365,11 @@ fn prepared_rejoin_retire_and_reject_delivery_preserve_honest_redelivery_and_0xf
         &[bob_kp2.bytes()],
         DEFAULT_CIPHERSUITE,
     );
-    let (offer1_msg, offer1_peeled) = peeled_external_welcome(
+    let (offer1_msg, offer1_peeled) = add_bob2.welcome(
         b"offer-1",
-        Some(alice.self_id()),
+        alice.self_id(),
         bob.self_id(),
-        add_bob2.welcome_bytes.clone(),
         Timestamp(APP_TIME + 1),
-        None,
-        Some(add_bob2.reference.clone()),
     );
     let offer1_err = bob
         .ingest_unsealed_with_ratchet_tree(
@@ -1548,14 +1406,11 @@ fn prepared_rejoin_retire_and_reject_delivery_preserve_honest_redelivery_and_0xf
     // test `reject_delivery_only`: marks ONLY `offer1b.id` so a third honest carrier joins!
     rec.unrecoverable = false;
     bob_storage.put_group(&rec).unwrap();
-    let (offer1b_msg, offer1b_peeled) = peeled_external_welcome(
+    let (offer1b_msg, offer1b_peeled) = add_bob2.welcome(
         b"offer-1b",
-        Some(alice.self_id()),
+        alice.self_id(),
         bob.self_id(),
-        add_bob2.welcome_bytes.clone(),
         Timestamp(APP_TIME + 1),
-        None,
-        Some(add_bob2.reference.clone()),
     );
     assert_eq!(
         bob.ingest_unsealed_with_ratchet_tree(
@@ -1609,32 +1464,7 @@ fn prepared_rejoin_retire_and_reject_delivery_preserve_honest_redelivery_and_0xf
     //    as `AlreadyProcessed`.
     let bob_kp3 = bob.fresh_key_package().unwrap();
     let add_bob3 = {
-        let crypto = new_crypto();
-        let provider =
-            EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, storage.mls_storage());
-        let mls_gid = openmls::group::GroupId::from_slice(rgid.as_slice());
-        let mut mls_group = MlsGroup::load(provider.storage(), &mls_gid)
-            .unwrap()
-            .unwrap();
-        let binding = storage
-            .account_device_signer(&alice.self_id())
-            .unwrap()
-            .unwrap();
-        let signer = SignatureKeyPair::read(
-            storage.mls_storage(),
-            &binding.mls_signature_public_key,
-            DEFAULT_CIPHERSUITE.signature_algorithm(),
-        )
-        .unwrap();
-        let bob_index = mls_group
-            .members()
-            .find(|m| m.credential.serialized_content() == bob.self_id().as_slice())
-            .map(|m| m.index)
-            .expect("bob member index");
-        mls_group
-            .remove_members(&provider, &signer, &[bob_index])
-            .unwrap();
-        mls_group.merge_pending_commit(&provider).unwrap();
+        remove_bob(&storage, &rgid, &alice.self_id(), &bob.self_id());
         commit_treeless_add_and_export_blob(
             &alice,
             &storage,
@@ -1643,14 +1473,11 @@ fn prepared_rejoin_retire_and_reject_delivery_preserve_honest_redelivery_and_0xf
             DEFAULT_CIPHERSUITE,
         )
     };
-    let (offer3_msg, offer3_peeled) = peeled_external_welcome(
+    let (offer3_msg, offer3_peeled) = add_bob3.welcome(
         b"offer-3-seen",
-        Some(alice.self_id()),
+        alice.self_id(),
         bob.self_id(),
-        add_bob3.welcome_bytes.clone(),
         Timestamp(APP_TIME + 3),
-        None,
-        Some(add_bob3.reference.clone()),
     );
     assert_eq!(
         bob.ingest_unsealed_with_ratchet_tree(
@@ -1718,17 +1545,7 @@ fn build_client_with_clock(
     clock: FixedClock,
 ) -> (Engine<SqliteAccountStorage>, SqliteAccountStorage) {
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let engine = EngineBuilder::new(storage.clone())
-        .identity(pad32(seed))
-        .account_identity_proof_signer(support::proof_signer(seed))
-        .protocol_profile(ProtocolProfile::Current)
-        .ciphersuite(DEFAULT_CIPHERSUITE)
-        .supported_ciphersuites([DEFAULT_CIPHERSUITE])
-        .feature_registry(pr5_feature_registry())
-        .maintenance_sources(Arc::new(clock), Arc::new(OsEntropy))
-        .peeler(Box::new(MockPeeler))
-        .build()
-        .unwrap();
+    let engine = reopen_client_with_clock(seed, storage.clone(), clock);
     (engine, storage)
 }
 
@@ -1737,15 +1554,13 @@ fn reopen_client_with_clock(
     storage: SqliteAccountStorage,
     clock: FixedClock,
 ) -> Engine<SqliteAccountStorage> {
-    EngineBuilder::new(storage)
-        .identity(pad32(seed))
-        .account_identity_proof_signer(support::proof_signer(seed))
+    builder(storage, seed)
         .protocol_profile(ProtocolProfile::Current)
         .ciphersuite(DEFAULT_CIPHERSUITE)
         .supported_ciphersuites([DEFAULT_CIPHERSUITE])
         .feature_registry(pr5_feature_registry())
         .maintenance_sources(Arc::new(clock), Arc::new(OsEntropy))
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(MOCK_PEELER))
         .build()
         .unwrap()
 }
@@ -1816,15 +1631,13 @@ fn legacy_kp_without_0xf2e1_or_components(
     let mut engine = if include_account_devices {
         build_client(seed).0
     } else {
-        EngineBuilder::new(storage.clone())
-            .identity(pad32(seed))
-            .account_identity_proof_signer(support::proof_signer(seed))
+        builder(storage.clone(), seed)
             .protocol_profile(ProtocolProfile::Current)
             .ciphersuite(DEFAULT_CIPHERSUITE)
             .supported_ciphersuites([DEFAULT_CIPHERSUITE])
             .supported_app_components([])
             .maintenance_sources(Arc::new(FixedClock::at(APP_TIME)), Arc::new(OsEntropy))
-            .peeler(Box::new(MockPeeler))
+            .peeler(Box::new(MOCK_PEELER))
             .build()
             .unwrap()
     };
@@ -1848,14 +1661,7 @@ fn pr5_r7_external_commit_keeps_group_ratchet_tree_enabled_and_excludes_0xf2e1()
     );
 
     let (gid, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "r7-group".into(),
-            description: String::new(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("r7-group", vec![bob_kp]))
         .unwrap();
     let SendResult::FoundingGroupCreated { welcomes } = created else {
         panic!("expected FoundingGroupCreated");
@@ -1885,17 +1691,7 @@ fn pr5_r7_external_commit_keeps_group_ratchet_tree_enabled_and_excludes_0xf2e1()
     );
 
     // Stage Carol's invite using ExternalReference mode.
-    let ext_res = alice
-        .send_host_change_with_ratchet_tree_mode_and_audit_context(
-            cgka_traits::engine::SendIntent::Invite {
-                group_id: gid.clone(),
-                key_packages: vec![carol_kp],
-                initial_admins: vec![],
-            },
-            OutboundRatchetTreeMode::ExternalReference,
-            None,
-        )
-        .unwrap();
+    let ext_res = external_invite(&mut alice, &gid, vec![carol_kp], vec![]);
     let SendResult::GroupEvolution {
         msg: commit_msg,
         welcomes: carol_welcomes,
@@ -2067,28 +1863,19 @@ fn pr5_r5_r8_abandon_hydration_refused_founding_and_withdraw_condemn_blob() {
     let (mut carol, _) = build_client_with_clock(b"pr5-condemn-carol", clock.clone());
 
     let (gid, _) = alice
-        .create_group(CreateGroupRequest {
-            name: "condemn-group".into(),
-            description: String::new(),
-            members: vec![bob.fresh_key_package().unwrap()],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request(
+            "condemn-group",
+            vec![bob.fresh_key_package().unwrap()],
+        ))
         .unwrap();
 
     // Case A: publish_failed condemns staged blob immediately while preserving locator + secret key.
-    let res = alice
-        .send_host_change_with_ratchet_tree_mode_and_audit_context(
-            cgka_traits::engine::SendIntent::Invite {
-                group_id: gid.clone(),
-                key_packages: vec![carol.fresh_key_package().unwrap()],
-                initial_admins: vec![],
-            },
-            OutboundRatchetTreeMode::ExternalReference,
-            None,
-        )
-        .unwrap();
+    let res = external_invite(
+        &mut alice,
+        &gid,
+        vec![carol.fresh_key_package().unwrap()],
+        vec![],
+    );
     let SendResult::GroupEvolution { msg, pending, .. } = res else {
         panic!("expected GroupEvolution");
     };
@@ -2113,17 +1900,12 @@ fn pr5_r5_r8_abandon_hydration_refused_founding_and_withdraw_condemn_blob() {
     assert_eq!(after_a.upload_secret_key, blob_a.upload_secret_key);
 
     // Case B: Hydration after crash with staged pre-publish commit clears commit and condemns blob.
-    let res_b = alice
-        .send_host_change_with_ratchet_tree_mode_and_audit_context(
-            cgka_traits::engine::SendIntent::Invite {
-                group_id: gid.clone(),
-                key_packages: vec![carol.fresh_key_package().unwrap()],
-                initial_admins: vec![],
-            },
-            OutboundRatchetTreeMode::ExternalReference,
-            None,
-        )
-        .unwrap();
+    let res_b = external_invite(
+        &mut alice,
+        &gid,
+        vec![carol.fresh_key_package().unwrap()],
+        vec![],
+    );
     let SendResult::GroupEvolution { msg: msg_b, .. } = res_b else {
         panic!("expected GroupEvolution");
     };
@@ -2159,14 +1941,10 @@ fn pr5_r5_r8_abandon_hydration_refused_founding_and_withdraw_condemn_blob() {
     }
     let prepared = alice
         .prepare_founding_create_reference(
-            CreateGroupRequest {
-                name: "ext-founding-refused".into(),
-                description: String::new(),
-                members: vec![bob.fresh_key_package().unwrap()],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            },
+            group_request(
+                "ext-founding-refused",
+                vec![bob.fresh_key_package().unwrap()],
+            ),
             DEFAULT_CIPHERSUITE,
             vec![],
             vec![],
@@ -2209,31 +1987,22 @@ fn pr5_r8_r12_deadline_expiry_completion_and_leaf_reuse_without_early_delete() {
     let (mut eve, _) = build_client_with_clock(b"pr5-r12-eve", clock.clone());
 
     let (gid, _) = alice
-        .create_group(CreateGroupRequest {
-            name: "r12-group".into(),
-            description: String::new(),
-            members: vec![bob.fresh_key_package().unwrap()],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request(
+            "r12-group",
+            vec![bob.fresh_key_package().unwrap()],
+        ))
         .unwrap();
 
     // Invite Carol + Dave with ExternalReference and release at APP_TIME (deadline = APP_TIME + 60).
-    let ext_res = alice
-        .send_host_change_with_ratchet_tree_mode_and_audit_context(
-            cgka_traits::engine::SendIntent::Invite {
-                group_id: gid.clone(),
-                key_packages: vec![
-                    carol.fresh_key_package().unwrap(),
-                    dave.fresh_key_package().unwrap(),
-                ],
-                initial_admins: vec![],
-            },
-            OutboundRatchetTreeMode::ExternalReference,
-            None,
-        )
-        .unwrap();
+    let ext_res = external_invite(
+        &mut alice,
+        &gid,
+        vec![
+            carol.fresh_key_package().unwrap(),
+            dave.fresh_key_package().unwrap(),
+        ],
+        vec![],
+    );
     let SendResult::GroupEvolution {
         msg: add_msg,
         pending,
@@ -2342,7 +2111,7 @@ fn pr5_r8_r12_deadline_expiry_completion_and_leaf_reuse_without_early_delete() {
     else {
         panic!("expected AppMessage");
     };
-    clock.0.store(APP_TIME + 20, Ordering::SeqCst);
+    clock.set(APP_TIME + 20);
     alice.ingest(carol_app).unwrap();
 
     let carol_custody = alice
@@ -2375,7 +2144,7 @@ fn pr5_r8_r12_deadline_expiry_completion_and_leaf_reuse_without_early_delete() {
     assert_eq!(pre_summary.invites_expired, 0);
 
     // Past available_until: delivery is PastDeadline, blob condemns, Dave becomes Expired (Carol stays Joined!).
-    clock.0.store(APP_TIME + 61, Ordering::SeqCst);
+    clock.set(APP_TIME + 61);
     assert_eq!(
         alice
             .outbound_welcome_status(&dave_welcome_id, Timestamp(APP_TIME + 61))
@@ -2455,14 +2224,7 @@ fn pr5_decision9_legacy_invitee_lacking_0x800d_refused_with_missing_required_cap
     let (_carol, _carol_storage, carol_legacy_kp) =
         legacy_kp_without_0xf2e1_or_components(b"pr5-dec9-carol", false);
 
-    let req = CreateGroupRequest {
-        name: "dec9-group".into(),
-        description: String::new(),
-        members: vec![bob_kp.clone(), carol_legacy_kp.clone()],
-        required_features: vec![],
-        app_components: vec![],
-        initial_admins: vec![],
-    };
+    let req = group_request("dec9-group", vec![bob_kp.clone(), carol_legacy_kp.clone()]);
     let err = alice
         .validate_legacy_invitees_for_founded_group(
             &req,
@@ -2486,14 +2248,7 @@ fn bind_sealed_welcomes_rejects_external_row_without_blob_release() {
 
     let prepared = alice
         .prepare_founding_create_reference(
-            CreateGroupRequest {
-                name: "ext-bind-guard".into(),
-                description: String::new(),
-                members: vec![bob.fresh_key_package().unwrap()],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            },
+            group_request("ext-bind-guard", vec![bob.fresh_key_package().unwrap()]),
             DEFAULT_CIPHERSUITE,
             vec![],
             vec![],
@@ -2568,12 +2323,8 @@ fn pr5_r7_external_invite_excludes_stored_legacy_add_proposal_and_preserves_it()
 
     let (gid, created) = alice
         .create_group(CreateGroupRequest {
-            name: "r7-stored-legacy-add".into(),
-            description: String::new(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
             initial_admins: vec![alice.self_id(), bob.self_id()],
+            ..group_request("r7-stored-legacy-add", vec![bob_kp])
         })
         .unwrap();
     let SendResult::FoundingGroupCreated { welcomes } = created else {
@@ -2650,14 +2401,12 @@ fn pr5_r7_external_invite_excludes_stored_legacy_add_proposal_and_preserves_it()
             .unwrap();
     }
     drop(alice);
-    let mut alice = EngineBuilder::new(alice_storage.clone())
-        .identity(pad32(b"pr5-r7-prop-alice"))
-        .account_identity_proof_signer(support::proof_signer(b"pr5-r7-prop-alice"))
+    let mut alice = builder(alice_storage.clone(), b"pr5-r7-prop-alice")
         .protocol_profile(ProtocolProfile::Current)
         .ciphersuite(DEFAULT_CIPHERSUITE)
         .supported_ciphersuites([DEFAULT_CIPHERSUITE])
         .maintenance_sources(Arc::new(clock.clone()), Arc::new(OsEntropy))
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(MOCK_PEELER))
         .build()
         .unwrap();
     alice.hydrate_all_stored_groups().unwrap();
@@ -2677,17 +2426,12 @@ fn pr5_r7_external_invite_excludes_stored_legacy_add_proposal_and_preserves_it()
     assert_eq!(pending_counts(), (1, None));
 
     // Subcase (a): admin-grant external-reference invite excludes & preserves stored legacy Add.
-    let admin_ext_res = alice
-        .send_host_change_with_ratchet_tree_mode_and_audit_context(
-            cgka_traits::engine::SendIntent::Invite {
-                group_id: gid.clone(),
-                key_packages: vec![carol_kp.clone()],
-                initial_admins: vec![carol.self_id()],
-            },
-            OutboundRatchetTreeMode::ExternalReference,
-            None,
-        )
-        .unwrap();
+    let admin_ext_res = external_invite(
+        &mut alice,
+        &gid,
+        vec![carol_kp.clone()],
+        vec![carol.self_id()],
+    );
     let SendResult::GroupEvolution {
         welcomes: admin_welcomes,
         pending: admin_pending,
@@ -2704,17 +2448,7 @@ fn pr5_r7_external_invite_excludes_stored_legacy_add_proposal_and_preserves_it()
 
     // Subcase (b): add-only external-reference invite also excludes & preserves stored legacy Add,
     // confirms cleanly without Dave, and lets Carol join via the external ratchet tree.
-    let add_ext_res = alice
-        .send_host_change_with_ratchet_tree_mode_and_audit_context(
-            cgka_traits::engine::SendIntent::Invite {
-                group_id: gid.clone(),
-                key_packages: vec![carol_kp],
-                initial_admins: vec![],
-            },
-            OutboundRatchetTreeMode::ExternalReference,
-            None,
-        )
-        .unwrap();
+    let add_ext_res = external_invite(&mut alice, &gid, vec![carol_kp], vec![]);
     let SendResult::GroupEvolution {
         msg: commit_msg,
         welcomes: add_welcomes,

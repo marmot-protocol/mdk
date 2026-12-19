@@ -3,13 +3,8 @@
 use super::*;
 use rusqlite::{Connection, types::Value};
 use std::collections::BTreeMap;
-use storage_sqlite::{SqlCipherHardening, SqlCipherKey, open_hardened_sqlcipher};
-
-fn observer(path: &std::path::Path, key: &SqlCipherKey) -> Connection {
-    let connection = Connection::open(path).unwrap();
-    open_hardened_sqlcipher(&connection, key, SqlCipherHardening::live_cache()).unwrap();
-    connection
-}
+use storage_sqlite::SqlCipherKey;
+use support::open_observer;
 
 fn rows(connection: &Connection, table: &str) -> Vec<Vec<Value>> {
     let columns = connection
@@ -64,14 +59,7 @@ fn assert_failed_descriptor_retry(disband: bool) {
     let identity = b"late-descriptor-native";
     let mut alice = current_client(identity, storage.clone(), &clock);
     let (group_id, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "late descriptor".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("late descriptor", vec![]))
         .unwrap();
     assert!(
         matches!(created, SendResult::FoundingGroupCreated { ref welcomes } if welcomes.is_empty())
@@ -88,7 +76,7 @@ fn assert_failed_descriptor_retry(disband: bool) {
     }
     alice.drain_events();
     alice.drain_pending_convergence_groups();
-    let reader = observer(&path, &key);
+    let reader = open_observer(&path, &key);
     let before = protocol_state(&reader);
     let before_group = storage.get_group(&group_id).unwrap();
     let before_epoch = alice.epoch(&group_id).unwrap();

@@ -11,104 +11,33 @@
     reason = "tests read stored records and OpenMLS state directly to assert what the engine persisted"
 )]
 
-use cgka_engine::feature_registry::FeatureRegistry;
-use cgka_engine::{Engine, EngineBuilder};
+use cgka_engine::Engine;
 use cgka_traits::app_components::{
     AppComponentData, NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1, default_group_components,
     encode_nostr_routing_v1,
 };
-use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, RequirementLevel};
+use cgka_traits::capabilities::Feature;
 use cgka_traits::engine::{
     CgkaEngine, CreateGroupRequest, GroupEvent, GroupHydrationQuarantineReason, SendIntent,
     SendResult,
 };
-use cgka_traits::error::{EngineError, PeelerError};
+use cgka_traits::error::EngineError;
 use cgka_traits::group::Group;
-use cgka_traits::group_context::GroupContextSnapshot;
-use cgka_traits::ingest::{IngestOutcome, InputRejectionCategory, PeeledContent, PeeledMessage};
-use cgka_traits::peeler::TransportPeeler;
+use cgka_traits::ingest::{IngestOutcome, InputRejectionCategory};
 use cgka_traits::storage::{GroupStorage, MessageStorage, StorageError, StorageProvider};
-use cgka_traits::transport::{
-    EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage, TransportSource,
-};
+use cgka_traits::transport::{Timestamp, TransportEnvelope, TransportMessage, TransportSource};
 use cgka_traits::types::{EpochId, GroupId, MemberId, MessageId};
 use storage_sqlite::SqliteAccountStorage;
 
 use crate::support;
 use support::committed_roster::checked_committed_roster;
-use support::proof_signer;
-
-fn pad32(name: &[u8]) -> Vec<u8> {
-    use k256::schnorr::SigningKey;
-    use sha2::{Digest, Sha256};
-
-    let mut counter = 0u64;
-    loop {
-        let mut material = [0u8; 32];
-        let mut hasher = Sha256::new();
-        hasher.update(b"cgka-engine-test-identity-v1");
-        hasher.update(name);
-        hasher.update(counter.to_be_bytes());
-        material.copy_from_slice(&hasher.finalize());
-        if let Ok(sk) = SigningKey::from_slice(&material) {
-            return sk.verifying_key().to_bytes().to_vec();
-        }
-        counter += 1;
-    }
-}
-
-struct MockPeeler;
-
-fn hash_id(bytes: &[u8]) -> MessageId {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-
-    let mut h = DefaultHasher::new();
-    bytes.hash(&mut h);
-    MessageId::new(h.finish().to_be_bytes().to_vec())
-}
-
-impl TransportPeeler for MockPeeler {
-    fn peel_group_message(
-        &self,
-        msg: &cgka_traits::peeler::PreparedGroupMessage<'_>,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<PeeledMessage, PeelerError> {
-        Ok(PeeledMessage {
-            id: msg.message.id.clone(),
-            group_id: None,
-            sender: None,
-            content: PeeledContent::MlsMessage {
-                bytes: msg.message.payload.clone(),
-            },
-            origin: msg.message.clone(),
-        })
-    }
-
-    fn wrap_group_message(
-        &self,
-        payload: &EncryptedPayload,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<TransportMessage, PeelerError> {
-        Ok(TransportMessage {
-            id: hash_id(&payload.ciphertext),
-            payload: payload.ciphertext.clone(),
-            timestamp: Timestamp(0),
-            causal_deps: vec![],
-            source: TransportSource("mock".into()),
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: vec![],
-            },
-        })
-    }
-}
+use support::{builder, open_observer, pad32, selfremove_registry};
+const MOCK_PEELER: support::MockPeeler = support::MockPeeler::Unrouted("mock", support::hash_id);
 
 fn build_engine(storage: SqliteAccountStorage) -> Engine<SqliteAccountStorage> {
-    EngineBuilder::new(storage)
+    builder(storage, b"alice-two-phase")
         .legacy_compatibility_profile()
-        .identity(pad32(b"alice-two-phase"))
-        .account_identity_proof_signer(proof_signer(b"alice-two-phase"))
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(MOCK_PEELER))
         .build()
         .expect("build engine")
 }
@@ -118,24 +47,14 @@ const ROUTE_BYTES: [u8; 32] = [0x41; 32];
 /// Current-profile engine whose key packages advertise the routing component,
 /// for the transport-route tests (shape mirrors `update_group_data.rs`).
 fn build_routed_engine(storage: SqliteAccountStorage) -> Engine<SqliteAccountStorage> {
-    let mut registry = FeatureRegistry::new();
-    registry.register(
-        Feature("self-remove"),
-        CapabilityRequirement {
-            requires: Capability::Proposal(10),
-            level: RequirementLevel::Required,
-            description: "MIP-03",
-        },
-    );
+    let registry = selfremove_registry();
     let mut components: Vec<_> = default_group_components().into_iter().collect();
     components.push(NOSTR_ROUTING_COMPONENT_ID);
-    EngineBuilder::new(storage)
-        .identity(pad32(b"alice-two-phase"))
-        .account_identity_proof_signer(proof_signer(b"alice-two-phase"))
+    builder(storage, b"alice-two-phase")
         .protocol_profile(cgka_traits::group::ProtocolProfile::Current)
         .feature_registry(registry)
         .supported_app_components(components)
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(MOCK_PEELER))
         .build()
         .expect("build routed engine")
 }
@@ -443,16 +362,7 @@ fn ingest_hydrates_seeded_group_resolved_through_durable_route() {
 
     // An inbound message addressed to the transport route resolves through
     // the durably seeded index and promotes the group before the peel.
-    let _ = reopened.ingest(TransportMessage {
-        id: MessageId::new(b"inbound-two-phase".to_vec()),
-        payload: b"not real mls bytes".to_vec(),
-        timestamp: Timestamp(0),
-        causal_deps: vec![],
-        source: TransportSource("mock".into()),
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: ROUTE_BYTES.to_vec(),
-        },
-    });
+    let _ = reopened.ingest(inbound(ROUTE_BYTES, b"inbound-two-phase"));
     assert!(
         reopened.unhydrated_group_ids().is_empty(),
         "ingest must hydrate the routed group on demand"
@@ -483,16 +393,7 @@ fn ingest_backfills_route_for_record_predating_route_table() {
     // The routing miss triggers the one-shot backfill: the group's MLS state
     // is loaded once, its route persisted and indexed, and the message then
     // resolves and hydrates the group.
-    let _ = reopened.ingest(TransportMessage {
-        id: MessageId::new(b"inbound-backfill".to_vec()),
-        payload: b"not real mls bytes".to_vec(),
-        timestamp: Timestamp(0),
-        causal_deps: vec![],
-        source: TransportSource("mock".into()),
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: ROUTE_BYTES.to_vec(),
-        },
-    });
+    let _ = reopened.ingest(inbound(ROUTE_BYTES, b"inbound-backfill"));
     assert!(
         reopened.unhydrated_group_ids().is_empty(),
         "backfilled route must resolve and hydrate the group"
@@ -543,18 +444,7 @@ fn unknown_route_backfill_probes_at_most_four_pending_groups() {
         (b"bounded-backfill-second".as_slice(), 5),
     ] {
         let msg = inbound([0xee; 32], id);
-        assert!(matches!(
-            reopened.ingest(msg.clone()).unwrap(),
-            IngestOutcome::Ignored {
-                category: InputRejectionCategory::UnknownGroup
-            }
-        ));
-        assert!(reopened.last_ingest_left_object_unpersisted());
-        assert!(matches!(
-            storage.get_message(&msg.id),
-            Err(StorageError::NotFound)
-        ));
-        assert!(!storage.has_ingress_dedup_marker(&msg.id).unwrap());
+        assert_unknown_route(&mut reopened, &storage, &msg);
         let indexed = route_pairs(&storage);
         assert_eq!(
             indexed.len(),
@@ -605,13 +495,7 @@ fn failed_route_backfill_retries_after_group_context_is_repaired() {
     reopened.hydrate_stable_groups_from_storage().unwrap();
     assert_eq!(reopened.unhydrated_group_ids(), vec![group_id.clone()]);
     assert!(route_pairs(&storage).is_empty());
-    let observer = rusqlite::Connection::open(&path).unwrap();
-    storage_sqlite::open_hardened_sqlcipher(
-        &observer,
-        &key,
-        storage_sqlite::SqlCipherHardening::live_cache(),
-    )
-    .unwrap();
+    let observer = open_observer(&path, &key);
     let mls_group_id = openmls::group::GroupId::from_slice(group_id.as_slice());
     let group_key = serde_json::to_vec(&mls_group_id).unwrap();
     let context_count: i64 = observer
@@ -667,18 +551,7 @@ fn failed_route_backfill_retries_after_group_context_is_repaired() {
     ));
 
     let msg = inbound(ROUTE_BYTES, b"retry-after-context-repair");
-    assert!(matches!(
-        reopened.ingest(msg.clone()).unwrap(),
-        IngestOutcome::Ignored {
-            category: InputRejectionCategory::UnknownGroup
-        }
-    ));
-    assert!(reopened.last_ingest_left_object_unpersisted());
-    assert!(matches!(
-        storage.get_message(&msg.id),
-        Err(StorageError::NotFound)
-    ));
-    assert!(!storage.has_ingress_dedup_marker(&msg.id).unwrap());
+    assert_unknown_route(&mut reopened, &storage, &msg);
     assert_eq!(reopened.unhydrated_group_ids(), vec![group_id.clone()]);
     assert!(matches!(
         reopened.check_group_live(&group_id),
@@ -707,6 +580,26 @@ fn failed_route_backfill_retries_after_group_context_is_repaired() {
     assert_eq!(reopened.members(&group_id).unwrap(), members);
     assert_eq!(storage.get_group(&group_id).unwrap(), before);
     assert_eq!(read_context(), context.4);
+}
+
+#[track_caller]
+fn assert_unknown_route(
+    reopened: &mut Engine<SqliteAccountStorage>,
+    storage: &SqliteAccountStorage,
+    msg: &TransportMessage,
+) {
+    assert!(matches!(
+        reopened.ingest(msg.clone()).unwrap(),
+        IngestOutcome::Ignored {
+            category: InputRejectionCategory::UnknownGroup
+        }
+    ));
+    assert!(reopened.last_ingest_left_object_unpersisted());
+    assert!(matches!(
+        storage.get_message(&msg.id),
+        Err(StorageError::NotFound)
+    ));
+    assert!(!storage.has_ingress_dedup_marker(&msg.id).unwrap());
 }
 
 /// (route bytes, group id) pairs, epoch stamps elided, sorted for comparison.
@@ -783,7 +676,7 @@ fn inbound(route: [u8; 32], id: &[u8]) -> TransportMessage {
 #[test]
 fn full_hydration_records_a_missing_committed_roster_and_repairs_a_wrong_one() {
     use cgka_traits::storage::{CommittedMembers, CommittedRosterStorage};
-    use storage_sqlite::{SqlCipherHardening, SqlCipherKey, open_hardened_sqlcipher};
+    use storage_sqlite::SqlCipherKey;
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("alice.sqlite");
@@ -798,8 +691,7 @@ fn full_hydration_records_a_missing_committed_roster_and_repairs_a_wrong_one() {
     let stranger = CommittedMembers::from_ids([MemberId::new(pad32(b"stranger"))]);
     storage.put_committed_roster(&wrong, &stranger).unwrap();
     let wrong_revision = storage.committed_roster_revision(&wrong).unwrap().unwrap();
-    let raw = rusqlite::Connection::open(&path).unwrap();
-    open_hardened_sqlcipher(&raw, &key, SqlCipherHardening::live_cache()).unwrap();
+    let raw = open_observer(&path, &key);
     raw.execute(
         "DELETE FROM cgka_committed_rosters WHERE group_id = ?1",
         [missing.as_slice()],
@@ -862,7 +754,7 @@ fn cheap_pass_records_a_settled_disbands_roster_from_its_tombstone() {
     use cgka_engine::ManualConvergenceClock;
     use cgka_traits::group::ProtocolProfile;
     use cgka_traits::storage::{CommittedMembers, CommittedRosterStorage, DisbandTombstoneStorage};
-    use storage_sqlite::{SqlCipherHardening, SqlCipherKey, open_hardened_sqlcipher};
+    use storage_sqlite::SqlCipherKey;
     use support::disband::{found_and_join, published_disband};
 
     let dir = tempfile::tempdir().unwrap();
@@ -870,20 +762,19 @@ fn cheap_pass_records_a_settled_disbands_roster_from_its_tombstone() {
     let key = SqlCipherKey::raw([0x32; 32]);
     let storage = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
     let clock = ManualConvergenceClock::new(0, 10_000);
-    let mut alice = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
-        .identity(pad32(b"cheap-pass-disband-alice"))
-        .account_identity_proof_signer(proof_signer(b"cheap-pass-disband-alice"))
-        .protocol_profile(ProtocolProfile::Current)
-        .convergence_clock(std::sync::Arc::new(clock.clone()))
-        .peeler(Box::new(MockPeeler))
-        .build()
-        .unwrap();
+    let mut alice = builder(
+        SqliteAccountStorage::in_memory_for_test().unwrap(),
+        b"cheap-pass-disband-alice",
+    )
+    .protocol_profile(ProtocolProfile::Current)
+    .convergence_clock(std::sync::Arc::new(clock.clone()))
+    .peeler(Box::new(MOCK_PEELER))
+    .build()
+    .unwrap();
     let bob_engine = |storage: SqliteAccountStorage| {
-        EngineBuilder::new(storage)
-            .identity(pad32(b"cheap-pass-disband-bob"))
-            .account_identity_proof_signer(proof_signer(b"cheap-pass-disband-bob"))
+        builder(storage, b"cheap-pass-disband-bob")
             .protocol_profile(ProtocolProfile::Current)
-            .peeler(Box::new(MockPeeler))
+            .peeler(Box::new(MOCK_PEELER))
             .build()
             .unwrap()
     };
@@ -911,8 +802,7 @@ fn cheap_pass_records_a_settled_disbands_roster_from_its_tombstone() {
     };
 
     // Stored before migration 0206, which records no roster.
-    let raw = rusqlite::Connection::open(&path).unwrap();
-    open_hardened_sqlcipher(&raw, &key, SqlCipherHardening::live_cache()).unwrap();
+    let raw = open_observer(&path, &key);
     raw.execute(
         "DELETE FROM cgka_committed_rosters WHERE group_id = ?1",
         [group.as_slice()],
@@ -1077,8 +967,7 @@ fn rotated_route_is_retired_once_retention_window_passes() {
     assert!(reopened.members(&group_id).is_ok());
 }
 
-#[test]
-fn failed_promotion_in_convergence_buffer_persists_no_row() {
+fn seed_broken_group() -> (SqliteAccountStorage, Engine<SqliteAccountStorage>, GroupId) {
     let storage = SqliteAccountStorage::in_memory_for_test().expect("storage");
     let broken_group = GroupId::new(b"missing-openmls-state".to_vec());
     insert_marmot_group_without_openmls_state(&storage, &broken_group, 7);
@@ -1087,6 +976,12 @@ fn failed_promotion_in_convergence_buffer_persists_no_row() {
     engine
         .hydrate_stable_groups_from_storage()
         .expect("cheap pass");
+    (storage, engine, broken_group)
+}
+
+#[test]
+fn failed_promotion_in_convergence_buffer_persists_no_row() {
+    let (storage, mut engine, broken_group) = seed_broken_group();
     assert_eq!(engine.unhydrated_group_ids(), vec![broken_group.clone()]);
 
     // The buffering entry point promotes the seeded group first; the failed
@@ -1130,14 +1025,7 @@ fn failed_promotion_in_convergence_buffer_persists_no_row() {
 
 #[test]
 fn failed_promotion_in_convergence_advance_propagates() {
-    let storage = SqliteAccountStorage::in_memory_for_test().expect("storage");
-    let broken_group = GroupId::new(b"missing-openmls-state".to_vec());
-    insert_marmot_group_without_openmls_state(&storage, &broken_group, 7);
-
-    let mut engine = build_engine(storage.clone());
-    engine
-        .hydrate_stable_groups_from_storage()
-        .expect("cheap pass");
+    let (_storage, mut engine, broken_group) = seed_broken_group();
 
     // A fresh promotion failure must propagate instead of letting the
     // advance loop read convergence state for the rejected group (and

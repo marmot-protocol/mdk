@@ -6,8 +6,9 @@
     reason = "shared by every engine test binary; only some disband"
 )]
 
+use super::group_request;
 use cgka_engine::{Engine, ManualConvergenceClock};
-use cgka_traits::engine::{CgkaEngine, CreateGroupRequest, SendIntent, SendResult};
+use cgka_traits::engine::{CgkaEngine, SendIntent, SendResult};
 use cgka_traits::transport::{TransportEnvelope, TransportMessage};
 use cgka_traits::types::GroupId;
 use storage_sqlite::SqliteAccountStorage;
@@ -18,14 +19,10 @@ pub fn found_and_join(
     member: &mut Engine<SqliteAccountStorage>,
 ) -> GroupId {
     let (group_id, created) = founder
-        .create_group(CreateGroupRequest {
-            name: "disbanded".into(),
-            description: String::new(),
-            members: vec![member.fresh_key_package().unwrap()],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request(
+            "disbanded",
+            vec![member.fresh_key_package().unwrap()],
+        ))
         .unwrap();
     let SendResult::FoundingGroupCreated { welcomes } = created else {
         panic!("current-profile founding group");

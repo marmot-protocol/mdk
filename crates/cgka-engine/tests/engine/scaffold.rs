@@ -13,24 +13,7 @@ use storage_sqlite::SqliteAccountStorage;
 use crate::support;
 use support::proof_signer;
 
-/// Deterministic, spec-valid x-only secp256k1 identity derived from a label.
-fn valid_identity(seed: &[u8]) -> Vec<u8> {
-    use k256::schnorr::SigningKey;
-    use sha2::{Digest, Sha256};
-    let mut counter = 0u64;
-    loop {
-        let mut material = [0u8; 32];
-        let mut hasher = Sha256::new();
-        hasher.update(b"cgka-engine-test-identity-v1");
-        hasher.update(seed);
-        hasher.update(counter.to_be_bytes());
-        material.copy_from_slice(&hasher.finalize());
-        if let Ok(sk) = SigningKey::from_slice(&material) {
-            return sk.verifying_key().to_bytes().to_vec();
-        }
-        counter += 1;
-    }
-}
+use support::pad32;
 
 struct StubPeeler;
 
@@ -66,7 +49,7 @@ fn builder_rejects_missing_identity() {
 #[test]
 fn builder_rejects_missing_peeler() {
     let res = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
-        .identity(valid_identity(b"id"))
+        .identity(pad32(b"id"))
         .account_identity_proof_signer(proof_signer(b"id"))
         .build();
     assert!(
@@ -82,7 +65,7 @@ fn builder_rejects_non_mandatory_ciphersuite() {
         cgka_engine::Ciphersuite::MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519;
     let res = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
         .legacy_compatibility_profile()
-        .identity(valid_identity(b"self-identity"))
+        .identity(pad32(b"self-identity"))
         .account_identity_proof_signer(proof_signer(b"self-identity"))
         .peeler(Box::new(StubPeeler))
         .ciphersuite(non_mandatory)
@@ -96,7 +79,7 @@ fn builder_rejects_non_mandatory_ciphersuite() {
     ));
 
     let res = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
-        .identity(valid_identity(b"self-identity"))
+        .identity(pad32(b"self-identity"))
         .account_identity_proof_signer(proof_signer(b"self-identity"))
         .peeler(Box::new(StubPeeler))
         .supported_ciphersuites([cgka_engine::DEFAULT_CIPHERSUITE, non_mandatory])
@@ -114,7 +97,7 @@ fn builder_rejects_non_mandatory_ciphersuite() {
 fn empty_engine_methods_return_typed_results() {
     let mut engine = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
         .legacy_compatibility_profile()
-        .identity(valid_identity(b"id"))
+        .identity(pad32(b"id"))
         .account_identity_proof_signer(proof_signer(b"id"))
         .peeler(Box::new(StubPeeler))
         .build()
