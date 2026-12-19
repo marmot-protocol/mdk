@@ -1,5 +1,4 @@
 use super::*;
-#[cfg(test)]
 use crate::SqliteAccountStorage;
 use crate::base::test_support::sample_group;
 use crate::{
@@ -26,8 +25,12 @@ const GROUP: &str = "11";
 const MAX_FUTURE_SKEW_SECS: u64 = 5 * 60;
 
 fn group() -> StoredAccountGroup {
+    group_with_id(GROUP)
+}
+
+fn group_with_id(group_id_hex: &str) -> StoredAccountGroup {
     StoredAccountGroup {
-        group_id_hex: GROUP.to_owned(),
+        group_id_hex: group_id_hex.to_owned(),
         endpoint: "relay".to_owned(),
         profile_name: "Marmot Lab".to_owned(),
         profile_description: String::new(),
@@ -52,8 +55,41 @@ fn group() -> StoredAccountGroup {
     }
 }
 
+fn chat_in(group_id_hex: &str, id: &str, sender: &str, at: u64, plaintext: &str) -> StoredAppEvent {
+    let direction = if sender == LOCAL { "sent" } else { "received" };
+    StoredAppEvent {
+        source_message_id_hex: Some(format!("source-{id}")),
+        ..event(group_id_hex, id, sender, at, plaintext, direction)
+    }
+}
+
+fn event(
+    group_id_hex: &str,
+    id: &str,
+    sender: &str,
+    at: u64,
+    plaintext: &str,
+    direction: &str,
+) -> StoredAppEvent {
+    StoredAppEvent {
+        group_id_hex: group_id_hex.to_owned(),
+        message_id_hex: id.to_owned(),
+        source_message_id_hex: None,
+        source_epoch: None,
+        direction: direction.to_owned(),
+        sender: sender.to_owned(),
+        plaintext: plaintext.to_owned(),
+        kind: MARMOT_APP_EVENT_KIND_CHAT,
+        tags: Vec::new(),
+        recorded_at: at,
+        received_at: at,
+        origin_commit_id: None,
+        moderation_grant: false,
+    }
+}
+
 fn chat(id: &str, sender: &str, at: u64, plaintext: &str) -> StoredAppEvent {
-    chat_with_tags(id, sender, at, plaintext, Vec::new())
+    chat_in(GROUP, id, sender, at, plaintext)
 }
 
 fn chat_with_tags(
@@ -64,20 +100,27 @@ fn chat_with_tags(
     tags: Vec<Vec<String>>,
 ) -> StoredAppEvent {
     StoredAppEvent {
-        group_id_hex: GROUP.to_owned(),
-        message_id_hex: id.to_owned(),
-        source_message_id_hex: Some(format!("source-{id}")),
-        source_epoch: None,
-        direction: if sender == LOCAL { "sent" } else { "received" }.to_owned(),
-        sender: sender.to_owned(),
-        plaintext: plaintext.to_owned(),
-        kind: MARMOT_APP_EVENT_KIND_CHAT,
         tags,
-        recorded_at: at,
-        received_at: at,
-        origin_commit_id: None,
-        moderation_grant: false,
+        ..chat(id, sender, at, plaintext)
     }
+}
+
+fn pending_chat(group: &str, id: &str, at: u64, plaintext: &str) -> StoredAppEvent {
+    event(group, id, LOCAL, at, plaintext, "sent")
+}
+
+fn live_chat(id: &str, epoch: u64, at: u64, plaintext: &str) -> StoredAppEvent {
+    StoredAppEvent {
+        source_epoch: Some(epoch),
+        ..chat(id, REMOTE, at, plaintext)
+    }
+}
+
+#[track_caller]
+fn record_chat(store: &SqliteAppStorage, id: &str, sender: &str, at: u64, plaintext: &str) {
+    store
+        .record_app_event(&chat(id, sender, at, plaintext))
+        .unwrap();
 }
 
 fn group_system(
@@ -88,22 +131,14 @@ fn group_system(
     plaintext: &str,
 ) -> StoredAppEvent {
     StoredAppEvent {
-        group_id_hex: GROUP.to_owned(),
-        message_id_hex: id.to_owned(),
-        source_message_id_hex: None,
         source_epoch: Some(at),
-        direction: "system".to_owned(),
-        sender: sender.to_owned(),
-        plaintext: plaintext.to_owned(),
         kind: MARMOT_APP_EVENT_KIND_GROUP_SYSTEM,
         tags: vec![vec![
             GROUP_SYSTEM_TYPE_TAG.to_owned(),
             system_type.to_owned(),
         ]],
-        recorded_at: at,
-        received_at: at,
         origin_commit_id: Some(format!("commit-{id}")),
-        moderation_grant: false,
+        ..event(GROUP, id, sender, at, plaintext, "system")
     }
 }
 
@@ -126,36 +161,66 @@ fn mentions_local(plaintext: &str, tags: &[Vec<String>]) -> bool {
 
 fn reaction(id: &str, sender: &str, target: &str, at: u64) -> StoredAppEvent {
     StoredAppEvent {
-        group_id_hex: GROUP.to_owned(),
-        message_id_hex: id.to_owned(),
         source_message_id_hex: Some(format!("source-{id}")),
-        source_epoch: None,
-        direction: "received".to_owned(),
-        sender: sender.to_owned(),
-        plaintext: "+".to_owned(),
         kind: MARMOT_APP_EVENT_KIND_REACTION,
         tags: vec![vec![EVENT_REF_TAG.to_owned(), target.to_owned()]],
-        recorded_at: at,
-        received_at: at,
-        origin_commit_id: None,
-        moderation_grant: false,
+        ..event(GROUP, id, sender, at, "+", "received")
     }
 }
 
-fn setup_store_with_group(group: StoredAccountGroup) -> SqliteAccountStorage {
-    let store = SqliteAccountStorage::in_memory().unwrap();
+#[track_caller]
+fn save_groups(store: &SqliteAppStorage, groups: Vec<StoredAccountGroup>) {
     store
-        .app_storage()
         .save_account_projection_state(
             &StoredAccountState {
                 label: "alice".to_owned(),
-                groups: vec![group],
-                ..StoredAccountState::default()
+                groups,
+                ..Default::default()
             },
             256,
             MAX_FUTURE_SKEW_SECS,
         )
         .unwrap();
+}
+
+#[track_caller]
+fn initialize_read_state(store: &SqliteAppStorage, classifier: &MentionClassifier<'_>) {
+    store
+        .initialize_chat_read_state(LOCAL, GROUP, classifier)
+        .unwrap();
+}
+
+#[track_caller]
+fn refresh_row(store: &SqliteAppStorage, classifier: &MentionClassifier<'_>) -> ChatListRow {
+    store
+        .refresh_chat_list_row(LOCAL, GROUP, classifier)
+        .unwrap()
+        .expect("chat row")
+}
+
+#[track_caller]
+fn cached_row(store: &SqliteAppStorage) -> ChatListRow {
+    store.chat_list_row(GROUP).unwrap().expect("chat row")
+}
+
+fn preview_id(row: &ChatListRow) -> Option<&str> {
+    row.last_message
+        .as_ref()
+        .map(|message| message.message_id_hex.as_str())
+}
+
+#[track_caller]
+fn last_listed_row(store: &SqliteAppStorage) -> ChatListRow {
+    store
+        .chat_list_rows(ChatListQuery::default())
+        .unwrap()
+        .pop()
+        .expect("chat row")
+}
+
+fn setup_store_with_group(group: StoredAccountGroup) -> SqliteAccountStorage {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    save_groups(&store.app_storage(), vec![group]);
     store
 }
 
@@ -170,7 +235,7 @@ fn assert_preview_retention(
 ) {
     let app = store.app_storage();
     let mut rows = app.chat_list_rows(ChatListQuery::default()).unwrap();
-    rows.push(app.chat_list_row(GROUP).unwrap().unwrap());
+    rows.push(cached_row(&app));
     rows.extend(
         crate::base::test_support::chat_list_window_page(&app, crate::ChatListView::Chats, 10)
             .unwrap()
@@ -201,11 +266,7 @@ fn assert_preview_retention(
 }
 
 fn retention_store() -> SqliteAccountStorage {
-    let mut direct = group();
-    direct.profile_name.clear();
-    direct.member_count = Some(2);
-    direct.direct_member_ids_hex = Some(vec![LOCAL.to_owned(), REMOTE.to_owned()]);
-    setup_store_with_group(direct)
+    setup_store_with_group(direct_group(GROUP, LOCAL, REMOTE))
 }
 
 #[test]
@@ -258,8 +319,7 @@ fn chat_preview_retention_uses_each_message_decision_before_and_after_prune() {
 fn chat_preview_retention_finalization_is_visible_without_rebuilding_chat_rows() {
     let store = retention_store();
     let app = store.app_storage();
-    let mut pending = chat("pending", LOCAL, 50, "hello");
-    pending.source_message_id_hex = None;
+    let pending = pending_chat(GROUP, "pending", 50, "hello");
     app.record_app_event(&pending).unwrap();
     app.refresh_chat_list_rows(LOCAL, &no_mentions).unwrap();
     assert_preview_retention(&store, "pending", (None, None));
@@ -287,10 +347,7 @@ fn preview_query_work() {
     for direction in ["received", "sent", "pending-after"] {
         let store = setup_store();
         if direction == "pending-after" {
-            store
-                .app_storage()
-                .record_app_event(&chat("accepted-first", REMOTE, 0, "first"))
-                .unwrap();
+            record_chat(&store.app_storage(), "accepted-first", REMOTE, 0, "first");
         }
         let mut seeded = 0;
         let mut baseline = 0;
@@ -350,11 +407,7 @@ fn preview_query_work() {
                 )
                 .unwrap();
             }
-            let row = store
-                .app_storage()
-                .refresh_chat_list_row(LOCAL, GROUP, &mentions_local)
-                .unwrap()
-                .unwrap();
+            let row = refresh_row(&store.app_storage(), &mentions_local);
             store
                 .lock()
                 .unwrap()
@@ -468,9 +521,7 @@ fn created_group_projection_and_chat_list_row_commit_atomically() {
 #[test]
 fn first_row_keeps_preview() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .record_app_event(&chat("history", REMOTE, 42, "Already received"))
-        .unwrap();
+    record_chat(&store, "history", REMOTE, 42, "Already received");
     assert!(store.chat_list_row(GROUP).unwrap().is_none());
 
     let row = store
@@ -621,9 +672,7 @@ fn percentile_micros(samples: &[u128], percentile: usize) -> u128 {
 #[test]
 fn manual_unread_is_independent_durable_and_cleared_by_mark_read() {
     let store = setup_store().app_storage();
-    store
-        .record_app_event(&chat("history", REMOTE, 10, "old history"))
-        .unwrap();
+    record_chat(&store, "history", REMOTE, 10, "old history");
 
     // Creating manual state preserves the implicit-read baseline instead of
     // turning retained history into unread incoming messages.
@@ -647,13 +696,8 @@ fn manual_unread_is_independent_durable_and_cleared_by_mark_read() {
         1
     );
 
-    store
-        .record_app_event(&chat("incoming", REMOTE, 20, "new message"))
-        .unwrap();
-    row = store
-        .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-        .unwrap()
-        .expect("chat row");
+    record_chat(&store, "incoming", REMOTE, 20, "new message");
+    row = refresh_row(&store, &no_mentions);
     assert!(row.manually_marked_unread);
     assert_eq!(row.unread_count, 1);
 
@@ -666,7 +710,7 @@ fn manual_unread_is_independent_durable_and_cleared_by_mark_read() {
     assert_eq!(row.unread_count, 0);
 
     // Re-read from the durable projection, not the mutation return value.
-    let reopened = store.chat_list_row(GROUP).unwrap().expect("chat row");
+    let reopened = cached_row(&store);
     assert!(!reopened.manually_marked_unread);
 }
 
@@ -683,13 +727,8 @@ fn manual_unread_without_history_keeps_the_first_later_delivery_unread() {
     // Sender timestamps can predate the local wall clock. With no prior
     // message there is no durable read anchor, so this first later-recorded
     // delivery must not be hidden behind the time of the local mark-unread.
-    store
-        .record_app_event(&chat("first-delivery", REMOTE, 20, "first"))
-        .unwrap();
-    let row = store
-        .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-        .unwrap()
-        .expect("chat row");
+    record_chat(&store, "first-delivery", REMOTE, 20, "first");
+    let row = refresh_row(&store, &no_mentions);
     assert_eq!(row.unread_count, 1);
     assert!(row.manually_marked_unread);
     assert!(row.has_unread);
@@ -698,12 +737,8 @@ fn manual_unread_without_history_keeps_the_first_later_delivery_unread() {
 #[test]
 fn clearing_manual_unread_does_not_move_the_message_marker() {
     let store = setup_store().app_storage();
-    store
-        .initialize_chat_read_state(LOCAL, GROUP, &no_mentions)
-        .unwrap();
-    store
-        .record_app_event(&chat("incoming", REMOTE, 20, "new message"))
-        .unwrap();
+    initialize_read_state(&store, &no_mentions);
+    record_chat(&store, "incoming", REMOTE, 20, "new message");
     store
         .set_chat_manually_unread(LOCAL, GROUP, true, &no_mentions)
         .unwrap();
@@ -725,24 +760,24 @@ fn chat_list_rows_report_effective_mute() {
 
     let until = unix_now_ms() + 60_000;
     store.set_chat_muted(GROUP, Some(until)).unwrap();
-    let timed = store.chat_list_row(GROUP).unwrap().expect("chat row");
+    let timed = cached_row(&store);
     assert!(timed.muted);
     assert_eq!(timed.muted_until_ms, Some(until));
 
     store.set_chat_muted(GROUP, None).unwrap();
-    let indefinite = store.chat_list_row(GROUP).unwrap().expect("chat row");
+    let indefinite = cached_row(&store);
     assert!(indefinite.muted);
     assert_eq!(indefinite.muted_until_ms, None);
 
     store
         .set_chat_muted(GROUP, Some(unix_now_ms() - 1))
         .unwrap();
-    let expired = store.chat_list_row(GROUP).unwrap().expect("chat row");
+    let expired = cached_row(&store);
     assert!(!expired.muted);
     assert_eq!(expired.muted_until_ms, None);
 
     store.clear_chat_muted(GROUP).unwrap();
-    let cleared = store.chat_list_row(GROUP).unwrap().expect("chat row");
+    let cleared = cached_row(&store);
     assert!(!cleared.muted);
     assert_eq!(cleared.muted_until_ms, None);
 }
@@ -755,57 +790,25 @@ fn conversation_kind_uses_durable_current_roster_projection() {
     let store = setup_store_with_group(direct).app_storage();
     store.refresh_chat_list_rows(LOCAL, &no_mentions).unwrap();
     assert_eq!(
-        store
-            .chat_list_row(GROUP)
-            .unwrap()
-            .expect("chat row")
-            .conversation_kind,
+        cached_row(&store).conversation_kind,
         ChatConversationKind::Direct
     );
 
     let mut expanded = group();
     expanded.profile_name.clear();
     expanded.member_count = Some(3);
-    store
-        .save_account_projection_state(
-            &StoredAccountState {
-                label: "alice".to_owned(),
-                groups: vec![expanded],
-                ..StoredAccountState::default()
-            },
-            256,
-            MAX_FUTURE_SKEW_SECS,
-        )
-        .unwrap();
+    save_groups(&store, vec![expanded]);
     assert_eq!(
-        store
-            .chat_list_row(GROUP)
-            .unwrap()
-            .expect("chat row")
-            .conversation_kind,
+        cached_row(&store).conversation_kind,
         ChatConversationKind::Group
     );
 
     let mut legacy = group();
     legacy.profile_name.clear();
     legacy.member_count = None;
-    store
-        .save_account_projection_state(
-            &StoredAccountState {
-                label: "alice".to_owned(),
-                groups: vec![legacy],
-                ..StoredAccountState::default()
-            },
-            256,
-            MAX_FUTURE_SKEW_SECS,
-        )
-        .unwrap();
+    save_groups(&store, vec![legacy]);
     assert_eq!(
-        store
-            .chat_list_row(GROUP)
-            .unwrap()
-            .expect("chat row")
-            .conversation_kind,
+        cached_row(&store).conversation_kind,
         ChatConversationKind::Unknown
     );
 }
@@ -1017,11 +1020,10 @@ fn hex_id(byte: u8, len: usize) -> String {
 
 fn direct_group(group_id_hex: &str, local: &str, peer: &str) -> StoredAccountGroup {
     StoredAccountGroup {
-        group_id_hex: group_id_hex.to_owned(),
         profile_name: String::new(),
         member_count: Some(2),
         direct_member_ids_hex: Some(vec![local.to_owned(), peer.to_owned()]),
-        ..group()
+        ..group_with_id(group_id_hex)
     }
 }
 
@@ -1035,11 +1037,8 @@ fn direct_conversation_candidate_rows_are_keyed_by_peer() {
     let named_id = hex_id(0x22, 16);
     let expanded_id = hex_id(0x33, 16);
 
-    let mut named = group();
-    named.group_id_hex = named_id.clone();
+    let mut named = direct_group(&named_id, &local, &peer);
     named.profile_name = "Team".to_owned();
-    named.member_count = Some(2);
-    named.direct_member_ids_hex = Some(vec![local.clone(), peer.clone()]);
 
     let mut expanded = group();
     expanded.group_id_hex = expanded_id;
@@ -1062,16 +1061,7 @@ fn direct_conversation_candidate_rows_are_keyed_by_peer() {
 
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
-    app.save_account_projection_state(
-        &StoredAccountState {
-            label: "alice".to_owned(),
-            groups,
-            ..StoredAccountState::default()
-        },
-        256,
-        MAX_FUTURE_SKEW_SECS,
-    )
-    .unwrap();
+    save_groups(&app, groups);
     {
         let conn = store.lock().unwrap();
         conn.execute(
@@ -1157,16 +1147,7 @@ fn direct_conversation_candidates_carry_a_queued_leave() {
     let group_id = hex_id(0x11, 16);
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
-    app.save_account_projection_state(
-        &StoredAccountState {
-            label: "alice".to_owned(),
-            groups: vec![direct_group(&group_id, &local, &peer)],
-            ..StoredAccountState::default()
-        },
-        256,
-        MAX_FUTURE_SKEW_SECS,
-    )
-    .unwrap();
+    save_groups(&app, vec![direct_group(&group_id, &local, &peer)]);
     app.refresh_chat_list_rows(&local, &no_mentions).unwrap();
     let memberships = HashMap::from([(group_id.clone(), roster(&local, &peer))]);
     let reusable = |candidates: &[ChatListRow]| {
@@ -1206,17 +1187,7 @@ fn unindexed_direct_conversation_group_ids_skip_malformed_hex() {
     let mut valid = direct_group(&valid_id, &local, &peer);
     valid.direct_member_ids_hex = None;
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .save_account_projection_state(
-            &StoredAccountState {
-                label: "alice".to_owned(),
-                groups: vec![malformed, valid],
-                ..StoredAccountState::default()
-            },
-            256,
-            MAX_FUTURE_SKEW_SECS,
-        )
-        .unwrap();
+    save_groups(&store, vec![malformed, valid]);
     store.refresh_chat_list_rows(&local, &no_mentions).unwrap();
     assert_eq!(
         store.unindexed_direct_conversation_group_ids().unwrap(),
@@ -1232,19 +1203,13 @@ fn direct_conversation_candidate_rows_follow_activity_not_pin_order() {
     let newer_id = hex_id(0x22, 16);
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
-    app.save_account_projection_state(
-        &StoredAccountState {
-            label: "alice".to_owned(),
-            groups: vec![
-                direct_group(&older_id, &local, &peer),
-                direct_group(&newer_id, &local, &peer),
-            ],
-            ..StoredAccountState::default()
-        },
-        256,
-        MAX_FUTURE_SKEW_SECS,
-    )
-    .unwrap();
+    save_groups(
+        &app,
+        vec![
+            direct_group(&older_id, &local, &peer),
+            direct_group(&newer_id, &local, &peer),
+        ],
+    );
     {
         let conn = store.lock().unwrap();
         conn.execute(
@@ -1298,10 +1263,7 @@ fn latest_preview_carries_exact_media_and_delivery_projection() {
     pending.source_message_id_hex = None;
     store.record_app_event(&pending).unwrap();
 
-    let row = store
-        .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-        .unwrap()
-        .expect("chat row");
+    let row = refresh_row(&store, &no_mentions);
     let preview = row.last_message.expect("latest preview");
     assert_eq!(preview.message_id_hex, "pending");
     assert_eq!(
@@ -1313,10 +1275,7 @@ fn latest_preview_carries_exact_media_and_delivery_projection() {
     store
         .invalidate_app_event_by_message_id(GROUP, "pending", "local_publish_failed")
         .unwrap();
-    let failed = store
-        .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-        .unwrap()
-        .expect("chat row")
+    let failed = refresh_row(&store, &no_mentions)
         .last_message
         .expect("failed preview");
     assert_eq!(failed.message_id_hex, "pending");
@@ -1327,10 +1286,7 @@ fn latest_preview_carries_exact_media_and_delivery_projection() {
     // preview stays failed.
     pending.source_message_id_hex = Some("source-after-replay".to_owned());
     store.record_app_event(&pending).unwrap();
-    let replayed = store
-        .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-        .unwrap()
-        .expect("chat row")
+    let replayed = refresh_row(&store, &no_mentions)
         .last_message
         .expect("replayed preview");
     assert_eq!(replayed.message_id_hex, "pending");
@@ -1352,10 +1308,7 @@ fn latest_preview_carries_exact_media_and_delivery_projection() {
         .clear_local_publish_failure(GROUP, "pending")
         .unwrap()
         .expect("a retracted local send clears");
-    let retried = store
-        .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-        .unwrap()
-        .expect("chat row")
+    let retried = refresh_row(&store, &no_mentions)
         .last_message
         .expect("retried preview");
     assert_eq!(retried.message_id_hex, "pending");
@@ -1364,13 +1317,8 @@ fn latest_preview_carries_exact_media_and_delivery_projection() {
         ChatListMessageDeliveryState::Delivered
     );
 
-    store
-        .record_app_event(&chat("delivered", LOCAL, 20, "replacement"))
-        .unwrap();
-    let delivered = store
-        .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-        .unwrap()
-        .expect("chat row")
+    record_chat(&store, "delivered", LOCAL, 20, "replacement");
+    let delivered = refresh_row(&store, &no_mentions)
         .last_message
         .expect("delivered preview");
     assert_eq!(delivered.message_id_hex, "delivered");
@@ -1394,16 +1342,7 @@ fn never_messaged_rows_sort_by_creation_then_group_id_across_rebuilds() {
     };
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
-    app.save_account_projection_state(
-        &StoredAccountState {
-            label: "alice".to_owned(),
-            groups: vec![group(), second_group, tied_group],
-            ..StoredAccountState::default()
-        },
-        256,
-        MAX_FUTURE_SKEW_SECS,
-    )
-    .unwrap();
+    save_groups(&app, vec![group(), second_group, tied_group]);
     {
         let conn = store.lock().unwrap();
         conn.execute(
@@ -1475,14 +1414,9 @@ fn visible_activity_survives_read_metadata_membership_and_secure_prune_updates()
             )
             .unwrap();
         }
-        app.initialize_chat_read_state(LOCAL, GROUP, &no_mentions)
-            .unwrap();
-        app.record_app_event(&chat("visible", REMOTE, 100, "semantic activity"))
-            .unwrap();
-        let mut row = app
-            .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-            .unwrap()
-            .expect("chat row");
+        initialize_read_state(&app, &no_mentions);
+        record_chat(&app, "visible", REMOTE, 100, "semantic activity");
+        let mut row = refresh_row(&app, &no_mentions);
         assert_eq!(row.conversation_created_at, 5);
         assert_eq!(row.activity_sort_at, 100);
         assert_eq!(row.unread_count, 1);
@@ -1501,28 +1435,16 @@ fn visible_activity_survives_read_metadata_membership_and_secure_prune_updates()
         renamed
             .components
             .push(avatar_url_component("https://cdn.example.com/new.png"));
-        app.save_account_projection_state(
-            &StoredAccountState {
-                label: "alice".to_owned(),
-                groups: vec![renamed],
-                ..StoredAccountState::default()
-            },
-            256,
-            MAX_FUTURE_SKEW_SECS,
-        )
-        .unwrap();
+        save_groups(&app, vec![renamed]);
         app.set_group_self_membership(GROUP, SelfMembership::Removed)
             .unwrap();
-        row = app
-            .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-            .unwrap()
-            .expect("chat row");
+        row = refresh_row(&app, &no_mentions);
         assert_eq!(row.conversation_created_at, 5);
         assert_eq!(row.activity_sort_at, 100);
 
         app.secure_prune_app_events_before(GROUP, 101, LOCAL, &no_mentions)
             .unwrap();
-        row = app.chat_list_row(GROUP).unwrap().expect("chat row");
+        row = cached_row(&app);
         assert_eq!(row.last_message, None);
         assert_eq!(row.unread_count, 0);
         assert_eq!(row.unread_mention_count, 0);
@@ -1541,25 +1463,18 @@ fn visible_activity_survives_read_metadata_membership_and_secure_prune_updates()
             .unwrap();
         }
         app.refresh_chat_list_rows(LOCAL, &no_mentions).unwrap();
-        row = app.chat_list_row(GROUP).unwrap().expect("chat row");
+        row = cached_row(&app);
         assert_eq!(row.last_message, None);
         assert_eq!(row.conversation_created_at, 5);
         assert_eq!(row.activity_sort_at, 100);
 
-        app.record_app_event(&chat("new-visible", REMOTE, 200, "new activity"))
-            .unwrap();
-        row = app
-            .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-            .unwrap()
-            .expect("chat row");
+        record_chat(&app, "new-visible", REMOTE, 200, "new activity");
+        row = refresh_row(&app, &no_mentions);
         assert_eq!(row.activity_sort_at, 200);
 
         app.invalidate_app_event_by_message_id(GROUP, "new-visible", "LosingBranch")
             .unwrap();
-        row = app
-            .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-            .unwrap()
-            .expect("chat row");
+        row = refresh_row(&app, &no_mentions);
         assert_eq!(row.last_message, None);
         assert_eq!(row.activity_sort_at, 100);
     }
@@ -1614,11 +1529,7 @@ fn retained_pruned_anchor_survives_a_real_rebuild_cycle() {
         .app_storage()
         .refresh_chat_list_rows(LOCAL, &no_mentions)
         .unwrap();
-    let row = store
-        .app_storage()
-        .chat_list_row(GROUP)
-        .unwrap()
-        .expect("chat row");
+    let row = cached_row(&store.app_storage());
     assert_eq!(row.last_message, None);
     assert_eq!(row.conversation_created_at, 5);
     assert_eq!(row.activity_sort_at, 350);
@@ -1629,24 +1540,13 @@ fn retained_pruned_anchor_survives_a_real_rebuild_cycle() {
         .app_storage()
         .ensure_chat_list_rows(LOCAL, &no_mentions)
         .unwrap();
-    let after_ensure = store
-        .app_storage()
-        .chat_list_row(GROUP)
-        .unwrap()
-        .expect("chat row");
+    let after_ensure = cached_row(&store.app_storage());
     assert_eq!(after_ensure.activity_sort_at, 350);
 
     // Now introduce a visible message strictly above the retained anchor; the
     // rebuild must advance to it, proving preservation is a floor, not a freeze.
-    store
-        .app_storage()
-        .record_app_event(&chat("newer", REMOTE, 400, "newer activity"))
-        .unwrap();
-    let advanced = store
-        .app_storage()
-        .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-        .unwrap()
-        .expect("chat row");
+    record_chat(&store.app_storage(), "newer", REMOTE, 400, "newer activity");
+    let advanced = refresh_row(&store.app_storage(), &no_mentions);
     assert_eq!(advanced.activity_sort_at, 400);
 }
 
@@ -1654,22 +1554,12 @@ fn retained_pruned_anchor_survives_a_real_rebuild_cycle() {
 fn refresh_chat_list_row_returns_refreshed_single_group_projection() {
     let store = setup_store().app_storage();
 
-    store
-        .record_app_event(&chat("latest", REMOTE, 10, "single row"))
-        .unwrap();
+    record_chat(&store, "latest", REMOTE, 10, "single row");
 
-    let row = store
-        .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-        .unwrap()
-        .expect("chat row");
+    let row = refresh_row(&store, &no_mentions);
 
     assert_eq!(row.group_id_hex, GROUP);
-    assert_eq!(
-        row.last_message
-            .as_ref()
-            .map(|message| message.message_id_hex.as_str()),
-        Some("latest")
-    );
+    assert_eq!(preview_id(&row), Some("latest"));
     assert_eq!(
         store
             .refresh_chat_list_row(LOCAL, "missing-group", &no_mentions)
@@ -1706,12 +1596,8 @@ fn refresh_chat_list_row_returns_refreshed_single_group_projection() {
 #[test]
 fn initializing_read_state_again_keeps_the_marker() {
     let store = setup_store().app_storage();
-    store
-        .initialize_chat_read_state(LOCAL, GROUP, &no_mentions)
-        .unwrap();
-    store
-        .record_app_event(&chat("unread", REMOTE, 10, "after first open"))
-        .unwrap();
+    initialize_read_state(&store, &no_mentions);
+    record_chat(&store, "unread", REMOTE, 10, "after first open");
 
     let row = store
         .initialize_chat_read_state(LOCAL, GROUP, &no_mentions)
@@ -1729,11 +1615,7 @@ fn refresh_chat_list_row_projects_group_avatar_url() {
         .push(avatar_url_component("https://cdn.example.com/group.png"));
     let store = setup_store_with_group(group);
 
-    let row = store
-        .app_storage()
-        .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-        .unwrap()
-        .expect("chat row");
+    let row = refresh_row(&store.app_storage(), &no_mentions);
 
     assert_eq!(
         row.avatar_url.as_deref(),
@@ -1744,9 +1626,7 @@ fn refresh_chat_list_row_projects_group_avatar_url() {
 #[test]
 fn chat_list_reads_cached_projection_without_rebuilding() {
     let store = setup_store().app_storage();
-    store
-        .record_app_event(&chat("old", REMOTE, 10, "cached"))
-        .unwrap();
+    record_chat(&store, "old", REMOTE, 10, "cached");
 
     assert_eq!(
         store
@@ -1758,47 +1638,27 @@ fn chat_list_reads_cached_projection_without_rebuilding() {
     store
         .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
         .unwrap();
-    let row = store
-        .chat_list_rows(crate::ChatListQuery::default())
-        .unwrap()
-        .pop()
-        .expect("chat row");
+    let row = last_listed_row(&store);
     assert_eq!(row.last_message.as_ref().unwrap().message_id_hex, "old");
 
-    store
-        .record_app_event(&chat("new", REMOTE, 11, "not refreshed yet"))
-        .unwrap();
-    let row = store
-        .chat_list_rows(crate::ChatListQuery::default())
-        .unwrap()
-        .pop()
-        .expect("chat row");
+    record_chat(&store, "new", REMOTE, 11, "not refreshed yet");
+    let row = last_listed_row(&store);
     assert_eq!(row.last_message.as_ref().unwrap().message_id_hex, "old");
 
     store
         .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
         .unwrap();
-    let row = store
-        .chat_list_rows(crate::ChatListQuery::default())
-        .unwrap()
-        .pop()
-        .expect("chat row");
+    let row = last_listed_row(&store);
     assert_eq!(row.last_message.as_ref().unwrap().message_id_hex, "new");
 }
 
 #[test]
 fn ensure_chat_list_rows_backfills_missing_projection_rows() {
     let store = setup_store().app_storage();
-    store
-        .record_app_event(&chat("latest", REMOTE, 10, "backfilled"))
-        .unwrap();
+    record_chat(&store, "latest", REMOTE, 10, "backfilled");
 
     store.ensure_chat_list_rows(LOCAL, &no_mentions).unwrap();
-    let row = store
-        .chat_list_rows(crate::ChatListQuery::default())
-        .unwrap()
-        .pop()
-        .expect("chat row");
+    let row = last_listed_row(&store);
 
     assert_eq!(row.group_id_hex, GROUP);
     assert_eq!(row.last_message.as_ref().unwrap().message_id_hex, "latest");
@@ -1822,11 +1682,7 @@ fn ensure_chat_list_rows_rebuilds_stale_account_group_rows() {
     }
 
     app.ensure_chat_list_rows(LOCAL, &no_mentions).unwrap();
-    let row = app
-        .chat_list_rows(crate::ChatListQuery::default())
-        .unwrap()
-        .pop()
-        .expect("chat row");
+    let row = last_listed_row(&app);
 
     assert_eq!(row.title, "Renamed Lab");
     assert_eq!(row.group_name, "Renamed Lab");
@@ -1843,10 +1699,7 @@ fn ensure_chat_list_rows_repairs_drifted_self_membership() {
     store
         .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
         .unwrap();
-    assert_eq!(
-        store.chat_list_row(GROUP).unwrap().unwrap().self_membership,
-        SelfMembership::Member
-    );
+    assert_eq!(cached_row(&store).self_membership, SelfMembership::Member);
 
     // Flip only the source of truth, leaving the projection row stale.
     store
@@ -1855,7 +1708,7 @@ fn ensure_chat_list_rows_repairs_drifted_self_membership() {
 
     store.ensure_chat_list_rows(LOCAL, &no_mentions).unwrap();
 
-    let row = store.chat_list_row(GROUP).unwrap().expect("chat row");
+    let row = cached_row(&store);
     assert_eq!(row.self_membership, SelfMembership::Removed);
 }
 
@@ -1889,7 +1742,7 @@ fn ensure_chat_list_rows_treats_unknown_self_membership_as_normalized() {
 
     app.ensure_chat_list_rows(LOCAL, &no_mentions).unwrap();
 
-    let row = app.chat_list_row(GROUP).unwrap().expect("chat row");
+    let row = cached_row(&app);
     assert_eq!(row.self_membership, SelfMembership::Member);
     assert_eq!(
         row.updated_at, 4_000_000_000,
@@ -1901,22 +1754,14 @@ fn ensure_chat_list_rows_treats_unknown_self_membership_as_normalized() {
 #[test]
 fn ensure_chat_list_rows_rebuilds_stale_message_rows() {
     let store = setup_store().app_storage();
-    store
-        .record_app_event(&chat("old", REMOTE, 10, "old preview"))
-        .unwrap();
+    record_chat(&store, "old", REMOTE, 10, "old preview");
     store
         .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
         .unwrap();
-    store
-        .record_app_event(&chat("new", REMOTE, 11, "new preview"))
-        .unwrap();
+    record_chat(&store, "new", REMOTE, 11, "new preview");
 
     store.ensure_chat_list_rows(LOCAL, &no_mentions).unwrap();
-    let row = store
-        .chat_list_rows(crate::ChatListQuery::default())
-        .unwrap()
-        .pop()
-        .expect("chat row");
+    let row = last_listed_row(&store);
 
     let last_message = row.last_message.expect("last message");
     assert_eq!(last_message.message_id_hex, "new");
@@ -1927,8 +1772,7 @@ fn ensure_chat_list_rows_rebuilds_stale_message_rows() {
 fn ensure_chat_list_rows_rebuilds_stale_read_state_rows() {
     let store = setup_store();
     let app = store.app_storage();
-    app.record_app_event(&chat("unread", REMOTE, 10, "needs read state"))
-        .unwrap();
+    record_chat(&app, "unread", REMOTE, 10, "needs read state");
     app.refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
         .unwrap();
     {
@@ -1950,11 +1794,7 @@ fn ensure_chat_list_rows_rebuilds_stale_read_state_rows() {
     }
 
     app.ensure_chat_list_rows(LOCAL, &no_mentions).unwrap();
-    let row = app
-        .chat_list_rows(crate::ChatListQuery::default())
-        .unwrap()
-        .pop()
-        .expect("chat row");
+    let row = last_listed_row(&app);
 
     assert_eq!(row.unread_count, 1);
     assert_eq!(row.first_unread_message_id_hex.as_deref(), Some("unread"));
@@ -1963,20 +1803,15 @@ fn ensure_chat_list_rows_rebuilds_stale_read_state_rows() {
 #[test]
 fn chat_list_read_state_and_preview_follow_canonical_epoch_order() {
     let store = setup_store().app_storage();
+    initialize_read_state(&store, &no_mentions);
     store
-        .initialize_chat_read_state(LOCAL, GROUP, &no_mentions)
+        .record_app_event(&live_chat("message-7", 7, 200, "epoch seven"))
         .unwrap();
-    let mut epoch_seven = chat("message-7", REMOTE, 200, "epoch seven");
-    epoch_seven.source_epoch = Some(7);
-    store.record_app_event(&epoch_seven).unwrap();
-    let mut epoch_eight = chat("message-8", REMOTE, 150, "epoch eight");
-    epoch_eight.source_epoch = Some(8);
-    store.record_app_event(&epoch_eight).unwrap();
+    store
+        .record_app_event(&live_chat("message-8", 8, 150, "epoch eight"))
+        .unwrap();
 
-    let row = store
-        .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-        .unwrap()
-        .expect("chat row");
+    let row = refresh_row(&store, &no_mentions);
     assert_eq!(row.last_message.unwrap().message_id_hex, "message-8");
 
     let row = store
@@ -2009,8 +1844,7 @@ fn latest_preview_orders_pending_and_accepted_sends() {
     // A send no relay accepted has no source id, even when its source epoch
     // is already set: the epoch is captured at encryption time.
     fn pending(id: &str, at: u64, source_epoch: Option<u64>) -> StoredAppEvent {
-        let mut event = chat(id, LOCAL, at, "pending send");
-        event.source_message_id_hex = None;
+        let mut event = pending_chat(GROUP, id, at, "pending send");
         event.source_epoch = source_epoch;
         event
     }
@@ -2076,10 +1910,7 @@ fn latest_preview_orders_pending_and_accepted_sends() {
         for event in &events {
             store.record_app_event(event).unwrap();
         }
-        let preview = store
-            .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-            .unwrap()
-            .expect("chat row")
+        let preview = refresh_row(&store, &no_mentions)
             .last_message
             .expect("latest preview");
         assert_eq!(preview.message_id_hex, expected_id, "{case}");
@@ -2103,17 +1934,12 @@ fn legacy_read_state_uses_canonical_first_unread_order_across_refresh_paths() {
         .unwrap();
     }
 
-    let mut higher_epoch = chat("higher-epoch", REMOTE, 10, "earlier wall clock");
-    higher_epoch.source_epoch = Some(8);
-    app.record_app_event(&higher_epoch).unwrap();
-    let mut lower_epoch = chat("lower-epoch", REMOTE, 20, "later wall clock");
-    lower_epoch.source_epoch = Some(7);
-    app.record_app_event(&lower_epoch).unwrap();
+    app.record_app_event(&live_chat("higher-epoch", 8, 10, "earlier wall clock"))
+        .unwrap();
+    app.record_app_event(&live_chat("lower-epoch", 7, 20, "later wall clock"))
+        .unwrap();
 
-    let rebuilt = app
-        .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-        .unwrap()
-        .expect("chat row");
+    let rebuilt = refresh_row(&app, &no_mentions);
     assert_eq!(
         rebuilt.first_unread_message_id_hex.as_deref(),
         Some("lower-epoch")
@@ -2137,9 +1963,7 @@ fn legacy_read_state_uses_canonical_first_unread_order_across_refresh_paths() {
 #[test]
 fn ensure_repairs_a_stale_pending_preview_after_newer_authenticated_activity() {
     let store = setup_store().app_storage();
-    let mut pending = chat("pending", LOCAL, 100, "older pending send");
-    pending.source_message_id_hex = None;
-    pending.source_epoch = None;
+    let pending = pending_chat(GROUP, "pending", 100, "older pending send");
     store.record_app_event(&pending).unwrap();
     store
         .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
@@ -2173,9 +1997,7 @@ fn ensure_repairs_a_stale_pending_preview_after_newer_authenticated_activity() {
 #[test]
 fn group_system_read_marker_preserves_same_epoch_canonical_phase() {
     let store = setup_store().app_storage();
-    store
-        .initialize_chat_read_state(LOCAL, GROUP, &no_mentions)
-        .unwrap();
+    initialize_read_state(&store, &no_mentions);
 
     let mut marker = group_system(
         "system-marker",
@@ -2190,14 +2012,16 @@ fn group_system_read_marker_preserves_same_epoch_canonical_phase() {
         .mark_timeline_message_read(LOCAL, GROUP, "system-marker", &no_mentions)
         .unwrap();
 
-    let mut later_chat = chat("same-epoch-chat", REMOTE, 100, "later canonical phase");
-    later_chat.source_epoch = Some(7);
-    store.record_app_event(&later_chat).unwrap();
+    store
+        .record_app_event(&live_chat(
+            "same-epoch-chat",
+            7,
+            100,
+            "later canonical phase",
+        ))
+        .unwrap();
 
-    let row = store
-        .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-        .unwrap()
-        .expect("chat row");
+    let row = refresh_row(&store, &no_mentions);
     assert_eq!(
         row.last_read_message_id_hex.as_deref(),
         Some("system-marker")
@@ -2212,26 +2036,24 @@ fn group_system_read_marker_preserves_same_epoch_canonical_phase() {
 #[test]
 fn read_marker_follows_pending_send_into_authenticated_history() {
     let store = setup_store().app_storage();
-    let mut pending = chat("pending", LOCAL, 500, "optimistic send");
-    pending.source_message_id_hex = None;
-    pending.source_epoch = None;
+    let mut pending = pending_chat(GROUP, "pending", 500, "optimistic send");
     store.record_app_event(&pending).unwrap();
-    store
-        .initialize_chat_read_state(LOCAL, GROUP, &no_mentions)
-        .unwrap();
+    initialize_read_state(&store, &no_mentions);
 
     pending.source_message_id_hex = Some("source-pending".to_owned());
     pending.source_epoch = Some(7);
     store.record_app_event(&pending).unwrap();
 
-    let mut incoming = chat("incoming", REMOTE, 100, "newer authenticated message");
-    incoming.source_epoch = Some(8);
-    store.record_app_event(&incoming).unwrap();
+    store
+        .record_app_event(&live_chat(
+            "incoming",
+            8,
+            100,
+            "newer authenticated message",
+        ))
+        .unwrap();
 
-    let row = store
-        .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-        .unwrap()
-        .expect("chat row");
+    let row = refresh_row(&store, &no_mentions);
     assert_eq!(row.last_read_message_id_hex.as_deref(), Some("pending"));
     assert_eq!(row.unread_count, 1);
     assert_eq!(row.first_unread_message_id_hex.as_deref(), Some("incoming"));
@@ -2241,42 +2063,32 @@ fn read_marker_follows_pending_send_into_authenticated_history() {
 fn failed_pending_read_marker_does_not_hide_authenticated_history() {
     let store = setup_store().app_storage();
     for epoch in 1..=8 {
-        let mut accepted = chat(
-            &format!("accepted-{epoch}"),
-            REMOTE,
-            epoch * 10,
-            "accepted history",
-        );
-        accepted.source_epoch = Some(epoch);
-        store.record_app_event(&accepted).unwrap();
+        store
+            .record_app_event(&live_chat(
+                &format!("accepted-{epoch}"),
+                epoch,
+                epoch * 10,
+                "accepted history",
+            ))
+            .unwrap();
     }
-    store
-        .initialize_chat_read_state(LOCAL, GROUP, &no_mentions)
-        .unwrap();
+    initialize_read_state(&store, &no_mentions);
 
-    let mut pending = chat("pending", LOCAL, 500, "optimistic send");
-    pending.source_message_id_hex = None;
-    pending.source_epoch = None;
+    let pending = pending_chat(GROUP, "pending", 500, "optimistic send");
     store.record_app_event(&pending).unwrap();
     store
         .invalidate_app_event_by_message_id(GROUP, "pending", "local_publish_failed")
         .unwrap();
 
-    let row = store
-        .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-        .unwrap()
-        .expect("chat row");
+    let row = refresh_row(&store, &no_mentions);
     assert_eq!(row.unread_count, 0);
     assert_eq!(row.last_read_message_id_hex.as_deref(), Some("accepted-8"));
 
-    let mut incoming = chat("incoming", REMOTE, 100, "authenticated message");
-    incoming.source_epoch = Some(9);
-    store.record_app_event(&incoming).unwrap();
+    store
+        .record_app_event(&live_chat("incoming", 9, 100, "authenticated message"))
+        .unwrap();
 
-    let row = store
-        .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-        .unwrap()
-        .expect("chat row");
+    let row = refresh_row(&store, &no_mentions);
     assert_eq!(row.last_read_message_id_hex.as_deref(), Some("accepted-8"));
     assert_eq!(row.unread_count, 1);
     assert_eq!(row.first_unread_message_id_hex.as_deref(), Some("incoming"));
@@ -2286,12 +2098,10 @@ fn failed_pending_read_marker_does_not_hide_authenticated_history() {
 fn pruned_read_marker_keeps_canonical_epoch_anchor() {
     let store = setup_store();
     let app = store.app_storage();
-    app.initialize_chat_read_state(LOCAL, GROUP, &no_mentions)
-        .unwrap();
+    initialize_read_state(&app, &no_mentions);
 
-    let mut marker = chat("marker", REMOTE, 150, "newer epoch");
-    marker.source_epoch = Some(8);
-    app.record_app_event(&marker).unwrap();
+    app.record_app_event(&live_chat("marker", 8, 150, "newer epoch"))
+        .unwrap();
     app.mark_timeline_message_read(LOCAL, GROUP, "marker", &no_mentions)
         .unwrap();
 
@@ -2305,14 +2115,10 @@ fn pruned_read_marker_keeps_canonical_epoch_anchor() {
         .unwrap();
     }
 
-    let mut late_older = chat("late-older", REMOTE, 900, "older epoch");
-    late_older.source_epoch = Some(7);
-    app.record_app_event(&late_older).unwrap();
+    app.record_app_event(&live_chat("late-older", 7, 900, "older epoch"))
+        .unwrap();
 
-    let row = app
-        .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-        .unwrap()
-        .expect("chat row");
+    let row = refresh_row(&app, &no_mentions);
     assert_eq!(row.unread_count, 0);
     assert_eq!(row.last_read_message_id_hex.as_deref(), Some("marker"));
 
@@ -2328,38 +2134,24 @@ fn pruned_read_marker_keeps_canonical_epoch_anchor() {
 fn failed_local_send_does_not_replace_delivered_preview_after_prune_or_ensure() {
     let store = setup_store();
     let app = store.app_storage();
-    let mut pruned = chat("pruned", REMOTE, 10, "expired history");
-    pruned.source_epoch = Some(6);
-    app.record_app_event(&pruned).unwrap();
-    let mut failed = chat("failed", LOCAL, 300, "did not reach the group");
-    failed.source_message_id_hex = None;
+    app.record_app_event(&live_chat("pruned", 6, 10, "expired history"))
+        .unwrap();
+    let failed = pending_chat(GROUP, "failed", 300, "did not reach the group");
     app.record_app_event(&failed).unwrap();
     app.invalidate_app_event_by_message_id(GROUP, "failed", "local_publish_failed")
         .unwrap();
 
-    let mut delivered = chat("delivered", REMOTE, 150, "accepted history");
-    delivered.source_epoch = Some(8);
-    app.record_app_event(&delivered).unwrap();
+    app.record_app_event(&live_chat("delivered", 8, 150, "accepted history"))
+        .unwrap();
 
     app.refresh_chat_list_rows(LOCAL, &no_mentions).unwrap();
-    let row = app.chat_list_row(GROUP).unwrap().expect("chat row");
-    assert_eq!(
-        row.last_message
-            .as_ref()
-            .map(|message| message.message_id_hex.as_str()),
-        Some("delivered")
-    );
+    let row = cached_row(&app);
+    assert_eq!(preview_id(&row), Some("delivered"));
 
     app.secure_prune_app_events_before(GROUP, 20, LOCAL, &no_mentions)
         .unwrap();
-    let after_prune = app.chat_list_row(GROUP).unwrap().expect("chat row");
-    assert_eq!(
-        after_prune
-            .last_message
-            .as_ref()
-            .map(|message| message.message_id_hex.as_str()),
-        Some("delivered")
-    );
+    let after_prune = cached_row(&app);
+    assert_eq!(preview_id(&after_prune), Some("delivered"));
 
     {
         let conn = store.lock().unwrap();
@@ -2369,45 +2161,27 @@ fn failed_local_send_does_not_replace_delivered_preview_after_prune_or_ensure() 
         );
     }
     app.ensure_chat_list_rows(LOCAL, &no_mentions).unwrap();
-    let after_ensure = app.chat_list_row(GROUP).unwrap().expect("chat row");
-    assert_eq!(
-        after_ensure
-            .last_message
-            .as_ref()
-            .map(|message| message.message_id_hex.as_str()),
-        Some("delivered")
-    );
+    let after_ensure = cached_row(&app);
+    assert_eq!(preview_id(&after_ensure), Some("delivered"));
 }
 
 #[test]
 fn secure_prune_does_not_resurrect_a_pending_preview_displaced_by_accepted_activity() {
     let store = setup_store();
     let app = store.app_storage();
-    let mut pending = chat("pending", LOCAL, 300, "older unresolved send");
-    pending.source_message_id_hex = None;
-    pending.source_epoch = None;
+    let pending = pending_chat(GROUP, "pending", 300, "older unresolved send");
     app.record_app_event(&pending).unwrap();
 
-    let mut accepted = chat("accepted", REMOTE, 10, "newer accepted activity");
-    accepted.source_epoch = Some(7);
-    app.record_app_event(&accepted).unwrap();
+    app.record_app_event(&live_chat("accepted", 7, 10, "newer accepted activity"))
+        .unwrap();
 
-    let before = app
-        .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-        .unwrap()
-        .expect("chat row");
-    assert_eq!(
-        before
-            .last_message
-            .as_ref()
-            .map(|message| message.message_id_hex.as_str()),
-        Some("accepted")
-    );
+    let before = refresh_row(&app, &no_mentions);
+    assert_eq!(preview_id(&before), Some("accepted"));
 
     app.secure_prune_app_events_before(GROUP, 20, LOCAL, &no_mentions)
         .unwrap();
 
-    let after_prune = app.chat_list_row(GROUP).unwrap().expect("chat row");
+    let after_prune = cached_row(&app);
     assert!(
         after_prune.last_message.is_none(),
         "the older pending send must stay displaced after its accepted witness is pruned"
@@ -2439,71 +2213,52 @@ fn secure_prune_does_not_resurrect_a_pending_preview_displaced_by_accepted_activ
 #[test]
 fn secure_prune_keeps_chat_preview_on_canonical_latest_epoch() {
     let store = setup_store().app_storage();
-    let mut pruned = chat("pruned", REMOTE, 10, "old");
-    pruned.source_epoch = Some(6);
-    store.record_app_event(&pruned).unwrap();
-    let mut epoch_seven = chat("message-7", REMOTE, 200, "epoch seven");
-    epoch_seven.source_epoch = Some(7);
-    store.record_app_event(&epoch_seven).unwrap();
-    let mut epoch_eight = chat("message-8", REMOTE, 150, "epoch eight");
-    epoch_eight.source_epoch = Some(8);
-    store.record_app_event(&epoch_eight).unwrap();
+    store
+        .record_app_event(&live_chat("pruned", 6, 10, "old"))
+        .unwrap();
+    store
+        .record_app_event(&live_chat("message-7", 7, 200, "epoch seven"))
+        .unwrap();
+    store
+        .record_app_event(&live_chat("message-8", 8, 150, "epoch eight"))
+        .unwrap();
 
-    let before = store
-        .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-        .unwrap()
-        .expect("chat row");
+    let before = refresh_row(&store, &no_mentions);
     assert_eq!(before.last_message.unwrap().message_id_hex, "message-8");
 
     store
         .secure_prune_app_events_before(GROUP, 20, LOCAL, &no_mentions)
         .unwrap();
 
-    let after = store.chat_list_row(GROUP).unwrap().expect("chat row");
+    let after = cached_row(&store);
     assert_eq!(after.last_message.unwrap().message_id_hex, "message-8");
 }
 
 #[test]
 fn unread_starts_after_first_open_and_advances_by_visible_kind9() {
     let store = setup_store().app_storage();
-    store
-        .record_app_event(&chat("old", REMOTE, 10, "before first open"))
-        .unwrap();
+    record_chat(&store, "old", REMOTE, 10, "before first open");
 
-    let row = store
-        .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-        .unwrap()
-        .expect("chat row");
+    let row = refresh_row(&store, &no_mentions);
     assert_eq!(row.group_id_hex, GROUP);
     assert_eq!(row.title, "Marmot Lab");
     assert_eq!(row.unread_count, 0);
     assert_eq!(row.last_message.as_ref().unwrap().message_id_hex, "old");
 
-    store
-        .initialize_chat_read_state(LOCAL, GROUP, &no_mentions)
-        .unwrap();
+    initialize_read_state(&store, &no_mentions);
     store
         .record_app_event(&reaction("reaction", REMOTE, "old", 11))
         .unwrap();
-    store
-        .record_app_event(&chat("new", REMOTE, 12, "after first open"))
-        .unwrap();
+    record_chat(&store, "new", REMOTE, 12, "after first open");
 
-    let row = store
-        .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-        .unwrap()
-        .expect("chat row");
+    let row = refresh_row(&store, &no_mentions);
     assert_eq!(row.unread_count, 1);
     assert_eq!(row.first_unread_message_id_hex.as_deref(), Some("new"));
 
     store
         .mark_timeline_message_read(LOCAL, GROUP, "new", &no_mentions)
         .unwrap();
-    let row = store
-        .chat_list_rows(crate::ChatListQuery::default())
-        .unwrap()
-        .pop()
-        .expect("chat row");
+    let row = last_listed_row(&store);
     assert_eq!(row.unread_count, 0);
     assert_eq!(row.last_read_message_id_hex.as_deref(), Some("new"));
 }
@@ -2511,12 +2266,8 @@ fn unread_starts_after_first_open_and_advances_by_visible_kind9() {
 #[test]
 fn remote_group_system_event_advances_preview_unread_and_read_marker() {
     let store = setup_store().app_storage();
-    store
-        .record_app_event(&chat("old", REMOTE, 10, "before role change"))
-        .unwrap();
-    store
-        .initialize_chat_read_state(LOCAL, GROUP, &no_mentions)
-        .unwrap();
+    record_chat(&store, "old", REMOTE, 10, "before role change");
+    initialize_read_state(&store, &no_mentions);
 
     let system_at = unix_now_seconds() + 1;
     let payload = r#"{"v":1,"system_type":"admin_added","text":"Admin added"}"#;
@@ -2529,10 +2280,7 @@ fn remote_group_system_event_advances_preview_unread_and_read_marker() {
             payload,
         ))
         .unwrap();
-    let row = store
-        .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-        .unwrap()
-        .expect("chat row");
+    let row = refresh_row(&store, &no_mentions);
 
     let preview = row.last_message.expect("group-system preview");
     assert_eq!(preview.message_id_hex, "made-admin");
@@ -2583,16 +2331,9 @@ fn group_system_activity_follows_type_sender_and_conversation_kind() {
             saved.member_count = Some(2);
         }
         let store = setup_store_with_group(saved).app_storage();
-        store
-            .record_app_event(&chat("old", REMOTE, 10, "existing preview"))
-            .unwrap();
-        store
-            .initialize_chat_read_state(LOCAL, GROUP, &mentions_local)
-            .unwrap();
-        let before = store
-            .refresh_chat_list_row(LOCAL, GROUP, &mentions_local)
-            .unwrap()
-            .expect("chat row");
+        record_chat(&store, "old", REMOTE, 10, "existing preview");
+        initialize_read_state(&store, &mentions_local);
+        let before = refresh_row(&store, &mentions_local);
 
         let system_at = unix_now_seconds() + 1;
         let data = subject.map_or(String::new(), |subject| {
@@ -2602,12 +2343,9 @@ fn group_system_activity_follows_type_sender_and_conversation_kind() {
         store
             .record_app_event(&group_system(id, sender, system_at, system_type, &payload))
             .unwrap();
-        let row = store
-            .refresh_chat_list_row(LOCAL, GROUP, &mentions_local)
-            .unwrap()
-            .expect("chat row");
+        let row = refresh_row(&store, &mentions_local);
 
-        let preview = row.last_message.as_ref().map(|m| m.message_id_hex.as_str());
+        let preview = preview_id(&row);
         if signals {
             assert_eq!(preview, Some(id));
             assert_eq!(row.activity_sort_at, system_at, "{id}");
@@ -2627,12 +2365,8 @@ fn group_system_activity_follows_type_sender_and_conversation_kind() {
 #[test]
 fn invalidated_group_activity_is_removed_from_preview_and_unread() {
     let store = setup_store().app_storage();
-    store
-        .record_app_event(&chat("old", REMOTE, 10, "existing preview"))
-        .unwrap();
-    store
-        .initialize_chat_read_state(LOCAL, GROUP, &no_mentions)
-        .unwrap();
+    record_chat(&store, "old", REMOTE, 10, "existing preview");
+    initialize_read_state(&store, &no_mentions);
     store
         .record_app_event(&group_system(
             "rolled-back-role",
@@ -2642,10 +2376,7 @@ fn invalidated_group_activity_is_removed_from_preview_and_unread() {
             r#"{"v":1,"system_type":"admin_added","text":"Admin added"}"#,
         ))
         .unwrap();
-    let signaled = store
-        .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-        .unwrap()
-        .expect("chat row");
+    let signaled = refresh_row(&store, &no_mentions);
     assert_eq!(signaled.unread_count, 1);
     assert_eq!(
         signaled.last_message.expect("role preview").message_id_hex,
@@ -2655,10 +2386,7 @@ fn invalidated_group_activity_is_removed_from_preview_and_unread() {
     store
         .invalidate_app_event_by_message_id(GROUP, "rolled-back-role", "LosingBranch")
         .unwrap();
-    let reconciled = store
-        .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-        .unwrap()
-        .expect("chat row");
+    let reconciled = refresh_row(&store, &no_mentions);
     assert_eq!(reconciled.unread_count, 0);
     assert_eq!(
         reconciled
@@ -2673,19 +2401,10 @@ fn invalidated_group_activity_is_removed_from_preview_and_unread() {
 fn secure_prune_refreshes_unread_count_mentions_and_first_message() {
     let store = setup_store().app_storage();
     let mentions = |plaintext: &str, _tags: &[Vec<String>]| plaintext.contains("@local");
-    store
-        .initialize_chat_read_state(LOCAL, GROUP, &mentions)
-        .unwrap();
-    store
-        .record_app_event(&chat("pruned-unread", REMOTE, 10, "hello @local"))
-        .unwrap();
-    store
-        .record_app_event(&chat("surviving-unread", REMOTE, 20, "hello"))
-        .unwrap();
-    let before = store
-        .refresh_chat_list_row(LOCAL, GROUP, &mentions)
-        .unwrap()
-        .expect("chat row");
+    initialize_read_state(&store, &mentions);
+    record_chat(&store, "pruned-unread", REMOTE, 10, "hello @local");
+    record_chat(&store, "surviving-unread", REMOTE, 20, "hello");
+    let before = refresh_row(&store, &mentions);
     assert_eq!(before.unread_count, 2);
     assert_eq!(before.unread_mention_count, 1);
     assert_eq!(
@@ -2697,7 +2416,7 @@ fn secure_prune_refreshes_unread_count_mentions_and_first_message() {
         .secure_prune_app_events_before(GROUP, 15, LOCAL, &mentions)
         .unwrap();
 
-    let after = store.chat_list_row(GROUP).unwrap().expect("chat row");
+    let after = cached_row(&store);
     assert_eq!(after.unread_count, 1);
     assert_eq!(after.unread_mention_count, 0);
     assert_eq!(
@@ -2709,12 +2428,8 @@ fn secure_prune_refreshes_unread_count_mentions_and_first_message() {
 #[test]
 fn secure_prune_preserves_a_newer_group_system_preview() {
     let store = setup_store().app_storage();
-    store
-        .initialize_chat_read_state(LOCAL, GROUP, &no_mentions)
-        .unwrap();
-    store
-        .record_app_event(&chat("expiring-chat", REMOTE, 10, "old chat"))
-        .unwrap();
+    initialize_read_state(&store, &no_mentions);
+    record_chat(&store, "expiring-chat", REMOTE, 10, "old chat");
     store
         .record_app_event(&group_system(
             "retained-role-change",
@@ -2725,10 +2440,7 @@ fn secure_prune_preserves_a_newer_group_system_preview() {
         ))
         .unwrap();
 
-    let before = store
-        .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-        .unwrap()
-        .expect("chat row");
+    let before = refresh_row(&store, &no_mentions);
     assert_eq!(
         before.last_message.expect("system preview").message_id_hex,
         "retained-role-change"
@@ -2739,7 +2451,7 @@ fn secure_prune_preserves_a_newer_group_system_preview() {
         .secure_prune_app_events_before(GROUP, 15, LOCAL, &no_mentions)
         .unwrap();
 
-    let after = store.chat_list_row(GROUP).unwrap().expect("chat row");
+    let after = cached_row(&store);
     let preview = after.last_message.expect("retained system preview");
     assert_eq!(preview.message_id_hex, "retained-role-change");
     assert_eq!(preview.kind, MARMOT_APP_EVENT_KIND_GROUP_SYSTEM);
@@ -2762,10 +2474,8 @@ fn secure_prune_retains_pruned_group_system_activity_as_the_sort_anchor() {
         )
         .unwrap();
     }
-    app.initialize_chat_read_state(LOCAL, GROUP, &no_mentions)
-        .unwrap();
-    app.record_app_event(&chat("older-chat", REMOTE, 100, "older activity"))
-        .unwrap();
+    initialize_read_state(&app, &no_mentions);
+    record_chat(&app, "older-chat", REMOTE, 100, "older activity");
     app.record_app_event(&group_system(
         "pruned-role-change",
         REMOTE,
@@ -2775,10 +2485,7 @@ fn secure_prune_retains_pruned_group_system_activity_as_the_sort_anchor() {
     ))
     .unwrap();
 
-    let before = app
-        .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-        .unwrap()
-        .expect("chat row");
+    let before = refresh_row(&app, &no_mentions);
     assert_eq!(before.activity_sort_at, 200);
     assert_eq!(
         before.last_message.expect("system preview").message_id_hex,
@@ -2788,7 +2495,7 @@ fn secure_prune_retains_pruned_group_system_activity_as_the_sort_anchor() {
     app.secure_prune_app_events_before(GROUP, 201, LOCAL, &no_mentions)
         .unwrap();
 
-    let after = app.chat_list_row(GROUP).unwrap().expect("chat row");
+    let after = cached_row(&app);
     assert!(after.last_message.is_none());
     assert_eq!(after.activity_sort_at, 200);
     let retained_activity_sort_at = store
@@ -2836,32 +2543,19 @@ fn invalidated_kind9_tombstones_do_not_count_as_unread() {
     // markable chat rows, so the read pointer can never advance past them. They
     // must not keep `unread_count` pinned above zero.
     let store = setup_store().app_storage();
-    store
-        .initialize_chat_read_state(LOCAL, GROUP, &no_mentions)
-        .unwrap();
+    initialize_read_state(&store, &no_mentions);
 
     // A visible received chat the client will actually read.
-    store
-        .record_app_event(&chat("visible", REMOTE, 10, "real message"))
-        .unwrap();
+    record_chat(&store, "visible", REMOTE, 10, "real message");
     // Three received chats that will be invalidated as a losing branch. Their
     // sender-claimed timeline_at sits after the visible message, so they sort
     // after any read marker the client can set.
     for id in ["phantom1", "phantom2", "phantom3"] {
-        store
-            .record_app_event(&chat(id, REMOTE, 11, "losing branch"))
-            .unwrap();
+        record_chat(&store, id, REMOTE, 11, "losing branch");
     }
 
     // Before invalidation: all four received chats are unread.
-    assert_eq!(
-        store
-            .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-            .unwrap()
-            .expect("chat row")
-            .unread_count,
-        4
-    );
+    assert_eq!(refresh_row(&store, &no_mentions).unread_count, 4);
 
     // Convergence invalidates the losing-branch rows (kept as tombstones).
     for id in ["phantom1", "phantom2", "phantom3"] {
@@ -2875,11 +2569,7 @@ fn invalidated_kind9_tombstones_do_not_count_as_unread() {
         .mark_timeline_message_read(LOCAL, GROUP, "visible", &no_mentions)
         .unwrap();
 
-    let row = store
-        .chat_list_rows(crate::ChatListQuery::default())
-        .unwrap()
-        .pop()
-        .expect("chat row");
+    let row = last_listed_row(&store);
 
     // Invalidated tombstones are not markable chat rows; they must not pin the
     // counter. Previously this stayed at 3.
@@ -2891,41 +2581,17 @@ fn invalidated_kind9_tombstones_do_not_count_as_unread() {
 #[test]
 fn own_kind9_send_clears_existing_unread_without_counting_as_unread() {
     let store = setup_store().app_storage();
-    store
-        .initialize_chat_read_state(LOCAL, GROUP, &no_mentions)
-        .unwrap();
-    store
-        .record_app_event(&chat("remote", REMOTE, 10, "unread"))
-        .unwrap();
-    assert_eq!(
-        store
-            .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-            .unwrap()
-            .expect("chat row")
-            .unread_count,
-        1
-    );
+    initialize_read_state(&store, &no_mentions);
+    record_chat(&store, "remote", REMOTE, 10, "unread");
+    assert_eq!(refresh_row(&store, &no_mentions).unread_count, 1);
 
-    store
-        .record_app_event(&chat("own", LOCAL, 11, "my reply"))
-        .unwrap();
+    record_chat(&store, "own", LOCAL, 11, "my reply");
     // The own send adds nothing: only the remote message is still unread.
-    assert_eq!(
-        store
-            .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-            .unwrap()
-            .expect("chat row")
-            .unread_count,
-        1
-    );
+    assert_eq!(refresh_row(&store, &no_mentions).unread_count, 1);
     store
         .mark_timeline_message_read(LOCAL, GROUP, "own", &no_mentions)
         .unwrap();
-    let row = store
-        .chat_list_rows(crate::ChatListQuery::default())
-        .unwrap()
-        .pop()
-        .expect("chat row");
+    let row = last_listed_row(&store);
 
     assert_eq!(row.unread_count, 0);
     assert_eq!(row.last_read_message_id_hex.as_deref(), Some("own"));
@@ -2956,17 +2622,12 @@ fn chat_list_preview_skips_invalidated_kind9_tombstone() {
     }
 
     // Visible delivered chat.
-    app.record_app_event(&chat("visible", REMOTE, 10, "real message"))
-        .unwrap();
+    record_chat(&app, "visible", REMOTE, 10, "real message");
     // Losing-branch chat that arrives "later" by sender-claimed time.
-    app.record_app_event(&chat("phantom", REMOTE, 11, "losing branch"))
-        .unwrap();
+    record_chat(&app, "phantom", REMOTE, 11, "losing branch");
 
     // Before invalidation the latest row wins, as usual.
-    let row = app
-        .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-        .unwrap()
-        .expect("chat row");
+    let row = refresh_row(&app, &no_mentions);
     let last_message = row.last_message.expect("last message");
     assert_eq!(last_message.message_id_hex, "phantom");
     // The losing branch also pinned the activity anchor to its claimed time.
@@ -2980,10 +2641,7 @@ fn chat_list_preview_skips_invalidated_kind9_tombstone() {
     // not the invalidated tombstone. The MAX-preserve upsert must not conflate
     // a convergence tombstone with a pruned message: the phantom anchor is
     // lowered rather than staying permanently pinned at 11.
-    let row = app
-        .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-        .unwrap()
-        .expect("chat row");
+    let row = refresh_row(&app, &no_mentions);
     let last_message = row.last_message.expect("last message");
     assert_eq!(last_message.message_id_hex, "visible");
     assert_eq!(last_message.plaintext, "real message");
@@ -2991,11 +2649,7 @@ fn chat_list_preview_skips_invalidated_kind9_tombstone() {
     assert_eq!(row.activity_sort_at, 10);
 
     // The cached projection read path agrees with the refresh path.
-    let cached = app
-        .chat_list_rows(crate::ChatListQuery::default())
-        .unwrap()
-        .pop()
-        .expect("chat row");
+    let cached = last_listed_row(&app);
     assert_eq!(
         cached.last_message.as_ref().unwrap().message_id_hex,
         "visible"
@@ -3005,11 +2659,7 @@ fn chat_list_preview_skips_invalidated_kind9_tombstone() {
     // And the completeness check considers the projection up to date, so a
     // subsequent ensure pass is a no-op rather than perpetually rebuilding.
     app.ensure_chat_list_rows(LOCAL, &no_mentions).unwrap();
-    let after_ensure = app
-        .chat_list_rows(crate::ChatListQuery::default())
-        .unwrap()
-        .pop()
-        .expect("chat row");
+    let after_ensure = last_listed_row(&app);
     assert_eq!(
         after_ensure.last_message.as_ref().unwrap().message_id_hex,
         "visible"
@@ -3023,17 +2673,12 @@ fn chat_list_preview_is_empty_when_only_invalidated_kind9_exists() {
     // chat-list preview must be absent rather than anchored on a losing-branch
     // message.
     let store = setup_store().app_storage();
-    store
-        .record_app_event(&chat("phantom", REMOTE, 11, "losing branch"))
-        .unwrap();
+    record_chat(&store, "phantom", REMOTE, 11, "losing branch");
     store
         .invalidate_app_event_by_message_id(GROUP, "phantom", "LosingBranch")
         .unwrap();
 
-    let row = store
-        .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-        .unwrap()
-        .expect("chat row");
+    let row = refresh_row(&store, &no_mentions);
     assert_eq!(row.last_message, None);
 }
 
@@ -3064,9 +2709,7 @@ fn unread_mentions_follow_tags_inline_text_and_sender() {
         ),
     ] {
         let store = setup_store().app_storage();
-        store
-            .initialize_chat_read_state(LOCAL, GROUP, &no_mentions)
-            .unwrap();
+        initialize_read_state(&store, &no_mentions);
         let tags = p_tag
             .map(|account| vec![vec!["p".to_owned(), account.to_owned()]])
             .unwrap_or_default();
@@ -3074,10 +2717,7 @@ fn unread_mentions_follow_tags_inline_text_and_sender() {
             .record_app_event(&chat_with_tags("ping", sender, 10, plaintext, tags))
             .unwrap();
 
-        let row = store
-            .refresh_chat_list_row(LOCAL, GROUP, &mentions_local)
-            .unwrap()
-            .expect("chat row");
+        let row = refresh_row(&store, &mentions_local);
         assert_eq!(
             (
                 row.unread_count,
@@ -3094,8 +2734,7 @@ fn unread_mentions_follow_tags_inline_text_and_sender() {
 fn folder_mentions_skip_non_candidate_unread_history() {
     let store = setup_store();
     let app = store.app_storage();
-    app.initialize_chat_read_state(LOCAL, GROUP, &mentions_local)
-        .unwrap();
+    initialize_read_state(&app, &mentions_local);
 
     let read_steps = || {
         let conn = store.lock().unwrap();
@@ -3111,13 +2750,9 @@ fn folder_mentions_skip_non_candidate_unread_history() {
     let add_ordinary = |range: std::ops::Range<u64>| {
         let count = range.end;
         for n in range {
-            app.record_app_event(&chat(&format!("ordinary-{n}"), REMOTE, n + 1, "hello"))
-                .unwrap();
+            record_chat(&app, &format!("ordinary-{n}"), REMOTE, n + 1, "hello");
         }
-        let row = app
-            .refresh_chat_list_row(LOCAL, GROUP, &mentions_local)
-            .unwrap()
-            .unwrap();
+        let row = refresh_row(&app, &mentions_local);
         assert_eq!(row.unread_count, count);
         assert_eq!(row.unread_mention_count, 0);
     };
@@ -3138,9 +2773,7 @@ fn folder_mentions_use_original_typed_tags_and_unread_membership() {
         })
     };
     let tags = |key: &str| vec![vec!["p".to_owned(), key.to_owned()]];
-    store
-        .initialize_chat_read_state(LOCAL, GROUP, &mentions_local)
-        .unwrap();
+    initialize_read_state(&store, &mentions_local);
     for event in [
         chat("plain", REMOTE, 10, LOCAL),
         chat_with_tags("other", REMOTE, 20, "other recipient", tags(REMOTE)),
@@ -3148,19 +2781,14 @@ fn folder_mentions_use_original_typed_tags_and_unread_membership() {
     ] {
         store.record_app_event(&event).unwrap();
     }
-    let row = store
-        .refresh_chat_list_row(LOCAL, GROUP, &mentions_local)
-        .unwrap()
-        .unwrap();
+    let row = refresh_row(&store, &mentions_local);
     assert_eq!(row.unread_mention_count, 1);
     assert!(store.folder_unread_mentions(typed).unwrap().is_empty());
 
     store
         .record_app_event(&chat_with_tags("typed", REMOTE, 40, "hello", tags(LOCAL)))
         .unwrap();
-    store
-        .record_app_event(&chat("newer", REMOTE, 50, LOCAL))
-        .unwrap();
+    record_chat(&store, "newer", REMOTE, 50, LOCAL);
     store
         .refresh_chat_list_row(LOCAL, GROUP, &mentions_local)
         .unwrap();
@@ -3179,16 +2807,10 @@ fn folder_mentions_use_original_typed_tags_and_unread_membership() {
 #[test]
 fn folder_pending_sends_ignore_newer_previews_and_settled_sends() {
     let store = setup_store().app_storage();
-    let mut pending = chat("pending", LOCAL, 10, "optimistic send");
-    pending.source_message_id_hex = None;
+    let pending = pending_chat(GROUP, "pending", 10, "optimistic send");
     store.record_app_event(&pending).unwrap();
-    store
-        .record_app_event(&chat("newer", REMOTE, 20, "incoming"))
-        .unwrap();
-    let row = store
-        .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-        .unwrap()
-        .unwrap();
+    record_chat(&store, "newer", REMOTE, 20, "incoming");
+    let row = refresh_row(&store, &no_mentions);
     assert_eq!(row.last_message.unwrap().message_id_hex, "newer");
     assert_eq!(
         store.folder_pending_sends().unwrap(),
@@ -3200,8 +2822,7 @@ fn folder_pending_sends_ignore_newer_previews_and_settled_sends() {
         .unwrap();
     assert!(store.folder_pending_sends().unwrap().is_empty());
 
-    let mut retry = chat("retry", LOCAL, 30, "retry");
-    retry.source_message_id_hex = None;
+    let mut retry = pending_chat(GROUP, "retry", 30, "retry");
     store.record_app_event(&retry).unwrap();
     assert_eq!(
         store.folder_pending_sends().unwrap(),
@@ -3216,9 +2837,8 @@ fn folder_pending_sends_ignore_newer_previews_and_settled_sends() {
 fn folder_pending_tracks_submission_handoff() {
     let store = setup_store();
     let app = store.app_storage();
-    let mut event = chat("custom", LOCAL, 10, "custom send");
+    let mut event = pending_chat(GROUP, "custom", 10, "custom send");
     event.kind = 30042;
-    event.source_message_id_hex = None;
     app.insert_local_submission(&crate::LocalSubmission {
         group_id_hex: GROUP.to_owned(),
         client_token: "token".to_owned(),
@@ -3252,8 +2872,7 @@ fn folder_pending_tracks_submission_handoff() {
 fn folder_pending_tracks_folded_edits() {
     let store = setup_store();
     let app = store.app_storage();
-    app.record_app_event(&chat("original", LOCAL, 10, "original"))
-        .unwrap();
+    record_chat(&app, "original", LOCAL, 10, "original");
     let mut edit = chat_with_tags(
         "edit",
         LOCAL,
@@ -3309,14 +2928,10 @@ fn thread_messages_are_chat_activity() {
         }
     };
     let store = setup_store().app_storage();
-    store
-        .initialize_chat_read_state(LOCAL, GROUP, &no_mentions)
-        .unwrap();
+    initialize_read_state(&store, &no_mentions);
     // Activity sorts by the later of message time and conversation creation.
     let at = crate::unix_now_seconds() + 1_000;
-    store
-        .record_app_event(&chat("root", REMOTE, at, "root"))
-        .unwrap();
+    record_chat(&store, "root", REMOTE, at, "root");
     store
         .record_app_event(&thread_event(
             "no-parent",
@@ -3325,10 +2940,7 @@ fn thread_messages_are_chat_activity() {
         ))
         .unwrap();
     let summary = |store: &SqliteAppStorage| {
-        let row = store
-            .refresh_chat_list_row(LOCAL, GROUP, &mentions_local)
-            .unwrap()
-            .expect("chat row");
+        let row = refresh_row(store, &mentions_local);
         (
             row.last_message.map(|message| message.message_id_hex),
             row.activity_sort_at,
@@ -3421,15 +3033,9 @@ fn thread_messages_are_chat_activity() {
 #[test]
 fn targeted_refresh_classifies_only_changed_unread_messages() {
     let store = setup_store().app_storage();
-    store
-        .initialize_chat_read_state(LOCAL, GROUP, &no_mentions)
-        .unwrap();
-    store
-        .record_app_event(&chat("first", REMOTE, 10, "hello"))
-        .unwrap();
-    store
-        .record_app_event(&chat("second", REMOTE, 20, "hello again"))
-        .unwrap();
+    initialize_read_state(&store, &no_mentions);
+    record_chat(&store, "first", REMOTE, 10, "hello");
+    record_chat(&store, "second", REMOTE, 20, "hello again");
 
     let classifier_calls = std::cell::Cell::new(0usize);
     let classifier = |plaintext: &str, _tags: &[Vec<String>]| {
@@ -3442,9 +3048,7 @@ fn targeted_refresh_classifies_only_changed_unread_messages() {
     assert_eq!(classifier_calls.get(), 2);
 
     classifier_calls.set(0);
-    store
-        .record_app_event(&chat("third", REMOTE, 30, "hello @local"))
-        .unwrap();
+    record_chat(&store, "third", REMOTE, 30, "hello @local");
     let row = store
         .refresh_chat_list_row_for_messages(LOCAL, GROUP, &["third".to_owned()], &classifier)
         .unwrap()
@@ -3476,19 +3080,10 @@ fn targeted_refresh_classifies_only_changed_unread_messages() {
 #[test]
 fn targeted_refresh_drops_a_deleted_unread_message() {
     let store = setup_store().app_storage();
-    store
-        .initialize_chat_read_state(LOCAL, GROUP, &mentions_local)
-        .unwrap();
-    store
-        .record_app_event(&chat("kept", REMOTE, 10, "hello"))
-        .unwrap();
-    store
-        .record_app_event(&chat("gone", REMOTE, 20, &format!("hi {LOCAL}")))
-        .unwrap();
-    let row = store
-        .refresh_chat_list_row(LOCAL, GROUP, &mentions_local)
-        .unwrap()
-        .expect("chat row");
+    initialize_read_state(&store, &mentions_local);
+    record_chat(&store, "kept", REMOTE, 10, "hello");
+    record_chat(&store, "gone", REMOTE, 20, &format!("hi {LOCAL}"));
+    let row = refresh_row(&store, &mentions_local);
     assert_eq!((row.unread_count, row.unread_mention_count), (2, 1));
 
     let mut deletion = reaction("delete", REMOTE, "gone", 30);
@@ -3512,12 +3107,8 @@ fn targeted_refresh_drops_a_deleted_unread_message() {
 #[test]
 fn targeted_refresh_reports_a_content_change_only_for_the_preview_body() {
     let store = setup_store().app_storage();
-    store
-        .record_app_event(&chat("older", REMOTE, 1, "older"))
-        .unwrap();
-    store
-        .record_app_event(&chat("latest", REMOTE, 2, "original"))
-        .unwrap();
+    record_chat(&store, "older", REMOTE, 1, "older");
+    record_chat(&store, "latest", REMOTE, 2, "original");
     store
         .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
         .unwrap();
@@ -3557,9 +3148,7 @@ fn targeted_refresh_reports_a_content_change_only_for_the_preview_body() {
     let (row, changed) = refresh(&["edit-latest", "latest"]);
     assert!(changed, "the preview's edit");
     assert_eq!(row.unwrap().last_message.unwrap().plaintext, "edited");
-    store
-        .record_app_event(&chat("newer", REMOTE, 5, "newer"))
-        .unwrap();
+    record_chat(&store, "newer", REMOTE, 5, "newer");
     assert!(!refresh(&["newer"]).1, "a new message replaces the preview");
     let mut thread = chat("thread", REMOTE, 6, "in thread");
     thread.kind = cgka_traits::NIP22_COMMENT_KIND;
@@ -3584,19 +3173,15 @@ fn targeted_refresh_reports_a_content_change_only_for_the_preview_body() {
 fn later_targeted_refresh_rebuilds_when_an_earlier_message_is_still_dirty() {
     let store = setup_store();
     let app = store.app_storage();
-    app.initialize_chat_read_state(LOCAL, GROUP, &no_mentions)
-        .unwrap();
-    app.record_app_event(&chat("first", REMOTE, 10, "first"))
-        .unwrap();
+    initialize_read_state(&app, &no_mentions);
+    record_chat(&app, "first", REMOTE, 10, "first");
     app.refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
         .unwrap();
 
     // Model a process stop between this timeline commit and its targeted
     // chat-list refresh.
-    app.record_app_event(&chat("second", REMOTE, 20, "second"))
-        .unwrap();
-    app.record_app_event(&chat("third", REMOTE, 30, "third"))
-        .unwrap();
+    record_chat(&app, "second", REMOTE, 20, "second");
+    record_chat(&app, "third", REMOTE, 30, "third");
     let row = app
         .refresh_chat_list_row_for_messages(LOCAL, GROUP, &["third".to_owned()], &no_mentions)
         .unwrap()
@@ -3616,7 +3201,7 @@ fn later_targeted_refresh_rebuilds_when_an_earlier_message_is_still_dirty() {
     }
 
     app.ensure_chat_list_rows(LOCAL, &no_mentions).unwrap();
-    let row = app.chat_list_row(GROUP).unwrap().expect("chat row");
+    let row = cached_row(&app);
     assert_eq!(row.unread_count, 3);
     let conn = store.lock().unwrap();
     let dirty: i64 = conn
@@ -3632,31 +3217,18 @@ fn later_targeted_refresh_rebuilds_when_an_earlier_message_is_still_dirty() {
 #[test]
 fn targeted_refresh_leaves_other_groups_dirty_work_untouched() {
     const OTHER_GROUP: &str = "22";
-    let mut other_group = group();
-    other_group.group_id_hex = OTHER_GROUP.to_owned();
+    let other_group = group_with_id(OTHER_GROUP);
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
-    app.save_account_projection_state(
-        &StoredAccountState {
-            label: "alice".to_owned(),
-            groups: vec![group(), other_group],
-            ..StoredAccountState::default()
-        },
-        256,
-        MAX_FUTURE_SKEW_SECS,
-    )
-    .unwrap();
-    app.initialize_chat_read_state(LOCAL, GROUP, &no_mentions)
-        .unwrap();
+    save_groups(&app, vec![group(), other_group]);
+    initialize_read_state(&app, &no_mentions);
     app.initialize_chat_read_state(LOCAL, OTHER_GROUP, &no_mentions)
         .unwrap();
     app.refresh_chat_list_rows(LOCAL, &no_mentions).unwrap();
 
-    let mut missed = chat("missed", REMOTE, 10, "other group");
-    missed.group_id_hex = OTHER_GROUP.to_owned();
-    app.record_app_event(&missed).unwrap();
-    app.record_app_event(&chat("current", REMOTE, 20, "current group"))
+    app.record_app_event(&chat_in(OTHER_GROUP, "missed", REMOTE, 10, "other group"))
         .unwrap();
+    record_chat(&app, "current", REMOTE, 20, "current group");
     let row = app
         .refresh_chat_list_row_for_messages(LOCAL, GROUP, &["current".to_owned()], &no_mentions)
         .unwrap()
@@ -3679,22 +3251,11 @@ fn targeted_refresh_leaves_other_groups_dirty_work_untouched() {
 #[test]
 fn targeted_refresh_requires_per_group_membership_readiness_after_upgrade() {
     const SECOND_GROUP: &str = "22";
-    let mut other_group = group();
-    other_group.group_id_hex = SECOND_GROUP.to_owned();
+    let other_group = group_with_id(SECOND_GROUP);
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
-    app.save_account_projection_state(
-        &StoredAccountState {
-            label: "alice".to_owned(),
-            groups: vec![group(), other_group],
-            ..StoredAccountState::default()
-        },
-        256,
-        MAX_FUTURE_SKEW_SECS,
-    )
-    .unwrap();
-    app.initialize_chat_read_state(LOCAL, GROUP, &mentions_local)
-        .unwrap();
+    save_groups(&app, vec![group(), other_group]);
+    initialize_read_state(&app, &mentions_local);
     app.initialize_chat_read_state(LOCAL, SECOND_GROUP, &mentions_local)
         .unwrap();
     let mut historical = chat_with_tags(
@@ -3719,14 +3280,18 @@ fn targeted_refresh_requires_per_group_membership_readiness_after_upgrade() {
             .unwrap();
     }
 
-    app.record_app_event(&chat("g-new", REMOTE, 20, "new in first group"))
-        .unwrap();
+    record_chat(&app, "g-new", REMOTE, 20, "new in first group");
     app.refresh_chat_list_row_for_messages(LOCAL, GROUP, &["g-new".to_owned()], &mentions_local)
         .unwrap();
 
-    let mut new_in_second = chat("h-new", REMOTE, 20, "new in second group");
-    new_in_second.group_id_hex = SECOND_GROUP.to_owned();
-    app.record_app_event(&new_in_second).unwrap();
+    app.record_app_event(&chat_in(
+        SECOND_GROUP,
+        "h-new",
+        REMOTE,
+        20,
+        "new in second group",
+    ))
+    .unwrap();
     let row = app
         .refresh_chat_list_row_for_messages(
             LOCAL,
@@ -3759,14 +3324,9 @@ fn already_read_mention_does_not_count_as_unread_mention() {
         .mark_timeline_message_read(LOCAL, GROUP, "read-mention", &mentions_local)
         .unwrap();
     // A later non-mention message keeps the conversation unread overall.
-    store
-        .record_app_event(&chat("after", REMOTE, 11, "plain follow-up"))
-        .unwrap();
+    record_chat(&store, "after", REMOTE, 11, "plain follow-up");
 
-    let row = store
-        .refresh_chat_list_row(LOCAL, GROUP, &mentions_local)
-        .unwrap()
-        .expect("chat row");
+    let row = refresh_row(&store, &mentions_local);
 
     assert_eq!(row.unread_count, 1);
     assert_eq!(row.unread_mention_count, 0);
@@ -3802,8 +3362,7 @@ fn install_after_a_chat_list_version_change(
 fn a_chat_list_version_change_corrects_stale_unread_mention_count() {
     let store = setup_store();
     let app = store.app_storage();
-    app.initialize_chat_read_state(LOCAL, GROUP, &no_mentions)
-        .unwrap();
+    initialize_read_state(&app, &no_mentions);
     app.record_app_event(&chat_with_tags(
         "ping",
         REMOTE,
@@ -3842,11 +3401,7 @@ fn a_chat_list_version_change_corrects_stale_unread_mention_count() {
     }
 
     install_after_a_chat_list_version_change(&store, &mentions_local);
-    let row = app
-        .chat_list_rows(crate::ChatListQuery::default())
-        .unwrap()
-        .pop()
-        .expect("chat row");
+    let row = last_listed_row(&app);
 
     assert_eq!(row.unread_mention_count, 1);
     assert!(row.has_unread_mention);
@@ -3856,10 +3411,8 @@ fn a_chat_list_version_change_corrects_stale_unread_mention_count() {
 fn a_chat_list_version_change_reconciles_pre_group_system_projection() {
     let store = setup_store();
     let app = store.app_storage();
-    app.record_app_event(&chat("old", REMOTE, 10, "before first open"))
-        .unwrap();
-    app.initialize_chat_read_state(LOCAL, GROUP, &no_mentions)
-        .unwrap();
+    record_chat(&app, "old", REMOTE, 10, "before first open");
+    initialize_read_state(&app, &no_mentions);
 
     let system_at = unix_now_seconds() + 1;
     app.record_app_event(&group_system(
@@ -3870,18 +3423,14 @@ fn a_chat_list_version_change_reconciles_pre_group_system_projection() {
         r#"{"v":1,"system_type":"admin_added","text":"Admin added"}"#,
     ))
     .unwrap();
-    let mut newest_chat = chat(
+    app.record_app_event(&live_chat(
         "newest-chat",
-        REMOTE,
+        system_at + 1,
         system_at + 1,
         "newer visible preview",
-    );
-    newest_chat.source_epoch = Some(system_at + 1);
-    app.record_app_event(&newest_chat).unwrap();
-    let current = app
-        .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-        .unwrap()
-        .expect("chat row");
+    ))
+    .unwrap();
+    let current = refresh_row(&app, &no_mentions);
     assert_eq!(current.unread_count, 2);
     assert_eq!(
         current.last_message.expect("latest preview").message_id_hex,
@@ -3901,7 +3450,7 @@ fn a_chat_list_version_change_reconciles_pre_group_system_projection() {
         .unwrap();
 
     install_after_a_chat_list_version_change(&store, &no_mentions);
-    let reconciled = app.chat_list_row(GROUP).unwrap().expect("chat row");
+    let reconciled = cached_row(&app);
     assert_eq!(reconciled.unread_count, 2);
     let installed: i64 = store
         .lock()
@@ -3935,26 +3484,15 @@ fn account_unread_total_aggregates_materialized_projection() {
     let store = setup_store().app_storage();
     // Establish a read baseline on existing history, then receive two new
     // remote kind-9 messages so they count as unread.
-    store
-        .record_app_event(&chat("old", REMOTE, 10, "before first open"))
-        .unwrap();
+    record_chat(&store, "old", REMOTE, 10, "before first open");
     store
         .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
         .unwrap();
-    store
-        .initialize_chat_read_state(LOCAL, GROUP, &no_mentions)
-        .unwrap();
-    store
-        .record_app_event(&chat("new-1", REMOTE, 11, "after first open"))
-        .unwrap();
-    store
-        .record_app_event(&chat("new-2", REMOTE, 12, "after first open"))
-        .unwrap();
+    initialize_read_state(&store, &no_mentions);
+    record_chat(&store, "new-1", REMOTE, 11, "after first open");
+    record_chat(&store, "new-2", REMOTE, 12, "after first open");
 
-    let row = store
-        .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-        .unwrap()
-        .expect("chat row");
+    let row = refresh_row(&store, &no_mentions);
     assert_eq!(row.unread_count, 2);
 
     let total = store.account_unread_total().unwrap();
@@ -3967,20 +3505,7 @@ fn account_unread_total_aggregates_materialized_projection() {
 /// row, returning the store. The single conversation has `unread_count == 1`.
 fn setup_store_with_one_unread() -> SqliteAccountStorage {
     let store = setup_store();
-    let app = store.app_storage();
-    app.record_app_event(&chat("old", REMOTE, 10, "before first open"))
-        .unwrap();
-    app.refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-        .unwrap();
-    app.initialize_chat_read_state(LOCAL, GROUP, &no_mentions)
-        .unwrap();
-    app.record_app_event(&chat("new", REMOTE, 11, "after first open"))
-        .unwrap();
-    let row = app
-        .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-        .unwrap()
-        .expect("chat row");
-    assert_eq!(row.unread_count, 1);
+    materialize_one_unread(&store.app_storage(), GROUP);
     store
 }
 
@@ -3991,10 +3516,7 @@ fn chat_list_row_reports_a_self_leave_as_left() {
     store
         .set_group_self_membership(GROUP, SelfMembership::Left)
         .unwrap();
-    let row = store
-        .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-        .unwrap()
-        .expect("chat row");
+    let row = refresh_row(&store, &no_mentions);
 
     assert_eq!(row.self_membership, SelfMembership::Left);
 }
@@ -4051,12 +3573,6 @@ fn account_unread_total_preserves_rows_without_account_group_row() {
     let total = store.app_storage().account_unread_total().unwrap();
     assert_eq!(total.unread_count, 1);
     assert_eq!(total.unread_conversations, 1);
-}
-
-fn chat_in(group_id_hex: &str, id: &str, sender: &str, at: u64, plaintext: &str) -> StoredAppEvent {
-    let mut event = chat(id, sender, at, plaintext);
-    event.group_id_hex = group_id_hex.to_owned();
-    event
 }
 
 fn materialize_one_unread(store: &SqliteAppStorage, group_id_hex: &str) {
@@ -4171,17 +3687,7 @@ fn account_unread_total_sums_distinct_attention_only_rows() {
         ..group()
     };
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .save_account_projection_state(
-            &StoredAccountState {
-                label: "alice".to_owned(),
-                groups: vec![group(), pending],
-                ..StoredAccountState::default()
-            },
-            256,
-            MAX_FUTURE_SKEW_SECS,
-        )
-        .unwrap();
+    save_groups(&store, vec![group(), pending]);
     store.refresh_chat_list_rows(LOCAL, &no_mentions).unwrap();
     store
         .set_chat_manually_unread(LOCAL, GROUP, true, &no_mentions)
@@ -4209,17 +3715,7 @@ fn set_group_self_membership_survives_projection_resave() {
 
     let mut renamed = group();
     renamed.profile_name = "Renamed Lab".to_owned();
-    store
-        .save_account_projection_state(
-            &StoredAccountState {
-                label: "alice".to_owned(),
-                groups: vec![renamed],
-                ..StoredAccountState::default()
-            },
-            256,
-            MAX_FUTURE_SKEW_SECS,
-        )
-        .unwrap();
+    save_groups(&store, vec![renamed]);
 
     // Membership stays 'removed' across the re-save, so the total stays suppressed.
     let total = store.account_unread_total().unwrap();
@@ -4265,7 +3761,7 @@ fn chat_list_rows_report_the_durable_leave_request_at_read_time() {
     app.ensure_chat_list_rows(LOCAL, &no_mentions).unwrap();
 
     // No request yet: the field is absent, not defaulted to some sentinel.
-    let row = app.chat_list_row(GROUP).unwrap().unwrap();
+    let row = cached_row(&app);
     assert_eq!(row.leave_requested_at_ms, None);
     assert_eq!(row.self_membership, SelfMembership::Member);
 
@@ -4280,7 +3776,7 @@ fn chat_list_rows_report_the_durable_leave_request_at_read_time() {
 
     // Visible through both read paths without any projection rebuild, and while
     // membership is still `Member` — that is the whole point.
-    let row = app.chat_list_row(GROUP).unwrap().unwrap();
+    let row = cached_row(&app);
     assert_eq!(row.leave_requested_at_ms, Some(1_700_000_000_123));
     assert_eq!(row.self_membership, SelfMembership::Member);
     let rows = app
@@ -4295,10 +3791,7 @@ fn chat_list_rows_report_the_durable_leave_request_at_read_time() {
     // value: the projection has no column for it.
     app.refresh_chat_list_rows(LOCAL, &no_mentions).unwrap();
     assert_eq!(
-        app.chat_list_row(GROUP)
-            .unwrap()
-            .unwrap()
-            .leave_requested_at_ms,
+        cached_row(&app).leave_requested_at_ms,
         Some(1_700_000_000_123)
     );
     {
@@ -4312,13 +3805,7 @@ fn chat_list_rows_report_the_durable_leave_request_at_read_time() {
     // The engine clears the request from paths that never touch the projection,
     // so the derived value has to disappear with it and not linger.
     store.clear_leave_request(&group_id).unwrap();
-    assert_eq!(
-        app.chat_list_row(GROUP)
-            .unwrap()
-            .unwrap()
-            .leave_requested_at_ms,
-        None
-    );
+    assert_eq!(cached_row(&app).leave_requested_at_ms, None);
 }
 
 fn three_groups() -> Vec<StoredAccountGroup> {
@@ -4341,16 +3828,7 @@ fn three_groups() -> Vec<StoredAccountGroup> {
 fn pinned_chats_are_manual_first_and_survive_projection_rebuilds() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
-    app.save_account_projection_state(
-        &StoredAccountState {
-            label: "alice".to_owned(),
-            groups: three_groups(),
-            ..StoredAccountState::default()
-        },
-        256,
-        MAX_FUTURE_SKEW_SECS,
-    )
-    .unwrap();
+    save_groups(&app, three_groups());
     {
         let conn = store.lock().unwrap();
         conn.execute(
@@ -4431,8 +3909,7 @@ fn pinned_chats_are_manual_first_and_survive_projection_rebuilds() {
             .ordered_group_ids,
         vec!["33", "11"]
     );
-    app.record_app_event(&chat("newest", REMOTE, 1_000, "new activity"))
-        .unwrap();
+    record_chat(&app, "newest", REMOTE, 1_000, "new activity");
     app.refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
         .unwrap();
     assert_eq!(
@@ -4452,17 +3929,7 @@ fn pin_validation_and_unarchived_eligibility_are_explicit() {
     groups[1].pending_confirmation = true;
     groups[2].self_membership = SelfMembership::Removed;
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .save_account_projection_state(
-            &StoredAccountState {
-                label: "alice".to_owned(),
-                groups,
-                ..StoredAccountState::default()
-            },
-            256,
-            MAX_FUTURE_SKEW_SECS,
-        )
-        .unwrap();
+    save_groups(&store, groups);
 
     store.set_chat_pinned("11", true).unwrap();
     store.set_chat_pinned("22", true).unwrap();
@@ -4486,17 +3953,7 @@ fn pin_validation_and_unarchived_eligibility_are_explicit() {
 
     let mut archived_groups = three_groups();
     archived_groups[0].archived = true;
-    store
-        .save_account_projection_state(
-            &StoredAccountState {
-                label: "alice".to_owned(),
-                groups: archived_groups,
-                ..StoredAccountState::default()
-            },
-            256,
-            MAX_FUTURE_SKEW_SECS,
-        )
-        .unwrap();
+    save_groups(&store, archived_groups);
     assert!(matches!(
         store.set_chat_pinned("11", true),
         Err(ChatPinError::ArchivedChat)
@@ -4507,48 +3964,21 @@ fn pin_validation_and_unarchived_eligibility_are_explicit() {
 fn archiving_and_deleting_clear_pins_without_restoring_them() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
-    app.save_account_projection_state(
-        &StoredAccountState {
-            label: "alice".to_owned(),
-            groups: three_groups(),
-            ..StoredAccountState::default()
-        },
-        256,
-        MAX_FUTURE_SKEW_SECS,
-    )
-    .unwrap();
+    save_groups(&app, three_groups());
     app.refresh_chat_list_rows(LOCAL, &no_mentions).unwrap();
     app.set_chat_pinned("11", true).unwrap();
     app.set_chat_pinned("33", true).unwrap();
 
     let mut archived_groups = three_groups();
     archived_groups[2].archived = true;
-    app.save_account_projection_state(
-        &StoredAccountState {
-            label: "alice".to_owned(),
-            groups: archived_groups,
-            ..StoredAccountState::default()
-        },
-        256,
-        MAX_FUTURE_SKEW_SECS,
-    )
-    .unwrap();
+    save_groups(&app, archived_groups);
     let remaining = app.chat_list_row("11").unwrap().unwrap();
     assert!(remaining.pinned);
     assert_eq!(remaining.pinned_position, Some(0));
     let archived = app.chat_list_row("33").unwrap().unwrap();
     assert!(!archived.pinned);
 
-    app.save_account_projection_state(
-        &StoredAccountState {
-            label: "alice".to_owned(),
-            groups: three_groups(),
-            ..StoredAccountState::default()
-        },
-        256,
-        MAX_FUTURE_SKEW_SECS,
-    )
-    .unwrap();
+    save_groups(&app, three_groups());
     assert!(!app.chat_list_row("33").unwrap().unwrap().pinned);
 
     assert!(store.delete_local_group_data("11").unwrap().did_delete());
@@ -4573,17 +4003,7 @@ fn pinned_order_survives_encrypted_database_reopen() {
         let store = SqliteAccountStorage::open_encrypted(&path, &key)
             .unwrap()
             .app_storage();
-        store
-            .save_account_projection_state(
-                &StoredAccountState {
-                    label: "alice".to_owned(),
-                    groups: three_groups(),
-                    ..StoredAccountState::default()
-                },
-                256,
-                MAX_FUTURE_SKEW_SECS,
-            )
-            .unwrap();
+        save_groups(&store, three_groups());
         store.refresh_chat_list_rows(LOCAL, &no_mentions).unwrap();
         store.set_chat_pinned("11", true).unwrap();
         store.set_chat_pinned("33", true).unwrap();
@@ -4619,20 +4039,10 @@ fn account_attention_missing_base_rows_are_explicit_and_acceptance_reveals_retai
     assert_eq!(invite.unread_count, 0);
     assert_eq!(invite.unread_mention_count, 0);
     assert_eq!(invite.attention_only_conversations, 1);
-    let raw = store.chat_list_row(GROUP).unwrap().unwrap();
+    let raw = cached_row(&store);
     assert_eq!(raw.unread_count, 1);
     pending.pending_confirmation = false;
-    store
-        .save_account_projection_state(
-            &StoredAccountState {
-                label: "alice".into(),
-                groups: vec![pending],
-                ..Default::default()
-            },
-            256,
-            MAX_FUTURE_SKEW_SECS,
-        )
-        .unwrap();
+    save_groups(&store, vec![pending]);
     let total = store.account_attention_total().unwrap();
     assert_eq!(total.unread_count, 1);
     assert_eq!(total.unread_conversations, 1);
@@ -4643,16 +4053,9 @@ fn account_attention_missing_base_rows_are_explicit_and_acceptance_reveals_retai
 fn accepted_edit_changes_selected_preview_without_activity_or_unread() {
     let store = setup_store().app_storage();
     let mentions = |body: &str, _: &[Vec<String>]| body.contains("@me");
-    store
-        .record_app_event(&chat("older", REMOTE, 1, "older"))
-        .unwrap();
-    store
-        .record_app_event(&chat("latest", REMOTE, 2, "original"))
-        .unwrap();
-    let before = store
-        .refresh_chat_list_row(LOCAL, GROUP, &mentions)
-        .unwrap()
-        .unwrap();
+    record_chat(&store, "older", REMOTE, 1, "older");
+    record_chat(&store, "latest", REMOTE, 2, "original");
+    let before = refresh_row(&store, &mentions);
     let mut edit = chat_with_tags(
         "edit",
         REMOTE,
@@ -4662,10 +4065,7 @@ fn accepted_edit_changes_selected_preview_without_activity_or_unread() {
     );
     edit.kind = cgka_traits::app_event::MARMOT_APP_EVENT_KIND_EDIT;
     store.record_app_event(&edit).unwrap();
-    let after = store
-        .refresh_chat_list_row(LOCAL, GROUP, &mentions)
-        .unwrap()
-        .unwrap();
+    let after = refresh_row(&store, &mentions);
     let mut expected = before.clone();
     // Refresh bookkeeping is not the user-visible activity timestamp.
     expected.updated_at = after.updated_at;
@@ -4675,10 +4075,7 @@ fn accepted_edit_changes_selected_preview_without_activity_or_unread() {
     edit.source_message_id_hex = Some("source-edit-older".into());
     edit.tags[0][1] = "older".into();
     store.record_app_event(&edit).unwrap();
-    let mut older_edit_row = store
-        .refresh_chat_list_row(LOCAL, GROUP, &mentions)
-        .unwrap()
-        .unwrap();
+    let mut older_edit_row = refresh_row(&store, &mentions);
     older_edit_row.updated_at = after.updated_at;
     assert_eq!(older_edit_row, after);
 }
@@ -4696,10 +4093,7 @@ fn system_preview_carries_exact_subject_and_authenticated_provenance() {
             payload,
         ))
         .unwrap();
-    let row = store
-        .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-        .unwrap()
-        .unwrap();
+    let row = refresh_row(&store, &no_mentions);
     let preview = serde_json::to_value(row.last_message.unwrap()).unwrap();
     assert_eq!(
         preview["group_system"]["provenance"],
@@ -4734,12 +4128,7 @@ fn system_preview_provenance_does_not_trust_member_claims_or_stale_payloads() {
     assert!(system.subject_account_id_hex.is_none());
     // Existing activity selection may retain this assertion, but the preview
     // must carry the same explicit untrusted verdict as the timeline.
-    let preview = app
-        .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-        .unwrap()
-        .unwrap()
-        .last_message
-        .unwrap();
+    let preview = refresh_row(&app, &no_mentions).last_message.unwrap();
     assert_eq!(preview.group_system.as_ref(), Some(&system));
     event.message_id_hex = "real".into();
     event.direction = "system".into();
@@ -4749,14 +4138,7 @@ fn system_preview_provenance_does_not_trust_member_claims_or_stale_payloads() {
     app.refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
         .unwrap();
     store.lock().unwrap().execute("UPDATE chat_list_rows SET last_message_preview = replace(last_message_preview, 'victim', 'tampered') WHERE group_id_hex = ?1", [GROUP]).unwrap();
-    let system = app
-        .chat_list_row(GROUP)
-        .unwrap()
-        .unwrap()
-        .last_message
-        .unwrap()
-        .group_system
-        .unwrap();
+    let system = latest_preview(&app).group_system.unwrap();
     assert_eq!(
         system.provenance,
         crate::GroupSystemEventProvenance::MemberAuthored
@@ -4770,18 +4152,7 @@ fn system_preview_survives_restart_and_revalidation_with_exact_multisubject_sele
     let path = dir.path().join("systems.db");
     let key = SqlCipherKey::new("system preview test key").unwrap();
     let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
-    store
-        .app_storage()
-        .save_account_projection_state(
-            &StoredAccountState {
-                label: "alice".into(),
-                groups: vec![group()],
-                ..Default::default()
-            },
-            256,
-            MAX_FUTURE_SKEW_SECS,
-        )
-        .unwrap();
+    save_groups(&store.app_storage(), vec![group()]);
     for (i, kind) in [
         GROUP_SYSTEM_TYPE_MEMBER_ADDED,
         GROUP_SYSTEM_TYPE_MEMBER_REMOVED,
@@ -4798,11 +4169,7 @@ fn system_preview_survives_restart_and_revalidation_with_exact_multisubject_sele
             let mut event = group_system(&id, REMOTE, 100 + i as u64, kind, &payload);
             event.origin_commit_id = Some("multi".into());
             store.app_storage().record_app_event(&event).unwrap();
-            let row = store
-                .app_storage()
-                .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-                .unwrap()
-                .unwrap();
+            let row = refresh_row(&store.app_storage(), &no_mentions);
             let preview = row.last_message.unwrap();
             assert_eq!(preview.message_id_hex, id);
             assert_eq!(
@@ -4825,35 +4192,16 @@ fn system_preview_survives_restart_and_revalidation_with_exact_multisubject_sele
             );
         }
     }
-    let before = store
-        .app_storage()
-        .chat_list_row(GROUP)
-        .unwrap()
-        .unwrap()
-        .last_message
-        .unwrap();
+    let before = latest_preview(&store.app_storage());
     drop(store);
     let store = SqliteAccountStorage::open_encrypted(&path, &key)
         .unwrap()
         .app_storage();
-    assert_eq!(
-        store
-            .chat_list_row(GROUP)
-            .unwrap()
-            .unwrap()
-            .last_message
-            .unwrap(),
-        before
-    );
+    assert_eq!(latest_preview(&store), before);
     store
         .invalidate_app_event_by_message_id(GROUP, "4-dd", "SupersededByBranchSelection")
         .unwrap();
-    let after = store
-        .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-        .unwrap()
-        .unwrap()
-        .last_message
-        .unwrap();
+    let after = refresh_row(&store, &no_mentions).last_message.unwrap();
     assert_eq!(after.message_id_hex, "4-cc");
     assert_eq!(
         after
@@ -4867,12 +4215,7 @@ fn system_preview_survives_restart_and_revalidation_with_exact_multisubject_sele
         .clear_branch_selection_withdrawal_by_origin_commit("multi")
         .unwrap();
     assert_eq!(
-        store
-            .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-            .unwrap()
-            .unwrap()
-            .last_message
-            .unwrap(),
+        refresh_row(&store, &no_mentions).last_message.unwrap(),
         before
     );
 }
@@ -4890,12 +4233,7 @@ fn authenticated_system_preview_without_commit_attribution_keeps_subject() {
     );
     event.origin_commit_id = None;
     store.record_app_event(&event).unwrap();
-    let preview = store
-        .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-        .unwrap()
-        .unwrap()
-        .last_message
-        .unwrap();
+    let preview = refresh_row(&store, &no_mentions).last_message.unwrap();
     let system = preview.group_system.unwrap();
     assert_eq!(
         system.provenance,
@@ -4932,12 +4270,7 @@ fn sticker_tags() -> Vec<Vec<String>> {
 }
 
 fn latest_preview(store: &SqliteAppStorage) -> ChatListMessagePreview {
-    store
-        .chat_list_row(GROUP)
-        .unwrap()
-        .unwrap()
-        .last_message
-        .expect("last message")
+    cached_row(store).last_message.expect("last message")
 }
 
 fn assert_projection_complete(store: &SqliteAppStorage, why: &str) {
@@ -5048,12 +4381,8 @@ fn ensure_chat_list_rows_repairs_each_kind_of_projection_drift() {
         ),
     ] {
         let store = setup_store().app_storage();
-        store
-            .record_app_event(&chat("latest", REMOTE, 10, "hello"))
-            .unwrap();
-        store
-            .initialize_chat_read_state(LOCAL, GROUP, &no_mentions)
-            .unwrap();
+        record_chat(&store, "latest", REMOTE, 10, "hello");
+        initialize_read_state(&store, &no_mentions);
         store.refresh_chat_list_rows(LOCAL, &no_mentions).unwrap();
         assert_projection_complete(&store, drift);
 
@@ -5098,9 +4427,7 @@ fn unreadable_timeline_tags_preview_without_aborting_rebuild() {
 fn deletion_provenance_changes_refresh_chat_preview() {
     let store = setup_store().app_storage();
     let target = "01".repeat(32);
-    store
-        .record_app_event(&chat(&target, REMOTE, 1, "body"))
-        .unwrap();
+    record_chat(&store, &target, REMOTE, 1, "body");
     store
         .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
         .unwrap();
@@ -5111,13 +4438,7 @@ fn deletion_provenance_changes_refresh_chat_preview() {
         .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
         .unwrap();
     assert_eq!(
-        store
-            .chat_list_row(GROUP)
-            .unwrap()
-            .unwrap()
-            .last_message
-            .unwrap()
-            .deletion_source,
+        latest_preview(&store).deletion_source,
         crate::DeletionSource::Author
     );
     deletion.message_id_hex = "admin-delete".into();
@@ -5138,12 +4459,7 @@ fn deletion_provenance_changes_refresh_chat_preview() {
     store
         .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
         .unwrap();
-    let preview = store
-        .chat_list_row(GROUP)
-        .unwrap()
-        .unwrap()
-        .last_message
-        .unwrap();
+    let preview = latest_preview(&store);
     assert!(preview.deleted);
     assert!(preview.plaintext.is_empty());
     assert_eq!(preview.deletion_source, crate::DeletionSource::Admin);
@@ -5167,14 +4483,13 @@ fn record_expiring(
 #[test]
 fn retention_scan_counts_same_second_message_above_marker_unread() {
     let app = setup_store().app_storage();
-    app.initialize_chat_read_state(LOCAL, GROUP, &no_mentions)
-        .unwrap();
+    initialize_read_state(&app, &no_mentions);
     record_expiring(&app, &chat("aaa", REMOTE, 100, "marked read")).unwrap();
     record_expiring(&app, &chat("zzz", REMOTE, 100, "same second")).unwrap();
     app.mark_timeline_message_read(LOCAL, GROUP, "aaa", &no_mentions)
         .unwrap();
 
-    let row = app.chat_list_row(GROUP).unwrap().unwrap();
+    let row = cached_row(&app);
     assert_eq!(row.unread_count, 1);
     let scan = app.retention_expiry_scan(LOCAL, GROUP, 200, 195).unwrap();
     assert!(scan.expired_unread);
@@ -5193,21 +4508,15 @@ fn retention_scan_counts_same_second_message_above_marker_unread() {
 #[test]
 fn retention_scan_counts_later_epoch_message_behind_marker_time_unread() {
     let app = setup_store().app_storage();
-    app.initialize_chat_read_state(LOCAL, GROUP, &no_mentions)
-        .unwrap();
-    let mut marker_message = chat("message-7", REMOTE, 200, "epoch seven");
-    marker_message.source_epoch = Some(7);
+    initialize_read_state(&app, &no_mentions);
+    let marker_message = live_chat("message-7", 7, 200, "epoch seven");
     record_expiring(&app, &marker_message).unwrap();
-    let mut delayed = chat("message-8", REMOTE, 150, "earlier wall clock, later epoch");
-    delayed.source_epoch = Some(8);
+    let delayed = live_chat("message-8", 8, 150, "earlier wall clock, later epoch");
     record_expiring(&app, &delayed).unwrap();
     app.mark_timeline_message_read(LOCAL, GROUP, "message-7", &no_mentions)
         .unwrap();
 
-    let row = app
-        .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-        .unwrap()
-        .expect("chat row");
+    let row = refresh_row(&app, &no_mentions);
     assert_eq!(row.unread_count, 1);
     assert_eq!(
         row.first_unread_message_id_hex.as_deref(),
@@ -5299,8 +4608,7 @@ fn retention_scan_lets_an_agents_own_thread_words_expire() {
     assert!(!scan.expired_unread);
     assert!(scan.expired_rows);
 
-    app.initialize_chat_read_state(LOCAL, GROUP, &no_mentions)
-        .unwrap();
+    initialize_read_state(&app, &no_mentions);
     record_expiring(&app, &chat("read", REMOTE, 90, "hi")).unwrap();
     app.mark_timeline_message_read(LOCAL, GROUP, "read", &no_mentions)
         .unwrap();
@@ -5314,8 +4622,7 @@ fn retention_scan_stays_conservative_until_first_marker() {
     let app = setup_store().app_storage();
     // Initializing the read state of an empty group stores only the
     // first-open stamp; there is no cursor row to compare against yet.
-    app.initialize_chat_read_state(LOCAL, GROUP, &no_mentions)
-        .unwrap();
+    initialize_read_state(&app, &no_mentions);
     record_expiring(&app, &chat("their-message", REMOTE, 100, "hi")).unwrap();
 
     let scan = app.retention_expiry_scan(LOCAL, GROUP, 200, 195).unwrap();
@@ -5347,8 +4654,7 @@ fn retention_scan_flags_only_rows_inside_the_skew_window() {
 #[test]
 fn retention_scan_follows_pinned_expiry_not_timeline_age() {
     let app = setup_store().app_storage();
-    app.record_app_event(&chat("no-decision", REMOTE, 10, "never expires"))
-        .unwrap();
+    record_chat(&app, "no-decision", REMOTE, 10, "never expires");
     let scan = app.retention_expiry_scan(LOCAL, GROUP, 200, 195).unwrap();
     assert_eq!(scan, RetentionExpiryScan::default());
 
@@ -5365,13 +4671,6 @@ fn retention_scan_follows_pinned_expiry_not_timeline_age() {
 
 // mdk#2628 4.2a: rows imported from a sibling's history.
 const SOURCE_SLOT: [u8; 32] = [7; 32];
-
-fn live(id: &str, epoch: u64, at: u64) -> StoredAppEvent {
-    StoredAppEvent {
-        source_epoch: Some(epoch),
-        ..chat(id, REMOTE, at, "live")
-    }
-}
 
 fn imported(
     id: &str,
@@ -5396,7 +4695,8 @@ fn imported(
 #[test]
 fn imported_rows_never_count_as_unread() {
     let app = setup_store().app_storage();
-    app.record_app_event(&live("seen", 2, 20)).unwrap();
+    app.record_app_event(&live_chat("seen", 2, 20, "live"))
+        .unwrap();
     app.mark_timeline_message_read(LOCAL, GROUP, "seen", &no_mentions)
         .unwrap();
 
@@ -5424,7 +4724,8 @@ fn imported_rows_never_count_as_unread() {
     assert_eq!(row.unread_count, 0);
     assert_eq!(row.last_read_message_id_hex.as_deref(), Some("seen"));
 
-    app.record_app_event(&live("new", 4, 40)).unwrap();
+    app.record_app_event(&live_chat("new", 4, 40, "live"))
+        .unwrap();
     for row in [
         app.refresh_chat_list_row_for_messages(LOCAL, GROUP, &["new".to_owned()], &no_mentions),
         app.refresh_chat_list_row(LOCAL, GROUP, &no_mentions),
@@ -5439,14 +4740,11 @@ fn imported_rows_never_count_as_unread() {
 #[test]
 fn an_import_never_displaces_a_pending_preview() {
     let app = setup_store().app_storage();
-    app.record_app_event(&live("live", 3, 30)).unwrap();
-    let mut pending = chat("pending", LOCAL, 50, "unsent");
-    pending.source_message_id_hex = None;
-    app.record_app_event(&pending).unwrap();
-    let before = app
-        .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-        .unwrap()
+    app.record_app_event(&live_chat("live", 3, 30, "live"))
         .unwrap();
+    let pending = pending_chat(GROUP, "pending", 50, "unsent");
+    app.record_app_event(&pending).unwrap();
+    let before = refresh_row(&app, &no_mentions);
     assert_eq!(before.last_message.unwrap().message_id_hex, "pending");
 
     app.import_app_events(GROUP, &SOURCE_SLOT, &[imported("old", 1, 10, None)], 100)
@@ -5464,24 +4762,18 @@ fn an_import_never_displaces_a_pending_preview() {
 #[test]
 fn an_import_with_no_read_position_stays_read() {
     let app = setup_store().app_storage();
-    app.initialize_chat_read_state(LOCAL, GROUP, &no_mentions)
-        .unwrap();
+    initialize_read_state(&app, &no_mentions);
 
     app.import_app_events(GROUP, &SOURCE_SLOT, &[imported("old", 1, 10, None)], 100)
         .unwrap();
-    let row = app
-        .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-        .unwrap()
-        .unwrap();
+    let row = refresh_row(&app, &no_mentions);
     assert_eq!(row.unread_count, 0);
     assert_eq!(row.last_read_message_id_hex, None);
 
     // A live row still counts, as it does with no anchor.
-    app.record_app_event(&live("new", 2, 20)).unwrap();
-    let row = app
-        .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-        .unwrap()
+    app.record_app_event(&live_chat("new", 2, 20, "live"))
         .unwrap();
+    let row = refresh_row(&app, &no_mentions);
     assert_eq!(row.unread_count, 1);
 }
 
@@ -5491,7 +4783,8 @@ fn retention_scan_lets_imported_rows_expire_on_time() {
     for marked in [false, true] {
         let app = setup_store().app_storage();
         if marked {
-            app.record_app_event(&live("seen", 0, 1)).unwrap();
+            app.record_app_event(&live_chat("seen", 0, 1, "live"))
+                .unwrap();
             app.mark_timeline_message_read(LOCAL, GROUP, "seen", &no_mentions)
                 .unwrap();
         }
@@ -5514,7 +4807,7 @@ fn groups_with_expiring_app_events_discovers_hidden_and_expired_groups_only() {
     let app = store.app_storage();
 
     // Visible chat-list group with an expired row (expires at 100 + 50 = 150).
-    let visible_expired = live("visible-expired", 0, 100);
+    let visible_expired = live_chat("visible-expired", 0, 100, "live");
     app.record_app_event_with_retention(
         &visible_expired,
         Some(AppMessageRetentionDecision::new(100, 50)),
@@ -5522,7 +4815,7 @@ fn groups_with_expiring_app_events_discovers_hidden_and_expired_groups_only() {
     .unwrap();
 
     // Non-chat-list/hidden group (no account_groups or chat_list_rows row) with an expired row.
-    let mut hidden_expired = live("hidden-expired", 0, 100);
+    let mut hidden_expired = live_chat("hidden-expired", 0, 100, "live");
     hidden_expired.group_id_hex = "01".repeat(16);
     app.record_app_event_with_retention(
         &hidden_expired,
@@ -5531,7 +4824,7 @@ fn groups_with_expiring_app_events_discovers_hidden_and_expired_groups_only() {
     .unwrap();
 
     // Group with only a future-expiring row (expires at 100 + 500 = 600).
-    let mut future_only = live("future-only", 0, 100);
+    let mut future_only = live_chat("future-only", 0, 100, "live");
     future_only.group_id_hex = "02".repeat(16);
     app.record_app_event_with_retention(
         &future_only,
@@ -5540,7 +4833,7 @@ fn groups_with_expiring_app_events_discovers_hidden_and_expired_groups_only() {
     .unwrap();
 
     // Group with only a non-expiring (NULL) row.
-    let mut non_expiring = live("non-expiring", 0, 100);
+    let mut non_expiring = live_chat("non-expiring", 0, 100, "live");
     non_expiring.group_id_hex = "03".repeat(16);
     app.record_app_event(&non_expiring).unwrap();
 
@@ -5570,17 +4863,17 @@ fn earliest_retention_expiry_after_finds_the_next_pinned_expiry_in_any_group() {
 
     // Chat-list group expiring at 100 + 50 = 150.
     app.record_app_event_with_retention(
-        &live("visible", 0, 100),
+        &live_chat("visible", 0, 100, "live"),
         Some(AppMessageRetentionDecision::new(100, 50)),
     )
     .unwrap();
     // Group absent from the chat list expiring at 100 + 300 = 400.
-    let mut hidden = live("hidden", 0, 100);
+    let mut hidden = live_chat("hidden", 0, 100, "live");
     hidden.group_id_hex = "01".repeat(16);
     app.record_app_event_with_retention(&hidden, Some(AppMessageRetentionDecision::new(100, 300)))
         .unwrap();
     // A row with no expiry.
-    let mut non_expiring = live("non-expiring", 0, 100);
+    let mut non_expiring = live_chat("non-expiring", 0, 100, "live");
     non_expiring.group_id_hex = "02".repeat(16);
     app.record_app_event(&non_expiring).unwrap();
 
@@ -5683,22 +4976,12 @@ fn earliest_retention_expiry_after_seeks_the_expiry_leading_index() {
 /// old rule wrote are rebuilt.
 #[test]
 fn imported_history_outranks_a_later_local_creation_anchor() {
-    let named = |id: &str| StoredAccountGroup {
-        group_id_hex: id.to_owned(),
-        ..group()
-    };
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
-    app.save_account_projection_state(
-        &StoredAccountState {
-            label: "alice".to_owned(),
-            groups: vec![group(), named("22"), named("33")],
-            ..StoredAccountState::default()
-        },
-        256,
-        MAX_FUTURE_SKEW_SECS,
-    )
-    .unwrap();
+    save_groups(
+        &app,
+        vec![group(), group_with_id("22"), group_with_id("33")],
+    );
     store
         .lock()
         .unwrap()
@@ -5771,6 +5054,20 @@ fn debug_output_hides_avatar_keys() {
     assert!(!shown.contains(&avatar.image_upload_key_hex), "{shown}");
 }
 
+fn failed_send(store: &SqliteAppStorage, id: &str, at: u64, epoch: Option<u64>) {
+    let mut send = pending_chat(GROUP, id, at, "hello");
+    send.source_epoch = epoch;
+    store.record_app_event(&send).unwrap();
+    store
+        .invalidate_app_event_by_message_id(GROUP, id, "local_publish_failed")
+        .unwrap();
+}
+
+fn delivery(app: &SqliteAppStorage) -> (Option<String>, bool) {
+    let row = app.timeline_message(GROUP, "mine").unwrap().unwrap();
+    (row.invalidation_status, row.recipient_confirmed)
+}
+
 /// mdk#1291: a peer's reaction delivers a failed send in the chat list, and
 /// the delivered send keeps its failed-send rank. It does not jump ahead of
 /// newer history as a pending send would, nor through the optimistic-head
@@ -5779,22 +5076,9 @@ fn debug_output_hides_avatar_keys() {
 fn peer_reaction_delivers_a_failed_preview_without_outranking_newer_history() {
     let store = setup_store().app_storage();
     let preview = |store: &SqliteAppStorage| {
-        store
-            .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
-            .unwrap()
-            .expect("chat row")
+        refresh_row(store, &no_mentions)
             .last_message
             .expect("preview")
-    };
-    let failed_send = |store: &SqliteAppStorage, id: &str, at: u64, epoch: Option<u64>| {
-        let mut send = chat(id, LOCAL, at, "hello");
-        send.direction = "sent".to_owned();
-        send.source_message_id_hex = None;
-        send.source_epoch = epoch;
-        store.record_app_event(&send).unwrap();
-        store
-            .invalidate_app_event_by_message_id(GROUP, id, "local_publish_failed")
-            .unwrap();
     };
     failed_send(&store, "mine", 10, Some(1));
     assert_eq!(
@@ -5811,9 +5095,9 @@ fn peer_reaction_delivers_a_failed_preview_without_outranking_newer_history() {
         ChatListMessageDeliveryState::Delivered
     );
 
-    let mut newer = chat("newer", REMOTE, 30, "later");
-    newer.source_epoch = Some(1);
-    store.record_app_event(&newer).unwrap();
+    store
+        .record_app_event(&live_chat("newer", 1, 30, "later"))
+        .unwrap();
     failed_send(&store, "late", 15, Some(1));
     store
         .record_app_event(&reaction("seen_late", REMOTE, "late", 40))
@@ -5834,21 +5118,12 @@ fn peer_reaction_delivers_a_failed_preview_without_outranking_newer_history() {
 fn pruning_the_confirming_reaction_keeps_the_send_delivered() {
     let store = retention_store();
     let app = store.app_storage();
-    let mut mine = chat("mine", LOCAL, 10, "hello");
-    mine.direction = "sent".to_owned();
-    mine.source_message_id_hex = None;
-    app.record_app_event(&mine).unwrap();
-    app.invalidate_app_event_by_message_id(GROUP, "mine", "local_publish_failed")
-        .unwrap();
+    failed_send(&app, "mine", 10, None);
     app.record_app_event_with_retention(
         &reaction("seen", REMOTE, "mine", 20),
         Some(AppMessageRetentionDecision::new(20, 30)),
     )
     .unwrap();
-    let delivery = |app: &SqliteAppStorage| {
-        let row = app.timeline_message(GROUP, "mine").unwrap().unwrap();
-        (row.invalidation_status, row.recipient_confirmed)
-    };
     assert_eq!(delivery(&app), (None, true));
 
     app.secure_prune_expired_app_events(GROUP, 60, LOCAL, &no_mentions)
@@ -5872,12 +5147,7 @@ fn pruning_a_reaction_that_was_not_evidence_keeps_no_receipt() {
     {
         let store = retention_store();
         let app = store.app_storage();
-        let mut mine = chat("mine", LOCAL, 10, "hello");
-        mine.direction = "sent".to_owned();
-        mine.source_message_id_hex = None;
-        app.record_app_event(&mine).unwrap();
-        app.invalidate_app_event_by_message_id(GROUP, "mine", "local_publish_failed")
-            .unwrap();
+        failed_send(&app, "mine", 10, None);
         app.record_app_event_with_retention(
             &reaction(pruned, pruned_sender, "mine", 20),
             Some(AppMessageRetentionDecision::new(20, 30)),
@@ -5891,10 +5161,6 @@ fn pruning_a_reaction_that_was_not_evidence_keeps_no_receipt() {
         }
         app.record_app_event(&reaction("evidence", REMOTE, "mine", 22))
             .unwrap();
-        let delivery = |app: &SqliteAppStorage| {
-            let row = app.timeline_message(GROUP, "mine").unwrap().unwrap();
-            (row.invalidation_status, row.recipient_confirmed)
-        };
         assert_eq!(
             delivery(&app),
             (None, true),
@@ -5915,28 +5181,30 @@ fn pruning_a_reaction_that_was_not_evidence_keeps_no_receipt() {
     }
 }
 
-#[test]
-fn reinit_stitched_chat_list_aggregates_unread_mentions_projection_completeness_and_terminal_direct_exclusion()
- {
+fn record_reinit(store: &SqliteAccountStorage, predecessor: &str, successor: &str, epoch: u64) {
     use cgka_traits::group::GroupReInitLineageEdge;
     use cgka_traits::storage::GroupStorage;
     use cgka_traits::transport::Timestamp;
-    use cgka_traits::types::{EpochId, GroupId};
 
+    store
+        .record_group_reinit_lineage(&GroupReInitLineageEdge {
+            predecessor_group_id: GroupId::new(hex::decode(predecessor).unwrap()),
+            successor_group_id: GroupId::new(hex::decode(successor).unwrap()),
+            old_group_epoch: EpochId(epoch),
+            new_ciphersuite: 0x0021,
+            authenticated_at: Timestamp(100),
+        })
+        .unwrap();
+}
+
+#[test]
+fn reinit_stitched_chat_list_aggregates_unread_mentions_projection_completeness_and_terminal_direct_exclusion()
+ {
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
     let g1 = "01".repeat(32);
     let g2 = "02".repeat(32);
-    app.save_account_projection_state(
-        &StoredAccountState {
-            label: "alice".to_owned(),
-            groups: vec![group_with_id(&g1), group_with_id(&g2)],
-            ..StoredAccountState::default()
-        },
-        256,
-        300,
-    )
-    .unwrap();
+    save_groups(&app, vec![group_with_id(&g1), group_with_id(&g2)]);
     store
         .lock()
         .unwrap()
@@ -5947,15 +5215,7 @@ fn reinit_stitched_chat_list_aggregates_unread_mentions_projection_completeness_
         )
         .unwrap();
 
-    store
-        .record_group_reinit_lineage(&GroupReInitLineageEdge {
-            predecessor_group_id: GroupId::new(hex::decode(&g1).unwrap()),
-            successor_group_id: GroupId::new(hex::decode(&g2).unwrap()),
-            old_group_epoch: EpochId(3),
-            new_ciphersuite: 0x0021,
-            authenticated_at: Timestamp(100),
-        })
-        .unwrap();
+    record_reinit(&store, &g1, &g2, 3);
     store.stitch_all_pending_reinit_continuity(120).unwrap();
 
     app.record_app_event(&StoredAppEvent {
@@ -5969,11 +5229,8 @@ fn reinit_stitched_chat_list_aggregates_unread_mentions_projection_completeness_
         )
     })
     .unwrap();
-    app.record_app_event(&StoredAppEvent {
-        group_id_hex: g2.clone(),
-        ..chat("g2-plain", REMOTE, 20, "after reinit")
-    })
-    .unwrap();
+    app.record_app_event(&chat_in(&g2, "g2-plain", REMOTE, 20, "after reinit"))
+        .unwrap();
 
     // Prime unread cache with mention classifier via refresh_chat_list_row,
     // then verify folder_unread_mentions finds G2 via G1's mention tags.
@@ -6039,41 +5296,12 @@ fn reinit_stitched_chat_list_aggregates_unread_mentions_projection_completeness_
 
 #[test]
 fn reinit_chat_list_ignores_stale_pending_send_and_hydrates_group_system_preview() {
-    use cgka_traits::app_event::GROUP_SYSTEM_TYPE_MEMBER_ADDED;
-    use cgka_traits::group::GroupReInitLineageEdge;
-    use cgka_traits::storage::GroupStorage;
-    use cgka_traits::transport::Timestamp;
-    use cgka_traits::types::{EpochId, GroupId};
-
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
     let g1 = "01".repeat(32);
     let g2 = "02".repeat(32);
-    let mut ag1 = group();
-    ag1.group_id_hex = g1.clone();
-    ag1.direct_member_ids_hex = None;
-    let mut ag2 = group();
-    ag2.group_id_hex = g2.clone();
-    ag2.direct_member_ids_hex = None;
-    app.save_account_projection_state(
-        &StoredAccountState {
-            label: "alice".to_owned(),
-            groups: vec![ag1, ag2],
-            ..StoredAccountState::default()
-        },
-        256,
-        300,
-    )
-    .unwrap();
-    store
-        .record_group_reinit_lineage(&GroupReInitLineageEdge {
-            predecessor_group_id: GroupId::new(hex::decode(&g1).unwrap()),
-            successor_group_id: GroupId::new(hex::decode(&g2).unwrap()),
-            old_group_epoch: EpochId(2),
-            new_ciphersuite: 0x0021,
-            authenticated_at: Timestamp(100),
-        })
-        .unwrap();
+    save_groups(&app, vec![group_with_id(&g1), group_with_id(&g2)]);
+    record_reinit(&store, &g1, &g2, 2);
     app.initialize_chat_read_state(LOCAL, &g1, &no_mentions)
         .unwrap();
     store.stitch_all_pending_reinit_continuity(120).unwrap();
@@ -6098,19 +5326,10 @@ fn reinit_chat_list_ignores_stale_pending_send_and_hydrates_group_system_preview
 
     // Advance accepted activity high water via a newer G2 message, then add a stale pending send on G1
     // at an older timeline timestamp with invalidated = 0, local_send = 1, and low insert_order.
-    let mut stale_pending = chat("g1-stale-pending", LOCAL, 15, "stale pending");
-    stale_pending.direction = "sent".to_owned();
-    stale_pending.source_message_id_hex = None;
-    app.record_app_event(&StoredAppEvent {
-        group_id_hex: g1.clone(),
-        ..stale_pending
-    })
-    .unwrap();
-    let g2_msg = StoredAppEvent {
-        group_id_hex: g2.clone(),
-        ..chat("g2-real", REMOTE, 20, "real newest")
-    };
-    app.record_app_event(&g2_msg).unwrap();
+    app.record_app_event(&pending_chat(&g1, "g1-stale-pending", 15, "stale pending"))
+        .unwrap();
+    app.record_app_event(&chat_in(&g2, "g2-real", REMOTE, 20, "real newest"))
+        .unwrap();
     // Duplicate message_id across hops is counted once in unread_count.
     app.record_app_event(&StoredAppEvent {
         group_id_hex: g1,
@@ -6122,13 +5341,7 @@ fn reinit_chat_list_ignores_stale_pending_send_and_hydrates_group_system_preview
         .refresh_chat_list_row(LOCAL, &g2, &no_mentions)
         .unwrap()
         .unwrap();
-    assert_eq!(
-        refreshed
-            .last_message
-            .as_ref()
-            .map(|p| p.message_id_hex.as_str()),
-        Some("g2-real")
-    );
+    assert_eq!(preview_id(&refreshed), Some("g2-real"));
     assert_eq!(refreshed.unread_count, 2);
 
     // Invalidating G2's real message falls back to G1's group-system preview, skipping the stale pending send
@@ -6139,10 +5352,7 @@ fn reinit_chat_list_ignores_stale_pending_send_and_hydrates_group_system_preview
         .refresh_chat_list_row(LOCAL, &g2, &no_mentions)
         .unwrap()
         .unwrap();
-    assert_eq!(
-        row.last_message.as_ref().map(|p| p.message_id_hex.as_str()),
-        Some("g1-sys")
-    );
+    assert_eq!(preview_id(&row), Some("g1-sys"));
     assert!(
         row.last_message
             .as_ref()
@@ -6154,60 +5364,21 @@ fn reinit_chat_list_ignores_stale_pending_send_and_hydrates_group_system_preview
 
 #[test]
 fn reinit_retention_expiry_scan_uses_hop_cursor_on_predecessor_and_head() {
-    use cgka_traits::group::GroupReInitLineageEdge;
-    use cgka_traits::storage::GroupStorage;
-    use cgka_traits::transport::Timestamp;
-    use cgka_traits::types::{EpochId, GroupId};
-
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
     let g1 = "01".repeat(32);
     let g2 = "02".repeat(32);
-    app.save_account_projection_state(
-        &StoredAccountState {
-            label: "alice".to_owned(),
-            groups: vec![group_with_id(&g1), group_with_id(&g2)],
-            ..StoredAccountState::default()
-        },
-        256,
-        300,
-    )
-    .unwrap();
-    store
-        .record_group_reinit_lineage(&GroupReInitLineageEdge {
-            predecessor_group_id: GroupId::new(hex::decode(&g1).unwrap()),
-            successor_group_id: GroupId::new(hex::decode(&g2).unwrap()),
-            old_group_epoch: EpochId(2),
-            new_ciphersuite: 0x0021,
-            authenticated_at: Timestamp(100),
-        })
-        .unwrap();
+    save_groups(&app, vec![group_with_id(&g1), group_with_id(&g2)]);
+    record_reinit(&store, &g1, &g2, 2);
     store.stitch_all_pending_reinit_continuity(120).unwrap();
 
-    app.record_app_event_with_retention(
-        &StoredAppEvent {
-            group_id_hex: g1.clone(),
-            ..chat("g1-expiring", REMOTE, 100, "old hop unread")
-        },
-        Some(AppMessageRetentionDecision::new(100, 50)),
-    )
-    .unwrap();
-    app.record_app_event_with_retention(
-        &StoredAppEvent {
-            group_id_hex: g2.clone(),
-            ..chat("g2-expiring-1", REMOTE, 100, "new hop read")
-        },
-        Some(AppMessageRetentionDecision::new(100, 50)),
-    )
-    .unwrap();
-    app.record_app_event_with_retention(
-        &StoredAppEvent {
-            group_id_hex: g2.clone(),
-            ..chat("g2-expiring-2", REMOTE, 110, "new hop unread")
-        },
-        Some(AppMessageRetentionDecision::new(110, 50)),
-    )
-    .unwrap();
+    for (group, id, at, text) in [
+        (&g1, "g1-expiring", 100, "old hop unread"),
+        (&g2, "g2-expiring-1", 100, "new hop read"),
+        (&g2, "g2-expiring-2", 110, "new hop unread"),
+    ] {
+        record_expiring(&app, &chat_in(group, id, REMOTE, at, text)).unwrap();
+    }
 
     // Mark g2-expiring-1 read via head g2:
     // - g1 is now strictly before the head's read cursor (`HopReadCursor::BeforeMarker`), so g1's
@@ -6232,34 +5403,12 @@ fn reinit_retention_expiry_scan_uses_hop_cursor_on_predecessor_and_head() {
 
 #[test]
 fn reinit_reconciling_head_local_send_preserves_shifted_read_marker_and_zero_unread() {
-    use cgka_traits::group::GroupReInitLineageEdge;
-    use cgka_traits::storage::GroupStorage;
-    use cgka_traits::transport::Timestamp;
-    use cgka_traits::types::{EpochId, GroupId};
-
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
     let g1 = "11".repeat(32);
     let g2 = "12".repeat(32);
-    app.save_account_projection_state(
-        &StoredAccountState {
-            label: "alice".to_owned(),
-            groups: vec![group_with_id(&g1), group_with_id(&g2)],
-            ..StoredAccountState::default()
-        },
-        256,
-        300,
-    )
-    .unwrap();
-    store
-        .record_group_reinit_lineage(&GroupReInitLineageEdge {
-            predecessor_group_id: GroupId::new(hex::decode(&g1).unwrap()),
-            successor_group_id: GroupId::new(hex::decode(&g2).unwrap()),
-            old_group_epoch: EpochId(5),
-            new_ciphersuite: 0x0021,
-            authenticated_at: Timestamp(100),
-        })
-        .unwrap();
+    save_groups(&app, vec![group_with_id(&g1), group_with_id(&g2)]);
+    record_reinit(&store, &g1, &g2, 5);
     store.stitch_all_pending_reinit_continuity(120).unwrap();
 
     app.record_app_event(&StoredAppEvent {
@@ -6276,22 +5425,8 @@ fn reinit_reconciling_head_local_send_preserves_shifted_read_marker_and_zero_unr
     .unwrap();
 
     // Record an optimistic local send in head G2 and mark it read.
-    app.record_app_event(&StoredAppEvent {
-        group_id_hex: g2.clone(),
-        message_id_hex: "g2-local-send".to_owned(),
-        source_message_id_hex: None,
-        source_epoch: None,
-        direction: "sent".to_owned(),
-        sender: LOCAL.to_owned(),
-        plaintext: "optimistic send".to_owned(),
-        kind: MARMOT_APP_EVENT_KIND_CHAT,
-        tags: Vec::new(),
-        recorded_at: 210,
-        received_at: 210,
-        origin_commit_id: None,
-        moderation_grant: false,
-    })
-    .unwrap();
+    let mut send = pending_chat(&g2, "g2-local-send", 210, "optimistic send");
+    app.record_app_event(&send).unwrap();
     let row_before = app
         .mark_timeline_message_read(LOCAL, &g2, "g2-local-send", &no_mentions)
         .unwrap()
@@ -6299,22 +5434,11 @@ fn reinit_reconciling_head_local_send_preserves_shifted_read_marker_and_zero_unr
     assert_eq!(row_before.unread_count, 0);
 
     // Reconcile that optimistic send to delivered MLS history (triggers synchronize_read_marker_tx).
-    app.record_app_event(&StoredAppEvent {
-        group_id_hex: g2.clone(),
-        message_id_hex: "g2-local-send".to_owned(),
-        source_message_id_hex: Some("g2-local-send-wrapper".to_owned()),
-        source_epoch: Some(1),
-        direction: "sent".to_owned(),
-        sender: LOCAL.to_owned(),
-        plaintext: "optimistic send".to_owned(),
-        kind: MARMOT_APP_EVENT_KIND_CHAT,
-        tags: Vec::new(),
-        recorded_at: 210,
-        received_at: 215,
-        origin_commit_id: Some("commit-local-send".to_owned()),
-        moderation_grant: false,
-    })
-    .unwrap();
+    send.source_message_id_hex = Some("g2-local-send-wrapper".to_owned());
+    send.source_epoch = Some(1);
+    send.received_at = 215;
+    send.origin_commit_id = Some("commit-local-send".to_owned());
+    app.record_app_event(&send).unwrap();
 
     let synced_class: i64 = store
         .lock()
@@ -6336,16 +5460,7 @@ fn reinit_reconciling_head_local_send_preserves_shifted_read_marker_and_zero_unr
     assert_eq!(row_after.unread_count, 0);
 
     // Also verify rebuilding predecessor G1 preserves a G1-anchored read marker stored on head G2.
-    app.save_account_projection_state(
-        &StoredAccountState {
-            label: "alice".to_owned(),
-            groups: vec![group_with_id(&g1), group_with_id(&g2)],
-            ..StoredAccountState::default()
-        },
-        256,
-        300,
-    )
-    .unwrap();
+    save_groups(&app, vec![group_with_id(&g1), group_with_id(&g2)]);
     store
         .lock()
         .unwrap()
@@ -6388,12 +5503,6 @@ fn reinit_reconciling_head_local_send_preserves_shifted_read_marker_and_zero_unr
     );
 }
 
-fn group_with_id(group_id_hex: &str) -> StoredAccountGroup {
-    let mut g = group();
-    g.group_id_hex = group_id_hex.to_owned();
-    g
-}
-
 /// mdk#4181: a pin named by a head resolved just before a `ReInit` stitch pins
 /// the successor and reports it, so the caller's `PinOrderChanged` names the
 /// chat the transaction pinned.
@@ -6432,8 +5541,7 @@ fn retention_scan_and_partial_prune_prune_read_rows_while_keeping_unread_and_mod
         )
         .unwrap();
 
-    app.initialize_chat_read_state(LOCAL, GROUP, &no_mentions)
-        .unwrap();
+    initialize_read_state(&app, &no_mentions);
 
     // Epoch 1: read media message whose epoch secret should retire once pruned.
     app.remember_encrypted_media_epoch_secret(
@@ -6515,7 +5623,6 @@ fn retention_scan_and_partial_prune_prune_read_rows_while_keeping_unread_and_mod
     // Own sent message and blocked-sender message newer than m2-unread: neither
     // counts as unread, so both must prune in the first partial sweep.
     let mut sent_after = chat("m3-sent", LOCAL, 115, "my sent message");
-    sent_after.direction = "sent".to_owned();
     sent_after.source_epoch = Some(2);
     record_expiring(&app, &sent_after).unwrap();
 
@@ -6581,7 +5688,7 @@ fn retention_scan_and_partial_prune_prune_read_rows_while_keeping_unread_and_mod
         timeline_m2.reactions.by_emoji.get("🔥").map(Vec::as_slice),
         Some([REMOTE.to_owned()].as_slice())
     );
-    let chat_row = app.chat_list_row(GROUP).unwrap().unwrap();
+    let chat_row = cached_row(&app);
     assert_eq!(chat_row.unread_count, 1);
     assert_eq!(
         chat_row.first_unread_message_id_hex.as_deref(),
@@ -6634,9 +5741,7 @@ fn retention_scan_without_read_cursor_prunes_sent_and_blocked_while_keeping_rece
         .unwrap();
 
     record_expiring(&app, &chat("their-msg", REMOTE, 100, "received unread")).unwrap();
-    let mut my_msg = chat("my-msg", LOCAL, 105, "sent message");
-    my_msg.direction = "sent".to_owned();
-    record_expiring(&app, &my_msg).unwrap();
+    record_expiring(&app, &chat("my-msg", LOCAL, 105, "sent message")).unwrap();
     record_expiring(&app, &chat("blocked-msg", &blocked_peer, 110, "blocked")).unwrap();
 
     let scan = app.retention_expiry_scan(LOCAL, GROUP, 200, 195).unwrap();
