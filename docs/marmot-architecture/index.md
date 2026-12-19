@@ -1,7 +1,7 @@
 ---
 title: "Marmot Architecture — Index"
 created: 2026-04-15
-updated: 2026-11-21
+updated: 2026-12-19
 tags: [marmot, architecture, index]
 ---
 
@@ -156,6 +156,12 @@ These are longer working documents. Go here when you need depth, not orientation
 - **Doc:** [`audit-logging.md`](./audit-logging.md)
   - **What it covers:** Current implementation inventory for opt-in forensic JSONL logs, file identity, every event
     kind and metadata field, upload/tracker behavior, and downstream tooling guidance.
+
+- **Doc:** [`account-relay-health.md`](./account-relay-health.md)
+  - **What it covers:** Cross-app host integration and UX contract for account relay health (iOS, macOS, Android, `wn`
+    CLI): MDK/host ownership, storage boundaries, severity-to-UI rules, full `RelayWarningKind` catalog and metric
+    interpolation, `RelayCapabilitiesSummary`, dismissal/snooze semantics, consent-gated 1-tap repair, and ABI/CLI
+    evolution.
 
 - **Doc:** [`moderation-reports.md`](./moderation-reports.md)
   - **What it covers:** Private NIP-56 reports to the deployment's moderation team, gift-wrapped per NIP-59: event

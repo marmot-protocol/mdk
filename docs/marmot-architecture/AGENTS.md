@@ -85,6 +85,10 @@ order and the roles agents most often need.
 - **Path:** `invitation-recovery.md`
   - **Role:** Recovery of invites whose Welcome landed on a losing branch (durable intent, re-invite, `Conflict`).
 
+- **Path:** `account-relay-health.md`
+  - **Role:** Cross-app host integration and UX contract for account relay health, NIP-11 advisories, warning
+    dismissal/snooze, and consent-gated 1-tap repair across iOS, macOS, Android, and `wn` CLI.
+
 - **Path:** `moderation-reports.md`
   - **Role:** Wire contract for private gift-wrapped NIP-56 reports to the deployment operator and the operator's reader.
 

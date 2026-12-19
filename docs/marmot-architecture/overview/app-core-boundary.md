@@ -1,7 +1,7 @@
 ---
 title: "App Core Boundary"
 created: 2026-05-15
-updated: 2026-12-13
+updated: 2026-12-19
 tags: [marmot, app-core, android, swift, cli]
 status: overview
 ---
@@ -37,6 +37,12 @@ Links, attachments and fetches from other people follow
 [Hostile Content](hostile-content.md): MDK computes the link, attachment and
 fetch verdicts, and each host enforces them with platform mechanisms and the
 shared confirmations.
+
+Account relay health diagnostics, NIP-11 advisories, dismissal/snooze state, and
+consent-gated relay list repairs follow
+[Account Relay Health](../account-relay-health.md): MDK owns measurement,
+thresholds, persistence, and repair proposals, and each host owns rendering,
+localization, and confirmation UI.
 
 ## Ownership
 
