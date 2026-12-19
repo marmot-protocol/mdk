@@ -16,6 +16,19 @@ use marmot_uniffi::conversions::{
 fn onboarding_snapshot_deep_free_releases_nested_proposal_and_actions() {
     let _guard = audit::test_lock();
     let before = audit::live_allocations();
+    let fields = |endpoint: &str| {
+        vec![
+            "r".into(),
+            endpoint.into(),
+            "a\0b\"\\🙂".into(),
+            String::new(),
+        ]
+    };
+    let relay_tag = |endpoint: &str| OnboardingRelayTagFfi {
+        fields: fields(endpoint),
+        endpoint: Some(endpoint.into()),
+        role: OnboardingRelayTagRoleFfi::Unmarked,
+    };
     let ffi = OnboardingSnapshotFfi {
         account_id_hex: "account".into(),
         recovery_epoch: Some("recovery epoch".into()),
@@ -78,37 +91,14 @@ fn onboarding_snapshot_deep_free_releases_nested_proposal_and_actions() {
                 original_event_id: Some("event-id".into()),
                 original_content: "a\0b\"\\🙂".into(),
                 proposed_content: "a\0b\"\\🙂".into(),
-                before_tags: vec![OnboardingRelayTagFfi {
-                    fields: vec![
-                        "r".into(),
-                        "wss://retired.example".into(),
-                        "a\0b\"\\🙂".into(),
-                        "".into(),
-                    ],
-                    endpoint: Some("wss://retired.example".into()),
-                    role: OnboardingRelayTagRoleFfi::Unmarked,
-                }],
-                after_tags: vec![OnboardingRelayTagFfi {
-                    fields: vec![
-                        "r".into(),
-                        "wss://safe.example".into(),
-                        "a\0b\"\\🙂".into(),
-                        "".into(),
-                    ],
-                    endpoint: Some("wss://safe.example".into()),
-                    role: OnboardingRelayTagRoleFfi::Unmarked,
-                }],
+                before_tags: vec![relay_tag("wss://retired.example")],
+                after_tags: vec![relay_tag("wss://safe.example")],
                 changes: vec![
                     OnboardingRelayTagChangeFfi {
                         disposition: OnboardingRelayTagDispositionFfi::Added,
                         before_index: None,
                         after_index: Some(0),
-                        fields: vec![
-                            "r".into(),
-                            "wss://safe.example".into(),
-                            "a\0b\"\\🙂".into(),
-                            "".into(),
-                        ],
+                        fields: fields("wss://safe.example"),
                         endpoint: Some("wss://safe.example".into()),
                         role: OnboardingRelayTagRoleFfi::Unmarked,
                         restores: OnboardingRelayCapabilityFfi::ReadAndWrite,

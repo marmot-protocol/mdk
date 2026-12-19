@@ -4,6 +4,28 @@ use crate::MarmotStatus;
 use crate::commands::marmot_decode_reference;
 use crate::types::reference::*;
 
+const ACCOUNT_ID_HEX: &str = "3bf0c63fcb93463435af6a2e9c8d6b7d8f3f3f3c8e7e7e7e7e7e7e7e7e7e7e7e";
+
+fn assert_prose_rejects_hex(
+    hex: &std::ffi::CStr,
+    out: &mut *mut MarmotDecodedReference,
+    reason: &mut MarmotReferenceDecodeError,
+) {
+    assert_eq!(
+        unsafe {
+            marmot_decode_reference(
+                hex.as_ptr(),
+                MarmotReferenceContext::Prose as u32,
+                out,
+                reason,
+            )
+        },
+        MarmotStatus::Ok
+    );
+    assert!((*out).is_null());
+    assert_eq!(*reason, MarmotReferenceDecodeError::Malformed);
+}
+
 #[test]
 fn decode_rejects_bad_inputs_and_reports_bounded_reasons() {
     // Handles count against the process-wide allocation audit.
@@ -50,19 +72,8 @@ fn decode_rejects_bad_inputs_and_reports_bounded_reasons() {
         // Prose refuses every bare hex token; the bounded reason crosses
         // as the out discriminant and the last-error slot stays
         // untouched (see the preservation test below).
-        let hex = CString::new("3bf0c63fcb93463435af6a2e9c8d6b7d8f3f3f3c8e7e7e7e7e7e7e7e7e7e7e7e")
-            .unwrap();
-        assert_eq!(
-            marmot_decode_reference(
-                hex.as_ptr(),
-                MarmotReferenceContext::Prose as u32,
-                &mut out,
-                &mut reason
-            ),
-            MarmotStatus::Ok
-        );
-        assert!(out.is_null());
-        assert_eq!(reason, MarmotReferenceDecodeError::Malformed);
+        let hex = CString::new(ACCOUNT_ID_HEX).unwrap();
+        assert_prose_rejects_hex(&hex, &mut out, &mut reason);
         assert_eq!(
             marmot_decode_reference(
                 hex.as_ptr(),
@@ -126,19 +137,8 @@ fn bounded_rejection_preserves_the_earlier_failure_diagnostic() {
         // must not clobber the earlier diagnostic: a host that hits
         // `MARMOT_STATUS_INVALID_ARGUMENT` and then checks a prose token
         // still reads the first call's detail.
-        let hex = CString::new("3bf0c63fcb93463435af6a2e9c8d6b7d8f3f3f3c8e7e7e7e7e7e7e7e7e7e7e7e")
-            .unwrap();
-        assert_eq!(
-            marmot_decode_reference(
-                hex.as_ptr(),
-                MarmotReferenceContext::Prose as u32,
-                &mut out,
-                &mut reason
-            ),
-            MarmotStatus::Ok
-        );
-        assert!(out.is_null());
-        assert_eq!(reason, MarmotReferenceDecodeError::Malformed);
+        let hex = CString::new(ACCOUNT_ID_HEX).unwrap();
+        assert_prose_rejects_hex(&hex, &mut out, &mut reason);
         let raw = crate::marmot_last_error_message();
         assert!(
             !raw.is_null(),
@@ -219,7 +219,7 @@ mod ownership {
     };
     use std::ffi::c_char;
 
-    const ACCOUNT_ID_HEX: &str = "3bf0c63fcb93463435af6a2e9c8d6b7d8f3f3f3c8e7e7e7e7e7e7e7e7e7e7e7e";
+    use super::ACCOUNT_ID_HEX;
     const EVENT_ID_HEX: &str = "0e6d5c4b3a29180f0e6d5c4b3a29180f0e6d5c4b3a29180f0e6d5c4b3a29180f";
 
     fn c_text(value: *mut c_char) -> String {

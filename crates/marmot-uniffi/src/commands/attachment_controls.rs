@@ -1,6 +1,16 @@
 use crate::{Marmot, MarmotKitError, conversions::*};
 use marmot_app::{AppError, AttachmentAssetRef};
 use std::sync::Arc;
+
+fn transfer_targets(
+    targets: Vec<AttachmentLocalTargetFfi>,
+) -> Result<Vec<marmot_app::AttachmentLocalTarget>, MarmotKitError> {
+    if targets.len() > marmot_app::MAX_ATTACHMENT_ASSET_LOOKUPS {
+        return Err(AppError::InvalidEncryptedMedia("too many attachment targets".into()).into());
+    }
+    Ok(convert_vec(targets))
+}
+
 #[derive(uniffi::Object)]
 pub struct AttachmentTransferSubscription {
     inner: Arc<marmot_app::RuntimeAttachmentTransferSubscription>,
@@ -216,18 +226,9 @@ impl Marmot {
         targets: Vec<AttachmentLocalTargetFfi>,
     ) -> Result<AttachmentTransferSnapshotFfi, MarmotKitError> {
         let group = group_id_from_hex(&group_id_hex)?;
-        if targets.len() > marmot_app::MAX_ATTACHMENT_ASSET_LOOKUPS {
-            return Err(
-                AppError::InvalidEncryptedMedia("too many attachment targets".into()).into(),
-            );
-        }
         Ok(self
             .runtime
-            .attachment_transfer_snapshot(
-                &account_ref,
-                &group,
-                targets.into_iter().map(Into::into).collect(),
-            )
+            .attachment_transfer_snapshot(&account_ref, &group, transfer_targets(targets)?)
             .await?
             .into())
     }
@@ -238,40 +239,38 @@ impl Marmot {
         targets: Vec<AttachmentLocalTargetFfi>,
     ) -> Result<Arc<AttachmentTransferSubscription>, MarmotKitError> {
         let group = group_id_from_hex(&group_id_hex)?;
-        if targets.len() > marmot_app::MAX_ATTACHMENT_ASSET_LOOKUPS {
-            return Err(
-                AppError::InvalidEncryptedMedia("too many attachment targets".into()).into(),
-            );
-        }
         Ok(Arc::new(AttachmentTransferSubscription {
             inner: self
                 .runtime
-                .subscribe_attachment_transfers(
-                    &account_ref,
-                    &group,
-                    targets.into_iter().map(Into::into).collect(),
-                )
+                .subscribe_attachment_transfers(&account_ref, &group, transfer_targets(targets)?)
                 .await?,
         }))
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+pub(super) fn kit_with_empty_account() -> (tempfile::TempDir, Marmot) {
     use marmot_account::AccountHome;
     use marmot_app::MarmotApp;
+
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
+    let kit = Marmot {
+        runtime: app.runtime(),
+        app,
+    };
+    (dir, kit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
     #[tokio::test]
     async fn attachment_native_policy_roundtrip_idle_receive_close_shutdown() {
-        let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-        let kit = Marmot {
-            runtime: app.runtime(),
-            app,
-        };
+        let (_dir, kit) = kit_with_empty_account();
         let mut policy = kit
             .attachment_download_policy("alice".into())
             .await
@@ -337,15 +336,7 @@ mod tests {
 
     #[tokio::test]
     async fn automatic_fetch_policy_network_class_and_trusted_senders_roundtrip() {
-        let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-        let kit = Marmot {
-            runtime: app.runtime(),
-            app,
-        };
+        let (_dir, kit) = kit_with_empty_account();
 
         let defaults = kit.automatic_fetch_policy("alice".into()).await.unwrap();
         assert_eq!(defaults.images, AutoFetchNetworkRuleFfi::Always);

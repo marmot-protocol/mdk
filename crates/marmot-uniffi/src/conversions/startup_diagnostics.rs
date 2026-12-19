@@ -110,8 +110,8 @@ impl From<marmot_app::NativeStartupSnapshot> for NativeStartupSnapshotFfi {
     fn from(v: marmot_app::NativeStartupSnapshot) -> Self {
         Self {
             enabled: v.enabled,
-            active: v.active.into_iter().map(Into::into).collect(),
-            events: v.events.into_iter().map(Into::into).collect(),
+            active: super::convert_vec(v.active),
+            events: super::convert_vec(v.events),
             dropped_events: v.dropped_events,
             dropped_scopes: v.dropped_scopes,
         }

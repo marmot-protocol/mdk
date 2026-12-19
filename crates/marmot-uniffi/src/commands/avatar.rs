@@ -1,4 +1,4 @@
-use crate::conversions::{AvatarAssetFfi, AvatarBytesFfi};
+use crate::conversions::{AvatarAssetFfi, AvatarBytesFfi, convert_vec};
 use crate::{Marmot, MarmotKitError};
 use marmot_app::{AppError, AvatarAssetRef, AvatarAssetTarget, MAX_AVATAR_BATCH_ITEMS};
 fn check_count(count: usize) -> Result<(), MarmotKitError> {
@@ -25,13 +25,11 @@ impl Marmot {
             .map(|v| AvatarAssetTarget::from_opaque(v))
             .collect::<Result<Vec<_>, _>>()
             .map_err(AppError::from)?;
-        Ok(self
-            .runtime
-            .request_avatar_assets(&account_ref, targets)
-            .await?
-            .into_iter()
-            .map(Into::into)
-            .collect())
+        Ok(convert_vec(
+            self.runtime
+                .request_avatar_assets(&account_ref, targets)
+                .await?,
+        ))
     }
     /// Local-only read, up to 16 references and a 1-byte..16-MiB aggregate byte budget.
     /// Results preserve input order; deferred entries can be retried in a later batch.
@@ -47,13 +45,11 @@ impl Marmot {
             .map(|v| AvatarAssetRef::from_opaque(v))
             .collect::<Result<Vec<_>, _>>()
             .map_err(AppError::from)?;
-        Ok(self
-            .runtime
-            .read_avatar_assets(&account_ref, references, max_bytes)
-            .await?
-            .into_iter()
-            .map(Into::into)
-            .collect())
+        Ok(convert_vec(
+            self.runtime
+                .read_avatar_assets(&account_ref, references, max_bytes)
+                .await?,
+        ))
     }
     pub async fn clear_avatar_cache(&self, account_ref: String) -> Result<(), MarmotKitError> {
         Ok(self.runtime.clear_avatar_cache(&account_ref).await?)

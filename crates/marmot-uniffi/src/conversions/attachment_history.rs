@@ -122,7 +122,7 @@ impl From<app::AttachmentPageRead> for AttachmentPageReadFfi {
         match value {
             app::AttachmentPageRead::Page(page) => Self::Page {
                 page: AttachmentPageFfi {
-                    entries: page.entries.into_iter().map(Into::into).collect(),
+                    entries: super::convert_vec(page.entries),
                     version: Arc::new(AttachmentHistoryVersion {
                         inner: page.version,
                     }),

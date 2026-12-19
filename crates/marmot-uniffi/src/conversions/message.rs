@@ -174,7 +174,7 @@ pub struct RetentionSweepReportFfi {
 impl From<RetentionSweepReport> for RetentionSweepReportFfi {
     fn from(value: RetentionSweepReport) -> Self {
         Self {
-            groups: value.groups.into_iter().map(Into::into).collect(),
+            groups: super::convert_vec(value.groups),
         }
     }
 }

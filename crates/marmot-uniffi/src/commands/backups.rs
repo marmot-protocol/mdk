@@ -3,7 +3,7 @@ use crate::Marmot;
 use crate::conversions::group_id_from_hex;
 use crate::conversions::{
     BackgroundBackupOutcomeFfi, BackupHistoryAvailabilityFfi, BackupRestoreStatusFfi,
-    BackupSettingsFfi, RecoveryWordsFfi,
+    BackupSettingsFfi, RecoveryWordsFfi, convert_vec,
 };
 use crate::errors::MarmotKitError;
 use crate::subscriptions::BackupRestoreSubscription;
@@ -148,13 +148,11 @@ impl Marmot {
         group_id_hex: String,
     ) -> Result<Vec<BackupHistoryAvailabilityFfi>, MarmotKitError> {
         let group = group_id_from_hex(&group_id_hex)?;
-        Ok(self
-            .runtime
-            .backup_history_availability(&account_ref, &group)
-            .await?
-            .into_iter()
-            .map(Into::into)
-            .collect())
+        Ok(convert_vec(
+            self.runtime
+                .backup_history_availability(&account_ref, &group)
+                .await?,
+        ))
     }
 }
 

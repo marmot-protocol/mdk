@@ -31,42 +31,42 @@ use marmot_c::secret_store::MarmotSecretStoreStatus as StoreStatus;
 struct Vault(std::sync::Mutex<std::collections::HashMap<(String, String), String>>);
 unsafe fn input_text(value: *const std::ffi::c_char) -> Result<String, u32> {
     if value.is_null() {
-        return Err(marmot_c::secret_store::MarmotSecretStoreStatus::Failed as u32);
+        return Err(StoreStatus::Failed as u32);
     }
     unsafe { std::ffi::CStr::from_ptr(value) }
         .to_str()
         .map(str::to_owned)
-        .map_err(|_| marmot_c::secret_store::MarmotSecretStoreStatus::Failed as u32)
+        .map_err(|_| StoreStatus::Failed as u32)
+}
+unsafe fn has_entry(
+    data: *mut std::ffi::c_void,
+    key: *const std::ffi::c_char,
+    out: *mut u8,
+    matches: impl Fn(&(String, String), &str) -> bool,
+) -> u32 {
+    let Ok(key) = (unsafe { input_text(key) }) else {
+        return StoreStatus::Failed as u32;
+    };
+    let vault = unsafe { &*(data as *const Vault) };
+    let Ok(entries) = vault.0.lock() else {
+        return StoreStatus::Failed as u32;
+    };
+    unsafe { out.write(u8::from(entries.keys().any(|entry| matches(entry, &key)))) };
+    StoreStatus::Ok as u32
 }
 unsafe extern "C" fn has_label(
     data: *mut std::ffi::c_void,
     key: *const std::ffi::c_char,
     out: *mut u8,
 ) -> u32 {
-    let Ok(key) = (unsafe { input_text(key) }) else {
-        return StoreStatus::Failed as u32;
-    };
-    let vault = unsafe { &*(data as *const Vault) };
-    let Ok(entries) = vault.0.lock() else {
-        return StoreStatus::Failed as u32;
-    };
-    unsafe { out.write(u8::from(entries.keys().any(|(label, _)| label == &key))) };
-    StoreStatus::Ok as u32
+    unsafe { has_entry(data, key, out, |(label, _), key| label == key) }
 }
 unsafe extern "C" fn has_account(
     data: *mut std::ffi::c_void,
     key: *const std::ffi::c_char,
     out: *mut u8,
 ) -> u32 {
-    let Ok(key) = (unsafe { input_text(key) }) else {
-        return StoreStatus::Failed as u32;
-    };
-    let vault = unsafe { &*(data as *const Vault) };
-    let Ok(entries) = vault.0.lock() else {
-        return StoreStatus::Failed as u32;
-    };
-    unsafe { out.write(u8::from(entries.keys().any(|(_, account)| account == &key))) };
-    StoreStatus::Ok as u32
+    unsafe { has_entry(data, key, out, |(_, account), key| account == key) }
 }
 unsafe extern "C" fn store_write(
     data: *mut std::ffi::c_void,
@@ -593,70 +593,41 @@ fn null_out_is_rejected_before_a_subscription_read_dequeues() {
 
 #[test]
 fn prepared_media_snapshot_output_is_preflighted_before_any_input_is_used() {
-    unsafe {
-        assert_eq!(
-            marmot_send_prepared_media_with_client_token(
-                std::ptr::null(),
-                std::ptr::null(),
-                std::ptr::null(),
-                std::ptr::dangling(),
-                usize::MAX,
-                std::ptr::null(),
-                std::ptr::null(),
-                std::ptr::dangling(),
-                std::ptr::null_mut(),
-            ),
-            MarmotStatus::NullPointer
-        );
+    #[track_caller]
+    fn assert_preflight<T>(send: impl Fn(*mut *mut T) -> MarmotStatus) {
+        assert_eq!(send(std::ptr::null_mut()), MarmotStatus::NullPointer);
         let mut out = std::ptr::dangling_mut();
-        assert_eq!(
-            marmot_send_prepared_media_with_client_token(
-                std::ptr::null(),
-                std::ptr::null(),
-                std::ptr::null(),
-                std::ptr::dangling(),
-                usize::MAX,
-                std::ptr::null(),
-                std::ptr::null(),
-                std::ptr::dangling(),
-                &raw mut out,
-            ),
-            MarmotStatus::NullPointer
-        );
-        assert!(out.is_null());
-        assert_eq!(
-            marmot_send_prepared_media_reply_with_client_token(
-                std::ptr::null(),
-                std::ptr::null(),
-                std::ptr::null(),
-                std::ptr::null(),
-                std::ptr::dangling(),
-                usize::MAX,
-                std::ptr::null(),
-                std::ptr::null(),
-                std::ptr::dangling(),
-                std::ptr::null_mut(),
-            ),
-            MarmotStatus::NullPointer
-        );
-        let mut out = std::ptr::dangling_mut();
-        assert_eq!(
-            marmot_send_prepared_media_reply_with_client_token(
-                std::ptr::null(),
-                std::ptr::null(),
-                std::ptr::null(),
-                std::ptr::null(),
-                std::ptr::dangling(),
-                usize::MAX,
-                std::ptr::null(),
-                std::ptr::null(),
-                std::ptr::dangling(),
-                &raw mut out,
-            ),
-            MarmotStatus::NullPointer
-        );
+        assert_eq!(send(&raw mut out), MarmotStatus::NullPointer);
         assert!(out.is_null());
     }
+
+    assert_preflight(|out| unsafe {
+        marmot_send_prepared_media_with_client_token(
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::dangling(),
+            usize::MAX,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::dangling(),
+            out,
+        )
+    });
+    assert_preflight(|out| unsafe {
+        marmot_send_prepared_media_reply_with_client_token(
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::dangling(),
+            usize::MAX,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::dangling(),
+            out,
+        )
+    });
 }
 
 #[test]
@@ -855,96 +826,53 @@ fn send_custom_event_to_members_c_abi_enforces_preflight_audience_and_idempotenc
     let content = CString::new(r#"{"answer":"ok"}"#).unwrap();
     let token_bad = CString::new("c-tok-bad").unwrap();
 
+    let assert_rejected = |group: &std::ffi::CStr, members, count, expected| {
+        let mut out = std::ptr::dangling_mut();
+        assert_eq!(
+            unsafe {
+                marmot_send_custom_event_to_members_with_client_token(
+                    fixture.client,
+                    fixture.account.as_ptr(),
+                    group.as_ptr(),
+                    1202,
+                    std::ptr::null(),
+                    0,
+                    content.as_ptr(),
+                    members,
+                    count,
+                    token_bad.as_ptr(),
+                    &raw mut out,
+                )
+            },
+            expected
+        );
+        assert!(out.is_null());
+    };
+
     // Non-NULL out-pointer is cleared on NULL members with nonzero length.
-    let mut out = std::ptr::dangling_mut();
-    assert_eq!(
-        unsafe {
-            marmot_send_custom_event_to_members_with_client_token(
-                fixture.client,
-                fixture.account.as_ptr(),
-                fixture.a.as_ptr(),
-                1202,
-                std::ptr::null(),
-                0,
-                content.as_ptr(),
-                std::ptr::null(),
-                1,
-                token_bad.as_ptr(),
-                &raw mut out,
-            )
-        },
-        MarmotStatus::NullPointer
-    );
-    assert!(out.is_null());
+    assert_rejected(&fixture.a, std::ptr::null(), 1, MarmotStatus::NullPointer);
 
     // Invalid group hex fails with InvalidHex and clears out-pointer.
     let bad_group = CString::new("not-hex").unwrap();
     let account_only = [fixture.account.as_ptr()];
-    let mut out = std::ptr::dangling_mut();
-    assert_eq!(
-        unsafe {
-            marmot_send_custom_event_to_members_with_client_token(
-                fixture.client,
-                fixture.account.as_ptr(),
-                bad_group.as_ptr(),
-                1202,
-                std::ptr::null(),
-                0,
-                content.as_ptr(),
-                account_only.as_ptr(),
-                account_only.len(),
-                token_bad.as_ptr(),
-                &raw mut out,
-            )
-        },
-        MarmotStatus::InvalidHex
+    assert_rejected(
+        &bad_group,
+        account_only.as_ptr(),
+        account_only.len(),
+        MarmotStatus::InvalidHex,
     );
-    assert!(out.is_null());
 
     // Empty member list and malformed member hex fail before admission.
-    let mut out = std::ptr::dangling_mut();
-    assert_eq!(
-        unsafe {
-            marmot_send_custom_event_to_members_with_client_token(
-                fixture.client,
-                fixture.account.as_ptr(),
-                fixture.a.as_ptr(),
-                1202,
-                std::ptr::null(),
-                0,
-                content.as_ptr(),
-                std::ptr::null(),
-                0,
-                token_bad.as_ptr(),
-                &raw mut out,
-            )
-        },
-        MarmotStatus::Runtime
-    );
-    assert!(out.is_null());
+    assert_rejected(&fixture.a, std::ptr::null(), 0, MarmotStatus::Runtime);
 
     let bad_member = CString::new("not-32-byte-hex").unwrap();
     let bad_members = [bad_member.as_ptr()];
-    let mut out = std::ptr::dangling_mut();
-    assert_eq!(
-        unsafe {
-            marmot_send_custom_event_to_members_with_client_token(
-                fixture.client,
-                fixture.account.as_ptr(),
-                fixture.a.as_ptr(),
-                1202,
-                std::ptr::null(),
-                0,
-                content.as_ptr(),
-                bad_members.as_ptr(),
-                bad_members.len(),
-                token_bad.as_ptr(),
-                &raw mut out,
-            )
-        },
-        MarmotStatus::Runtime
+    assert_rejected(
+        &fixture.a,
+        bad_members.as_ptr(),
+        bad_members.len(),
+        MarmotStatus::Runtime,
     );
-    assert!(out.is_null());
 
     let account_upper = CString::new(fixture.account.to_str().unwrap().to_uppercase()).unwrap();
     let other_lower = CString::new("bb".repeat(32)).unwrap();
@@ -975,40 +903,53 @@ fn send_custom_event_to_members_c_abi_enforces_preflight_audience_and_idempotenc
         },
     ];
 
+    let submit = |content: &std::ffi::CStr,
+                  members: &[*const std::ffi::c_char],
+                  token: &std::ffi::CStr,
+                  out| unsafe {
+        marmot_send_custom_event_to_members_with_client_token(
+            fixture.client,
+            fixture.account.as_ptr(),
+            fixture.a.as_ptr(),
+            1202,
+            tags.as_ptr(),
+            tags.len(),
+            content.as_ptr(),
+            members.as_ptr(),
+            members.len(),
+            token.as_ptr(),
+            out,
+        )
+    };
+    let read_status = |token: &std::ffi::CStr, out| {
+        assert_eq!(
+            unsafe {
+                marmot_local_send_status(
+                    fixture.client,
+                    fixture.account.as_ptr(),
+                    fixture.a.as_ptr(),
+                    token.as_ptr(),
+                    out,
+                )
+            },
+            MarmotStatus::Ok
+        );
+    };
+
     // NULL out-pointer on an otherwise valid submission must be rejected
     // before admission, leaving the client token unassociated.
     let members_initial = [fixture.account.as_ptr(), other_lower.as_ptr()];
     assert_eq!(
-        unsafe {
-            marmot_send_custom_event_to_members_with_client_token(
-                fixture.client,
-                fixture.account.as_ptr(),
-                fixture.a.as_ptr(),
-                1202,
-                tags.as_ptr(),
-                tags.len(),
-                content.as_ptr(),
-                members_initial.as_ptr(),
-                members_initial.len(),
-                token_allowed.as_ptr(),
-                std::ptr::null_mut(),
-            )
-        },
+        submit(
+            &content,
+            &members_initial,
+            &token_allowed,
+            std::ptr::null_mut()
+        ),
         MarmotStatus::NullPointer
     );
     let mut preflight_status = std::ptr::dangling_mut();
-    assert_eq!(
-        unsafe {
-            marmot_local_send_status(
-                fixture.client,
-                fixture.account.as_ptr(),
-                fixture.a.as_ptr(),
-                token_allowed.as_ptr(),
-                &raw mut preflight_status,
-            )
-        },
-        MarmotStatus::Ok
-    );
+    read_status(&token_allowed, &raw mut preflight_status);
     assert!(
         preflight_status.is_null(),
         "NULL out-pointer must not admit the submission or bind its token"
@@ -1018,21 +959,12 @@ fn send_custom_event_to_members_c_abi_enforces_preflight_audience_and_idempotenc
     // is durably admitted and its acceptance frees cleanly.
     let mut acceptance = std::ptr::null_mut();
     assert_eq!(
-        unsafe {
-            marmot_send_custom_event_to_members_with_client_token(
-                fixture.client,
-                fixture.account.as_ptr(),
-                fixture.a.as_ptr(),
-                1202,
-                tags.as_ptr(),
-                tags.len(),
-                content.as_ptr(),
-                members_initial.as_ptr(),
-                members_initial.len(),
-                token_allowed.as_ptr(),
-                &raw mut acceptance,
-            )
-        },
+        submit(
+            &content,
+            &members_initial,
+            &token_allowed,
+            &raw mut acceptance
+        ),
         MarmotStatus::Ok
     );
     assert!(!acceptance.is_null());
@@ -1056,21 +988,12 @@ fn send_custom_event_to_members_c_abi_enforces_preflight_audience_and_idempotenc
     ];
     let mut replayed = std::ptr::null_mut();
     assert_eq!(
-        unsafe {
-            marmot_send_custom_event_to_members_with_client_token(
-                fixture.client,
-                fixture.account.as_ptr(),
-                fixture.a.as_ptr(),
-                1202,
-                tags.as_ptr(),
-                tags.len(),
-                content.as_ptr(),
-                members_reordered.as_ptr(),
-                members_reordered.len(),
-                token_allowed.as_ptr(),
-                &raw mut replayed,
-            )
-        },
+        submit(
+            &content,
+            &members_reordered,
+            &token_allowed,
+            &raw mut replayed
+        ),
         MarmotStatus::Ok
     );
     assert!(!replayed.is_null());
@@ -1084,21 +1007,12 @@ fn send_custom_event_to_members_c_abi_enforces_preflight_audience_and_idempotenc
     let members_mismatch = [fixture.account.as_ptr(), extra.as_ptr()];
     let mut mismatched = std::ptr::dangling_mut();
     assert_eq!(
-        unsafe {
-            marmot_send_custom_event_to_members_with_client_token(
-                fixture.client,
-                fixture.account.as_ptr(),
-                fixture.a.as_ptr(),
-                1202,
-                tags.as_ptr(),
-                tags.len(),
-                content.as_ptr(),
-                members_mismatch.as_ptr(),
-                members_mismatch.len(),
-                token_allowed.as_ptr(),
-                &raw mut mismatched,
-            )
-        },
+        submit(
+            &content,
+            &members_mismatch,
+            &token_allowed,
+            &raw mut mismatched
+        ),
         MarmotStatus::Runtime
     );
     assert!(mismatched.is_null());
@@ -1110,18 +1024,7 @@ fn send_custom_event_to_members_c_abi_enforces_preflight_audience_and_idempotenc
             "local send status did not settle within 10s",
             || {
                 let mut status_ptr = std::ptr::null_mut();
-                assert_eq!(
-                    unsafe {
-                        marmot_local_send_status(
-                            fixture.client,
-                            fixture.account.as_ptr(),
-                            fixture.a.as_ptr(),
-                            token.as_ptr(),
-                            &raw mut status_ptr,
-                        )
-                    },
-                    MarmotStatus::Ok
-                );
+                read_status(token, &raw mut status_ptr);
                 if status_ptr.is_null() {
                     return None;
                 }
@@ -1151,21 +1054,12 @@ fn send_custom_event_to_members_c_abi_enforces_preflight_audience_and_idempotenc
     let members_unlisted = [extra.as_ptr()];
     let mut refused = std::ptr::null_mut();
     assert_eq!(
-        unsafe {
-            marmot_send_custom_event_to_members_with_client_token(
-                fixture.client,
-                fixture.account.as_ptr(),
-                fixture.a.as_ptr(),
-                1202,
-                tags.as_ptr(),
-                tags.len(),
-                content_refused.as_ptr(),
-                members_unlisted.as_ptr(),
-                members_unlisted.len(),
-                token_refused.as_ptr(),
-                &raw mut refused,
-            )
-        },
+        submit(
+            &content_refused,
+            &members_unlisted,
+            &token_refused,
+            &raw mut refused
+        ),
         MarmotStatus::Ok
     );
     assert!(!refused.is_null());

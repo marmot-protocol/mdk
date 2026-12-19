@@ -49,12 +49,12 @@ impl Marmot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::account::fixtures::{create_identity, kit_with_identity, relay_home};
     use crate::conversions::{
         PresentationResolutionFfi, PresentationSourceFfi, PresentationTextFfi, SelectedAvatarFfi,
     };
     use cgka_traits::TransportEndpoint;
-    use marmot_app::{AccountSetupRequest, MarmotApp};
-    use nostr_sdk::local_relay::MockRelay;
+    use marmot_app::MarmotApp;
 
     #[tokio::test]
     async fn presented_peer_and_fallback_survive_native_offline_reopen() {
@@ -69,25 +69,12 @@ mod tests {
             runtime: app.runtime(),
             app,
         };
-        let request = || AccountSetupRequest {
-            default_relays: vec![TransportEndpoint(relay_url.clone())],
-            bootstrap_relays: vec![TransportEndpoint(relay_url.clone())],
-            publish_missing_relay_lists: true,
-            publish_initial_key_package: true,
-            ..Default::default()
-        };
-        let alice = kit
-            .runtime
-            .create_identity(request())
+        let alice = create_identity(&kit, relay_url.clone())
             .await
-            .unwrap()
             .account
             .account_id_hex;
-        let bob = kit
-            .runtime
-            .create_identity(request())
+        let bob = create_identity(&kit, relay_url.clone())
             .await
-            .unwrap()
             .account
             .account_id_hex;
         kit.runtime
@@ -215,26 +202,8 @@ mod tests {
 
     #[tokio::test]
     async fn presented_contract_round_trips_snapshot_and_updates_to_native() {
-        let relay = MockRelay::run().await.unwrap();
-        let relay_url = relay.url().await.to_string();
-        let dir = tempfile::tempdir().unwrap();
-        let app = MarmotApp::with_relays(dir.path(), vec![relay_url.clone()]);
-        let kit = Marmot {
-            runtime: app.runtime(),
-            app,
-        };
-        let endpoint = TransportEndpoint(relay_url);
-        let account = kit
-            .runtime
-            .create_identity(AccountSetupRequest {
-                default_relays: vec![endpoint.clone()],
-                bootstrap_relays: vec![endpoint],
-                publish_missing_relay_lists: true,
-                publish_initial_key_package: true,
-                ..Default::default()
-            })
-            .await
-            .unwrap();
+        let (_relay, relay_url, dir) = relay_home().await;
+        let (kit, account) = kit_with_identity(dir.path(), relay_url).await;
         let label = account.account.account_id_hex;
         let group = kit
             .create_group(label.clone(), "Native name".into(), vec![], None)

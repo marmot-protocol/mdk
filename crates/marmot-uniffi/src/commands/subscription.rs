@@ -6,7 +6,8 @@
 
 use std::sync::Arc;
 
-use marmot_app::{AppMessageQuery, TimelineMessageQuery, TimelinePagination};
+use super::message::message_query_from_ffi;
+use marmot_app::{TimelineMessageQuery, TimelinePagination};
 
 use crate::errors::MarmotKitError;
 use crate::subscriptions::{
@@ -81,11 +82,7 @@ impl Marmot {
         limit: Option<u32>,
         kinds: Option<Vec<u64>>,
     ) -> Result<Arc<MessagesSubscription>, MarmotKitError> {
-        let query = AppMessageQuery {
-            group_id_hex: optional_group_id_hex(group_id_hex)?,
-            kinds: kinds.filter(|kinds| !kinds.is_empty()),
-            limit: limit.map(|n| n as usize),
-        };
+        let query = message_query_from_ffi(group_id_hex, limit, kinds)?;
         let inner = self.runtime.subscribe_messages(&account_ref, query).await?;
         Ok(MessagesSubscription::new(inner))
     }

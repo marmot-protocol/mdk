@@ -792,24 +792,8 @@ mod tests {
             },
         ];
         for (index, event) in events.into_iter().enumerate() {
-            let converted =
-                MarmotEventFfi::from(MarmotAppEvent::GroupEvent(marmot_app::RuntimeGroupEvent {
-                    account_id_hex: "aa".repeat(32),
-                    account_label: "alice".into(),
-                    event,
-                }));
-            let MarmotEventFfi::GroupEvent {
-                account_id_hex,
-                account_label,
-                group_id_hex,
-                event,
-            } = converted
-            else {
-                panic!("expected a group event")
-            };
-            assert_eq!(account_id_hex, "aa".repeat(32));
-            assert_eq!(account_label, "alice");
-            assert_eq!(group_id_hex, "11".repeat(16));
+            let converted = group_event_ffi("aa".repeat(32), event);
+            let event = assert_group_context(converted, &"aa".repeat(32), &"11".repeat(16));
             match (index, event) {
                 (
                     0,
@@ -944,7 +928,8 @@ mod tests {
             for (actor_present, origin_present) in
                 [(false, false), (true, false), (false, true), (true, true)]
             {
-                let converted = MarmotEventFfi::from(MarmotAppEvent::GroupEvent(app_group_event(
+                let converted = group_event_ffi(
+                    "aa".repeat(32),
                     GroupEvent::GroupStateChanged {
                         group_id: GroupId::new(vec![0x11; 16]),
                         epoch: cgka_traits::EpochId(17),
@@ -952,19 +937,8 @@ mod tests {
                         change: change.clone(),
                         origin_commit_id: origin_present.then(|| MessageId::new(vec![0x55; 32])),
                     },
-                )));
-                let MarmotEventFfi::GroupEvent {
-                    account_id_hex,
-                    account_label,
-                    group_id_hex,
-                    event,
-                } = converted
-                else {
-                    panic!("expected group event: {converted:?}")
-                };
-                assert_eq!(account_id_hex, "aa".repeat(32));
-                assert_eq!(account_label, "alice");
-                assert_eq!(group_id_hex, "11".repeat(16));
+                );
+                let event = assert_group_context(converted, &"aa".repeat(32), &"11".repeat(16));
                 let GroupEventKindFfi::GroupStateChanged {
                     epoch,
                     actor_id_hex,
@@ -985,12 +959,33 @@ mod tests {
         }
     }
 
-    fn app_group_event(event: GroupEvent) -> marmot_app::RuntimeGroupEvent {
-        marmot_app::RuntimeGroupEvent {
-            account_id_hex: "aa".repeat(32),
+    fn group_event_ffi(account_id_hex: String, event: GroupEvent) -> MarmotEventFfi {
+        MarmotEventFfi::from(MarmotAppEvent::GroupEvent(marmot_app::RuntimeGroupEvent {
+            account_id_hex,
             account_label: "alice".into(),
             event,
-        }
+        }))
+    }
+
+    #[track_caller]
+    fn assert_group_context(
+        converted: MarmotEventFfi,
+        expected_account: &str,
+        expected_group: &str,
+    ) -> GroupEventKindFfi {
+        let MarmotEventFfi::GroupEvent {
+            account_id_hex,
+            account_label,
+            group_id_hex,
+            event,
+        } = converted
+        else {
+            panic!("expected group event: {converted:?}")
+        };
+        assert_eq!(account_id_hex, expected_account);
+        assert_eq!(account_label, "alice");
+        assert_eq!(group_id_hex, expected_group);
+        event
     }
 
     #[test]
@@ -1121,24 +1116,8 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            let converted =
-                MarmotEventFfi::from(MarmotAppEvent::GroupEvent(marmot_app::RuntimeGroupEvent {
-                    account_id_hex: "account".into(),
-                    account_label: "alice".into(),
-                    event,
-                }));
-            let MarmotEventFfi::GroupEvent {
-                account_id_hex,
-                account_label,
-                group_id_hex,
-                event,
-            } = converted
-            else {
-                panic!("group event");
-            };
-            assert_eq!(account_id_hex, "account");
-            assert_eq!(account_label, "alice");
-            assert_eq!(group_id_hex, "31".repeat(16));
+            let converted = group_event_ffi("account".into(), event);
+            let event = assert_group_context(converted, "account", &"31".repeat(16));
             match (index, event) {
                 (0, GroupEventKindFfi::LocalGroupCopyTerminated { voluntary: true })
                 | (1, GroupEventKindFfi::LocalGroupCopyRestored)
@@ -1150,19 +1129,17 @@ mod tests {
 
     #[test]
     fn a_refused_queued_intent_reaches_the_ffi_with_its_id_kind_and_reason() {
-        let converted =
-            MarmotEventFfi::from(MarmotAppEvent::GroupEvent(marmot_app::RuntimeGroupEvent {
-                account_id_hex: "account".into(),
-                account_label: "alice".into(),
-                event: GroupEvent::QueuedIntentRefused {
-                    group_id: cgka_traits::GroupId::new(vec![0x31; 16]),
-                    intent_id: cgka_traits::MessageId::new(vec![0x42; 32]),
-                    intent_kind: "update_group_data".into(),
-                    reason: "not_group_admin".into(),
-                    artifact: None,
-                    size_class: None,
-                },
-            }));
+        let converted = group_event_ffi(
+            "account".into(),
+            GroupEvent::QueuedIntentRefused {
+                group_id: cgka_traits::GroupId::new(vec![0x31; 16]),
+                intent_id: cgka_traits::MessageId::new(vec![0x42; 32]),
+                intent_kind: "update_group_data".into(),
+                reason: "not_group_admin".into(),
+                artifact: None,
+                size_class: None,
+            },
+        );
         let MarmotEventFfi::GroupEvent {
             group_id_hex,
             event:
@@ -1186,17 +1163,15 @@ mod tests {
 
     #[test]
     fn a_group_change_not_delivered_names_its_commit() {
-        let converted =
-            MarmotEventFfi::from(MarmotAppEvent::GroupEvent(marmot_app::RuntimeGroupEvent {
-                account_id_hex: "account".into(),
-                account_label: "alice".into(),
-                event: GroupEvent::GroupChangeNotDelivered {
-                    group_id: cgka_traits::GroupId::new(vec![0x31; 16]),
-                    commit_id: cgka_traits::MessageId::new(vec![0x43; 32]),
-                    intent_kind: "remove_members".into(),
-                    reason: "not_delivered".into(),
-                },
-            }));
+        let converted = group_event_ffi(
+            "account".into(),
+            GroupEvent::GroupChangeNotDelivered {
+                group_id: cgka_traits::GroupId::new(vec![0x31; 16]),
+                commit_id: cgka_traits::MessageId::new(vec![0x43; 32]),
+                intent_kind: "remove_members".into(),
+                reason: "not_delivered".into(),
+            },
+        );
         let MarmotEventFfi::GroupEvent {
             group_id_hex,
             event:
@@ -1220,19 +1195,17 @@ mod tests {
     fn a_queued_intent_refused_as_too_large_names_its_event_and_size() {
         use crate::{EventSizeClassFfi, OversizedArtifactFfi};
 
-        let converted =
-            MarmotEventFfi::from(MarmotAppEvent::GroupEvent(marmot_app::RuntimeGroupEvent {
-                account_id_hex: "account".into(),
-                account_label: "alice".into(),
-                event: GroupEvent::QueuedIntentRefused {
-                    group_id: cgka_traits::GroupId::new(vec![0x31; 16]),
-                    intent_id: cgka_traits::MessageId::new(vec![0x42; 32]),
-                    intent_kind: "invite".into(),
-                    reason: "event_too_large".into(),
-                    artifact: Some(marmot_app::OversizedArtifact::Welcome),
-                    size_class: Some(marmot_app::EventSizeClass::From64To128Kib),
-                },
-            }));
+        let converted = group_event_ffi(
+            "account".into(),
+            GroupEvent::QueuedIntentRefused {
+                group_id: cgka_traits::GroupId::new(vec![0x31; 16]),
+                intent_id: cgka_traits::MessageId::new(vec![0x42; 32]),
+                intent_kind: "invite".into(),
+                reason: "event_too_large".into(),
+                artifact: Some(marmot_app::OversizedArtifact::Welcome),
+                size_class: Some(marmot_app::EventSizeClass::From64To128Kib),
+            },
+        );
         assert!(
             matches!(
                 converted,

@@ -2,6 +2,7 @@
 
 use crate::conversions::{
     RelayEndpointClassificationFfi, RelayTelemetryRuntimeConfigFfi, RelayTelemetrySettingsFfi,
+    convert_vec,
 };
 use crate::errors::MarmotKitError;
 use crate::{Marmot, conversions};
@@ -22,13 +23,12 @@ impl Marmot {
         &self,
         endpoints: Vec<String>,
     ) -> Vec<RelayEndpointClassificationFfi> {
-        self.runtime
-            .shared_services()
-            .relay_plane()
-            .classify_relay_endpoints(endpoints)
-            .into_iter()
-            .map(Into::into)
-            .collect()
+        convert_vec(
+            self.runtime
+                .shared_services()
+                .relay_plane()
+                .classify_relay_endpoints(endpoints),
+        )
     }
 
     /// Per-account relay lists: the NIP-65 and inbox lists the account has
@@ -61,13 +61,9 @@ impl Marmot {
         &self,
         account_ref: String,
     ) -> Result<Vec<conversions::RelayLivenessFfi>, MarmotKitError> {
-        Ok(self
-            .runtime
-            .account_relay_liveness(&account_ref)
-            .await?
-            .into_iter()
-            .map(Into::into)
-            .collect())
+        Ok(convert_vec(
+            self.runtime.account_relay_liveness(&account_ref).await?,
+        ))
     }
 
     /// The account's relay health from its held lists, the relay policy and

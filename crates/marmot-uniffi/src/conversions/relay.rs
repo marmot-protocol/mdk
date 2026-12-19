@@ -139,7 +139,7 @@ impl From<AccountRelayListStatus> for AccountRelayListsFfi {
     fn from(value: AccountRelayListStatus) -> Self {
         Self {
             complete: value.complete,
-            missing: value.missing.into_iter().map(Into::into).collect(),
+            missing: super::convert_vec(value.missing),
             default_relays: value.default_relays,
             bootstrap_relays: value.bootstrap_relays,
             nip65: value.nip65.into(),
@@ -482,7 +482,7 @@ impl From<marmot_app::AccountRelayHealth> for AccountRelayHealthFfi {
                 Presence::Unknown => RelayListPresenceFfi::Unknown,
                 Presence::Published => RelayListPresenceFfi::Published,
             },
-            rows: value.rows.into_iter().map(Into::into).collect(),
+            rows: super::convert_vec(value.rows),
             warnings: value
                 .warnings
                 .into_iter()

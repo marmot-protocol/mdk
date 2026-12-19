@@ -1,7 +1,7 @@
 //! The account's compromise warning.
 
 use crate::Marmot;
-use crate::conversions::CompromiseWarningItemFfi;
+use crate::conversions::{CompromiseWarningItemFfi, convert_vec};
 use crate::errors::MarmotKitError;
 
 #[marmot_uniffi_macros::on_tokio_runtime]
@@ -17,13 +17,9 @@ impl Marmot {
         &self,
         account_ref: String,
     ) -> Result<Vec<CompromiseWarningItemFfi>, MarmotKitError> {
-        Ok(self
-            .runtime
-            .compromise_warning(&account_ref)
-            .await?
-            .into_iter()
-            .map(Into::into)
-            .collect())
+        Ok(convert_vec(
+            self.runtime.compromise_warning(&account_ref).await?,
+        ))
     }
 
     /// Dismiss the compromise warning on this device: everything it gathers

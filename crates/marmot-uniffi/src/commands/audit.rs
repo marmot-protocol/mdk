@@ -5,6 +5,7 @@ use crate::Marmot;
 use crate::conversions::{
     AuditDeliveryStatusV5Ffi, AuditLogDeleteResultFfi, AuditLogFileFfi, AuditLogRetentionFfi,
     AuditLogSettingsFfi, AuditLogSourceFfi, AuditLogTrackerUpdateResultV5Ffi, AuditOtlpConfigV5Ffi,
+    convert_vec,
 };
 use crate::errors::MarmotKitError;
 use marmot_app::audit_otlp_sender::AuditOtlpSender;
@@ -111,23 +112,13 @@ impl Marmot {
     pub fn audit_delivery_status_v5(
         &self,
     ) -> Result<Vec<AuditDeliveryStatusV5Ffi>, MarmotKitError> {
-        Ok(self
-            .runtime
-            .audit_delivery_status()?
-            .into_iter()
-            .map(Into::into)
-            .collect())
+        Ok(convert_vec(self.runtime.audit_delivery_status()?))
     }
 
     /// Local JSONL audit log files, including historical v4 files until
     /// retention expires them.
     pub fn audit_log_files(&self) -> Result<Vec<AuditLogFileFfi>, MarmotKitError> {
-        Ok(self
-            .runtime
-            .audit_log_files()?
-            .into_iter()
-            .map(Into::into)
-            .collect())
+        Ok(convert_vec(self.runtime.audit_log_files()?))
     }
 
     /// Delete one local JSONL audit log file (e.g. behind a "clear audit log"

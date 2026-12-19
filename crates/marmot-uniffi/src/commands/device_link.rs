@@ -2,7 +2,7 @@
 //! joining or moving to the answering device's group.
 
 use crate::Marmot;
-use crate::conversions::{DeviceLinkAttemptFfi, DeviceLinkSnapshotFfi};
+use crate::conversions::{DeviceLinkAttemptFfi, DeviceLinkSnapshotFfi, convert_vec};
 use crate::errors::MarmotKitError;
 
 #[marmot_uniffi_macros::on_tokio_runtime]
@@ -133,6 +133,6 @@ impl Marmot {
             .runtime
             .device_link_activity(&account_ref)
             .await?
-            .map(|attempts| attempts.into_iter().map(Into::into).collect()))
+            .map(convert_vec))
     }
 }

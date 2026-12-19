@@ -311,7 +311,7 @@ pub struct AttachmentTransferSnapshotFfi {
 impl From<Vec<Option<app::AttachmentTransferStatus>>> for AttachmentTransferSnapshotFfi {
     fn from(rows: Vec<Option<app::AttachmentTransferStatus>>) -> Self {
         Self {
-            items: rows.into_iter().map(Into::into).collect(),
+            items: super::convert_vec(rows),
         }
     }
 }
