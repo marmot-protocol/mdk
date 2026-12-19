@@ -57,71 +57,60 @@ impl Marmot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::test_support as support;
 
     #[test]
     fn app_performance_snapshot_crosses_the_ffi_boundary() {
         // Mirrors draft_round_trip_crosses_runtime_and_ffi_boundaries: poll
         // the app-runtime chain on a thread with enough stack for debug
         // builds.
-        let test_thread = std::thread::Builder::new()
-            .name("ffi-app-performance-snapshot".to_owned())
-            .stack_size(4 * 1024 * 1024)
-            .spawn(|| {
-                let test_runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap();
-                test_runtime.block_on(async {
-                    let root = tempfile::tempdir().expect("tempdir");
-                    let app = marmot_app::MarmotApp::with_relays(
-                        root.path(),
-                        vec!["wss://relay.example".to_owned()],
-                    );
-                    let runtime = app.runtime();
-                    let kit = Marmot { app, runtime };
+        support::on_large_stack("ffi-app-performance-snapshot", || async {
+            let root = tempfile::tempdir().expect("tempdir");
+            let app = marmot_app::MarmotApp::with_relays(
+                root.path(),
+                vec!["wss://relay.example".to_owned()],
+            );
+            let kit = support::kit(app);
 
-                    assert_eq!(
-                        kit.record_host_timing(
-                            "app_inbox_layout".into(),
-                            250,
-                            HostPerformanceOutcomeFfi::Success,
-                        )
-                        .unwrap(),
-                        ProductRecordResultFfi::IgnoredDisabled,
-                    );
+            assert_eq!(
+                kit.record_host_timing(
+                    "app_inbox_layout".into(),
+                    250,
+                    HostPerformanceOutcomeFfi::Success,
+                )
+                .unwrap(),
+                ProductRecordResultFfi::IgnoredDisabled,
+            );
 
-                    // A workspace test can enable the recorder through another crate's dev edge.
-                    let expect_off =
-                        std::env::var_os("MARMOT_EXPECT_APP_PERFORMANCE_TELEMETRY_OFF").is_some()
-                            || (!cfg!(feature = "app-performance-telemetry")
-                                && kit.app_performance_snapshot().runtime_operations.is_empty());
-                    kit.record_host_performance(
-                        HostPerformanceOperationFfi::SplashReady,
-                        250,
-                        HostPerformanceOutcomeFfi::Success,
-                    );
+            // A workspace test can enable the recorder through another crate's dev edge.
+            let expect_off = std::env::var_os("MARMOT_EXPECT_APP_PERFORMANCE_TELEMETRY_OFF")
+                .is_some()
+                || (!cfg!(feature = "app-performance-telemetry")
+                    && kit.app_performance_snapshot().runtime_operations.is_empty());
+            kit.record_host_performance(
+                HostPerformanceOperationFfi::SplashReady,
+                250,
+                HostPerformanceOutcomeFfi::Success,
+            );
 
-                    let snapshot = kit.app_performance_snapshot();
-                    let splash = &snapshot.host_splash_ready;
-                    if expect_off {
-                        assert!(snapshot.runtime_operations.is_empty());
-                        assert_eq!(
-                            (splash.attempts, splash.successes, splash.failures),
-                            (0, 0, 0)
-                        );
-                        assert!(splash.duration_ms.buckets.is_empty());
-                        assert_eq!(splash.duration_ms.overflow_count, 0);
-                        assert_eq!(splash.duration_ms.sum_ms, 0);
-                    } else {
-                        assert_eq!(splash.attempts, 1);
-                        assert_eq!(splash.successes, 1);
-                        assert_eq!(splash.duration_ms.sum_ms, 250);
-                    }
-                    assert_eq!(snapshot.group_invite_members.attempts, 0);
-                });
-            })
-            .unwrap();
-        test_thread.join().unwrap();
+            let snapshot = kit.app_performance_snapshot();
+            let splash = &snapshot.host_splash_ready;
+            if expect_off {
+                assert!(snapshot.runtime_operations.is_empty());
+                assert_eq!(
+                    (splash.attempts, splash.successes, splash.failures),
+                    (0, 0, 0)
+                );
+                assert!(splash.duration_ms.buckets.is_empty());
+                assert_eq!(splash.duration_ms.overflow_count, 0);
+                assert_eq!(splash.duration_ms.sum_ms, 0);
+            } else {
+                assert_eq!(splash.attempts, 1);
+                assert_eq!(splash.successes, 1);
+                assert_eq!(splash.duration_ms.sum_ms, 250);
+            }
+            assert_eq!(snapshot.group_invite_members.attempts, 0);
+        });
     }
 
     #[cfg(feature = "otlp-export")]

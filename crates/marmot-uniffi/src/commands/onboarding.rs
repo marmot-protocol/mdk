@@ -306,9 +306,8 @@ impl Marmot {
 )]
 mod tests {
     use super::*;
-    use marmot_app::MarmotApp;
+    use crate::commands::test_support as support;
     use nostr::prelude::ToBech32;
-    use nostr_sdk::local_relay::MockRelay;
 
     fn options(relay_url: String) -> OnboardingOptionsFfi {
         OnboardingOptionsFfi {
@@ -346,12 +345,7 @@ mod tests {
         // Persisted Approved/Ready checkpoints exercise cancellation, terminal
         // observation and archiving here; they do not establish a live
         // signed-in-to-signed-out account transition.
-        let relay = MockRelay::run().await.expect("start mock relay");
-        let relay_url = relay.url().await.to_string();
-        let root = tempfile::tempdir().expect("tempdir");
-        let app = MarmotApp::with_relay(root.path(), relay_url.clone());
-        let runtime = app.runtime();
-        let kit = Marmot { app, runtime };
+        let (relay, root, kit, relay_url) = support::mock_kit().await;
         let keys = nostr::prelude::Keys::generate();
         let id = keys.public_key().to_hex();
         let snapshot = kit
@@ -420,14 +414,7 @@ mod tests {
     }
     #[tokio::test(flavor = "multi_thread")]
     async fn recovery_exports_epoch_and_requires_scoped_repair_approval() {
-        let relay = MockRelay::run().await.unwrap();
-        let relay_url = relay.url().await.to_string();
-        let root = tempfile::tempdir().unwrap();
-        let app = MarmotApp::with_relay(root.path(), relay_url.clone());
-        let kit = Marmot {
-            runtime: app.runtime(),
-            app,
-        };
+        let (relay, root, kit, relay_url) = support::mock_kit().await;
         let keys = nostr::prelude::Keys::generate();
         let id = keys.public_key().to_hex();
         kit.begin_onboarding(

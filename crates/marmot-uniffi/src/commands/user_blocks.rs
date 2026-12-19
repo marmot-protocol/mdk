@@ -74,12 +74,7 @@ impl Marmot {
         &self,
         account_ref: String,
     ) -> Result<Vec<BlockedUserFfi>, MarmotKitError> {
-        Ok(self
-            .runtime
-            .get_blocked_users(&account_ref)?
-            .into_iter()
-            .map(Into::into)
-            .collect())
+        super::ffi_list(self.runtime.get_blocked_users(&account_ref))
     }
     pub fn is_user_blocked(
         &self,

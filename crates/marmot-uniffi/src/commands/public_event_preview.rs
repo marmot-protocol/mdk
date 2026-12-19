@@ -72,12 +72,10 @@ impl Marmot {
         account_ref: String,
         references: Vec<String>,
     ) -> Result<Vec<PublicEventPreviewFfi>, MarmotKitError> {
-        Ok(self
-            .runtime
-            .cached_public_event_previews(&account_ref, &references)?
-            .into_iter()
-            .map(Into::into)
-            .collect())
+        super::ffi_list(
+            self.runtime
+                .cached_public_event_previews(&account_ref, &references),
+        )
     }
 
     /// Fetch one referenced event from relays when it is missing or stale,
@@ -101,6 +99,7 @@ impl Marmot {
 
 #[cfg(test)]
 mod tests {
+    use crate::commands::test_support as support;
     use marmot_account::AccountHome;
     use marmot_app::MarmotApp;
     use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Timestamp};
@@ -114,8 +113,7 @@ mod tests {
             .create_account("alice")
             .unwrap();
         let app = MarmotApp::with_relay(dir.path(), "ws://127.0.0.1:1");
-        let runtime = app.runtime();
-        let marmot = Marmot { app, runtime };
+        let marmot = support::kit(app);
         let references = vec!["ab".repeat(32), "garbage".to_owned(), "ab".repeat(32)];
         let reads = marmot
             .cached_public_event_previews("alice".into(), references.clone())
