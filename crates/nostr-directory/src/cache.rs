@@ -1314,7 +1314,7 @@ mod tests {
 
     fn test_cache() -> (tempfile::TempDir, DirectoryCache) {
         let dir = tempfile::tempdir().unwrap();
-        let key = SqlCipherKey::new("test-key").unwrap();
+        let key = SqlCipherKey::raw([0x42; 32]);
         let cache = DirectoryCache::open(dir.path().join("directory.sqlite3"), &key).unwrap();
         (dir, cache)
     }
@@ -1554,7 +1554,7 @@ mod tests {
                 CREATE TRIGGER prevent_migration_update BEFORE UPDATE ON app_cache_schema_migrations BEGIN SELECT RAISE(ABORT, 'rerun'); END;").unwrap();
         }
         cache.close().unwrap();
-        let key = SqlCipherKey::new("test-key").unwrap();
+        let key = SqlCipherKey::raw([0x42; 32]);
         let cache = DirectoryCache::open(dir.path().join("directory.sqlite3"), &key).unwrap();
         assert_eq!(migration_rows(&cache.lock().unwrap()).len(), 6);
     }
@@ -1586,7 +1586,7 @@ mod tests {
             )
             .unwrap();
         cache.close().unwrap();
-        let key = SqlCipherKey::new("test-key").unwrap();
+        let key = SqlCipherKey::raw([0x42; 32]);
         let cache = DirectoryCache::open(dir.path().join("directory.sqlite3"), &key).unwrap();
         assert_eq!(
             cache.entry(&record.account_id_hex).unwrap().unwrap(),
@@ -1612,7 +1612,7 @@ mod tests {
             )
             .unwrap();
         cache.close().unwrap();
-        let key = SqlCipherKey::new("test-key").unwrap();
+        let key = SqlCipherKey::raw([0x42; 32]);
         let path = dir.path().join("directory.sqlite3");
         assert!(matches!(
             DirectoryCache::open(path.clone(), &key),
@@ -1696,7 +1696,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
-        let key = SqlCipherKey::new("test-key").unwrap();
+        let key = SqlCipherKey::raw([0x42; 32]);
         let path = dir.path().join("directory.sqlite3");
         let _cache = DirectoryCache::open(path.clone(), &key).unwrap();
 
@@ -1716,7 +1716,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
-        let key = SqlCipherKey::new("test-key").unwrap();
+        let key = SqlCipherKey::raw([0x42; 32]);
         let path = dir.path().join("directory.sqlite3");
         drop(DirectoryCache::open(path.clone(), &key).unwrap());
 
@@ -1941,7 +1941,7 @@ mod tests {
     fn open_migrates_legacy_json_records_into_structured_tables() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("directory.sqlite3");
-        let key = SqlCipherKey::new("test-key").unwrap();
+        let key = SqlCipherKey::raw([0x42; 32]);
         let conn = Connection::open(&path).unwrap();
         conn.pragma_update(None, "key", key.as_secret_str())
             .unwrap();

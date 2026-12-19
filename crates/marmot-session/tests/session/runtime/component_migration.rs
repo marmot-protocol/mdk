@@ -19,7 +19,7 @@ fn component_migration_session(
     AccountDeviceSession::open(
         SessionConfig::new(
             path,
-            SqlCipherKey::new(key.as_secret_str()).unwrap(),
+            duplicate_test_key(key),
             pad32(identity),
             Box::new(MockPeeler),
             Arc::new(MockSealer),
@@ -37,7 +37,7 @@ async fn maintenance_refreshes_a_stale_leaf_at_a_persisted_random_time() {
 
     let dir = relaxed_storage_dir().unwrap();
     let database = dir.path().join("alice.sqlite");
-    let key = SqlCipherKey::new("component migration key").unwrap();
+    let key = raw_test_key("component migration key");
     let mut old = AccountDeviceRuntime::new(
         component_migration_session(database.clone(), &key, b"alice", false),
         RecordingAdapter::default(),
@@ -159,7 +159,7 @@ async fn maintenance_refreshes_a_stale_leaf_at_a_persisted_random_time() {
 async fn a_current_leaf_in_a_group_without_a_maintenance_row_writes_no_row() {
     let dir = relaxed_storage_dir().unwrap();
     let database = dir.path().join("alice.sqlite");
-    let key = SqlCipherKey::new("component migration no-row key").unwrap();
+    let key = raw_test_key("component migration no-row key");
     let mut runtime = AccountDeviceRuntime::new(
         component_migration_session(database.clone(), &key, b"alice", true),
         RecordingAdapter::default(),
@@ -254,7 +254,7 @@ fn migration_runtime(
 async fn maintenance_paces_overdue_self_updates_across_passes() {
     let dir = relaxed_storage_dir().unwrap();
     let database = dir.path().join("alice.sqlite");
-    let key = SqlCipherKey::new("component migration pacing key").unwrap();
+    let key = raw_test_key("component migration pacing key");
     let mut old = AccountDeviceRuntime::new(
         component_migration_session(database.clone(), &key, b"alice", false),
         RecordingAdapter::default(),
@@ -423,7 +423,7 @@ async fn maintenance_paces_overdue_self_updates_across_passes() {
 async fn failing_self_updates_do_not_starve_healthy_groups_under_pass_cap() {
     let dir = relaxed_storage_dir().unwrap();
     let database = dir.path().join("alice.sqlite");
-    let key = SqlCipherKey::new("component migration failing starvation key").unwrap();
+    let key = raw_test_key("component migration failing starvation key");
     let mut old = AccountDeviceRuntime::new(
         component_migration_session(database.clone(), &key, b"alice", false),
         RecordingAdapter::default(),
@@ -553,7 +553,7 @@ async fn failing_self_updates_do_not_starve_healthy_groups_under_pass_cap() {
 async fn manual_self_update_promotes_periodic_leaf_refresh_out_of_periodic_jitter() {
     let dir = relaxed_storage_dir().unwrap();
     let database = dir.path().join("alice.sqlite");
-    let key = SqlCipherKey::new("manual promotes periodic key").unwrap();
+    let key = raw_test_key("manual promotes periodic key");
     let mut old = AccountDeviceRuntime::new(
         component_migration_session(database.clone(), &key, b"alice", false),
         RecordingAdapter::default(),
@@ -781,7 +781,7 @@ async fn manual_self_update_promotes_periodic_leaf_refresh_out_of_periodic_jitte
 async fn manual_self_update_preserves_oversized_backoff_and_post_join_trigger() {
     let dir = relaxed_storage_dir().unwrap();
     let database = dir.path().join("alice.sqlite");
-    let key = SqlCipherKey::new("manual preserves guards key").unwrap();
+    let key = raw_test_key("manual preserves guards key");
     let start = 100_000u64;
     let wall = Arc::new(TestWallClock::new(start));
     let mut runtime = AccountDeviceRuntime::new(

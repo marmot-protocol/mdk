@@ -541,10 +541,7 @@ fn measure_create_tail(
     include_row_read: bool,
 ) -> Vec<u128> {
     let dir = tempfile::tempdir().unwrap();
-    let key = SqlCipherKey::new(format!(
-        "create-tail-benchmark-{invitees}-{baseline}-{include_row_read}"
-    ))
-    .unwrap();
+    let key = SqlCipherKey::raw([0x94; 32]);
     let store = SqliteAccountStorage::open_encrypted(dir.path().join("account.sqlite3"), &key)
         .unwrap()
         .app_storage();
@@ -4568,7 +4565,7 @@ fn archiving_and_deleting_clear_pins_without_restoring_them() {
 fn pinned_order_survives_encrypted_database_reopen() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("chat-pins.sqlite3");
-    let key = SqlCipherKey::new("chat pin persistence key").unwrap();
+    let key = SqlCipherKey::raw([0x95; 32]);
     {
         let store = SqliteAccountStorage::open_encrypted(&path, &key)
             .unwrap()
@@ -4768,7 +4765,7 @@ fn system_preview_provenance_does_not_trust_member_claims_or_stale_payloads() {
 fn system_preview_survives_restart_and_revalidation_with_exact_multisubject_selection() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("systems.db");
-    let key = SqlCipherKey::new("system preview test key").unwrap();
+    let key = SqlCipherKey::raw([0x96; 32]);
     let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
     store
         .app_storage()

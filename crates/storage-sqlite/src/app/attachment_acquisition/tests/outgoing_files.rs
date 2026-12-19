@@ -830,7 +830,7 @@ fn generated_758_mb_reader_retention_is_available_above_legacy_array_limit() {
     let directory = tempfile::tempdir().unwrap();
     let store = SqliteAccountStorage::open_encrypted(
         directory.path().join("large.sqlite"),
-        &SqlCipherKey::new("synthetic-large-retention-test").unwrap(),
+        &SqlCipherKey::raw([0x91; 32]),
     )
     .unwrap();
     seed(&store, "large-retained");

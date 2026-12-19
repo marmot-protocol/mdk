@@ -320,7 +320,7 @@ mod tests {
     fn group_recovery_reopen() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("recovery.sqlite");
-        let key = SqlCipherKey::new("group recovery persistence test key").unwrap();
+        let key = SqlCipherKey::raw([0x81; 32]);
         let mut expected = record(1, 1, GroupRecoveryRole::Recipient);
         let source = GroupRecoverySource {
             epoch: EpochId(23),
@@ -546,7 +546,7 @@ mod tests {
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("concurrent-recovery.sqlite");
-        let key = SqlCipherKey::new("concurrent group recovery test key").unwrap();
+        let key = SqlCipherKey::raw([0x82; 32]);
         let first = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
         let second = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
         first.put_group(&sample_group(gid(1), 0, 0)).unwrap();

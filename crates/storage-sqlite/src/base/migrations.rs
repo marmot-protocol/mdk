@@ -1054,7 +1054,7 @@ mod tests {
 
     const CRASH_DATABASE_ENV: &str = "MDK_STORAGE_TEST_CRASH_DATABASE";
     const CRASH_READY_FILE_ENV: &str = "MDK_STORAGE_TEST_CRASH_READY_FILE";
-    const TEST_DATABASE_KEY: &str = "storage format migration crash key";
+    const TEST_DATABASE_KEY: [u8; 32] = [0x4d; 32];
     const V0_9_12_FIXTURE_KEY: &str = "mdk storage v1 fixture key";
     const V0_9_12_FIXTURE: &[u8] = include_bytes!("../../fixtures/storage-v1-v0.9.12.bin");
 
@@ -1920,7 +1920,7 @@ mod tests {
         conn.execute("UPDATE chat_list_rows SET presentation_json = ?1, presentation_applied_source_revision = presentation_source_revision WHERE group_id_hex = 'aabb'", [bytes]).unwrap();
         run_all(&mut conn).unwrap();
         drop(conn);
-        let key = SqlCipherKey::new(TEST_DATABASE_KEY).unwrap();
+        let key = SqlCipherKey::raw(TEST_DATABASE_KEY);
         let storage = crate::SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
         let app = storage.app_storage();
         assert!(!app.bootstrap_avatar_acquisition().unwrap());
@@ -1952,7 +1952,7 @@ mod tests {
 
     fn keyed_connection(path: &Path) -> rusqlite::Connection {
         let connection = rusqlite::Connection::open(path).unwrap();
-        let key = SqlCipherKey::new(TEST_DATABASE_KEY).unwrap();
+        let key = SqlCipherKey::raw(TEST_DATABASE_KEY);
         open_hardened_sqlcipher(&connection, &key, SqlCipherHardening::live_cache()).unwrap();
         connection.busy_timeout(Duration::from_secs(1)).unwrap();
         connection
@@ -2178,7 +2178,7 @@ mod tests {
             return;
         }
         let path = std::env::var_os(CRASH_DATABASE_ENV).unwrap();
-        let key = SqlCipherKey::new(TEST_DATABASE_KEY).unwrap();
+        let key = SqlCipherKey::raw(TEST_DATABASE_KEY);
         let store = SqliteAccountStorage::open_encrypted(Path::new(&path), &key).unwrap();
         store.promote_legacy_message_rows(3).unwrap();
         panic!("promotion crash point was not reached");
@@ -2271,7 +2271,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join("v1-upgrade.sqlite3");
         let expected = seed_file_backed_v1_database(&database, 1);
-        let key = SqlCipherKey::new(TEST_DATABASE_KEY).unwrap();
+        let key = SqlCipherKey::raw(TEST_DATABASE_KEY);
 
         let store = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
         assert_eq!(
@@ -2367,7 +2367,7 @@ mod tests {
         let representative_record_bytes =
             seed_file_backed_v1_benchmark_database(&database, message_count);
         let before_bytes = database_footprint(&database);
-        let key = SqlCipherKey::new(TEST_DATABASE_KEY).unwrap();
+        let key = SqlCipherKey::raw(TEST_DATABASE_KEY);
 
         let (store, migration_duration, migration_peak_bytes) =
             measure_database_operation(&database, || {
@@ -2496,7 +2496,7 @@ mod tests {
         assert_eq!(count, 2, "killed migration must retain every v1 row");
         drop(connection);
 
-        let key = SqlCipherKey::new(TEST_DATABASE_KEY).unwrap();
+        let key = SqlCipherKey::raw(TEST_DATABASE_KEY);
         let store = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
         assert_eq!(store.get_message(&mid(1)).unwrap(), expected[0]);
         assert_eq!(store.get_message(&mid(2)).unwrap(), expected[1]);
@@ -2508,7 +2508,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join("promotion-kill.sqlite3");
         let expected = seed_file_backed_v1_database(&database, 3);
-        let key = SqlCipherKey::new(TEST_DATABASE_KEY).unwrap();
+        let key = SqlCipherKey::raw(TEST_DATABASE_KEY);
         SqliteAccountStorage::open_encrypted(&database, &key)
             .unwrap()
             .close()
@@ -3432,7 +3432,7 @@ mod tests {
     fn encrypted_reopen_does_not_reapply_migrations() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("marmot.sqlite");
-        let key = SqlCipherKey::new("migration key").unwrap();
+        let key = SqlCipherKey::raw([0x61; 32]);
         let group = sample_group(gid(1), 0, 0);
 
         {
@@ -3499,7 +3499,7 @@ mod tests {
     fn migration_0264_refuses_downgrade_to_schema_263_before_reading_binary_records() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("binary-records-0264.sqlite");
-        let key = SqlCipherKey::new("binary-records-0264-key").unwrap();
+        let key = SqlCipherKey::raw([0x64; 32]);
 
         let group = sample_group(gid(0x64), 0, 0);
         {

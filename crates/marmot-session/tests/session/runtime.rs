@@ -2,7 +2,7 @@
 mod openmls_state;
 use crate::storage_fixture;
 
-use storage_fixture::relaxed_storage_dir;
+use storage_fixture::{duplicate_test_key, raw_test_key, relaxed_storage_dir};
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -328,7 +328,7 @@ fn deferred_session(
     AccountDeviceSession::open(
         SessionConfig::new(
             path,
-            SqlCipherKey::new(key.as_secret_str()).unwrap(),
+            duplicate_test_key(key),
             pad32(identity),
             Box::new(MockPeeler),
             Arc::new(MockSealer),
@@ -363,7 +363,7 @@ fn mock_session_config(
     let keys = deterministic_nostr_keys(identity);
     SessionConfig::new(
         path,
-        SqlCipherKey::new(key.as_secret_str()).unwrap(),
+        duplicate_test_key(key),
         keys.public_key().to_bytes().to_vec(),
         Box::new(MockPeeler),
         sealer,
@@ -382,7 +382,7 @@ fn deferred_current_session(
     AccountDeviceSession::open(
         SessionConfig::new(
             path,
-            SqlCipherKey::new(key.as_secret_str()).unwrap(),
+            duplicate_test_key(key),
             pad32(identity),
             Box::new(MockPeeler),
             Arc::new(MockSealer),
@@ -416,7 +416,7 @@ fn session_with_registry_and_components(
     AccountDeviceSession::open(
         SessionConfig::new(
             path,
-            SqlCipherKey::new(key.as_secret_str()).unwrap(),
+            duplicate_test_key(key),
             pad32(identity),
             Box::new(MockPeeler),
             Arc::new(MockSealer),
@@ -1259,7 +1259,7 @@ impl TransportRoutingPolicy for MismatchedPendingGroupRouting {
 #[tokio::test]
 async fn invite_seal_failure_rolls_back_staged_commit() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("invite seal failure key").unwrap();
+    let key = raw_test_key("invite seal failure key");
     let sealer = Arc::new(SwitchableSealer::default());
     let alice = AccountDeviceSession::open(mock_session_config(
         dir.path().join("alice.sqlite"),
@@ -1335,7 +1335,7 @@ async fn invite_seal_failure_rolls_back_staged_commit() {
 #[tokio::test]
 async fn invite_dropped_mid_seal_is_rolled_back_by_maintenance() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("invite dropped mid seal key").unwrap();
+    let key = raw_test_key("invite dropped mid seal key");
     let sealer = Arc::new(SwitchableSealer::default());
     let alice = AccountDeviceSession::open(mock_session_config(
         dir.path().join("alice.sqlite"),
@@ -1459,7 +1459,7 @@ impl cgka_traits::EventSizeLimits for LookedUpLimits {
 async fn a_create_is_judged_by_the_limits_its_warm_up_found() {
     for warm_up_fails in [false, true] {
         let dir = relaxed_storage_dir().unwrap();
-        let key = SqlCipherKey::new("create warm-up key").unwrap();
+        let key = raw_test_key("create warm-up key");
         let alice = current_session(dir.path().join("alice.sqlite"), &key, b"warm-up-alice");
         let mut bob = current_session(dir.path().join("bob.sqlite"), &key, b"warm-up-bob");
         let bob_inbox = TransportEndpoint("wss://bob-inbox.example".into());
@@ -1522,7 +1522,7 @@ async fn a_create_is_judged_by_the_limits_its_warm_up_found() {
 #[tokio::test]
 async fn an_invite_warms_its_group_route_and_each_invitee_inbox() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("invite warm-up key").unwrap();
+    let key = raw_test_key("invite warm-up key");
     let mut alice = current_session(dir.path().join("alice.sqlite"), &key, b"warm-up-alice");
     let mut carol = current_session(dir.path().join("carol.sqlite"), &key, b"warm-up-carol");
     let group = alice
@@ -1891,7 +1891,7 @@ fn test_key_package_slot(account_id: &MemberId) -> String {
 #[tokio::test]
 async fn activate_transport_uses_session_identity_and_policy() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot account activation key").unwrap();
+    let key = raw_test_key("marmot account activation key");
     let session = session(dir.path().join("alice.sqlite"), &key, b"alice");
     let adapter = RecordingAdapter::default();
     let policy = StaticTransportRouting::new(vec![TransportEndpoint("wss://inbox.example".into())]);
@@ -1923,11 +1923,11 @@ async fn activate_transport_uses_session_identity_and_policy() {
 async fn open_builds_the_transport_only_after_the_session_opens() {
     let dir = relaxed_storage_dir().unwrap();
     let path = dir.path().join("alice.sqlite");
-    let key = SqlCipherKey::new("marmot account open key").unwrap();
+    let key = raw_test_key("marmot account open key");
     let config = || {
         SessionConfig::new(
             path.clone(),
-            SqlCipherKey::new(key.as_secret_str()).unwrap(),
+            duplicate_test_key(&key),
             pad32(b"alice"),
             Box::new(MockPeeler),
             Arc::new(MockSealer),
@@ -1976,7 +1976,7 @@ async fn open_builds_the_transport_only_after_the_session_opens() {
 #[tokio::test]
 async fn publish_fresh_key_package_uses_directory_boundary() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot key package key").unwrap();
+    let key = raw_test_key("marmot key package key");
     let session = session(dir.path().join("alice.sqlite"), &key, b"alice");
     let publisher = RecordingKeyPackages::default();
     let policy = StaticTransportRouting::new(vec![TransportEndpoint("wss://inbox.example".into())])
@@ -2009,7 +2009,7 @@ async fn publish_fresh_key_package_uses_directory_boundary() {
 #[tokio::test]
 async fn automatic_maintenance_publication_preserves_private_material_ownership() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot automatic kp ownership key").unwrap();
+    let key = raw_test_key("marmot automatic kp ownership key");
     let publisher = RecordingKeyPackages::default();
     let mut runtime = AccountDeviceRuntime::new(
         session(dir.path().join("alice.sqlite"), &key, b"alice"),
@@ -2044,7 +2044,7 @@ async fn automatic_maintenance_publication_preserves_private_material_ownership(
 async fn publication_without_durable_slot_authority_fails_before_bundle_generation() {
     let dir = relaxed_storage_dir().unwrap();
     let database = dir.path().join("alice.sqlite");
-    let key = SqlCipherKey::new("marmot missing slot key").unwrap();
+    let key = raw_test_key("marmot missing slot key");
     let session = session(database.clone(), &key, b"alice");
     let policy = StaticTransportRouting::new(vec![TransportEndpoint("wss://keys.example".into())]);
     let mut runtime = AccountDeviceRuntime::new(
@@ -2078,7 +2078,7 @@ async fn publish_fresh_key_package_retries_the_same_durable_replacement() {
     // attempt retains both the exact artifact and its private init key so a
     // retry cannot create a different externally visible package.
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot kp cleanup key").unwrap();
+    let key = raw_test_key("marmot kp cleanup key");
     let session = session(dir.path().join("alice.sqlite"), &key, b"alice");
     // Fail the first attempt, succeed thereafter.
     let publisher = FlakyKeyPackages::new(1);
@@ -2122,7 +2122,7 @@ async fn publish_fresh_key_package_retries_the_same_durable_replacement() {
 async fn unsigned_key_package_replacement_recovers_after_restart_without_changing_authorship() {
     let dir = relaxed_storage_dir().unwrap();
     let database = dir.path().join("alice.sqlite");
-    let key = SqlCipherKey::new("marmot kp unsigned crash key").unwrap();
+    let key = raw_test_key("marmot kp unsigned crash key");
     let failing = PrepareFailsKeyPackages::default();
     let wall = Arc::new(TestWallClock::new(10_000));
     let monotonic = Arc::new(TestMonotonicClock::default());
@@ -2196,7 +2196,7 @@ async fn unsigned_key_package_replacement_recovers_after_restart_without_changin
 async fn missing_or_corrupt_private_bundle_is_not_reported_as_owned() {
     let dir = relaxed_storage_dir().unwrap();
     let database = dir.path().join("alice.sqlite");
-    let key = SqlCipherKey::new("marmot missing private bundle key").unwrap();
+    let key = raw_test_key("marmot missing private bundle key");
     let mut runtime = AccountDeviceRuntime::new(
         session(database.clone(), &key, b"alice"),
         RecordingAdapter::default(),
@@ -2230,7 +2230,7 @@ async fn missing_or_corrupt_private_bundle_is_not_reported_as_owned() {
 
     let corrupt_database = dir.path().join("corrupt.sqlite");
     let corrupt_key_text = "marmot corrupt private bundle key";
-    let corrupt_key = SqlCipherKey::new(corrupt_key_text).unwrap();
+    let corrupt_key = raw_test_key(corrupt_key_text);
     let mut corrupt_runtime = AccountDeviceRuntime::new(
         session(corrupt_database.clone(), &corrupt_key, b"corrupt-alice"),
         RecordingAdapter::default(),
@@ -2247,7 +2247,7 @@ async fn missing_or_corrupt_private_bundle_is_not_reported_as_owned() {
 
     let connection = rusqlite::Connection::open(&corrupt_database).unwrap();
     connection
-        .pragma_update(None, "key", corrupt_key_text)
+        .pragma_update(None, "key", corrupt_key.as_secret_str())
         .unwrap();
     assert_eq!(
         connection
@@ -2281,7 +2281,7 @@ async fn missing_or_corrupt_private_bundle_is_not_reported_as_owned() {
 #[tokio::test]
 async fn key_package_rotation_reuses_stable_slot_and_monotonically_advances_created_at() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot kp stable slot key").unwrap();
+    let key = raw_test_key("marmot kp stable slot key");
     let publisher = RecordingKeyPackages::default();
     let wall = Arc::new(TestWallClock::new(20_000));
     let mut runtime = AccountDeviceRuntime::new(
@@ -2319,7 +2319,7 @@ async fn key_package_rotation_reuses_stable_slot_and_monotonically_advances_crea
 #[tokio::test]
 async fn an_unannounced_key_package_never_reaches_the_slot() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot kp announcement gate key").unwrap();
+    let key = raw_test_key("marmot kp announcement gate key");
     let publisher = RecordingKeyPackages::default();
     let mut runtime = AccountDeviceRuntime::new(
         session(dir.path().join("alice.sqlite"), &key, b"alice"),
@@ -2353,7 +2353,7 @@ async fn an_unannounced_key_package_never_reaches_the_slot() {
 #[tokio::test]
 async fn key_package_first_ack_promotes_then_paused_maintenance_finishes_exact_fanout() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot kp independent fanout key").unwrap();
+    let key = raw_test_key("marmot kp independent fanout key");
     let database = dir.path().join("alice.sqlite");
     let publisher = PartialFanoutKeyPackages::default();
     let wall = Arc::new(TestWallClock::new(70_000));
@@ -2435,7 +2435,7 @@ async fn key_package_first_ack_promotes_then_paused_maintenance_finishes_exact_f
 #[tokio::test]
 async fn republish_key_package_resends_exact_authored_event_and_finishes_partial_fanout() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot kp republish key").unwrap();
+    let key = raw_test_key("marmot kp republish key");
     let database = dir.path().join("alice.sqlite");
     let publisher = PartialFanoutKeyPackages::default();
     let wall = Arc::new(TestWallClock::new(70_000));
@@ -2569,7 +2569,7 @@ async fn republish_key_package_resends_exact_authored_event_and_finishes_partial
 async fn republish_key_package_rejects_pending_replacement_without_publishing() {
     let dir = relaxed_storage_dir().unwrap();
     let database = dir.path().join("alice.sqlite");
-    let key = SqlCipherKey::new("marmot kp pending republish key").unwrap();
+    let key = raw_test_key("marmot kp pending republish key");
     let policy = StaticTransportRouting::new(vec![])
         .key_package_endpoints(vec![TransportEndpoint("wss://keys.example".into())]);
     let initial_publisher = RecordingKeyPackages::default();
@@ -2619,7 +2619,7 @@ async fn republish_key_package_rejects_pending_replacement_without_publishing() 
 async fn republish_key_package_falls_back_when_no_current_artifact_exists() {
     let dir = relaxed_storage_dir().unwrap();
     let database = dir.path().join("alice.sqlite");
-    let key = SqlCipherKey::new("marmot kp no artifact republish key").unwrap();
+    let key = raw_test_key("marmot kp no artifact republish key");
     let publisher = RecordingKeyPackages::default();
     let policy = StaticTransportRouting::new(vec![])
         .key_package_endpoints(vec![TransportEndpoint("wss://keys.example".into())]);
@@ -2664,7 +2664,7 @@ async fn republish_key_package_falls_back_when_no_current_artifact_exists() {
 #[tokio::test]
 async fn republish_key_package_reuses_current_artifact_when_refresh_is_due() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot kp refresh due republish key").unwrap();
+    let key = raw_test_key("marmot kp refresh due republish key");
     let publisher = RecordingKeyPackages::default();
     // The KeyPackage's lifetime comes from the system clock.
     let wall = Arc::new(TestWallClock::new(unix_now()));
@@ -2717,7 +2717,7 @@ async fn republish_key_package_reuses_current_artifact_when_refresh_is_due() {
 #[tokio::test]
 async fn republish_key_package_falls_back_when_current_ref_is_consumed() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot kp consumed republish key").unwrap();
+    let key = raw_test_key("marmot kp consumed republish key");
     let publisher = RecordingKeyPackages::default();
     let wall = Arc::new(TestWallClock::new(90_000));
     let mut runtime = AccountDeviceRuntime::new(
@@ -2765,7 +2765,7 @@ async fn republish_key_package_falls_back_when_current_ref_is_consumed() {
 #[tokio::test]
 async fn republish_key_package_reconciles_authoritative_targets_across_restart() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot kp routing reconcile key").unwrap();
+    let key = raw_test_key("marmot kp routing reconcile key");
     let database = dir.path().join("alice.sqlite");
     let publisher = PartialFanoutKeyPackages::default();
     let wall = Arc::new(TestWallClock::new(70_000));
@@ -2843,7 +2843,7 @@ async fn republish_key_package_reconciles_authoritative_targets_across_restart()
 #[tokio::test]
 async fn republish_key_package_reauthorizes_previously_removed_endpoint() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot kp routing reauthorize key").unwrap();
+    let key = raw_test_key("marmot kp routing reauthorize key");
     let database = dir.path().join("alice.sqlite");
     let publisher = RecordingKeyPackages::default();
     let wall = Arc::new(TestWallClock::new(70_000));
@@ -2928,7 +2928,7 @@ async fn republish_key_package_reauthorizes_previously_removed_endpoint() {
 #[tokio::test]
 async fn republish_key_package_persists_policy_removal_when_no_targets_remain() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot kp empty routing republish key").unwrap();
+    let key = raw_test_key("marmot kp empty routing republish key");
     let database = dir.path().join("alice.sqlite");
     let publisher = RecordingKeyPackages::default();
     let wall = Arc::new(TestWallClock::new(70_000));
@@ -2984,7 +2984,7 @@ async fn republish_key_package_persists_policy_removal_when_no_targets_remain() 
 #[tokio::test]
 async fn key_package_expiry_sweep_deletes_private_material_while_network_maintenance_is_paused() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot kp paused expiry key").unwrap();
+    let key = raw_test_key("marmot kp paused expiry key");
     let wall = Arc::new(TestWallClock::new(80_000));
     let mut runtime = AccountDeviceRuntime::new(
         session(dir.path().join("alice.sqlite"), &key, b"alice"),
@@ -3027,7 +3027,7 @@ async fn key_package_expiry_sweep_deletes_private_material_while_network_mainten
 #[tokio::test]
 async fn key_package_rotation_blocks_when_clock_rollback_exceeds_future_skew_allowance() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot kp rollback key").unwrap();
+    let key = raw_test_key("marmot kp rollback key");
     let publisher = RecordingKeyPackages::default();
     let wall = Arc::new(TestWallClock::new(50_000));
     let mut runtime = AccountDeviceRuntime::new(
@@ -3063,7 +3063,7 @@ async fn key_package_rotation_blocks_when_clock_rollback_exceeds_future_skew_all
 async fn consumed_last_resort_private_material_outlives_replacement_for_retention_window() {
     let dir = relaxed_storage_dir().unwrap();
     let alice_database = dir.path().join("alice.sqlite");
-    let key = SqlCipherKey::new("marmot consumed kp lifecycle key").unwrap();
+    let key = raw_test_key("marmot consumed kp lifecycle key");
     let initial_publisher = RecordingKeyPackages::default();
     let initial_policy = StaticTransportRouting::new(vec![])
         .key_package_endpoints(vec![TransportEndpoint("wss://keys.example".into())]);
@@ -3228,7 +3228,7 @@ fn retained_entry(
 #[tokio::test]
 async fn delayed_welcome_for_replaced_key_package_keeps_current_consumption() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot kp delayed retained welcome key").unwrap();
+    let key = raw_test_key("marmot kp delayed retained welcome key");
     let now = unix_now();
     let wall = Arc::new(TestWallClock::new(now));
     let mut runtime = AccountDeviceRuntime::new(
@@ -3302,7 +3302,7 @@ async fn delayed_welcome_for_replaced_key_package_keeps_current_consumption() {
 #[tokio::test]
 async fn publish_migrates_a_legacy_retained_consumption_marker_before_clearing_it() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot kp legacy marker key").unwrap();
+    let key = raw_test_key("marmot kp legacy marker key");
     let now = unix_now();
     let mut runtime = AccountDeviceRuntime::new(
         session(dir.path().join("alice.sqlite"), &key, b"alice"),
@@ -3344,7 +3344,7 @@ async fn publish_migrates_a_legacy_retained_consumption_marker_before_clearing_i
 #[tokio::test]
 async fn welcome_for_current_package_migrates_a_legacy_retained_marker_first() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot kp legacy marker ingest key").unwrap();
+    let key = raw_test_key("marmot kp legacy marker ingest key");
     let now = unix_now();
     let wall = Arc::new(TestWallClock::new(now));
     let mut runtime = AccountDeviceRuntime::new(
@@ -3402,7 +3402,7 @@ async fn welcome_for_current_package_migrates_a_legacy_retained_marker_first() {
 async fn pending_replacement_consumed_before_acknowledgement_is_due_after_promotion() {
     let dir = relaxed_storage_dir().unwrap();
     let alice_database = dir.path().join("alice.sqlite");
-    let key = SqlCipherKey::new("marmot kp consumed pending key").unwrap();
+    let key = raw_test_key("marmot kp consumed pending key");
     let policy = StaticTransportRouting::new(vec![])
         .key_package_endpoints(vec![TransportEndpoint("wss://keys.example".into())]);
     let mut initial = AccountDeviceRuntime::new(
@@ -3485,7 +3485,7 @@ async fn publish_fresh_key_package_retains_bundle_when_publish_fails_after_expos
     // and the account successfully joins it — which is only possible if the
     // private bundle survived in storage.
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot kp exposed retain key").unwrap();
+    let key = raw_test_key("marmot kp exposed retain key");
     let publisher = ExposedThenFailsKeyPackages::default();
     let policy = StaticTransportRouting::new(vec![TransportEndpoint("wss://inbox.example".into())])
         .key_package_endpoints(vec![TransportEndpoint("wss://keys.example".into())]);
@@ -3572,7 +3572,7 @@ async fn publish_fresh_key_package_retains_bundle_when_publish_fails_after_expos
 async fn post_join_rotation_does_not_block_application_send_and_returns_disposition() {
     let dir = relaxed_storage_dir().unwrap();
     let alice_database = dir.path().join("alice.sqlite");
-    let key = SqlCipherKey::new("marmot post join send key").unwrap();
+    let key = raw_test_key("marmot post join send key");
     let mut alice = session(alice_database.clone(), &key, b"alice");
     let alice_kp = alice.fresh_key_package().await.unwrap();
     let alice_id = alice.self_id();
@@ -3708,7 +3708,7 @@ async fn post_join_rotation_does_not_block_application_send_and_returns_disposit
 async fn a_post_join_history_fetch_outlives_commits_until_its_deadline() {
     let dir = relaxed_storage_dir().unwrap();
     let alice_database = dir.path().join("alice.sqlite");
-    let key = SqlCipherKey::new("marmot post join history key").unwrap();
+    let key = raw_test_key("marmot post join history key");
     let mut alice = session(alice_database.clone(), &key, b"alice");
     let alice_kp = alice.fresh_key_package().await.unwrap();
     let alice_id = alice.self_id();
@@ -3854,7 +3854,7 @@ async fn a_post_join_history_fetch_outlives_commits_until_its_deadline() {
 #[tokio::test]
 async fn create_group_publishes_welcome_and_confirms_pending_on_ack() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot create group key").unwrap();
+    let key = raw_test_key("marmot create group key");
     let mut bob_session = session(dir.path().join("bob.sqlite"), &key, b"bob");
     let bob_kp = bob_session.fresh_key_package().await.unwrap();
     let bob_id = bob_session.self_id();
@@ -3916,7 +3916,7 @@ async fn create_group_publishes_welcome_and_confirms_pending_on_ack() {
 async fn unhydrated_group_does_not_abort_periodic_maintenance_for_other_groups() {
     let dir = relaxed_storage_dir().unwrap();
     let database = dir.path().join("alice.sqlite");
-    let key = SqlCipherKey::new("marmot unhydrated sweep key").unwrap();
+    let key = raw_test_key("marmot unhydrated sweep key");
     let mut initial = AccountDeviceRuntime::new(
         current_session(database.clone(), &key, b"alice-unhydrated-sweep"),
         RecordingAdapter::default(),
@@ -3984,7 +3984,7 @@ async fn unhydrated_group_does_not_abort_periodic_maintenance_for_other_groups()
 async fn unhydrated_group_obligation_does_not_abort_the_sweep_for_other_groups() {
     let dir = relaxed_storage_dir().unwrap();
     let database = dir.path().join("alice.sqlite");
-    let key = SqlCipherKey::new("marmot unhydrated obligation key").unwrap();
+    let key = raw_test_key("marmot unhydrated obligation key");
     let mut initial = AccountDeviceRuntime::new(
         current_session(database.clone(), &key, b"alice-unhydrated-obligation"),
         RecordingAdapter::default(),
@@ -4225,7 +4225,7 @@ async fn maintenance_reconciles_restored_copy_from_final_canonical_membership() 
 #[tokio::test]
 async fn maintenance_fails_an_obligation_left_on_a_removed_copy() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot removed obligation key").unwrap();
+    let key = raw_test_key("marmot removed obligation key");
     let mut alice = current_session(dir.path().join("alice.sqlite"), &key, b"alice-removed-obl");
     let mut bob = current_session(dir.path().join("bob.sqlite"), &key, b"bob-removed-obl");
     let bob_kp = bob.fresh_key_package().await.unwrap();
@@ -4361,7 +4361,7 @@ async fn maintenance_fails_an_obligation_left_on_a_removed_copy() {
 #[tokio::test]
 async fn maintenance_waits_on_an_obligation_while_a_leave_is_pending() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot leaving obligation key").unwrap();
+    let key = raw_test_key("marmot leaving obligation key");
     let mut alice = current_session(dir.path().join("alice.sqlite"), &key, b"alice-leaving-obl");
     let mut bob = current_session(dir.path().join("bob.sqlite"), &key, b"bob-leaving-obl");
     let bob_kp = bob.fresh_key_package().await.unwrap();
@@ -4444,7 +4444,7 @@ async fn maintenance_waits_on_an_obligation_while_a_leave_is_pending() {
 #[tokio::test]
 async fn maintenance_waits_on_an_obligation_while_a_disband_is_in_progress() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot disbanding obligation key").unwrap();
+    let key = raw_test_key("marmot disbanding obligation key");
     let mut runtime = AccountDeviceRuntime::new(
         current_session(dir.path().join("alice.sqlite"), &key, b"alice-disband-obl"),
         RecordingAdapter::default(),
@@ -4569,7 +4569,7 @@ async fn manual_self_update_confirms_on_first_ack_and_retries_unacked_relays_aud
     let dir = relaxed_storage_dir().unwrap();
     let database = dir.path().join("alice.sqlite");
     let audit_path = dir.path().join("alice-audit.jsonl");
-    let key = SqlCipherKey::new("marmot manual maintenance key").unwrap();
+    let key = raw_test_key("marmot manual maintenance key");
     let initial_runtime = AccountDeviceRuntime::new(
         current_session(database.clone(), &key, b"alice"),
         RecordingAdapter::default(),
@@ -4792,7 +4792,7 @@ async fn manual_self_update_confirms_on_first_ack_and_retries_unacked_relays_aud
 async fn undelivered_commit_is_reported_and_holds_the_next_self_update_for_an_hour() {
     let dir = relaxed_storage_dir().unwrap();
     let database = dir.path().join("alice.sqlite");
-    let key = SqlCipherKey::new("marmot undelivered commit key").unwrap();
+    let key = raw_test_key("marmot undelivered commit key");
     let mut initial = current_session(database.clone(), &key, b"alice");
     let group_id = initial
         .create_group(CreateGroupRequest {
@@ -4915,7 +4915,7 @@ async fn undelivered_commit_is_reported_and_holds_the_next_self_update_for_an_ho
 async fn undelivered_commit_is_measured_from_its_first_acknowledgement() {
     let dir = relaxed_storage_dir().unwrap();
     let database = dir.path().join("alice.sqlite");
-    let key = SqlCipherKey::new("marmot late first ack key").unwrap();
+    let key = raw_test_key("marmot late first ack key");
     let mut initial = current_session(database.clone(), &key, b"alice");
     let group_id = initial
         .create_group(CreateGroupRequest {
@@ -5000,7 +5000,7 @@ async fn undelivered_commit_is_measured_from_its_first_acknowledgement() {
 async fn undelivered_commit_answers_for_an_unhydrated_group() {
     let dir = relaxed_storage_dir().unwrap();
     let database = dir.path().join("alice.sqlite");
-    let key = SqlCipherKey::new("marmot unhydrated delivery key").unwrap();
+    let key = raw_test_key("marmot unhydrated delivery key");
     let mut initial = current_session(database.clone(), &key, b"alice-unhydrated-delivery");
     initial
         .create_group(CreateGroupRequest {
@@ -5035,7 +5035,7 @@ async fn withdrawn_commit_is_not_reported_as_undelivered() {
 
     let dir = relaxed_storage_dir().unwrap();
     let database = dir.path().join("alice.sqlite");
-    let key = SqlCipherKey::new("marmot withdrawn owed commit key").unwrap();
+    let key = raw_test_key("marmot withdrawn owed commit key");
     let mut initial = current_session(database.clone(), &key, b"alice");
     let group_id = initial
         .create_group(CreateGroupRequest {
@@ -5103,7 +5103,7 @@ async fn legacy_self_update_fanout_retries_after_lost_confirmation_marker() {
     let dir = relaxed_storage_dir().unwrap();
     let database = dir.path().join("alice.sqlite");
     let audit_path = dir.path().join("alice-audit.jsonl");
-    let key = SqlCipherKey::new("marmot legacy marker key").unwrap();
+    let key = raw_test_key("marmot legacy marker key");
     let mut initial = current_session(database.clone(), &key, b"alice");
     let group_id = initial
         .create_group(CreateGroupRequest {
@@ -5253,7 +5253,7 @@ async fn legacy_self_update_fanout_retries_after_lost_confirmation_marker() {
 async fn legacy_self_update_stays_pending_when_a_retry_reaches_no_relay() {
     let dir = relaxed_storage_dir().unwrap();
     let database = dir.path().join("alice.sqlite");
-    let key = SqlCipherKey::new("marmot legacy unsent retry key").unwrap();
+    let key = raw_test_key("marmot legacy unsent retry key");
     let mut initial = current_session(database.clone(), &key, b"alice");
     let group_id = initial
         .create_group(CreateGroupRequest {
@@ -5385,7 +5385,7 @@ async fn legacy_self_update_stays_pending_when_a_retry_reaches_no_relay() {
 #[tokio::test]
 async fn adapter_publish_failure_records_per_relay_causes() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot adapter failure cause key").unwrap();
+    let key = raw_test_key("marmot adapter failure cause key");
     let audit_path = dir.path().join("audit.jsonl");
     let mut bob_session = current_session(dir.path().join("bob.sqlite"), &key, b"bob");
     let bob_kp = bob_session.fresh_key_package().await.unwrap();
@@ -5502,7 +5502,7 @@ async fn adapter_publish_failure_records_per_relay_causes() {
 #[tokio::test]
 async fn ambiguous_self_update_exposure_survives_restart_and_respects_retry_backoff() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot ambiguous self update key").unwrap();
+    let key = raw_test_key("marmot ambiguous self update key");
     let database = dir.path().join("alice.sqlite");
     let mut initial = current_session(database.clone(), &key, b"alice");
     let created = initial
@@ -5655,7 +5655,7 @@ async fn ambiguous_self_update_exposure_survives_restart_and_respects_retry_back
 #[tokio::test]
 async fn frozen_self_update_publish_failure_records_per_relay_causes() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot frozen failure cause key").unwrap();
+    let key = raw_test_key("marmot frozen failure cause key");
     let database = dir.path().join("alice.sqlite");
     let audit_path = dir.path().join("audit.jsonl");
     let mut initial = current_session(database.clone(), &key, b"alice");
@@ -5880,7 +5880,7 @@ async fn frozen_self_update_publish_failure_records_per_relay_causes() {
 #[tokio::test]
 async fn create_group_rolls_back_pending_when_publish_acks_are_insufficient() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot rollback key").unwrap();
+    let key = raw_test_key("marmot rollback key");
     let mut bob_session = session(dir.path().join("bob.sqlite"), &key, b"bob");
     let bob_kp = bob_session.fresh_key_package().await.unwrap();
     let bob_id = bob_session.self_id();
@@ -5924,7 +5924,7 @@ async fn create_group_rolls_back_pending_when_publish_acks_are_insufficient() {
 #[tokio::test]
 async fn create_group_with_best_effort_acks_rolls_back_when_nothing_accepted() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot best effort key").unwrap();
+    let key = raw_test_key("marmot best effort key");
     let mut bob_session = session(dir.path().join("bob.sqlite"), &key, b"bob");
     let bob_kp = bob_session.fresh_key_package().await.unwrap();
     let bob_id = bob_session.self_id();
@@ -5973,7 +5973,7 @@ async fn create_group_with_best_effort_acks_rolls_back_when_nothing_accepted() {
 #[tokio::test]
 async fn create_group_stops_welcome_publish_after_unexposed_failure() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot create stop key").unwrap();
+    let key = raw_test_key("marmot create stop key");
     let mut bob_session = session(dir.path().join("bob.sqlite"), &key, b"bob");
     let mut carol_session = session(dir.path().join("carol.sqlite"), &key, b"carol");
     let bob_kp = bob_session.fresh_key_package().await.unwrap();
@@ -6029,7 +6029,7 @@ async fn create_group_stops_welcome_publish_after_unexposed_failure() {
 async fn current_founding_welcomes_publish_with_bounded_concurrency() {
     for recipient_count in [1usize, 5, 20] {
         let dir = relaxed_storage_dir().unwrap();
-        let key = SqlCipherKey::new(format!("bounded Welcome key {recipient_count}")).unwrap();
+        let key = raw_test_key(format!("bounded Welcome key {recipient_count}"));
         let mut members = Vec::with_capacity(recipient_count);
         let mut policy = StaticTransportRouting::new(vec![TransportEndpoint(
             "wss://alice-inbox.example".into(),
@@ -6096,7 +6096,7 @@ async fn current_founding_welcomes_publish_with_bounded_concurrency() {
 #[tokio::test]
 async fn current_founding_welcomes_survive_restart_before_publication() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot current founding prepare crash key").unwrap();
+    let key = raw_test_key("marmot current founding prepare crash key");
     let mut bob_session =
         current_session(dir.path().join("bob-prepare.sqlite"), &key, b"bob-prepare");
     let mut carol_session = current_session(
@@ -6166,7 +6166,7 @@ async fn current_founding_welcomes_survive_restart_before_publication() {
 #[tokio::test]
 async fn current_founding_create_keeps_group_when_every_welcome_delivery_fails() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot current founding delivery key").unwrap();
+    let key = raw_test_key("marmot current founding delivery key");
     let mut bob_session = current_session(dir.path().join("bob.sqlite"), &key, b"bob-current");
     let mut carol_session =
         current_session(dir.path().join("carol.sqlite"), &key, b"carol-current");
@@ -6334,7 +6334,7 @@ async fn current_founding_create_keeps_group_when_every_welcome_delivery_fails()
 #[tokio::test]
 async fn current_founding_welcome_finish_failure_still_reconciles_later_recipients() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot current founding finish failure key").unwrap();
+    let key = raw_test_key("marmot current founding finish failure key");
     let mut bob_session =
         current_session(dir.path().join("bob-finish.sqlite"), &key, b"bob-finish");
     let mut carol_session = current_session(
@@ -6511,7 +6511,7 @@ async fn current_founding_welcome_finish_failure_still_reconciles_later_recipien
 #[tokio::test]
 async fn create_group_confirms_pending_when_welcome_was_partially_exposed() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot partial create key").unwrap();
+    let key = raw_test_key("marmot partial create key");
     let mut bob_session = session(dir.path().join("bob.sqlite"), &key, b"bob");
     let bob_kp = bob_session.fresh_key_package().await.unwrap();
     let bob_id = bob_session.self_id();
@@ -6582,7 +6582,7 @@ async fn create_group_confirms_pending_when_welcome_was_partially_exposed() {
 #[tokio::test]
 async fn group_evolution_confirms_commit_when_welcome_publish_fails() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot evolution partial publish key").unwrap();
+    let key = raw_test_key("marmot evolution partial publish key");
     let mut alice_session = session(dir.path().join("alice.sqlite"), &key, b"alice");
     let mut bob_session = session(dir.path().join("bob.sqlite"), &key, b"bob");
     let mut carol_session = session(dir.path().join("carol.sqlite"), &key, b"carol");
@@ -6718,7 +6718,7 @@ async fn group_evolution_confirms_commit_when_welcome_publish_fails() {
 #[tokio::test]
 async fn group_evolution_confirms_pending_when_commit_was_partially_exposed() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot evolution partial commit key").unwrap();
+    let key = raw_test_key("marmot evolution partial commit key");
     let mut alice_session = session(dir.path().join("alice.sqlite"), &key, b"alice");
     let mut bob_session = session(dir.path().join("bob.sqlite"), &key, b"bob");
     let mut carol_session = session(dir.path().join("carol.sqlite"), &key, b"carol");
@@ -6842,7 +6842,7 @@ async fn drain_surfaces_hydration_quarantine_without_inbound_delivery() {
     use storage_sqlite::SqliteAccountStorage;
 
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot drain quarantine key").unwrap();
+    let key = raw_test_key("marmot drain quarantine key");
     let db_path = dir.path().join("alice.sqlite");
 
     // Create a healthy account DB so the schema exists, then close it.
@@ -6939,7 +6939,7 @@ async fn drain_surfaces_hydration_quarantine_without_inbound_delivery() {
 #[tokio::test]
 async fn auto_publish_confirms_pending_when_commit_was_partially_exposed() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot auto publish partial key").unwrap();
+    let key = raw_test_key("marmot auto publish partial key");
 
     // Build alice (admin) and bob with the MIP-03 self-remove feature so a
     // `Leave` from bob becomes a remove *proposal* that alice auto-commits.
@@ -7088,7 +7088,7 @@ fn app_payload_for(sender_hex: &str, payload: impl AsRef<[u8]>) -> Vec<u8> {
 #[tokio::test]
 async fn published_app_messages_carry_exact_source_state_and_adapter_identity() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot published app metadata key").unwrap();
+    let key = raw_test_key("marmot published app metadata key");
     let mut supported = default_group_components();
     supported.insert(GROUP_MESSAGE_RETENTION_COMPONENT_ID);
     let alice_path = dir.path().join("alice-published-app.sqlite");
@@ -7270,7 +7270,7 @@ async fn published_app_messages_carry_exact_source_state_and_adapter_identity() 
 #[tokio::test]
 async fn fanout_staging_failure_rolls_back_pending_mls_state() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot fanout staging rollback key").unwrap();
+    let key = raw_test_key("marmot fanout staging rollback key");
     let mut alice = session(
         dir.path().join("alice-stage-rollback.sqlite"),
         &key,
@@ -7361,7 +7361,7 @@ async fn rejected_self_update_publication_rolls_back_instead_of_holding_pending_
     // when the adapter *errors*, a relay may hold the event, so the same staged
     // commit deliberately keeps its obligation instead of risking a fork.
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot rejected self update key").unwrap();
+    let key = raw_test_key("marmot rejected self update key");
     let database = dir.path().join("alice.sqlite");
     let mut initial = current_session(database.clone(), &key, b"alice");
     let created = initial
@@ -7594,7 +7594,7 @@ async fn maintenance_supersedes_an_evolution_whose_withdrawal_announcement_was_l
     use storage_sqlite::SqliteAccountStorage;
 
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot crash-lost withdrawal key").unwrap();
+    let key = raw_test_key("marmot crash-lost withdrawal key");
     let database = dir.path().join("alice.sqlite");
     let adapter = RecordingAdapter::default();
     let wall = Arc::new(TestWallClock::new(120_000));
@@ -7710,7 +7710,7 @@ async fn maintenance_leaves_an_evolution_alone_while_its_commit_is_still_live() 
     use cgka_traits::maintenance::GroupEvolutionPhase;
 
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot live commit evolution key").unwrap();
+    let key = raw_test_key("marmot live commit evolution key");
     let database = dir.path().join("alice.sqlite");
     let adapter = RecordingAdapter::default();
     let wall = Arc::new(TestWallClock::new(120_000));
@@ -7769,7 +7769,7 @@ async fn maintenance_supersedes_an_in_flight_evolution_whose_commit_reads_parked
     use storage_sqlite::SqliteAccountStorage;
 
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot in-flight withdrawal key").unwrap();
+    let key = raw_test_key("marmot in-flight withdrawal key");
     let database = dir.path().join("alice.sqlite");
     let adapter = RecordingAdapter::default();
     let wall = Arc::new(TestWallClock::new(120_000));
@@ -7852,7 +7852,7 @@ async fn maintenance_supersession_leaves_a_failed_obligation_terminal() {
     use storage_sqlite::SqliteAccountStorage;
 
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot failed obligation key").unwrap();
+    let key = raw_test_key("marmot failed obligation key");
     let database = dir.path().join("alice.sqlite");
     let adapter = RecordingAdapter::default();
     let wall = Arc::new(TestWallClock::new(120_000));
@@ -7978,7 +7978,7 @@ async fn manual_only_group_runtime(
 ) {
     let dir = relaxed_storage_dir().unwrap();
     let database = dir.path().join("alice.sqlite");
-    let key = SqlCipherKey::new("marmot maintenance timing group key").unwrap();
+    let key = raw_test_key("marmot maintenance timing group key");
     let mut initial_runtime = AccountDeviceRuntime::new(
         current_session(database.clone(), &key, b"alice"),
         RecordingAdapter::default(),
@@ -8222,7 +8222,7 @@ async fn later_restoration_reschedules_periodic_maintenance_without_reviving_fai
             );
             let storage = SqliteAccountStorage::open_encrypted(
                 dir.path().join("alice.sqlite"),
-                &SqlCipherKey::new("marmot maintenance timing group key").unwrap(),
+                &raw_test_key("marmot maintenance timing group key"),
             )
             .unwrap();
             let mut state = runtime
@@ -8398,7 +8398,7 @@ async fn restore_fault_keeps_effects() {
             let database = dir.path().join("alice.sqlite");
             storage_sqlite::expect_uncounted_writes_for_test(&database);
             let key_text = "marmot maintenance timing group key";
-            let key = SqlCipherKey::new(key_text).unwrap();
+            let key = raw_test_key(key_text);
             let storage = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
             let wall = Arc::new(TestWallClock::new(100_000));
             runtime = runtime.with_maintenance_sources(
@@ -8481,7 +8481,9 @@ async fn restore_fault_keeps_effects() {
             );
             if announce {
                 let connection = rusqlite::Connection::open(&database).unwrap();
-                connection.pragma_update(None, "key", key_text).unwrap();
+                connection
+                    .pragma_update(None, "key", key.as_secret_str())
+                    .unwrap();
                 connection
                     .execute_batch(
                         "CREATE TRIGGER fail_restoration_deadline
@@ -8691,7 +8693,7 @@ async fn periodic_fault_keeps_effects() {
         let database = dir.path().join("alice.sqlite");
         storage_sqlite::expect_uncounted_writes_for_test(&database);
         let key_text = "marmot maintenance timing group key";
-        let key = SqlCipherKey::new(key_text).unwrap();
+        let key = raw_test_key(key_text);
         let wall = Arc::new(TestWallClock::new(100_000));
         runtime = runtime.with_maintenance_sources(
             wall.clone(),
@@ -8719,7 +8721,9 @@ async fn periodic_fault_keeps_effects() {
         wall.set(confirmed_at.0);
 
         let connection = rusqlite::Connection::open(&database).unwrap();
-        connection.pragma_update(None, "key", key_text).unwrap();
+        connection
+            .pragma_update(None, "key", key.as_secret_str())
+            .unwrap();
         connection
             .execute_batch(
                 "CREATE TRIGGER fail_completed_rotation
@@ -8801,7 +8805,7 @@ async fn periodic_fault_keeps_effects() {
 #[tokio::test]
 async fn an_offline_key_package_publication_is_due_at_its_backoff() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot kp offline backoff key").unwrap();
+    let key = raw_test_key("marmot kp offline backoff key");
     let policy = StaticTransportRouting::new(vec![TransportEndpoint("wss://inbox.example".into())])
         .key_package_endpoints(vec![TransportEndpoint("wss://keys.example".into())]);
     let wall = Arc::new(TestWallClock::new(100_000));
@@ -8838,7 +8842,7 @@ async fn an_offline_key_package_publication_is_due_at_its_backoff() {
 #[tokio::test]
 async fn owed_work_has_no_due_time_and_a_pause_owes_no_new_key_package() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot owed without time key").unwrap();
+    let key = raw_test_key("marmot owed without time key");
     let mut runtime = AccountDeviceRuntime::new(
         session(dir.path().join("alice.sqlite"), &key, b"alice"),
         RecordingAdapter::default(),
@@ -8864,7 +8868,7 @@ async fn owed_work_has_no_due_time_and_a_pause_owes_no_new_key_package() {
 #[tokio::test]
 async fn an_overdue_component_recheck_is_owed_not_due_now() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot overdue recheck key").unwrap();
+    let key = raw_test_key("marmot overdue recheck key");
     let start = 100_000u64;
     let wall = Arc::new(TestWallClock::new(start));
     let monotonic = Arc::new(TestMonotonicClock::default());
@@ -8925,7 +8929,7 @@ async fn an_overdue_component_recheck_is_owed_not_due_now() {
 #[tokio::test]
 async fn a_published_key_package_with_a_refused_relay_is_due_at_its_backoff() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot kp partial backoff key").unwrap();
+    let key = raw_test_key("marmot kp partial backoff key");
     let policy = StaticTransportRouting::new(vec![TransportEndpoint("wss://inbox.example".into())])
         .key_package_endpoints(vec![
             TransportEndpoint("wss://keys-a.example".into()),
@@ -8960,7 +8964,7 @@ async fn runtime_ciphersuite_accessors_and_chosen_id_group_creation() {
     use cgka_traits::DEFAULT_CIPHERSUITE_ID;
 
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot runtime ciphersuites").unwrap();
+    let key = raw_test_key("marmot runtime ciphersuites");
     let policy = StaticTransportRouting::new(vec![TransportEndpoint("wss://inbox.example".into())]);
     let mut runtime = AccountDeviceRuntime::new(
         current_session(dir.path().join("alice.sqlite"), &key, b"alice"),
@@ -9034,7 +9038,7 @@ async fn runtime_ciphersuite_accessors_and_chosen_id_group_creation() {
 async fn retrying_maintenance_obligation_resets_to_quiet_on_peer_state_bearing_input() {
     let dir = relaxed_storage_dir().unwrap();
     let database = dir.path().join("alice.sqlite");
-    let key = SqlCipherKey::new("marmot retry quiet reset key").unwrap();
+    let key = raw_test_key("marmot retry quiet reset key");
     let mut initial = AccountDeviceRuntime::new(
         current_session(database.clone(), &key, b"alice"),
         RecordingAdapter::default(),
@@ -9189,7 +9193,7 @@ async fn retrying_maintenance_obligation_resets_to_quiet_on_peer_state_bearing_i
 async fn large_group_post_join_jitter_scales_with_member_count_and_rearms_when_stale() {
     let dir = relaxed_storage_dir().unwrap();
     let database = dir.path().join("founder.sqlite");
-    let key = SqlCipherKey::new("marmot large post join jitter key").unwrap();
+    let key = raw_test_key("marmot large post join jitter key");
     let mut founder = AccountDeviceRuntime::new(
         current_session(database.clone(), &key, b"founder"),
         RecordingAdapter::default(),
@@ -9405,7 +9409,7 @@ async fn paused_prepared_only_publish_and_maintenance_defer_when_clock_hits_not_
     }
 
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot kp paused prepared-only boundary").unwrap();
+    let key = raw_test_key("marmot kp paused prepared-only boundary");
     let database = dir.path().join("alice.sqlite");
     let publisher = FlakyKeyPackages::new(1);
     let start = unix_now();

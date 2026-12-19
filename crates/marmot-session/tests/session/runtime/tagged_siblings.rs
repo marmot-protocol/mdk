@@ -53,7 +53,7 @@ mod tagged_siblings {
         AccountDeviceSession::open(
             SessionConfig::new(
                 dir.path().join(format!("{name}.sqlite")),
-                SqlCipherKey::new("tagged siblings").unwrap(),
+                raw_test_key("tagged siblings"),
                 pad32(account),
                 Box::new(transport_nostr_peeler::NostrMlsPeeler::default()),
                 Arc::new(nostr_sealer(account)),

@@ -51,7 +51,7 @@ fn nostr_welcome_session(
     AccountDeviceSession::open(
         SessionConfig::new(
             path,
-            SqlCipherKey::new(key.as_secret_str()).unwrap(),
+            duplicate_test_key(key),
             pad32(identity),
             Box::new(MockPeeler),
             Arc::new(NostrWelcomeSealer),
@@ -95,7 +95,7 @@ fn current_nostr_welcome_config(
 ) -> SessionConfig {
     SessionConfig::new(
         path,
-        SqlCipherKey::new(key.as_secret_str()).unwrap(),
+        duplicate_test_key(key),
         pad32(identity),
         Box::new(MockPeeler),
         Arc::new(NostrWelcomeSealer),
@@ -154,7 +154,7 @@ async fn invite_carol_through(
     adapter: RecordingAdapter,
     carol_inboxes: Vec<TransportEndpoint>,
 ) -> (OwedInviteWelcome, AccountDeviceEffects) {
-    let key = SqlCipherKey::new("marmot welcome withdrawal key").unwrap();
+    let key = raw_test_key("marmot welcome withdrawal key");
     let mut alice = nostr_welcome_session(dir.join("alice.sqlite"), &key, b"alice-withdrawal");
     let mut bob = nostr_welcome_session(dir.join("bob.sqlite"), &key, b"bob-withdrawal");
     let mut carol = nostr_welcome_session(dir.join("carol.sqlite"), &key, b"carol-withdrawal");
@@ -363,7 +363,7 @@ async fn withdrawn_staged_welcome_stays_unpublished_after_its_commit_confirms() 
     let dir = relaxed_storage_dir().unwrap();
     let alice_path = dir.path().join("alice-staged-withdrawal.sqlite");
     let key_text = "marmot staged withdrawal key";
-    let key = SqlCipherKey::new(key_text).unwrap();
+    let key = raw_test_key(key_text);
     let mut alice = session(&alice_path, &key, b"alice-staged-withdrawal");
     let mut bob = session(
         dir.path().join("bob-staged-withdrawal.sqlite"),
@@ -452,7 +452,7 @@ async fn withdrawn_staged_welcome_stays_unpublished_after_its_commit_confirms() 
     adapter.accept_only_endpoints(vec![group_endpoint, inbox_endpoint]);
     let reopened = session(
         &alice_path,
-        &SqlCipherKey::new(key_text).unwrap(),
+        &raw_test_key(key_text),
         b"alice-staged-withdrawal",
     );
     let mut restarted = AccountDeviceRuntime::new(
@@ -598,7 +598,7 @@ async fn detached_startup_retry_skips_a_welcome_withdrawn_before_it_runs() {
 #[tokio::test]
 async fn detached_startup_retry_skips_a_queued_welcome_withdrawn_while_it_runs() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot queued withdrawal key").unwrap();
+    let key = raw_test_key("marmot queued withdrawal key");
     let mut members = Vec::new();
     let mut policy =
         StaticTransportRouting::new(vec![TransportEndpoint("wss://alice-inbox.example".into())]);
@@ -699,7 +699,7 @@ async fn detached_startup_retry_skips_a_queued_welcome_withdrawn_while_it_runs()
 #[tokio::test]
 async fn legacy_create_welcome_cannot_be_withdrawn() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot legacy withdrawal key").unwrap();
+    let key = raw_test_key("marmot legacy withdrawal key");
     let mut alice = session(dir.path().join("alice.sqlite"), &key, b"alice-legacy");
     let mut bob = session(dir.path().join("bob.sqlite"), &key, b"bob-legacy");
     let created = alice
@@ -752,7 +752,7 @@ async fn welcome_is_withdrawn_before_its_group_is_hydrated() {
 async fn withdraw_before_hydration(past_deadline: bool) {
     let dir = relaxed_storage_dir().unwrap();
     let database = dir.path().join("alice.sqlite");
-    let key = SqlCipherKey::new("marmot unhydrated withdrawal key").unwrap();
+    let key = raw_test_key("marmot unhydrated withdrawal key");
     let mut bob = current_session(dir.path().join("bob.sqlite"), &key, b"bob-unhydrated");
     let bob_inbox = TransportEndpoint("wss://bob-inbox.example".into());
     let policy =
@@ -894,7 +894,7 @@ async fn withdraw_before_hydration(past_deadline: bool) {
 #[tokio::test]
 async fn a_link_welcome_is_never_published_from_its_deadline_on() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot link welcome deadline key").unwrap();
+    let key = raw_test_key("marmot link welcome deadline key");
     let wall = Arc::new(TestWallClock::new(300_000));
     let mut alice = AccountDeviceSession::open(
         mock_session_config(dir.path().join("alice.sqlite"), &key, b"alice-deadline", Arc::new(MockSealer))
@@ -1002,7 +1002,7 @@ async fn a_link_welcome_is_never_published_from_its_deadline_on() {
 #[tokio::test]
 async fn an_expired_link_welcome_is_audited_once_across_restarts() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot expired link audit key").unwrap();
+    let key = raw_test_key("marmot expired link audit key");
     let alice_path = dir.path().join("alice.sqlite");
     let mut alice = AccountDeviceSession::open(
         current_nostr_welcome_config(&alice_path, &key, b"alice-expired-link")
@@ -1127,7 +1127,7 @@ struct LinkWelcome {
 /// link's delivery deadline, 300_100. Bob's inbox relay accepts it only when
 /// `bob_accepts`.
 async fn link_welcome(dir: &std::path::Path, bob_accepts: bool) -> LinkWelcome {
-    let key = SqlCipherKey::new("marmot link deadline pass key").unwrap();
+    let key = raw_test_key("marmot link deadline pass key");
     let wall = Arc::new(TestWallClock::new(300_000));
     let mut alice = AccountDeviceSession::open(
         current_nostr_welcome_config(dir.join("alice.sqlite"), &key, b"alice-pass")
