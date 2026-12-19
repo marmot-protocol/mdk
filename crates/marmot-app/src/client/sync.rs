@@ -9714,7 +9714,7 @@ mod tests {
             .account_delivery_queue_depth
     }
 
-    async fn queue_and_pause<'a>(
+    async fn queue_and_wait<'a>(
         app: &MarmotApp,
         deliveries: impl IntoIterator<Item = &'a cgka_traits::TransportDelivery>,
         expected: usize,
@@ -9732,7 +9732,6 @@ mod tests {
         })
         .await
         .expect(reason);
-        tokio::time::pause();
     }
 
     fn assert_cursor_advanced(app: &MarmotApp, cursor_before: u64) {
@@ -9774,7 +9773,8 @@ mod tests {
         // 1. Continuous novel input (20 queued > ORDINARY_DRAIN_MAX_ITEMS=16):
         //    first slice must bound work without settling/advancing the
         //    persisted cursor or dropping input.
-        queue_and_pause(&app, novel_20, 20, "20 novel deliveries queued").await;
+        queue_and_wait(&app, novel_20, 20, "20 novel deliveries queued").await;
+        tokio::time::pause();
 
         let first_slice = alice.sync_sdk_relay(None).await.unwrap();
         assert_eq!(
@@ -9817,7 +9817,8 @@ mod tests {
         // 2. Continuous already-received (skipped) input (20 queued): skip loop
         //    path must also obey the work quantum.
         tokio::time::resume();
-        queue_and_pause(&app, novel_20, 20, "20 skipped deliveries queued").await;
+        queue_and_wait(&app, novel_20, 20, "20 skipped deliveries queued").await;
+        tokio::time::pause();
 
         let skipped_slice = alice.sync_sdk_relay(None).await.unwrap();
         assert!(skipped_slice.messages.is_empty());
@@ -9835,7 +9836,8 @@ mod tests {
             .iter()
             .zip(extra_12)
             .flat_map(|(old, new)| [old, new]);
-        queue_and_pause(&app, mixed, 24, "24 mixed deliveries queued").await;
+        queue_and_wait(&app, mixed, 24, "24 mixed deliveries queued").await;
+        tokio::time::pause();
 
         let mixed_first = alice.sync_sdk_relay(None).await.unwrap();
         assert!(
@@ -9925,7 +9927,8 @@ mod tests {
     async fn one_shot_drain_cancellation_preserves_ingested_summary_on_client() {
         let (_dir, app, mut alice, _cursor_before, deliveries, texts) =
             build_two_party_drain_fixture(20).await;
-        queue_and_pause(&app, &deliveries, 20, "20 deliveries queued").await;
+        queue_and_wait(&app, &deliveries, 20, "20 deliveries queued").await;
+        tokio::time::pause();
 
         // Cancel the one-shot drain that `run_key_package_catch_up` wraps in
         // a 15 s timeout during the post-delivery quiet wait after more than
@@ -9956,13 +9959,15 @@ mod tests {
     }
 
     #[cfg(feature = "test-policy-overrides")]
+    // Pauses the clock, which needs the current-thread runtime.
     #[tokio::test(flavor = "current_thread")]
     async fn failed_checkpoint_after_yielded_slice_audits_durable_cursor_bounds() {
         let config = crate::MarmotAppConfig::default().with_dev_fail_sync_before_boundary_save(2);
         let (_dir, app, mut alice, cursor_before, deliveries, _texts) =
             build_two_party_drain_fixture_with_config(6, config, true).await;
 
-        queue_and_pause(&app, &deliveries, 6, "6 deliveries queued").await;
+        queue_and_wait(&app, &deliveries, 6, "6 deliveries queued").await;
+        tokio::time::pause();
 
         // Slice 1 yields at 2 deliveries (`2 > 2` is false, so its non-settling
         // checkpoint succeeds). In-memory `last_transport_timestamp` advances
@@ -10019,12 +10024,14 @@ mod tests {
         }
     }
 
+    // Pauses the clock, which needs the current-thread runtime.
     #[tokio::test(flavor = "current_thread")]
     async fn native_turn_between_yielded_slices_cannot_promote_unsettled_ordinary_cursor() {
         let (_dir, app, mut alice, cursor_before, deliveries, _texts) =
             build_two_party_drain_fixture(2).await;
 
-        queue_and_pause(&app, &deliveries, 2, "2 deliveries queued").await;
+        queue_and_wait(&app, &deliveries, 2, "2 deliveries queued").await;
+        tokio::time::pause();
 
         // Slice 1 yields at 2 deliveries, emptying the ordinary queue while
         // raising in-memory `state.last_transport_timestamp` above the durable

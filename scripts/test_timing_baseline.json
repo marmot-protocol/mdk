@@ -122,10 +122,10 @@
     },
     "crates/marmot-app/src/client/sync/projection_retry_tests.rs": {
       "sleep": 3,
-      "short_timeout": 3
+      "short_timeout": 2
     },
     "crates/marmot-app/src/client/upload_cleanup_tests.rs": {
-      "sleep": 8
+      "sleep": 6
     },
     "crates/marmot-app/src/directory_tests/search.rs": {
       "sleep": 1
