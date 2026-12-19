@@ -136,15 +136,44 @@ impl Fixture {
 
     fn activation(
         &self,
-        inbox: &[String],
+        inbox: &[impl AsRef<str>],
         groups: Vec<TransportGroupSubscription>,
     ) -> TransportAccountActivation {
         TransportAccountActivation {
             account_id: self.account.clone(),
-            inbox_endpoints: inbox.iter().cloned().map(TransportEndpoint).collect(),
+            inbox_endpoints: inbox
+                .iter()
+                .map(|url| TransportEndpoint(url.as_ref().to_owned()))
+                .collect(),
             group_subscriptions: groups,
             since: None,
         }
+    }
+
+    async fn publisher(&self) -> Client {
+        let publisher = Client::default();
+        publisher
+            .add_relay(self.upstream_url.as_str())
+            .await
+            .unwrap();
+        publisher.connect().await;
+        publisher
+    }
+
+    async fn activate_groups(&self, url: &str, count: usize) {
+        self.adapter
+            .activate_account(self.activation(&[url], groups(count, url)))
+            .await
+            .unwrap();
+    }
+
+    async fn dispatch(&self, notification: NostrSdkNotification) {
+        assert!(
+            !dispatch_sdk_replay(notification, &self.adapter, None, &|reason| self
+                .sdk
+                .subscription_refusal(reason))
+            .await
+        );
     }
 
     async fn store_group_events(&self, count: usize) {
@@ -316,10 +345,7 @@ async fn a_thousand_groups_fit_in_a_few_reqs_and_every_group_delivers() {
         }
     });
     let url = fx.limit.url();
-    fx.adapter
-        .activate_account(fx.activation(std::slice::from_ref(&url), groups(G, &url)))
-        .await
-        .unwrap();
+    fx.activate_groups(&url, G).await;
     let delivered = delivered_groups(&fx.adapter, G, Duration::from_secs(20)).await;
     let stats = fx.limit.wait_quiet(QUIET, SETTLE_TIMEOUT).await;
     let eose = fx.adapter.account_subscription_eose(&fx.account).await;
@@ -444,18 +470,31 @@ async fn run_compare_pass(
     (report.end, sink.0)
 }
 
+async fn compare_empty(relay: &SdkSweepRelay, index: usize) -> CompareReply {
+    CompareRelay::compare(
+        relay,
+        compare_route(index),
+        compare_range(),
+        &[],
+        COMPARE_SET_LIMIT,
+    )
+    .await
+}
+
+fn timed_event(keys: &Keys, content: impl Into<String>, timestamp: u64) -> Event {
+    EventBuilder::new(Kind::MlsGroupMessage, content.into())
+        .tags([Tag::custom("h", [hex::encode(route(0))])])
+        .custom_created_at(nostr_sdk::prelude::Timestamp::from_secs(timestamp))
+        .finalize(keys)
+        .unwrap()
+}
+
 async fn store_timed_events(database: &MemoryDatabase, count: usize) {
-    let keys = Keys::generate();
-    for index in 0..count {
-        let event = EventBuilder::new(Kind::MlsGroupMessage, format!("history-{index}"))
-            .tags([Tag::custom("h", [hex::encode(route(0))])])
-            .custom_created_at(nostr_sdk::prelude::Timestamp::from_secs(
-                1_700_000_000 + index as u64,
-            ))
-            .finalize(&keys)
-            .unwrap();
-        database.save_event(&event).await.unwrap();
-    }
+    store_events_at(
+        database,
+        (0..count).map(|index| 1_700_000_000 + index as u64),
+    )
+    .await;
 }
 
 /// A NIP-77 comparison (NEG-OPEN plus exact-ID fetches) sends production-shaped
@@ -501,10 +540,7 @@ async fn reconciliation_on_a_full_socket_under_both_neg_policies() {
         .await;
         store_timed_events(&fx.database, 20).await;
         let url = fx.limit.url();
-        fx.adapter
-            .activate_account(fx.activation(std::slice::from_ref(&url), groups(199, &url)))
-            .await
-            .unwrap();
+        fx.activate_groups(&url, 199).await;
         fx.limit.wait_quiet(QUIET, SETTLE_TIMEOUT).await;
         let (end, events) =
             run_compare_pass(&fx, &url, Duration::from_secs(2), SETTLE_TIMEOUT).await;
@@ -552,10 +588,7 @@ async fn recovery_finds_room_beside_199_batched_groups() {
     let fx = Fixture::new(LimitConfig::default(), false).await;
     store_timed_events(&fx.database, 20).await;
     let url = fx.limit.url();
-    fx.adapter
-        .activate_account(fx.activation(std::slice::from_ref(&url), groups(199, &url)))
-        .await
-        .unwrap();
+    fx.activate_groups(&url, 199).await;
     let live = fx.limit.wait_quiet(QUIET, SETTLE_TIMEOUT).await;
     assert_eq!(live.active_now(), live_reqs(199));
     let (end, events) = run_compare_pass(&fx, &url, SETTLE_TIMEOUT, SETTLE_TIMEOUT).await;
@@ -583,10 +616,7 @@ struct BoundaryReport {
 async fn activate_at_boundary(fx: &Fixture, group_count: usize) -> BoundaryReport {
     fx.store_group_events(group_count).await;
     let url = fx.limit.url();
-    fx.adapter
-        .activate_account(fx.activation(std::slice::from_ref(&url), groups(group_count, &url)))
-        .await
-        .unwrap();
+    fx.activate_groups(&url, group_count).await;
     let delivered = delivered_groups(&fx.adapter, group_count, Duration::from_secs(10)).await;
     let settled_stats = fx.limit.wait_quiet(QUIET, SETTLE_TIMEOUT).await;
     let window_start = Instant::now();
@@ -679,12 +709,7 @@ async fn overflow_beyond_the_req_limit_is_refused_once_and_not_retried() {
         let mut per_activation = Vec::new();
         for _ in 0..3 {
             let before = fx.limit.stats();
-            fx.adapter
-                .activate_account(
-                    fx.activation(std::slice::from_ref(&url), groups(group_count, &url)),
-                )
-                .await
-                .unwrap();
+            fx.activate_groups(&url, group_count).await;
             let after = fx.limit.wait_quiet(QUIET, SETTLE_TIMEOUT).await;
             let refusals = refusal_counts(&fx.adapter, &fx.account);
             per_activation.push((
@@ -722,10 +747,7 @@ async fn reconnect_storm(
     let limit = config.max_subscriptions;
     let fx = Fixture::new(config, true).await;
     let url = fx.limit.url();
-    fx.adapter
-        .activate_account(fx.activation(std::slice::from_ref(&url), groups(group_count, &url)))
-        .await
-        .unwrap();
+    fx.activate_groups(&url, group_count).await;
     let expected = live_reqs(group_count).min(limit);
     let first = fx.limit.wait_quiet(QUIET, SETTLE_TIMEOUT).await;
     assert_eq!(first.active_now(), expected);
@@ -845,12 +867,7 @@ async fn queued_eose_after_reconnect() {
         ) {
             held_eose.push(notification);
         } else {
-            assert!(
-                !dispatch_sdk_replay(notification, &fx.adapter, None, &|reason| fx
-                    .sdk
-                    .subscription_refusal(reason))
-                .await
-            );
+            fx.dispatch(notification).await;
         }
     }
     let old_epoch = held_eose
@@ -884,19 +901,13 @@ async fn queued_eose_after_reconnect() {
             .wait_for(SETTLE_TIMEOUT, |stats| stats.open_connections() == 0)
             .await
     );
-    let publisher = Client::default();
-    publisher.add_relay(fx.upstream_url.as_str()).await.unwrap();
-    publisher.connect().await;
+    let publisher = fx.publisher().await;
     let keys = Keys::generate();
     let mut expected = Vec::with_capacity(STORED);
     let publication_relay = nostr_sdk::prelude::RelayUrl::parse(&fx.upstream_url).unwrap();
     for index in 0..STORED {
         let timestamp = START + index as u64 / 2;
-        let event = EventBuilder::new(Kind::MlsGroupMessage, format!("held-eose-{index}"))
-            .tags([Tag::custom("h", [hex::encode(route(0))])])
-            .custom_created_at(nostr_sdk::prelude::Timestamp::from_secs(timestamp))
-            .finalize(&keys)
-            .unwrap();
+        let event = timed_event(&keys, format!("held-eose-{index}"), timestamp);
         let published = publisher.send_event(&event).await.unwrap();
         assert!(
             published.success.contains_key(&publication_relay),
@@ -931,12 +942,7 @@ async fn queued_eose_after_reconnect() {
             NostrSdkNotification::Replay { endpoint, epoch, .. }
                 if endpoint.0 == url && *epoch > old_epoch
         );
-        assert!(
-            !dispatch_sdk_replay(notification, &fx.adapter, None, &|reason| fx
-                .sdk
-                .subscription_refusal(reason))
-            .await
-        );
+        fx.dispatch(notification).await;
         if new_connection {
             break;
         }
@@ -944,12 +950,7 @@ async fn queued_eose_after_reconnect() {
     for notification in held_eose {
         // Deliver the original payload exactly once, after the real new
         // connection marker but before its stored events/EOSE are consumed.
-        assert!(
-            !dispatch_sdk_replay(notification, &fx.adapter, None, &|reason| fx
-                .sdk
-                .subscription_refusal(reason))
-            .await
-        );
+        fx.dispatch(notification).await;
         let coverage = fx.adapter.account_subscription_eose(&fx.account).await;
         assert_eq!(
             coverage.with_eose, 0,
@@ -1054,13 +1055,11 @@ async fn sdk_late_replay_proof(stored: usize) {
     let keys = Keys::generate();
     let mut expected = Vec::with_capacity(stored);
     for index in 0..stored {
-        let event = EventBuilder::new(Kind::MlsGroupMessage, format!("late-initial-B-{index}"))
-            .tags([Tag::custom("h", [hex::encode(route(0))])])
-            .custom_created_at(nostr_sdk::prelude::Timestamp::from_secs(
-                START + index as u64,
-            ))
-            .finalize(&keys)
-            .unwrap();
+        let event = timed_event(
+            &keys,
+            format!("late-initial-B-{index}"),
+            START + index as u64,
+        );
         fx.database.save_event(&event).await.unwrap();
         expected.push(
             transport_nostr_peeler::NostrTransportEvent::from_nostr_event(&event)
@@ -1126,12 +1125,7 @@ async fn sdk_late_replay_proof(stored: usize) {
             held.push(notification);
         } else {
             assert_eq!(endpoint, a);
-            assert!(
-                !dispatch_sdk_replay(notification, &fx.adapter, None, &|reason| fx
-                    .sdk
-                    .subscription_refusal(reason))
-                .await
-            );
+            fx.dispatch(notification).await;
         }
     }
     assert_eq!(
@@ -1157,12 +1151,7 @@ async fn sdk_late_replay_proof(stored: usize) {
     tokio::time::advance(Duration::from_secs(31)).await;
     let mut loss = fx.adapter.take_replay_status(&fx.account).await.loss;
     for notification in held {
-        assert!(
-            !dispatch_sdk_replay(notification, &fx.adapter, None, &|reason| fx
-                .sdk
-                .subscription_refusal(reason))
-            .await
-        );
+        fx.dispatch(notification).await;
     }
     tokio::time::resume();
 
@@ -1338,10 +1327,7 @@ struct LeakCheck {
 async fn leak_check(fx: &Fixture, group_count: usize, label: &str) -> LeakCheck {
     let url = fx.limit.url();
     let mark = Instant::now();
-    fx.adapter
-        .activate_account(fx.activation(std::slice::from_ref(&url), groups(group_count, &url)))
-        .await
-        .unwrap();
+    fx.activate_groups(&url, group_count).await;
     let settled = fx.limit.wait_quiet(QUIET, SETTLE_TIMEOUT).await;
     let ids = |stats: &LimitStats, keep: &dyn Fn(&limit_relay::ReqRecord) -> bool| {
         stats
@@ -1435,10 +1421,7 @@ async fn dropped_activation_futures_leave_no_untracked_reqs() {
     let fx = Fixture::new(LimitConfig::default(), true).await;
     let url = fx.limit.url();
     let started = Instant::now();
-    fx.adapter
-        .activate_account(fx.activation(std::slice::from_ref(&url), groups(G, &url)))
-        .await
-        .unwrap();
+    fx.activate_groups(&url, G).await;
     let full = started.elapsed();
     fx.limit.wait_quiet(QUIET, SETTLE_TIMEOUT).await;
     // Preserve the earlier timing sweep's opportunities to cut the old REQ
@@ -1459,10 +1442,7 @@ async fn dropped_activation_futures_leave_no_untracked_reqs() {
             completed += 1;
         }
     }
-    fx.adapter
-        .activate_account(fx.activation(std::slice::from_ref(&url), groups(G, &url)))
-        .await
-        .unwrap();
+    fx.activate_groups(&url, G).await;
     let mut cancelled_after_req = 0;
     for _ in 0..DROPS {
         let previous_attempt = fx
@@ -1529,10 +1509,7 @@ async fn dropped_activation_futures_leave_no_untracked_reqs() {
         drop(activation);
         // Settle the detached siblings through the real lifecycle boundary,
         // then obtain the next attempt from this completed activation.
-        fx.adapter
-            .activate_account(fx.activation(std::slice::from_ref(&url), groups(G, &url)))
-            .await
-            .unwrap();
+        fx.activate_groups(&url, G).await;
         if cancelled_after_req != 0 {
             break;
         }
@@ -1560,10 +1537,7 @@ async fn dropped_activation_futures_leave_no_untracked_reqs() {
 async fn duplicate_subscribe_leaves_the_live_req_open() {
     let fx = Fixture::new(LimitConfig::default(), false).await;
     let url = fx.limit.url();
-    fx.adapter
-        .activate_account(fx.activation(std::slice::from_ref(&url), groups(1, &url)))
-        .await
-        .unwrap();
+    fx.activate_groups(&url, 1).await;
     let settled = fx.limit.wait_quiet(QUIET, SETTLE_TIMEOUT).await;
     let group = groups(1, &url).remove(0);
     // The activation's only batch, under its own id.
@@ -1617,10 +1591,7 @@ async fn permanently_refused_inbox_is_not_resent_in_a_loop() {
         };
         let fx = Fixture::new(config, true).await;
         let url = fx.limit.url();
-        fx.adapter
-            .activate_account(fx.activation(std::slice::from_ref(&url), groups(20, &url)))
-            .await
-            .unwrap();
+        fx.activate_groups(&url, 20).await;
         fx.limit.wait_quiet(QUIET, SETTLE_TIMEOUT).await;
         let window = Instant::now();
         tokio::time::sleep(STORM_WINDOW).await;
@@ -1643,10 +1614,7 @@ async fn permanently_refused_inbox_is_not_resent_in_a_loop() {
         let mut per_activation = Vec::new();
         for _ in 0..3 {
             let before = fx.limit.stats();
-            fx.adapter
-                .activate_account(fx.activation(std::slice::from_ref(&url), groups(20, &url)))
-                .await
-                .unwrap();
+            fx.activate_groups(&url, 20).await;
             let after = fx.limit.wait_quiet(QUIET, SETTLE_TIMEOUT).await;
             per_activation.push(inbox_reqs(&after, None) - inbox_reqs(&before, None));
         }
@@ -1794,13 +1762,11 @@ async fn delayed_relay_returns_history() {
     let keys = Keys::generate();
     let mut expected = HashSet::new();
     for index in 0..STORED {
-        let event = EventBuilder::new(Kind::MlsGroupMessage, format!("history-{index}"))
-            .tags([Tag::custom("h", [hex::encode(route(0))])])
-            .custom_created_at(nostr_sdk::prelude::Timestamp::from_secs(
-                1_700_000_000 + index as u64,
-            ))
-            .finalize(&keys)
-            .unwrap();
+        let event = timed_event(
+            &keys,
+            format!("history-{index}"),
+            1_700_000_000 + index as u64,
+        );
         expected.insert((event.id.to_hex(), event.content.clone()));
         fx.database.save_event(&event).await.unwrap();
     }
@@ -1841,27 +1807,16 @@ async fn neg_waits_cancel_and_isolate() {
         0,
     )
     .await;
-    let event = EventBuilder::new(Kind::MlsGroupMessage, "recover-after-cancel")
-        .tags([Tag::custom("h", [hex::encode(route(0))])])
-        .custom_created_at(nostr_sdk::prelude::Timestamp::from_secs(1_700_000_000))
-        .finalize(&Keys::generate())
-        .unwrap();
+    let event = timed_event(&Keys::generate(), "recover-after-cancel", 1_700_000_000);
     let expected = (event.id.to_hex(), event.content.clone());
     fx.database.save_event(&event).await.unwrap();
     fx.limit.set_neg_fault(NegFault::SilentOpen);
     let mut owners = Vec::new();
     for index in 0..8 {
         let relay = sweep_relay(&fx, &url, SETTLE_TIMEOUT);
-        owners.push(tokio::spawn(async move {
-            CompareRelay::compare(
-                &relay,
-                compare_route(index),
-                compare_range(),
-                &[],
-                COMPARE_SET_LIMIT,
-            )
-            .await
-        }));
+        owners.push(tokio::spawn(
+            async move { compare_empty(&relay, index).await },
+        ));
     }
     assert!(
         fx.limit
@@ -1892,14 +1847,7 @@ async fn neg_waits_cancel_and_isolate() {
     );
 
     let waiting_relay = sweep_relay(&fx, &url, Duration::from_millis(80));
-    let expired = CompareRelay::compare(
-        &waiting_relay,
-        compare_route(0),
-        compare_range(),
-        &[],
-        COMPARE_SET_LIMIT,
-    )
-    .await;
+    let expired = compare_empty(&waiting_relay, 0).await;
     assert!(
         owners.iter().all(|owner| !owner.is_finished()),
         "owners must still hold their permits"
@@ -1918,13 +1866,7 @@ async fn neg_waits_cancel_and_isolate() {
     );
     {
         let queued_relay = sweep_relay(&fx, &url, SETTLE_TIMEOUT);
-        let mut queued = Box::pin(CompareRelay::compare(
-            &queued_relay,
-            compare_route(0),
-            compare_range(),
-            &[],
-            COMPARE_SET_LIMIT,
-        ));
+        let mut queued = Box::pin(compare_empty(&queued_relay, 0));
         assert!(
             futures::poll!(queued.as_mut()).is_pending(),
             "the queued comparison is actually polled to Pending"
@@ -2038,13 +1980,7 @@ async fn neg_sessions_are_freed_on_every_failure_path() {
                 let before = fx.limit.stats();
                 let started = Instant::now();
                 let relay = sweep_relay(&fx, &url, SETTLE_TIMEOUT);
-                let mut pass = Box::pin(CompareRelay::compare(
-                    &relay,
-                    compare_route(0),
-                    compare_range(),
-                    &[],
-                    COMPARE_SET_LIMIT,
-                ));
+                let mut pass = Box::pin(compare_empty(&relay, 0));
                 tokio::select! {
                     reply = pass.as_mut() => {
                         panic!("{label}: completed before its observed drop stage: {reply:?}");
@@ -2133,14 +2069,7 @@ async fn timed_compares(
     for _ in 0..passes {
         let relay = sweep_relay(fx, url, request_timeout);
         let started = Instant::now();
-        let reply = CompareRelay::compare(
-            &relay,
-            compare_route(0),
-            compare_range(),
-            &[],
-            COMPARE_SET_LIMIT,
-        )
-        .await;
+        let reply = compare_empty(&relay, 0).await;
         out.push((started.elapsed(), reply));
     }
     out
@@ -2285,14 +2214,7 @@ async fn reconciliation_names_why_each_relay_failed() {
         fx.limit.set_neg_fault(fault);
         let rounds_before = fx.limit.stats().neg_fingerprint_rounds;
         let relay = sweep_relay(&fx, &url, timeout);
-        let reply = CompareRelay::compare(
-            &relay,
-            compare_route(0),
-            compare_range(),
-            &[],
-            COMPARE_SET_LIMIT,
-        )
-        .await;
+        let reply = compare_empty(&relay, 0).await;
         match expect_closed {
             Some(category) => assert!(
                 matches!(reply, CompareReply::Closed(ClosedReason(Some(c))) if c == category),
@@ -2335,14 +2257,8 @@ async fn reconciliation_names_why_each_relay_failed() {
     capped
         .wait_for(SETTLE_TIMEOUT, |s| s.open_connections() == 1)
         .await;
-    let capped_reply = CompareRelay::compare(
-        &sweep_relay(&fx, &capped.url(), Duration::from_secs(2)),
-        compare_route(0),
-        compare_range(),
-        &[],
-        COMPARE_SET_LIMIT,
-    )
-    .await;
+    let capped_reply =
+        compare_empty(&sweep_relay(&fx, &capped.url(), Duration::from_secs(2)), 0).await;
     assert!(
         matches!(
             capped_reply,
@@ -2350,14 +2266,8 @@ async fn reconciliation_names_why_each_relay_failed() {
         ),
         "neg_cap: {capped_reply:?}"
     );
-    let not_in_pool_reply = CompareRelay::compare(
-        &sweep_relay(&fx, "ws://127.0.0.1:9", SETTLE_TIMEOUT),
-        compare_route(0),
-        compare_range(),
-        &[],
-        COMPARE_SET_LIMIT,
-    )
-    .await;
+    let not_in_pool_reply =
+        compare_empty(&sweep_relay(&fx, "ws://127.0.0.1:9", SETTLE_TIMEOUT), 0).await;
     assert!(
         matches!(
             not_in_pool_reply,
@@ -2366,14 +2276,7 @@ async fn reconciliation_names_why_each_relay_failed() {
         "not_in_pool: {not_in_pool_reply:?}"
     );
     let dead = dead_relay(&fx.sdk).await;
-    let dead_reply = CompareRelay::compare(
-        &sweep_relay(&fx, &dead, SETTLE_TIMEOUT),
-        compare_route(0),
-        compare_range(),
-        &[],
-        COMPARE_SET_LIMIT,
-    )
-    .await;
+    let dead_reply = compare_empty(&sweep_relay(&fx, &dead, SETTLE_TIMEOUT), 0).await;
     assert!(
         matches!(
             dead_reply,
@@ -2415,20 +2318,14 @@ async fn assert_replay_before_live(mode: OrderedReplay) {
     let mut expected = Vec::with_capacity(STORED + 1);
     for index in 0..STORED {
         let timestamp = START + index as u64 / 3;
-        let event = EventBuilder::new(Kind::MlsGroupMessage, format!("ordered-{index}"))
-            .tags([Tag::custom("h", [hex::encode(route(0))])])
-            .custom_created_at(nostr_sdk::prelude::Timestamp::from_secs(timestamp))
-            .finalize(&keys)
-            .unwrap();
+        let event = timed_event(&keys, format!("ordered-{index}"), timestamp);
         expected.push((timestamp, event.id.to_bytes()));
         fx.database.save_event(&event).await.unwrap();
     }
     expected.sort_unstable();
     let url = fx.limit.url();
     let group = groups(1, &url).remove(0);
-    let publisher = Client::default();
-    publisher.add_relay(fx.upstream_url.as_str()).await.unwrap();
-    publisher.connect().await;
+    let publisher = fx.publisher().await;
     fx.adapter
         .activate_account(fx.activation(
             std::slice::from_ref(&url),
@@ -2456,11 +2353,7 @@ async fn assert_replay_before_live(mode: OrderedReplay) {
     // History exceeds the delivery queue: while this consumer is stopped,
     // release must block and the post-EOSE live notification cannot overtake it.
     let live_timestamp = START + STORED as u64;
-    let live = EventBuilder::new(Kind::MlsGroupMessage, "live during replay release")
-        .tags([Tag::custom("h", [hex::encode(route(0))])])
-        .custom_created_at(nostr_sdk::prelude::Timestamp::from_secs(live_timestamp))
-        .finalize(&keys)
-        .unwrap();
+    let live = timed_event(&keys, "live during replay release", live_timestamp);
     let mut observed = fx.sdk.client().notifications();
     publisher.send_event(&live).await.unwrap();
     tokio::time::timeout_at(deadline, async {
@@ -2578,11 +2471,7 @@ async fn distinct_deliveries(fx: &Fixture, wait: Duration) -> usize {
 async fn store_events_at(database: &MemoryDatabase, timestamps: impl IntoIterator<Item = u64>) {
     let keys = Keys::generate();
     for (index, created_at) in timestamps.into_iter().enumerate() {
-        let event = EventBuilder::new(Kind::MlsGroupMessage, format!("history-{index}"))
-            .tags([Tag::custom("h", [hex::encode(route(0))])])
-            .custom_created_at(nostr_sdk::prelude::Timestamp::from_secs(created_at))
-            .finalize(&keys)
-            .unwrap();
+        let event = timed_event(&keys, format!("history-{index}"), created_at);
         database.save_event(&event).await.unwrap();
     }
 }
@@ -2760,9 +2649,7 @@ async fn a_group_left_and_joined_again_gets_what_was_published_meanwhile() {
     fx.limit.wait_quiet(QUIET, SETTLE_TIMEOUT).await;
 
     // Published live to the relay while group 0 is left.
-    let publisher = Client::default();
-    publisher.add_relay(fx.upstream_url.as_str()).await.unwrap();
-    publisher.connect().await;
+    let publisher = fx.publisher().await;
     let event = EventBuilder::new(Kind::MlsGroupMessage, "published while left")
         .tags([Tag::custom("h", [hex::encode(route(0))])])
         .finalize(&Keys::generate())
@@ -2801,10 +2688,7 @@ async fn replay_one_group(stored: usize, clamp: Option<u64>) -> (usize, bool, Li
     )
     .await;
     let url = fx.limit.url();
-    fx.adapter
-        .activate_account(fx.activation(std::slice::from_ref(&url), groups(1, &url)))
-        .await
-        .unwrap();
+    fx.activate_groups(&url, 1).await;
     let delivered = distinct_deliveries(&fx, Duration::from_secs(15)).await;
     let complete = fx
         .adapter

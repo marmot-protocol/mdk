@@ -580,40 +580,24 @@ impl RelaySyncTelemetry {
                 .into_iter()
                 .filter(|(subscription_id, _)| committed(subscription_id)),
         );
-        for (subscription_id, relay, elapsed_ms) in staged.first_event {
-            if committed(&subscription_id) {
-                self.first_event
-                    .entry(relay)
-                    .or_default()
-                    .record(elapsed_ms);
-            }
-        }
-        for (subscription_id, relay, elapsed_ms) in staged.eose {
-            if committed(&subscription_id) {
-                self.eose.entry(relay).or_default().record(elapsed_ms);
+        for (samples, histograms) in [
+            (staged.first_event, &mut self.first_event),
+            (staged.eose, &mut self.eose),
+        ] {
+            for (subscription_id, relay, elapsed_ms) in samples {
+                if committed(&subscription_id) {
+                    histograms.entry(relay).or_default().record(elapsed_ms);
+                }
             }
         }
         for ((subscription_id, relay), now_ms) in staged.rollback_first_event {
-            if committed(&subscription_id) {
-                continue;
-            }
-            if let Some(elapsed_ms) =
-                mark_first_event(&mut self.subscriptions, &subscription_id, relay, now_ms)
-            {
-                self.first_event
-                    .entry(relay)
-                    .or_default()
-                    .record(elapsed_ms);
+            if !committed(&subscription_id) {
+                self.record_first_event(&subscription_id, relay, now_ms);
             }
         }
         for ((subscription_id, relay), now_ms) in staged.rollback_eose {
-            if committed(&subscription_id) {
-                continue;
-            }
-            if let Some(elapsed_ms) =
-                mark_eose(&mut self.subscriptions, &subscription_id, relay, now_ms)
-            {
-                self.eose.entry(relay).or_default().record(elapsed_ms);
+            if !committed(&subscription_id) {
+                self.record_eose(&subscription_id, relay, now_ms);
             }
         }
     }
@@ -710,23 +694,24 @@ impl RelaySyncTelemetry {
         self.staged.subscriptions.remove(subscription_id);
     }
 
+    fn progress(&self, subscription_id: &str) -> Option<&SubscriptionProgress> {
+        self.subscriptions
+            .get(subscription_id)
+            .or_else(|| self.staged.subscriptions.get(subscription_id))
+    }
+
     /// Whether every relay of `subscription_id` has reached EOSE.
     ///
     /// Returns `None` for an unknown subscription, `Some(false)` while any
     /// relay is still draining, `Some(true)` once all have completed. This is
     /// the initial-sync gate signal.
     pub fn subscription_synced(&self, subscription_id: &str) -> Option<bool> {
-        self.subscriptions
-            .get(subscription_id)
-            .or_else(|| self.staged.subscriptions.get(subscription_id))
-            .map(subscription_is_synced)
+        self.progress(subscription_id).map(subscription_is_synced)
     }
 
     /// Whether any relay for `subscription_id` has reached EOSE.
     pub fn subscription_any_eose(&self, subscription_id: &str) -> Option<bool> {
-        self.subscriptions
-            .get(subscription_id)
-            .or_else(|| self.staged.subscriptions.get(subscription_id))
+        self.progress(subscription_id)
             .map(|subscription| subscription.relays.values().any(|relay| relay.eose_seen))
     }
 
@@ -735,35 +720,25 @@ impl RelaySyncTelemetry {
         subscription_id: &str,
         relay: RelayIndex,
     ) -> Option<bool> {
-        self.subscriptions
-            .get(subscription_id)
-            .or_else(|| self.staged.subscriptions.get(subscription_id))
+        self.progress(subscription_id)
             .and_then(|subscription| subscription.relays.get(&relay))
             .map(|progress| progress.eose_seen)
     }
 
     /// Aggregate, privacy-safe snapshot of subscription sync timing.
     pub fn snapshot(&self) -> RelaySyncSnapshot {
-        let tracked = self.subscriptions.len()
-            + self
-                .staged
-                .subscriptions
-                .keys()
-                .filter(|id| !self.subscriptions.contains_key(id.as_str()))
-                .count();
-        let synced = self
+        let mut tracked = self.subscriptions.len();
+        let mut synced = self
             .subscriptions
             .values()
             .filter(|sub| subscription_is_synced(sub))
-            .count()
-            + self
-                .staged
-                .subscriptions
-                .iter()
-                .filter(|(id, sub)| {
-                    !self.subscriptions.contains_key(id.as_str()) && subscription_is_synced(sub)
-                })
-                .count();
+            .count();
+        for (id, progress) in &self.staged.subscriptions {
+            if !self.subscriptions.contains_key(id) {
+                tracked += 1;
+                synced += usize::from(subscription_is_synced(progress));
+            }
+        }
 
         let mut first_event = self.first_event.clone();
         for (_, relay, elapsed_ms) in &self.staged.first_event {
