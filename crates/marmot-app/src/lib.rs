@@ -6307,6 +6307,7 @@ impl MarmotApp {
             },
             &[],
             &[],
+            None,
         )?;
         Ok(group)
     }
@@ -7870,21 +7871,43 @@ impl MarmotApp {
         delta: &AccountState,
         frontiers_to_clear: &[(String, u64)],
         application_event_ids_to_ack: &[MessageId],
+        local_account_id_hex: Option<&str>,
     ) -> Result<(), AppError> {
-        self.account_storage(&delta.label)?
-            .app_storage().save_account_projection_delta_clearing_local_group_deletion_frontiers_and_acking_application_events(
-                &stored_state_from_account_state(delta),
-                MAX_SEEN_EVENT_IDS,
-                TRANSPORT_CURSOR_MAX_FUTURE_SKEW.as_secs(),
-                frontiers_to_clear,
-                application_event_ids_to_ack,
-            )?;
-        self.inner
-            .chat_list_projection_stale
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .invalidate(&delta.label);
-        self.inner.presentation_signals.wake_account(&delta.label);
+        let storage = self.account_storage(&delta.label)?;
+        if delta.groups.is_empty() {
+            storage
+                .app_storage()
+                .save_account_projection_delta_clearing_local_group_deletion_frontiers_and_acking_application_events(
+                    &stored_state_from_account_state(delta),
+                    MAX_SEEN_EVENT_IDS,
+                    TRANSPORT_CURSOR_MAX_FUTURE_SKEW.as_secs(),
+                    frontiers_to_clear,
+                    application_event_ids_to_ack,
+                )?;
+        } else {
+            let owned_account_id_hex;
+            let account_id_hex = match local_account_id_hex {
+                Some(id) => id,
+                None => {
+                    owned_account_id_hex =
+                        self.account_home().account(&delta.label)?.account_id_hex;
+                    owned_account_id_hex.as_str()
+                }
+            };
+            let classifier = Self::chat_list_mention_classifier(account_id_hex);
+            storage
+                .app_storage()
+                .save_account_projection_delta_and_refresh_dirty_chat_list_rows(
+                    &stored_state_from_account_state(delta),
+                    MAX_SEEN_EVENT_IDS,
+                    TRANSPORT_CURSOR_MAX_FUTURE_SKEW.as_secs(),
+                    frontiers_to_clear,
+                    application_event_ids_to_ack,
+                    account_id_hex,
+                    &classifier,
+                )?;
+            self.inner.presentation_signals.wake_account(&delta.label);
+        }
         Ok(())
     }
 
@@ -7893,10 +7916,10 @@ impl MarmotApp {
         delta: &AccountState,
         frontiers_to_clear: &[(String, u64)],
         application_event_ids_to_ack: &[MessageId],
+        local_account_id_hex: &str,
         group_id_hex: &str,
     ) -> Result<ChatListRow, AppError> {
-        let account = self.account_home().account(&delta.label)?;
-        let classifier = Self::chat_list_mention_classifier(&account.account_id_hex);
+        let classifier = Self::chat_list_mention_classifier(local_account_id_hex);
         let has_other_dirty_groups = delta
             .groups
             .iter()
@@ -7910,7 +7933,7 @@ impl MarmotApp {
                 TRANSPORT_CURSOR_MAX_FUTURE_SKEW.as_secs(),
                 frontiers_to_clear,
                 application_event_ids_to_ack,
-                &account.account_id_hex,
+                local_account_id_hex,
                 group_id_hex,
                 &classifier,
             )?

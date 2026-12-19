@@ -54,7 +54,62 @@ fn raw(conn: &Connection, group: &str, id: &str) -> StorageResult<Option<RawAppE
 pub(super) fn refresh(conn: &Connection, group: &str, target: &str) -> StorageResult<()> {
     let group = canonical_group_id_hex(group);
     let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(conn, group.as_ref())?;
-    let original = raw_app_event_chain_tx(conn, &chain, target)?;
+    refresh_in_chain(conn, &chain, target)
+}
+
+/// Reconcile `content_reports` for every chat message in `chain` during a full
+/// timeline rebuild without paying per-message queries for unreported rows.
+///
+/// Only targets that already hold a `content_reports` row or have a `kind = 1984`
+/// modifier edge in `chain` can change; every other chat message is a proven
+/// no-op (mdk#4517).
+pub(super) fn refresh_chain(
+    conn: &Connection,
+    chain: &[String],
+    chat_ids: &HashSet<String>,
+) -> StorageResult<()> {
+    if chain.is_empty() || chat_ids.is_empty() {
+        return Ok(());
+    }
+    let group_clause = crate::app::reinit_lineage::group_in_clause("group_id_hex", chain.len());
+    let mut query_params: Vec<rusqlite::types::Value> =
+        Vec::with_capacity(chain.len().saturating_mul(2) + 1);
+    for hop in chain {
+        query_params.push(rusqlite::types::Value::Text(hop.clone()));
+    }
+    for hop in chain {
+        query_params.push(rusqlite::types::Value::Text(hop.clone()));
+    }
+    query_params.push(rusqlite::types::Value::Integer(u64_to_i64(
+        MARMOT_APP_EVENT_KIND_REPORT,
+    )?));
+    let dirty_targets: Vec<String> = conn
+        .prepare_cached(&format!(
+            "SELECT DISTINCT message_id_hex
+             FROM content_reports
+             WHERE {group_clause}
+             UNION
+             SELECT DISTINCT target_message_id_hex
+             FROM message_modifier_edges
+             WHERE {group_clause} AND kind = ?"
+        ))
+        .storage()?
+        .query_map(params_from_iter(query_params), |row| {
+            row.get::<_, String>(0)
+        })
+        .storage()?
+        .collect::<Result<Vec<_>, _>>()
+        .storage()?;
+    for target in dirty_targets {
+        if chat_ids.contains(target.as_str()) {
+            refresh_in_chain(conn, chain, &target)?;
+        }
+    }
+    Ok(())
+}
+
+fn refresh_in_chain(conn: &Connection, chain: &[String], target: &str) -> StorageResult<()> {
+    let original = raw_app_event_chain_tx(conn, chain, target)?;
     let group_clause = crate::app::reinit_lineage::group_in_clause("group_id_hex", chain.len());
     let mut del_params: Vec<rusqlite::types::Value> = chain
         .iter()
@@ -70,7 +125,7 @@ pub(super) fn refresh(conn: &Connection, group: &str, target: &str) -> StorageRe
     .storage()?;
 
     for report in
-        app_events_targeting_message_chain_tx(conn, &chain, MARMOT_APP_EVENT_KIND_REPORT, target)?
+        app_events_targeting_message_chain_tx(conn, chain, MARMOT_APP_EVENT_KIND_REPORT, target)?
     {
         let Some(reference) = parse_report(&report.tags, &report.plaintext) else {
             continue;
@@ -1795,5 +1850,90 @@ mod tests {
         forged.group_id_hex = g2.clone();
         record(&app, &forged);
         assert!(app.timeline_message(&g2, &id(10)).unwrap().is_none());
+    }
+
+    #[test]
+    fn rebuild_message_timeline_refreshes_only_reported_targets() {
+        // mdk#4517: full timeline rebuild must reconcile only targets with
+        // existing content_reports or kind-1984 modifier edges, avoiding an
+        // N+1 report query loop across unreported chat messages.
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        let app = store.app_storage();
+        let group = id(99);
+        record(&app, &target());
+        record(&app, &report(2));
+        for n in 20u8..120u8 {
+            record(&app, &event(n, 10, 9, Vec::new(), "unreported chat"));
+        }
+        // Record a second report targeting id(20), then mark its app_event
+        // invalidated directly without touching content_reports so the stale
+        // projection row obeys FK constraints and refresh_chain must clean it up.
+        let mut stale_report = event(
+            3,
+            11,
+            1984,
+            vec![
+                vec!["e".into(), id(20), "spam".into()],
+                vec!["p".into(), id(10)],
+            ],
+            "stale report",
+        );
+        stale_report.recorded_at = 5;
+        record(&app, &stale_report);
+        assert!(
+            app.timeline_message(&group, &id(20))
+                .unwrap()
+                .unwrap()
+                .has_reports
+        );
+        {
+            let conn = store.lock().unwrap();
+            conn.execute(
+                "UPDATE app_events SET invalidated = 1 WHERE group_id_hex = ?1 AND message_id_hex = ?2",
+                params![&group, id(3)],
+            )
+            .unwrap();
+            conn.execute(
+                "DELETE FROM message_modifier_edges WHERE group_id_hex = ?1 AND modifier_message_id_hex = ?2",
+                params![&group, id(3)],
+            )
+            .unwrap();
+        }
+        app.rebuild_message_timeline_for_group(&group).unwrap();
+
+        let reports = app.content_reports(&group, None, None, 10).unwrap().reports;
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].message_id_hex, id(1));
+        assert!(
+            app.timeline_message(&group, &id(1))
+                .unwrap()
+                .unwrap()
+                .has_reports
+        );
+        assert!(
+            !app.timeline_message(&group, &id(20))
+                .unwrap()
+                .unwrap()
+                .has_reports
+        );
+
+        // Verify refresh_chain directly: with 100 chat messages and only 1 reported
+        // target, VM step count stays small instead of scaling with chat count.
+        use crate::base::query_work_test_support::{QUERY_MEASUREMENT, measured};
+        let _measurement = QUERY_MEASUREMENT.lock().unwrap();
+        let chain = vec![group];
+        let mut chat_ids = HashSet::from([id(1)]);
+        for n in 20u8..120u8 {
+            chat_ids.insert(id(n));
+        }
+        measured(
+            &store,
+            "reports::refresh_chain on 101 chats / 1 report",
+            1_500,
+            || {
+                let conn = store.lock().unwrap();
+                refresh_chain(&conn, &chain, &chat_ids).unwrap();
+            },
+        );
     }
 }

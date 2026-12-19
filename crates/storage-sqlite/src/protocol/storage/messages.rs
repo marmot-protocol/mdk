@@ -11,7 +11,8 @@ use cgka_traits::message::{
     StoredMessagePayload,
 };
 use cgka_traits::storage::{
-    GroupStateCheckpointRef, MessageStorage, OpenMlsContentFilter, StorageError, StorageResult,
+    GroupStateCheckpointRef, HydrationMessages, MessageStorage, OpenMlsContentFilter, StorageError,
+    StorageResult,
 };
 use cgka_traits::types::{EpochId, GroupId, MessageId};
 use openmls::prelude::tls_codec::Deserialize as _;
@@ -653,6 +654,49 @@ impl MessageStorage for SqliteAccountStorage {
             .collect::<Result<Vec<_>, _>>()
             .storage()?;
         records.into_iter().map(decode_message_columns).collect()
+    }
+
+    fn load_group_hydration_messages(
+        &self,
+        group_id: &GroupId,
+        scan_floor: EpochId,
+        ceiling: EpochId,
+    ) -> StorageResult<HydrationMessages> {
+        // Hold one read snapshot across the combined indexed record query and
+        // the `PeelDeferred` existence probe so a concurrent writer moving a
+        // row between state sets (e.g. `Created` -> `Processed` or
+        // `PeelDeferred` -> `Created`) cannot hide or duplicate it, and return
+        // all matched rows in global `insert_order` arrival sequence.
+        cgka_traits::storage::StorageProvider::with_read_snapshot(self, |_| {
+            let (sql, filter_epochs) = hydration_messages_sql(scan_floor, ceiling);
+            let mut bound = vec![
+                rusqlite::types::Value::Blob(group_id.as_slice().to_vec()),
+                rusqlite::types::Value::Integer(epoch_to_i64(scan_floor)?),
+            ];
+            bound.extend(
+                filter_epochs
+                    .into_iter()
+                    .map(rusqlite::types::Value::Integer),
+            );
+            let records = {
+                let conn = self.lock()?;
+                let mut stmt = conn.prepare_cached(&sql).storage()?;
+                let rows = stmt
+                    .query_map(rusqlite::params_from_iter(bound), message_columns)
+                    .storage()?
+                    .collect::<Result<Vec<_>, _>>()
+                    .storage()?;
+                rows.into_iter()
+                    .map(decode_message_columns)
+                    .collect::<StorageResult<Vec<_>>>()?
+            };
+            let has_deferred_peels =
+                self.has_messages_in_states(group_id, &[MessageState::PeelDeferred], EpochId(0))?;
+            Ok(HydrationMessages {
+                records,
+                has_deferred_peels,
+            })
+        })
     }
 
     fn visit_messages_in_states(
@@ -1340,6 +1384,72 @@ fn openmls_filtered_message_sql(
         ),
         filter_epochs,
     ))
+}
+
+/// Combined indexed row-id selection for
+/// [`MessageStorage::load_group_hydration_messages`] returning every matched
+/// row in global `insert_order` arrival order:
+/// - `Sent`/`Processed` rows at `epoch >= ?2` that are commits/proposals in
+///   `[scan_floor, ceiling]` (or unclassified/pending legacy rows), and
+/// - pending `Created`/`Retryable`/`ConvergenceDeferred` OpenMLS rows (or
+///   unclassified/pending rows) from `EpochId(0)`.
+fn hydration_messages_sql(scan_floor: EpochId, ceiling: EpochId) -> (String, Vec<i64>) {
+    let settled = [MessageState::Sent, MessageState::Processed]
+        .iter()
+        .map(|state| message_state_to_i64(*state).to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let pending = [
+        MessageState::Created,
+        MessageState::Retryable,
+        MessageState::ConvergenceDeferred,
+    ]
+    .iter()
+    .map(|state| message_state_to_i64(*state).to_string())
+    .collect::<Vec<_>>()
+    .join(", ");
+    let unknown = format!("{OPENMLS_CONTENT_PENDING}, {OPENMLS_CONTENT_UNCLASSIFIED}");
+    let mut arms = vec![
+        format!(
+            "SELECT insert_order FROM cgka_messages
+             WHERE group_id = ?1 AND state IN ({settled})
+               AND openmls_content IN ({unknown})"
+        ),
+        format!(
+            "SELECT insert_order FROM cgka_messages
+             WHERE group_id = ?1 AND state IN ({pending})
+               AND openmls_content IN (
+                   {OPENMLS_CONTENT_COMMIT}, {OPENMLS_CONTENT_PROPOSAL},
+                   {OPENMLS_CONTENT_APPLICATION}, {unknown}
+               )"
+        ),
+    ];
+    let mut filter_epochs = Vec::new();
+    if let Ok(from) = i64::try_from(scan_floor.0) {
+        filter_epochs.extend([from, i64::try_from(ceiling.0).unwrap_or(i64::MAX)]);
+        arms.push(format!(
+            "SELECT insert_order FROM cgka_messages
+             WHERE group_id = ?1 AND state IN ({settled})
+               AND openmls_content IN ({OPENMLS_CONTENT_COMMIT}, {OPENMLS_CONTENT_PROPOSAL})
+               AND openmls_epoch BETWEEN ?3 AND ?4"
+        ));
+    }
+    // Keep record-epoch predicates on the outer primary-key lookup so all
+    // `UNION ALL` arms stay covered by `idx_cgka_messages_group_state_openmls`
+    // and never scan settled `OPENMLS_CONTENT_APPLICATION` rows.
+    (
+        format!(
+            "SELECT {MESSAGE_COLUMNS} FROM cgka_messages
+             WHERE insert_order IN ({})
+               AND (
+                   (state IN ({pending}) AND epoch >= 0)
+                   OR (state IN ({settled}) AND epoch >= ?2)
+               )
+             ORDER BY insert_order",
+            arms.join(" UNION ALL ")
+        ),
+        filter_epochs,
+    )
 }
 
 /// `?N` placeholder list for a state `IN (...)` clause, numbered after the

@@ -844,3 +844,306 @@ fn reopen_reprojects_preexisting_stitched_reinit_chains_once_without_touching_ot
         "sentinel"
     );
 }
+
+#[test]
+fn reopen_repairs_phantom_group_system_unreads_once_without_touching_named_groups() {
+    use crate::SqlCipherKey;
+    use cgka_traits::app_event::{
+        GROUP_SYSTEM_TYPE_ADMIN_ADDED, GROUP_SYSTEM_TYPE_TAG, MARMOT_APP_EVENT_KIND_GROUP_SYSTEM,
+    };
+    use cgka_traits::group::GroupReInitLineageEdge;
+    use cgka_traits::storage::GroupStorage;
+    use cgka_traits::transport::Timestamp;
+    use cgka_traits::types::{EpochId, GroupId};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("account.sqlite3");
+    let key = SqlCipherKey::new("group-system-unread-repair-key").unwrap();
+    let options = SqliteStorageOptions {
+        cipher_memory_security: strict_storage_test_enabled(),
+        ..SqliteStorageOptions::default()
+    };
+    let direct_chat = "31".repeat(16);
+    let unaffected_direct = "35".repeat(16);
+    let named = "32".repeat(16);
+    let p1 = "33".repeat(16);
+    let p2 = "34".repeat(16);
+    let sys_tags = vec![vec![
+        GROUP_SYSTEM_TYPE_TAG.to_owned(),
+        GROUP_SYSTEM_TYPE_ADMIN_ADDED.to_owned(),
+    ]];
+
+    {
+        let store = SqliteAccountStorage::open_encrypted_with_options(&path, &key, options.clone())
+            .unwrap();
+        let app = store.app_storage();
+        app.install_caches(&context()).unwrap();
+        {
+            let conn = store.lock().unwrap();
+            conn.execute_batch(&format!(
+                "INSERT INTO account_groups(group_id_hex, endpoint, profile_name, member_count, self_membership, updated_at) VALUES
+                    ('{direct_chat}', '', '', 2, 'member', 100),
+                    ('{unaffected_direct}', '', '', 2, 'member', 100),
+                    ('{named}', '', 'Team', 2, 'member', 100),
+                    ('{p1}', '', '', 2, 'member', 100),
+                    ('{p2}', '', 'Migrated', 2, 'member', 100);
+                 INSERT INTO chat_list_rows(group_id_hex, list_scope, updated_at) VALUES
+                    ('{direct_chat}', 0, 100),
+                    ('{unaffected_direct}', 0, 100),
+                    ('{named}', 0, 100),
+                    ('{p1}', 0, 100),
+                    ('{p2}', 0, 100);
+                 INSERT INTO conversation_read_state(group_id_hex, initialized_at, updated_at) VALUES
+                    ('{direct_chat}', 1, 1),
+                    ('{unaffected_direct}', 1, 1),
+                    ('{named}', 1, 1),
+                    ('{p2}', 1, 1);"
+            ))
+            .unwrap();
+        }
+        store
+            .record_group_reinit_lineage(&GroupReInitLineageEdge {
+                predecessor_group_id: GroupId::new(hex::decode(&p1).unwrap()),
+                successor_group_id: GroupId::new(hex::decode(&p2).unwrap()),
+                old_group_epoch: EpochId(2),
+                new_ciphersuite: 0x0021,
+                authenticated_at: Timestamp(15),
+            })
+            .unwrap();
+        store.stitch_all_pending_reinit_continuity(20).unwrap();
+
+        app.record_app_event(&StoredAppEvent {
+            group_id_hex: direct_chat.clone(),
+            sender: "bob".to_owned(),
+            ..event(
+                "sys-direct",
+                MARMOT_APP_EVENT_KIND_GROUP_SYSTEM,
+                50,
+                "bob added admin",
+                sys_tags.clone(),
+            )
+        })
+        .unwrap();
+        app.record_app_event(&StoredAppEvent {
+            group_id_hex: unaffected_direct.clone(),
+            sender: "bob".to_owned(),
+            ..event(
+                "sys-unaffected",
+                MARMOT_APP_EVENT_KIND_GROUP_SYSTEM,
+                52,
+                "bob added admin",
+                sys_tags.clone(),
+            )
+        })
+        .unwrap();
+        app.record_app_event(&StoredAppEvent {
+            group_id_hex: unaffected_direct.clone(),
+            sender: "bob".to_owned(),
+            ..event(
+                "chat-unaffected",
+                MARMOT_APP_EVENT_KIND_CHAT,
+                55,
+                "real unread",
+                Vec::new(),
+            )
+        })
+        .unwrap();
+        app.record_app_event(&StoredAppEvent {
+            group_id_hex: named.clone(),
+            sender: "bob".to_owned(),
+            ..event(
+                "sys-named",
+                MARMOT_APP_EVENT_KIND_GROUP_SYSTEM,
+                60,
+                "bob added admin",
+                sys_tags.clone(),
+            )
+        })
+        .unwrap();
+        app.record_app_event(&StoredAppEvent {
+            group_id_hex: p1.clone(),
+            sender: "bob".to_owned(),
+            ..event(
+                "sys-p1",
+                MARMOT_APP_EVENT_KIND_GROUP_SYSTEM,
+                70,
+                "bob added admin",
+                sys_tags,
+            )
+        })
+        .unwrap();
+        app.record_app_event(&StoredAppEvent {
+            group_id_hex: p2.clone(),
+            sender: "bob".to_owned(),
+            ..event(
+                "chat-p2",
+                MARMOT_APP_EVENT_KIND_CHAT,
+                80,
+                "hello",
+                Vec::new(),
+            )
+        })
+        .unwrap();
+        app.refresh_chat_list_rows("aa", &no_mentions).unwrap();
+
+        // Simulate a pre-fix upgraded database at `chat_list` v5 (without the
+        // `group_system_unread_correlation` marker) holding phantom unread rows
+        // produced by the old uncorrelated `account_groups` subquery.
+        {
+            let conn = store.lock().unwrap();
+            conn.execute_batch(&format!(
+                "DELETE FROM cache_schema_versions WHERE cache = 'group_system_unread_correlation';
+                 INSERT OR REPLACE INTO chat_list_unread_messages(
+                     group_id_hex, message_id_hex, mentions_local,
+                     timeline_order_class, timeline_order_primary, timeline_order_phase, timeline_order_at
+                 ) VALUES
+                    ('{direct_chat}', 'sys-direct', 0, 1, 3, 1, 50),
+                    ('{p2}', 'sys-p1', 0, 1, 3, 1, 70);
+                 UPDATE chat_list_rows
+                 SET unread_count = 1, first_unread_message_id_hex = 'sys-direct'
+                 WHERE group_id_hex = '{direct_chat}';
+                 UPDATE chat_list_rows
+                 SET unread_count = 2, first_unread_message_id_hex = 'sys-p1'
+                 WHERE group_id_hex = '{p2}';
+                 UPDATE chat_list_rows
+                 SET updated_at = 42
+                 WHERE group_id_hex IN ('{named}', '{unaffected_direct}');"
+            ))
+            .unwrap();
+        }
+    }
+
+    // Reopen Session 2: one-shot `install_caches` repair clears phantom unreads
+    // on `direct_chat` and `p1 -> p2` without rebuilding unaffected `named`.
+    {
+        let store = SqliteAccountStorage::open_encrypted_with_options(&path, &key, options.clone())
+            .unwrap();
+        let app = store.app_storage();
+        app.install_caches(&context()).unwrap();
+
+        assert_eq!(
+            installed_version(&store, "group_system_unread_correlation"),
+            Some(1)
+        );
+        let direct_row = app
+            .chat_list_row(&direct_chat)
+            .unwrap()
+            .expect("direct chat row exists");
+        assert_eq!(direct_row.unread_count, 0);
+        assert_eq!(direct_row.unread_mention_count, 0);
+        assert_eq!(direct_row.first_unread_message_id_hex, None);
+        assert!(
+            rows(
+                &store,
+                &format!(
+                    "SELECT message_id_hex FROM chat_list_unread_messages WHERE group_id_hex = '{direct_chat}'"
+                )
+            )
+            .is_empty(),
+            "phantom unread row must be removed from chat_list_unread_messages"
+        );
+
+        let p2_row = app.chat_list_row(&p2).unwrap().expect("p2 row exists");
+        assert_eq!(p2_row.unread_count, 1);
+        assert_eq!(
+            p2_row.first_unread_message_id_hex.as_deref(),
+            Some("chat-p2")
+        );
+        assert_eq!(
+            rows(
+                &store,
+                &format!(
+                    "SELECT message_id_hex FROM chat_list_unread_messages WHERE group_id_hex = '{p2}'"
+                )
+            ),
+            vec![vec![Value::Text("chat-p2".to_owned())]],
+            "stitched head must keep real unread chat message and drop phantom predecessor kind=1210"
+        );
+
+        let named_row = app
+            .chat_list_row(&named)
+            .unwrap()
+            .expect("named row exists");
+        assert_eq!(named_row.unread_count, 1);
+        assert_eq!(
+            named_row.first_unread_message_id_hex.as_deref(),
+            Some("sys-named")
+        );
+        let named_updated_at: i64 = store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT updated_at FROM chat_list_rows WHERE group_id_hex = ?1",
+                [&named],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            named_updated_at, 42,
+            "unaffected named group must not be rebuilt during one-shot unread repair"
+        );
+
+        let unaffected_row = app
+            .chat_list_row(&unaffected_direct)
+            .unwrap()
+            .expect("unaffected direct chat row exists");
+        assert_eq!(unaffected_row.unread_count, 1);
+        assert_eq!(
+            unaffected_row.first_unread_message_id_hex.as_deref(),
+            Some("chat-unaffected")
+        );
+        let unaffected_updated_at: i64 = store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT updated_at FROM chat_list_rows WHERE group_id_hex = ?1",
+                [&unaffected_direct],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            unaffected_updated_at, 42,
+            "unaffected direct chat whose kind=1210 event is not in chat_list_unread_messages must not be rebuilt"
+        );
+
+        // Reseed a phantom unread row on `direct_chat` and stamp a sentinel
+        // `updated_at` so Session 3 fails if the persisted marker check is
+        // removed and the repair re-runs.
+        store
+            .lock()
+            .unwrap()
+            .execute_batch(&format!(
+                "INSERT OR REPLACE INTO chat_list_unread_messages(
+                     group_id_hex, message_id_hex, mentions_local,
+                     timeline_order_class, timeline_order_primary, timeline_order_phase, timeline_order_at
+                 ) VALUES ('{direct_chat}', 'sys-direct', 0, 1, 3, 1, 50);
+                 UPDATE chat_list_rows
+                 SET unread_count = 1, first_unread_message_id_hex = 'sys-direct', updated_at = 77
+                 WHERE group_id_hex = '{direct_chat}';"
+            ))
+            .unwrap();
+    }
+
+    // Reopen Session 3: persisted `group_system_unread_correlation` marker makes
+    // install a no-op, leaving the reseeded sentinel intact.
+    let store = SqliteAccountStorage::open_encrypted_with_options(&path, &key, options).unwrap();
+    let app = store.app_storage();
+    app.install_caches(&context()).unwrap();
+    let direct_updated_at: i64 = store
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT updated_at FROM chat_list_rows WHERE group_id_hex = ?1",
+            [&direct_chat],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(direct_updated_at, 77);
+    assert_eq!(
+        app.chat_list_row(&direct_chat)
+            .unwrap()
+            .expect("direct row")
+            .unread_count,
+        1
+    );
+}
