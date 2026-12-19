@@ -2,7 +2,7 @@
 
 use cgka_traits::GroupId;
 
-use crate::message::CancelReason;
+use crate::message::{CancelReason, PairingCancel};
 use crate::types::{KeyPackageEventId, KeyPackageRef, SessionId, SignatureKey, SlotId};
 
 /// A request with no answer expires this long after it was made, in seconds.
@@ -85,16 +85,17 @@ pub enum EndReason {
 
 impl EndReason {
     /// The cancel this device sends for the reason, if it sends one.
-    pub(crate) fn outgoing_cancel(&self) -> Option<CancelReason> {
-        match self {
-            Self::Cancelled(_) | Self::AnsweredElsewhere => None,
-            Self::UserCancelled => Some(CancelReason::User),
-            Self::MismatchedCode => Some(CancelReason::MismatchedCode),
-            Self::MismatchedCommitment => Some(CancelReason::MismatchedCommitment),
-            Self::MismatchedConfirm => Some(CancelReason::MismatchedConfirm),
-            Self::InvalidKey => Some(CancelReason::UnexpectedMessage),
-            Self::Timeout => Some(CancelReason::Timeout),
-        }
+    pub(crate) fn outgoing_cancel(&self, session_id: SessionId) -> Option<PairingCancel> {
+        let reason = match self {
+            Self::Cancelled(_) | Self::AnsweredElsewhere => return None,
+            Self::UserCancelled => CancelReason::User,
+            Self::MismatchedCode => CancelReason::MismatchedCode,
+            Self::MismatchedCommitment => CancelReason::MismatchedCommitment,
+            Self::MismatchedConfirm => CancelReason::MismatchedConfirm,
+            Self::InvalidKey => CancelReason::UnexpectedMessage,
+            Self::Timeout => CancelReason::Timeout,
+        };
+        Some(PairingCancel { session_id, reason })
     }
 }
 

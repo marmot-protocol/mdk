@@ -250,14 +250,7 @@ impl NewDevicePairing {
             }
             PairingMessage::Answer(answer) => self.on_answer(answer, now),
             PairingMessage::Confirm(confirm) => self.on_confirm(confirm),
-            PairingMessage::Cancel(cancel) => {
-                let reason = EndReason::Cancelled(cancel.reason.clone());
-                self.state = State::Ended(reason.clone());
-                NewDeviceEvent::Ended {
-                    reason,
-                    cancel: None,
-                }
-            }
+            PairingMessage::Cancel(cancel) => self.end(EndReason::Cancelled(cancel.reason.clone())),
         }
     }
 
@@ -327,13 +320,7 @@ impl NewDevicePairing {
     /// The confirmation goes out now only if the existing device's has
     /// verified; otherwise it waits for it.
     pub fn confirm_match(&mut self, now: u64) -> Result<NewDeviceConfirmation, PairingError> {
-        self.live_comparing(now)?;
-        let State::Comparing(comparing) = &mut self.state else {
-            return Err(PairingError::WrongStep);
-        };
-        if comparing.user_confirmed {
-            return Err(PairingError::WrongStep);
-        }
+        let comparing = self.live_comparing(now)?;
         comparing.user_confirmed = true;
         if comparing.device_group.is_none() {
             return Ok(NewDeviceConfirmation::Waiting);
@@ -345,13 +332,10 @@ impl NewDevicePairing {
     /// This user said the codes differ. Ends the session.
     pub fn reject_match(&mut self, now: u64) -> Result<PairingCancel, PairingError> {
         self.live_comparing(now)?;
-        if let State::Comparing(comparing) = &self.state
-            && comparing.user_confirmed
-        {
-            return Err(PairingError::WrongStep);
-        }
         self.state = State::Ended(EndReason::MismatchedCode);
-        Ok(self.cancel_message(&EndReason::MismatchedCode))
+        Ok(EndReason::MismatchedCode
+            .outgoing_cancel(self.request.session_id)
+            .expect("only reasons that send a cancel reach here"))
     }
 
     /// This user cancelled. `None` when the session had already ended.
@@ -360,7 +344,7 @@ impl NewDevicePairing {
             State::AwaitingAnswer { .. } | State::Comparing(_) => {
                 let reason = EndReason::UserCancelled;
                 self.state = State::Ended(reason.clone());
-                Some(self.cancel_message(&reason))
+                reason.outgoing_cancel(self.request.session_id)
             }
             State::Linked(_) | State::Ended(_) => None,
         }
@@ -387,16 +371,16 @@ impl NewDevicePairing {
             return false;
         }
         self.state = State::Ended(EndReason::Timeout);
-        self.owed_cancel = Some(self.cancel_message(&EndReason::Timeout));
+        self.owed_cancel = EndReason::Timeout.outgoing_cancel(self.request.session_id);
         true
     }
 
-    fn live_comparing(&mut self, now: u64) -> Result<(), PairingError> {
+    fn live_comparing(&mut self, now: u64) -> Result<&mut Comparing, PairingError> {
         if self.tick(now) {
             return Err(PairingError::Expired);
         }
-        match &self.state {
-            State::Comparing(_) => Ok(()),
+        match &mut self.state {
+            State::Comparing(comparing) if !comparing.user_confirmed => Ok(comparing),
             _ => Err(PairingError::WrongStep),
         }
     }
@@ -404,7 +388,7 @@ impl NewDevicePairing {
     /// This device's confirmation, and the link it confirms. Only once both
     /// users confirmed and the existing device's confirmation verified.
     fn confirm_and_link(&mut self) -> (PairingConfirm, ConfirmedLink) {
-        let State::Comparing(comparing) = &self.state else {
+        let State::Comparing(comparing) = &mut self.state else {
             unreachable!("linking starts from a comparison");
         };
         let confirm = PairingConfirm {
@@ -419,7 +403,7 @@ impl NewDevicePairing {
         };
         let (device_group_id, welcome_sender_key) = comparing
             .device_group
-            .clone()
+            .take()
             .expect("linking needs the existing device's confirmation");
         let link = ConfirmedLink {
             session_id: self.request.session_id,
@@ -436,20 +420,8 @@ impl NewDevicePairing {
     fn end(&mut self, reason: EndReason) -> NewDeviceEvent {
         self.state = State::Ended(reason.clone());
         NewDeviceEvent::Ended {
-            cancel: reason
-                .outgoing_cancel()
-                .is_some()
-                .then(|| self.cancel_message(&reason)),
+            cancel: reason.outgoing_cancel(self.request.session_id),
             reason,
-        }
-    }
-
-    fn cancel_message(&self, reason: &EndReason) -> PairingCancel {
-        PairingCancel {
-            session_id: self.request.session_id,
-            reason: reason
-                .outgoing_cancel()
-                .expect("only reasons that send a cancel reach here"),
         }
     }
 }
