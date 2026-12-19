@@ -470,9 +470,14 @@ impl<'ast> Visit<'ast> for Scan<'_> {
             return; // Its file is scanned on its own.
         }
         if let syn::Item::Use(item_use) = item {
-            let mut prefix = Vec::new();
-            use_paths(&item_use.tree, &mut prefix, &mut self.names.paths);
-            use_leaves(&item_use.tree, &mut Vec::new(), self.names);
+            walk_use(&item_use.tree, &mut Vec::new(), &mut |prefix, name| {
+                if let Some(name) = name {
+                    self.names.names_used.insert(name.to_string());
+                } else if prefix.first().is_some_and(|s| s == "cgka_traits") {
+                    self.names.cgka_traits_glob = true;
+                }
+                record_path(prefix, name, &mut self.names.paths);
+            });
             return;
         }
         visit::visit_item(self, item);
@@ -532,53 +537,33 @@ impl<'ast> Visit<'ast> for Scan<'_> {
     }
 }
 
-fn use_paths(tree: &syn::UseTree, prefix: &mut Vec<String>, out: &mut BTreeSet<Vec<String>>) {
+fn walk_use(
+    tree: &syn::UseTree,
+    prefix: &mut Vec<String>,
+    visit: &mut impl FnMut(&[String], Option<&syn::Ident>),
+) {
     match tree {
         syn::UseTree::Path(p) => {
             prefix.push(p.ident.to_string());
-            use_paths(&p.tree, prefix, out);
+            walk_use(&p.tree, prefix, visit);
             prefix.pop();
         }
-        syn::UseTree::Name(n) => leaf(prefix, n.ident.to_string(), out),
-        syn::UseTree::Rename(r) => leaf(prefix, r.ident.to_string(), out),
-        syn::UseTree::Glob(_) => {
-            if prefix.first().is_some_and(|s| s == "crate") {
-                out.insert(prefix.clone());
-            }
-        }
-        syn::UseTree::Group(g) => g.items.iter().for_each(|t| use_paths(t, prefix, out)),
+        syn::UseTree::Name(n) => visit(prefix, Some(&n.ident)),
+        syn::UseTree::Rename(r) => visit(prefix, Some(&r.ident)),
+        syn::UseTree::Glob(_) => visit(prefix, None),
+        syn::UseTree::Group(g) => g.items.iter().for_each(|t| walk_use(t, prefix, visit)),
     }
 }
 
-fn use_leaves(tree: &syn::UseTree, prefix: &mut Vec<String>, names: &mut Names) {
-    match tree {
-        syn::UseTree::Path(p) => {
-            prefix.push(p.ident.to_string());
-            use_leaves(&p.tree, prefix, names);
-            prefix.pop();
+fn record_path(prefix: &[String], name: Option<&syn::Ident>, paths: &mut BTreeSet<Vec<String>>) {
+    if prefix.first().is_some_and(|s| s == "crate")
+        || (prefix.is_empty() && name.is_some_and(|id| id == "crate"))
+    {
+        let mut path = prefix.to_vec();
+        if let Some(name) = name.filter(|id| *id != "self") {
+            path.push(name.to_string());
         }
-        syn::UseTree::Name(n) => {
-            names.names_used.insert(n.ident.to_string());
-        }
-        syn::UseTree::Rename(r) => {
-            names.names_used.insert(r.ident.to_string());
-        }
-        syn::UseTree::Glob(_) => {
-            if prefix.first().is_some_and(|s| s == "cgka_traits") {
-                names.cgka_traits_glob = true;
-            }
-        }
-        syn::UseTree::Group(g) => g.items.iter().for_each(|t| use_leaves(t, prefix, names)),
-    }
-}
-
-fn leaf(prefix: &[String], name: String, out: &mut BTreeSet<Vec<String>>) {
-    let mut path = prefix.to_vec();
-    if name != "self" {
-        path.push(name);
-    }
-    if path.first().is_some_and(|s| s == "crate") {
-        out.insert(path);
+        paths.insert(path);
     }
 }
 
@@ -680,7 +665,9 @@ fn root_reexports(lib: &syn::File) -> BTreeMap<String, Side> {
         };
         let mut paths = BTreeSet::new();
         let mut prefix = vec!["crate".to_owned()];
-        use_paths(&item_use.tree, &mut prefix, &mut paths);
+        walk_use(&item_use.tree, &mut prefix, &mut |prefix, name| {
+            record_path(prefix, name, &mut paths)
+        });
         for path in paths {
             let side = match path.get(1).map(String::as_str) {
                 Some("app") => Side::App,
