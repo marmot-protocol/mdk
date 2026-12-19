@@ -7,6 +7,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use nostr::prelude::Keys;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use zeroize::Zeroizing;
@@ -377,6 +378,24 @@ impl NostrAccountImport {
 }
 
 impl AccountSummary {
+    fn unsigned(label: String, account_id_hex: String) -> Self {
+        Self {
+            label,
+            account_id_hex,
+            local_signing: false,
+            external_signing: false,
+            signed_out: false,
+            unlinked: false,
+        }
+    }
+
+    fn local(label: String, account_id_hex: String) -> Self {
+        Self {
+            local_signing: true,
+            ..Self::unsigned(label, account_id_hex)
+        }
+    }
+
     pub fn can_sign(&self) -> bool {
         self.local_signing || self.external_signing
     }
@@ -449,6 +468,15 @@ fn is_valid_account_id_hex(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+fn real_directory_present(path: &Path, invalid: &'static str) -> AccountHomeResult<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_dir() => Ok(true),
+        Ok(_) => Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, invalid).into()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
 fn path_present(path: &Path) -> std::io::Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
@@ -504,20 +532,40 @@ fn synthetic_credential(account: &AccountSummary, prefix: &str) -> AccountSummar
     use sha2::{Digest, Sha256};
     let label = format!("{prefix}{}", account.label);
     let account_id_hex = hex::encode(Sha256::digest(label.as_bytes()));
-    AccountSummary {
-        label,
-        account_id_hex,
-        local_signing: false,
-        external_signing: false,
-        signed_out: false,
-        unlinked: false,
+    AccountSummary::unsigned(label, account_id_hex)
+}
+
+fn parse_keys(secret_key: &str) -> AccountHomeResult<Keys> {
+    Keys::parse(secret_key).map_err(|_| AccountHomeError::InvalidSecretKey)
+}
+
+fn optional<T>(result: AccountHomeResult<T>) -> AccountHomeResult<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(AccountHomeError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+fn read_optional_bytes(path: PathBuf) -> AccountHomeResult<Option<Vec<u8>>> {
+    optional(fs::read(path).map_err(Into::into))
+}
+
+fn write_optional_bytes(path: PathBuf, bytes: Option<&[u8]>) -> AccountHomeResult<()> {
+    match bytes {
+        Some(bytes) => write_private_bytes(path, bytes),
+        None => optional(fs::remove_file(path).map_err(Into::into)).map(|_| ()),
     }
 }
 
 impl AccountHome {
+    fn lock_mutations(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.mutation_lock.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     pub fn open(root: impl AsRef<Path>) -> Self {
-        let root = root.as_ref().to_path_buf();
-        let secret_store = Arc::new(LocalFileSecretStore::new(&root));
+        let root = root.as_ref();
+        let secret_store = Arc::new(LocalFileSecretStore::new(root));
         Self::open_with_secret_store(root, secret_store)
     }
 
@@ -567,12 +615,12 @@ impl AccountHome {
     }
 
     pub fn create_account(&self, label: &str) -> AccountHomeResult<AccountSummary> {
-        let keys = nostr::prelude::Keys::generate();
+        let keys = Keys::generate();
         self.write_signing_account_for_label(label, &keys)
     }
 
     pub fn create_nostr_account(&self) -> AccountHomeResult<AccountSummary> {
-        let keys = nostr::prelude::Keys::generate();
+        let keys = Keys::generate();
         self.write_signing_account(&keys)
     }
 
@@ -580,19 +628,10 @@ impl AccountHome {
     /// account becomes visible. A restart can therefore resume the same
     /// identity instead of minting another one.
     pub fn create_nostr_account_for_setup(&self) -> AccountHomeResult<AccountSummary> {
-        let keys = nostr::prelude::Keys::generate();
-        let account = AccountSummary {
-            label: keys.public_key().to_hex(),
-            account_id_hex: keys.public_key().to_hex(),
-            local_signing: true,
-            external_signing: false,
-            signed_out: false,
-            unlinked: false,
-        };
-        let _guard = self
-            .mutation_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let keys = Keys::generate();
+        let id = keys.public_key().to_hex();
+        let account = AccountSummary::local(id.clone(), id);
+        let _guard = self.lock_mutations();
         validate_account_label(&account.label)?;
         self.reconcile_pending_credential_cleanups_best_effort_locked();
         if self.account_record_path(&account.label).exists() {
@@ -604,13 +643,11 @@ impl AccountHome {
             AccountSetupKind::GeneratedIdentity,
             AccountSetupPhase::LocalStateCreated,
         )?;
-        if let Err(err) = self.secret_store.write_secret(&account, &keys) {
-            let _ = self.secret_store.remove_secret(&account);
-            let _ = fs::remove_dir_all(self.account_dir(&account.label));
-            self.invalidate_accounts_cache();
-            return Err(err);
-        }
-        if let Err(err) = self.write_account_record(&account) {
+        if let Err(err) = self
+            .secret_store
+            .write_secret(&account, &keys)
+            .and_then(|()| self.write_account_record(&account))
+        {
             let _ = self.secret_store.remove_secret(&account);
             let _ = fs::remove_dir_all(self.account_dir(&account.label));
             self.invalidate_accounts_cache();
@@ -621,10 +658,7 @@ impl AccountHome {
 
     /// Recover an active generated setup that did not yet remove its journal.
     pub fn resumable_generated_account_setup(&self) -> AccountHomeResult<Option<AccountSummary>> {
-        let _guard = self
-            .mutation_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = self.lock_mutations();
         let dir = self.accounts_dir();
         if !dir.exists() {
             return Ok(None);
@@ -644,14 +678,7 @@ impl AccountHome {
             if state.kind != AccountSetupKind::GeneratedIdentity {
                 continue;
             }
-            let account = AccountSummary {
-                label: label.clone(),
-                account_id_hex: state.account_id_hex,
-                local_signing: true,
-                external_signing: false,
-                signed_out: false,
-                unlinked: false,
-            };
+            let account = AccountSummary::local(label.clone(), state.account_id_hex);
             if account.label != account.account_id_hex {
                 return Err(AccountHomeError::AccountIdMismatch);
             }
@@ -661,11 +688,7 @@ impl AccountHome {
                     continue;
                 }
             } else {
-                let has_secret = self.secret_store.has_secret_for_label(&label)?
-                    || self
-                        .secret_store
-                        .has_secret_for_account_id(&account.account_id_hex)?;
-                if !has_secret {
+                if !self.has_credential(&account)? {
                     let result = fs::remove_dir_all(self.account_dir(&label));
                     self.invalidate_accounts_cache();
                     result?;
@@ -687,8 +710,7 @@ impl AccountHome {
         label: &str,
         secret_key: &str,
     ) -> AccountHomeResult<AccountSummary> {
-        let keys = nostr::prelude::Keys::parse(secret_key)
-            .map_err(|_| AccountHomeError::InvalidSecretKey)?;
+        let keys = parse_keys(secret_key)?;
         self.write_signing_account_for_label(label, &keys)
     }
 
@@ -703,12 +725,8 @@ impl AccountHome {
         label: &str,
         secret_key: &str,
     ) -> AccountHomeResult<AccountSummary> {
-        let keys = nostr::prelude::Keys::parse(secret_key)
-            .map_err(|_| AccountHomeError::InvalidSecretKey)?;
-        let _guard = self
-            .mutation_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let keys = parse_keys(secret_key)?;
+        let _guard = self.lock_mutations();
         validate_existing_account_label(label)?;
         self.reconcile_pending_credential_cleanups_best_effort_locked();
 
@@ -731,38 +749,23 @@ impl AccountHome {
 
         validate_account_label(label)?;
 
-        let account = AccountSummary {
-            label: label.to_owned(),
-            account_id_hex,
-            local_signing: true,
-            external_signing: false,
-            signed_out: false,
-            unlinked: false,
-        };
+        let account = AccountSummary::local(label.to_owned(), account_id_hex);
 
         // Recover a credential left behind by the old secret-first import
         // ordering (#822), or a same-label local-file secret whose record was
         // interrupted. Verify that it is the requested identity before making
         // the account visible again.
-        if self.secret_store.has_secret_for_label(label)?
-            || self
-                .secret_store
-                .has_secret_for_account_id(&account.account_id_hex)?
-        {
-            let stored_keys = self.secret_store.load_secret(&account)?;
-            if stored_keys.public_key() != keys.public_key() {
-                return Err(AccountHomeError::AccountIdMismatch);
-            }
+        if self.has_credential(&account)? {
+            self.verify_signing_key(&account, &keys)?;
             self.write_account_record(&account)?;
             return Ok(account);
         }
 
-        self.write_new_signing_account(&account, &keys)
+        self.write_new_signing_account(account, &keys)
     }
 
     pub fn import_nostr_account(&self, secret_key: &str) -> AccountHomeResult<AccountSummary> {
-        let keys = nostr::prelude::Keys::parse(secret_key)
-            .map_err(|_| AccountHomeError::InvalidSecretKey)?;
+        let keys = parse_keys(secret_key)?;
         self.write_signing_account(&keys)
     }
 
@@ -795,13 +798,9 @@ impl AccountHome {
         secret_key: &str,
         kind: AccountSetupKind,
     ) -> AccountHomeResult<NostrAccountImport> {
-        let keys = nostr::prelude::Keys::parse(secret_key)
-            .map_err(|_| AccountHomeError::InvalidSecretKey)?;
+        let keys = parse_keys(secret_key)?;
         let account_id_hex = keys.public_key().to_hex();
-        let _guard = self
-            .mutation_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = self.lock_mutations();
         validate_account_label(&account_id_hex)?;
         self.reconcile_pending_credential_cleanups_best_effort_locked();
 
@@ -813,35 +812,15 @@ impl AccountHome {
             if !account.local_signing || setup.account_id_hex != account.account_id_hex {
                 return Err(AccountHomeError::AccountExists(account_id_hex));
             }
-            let stored_keys = self.secret_store.load_secret(&account)?;
-            if stored_keys.public_key() != keys.public_key() {
-                return Err(AccountHomeError::AccountIdMismatch);
-            }
+            self.verify_signing_key(&account, &keys)?;
             return Ok(NostrAccountImport { account });
         }
-        let account = AccountSummary {
-            label: account_id_hex.clone(),
-            account_id_hex,
-            local_signing: true,
-            external_signing: false,
-            signed_out: false,
-            unlinked: false,
-        };
+        let account = AccountSummary::local(account_id_hex.clone(), account_id_hex);
         if let Some(setup) = self.raw_account_setup_state(&account.label)? {
             if setup.account_id_hex != account.account_id_hex || setup.kind != kind {
                 return Err(AccountHomeError::AccountExists(account.label));
             }
-            match self.secret_store.load_secret(&account) {
-                Ok(stored_keys) if stored_keys.public_key() == keys.public_key() => {}
-                Ok(_) => return Err(AccountHomeError::AccountIdMismatch),
-                Err(AccountHomeError::SecretNotFound(_)) => {
-                    self.secret_store.write_secret(&account, &keys)?;
-                }
-                Err(AccountHomeError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
-                    self.secret_store.write_secret(&account, &keys)?;
-                }
-                Err(err) => return Err(err),
-            }
+            self.ensure_signing_key(&account, &keys)?;
             self.write_account_record(&account)?;
             return Ok(NostrAccountImport { account });
         }
@@ -856,18 +835,14 @@ impl AccountHome {
         let reused_account_id_credential = self
             .secret_store
             .has_secret_for_account_id(&account.account_id_hex)?;
-        let setup = AccountSetupState {
-            account_id_hex: account.account_id_hex.clone(),
+        self.begin_account_setup_locked(
+            &account,
             reused_account_id_credential,
             kind,
-            phase: AccountSetupPhase::LocalStateCreated,
-        };
-        self.write_account_setup_state(&account.label, &setup)?;
+            AccountSetupPhase::LocalStateCreated,
+        )?;
         if reused_account_id_credential {
-            let stored_keys = self.secret_store.load_secret(&account)?;
-            if stored_keys.public_key() != keys.public_key() {
-                return Err(AccountHomeError::AccountIdMismatch);
-            }
+            self.verify_signing_key(&account, &keys)?;
         } else if let Err(err) = self.secret_store.write_secret(&account, &keys) {
             let _ = fs::remove_dir_all(self.account_dir(&account.label));
             self.invalidate_accounts_cache();
@@ -906,7 +881,7 @@ impl AccountHome {
         kind: AccountSetupKind,
         phase: AccountSetupPhase,
     ) -> AccountHomeResult<AccountSetupState> {
-        let _guard = self.mutation_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = self.lock_mutations();
         self.begin_account_setup_locked(account, reused_account_id_credential, kind, phase)
     }
 
@@ -936,13 +911,7 @@ impl AccountHome {
     }
 
     fn raw_account_setup_state(&self, label: &str) -> AccountHomeResult<Option<AccountSetupState>> {
-        match read_json(self.account_setup_state_path(label)) {
-            Ok(state) => Ok(Some(state)),
-            Err(AccountHomeError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
-                Ok(None)
-            }
-            Err(err) => Err(err),
-        }
+        optional(read_json(self.account_setup_state_path(label)))
     }
 
     pub fn set_account_setup_phase(
@@ -950,7 +919,7 @@ impl AccountHome {
         account_ref: &str,
         phase: AccountSetupPhase,
     ) -> AccountHomeResult<()> {
-        let _guard = self.mutation_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = self.lock_mutations();
         let account = self.account(account_ref)?;
         let Some(mut state) = self.raw_account_setup_state(&account.label)? else {
             return Err(AccountHomeError::AccountSetupStateMissing);
@@ -972,7 +941,7 @@ impl AccountHome {
     }
 
     pub fn complete_account_setup(&self, account_ref: &str) -> AccountHomeResult<()> {
-        let _guard = self.mutation_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = self.lock_mutations();
         let account = self.account(account_ref)?;
         for path in [
             self.account_setup_state_path(&account.label),
@@ -995,7 +964,7 @@ impl AccountHome {
         account_ref: &str,
         bytes: &[u8],
     ) -> AccountHomeResult<()> {
-        let _guard = self.mutation_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = self.lock_mutations();
         let account = self.account(account_ref)?;
         if self.raw_account_setup_state(&account.label)?.is_none() {
             return Err(AccountHomeError::AccountSetupStateMissing);
@@ -1005,11 +974,7 @@ impl AccountHome {
 
     pub fn account_setup_context(&self, account_ref: &str) -> AccountHomeResult<Option<Vec<u8>>> {
         let account = self.account(account_ref)?;
-        match fs::read(self.account_setup_context_path(&account.label)) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(err.into()),
-        }
+        read_optional_bytes(self.account_setup_context_path(&account.label))
     }
 
     /// App-owned onboarding checkpoint. Unlike setup context, this survives
@@ -1026,11 +991,7 @@ impl AccountHome {
 
     pub fn account_onboarding(&self, account_ref: &str) -> AccountHomeResult<Option<Vec<u8>>> {
         let account = self.account(account_ref)?;
-        match fs::read(self.account_dir(&account.label).join("onboarding.json")) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(err.into()),
-        }
+        read_optional_bytes(self.account_dir(&account.label).join("onboarding.json"))
     }
 
     /// Restore or remove an active onboarding checkpoint while rolling back an
@@ -1041,20 +1002,13 @@ impl AccountHome {
         account_ref: &str,
         bytes: Option<&[u8]>,
     ) -> AccountHomeResult<()> {
-        let _guard = self.mutation_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = self.lock_mutations();
         let account = self.account(account_ref)?;
         if !account.signed_out {
             return Err(AccountHomeError::AccountExists(account.label));
         }
         let path = self.account_dir(&account.label).join("onboarding.json");
-        match bytes {
-            Some(bytes) => write_private_bytes(path, bytes),
-            None => match fs::remove_file(path) {
-                Ok(()) => Ok(()),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(err) => Err(err.into()),
-            },
-        }
+        write_optional_bytes(path, bytes)
     }
 
     /// Newest timestamp this device authored per replaceable record kind.
@@ -1066,13 +1020,10 @@ impl AccountHome {
         account_ref: &str,
     ) -> AccountHomeResult<BTreeMap<u64, u64>> {
         let account = self.account(account_ref)?;
-        match read_json(self.replaceable_record_floors_path(&account.label)) {
-            Ok(floors) => Ok(floors),
-            Err(AccountHomeError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
-                Ok(BTreeMap::new())
-            }
-            Err(err) => Err(err),
-        }
+        Ok(optional(read_json(
+            self.replaceable_record_floors_path(&account.label),
+        ))?
+        .unwrap_or_default())
     }
 
     /// Raise one kind's floor to `created_at`; a lower value leaves it unchanged.
@@ -1083,7 +1034,7 @@ impl AccountHome {
         kind: u64,
         created_at: u64,
     ) -> AccountHomeResult<()> {
-        let _guard = self.mutation_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = self.lock_mutations();
         let account = self.account(account_ref)?;
         let mut floors = self.replaceable_record_floors(&account.label)?;
         let floor = floors.entry(kind).or_insert(0);
@@ -1100,11 +1051,7 @@ impl AccountHome {
     /// assigns no meaning to their schema.
     pub fn relay_list_replication(&self, account_ref: &str) -> AccountHomeResult<Option<Vec<u8>>> {
         let account = self.account(account_ref)?;
-        match fs::read(self.relay_list_replication_path(&account.label)) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(err.into()),
-        }
+        read_optional_bytes(self.relay_list_replication_path(&account.label))
     }
 
     /// Replace the owed relay-list replication, or remove it with `None`.
@@ -1115,21 +1062,14 @@ impl AccountHome {
     ) -> AccountHomeResult<()> {
         let account = self.account(account_ref)?;
         let path = self.relay_list_replication_path(&account.label);
-        match bytes {
-            Some(bytes) => write_private_bytes(path, bytes),
-            None => match fs::remove_file(path) {
-                Ok(()) => Ok(()),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(err) => Err(err.into()),
-            },
-        }
+        write_optional_bytes(path, bytes)
     }
 
     /// Retain the last cancelled checkpoint while removing its active gate.
     /// The caller must first durably sign out and retain any setup journal.
     /// A later cancellation replaces this evidence even if publication is uncertain.
     pub fn archive_account_onboarding(&self, account_ref: &str) -> AccountHomeResult<()> {
-        let _guard = self.mutation_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = self.lock_mutations();
         let account = self.account(account_ref)?;
         if !account.signed_out {
             return Err(AccountHomeError::AccountExists(account.label));
@@ -1140,8 +1080,7 @@ impl AccountHome {
             directory.join("onboarding-cancelled.json"),
         ) {
             Ok(()) => {
-                #[cfg(unix)]
-                fs::File::open(directory)?.sync_all()?;
+                sync_directory(&directory)?;
                 Ok(())
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -1169,14 +1108,10 @@ impl AccountHome {
         account_ref: &str,
     ) -> AccountHomeResult<Option<Vec<u8>>> {
         let account = self.account(account_ref)?;
-        match fs::read(
+        read_optional_bytes(
             self.account_dir(&account.label)
                 .join("onboarding-recovery.json"),
-        ) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.into()),
-        }
+        )
     }
 
     /// Replace old gates with an app-supplied recovery tombstone. Write the
@@ -1187,7 +1122,7 @@ impl AccountHome {
         account_ref: &str,
         tombstone: &[u8],
     ) -> AccountHomeResult<()> {
-        let _guard = self.mutation_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = self.lock_mutations();
         let account = self.account(account_ref)?;
         if !account.signed_out || self.account_onboarding_recovery(&account.label)?.is_none() {
             return Err(AccountHomeError::AccountExists(account.label));
@@ -1198,8 +1133,7 @@ impl AccountHome {
             directory.join("onboarding.json"),
             directory.join("onboarding-cancelled.json"),
         )?;
-        #[cfg(unix)]
-        fs::File::open(directory)?.sync_all()?;
+        sync_directory(&directory)?;
         Ok(())
     }
 
@@ -1209,14 +1143,10 @@ impl AccountHome {
         account_ref: &str,
     ) -> AccountHomeResult<Option<Vec<u8>>> {
         let account = self.account(account_ref)?;
-        match fs::read(
+        read_optional_bytes(
             self.account_dir(&account.label)
                 .join("onboarding-cancelled.json"),
-        ) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.into()),
-        }
+        )
     }
 
     /// Remove an explicitly-authorized legacy incomplete setup while retaining
@@ -1234,22 +1164,12 @@ impl AccountHome {
 
     pub fn add_public_account(&self, public_key: &str) -> AccountHomeResult<AccountSummary> {
         let account_id_hex = Self::account_id_for_public_key(public_key)?;
-        let _guard = self
-            .mutation_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = self.lock_mutations();
         self.reconcile_pending_credential_cleanups_best_effort_locked();
         if self.account_record_path(&account_id_hex).exists() {
             return Err(AccountHomeError::AccountExists(account_id_hex));
         }
-        let account = AccountSummary {
-            label: account_id_hex.clone(),
-            account_id_hex,
-            local_signing: false,
-            external_signing: false,
-            signed_out: false,
-            unlinked: false,
-        };
+        let account = AccountSummary::unsigned(account_id_hex.clone(), account_id_hex);
         self.write_account_record(&account)?;
         Ok(account)
     }
@@ -1287,10 +1207,7 @@ impl AccountHome {
         mode: ExternalWrite<'_>,
     ) -> AccountHomeResult<(AccountSummary, ExternalSetupOrigin)> {
         let account_id_hex = Self::account_id_for_public_key(public_key)?;
-        let _guard = self
-            .mutation_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = self.lock_mutations();
         self.reconcile_pending_credential_cleanups_best_effort_locked();
         if self.account_record_path(&account_id_hex).exists() {
             let mut account = self.account(&account_id_hex)?;
@@ -1352,10 +1269,7 @@ impl AccountHome {
     /// Restore a promoted account to its prior tracked state. Setup rollback
     /// must call this only for an attempt that received [`ExternalSetupOrigin::Promoted`].
     pub fn revert_external_signer_upgrade(&self, account_ref: &str) -> AccountHomeResult<()> {
-        let _guard = self
-            .mutation_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = self.lock_mutations();
         let mut account = self.account(account_ref)?;
         if account.external_signing && !account.local_signing {
             account.external_signing = false;
@@ -1365,8 +1279,7 @@ impl AccountHome {
     }
 
     pub fn account_id_for_secret(secret_key: &str) -> AccountHomeResult<String> {
-        let keys = nostr::prelude::Keys::parse(secret_key)
-            .map_err(|_| AccountHomeError::InvalidSecretKey)?;
+        let keys = parse_keys(secret_key)?;
         Ok(keys.public_key().to_hex())
     }
 
@@ -1401,11 +1314,7 @@ impl AccountHome {
 
     pub fn accounts(&self) -> AccountHomeResult<Vec<AccountSummary>> {
         let current_epoch = ACCOUNT_HOME_MUTATION_EPOCH.load(Ordering::Acquire);
-        let cached = self
-            .accounts_cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
+        let cached = self.lock_accounts_cache().clone();
         if let Some(entry) = cached
             && entry.epoch == current_epoch
             && entry.matches_disk(&self.accounts_dir())
@@ -1427,10 +1336,7 @@ impl AccountHome {
         account_ref: &str,
         mode: ExternalSecretMode,
     ) -> AccountHomeResult<Zeroizing<[u8; 32]>> {
-        let _guard = self
-            .mutation_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = self.lock_mutations();
         let account = self.account(account_ref)?;
         if !account.external_signing || account.local_signing {
             return Err(AccountHomeError::InvalidSecretKey);
@@ -1442,7 +1348,7 @@ impl AccountHome {
         let legacy = match fs::read_to_string(&legacy_path) {
             Ok(raw) => {
                 let raw = Zeroizing::new(raw);
-                Some(nostr::prelude::Keys::new(
+                Some(Keys::new(
                     nostr::prelude::SecretKey::from_hex(raw.trim())
                         .map_err(|_| AccountHomeError::InvalidSecretKey)?,
                 ))
@@ -1450,11 +1356,7 @@ impl AccountHome {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
         };
-        let exists = self.secret_store.has_secret_for_label(&credential.label)?
-            || self
-                .secret_store
-                .has_secret_for_account_id(&credential.account_id_hex)?;
-        let keys = if exists {
+        let keys = if self.has_credential(&credential)? {
             let keys = self.secret_store.load_secret(&credential)?;
             if legacy
                 .as_ref()
@@ -1466,7 +1368,7 @@ impl AccountHome {
         } else {
             let keys = match legacy.as_ref() {
                 Some(keys) => keys.clone(),
-                None if mode == ExternalSecretMode::Create => nostr::prelude::Keys::generate(),
+                None if mode == ExternalSecretMode::Create => Keys::generate(),
                 None => return Err(AccountHomeError::SecretNotFound(credential.label)),
             };
             // A durable write and verified read precede every first DB open.
@@ -1495,14 +1397,8 @@ impl AccountHome {
         &self,
         account_ref: &str,
     ) -> AccountHomeResult<Option<Zeroizing<[u8; 32]>>> {
-        let _guard = self
-            .mutation_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let account = self.account(account_ref)?;
-        if !account.can_sign() {
-            return Err(AccountHomeError::SecretNotFound(account.account_id_hex));
-        }
+        let _guard = self.lock_mutations();
+        let account = self.signing_account(account_ref)?;
         self.load_pq_identity_seed_locked(&pq_identity_credential(&account))
     }
 
@@ -1515,14 +1411,8 @@ impl AccountHome {
         &self,
         account_ref: &str,
     ) -> AccountHomeResult<Zeroizing<[u8; 32]>> {
-        let _guard = self
-            .mutation_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let account = self.account(account_ref)?;
-        if !account.can_sign() {
-            return Err(AccountHomeError::SecretNotFound(account.account_id_hex));
-        }
+        let _guard = self.lock_mutations();
+        let account = self.signing_account(account_ref)?;
         let cred = pq_identity_credential(&account);
         if let Some(seed) = self.load_pq_identity_seed_locked(&cred)? {
             return Ok(seed);
@@ -1530,23 +1420,7 @@ impl AccountHome {
         let mut seed = Zeroizing::new([0_u8; 32]);
         getrandom::fill(&mut *seed)
             .map_err(|err| AccountHomeError::SecretStore(format!("OS CSPRNG failed: {err}")))?;
-        let stored = self
-            .secret_store
-            .write_raw_secret(&cred, &seed)
-            .and_then(|()| self.secret_store.load_raw_secret(&cred))
-            .and_then(|stored| {
-                if stored.as_slice() == seed.as_slice() {
-                    Ok(())
-                } else {
-                    Err(AccountHomeError::SecretStore(
-                        "stored account PQ identity seed did not read back".into(),
-                    ))
-                }
-            });
-        if let Err(err) = stored {
-            let _ = self.secret_store.remove_secret(&cred);
-            return Err(err);
-        }
+        self.store_pq_seed(&cred, &seed, None)?;
         Ok(seed)
     }
 
@@ -1560,14 +1434,8 @@ impl AccountHome {
         account_ref: &str,
         seed: &[u8; 32],
     ) -> AccountHomeResult<bool> {
-        let _guard = self
-            .mutation_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let account = self.account(account_ref)?;
-        if !account.can_sign() {
-            return Err(AccountHomeError::SecretNotFound(account.account_id_hex));
-        }
+        let _guard = self.lock_mutations();
+        let account = self.signing_account(account_ref)?;
         let cred = pq_identity_credential(&account);
         let previous = self.load_pq_identity_seed_locked(&cred)?;
         if previous
@@ -1576,30 +1444,42 @@ impl AccountHome {
         {
             return Ok(false);
         }
-        let stored = self
-            .secret_store
-            .write_raw_secret(&cred, seed)
-            .and_then(|()| self.secret_store.load_raw_secret(&cred))
-            .and_then(|stored| {
-                if stored.as_slice() == seed.as_slice() {
-                    Ok(())
-                } else {
-                    Err(AccountHomeError::SecretStore(
-                        "stored account PQ identity seed did not read back".into(),
-                    ))
-                }
-            });
-        if let Err(err) = stored {
-            let _ = match previous {
-                Some(previous) => self.secret_store.write_raw_secret(&cred, &previous),
-                None => self.secret_store.remove_secret(&cred),
-            };
-            return Err(err);
-        }
+        self.store_pq_seed(&cred, seed, previous.as_deref())?;
         Ok(true)
     }
 
-    fn pq_identity_seed_stored(&self, cred: &AccountSummary) -> AccountHomeResult<bool> {
+    fn store_pq_seed(
+        &self,
+        cred: &AccountSummary,
+        seed: &[u8; 32],
+        previous: Option<&[u8; 32]>,
+    ) -> AccountHomeResult<()> {
+        let write_and_verify = || {
+            self.secret_store.write_raw_secret(cred, seed)?;
+            if self.secret_store.load_raw_secret(cred)?.as_slice() != seed.as_slice() {
+                return Err(AccountHomeError::SecretStore(
+                    "stored account PQ identity seed did not read back".into(),
+                ));
+            }
+            Ok(())
+        };
+        write_and_verify().inspect_err(|_| {
+            let _ = match previous {
+                Some(previous) => self.secret_store.write_raw_secret(cred, previous),
+                None => self.secret_store.remove_secret(cred),
+            };
+        })
+    }
+
+    fn signing_account(&self, account_ref: &str) -> AccountHomeResult<AccountSummary> {
+        let account = self.account(account_ref)?;
+        if !account.can_sign() {
+            return Err(AccountHomeError::SecretNotFound(account.account_id_hex));
+        }
+        Ok(account)
+    }
+
+    fn has_credential(&self, cred: &AccountSummary) -> AccountHomeResult<bool> {
         Ok(self.secret_store.has_secret_for_label(&cred.label)?
             || self
                 .secret_store
@@ -1610,7 +1490,7 @@ impl AccountHome {
         &self,
         cred: &AccountSummary,
     ) -> AccountHomeResult<Option<Zeroizing<[u8; 32]>>> {
-        if !self.pq_identity_seed_stored(cred)? {
+        if !self.has_credential(cred)? {
             return Ok(None);
         }
         self.secret_store.load_raw_secret(cred).map(Some)
@@ -1622,25 +1502,18 @@ impl AccountHome {
     pub fn store_nip46_session(
         &self,
         account_ref: &str,
-        keys: &nostr::prelude::Keys,
+        keys: &Keys,
         record: &Nip46SessionRecord,
     ) -> AccountHomeResult<Nip46SessionWrite> {
-        let _guard = self.mutation_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = self.lock_mutations();
         let account = self.account(account_ref)?;
         record.validate(&account)?;
         if record.client_public_key != keys.public_key().to_hex() {
             return Err(AccountHomeError::AccountIdMismatch);
         }
         let directory = self.account_dir(&account.label);
-        if directory.join(NIP46_REMOVING_FILE).try_exists()? {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "NIP-46 session removal is incomplete; retry removal",
-            )
-            .into());
-        }
         let path = directory.join(NIP46_SESSION_FILE);
-        let previous = self.read_nip46_record(&account)?;
+        let previous = Self::read_nip46_record(&account, &directory, &path)?;
         let credential = synthetic_credential(&account, NIP46_CREDENTIAL_PREFIX);
         let stored_keys = match self.secret_store.load_secret(&credential) {
             Ok(keys) => Some(keys),
@@ -1681,8 +1554,7 @@ impl AccountHome {
             if let Err(error) = written {
                 self.secret_store.remove_secret(&credential)?;
                 fs::remove_file(&path)?;
-                #[cfg(unix)]
-                fs::File::open(directory)?.sync_all()?;
+                sync_directory(&directory)?;
                 return Err(error);
             }
             Ok(Nip46SessionWrite::Created)
@@ -1693,21 +1565,13 @@ impl AccountHome {
     pub fn load_nip46_session(
         &self,
         account_ref: &str,
-    ) -> AccountHomeResult<Option<(nostr::prelude::Keys, Nip46SessionRecord)>> {
-        let _guard = self.mutation_lock.lock().unwrap_or_else(|p| p.into_inner());
+    ) -> AccountHomeResult<Option<(Keys, Nip46SessionRecord)>> {
+        let _guard = self.lock_mutations();
         let account = self.account(account_ref)?;
-        if self
-            .account_dir(&account.label)
-            .join(NIP46_REMOVING_FILE)
-            .try_exists()?
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "NIP-46 session removal is incomplete; retry removal",
-            )
-            .into());
-        }
-        let Some(record) = self.read_nip46_record(&account)? else {
+        let directory = self.account_dir(&account.label);
+        let Some(record) =
+            Self::read_nip46_record(&account, &directory, &directory.join(NIP46_SESSION_FILE))?
+        else {
             return Ok(None);
         };
         let keys = self
@@ -1726,26 +1590,30 @@ impl AccountHome {
         account_ref: &str,
         removal: Nip46Removal,
     ) -> AccountHomeResult<()> {
-        let _guard = self.mutation_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = self.lock_mutations();
         let account = self.account(account_ref)?;
         self.remove_nip46_session_inner(&account, removal)
     }
 
     fn read_nip46_record(
-        &self,
         account: &AccountSummary,
+        directory: &Path,
+        path: &Path,
     ) -> AccountHomeResult<Option<Nip46SessionRecord>> {
-        let path = self.account_dir(&account.label).join(NIP46_SESSION_FILE);
-        let record: Nip46SessionRecord =
-            match read_private_json_bounded(&path, MAX_NIP46_RECORD_BYTES) {
-                Ok(record) => record,
-                Err(AccountHomeError::Io(error))
-                    if error.kind() == std::io::ErrorKind::NotFound =>
-                {
-                    return Ok(None);
-                }
-                Err(error) => return Err(error),
-            };
+        if directory.join(NIP46_REMOVING_FILE).try_exists()? {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "NIP-46 session removal is incomplete; retry removal",
+            )
+            .into());
+        }
+        let Some(record) = optional(read_private_json_bounded::<Nip46SessionRecord>(
+            path,
+            MAX_NIP46_RECORD_BYTES,
+        ))?
+        else {
+            return Ok(None);
+        };
         record.validate(account)?;
         Ok(Some(record))
     }
@@ -1756,24 +1624,11 @@ impl AccountHome {
         removal: Nip46Removal,
     ) -> AccountHomeResult<()> {
         let directory = self.account_dir(&account.label);
-        if removal == Nip46Removal::Recorded {
-            let mut recorded = false;
-            for name in [NIP46_SESSION_FILE, NIP46_REMOVING_FILE] {
-                match fs::symlink_metadata(directory.join(name)) {
-                    Ok(_) => {
-                        recorded = true;
-                        break;
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error.into()),
-                }
-            }
-            if !recorded {
-                return Ok(());
-            }
-        }
         let path = directory.join(NIP46_SESSION_FILE);
         let removing = directory.join(NIP46_REMOVING_FILE);
+        if removal == Nip46Removal::Recorded && !path_present(&path)? && !path_present(&removing)? {
+            return Ok(());
+        }
         let credential = synthetic_credential(account, NIP46_CREDENTIAL_PREFIX);
         if removal == Nip46Removal::IncludingOrphaned
             && !path.try_exists()?
@@ -1793,8 +1648,7 @@ impl AccountHome {
         }
         match fs::rename(&path, &removing) {
             Ok(()) => {
-                #[cfg(unix)]
-                fs::File::open(&directory)?.sync_all()?;
+                sync_directory(&directory)?;
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 if !removing.try_exists()? {
@@ -1808,8 +1662,7 @@ impl AccountHome {
         self.secret_store.remove_secret(&credential)?;
         match fs::remove_file(removing) {
             Ok(()) => {
-                #[cfg(unix)]
-                fs::File::open(directory)?.sync_all()?;
+                sync_directory(&directory)?;
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
@@ -1824,30 +1677,27 @@ impl AccountHome {
     /// serialize with guarded mutations through this `AccountHome`.
     /// The legacy `accounts` method retains its unlocked, best-effort behavior.
     pub fn accounts_strict(&self) -> AccountHomeResult<Vec<AccountSummary>> {
-        let _guard = self
-            .mutation_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = self.lock_mutations();
         self.read_accounts_strict()
     }
 
-    fn invalidate_accounts_cache(&self) {
-        *self
-            .accounts_cache
+    fn lock_accounts_cache(&self) -> std::sync::MutexGuard<'_, Option<Arc<AccountsCacheEntry>>> {
+        self.accounts_cache
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn invalidate_accounts_cache(&self) {
+        *self.lock_accounts_cache() = None;
         ACCOUNT_HOME_MUTATION_EPOCH.fetch_add(1, Ordering::AcqRel);
     }
 
-    fn cache_accounts_if_unmodified(&self, epoch_before: u64, entry: AccountsCacheEntry) {
+    fn cache_accounts_if_unmodified(&self, entry: AccountsCacheEntry) {
         let dir = self.accounts_dir();
-        if ACCOUNT_HOME_MUTATION_EPOCH.load(Ordering::Acquire) == epoch_before
+        if ACCOUNT_HOME_MUTATION_EPOCH.load(Ordering::Acquire) == entry.epoch
             && fingerprint_matches(fs::metadata(&dir), &entry.accounts_dir)
         {
-            *self
-                .accounts_cache
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(entry));
+            *self.lock_accounts_cache() = Some(Arc::new(entry));
         }
     }
 
@@ -1860,15 +1710,12 @@ impl AccountHome {
         let dir_fp = match fs::metadata(&dir) {
             Ok(meta) => Some(FsMetadataFingerprint::from_metadata(&meta)),
             Err(error) if is_missing_metadata_error(&error) => {
-                self.cache_accounts_if_unmodified(
-                    epoch_before,
-                    AccountsCacheEntry {
-                        epoch: epoch_before,
-                        accounts_dir: None,
-                        record_files: Vec::new(),
-                        accounts: Vec::new(),
-                    },
-                );
+                self.cache_accounts_if_unmodified(AccountsCacheEntry {
+                    epoch: epoch_before,
+                    accounts_dir: None,
+                    record_files: Vec::new(),
+                    accounts: Vec::new(),
+                });
                 return Ok(Vec::new());
             }
             // Match `dir.exists() == false` without caching transient or permission failures.
@@ -1891,10 +1738,7 @@ impl AccountHome {
             // fingerprint, and symlink swaps are never masked as cache hits.
             match fs::symlink_metadata(&path) {
                 Ok(meta) => {
-                    record_files.push((
-                        path.clone(),
-                        Some(FsMetadataFingerprint::from_metadata(&meta)),
-                    ));
+                    let fingerprint = FsMetadataFingerprint::from_metadata(&meta);
                     match Self::read_account_record(&path) {
                         Ok(account) => accounts.push(account),
                         Err(_) => {
@@ -1902,6 +1746,7 @@ impl AccountHome {
                             cacheable = false;
                         }
                     }
+                    record_files.push((path, Some(fingerprint)));
                 }
                 Err(error) if is_missing_metadata_error(&error) => {
                     record_files.push((path, None));
@@ -1921,15 +1766,12 @@ impl AccountHome {
         accounts.sort_by(|a: &AccountSummary, b| a.account_id_hex.cmp(&b.account_id_hex));
 
         if cacheable {
-            self.cache_accounts_if_unmodified(
-                epoch_before,
-                AccountsCacheEntry {
-                    epoch: epoch_before,
-                    accounts_dir: dir_fp,
-                    record_files,
-                    accounts: accounts.clone(),
-                },
-            );
+            self.cache_accounts_if_unmodified(AccountsCacheEntry {
+                epoch: epoch_before,
+                accounts_dir: dir_fp,
+                record_files,
+                accounts: accounts.clone(),
+            });
         }
         Ok(accounts)
     }
@@ -1960,14 +1802,8 @@ impl AccountHome {
         account_ref: &str,
         signed_out: bool,
     ) -> AccountHomeResult<AccountSummary> {
-        let _guard = self
-            .mutation_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut account = self.account(account_ref)?;
-        if !account.can_sign() {
-            return Err(AccountHomeError::SecretNotFound(account.account_id_hex));
-        }
+        let _guard = self.lock_mutations();
+        let mut account = self.signing_account(account_ref)?;
         if !signed_out && account.unlinked {
             return Err(AccountHomeError::AccountUnlinked(account.label));
         }
@@ -1984,10 +1820,7 @@ impl AccountHome {
     /// over this record, is refused from then on; only removing the account
     /// clears it.
     pub fn mark_account_unlinked(&self, account_ref: &str) -> AccountHomeResult<AccountSummary> {
-        let _guard = self
-            .mutation_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = self.lock_mutations();
         let mut account = self.account(account_ref)?;
         if account.unlinked && account.signed_out {
             return Ok(account);
@@ -2046,7 +1879,7 @@ impl AccountHome {
         if expected.signed_out {
             return Ok(());
         }
-        let _guard = self.mutation_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = self.lock_mutations();
         let account = match self.account(&expected.label) {
             Ok(account) if &account == expected => account,
             Ok(_) | Err(AccountHomeError::UnknownAccount(_)) => return Ok(()),
@@ -2088,10 +1921,7 @@ impl AccountHome {
         // point, and secret deletion. Independently opened `AccountHome`
         // handles (in this or another process) must serialize externally so
         // they do not reconcile a pre-commit journal before rename commits.
-        let _guard = self
-            .mutation_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = self.lock_mutations();
         self.reconcile_pending_credential_cleanups_best_effort_locked();
         let account = self.account(account_ref)?;
         if expected.is_some_and(|expected| expected != &account) {
@@ -2143,7 +1973,7 @@ impl AccountHome {
         // fails (locked vault) must not block removal or lose a seed: journal
         // the cleanup, since removing an absent credential succeeds.
         let remove_pq_identity_secret = self
-            .pq_identity_seed_stored(&pq_identity_credential(&account))
+            .has_credential(&pq_identity_credential(&account))
             .unwrap_or(true);
         let tombstone_name = self.allocate_tombstone_name(&account.label)?;
         let mut pending = PendingCredentialCleanup {
@@ -2197,43 +2027,36 @@ impl AccountHome {
         // deletion before propagating any credential-removal failure so local
         // plaintext key material is always scrubbed and callers are never told
         // an independent credential was removed when its deletion failed.
-        let mut post_commit_secret_err: Option<AccountHomeError> = None;
+        let mut post_commit_secret_err = None;
+        let mut remove =
+            |pending: &mut bool, credential: &AccountSummary, kind: &'static str| match self
+                .secret_store
+                .remove_secret(credential)
+            {
+                Ok(()) => *pending = false,
+                Err(err) => {
+                    tracing::warn!(
+                        target: TRACE_TARGET,
+                        method = "remove_account",
+                        kind = kind,
+                        "failed to remove independent credential after wipe commit"
+                    );
+                    post_commit_secret_err.get_or_insert(err);
+                }
+            };
         if pending.remove_external_database_secret {
-            match self
-                .secret_store
-                .remove_secret(&external_database_credential(&account))
-            {
-                Ok(()) => pending.remove_external_database_secret = false,
-                Err(err) => {
-                    tracing::warn!(
-                        target: TRACE_TARGET,
-                        method = "remove_account",
-                        kind = "external_database",
-                        "failed to remove independent credential after wipe commit"
-                    );
-                    post_commit_secret_err = Some(err);
-                }
-            }
+            remove(
+                &mut pending.remove_external_database_secret,
+                &external_database_credential(&account),
+                "external_database",
+            );
         }
-
         if pending.remove_pq_identity_secret {
-            match self
-                .secret_store
-                .remove_secret(&pq_identity_credential(&account))
-            {
-                Ok(()) => pending.remove_pq_identity_secret = false,
-                Err(err) => {
-                    tracing::warn!(
-                        target: TRACE_TARGET,
-                        method = "remove_account",
-                        kind = "pq_identity",
-                        "failed to remove independent credential after wipe commit"
-                    );
-                    if post_commit_secret_err.is_none() {
-                        post_commit_secret_err = Some(err);
-                    }
-                }
-            }
+            remove(
+                &mut pending.remove_pq_identity_secret,
+                &pq_identity_credential(&account),
+                "pq_identity",
+            );
         }
 
         // Drop the signing secret unless a twin record still depends on a
@@ -2243,20 +2066,7 @@ impl AccountHome {
         // before recursive directory deletion. For the keychain store the entry
         // is independent of the directory and is removed here.
         if pending.remove_signing_secret {
-            match self.secret_store.remove_secret(&account) {
-                Ok(()) => pending.remove_signing_secret = false,
-                Err(err) => {
-                    tracing::warn!(
-                        target: TRACE_TARGET,
-                        method = "remove_account",
-                        kind = "signing",
-                        "failed to remove independent credential after wipe commit"
-                    );
-                    if post_commit_secret_err.is_none() {
-                        post_commit_secret_err = Some(err);
-                    }
-                }
-            }
+            remove(&mut pending.remove_signing_secret, &account, "signing");
         }
 
         // For the local-file secret store, the signing secret moved into the
@@ -2287,10 +2097,7 @@ impl AccountHome {
     pub fn reconcile_pending_credential_cleanups(
         &self,
     ) -> AccountHomeResult<PendingCredentialCleanupReport> {
-        let _guard = self
-            .mutation_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = self.lock_mutations();
         self.reconcile_pending_credential_cleanups_locked()
     }
 
@@ -2308,19 +2115,11 @@ impl AccountHome {
         &self,
     ) -> AccountHomeResult<PendingCredentialCleanupReport> {
         let cleanups_dir = self.pending_credential_cleanups_dir();
-        match fs::symlink_metadata(&cleanups_dir) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(PendingCredentialCleanupReport::default());
-            }
-            Err(err) => return Err(err.into()),
-            Ok(meta) if !meta.file_type().is_dir() => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "pending credential cleanups path is not a real directory",
-                )
-                .into());
-            }
-            Ok(_) => {}
+        if !real_directory_present(
+            &cleanups_dir,
+            "pending credential cleanups path is not a real directory",
+        )? {
+            return Ok(PendingCredentialCleanupReport::default());
         }
 
         let mut entries = Vec::new();
@@ -2342,11 +2141,7 @@ impl AccountHome {
         let mut report = PendingCredentialCleanupReport::default();
 
         for (_, entry) in entries {
-            let is_regular_file = entry
-                .file_type()
-                .map(|file_type| file_type.is_file())
-                .unwrap_or(false);
-            if !is_regular_file {
+            if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
                 tracing::warn!(
                     target: TRACE_TARGET,
                     method = "reconcile_pending_credential_cleanups",
@@ -2373,21 +2168,15 @@ impl AccountHome {
                 }
             };
 
-            if let Some(tombstone_name) = record.tombstone_name.clone()
+            if let Some(tombstone_name) = &record.tombstone_name
                 && self
-                    .delete_wipe_tombstone(&tombstone_name, "reconcile_pending_credential_cleanups")
+                    .delete_wipe_tombstone(tombstone_name, "reconcile_pending_credential_cleanups")
             {
                 record.tombstone_name = None;
             }
 
-            let synthetic_summary = AccountSummary {
-                label: record.label.clone(),
-                account_id_hex: record.account_id_hex.clone(),
-                local_signing: false,
-                external_signing: false,
-                signed_out: false,
-                unlinked: false,
-            };
+            let synthetic_summary =
+                AccountSummary::unsigned(record.label.clone(), record.account_id_hex.clone());
             let exact_live_signing_account = inventory.accounts.iter().any(|other| {
                 other.local_signing
                     && other.label == record.label
@@ -2513,19 +2302,8 @@ impl AccountHome {
 
     fn live_account_inventory_strict(&self) -> AccountHomeResult<LiveAccountInventory> {
         let dir = self.accounts_dir();
-        match fs::symlink_metadata(&dir) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(LiveAccountInventory::default());
-            }
-            Err(err) => return Err(err.into()),
-            Ok(meta) if !meta.file_type().is_dir() => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "accounts directory path is not a real directory",
-                )
-                .into());
-            }
-            Ok(_) => {}
+        if !real_directory_present(&dir, "accounts directory path is not a real directory")? {
+            return Ok(LiveAccountInventory::default());
         }
 
         let mut inventory = LiveAccountInventory::default();
@@ -2742,7 +2520,7 @@ impl AccountHome {
         }))
     }
 
-    pub fn load_signing_keys(&self, account_ref: &str) -> AccountHomeResult<nostr::prelude::Keys> {
+    pub fn load_signing_keys(&self, account_ref: &str) -> AccountHomeResult<Keys> {
         let account = self.account(account_ref)?;
         if !account.local_signing {
             return Err(AccountHomeError::SecretNotFound(account.account_id_hex));
@@ -2761,13 +2539,8 @@ impl AccountHome {
         let path = self
             .account_dir(&account.label)
             .join(ACCOUNT_KEY_SECURITY_FILE);
-        match read_private_json::<StoredKeySecurity>(&path) {
-            Ok(stored) => Ok(stored.key_security_byte),
-            Err(AccountHomeError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
-                Ok(0x02)
-            }
-            Err(err) => Err(err),
-        }
+        Ok(optional(read_private_json::<StoredKeySecurity>(&path))?
+            .map_or(0x02, |stored| stored.key_security_byte))
     }
 
     /// Mark `account_ref`'s key as handled insecurely (NIP-49 KEY_SECURITY_BYTE
@@ -2829,10 +2602,7 @@ impl AccountHome {
         crate::nip49_export::export_ncryptsec(keys.secret_key(), passphrase, key_security_byte)
     }
 
-    fn write_signing_account(
-        &self,
-        keys: &nostr::prelude::Keys,
-    ) -> AccountHomeResult<AccountSummary> {
+    fn write_signing_account(&self, keys: &Keys) -> AccountHomeResult<AccountSummary> {
         let label = keys.public_key().to_hex();
         self.write_signing_account_for_label(&label, keys)
     }
@@ -2840,14 +2610,11 @@ impl AccountHome {
     fn write_signing_account_for_label(
         &self,
         label: &str,
-        keys: &nostr::prelude::Keys,
+        keys: &Keys,
     ) -> AccountHomeResult<AccountSummary> {
         let label = label.to_owned();
         validate_account_label(&label)?;
-        let _guard = self
-            .mutation_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = self.lock_mutations();
         self.reconcile_pending_credential_cleanups_best_effort_locked();
         if self.account_record_path(&label).exists()
             || self.secret_store.has_secret_for_label(&label)?
@@ -2861,39 +2628,36 @@ impl AccountHome {
         {
             return Err(AccountHomeError::AccountIdInUse(account_id_hex));
         }
-        let account = AccountSummary {
-            label,
-            account_id_hex,
-            local_signing: true,
-            external_signing: false,
-            signed_out: false,
-            unlinked: false,
-        };
-        self.write_new_signing_account(&account, keys)
+        let account = AccountSummary::local(label, account_id_hex);
+        self.write_new_signing_account(account, keys)
+    }
+
+    fn verify_signing_key(&self, account: &AccountSummary, keys: &Keys) -> AccountHomeResult<()> {
+        if self.secret_store.load_secret(account)?.public_key() != keys.public_key() {
+            return Err(AccountHomeError::AccountIdMismatch);
+        }
+        Ok(())
+    }
+
+    fn ensure_signing_key(&self, account: &AccountSummary, keys: &Keys) -> AccountHomeResult<()> {
+        match optional(self.verify_signing_key(account, keys)) {
+            Ok(None) | Err(AccountHomeError::SecretNotFound(_)) => {
+                self.secret_store.write_secret(account, keys)
+            }
+            Ok(Some(())) => Ok(()),
+            Err(err) => Err(err),
+        }
     }
 
     fn reuse_or_repair_signing_account(
         &self,
         mut account: AccountSummary,
-        keys: &nostr::prelude::Keys,
+        keys: &Keys,
     ) -> AccountHomeResult<AccountSummary> {
         if account.unlinked {
             return Err(AccountHomeError::AccountUnlinked(account.label));
         }
-        match self.secret_store.load_secret(&account) {
-            Ok(stored_keys) => {
-                if stored_keys.public_key() != keys.public_key() {
-                    return Err(AccountHomeError::AccountIdMismatch);
-                }
-            }
-            Err(AccountHomeError::SecretNotFound(_)) => {
-                self.secret_store.write_secret(&account, keys)?;
-            }
-            Err(AccountHomeError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
-                self.secret_store.write_secret(&account, keys)?;
-            }
-            Err(err) => return Err(err),
-        }
+        self.ensure_signing_key(&account, keys)?;
         if account.signed_out {
             account.signed_out = false;
             self.write_account_record(&account)?;
@@ -2903,20 +2667,20 @@ impl AccountHome {
 
     fn write_new_signing_account(
         &self,
-        account: &AccountSummary,
-        keys: &nostr::prelude::Keys,
+        account: AccountSummary,
+        keys: &Keys,
     ) -> AccountHomeResult<AccountSummary> {
         // Record first so a crash cannot leave an invisible keychain credential
         // that permanently blocks re-import. A record without a secret is
         // visible/removable and `import_account_idempotent` repairs it on retry.
-        self.write_account_record(account)?;
-        if let Err(err) = self.secret_store.write_secret(account, keys) {
+        self.write_account_record(&account)?;
+        if let Err(err) = self.secret_store.write_secret(&account, keys) {
             let _ = fs::remove_file(self.account_record_path(&account.label));
             let _ = fs::remove_dir(self.account_dir(&account.label));
             self.invalidate_accounts_cache();
             return Err(err);
         }
-        Ok(account.clone())
+        Ok(account)
     }
 
     fn write_account_record(&self, account: &AccountSummary) -> AccountHomeResult<()> {
@@ -2972,13 +2736,14 @@ impl AccountHome {
 mod tests {
     use super::*;
 
-    static ACCOUNTS_CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
+    fn cache_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|p| p.into_inner())
+    }
 
     #[test]
     fn accounts_cache_hits_on_steady_state_and_ignores_unrelated_account_dir_files() {
-        let _guard = ACCOUNTS_CACHE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = cache_test_lock();
         let dir = tempfile::tempdir().unwrap();
         let home = AccountHome::open(dir.path());
         let cloned = home.clone();
@@ -3026,9 +2791,7 @@ mod tests {
 
     #[test]
     fn accounts_cache_invalidates_across_handles_and_external_disk_edits() {
-        let _guard = ACCOUNTS_CACHE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = cache_test_lock();
         let dir = tempfile::tempdir().unwrap();
         let home = AccountHome::open(dir.path());
         let other_home = AccountHome::open(dir.path());
@@ -3058,14 +2821,19 @@ mod tests {
         assert_eq!(home.accounts().unwrap(), vec![alice_signed_out.clone()]);
 
         // Direct filesystem writes bypassing `AccountHome` invalidate via fingerprints:
-        let sorted_by_id_and_label = |mut accounts: Vec<AccountSummary>| {
-            accounts.sort_by(|a, b| {
+        let assert_accounts = |mut expected: Vec<&AccountSummary>| {
+            let actual = home.accounts().unwrap();
+            let mut actual: Vec<_> = actual.iter().collect();
+            let compare = |a: &&AccountSummary, b: &&AccountSummary| {
                 a.account_id_hex
                     .cmp(&b.account_id_hex)
                     .then_with(|| a.label.cmp(&b.label))
-            });
-            accounts
+            };
+            actual.sort_by(compare);
+            expected.sort_by(compare);
+            assert_eq!(actual, expected);
         };
+
         // 1. Adding an alias `account.json`
         let alias = AccountSummary {
             label: "z-alias".to_owned(),
@@ -3075,61 +2843,32 @@ mod tests {
         fs_private::create_dir_all_private(&alias_dir).unwrap();
         let alias_json = serde_json::to_vec(&alias).unwrap();
         fs_private::write_private(&alias_dir.join(ACCOUNT_RECORD_FILE), &alias_json).unwrap();
-        assert_eq!(
-            sorted_by_id_and_label(home.accounts().unwrap()),
-            sorted_by_id_and_label(vec![alice_signed_out.clone(), alias.clone()])
-        );
+        assert_accounts(vec![&alice_signed_out, &alias]);
 
         // 2. Creating an empty subdir first, then populating `account.json` later
         let empty_dir = home.account_dir("delayed");
         fs_private::create_dir_all_private(&empty_dir).unwrap();
-        assert_eq!(
-            sorted_by_id_and_label(home.accounts().unwrap()),
-            sorted_by_id_and_label(vec![alice_signed_out.clone(), alias.clone()])
-        );
-        let delayed = AccountSummary {
-            label: "delayed".to_owned(),
-            account_id_hex: "ff".repeat(32),
-            local_signing: false,
-            external_signing: false,
-            signed_out: false,
-            unlinked: false,
-        };
+        assert_accounts(vec![&alice_signed_out, &alias]);
+        let delayed = AccountSummary::unsigned("delayed".to_owned(), "ff".repeat(32));
         fs_private::write_private(
             &empty_dir.join(ACCOUNT_RECORD_FILE),
             &serde_json::to_vec(&delayed).unwrap(),
         )
         .unwrap();
-        assert_eq!(
-            sorted_by_id_and_label(home.accounts().unwrap()),
-            sorted_by_id_and_label(vec![
-                alice_signed_out.clone(),
-                alias.clone(),
-                delayed.clone()
-            ])
-        );
+        assert_accounts(vec![&alice_signed_out, &alias, &delayed]);
 
         // 3. Corrupting `account.json` externally: `accounts()` skips & refuses to cache,
         //    `accounts_strict()` returns an error, and restoring recovers the listing.
         fs_private::write_private(&alias_dir.join(ACCOUNT_RECORD_FILE), b"broken").unwrap();
-        assert_eq!(
-            sorted_by_id_and_label(home.accounts().unwrap()),
-            sorted_by_id_and_label(vec![alice_signed_out.clone(), delayed.clone()])
-        );
+        assert_accounts(vec![&alice_signed_out, &delayed]);
         assert!(home.accounts_strict().is_err());
 
         fs_private::write_private(&alias_dir.join(ACCOUNT_RECORD_FILE), &alias_json).unwrap();
-        assert_eq!(
-            sorted_by_id_and_label(home.accounts().unwrap()),
-            sorted_by_id_and_label(vec![alice_signed_out.clone(), alias.clone(), delayed])
-        );
+        assert_accounts(vec![&alice_signed_out, &alias, &delayed]);
 
         // 4. Removing `account.json` externally drops that account on next `accounts()`.
         fs::remove_file(empty_dir.join(ACCOUNT_RECORD_FILE)).unwrap();
-        assert_eq!(
-            sorted_by_id_and_label(home.accounts().unwrap()),
-            sorted_by_id_and_label(vec![alice_signed_out, alias])
-        );
+        assert_accounts(vec![&alice_signed_out, &alias]);
 
         // Read-only `accounts()` left the pending cleanup journal untouched.
         assert!(pending_journal.exists());
@@ -3140,9 +2879,7 @@ mod tests {
     fn accounts_cache_invalidates_on_mode_change_and_symlink_swap() {
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
 
-        let _guard = ACCOUNTS_CACHE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = cache_test_lock();
         let dir = tempfile::tempdir().unwrap();
         let home = AccountHome::open(dir.path());
         let alice = home.create_account("alice").unwrap();

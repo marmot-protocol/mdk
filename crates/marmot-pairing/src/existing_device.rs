@@ -172,14 +172,7 @@ impl ExistingDevicePairing {
     /// Whether to offer Link for `session_id` at `now`: its code is shown,
     /// this user hasn't decided, and no other request is live.
     pub fn can_offer_link(&self, session_id: &SessionId, now: u64) -> bool {
-        let Some(tracked) = self.sessions.get(session_id) else {
-            return false;
-        };
-        let undecided = matches!(
-            &tracked.state,
-            State::Comparing(comparing) if comparing.device_group.is_none()
-        );
-        undecided && tracked.is_live(now) && self.live_count(now) == 1
+        self.code(session_id, now).is_some() && self.live_count(now) == 1
     }
 
     /// How many sessions still hold a key or a shared secret, for tests.
@@ -239,17 +232,15 @@ impl ExistingDevicePairing {
         match message {
             PairingMessage::Request(_) => unreachable!("handled above"),
             PairingMessage::Answer(_) => ExistingDeviceEvent::Ignored(IgnoreReason::OwnRole),
-            PairingMessage::Reveal(reveal) => self.on_reveal(reveal),
-            PairingMessage::Confirm(confirm) => self.on_confirm(confirm),
-            PairingMessage::Cancel(cancel) => {
-                let reason = EndReason::Cancelled(cancel.reason.clone());
-                tracked.state = State::Ended(reason.clone());
-                ExistingDeviceEvent::Ended {
-                    session_id,
-                    reason,
-                    cancel: None,
-                }
+            PairingMessage::Reveal(reveal) => {
+                Self::on_reveal(tracked, reveal, self.account, self.slot)
             }
+            PairingMessage::Confirm(confirm) => Self::on_confirm(tracked, confirm),
+            PairingMessage::Cancel(cancel) => end_tracked(
+                &session_id,
+                tracked,
+                EndReason::Cancelled(cancel.reason.clone()),
+            ),
         }
     }
 
@@ -360,14 +351,13 @@ impl ExistingDevicePairing {
         Ok(answer)
     }
 
-    fn on_reveal(&mut self, reveal: &PairingReveal) -> ExistingDeviceEvent {
+    fn on_reveal(
+        tracked: &mut Tracked,
+        reveal: &PairingReveal,
+        account: AccountKey,
+        own_slot: SlotId,
+    ) -> ExistingDeviceEvent {
         let session_id = reveal.session_id;
-        let account = self.account;
-        let own_slot = self.slot;
-        let tracked = self
-            .sessions
-            .get_mut(&session_id)
-            .expect("receive checked the session");
         if matches!(tracked.state, State::Comparing(_)) {
             return ExistingDeviceEvent::Ignored(IgnoreReason::WrongStep);
         }
@@ -401,12 +391,8 @@ impl ExistingDevicePairing {
         ExistingDeviceEvent::CodeReady { session_id }
     }
 
-    fn on_confirm(&mut self, confirm: &PairingConfirm) -> ExistingDeviceEvent {
+    fn on_confirm(tracked: &mut Tracked, confirm: &PairingConfirm) -> ExistingDeviceEvent {
         let session_id = confirm.session_id;
-        let tracked = self
-            .sessions
-            .get_mut(&session_id)
-            .expect("receive checked the session");
         if !matches!(confirm.sender, ConfirmSender::NewDevice) {
             return ExistingDeviceEvent::Ignored(IgnoreReason::OwnRole);
         }
@@ -426,7 +412,20 @@ impl ExistingDevicePairing {
         ) {
             return end_tracked(&session_id, tracked, EndReason::MismatchedConfirm);
         }
-        ExistingDeviceEvent::Linked(link_tracked(&session_id, tracked))
+        let (device_group_id, welcome_sender_key) = comparing
+            .device_group
+            .take()
+            .expect("linking needs this user's confirmation");
+        let link = ConfirmedLink {
+            session_id,
+            key_package_event_id: tracked.request.key_package_event_id,
+            key_package_ref: tracked.request.key_package_ref.clone(),
+            device_group_id,
+            welcome_sender_key,
+            existing_device_slot: comparing.binding.existing_device_slot,
+        };
+        tracked.state = State::Linked(link.clone());
+        ExistingDeviceEvent::Linked(link)
     }
 
     /// This user confirmed at `now` that the codes match and chose the device
@@ -487,7 +486,9 @@ impl ExistingDevicePairing {
             return Err(PairingError::WrongStep);
         }
         tracked.state = State::Ended(EndReason::MismatchedCode);
-        Ok(cancel_message(session_id, &EndReason::MismatchedCode))
+        Ok(EndReason::MismatchedCode
+            .outgoing_cancel(*session_id)
+            .expect("only reasons that send a cancel reach here"))
     }
 
     /// This user cancelled `session_id`. `None` when it had already ended or
@@ -500,7 +501,11 @@ impl ExistingDevicePairing {
             State::Linked(_) | State::Ended(_) => return None,
         };
         tracked.state = State::Ended(EndReason::UserCancelled);
-        answered.then(|| cancel_message(session_id, &EndReason::UserCancelled))
+        if answered {
+            EndReason::UserCancelled.outgoing_cancel(*session_id)
+        } else {
+            None
+        }
     }
 
     /// Ends every session whose time ran out at `now`. Send the returned
@@ -571,8 +576,11 @@ impl ExistingDevicePairing {
                 if self.owed_cancels.len() == MAX_TRACKED_REQUESTS {
                     self.owed_cancels.pop_front();
                 }
-                self.owed_cancels
-                    .push_back(cancel_message(session_id, &EndReason::Timeout));
+                self.owed_cancels.push_back(
+                    EndReason::Timeout
+                        .outgoing_cancel(*session_id)
+                        .expect("only reasons that send a cancel reach here"),
+                );
             }
             timed_out.push(*session_id);
         }
@@ -608,39 +616,7 @@ fn end_tracked(
     tracked.state = State::Ended(reason.clone());
     ExistingDeviceEvent::Ended {
         session_id: *session_id,
-        cancel: reason
-            .outgoing_cancel()
-            .is_some()
-            .then(|| cancel_message(session_id, &reason)),
+        cancel: reason.outgoing_cancel(*session_id),
         reason,
-    }
-}
-
-fn link_tracked(session_id: &SessionId, tracked: &mut Tracked) -> ConfirmedLink {
-    let State::Comparing(comparing) = &tracked.state else {
-        unreachable!("linking starts from a comparison");
-    };
-    let (device_group_id, welcome_sender_key) = comparing
-        .device_group
-        .clone()
-        .expect("linking needs this user's confirmation");
-    let link = ConfirmedLink {
-        session_id: *session_id,
-        key_package_event_id: tracked.request.key_package_event_id,
-        key_package_ref: tracked.request.key_package_ref.clone(),
-        device_group_id,
-        welcome_sender_key,
-        existing_device_slot: comparing.binding.existing_device_slot,
-    };
-    tracked.state = State::Linked(link.clone());
-    link
-}
-
-fn cancel_message(session_id: &SessionId, reason: &EndReason) -> PairingCancel {
-    PairingCancel {
-        session_id: *session_id,
-        reason: reason
-            .outgoing_cancel()
-            .expect("only reasons that send a cancel reach here"),
     }
 }
