@@ -55,15 +55,8 @@ fn equal_depth_fork_uses_app_witnesses_before_digest_tiebreak() {
     assert_eq!(heavily_witnessed.score(&policy).app_witness_score, 3);
 }
 
-#[test]
-fn witness_quorum_can_override_small_commit_depth_lead() {
-    let policy = ConvergencePolicy {
-        max_rewind_commits: 5,
-        witness_quorum_senders_per_epoch: 3,
-        witness_quorum_epochs: 2,
-        max_witness_override_depth: 2,
-    };
-    let live_branch = BranchCandidate {
+fn live_branch_with_quorum() -> BranchCandidate {
+    BranchCandidate {
         id: "live".into(),
         fork_epoch: 1,
         tip_epoch: 4,
@@ -78,7 +71,18 @@ fn witness_quorum_can_override_small_commit_depth_lead() {
             witness(3, "bob"),
             witness(3, "carol"),
         ],
+    }
+}
+
+#[test]
+fn witness_quorum_can_override_small_commit_depth_lead() {
+    let policy = ConvergencePolicy {
+        max_rewind_commits: 5,
+        witness_quorum_senders_per_epoch: 3,
+        witness_quorum_epochs: 2,
+        max_witness_override_depth: 2,
     };
+    let live_branch = live_branch_with_quorum();
     let withheld_branch = BranchCandidate {
         id: "withheld".into(),
         fork_epoch: 1,
@@ -104,22 +108,7 @@ fn witness_quorum_does_not_override_large_commit_depth_lead() {
         witness_quorum_epochs: 2,
         max_witness_override_depth: 2,
     };
-    let live_branch = BranchCandidate {
-        id: "live".into(),
-        fork_epoch: 1,
-        tip_epoch: 4,
-        tip_priority: CommitOrderingPriority::Ordinary,
-        tip_committer: b"a".to_vec(),
-        tip_digest: digest(0xff),
-        app_witnesses: vec![
-            witness(2, "alice"),
-            witness(2, "bob"),
-            witness(2, "carol"),
-            witness(3, "alice"),
-            witness(3, "bob"),
-            witness(3, "carol"),
-        ],
-    };
+    let live_branch = live_branch_with_quorum();
     let much_longer_branch = BranchCandidate {
         id: "much-longer".into(),
         fork_epoch: 1,

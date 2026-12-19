@@ -171,6 +171,33 @@ fn compact_route_tx(tx: &Connection, route_kind: i64, route_id: &[u8]) -> Storag
     Ok(())
 }
 
+fn inventory_items(
+    statement: &mut rusqlite::Statement<'_>,
+    params: impl rusqlite::Params,
+) -> StorageResult<Vec<TransportReconciliationItem>> {
+    statement
+        .query_map(params, |row| {
+            let event_id = row.get::<_, Vec<u8>>(0)?;
+            let created_at = row.get::<_, i64>(1)?;
+            Ok((event_id, created_at))
+        })
+        .storage()?
+        .map(|row| {
+            let (event_id, created_at) = row.storage()?;
+            let event_id = event_id.try_into().map_err(|_| {
+                StorageError::Serialization("invalid transport reconciliation event id".to_owned())
+            })?;
+            let created_at = u64::try_from(created_at).map_err(|_| {
+                StorageError::Serialization("invalid transport reconciliation timestamp".to_owned())
+            })?;
+            Ok(TransportReconciliationItem {
+                event_id,
+                created_at,
+            })
+        })
+        .collect::<StorageResult<Vec<_>>>()
+}
+
 impl SqliteAppStorage {
     /// Remember transport events in the exact set advertised during NIP-77
     /// reconciliation in one transaction. Rows follow confirmed durable
@@ -344,31 +371,10 @@ impl SqliteAppStorage {
                      ORDER BY created_at, event_id",
                 )
                 .storage()?;
-            let items = statement
-                .query_map(params![route_kind, route_id, inventory_since], |row| {
-                    let event_id = row.get::<_, Vec<u8>>(0)?;
-                    let created_at = row.get::<_, i64>(1)?;
-                    Ok((event_id, created_at))
-                })
-                .storage()?
-                .map(|row| {
-                    let (event_id, created_at) = row.storage()?;
-                    let event_id = event_id.try_into().map_err(|_| {
-                        StorageError::Serialization(
-                            "invalid transport reconciliation event id".to_owned(),
-                        )
-                    })?;
-                    let created_at = u64::try_from(created_at).map_err(|_| {
-                        StorageError::Serialization(
-                            "invalid transport reconciliation timestamp".to_owned(),
-                        )
-                    })?;
-                    Ok(TransportReconciliationItem {
-                        event_id,
-                        created_at,
-                    })
-                })
-                .collect::<StorageResult<Vec<_>>>()?;
+            let items = inventory_items(
+                &mut statement,
+                params![route_kind, route_id, inventory_since],
+            )?;
             drop(statement);
             Ok(TransportReconciliationInventory {
                 since: u64::try_from(inventory_since).map_err(|_| {
@@ -440,31 +446,10 @@ impl SqliteAppStorage {
                      ORDER BY created_at, event_id",
                 )
                 .storage()?;
-            let items = statement
-                .query_map(params![route_kind, route_id, lower_i64, upper_i64], |row| {
-                    let event_id = row.get::<_, Vec<u8>>(0)?;
-                    let created_at = row.get::<_, i64>(1)?;
-                    Ok((event_id, created_at))
-                })
-                .storage()?
-                .map(|row| {
-                    let (event_id, created_at) = row.storage()?;
-                    let event_id = event_id.try_into().map_err(|_| {
-                        StorageError::Serialization(
-                            "invalid transport reconciliation event id".to_owned(),
-                        )
-                    })?;
-                    let created_at = u64::try_from(created_at).map_err(|_| {
-                        StorageError::Serialization(
-                            "invalid transport reconciliation timestamp".to_owned(),
-                        )
-                    })?;
-                    Ok(TransportReconciliationItem {
-                        event_id,
-                        created_at,
-                    })
-                })
-                .collect::<StorageResult<Vec<_>>>()?;
+            let items = inventory_items(
+                &mut statement,
+                params![route_kind, route_id, lower_i64, upper_i64],
+            )?;
             Ok(TransportReconciliationInventory {
                 since: inventory_since,
                 items,

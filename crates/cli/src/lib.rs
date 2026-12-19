@@ -336,6 +336,20 @@ fn reject_nip46_uri_list(command: &'static str, values: &[String]) -> Result<(),
     Ok(())
 }
 
+fn account_create_input(command: &Command) -> Option<(&Option<String>, bool)> {
+    let (Command::Account { command } | Command::Accounts { command }) = command else {
+        return None;
+    };
+    match command {
+        AccountCommand::Create {
+            identity,
+            nsec_stdin,
+            ..
+        } => Some((identity, *nsec_stdin)),
+        _ => None,
+    }
+}
+
 fn validate_secret_input_flags(cli: &Cli) -> Result<(), WnError> {
     reject_nip46_uri_arg("--account", cli.account.as_deref())?;
     reject_nip46_uri_arg("--relay", cli.relay.as_deref())?;
@@ -344,6 +358,10 @@ fn validate_secret_input_flags(cli: &Cli) -> Result<(), WnError> {
         "--default-account-relays",
         &cli.daemon_default_account_relays,
     )?;
+    if let Some((identity, nsec_stdin)) = account_create_input(&cli.command) {
+        reject_nip46_uri_arg("account create", identity.as_deref())?;
+        return validate_materialized_secret_identity("account create", identity, nsec_stdin);
+    }
     match &cli.command {
         Command::Login {
             identity,
@@ -383,25 +401,6 @@ fn validate_secret_input_flags(cli: &Cli) -> Result<(), WnError> {
             Ok(())
         }
         Command::Account {
-            command:
-                AccountCommand::Create {
-                    identity,
-                    nsec_stdin,
-                    ..
-                },
-        }
-        | Command::Accounts {
-            command:
-                AccountCommand::Create {
-                    identity,
-                    nsec_stdin,
-                    ..
-                },
-        } => {
-            reject_nip46_uri_arg("account create", identity.as_deref())?;
-            validate_materialized_secret_identity("account create", identity, *nsec_stdin)
-        }
-        Command::Account {
             command: AccountCommand::Nip46 { command },
         }
         | Command::Accounts {
@@ -436,28 +435,15 @@ fn validate_secret_input_flags(cli: &Cli) -> Result<(), WnError> {
 }
 
 fn read_import_nsec_for_cli(cli: &Cli) -> Result<Option<ImportNsec>, WnError> {
+    if let Some((identity, nsec_stdin)) = account_create_input(&cli.command) {
+        return read_identity_secret_input("account create", identity, nsec_stdin);
+    }
     match &cli.command {
         Command::Login {
             identity,
             nsec_stdin,
             ..
         } => read_identity_secret_input("login", identity, *nsec_stdin),
-        Command::Account {
-            command:
-                AccountCommand::Create {
-                    identity,
-                    nsec_stdin,
-                    ..
-                },
-        }
-        | Command::Accounts {
-            command:
-                AccountCommand::Create {
-                    identity,
-                    nsec_stdin,
-                    ..
-                },
-        } => read_identity_secret_input("account create", identity, *nsec_stdin),
         _ => Ok(None),
     }
 }

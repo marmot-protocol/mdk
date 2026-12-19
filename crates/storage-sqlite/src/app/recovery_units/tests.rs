@@ -8,29 +8,35 @@ const RELAY: &str = "wss://a.example";
 const OTHER: &str = "wss://b.example";
 const NOW: u64 = 1_000_000;
 
-const POLICY: RecoveryUnitPolicy = RecoveryUnitPolicy {
-    backoff_base_seconds: 30,
-    backoff_cap_seconds: 3_600,
-    break_after_no_progress: 6,
-    unreachable_retry_seconds: 30,
-    cooldown_after_unreachable: 3,
-    cooldown_base_seconds: 60,
-    cooldown_cap_seconds: 3_600,
-    max_attempts_per_hour: 720,
-    max_event_bytes_per_hour: 256 << 20,
-    recheck_interval_seconds: 86_400,
-    recheck_after_cooldown_seconds: 3_600,
-    recheck_cooldown_skew_seconds: 900,
-    probe_base_seconds: 3_600,
-    probe_cap_seconds: 86_400,
-    max_broken_probes: 10,
-    slow_route_demote_streak: 2,
-    slow_route_backoff_streak: 4,
-    slow_route_backoff_base_seconds: 30,
-    slow_route_backoff_cap_seconds: 1_800,
-    max_route_attempts_per_hour: 600,
-    max_route_event_bytes_per_hour: 128 << 20,
-};
+impl RecoveryUnitPolicy {
+    pub(crate) const fn for_test(break_after_no_progress: u32) -> Self {
+        Self {
+            backoff_base_seconds: 30,
+            backoff_cap_seconds: 3_600,
+            break_after_no_progress,
+            unreachable_retry_seconds: 30,
+            cooldown_after_unreachable: 3,
+            cooldown_base_seconds: 60,
+            cooldown_cap_seconds: 3_600,
+            max_attempts_per_hour: 720,
+            max_event_bytes_per_hour: 256 << 20,
+            recheck_interval_seconds: 86_400,
+            recheck_after_cooldown_seconds: 3_600,
+            recheck_cooldown_skew_seconds: 900,
+            probe_base_seconds: 3_600,
+            probe_cap_seconds: 86_400,
+            max_broken_probes: 10,
+            slow_route_demote_streak: 2,
+            slow_route_backoff_streak: 4,
+            slow_route_backoff_base_seconds: 30,
+            slow_route_backoff_cap_seconds: 1_800,
+            max_route_attempts_per_hour: 600,
+            max_route_event_bytes_per_hour: 128 << 20,
+        }
+    }
+}
+
+const POLICY: RecoveryUnitPolicy = RecoveryUnitPolicy::for_test(6);
 
 fn group(byte: u8) -> TransportReconciliationRoute {
     TransportReconciliationRoute::Group([byte; 32])

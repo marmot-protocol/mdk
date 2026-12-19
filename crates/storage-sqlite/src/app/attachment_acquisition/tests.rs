@@ -2428,12 +2428,12 @@ fn automatic_request_can_readmit_eligible_parked_work_without_replacing_identity
     assert_eq!(state.state, AttachmentTransferState::Queued);
 }
 
-#[test]
-fn automatic_budget_does_not_invalidate_a_live_final_attempt() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "one");
-    let asset = automatic_request(&app, "one", true)
+fn final_automatic_attempt(
+    store: &SqliteAccountStorage,
+    app: &SqliteAppStorage,
+) -> (AttachmentAssetRef, AttachmentAcquisition) {
+    seed(store, "one");
+    let asset = automatic_request(app, "one", true)
         .0
         .unwrap()
         .reference
@@ -2445,6 +2445,14 @@ fn automatic_budget_does_not_invalidate_a_live_final_attempt() {
     for _ in 0..64 {
         assert!(app.begin_attachment_network_attempt(&job, 12).unwrap());
     }
+    (asset, job)
+}
+
+#[test]
+fn automatic_budget_does_not_invalidate_a_live_final_attempt() {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    let (asset, job) = final_automatic_attempt(&store, &app);
     assert!(
         app.claim_attachment_acquisition(&asset, 13, 200)
             .unwrap()
@@ -2777,19 +2785,7 @@ fn attachment_preparation_deferral_backs_off_then_fails_until_explicit_retry() {
 fn automatic_transport_budget_counts_each_attempt_and_keeps_size_cause_visible() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
-    seed(&store, "one");
-    let asset = automatic_request(&app, "one", true)
-        .0
-        .unwrap()
-        .reference
-        .unwrap();
-    let job = app
-        .claim_attachment_acquisition(&asset, 12, 100)
-        .unwrap()
-        .unwrap();
-    for _ in 0..64 {
-        assert!(app.begin_attachment_network_attempt(&job, 12).unwrap());
-    }
+    let (asset, job) = final_automatic_attempt(&store, &app);
     assert!(!app.begin_attachment_network_attempt(&job, 12).unwrap());
     app.block_attachment_size_policy(&job, 64, 12).unwrap();
     assert_eq!(

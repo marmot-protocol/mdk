@@ -357,9 +357,9 @@ fn daemon_socket_parent_rejects_group_writable_custom_directory() {
     );
 }
 
-#[tokio::test]
-#[cfg(unix)]
-async fn daemon_socket_is_owner_only_after_bind() {
+type TestDaemon = JoinHandle<Result<(), Box<dyn std::error::Error + Send + Sync>>>;
+
+async fn start_test_daemon() -> (tempfile::TempDir, PathBuf, TestDaemon) {
     let home = tempfile::tempdir().expect("tempdir");
     let socket = home.path().join("dev").join("wnd.sock");
     let relay_url = "wss://relay.example".to_owned();
@@ -382,6 +382,30 @@ async fn daemon_socket_is_owner_only_after_bind() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(socket.try_exists().expect("socket existence check"));
+    (home, socket, server)
+}
+
+async fn shutdown_test_daemon(socket: &Path, server: TestDaemon) {
+    let shutdown_output = tokio::time::timeout(
+        Duration::from_secs(5),
+        send_request(socket, &DaemonRequest::Shutdown),
+    )
+    .await
+    .expect("shutdown request should not time out")
+    .expect("shutdown request should succeed");
+    assert_eq!(shutdown_output.code, 0);
+
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server task should not time out")
+        .expect("server task should not panic")
+        .expect("server should shut down cleanly");
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn daemon_socket_is_owner_only_after_bind() {
+    let (_home, socket, server) = start_test_daemon().await;
 
     assert_eq!(
         socket
@@ -397,20 +421,7 @@ async fn daemon_socket_is_owner_only_after_bind() {
         "staging dir should be removed after bind"
     );
 
-    let shutdown_output = tokio::time::timeout(
-        Duration::from_secs(5),
-        send_request(&socket, &DaemonRequest::Shutdown),
-    )
-    .await
-    .expect("shutdown request should not time out")
-    .expect("shutdown request should succeed");
-    assert_eq!(shutdown_output.code, 0);
-
-    tokio::time::timeout(Duration::from_secs(5), server)
-        .await
-        .expect("server task should not time out")
-        .expect("server task should not panic")
-        .expect("server should shut down cleanly");
+    shutdown_test_daemon(&socket, server).await;
 }
 
 #[test]
@@ -706,28 +717,7 @@ async fn daemon_ping_is_not_blocked_by_stalled_request_reader() {
     // Regression for #191: accepting one same-UID client that writes a partial
     // frame and then stalls must not keep the accept loop from serving another
     // client's Ping/Status/Shutdown request.
-    let home = tempfile::tempdir().expect("tempdir");
-    let socket = home.path().join("dev").join("wnd.sock");
-    let relay_url = "wss://relay.example".to_owned();
-    let args = DaemonArgs {
-        home: Some(home.path().to_path_buf()),
-        data_dir: None,
-        logs_dir: None,
-        socket: Some(socket.clone()),
-        relay: Some(relay_url),
-        discovery_relays: Vec::new(),
-        default_account_relays: Vec::new(),
-        secret_store: Some(crate::SecretStoreKind::File),
-        keychain_service: Some("wn-test-keychain".to_owned()),
-    };
-    let server = tokio::spawn(run_server(args));
-    for _ in 0..50 {
-        if socket.try_exists().expect("socket existence check") {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(socket.try_exists().expect("socket existence check"));
+    let (_home, socket, server) = start_test_daemon().await;
 
     let mut stalled = UnixStream::connect(&socket)
         .await
@@ -744,20 +734,7 @@ async fn daemon_ping_is_not_blocked_by_stalled_request_reader() {
     .await;
     drop(stalled);
 
-    let shutdown_output = tokio::time::timeout(
-        Duration::from_secs(5),
-        send_request(&socket, &DaemonRequest::Shutdown),
-    )
-    .await
-    .expect("shutdown request should not time out")
-    .expect("shutdown request should succeed");
-    assert_eq!(shutdown_output.code, 0);
-
-    tokio::time::timeout(Duration::from_secs(5), server)
-        .await
-        .expect("server task should not time out")
-        .expect("server task should not panic")
-        .expect("server should shut down cleanly");
+    shutdown_test_daemon(&socket, server).await;
 
     let output = ping
         .expect("ping should not wait behind stalled request reader")

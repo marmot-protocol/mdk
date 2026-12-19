@@ -723,34 +723,15 @@ fn load_message_draft(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{SelfMembership, StoredAccountGroup, StoredAccountState};
+    use crate::{StoredAccountGroup, StoredAccountState};
 
     const MAX_FUTURE_SKEW_SECS: u64 = 5 * 60;
 
     fn group(group_id_hex: &str) -> StoredAccountGroup {
         StoredAccountGroup {
-            group_id_hex: group_id_hex.to_owned(),
             endpoint: "marmot:group:test".to_owned(),
             profile_name: "Test".to_owned(),
-            profile_description: String::new(),
-            image_hash_hex: String::new(),
-            image_key_hex: String::new(),
-            image_nonce_hex: String::new(),
-            image_upload_key_hex: String::new(),
-            image_media_type: None,
-            admin_keys_hex: String::new(),
-            archived: false,
-            pending_confirmation: false,
-            member_count: None,
-            direct_member_ids_hex: None,
-            presentation_member_ids_hex: None,
-            welcomer_account_id_hex: None,
-            via_welcome_message_id_hex: None,
-            nostr_routing_last_epoch: 0,
-            prior_nostr_routes: Vec::new(),
-            self_membership: SelfMembership::Member,
-            reinitialized: false,
-            components: vec![],
+            ..StoredAccountGroup::test_member(group_id_hex)
         }
     }
 

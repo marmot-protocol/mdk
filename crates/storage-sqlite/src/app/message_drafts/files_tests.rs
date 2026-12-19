@@ -3,45 +3,31 @@
 //! leaves it out releases it, and refused or unfinished stages leave nothing.
 use std::io::Cursor;
 
-use media_store::{Category, FileState, MEDIA_DIRECTORY, MediaStore, StageOutcome};
+use media_store::{Category, FileState, StageOutcome};
 use sha2::{Digest, Sha256};
 
 use super::*;
-use crate::{SqliteAccountStorage, SqliteMediaCatalog, StoredMessageDraftAttachmentInput};
+use crate::app::media_catalog::MediaFixture as Fixture;
+use crate::{SqliteAccountStorage, StoredMessageDraftAttachmentInput};
 
 const GROUP: &str = "22222222222222222222222222222222";
 
-struct Fixture {
-    _dir: tempfile::TempDir,
-    store: SqliteAccountStorage,
-    media: MediaStore<SqliteMediaCatalog>,
+fn draft_store() -> SqliteAccountStorage {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    store
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO account_groups(group_id_hex,endpoint,updated_at) VALUES (?1,'',0)",
+            [GROUP],
+        )
+        .unwrap();
+    store
 }
 
 impl Fixture {
-    fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        store
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO account_groups(group_id_hex,endpoint,updated_at) VALUES (?1,'',0)",
-                [GROUP],
-            )
-            .unwrap();
-        let media = MediaStore::new(
-            dir.path().join(MEDIA_DIRECTORY),
-            SqliteMediaCatalog::new(store.app_storage()),
-        );
-        Self {
-            _dir: dir,
-            store,
-            media,
-        }
-    }
-
-    fn app(&self) -> SqliteAppStorage {
-        self.store.app_storage()
+    fn with_draft_group() -> Self {
+        Self::from_store(tempfile::tempdir().unwrap(), draft_store())
     }
 
     fn revision(&self) -> MessageDraftRevision {
@@ -137,7 +123,7 @@ fn any(_: u64, _: u64) -> bool {
 /// leaves it out deletes its key so the store can unlink the file.
 #[test]
 fn a_staged_file_belongs_to_its_draft_until_a_save_leaves_it_out() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::with_draft_group();
     let app = fixture.app();
     let body = vec![7u8; 200_000];
     let started = fixture.revision();
@@ -274,7 +260,7 @@ fn a_staged_file_belongs_to_its_draft_until_a_save_leaves_it_out() {
 /// says why; a stage still owned when its draft is deleted is released.
 #[test]
 fn refused_stages_leave_nothing_and_deleting_the_draft_releases_its_files() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::with_draft_group();
     let app = fixture.app();
     let started = fixture.revision();
     let (outcome, _) = fixture.stage(&started, "video", b"first", any);
@@ -308,16 +294,7 @@ fn refused_stages_leave_nothing_and_deleting_the_draft_releases_its_files() {
     );
     // The same group in another store: refused before any copy.
     let foreign = {
-        let other = SqliteAccountStorage::in_memory().unwrap();
-        other
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO account_groups(group_id_hex,endpoint,updated_at) VALUES (?1,'',0)",
-                [GROUP],
-            )
-            .unwrap();
-        other
+        draft_store()
             .app_storage()
             .selected_message_draft(GROUP)
             .unwrap()
@@ -358,7 +335,7 @@ fn refused_stages_leave_nothing_and_deleting_the_draft_releases_its_files() {
     );
     assert_eq!(fixture.media_rows(), 0);
 
-    let reset = Fixture::new();
+    let reset = Fixture::with_draft_group();
     // A store reset while the file copies refuses it at commit.
     let copying = reset.begin(&reset.revision(), "second", 5, any);
     reset
@@ -385,7 +362,7 @@ fn refused_stages_leave_nothing_and_deleting_the_draft_releases_its_files() {
 /// started before the copy finished: the copy is refused, not added.
 #[test]
 fn a_file_staged_into_a_draft_ended_during_the_copy_is_refused() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::with_draft_group();
     let app = fixture.app();
     // The first attachment of an empty composer, cleared while it copies.
     let empty = fixture.revision();

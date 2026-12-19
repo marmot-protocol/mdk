@@ -80,8 +80,6 @@ fn canonical_group_id_hex(value: &str) -> Result<String, MarmotKitError> {
 #[cfg(test)]
 mod tests {
     use cgka_traits::TransportEndpoint;
-    use marmot_app::{AccountSetupRequest, MarmotApp};
-    use nostr_sdk::local_relay::MockRelay;
 
     use super::*;
 
@@ -105,25 +103,10 @@ mod tests {
     }
 
     async fn draft_round_trip_body() {
-        let relay = MockRelay::run().await.expect("start mock relay");
-        let relay_url = relay.url().await.to_string();
-        let root = tempfile::tempdir().expect("tempdir");
-        let app = MarmotApp::with_relays(root.path(), vec![relay_url.clone()]);
-        let runtime = app.runtime();
-        let kit = Marmot { app, runtime };
-        let endpoint = TransportEndpoint(relay_url);
-        let account = kit
-            .runtime
-            .create_identity(AccountSetupRequest {
-                default_relays: vec![endpoint.clone()],
-                bootstrap_relays: vec![endpoint],
-                publish_missing_relay_lists: true,
-                publish_initial_key_package: true,
-                ..AccountSetupRequest::default()
-            })
-            .await
-            .expect("create identity");
-        let account_ref = account.account.account_id_hex;
+        let (_relay, relay_url, _root, kit) = Marmot::test_relay_kit().await;
+        let account_ref = kit
+            .test_published_identity(TransportEndpoint(relay_url), "create identity")
+            .await;
         let group_id_hex = kit
             .create_group(
                 account_ref.clone(),

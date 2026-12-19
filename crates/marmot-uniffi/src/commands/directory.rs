@@ -316,28 +316,13 @@ impl Marmot {
 mod tests {
     use cgka_traits::TransportEndpoint;
     use marmot_account::AccountHome;
-    use marmot_app::{AccountSetupReadiness, AccountSetupRequest, MarmotApp, MarmotAppRuntime};
+    use marmot_app::{AccountSetupRequest, MarmotApp};
     use nostr_sdk::local_relay::MockRelay;
 
     use super::*;
     use crate::conversions::{
         MatchQualityFfi, MatchedFieldFfi, SearchUpdateTriggerFfi, UserSearchUpdateFfi,
     };
-
-    async fn wait_for_network_ready(runtime: &MarmotAppRuntime, account_ref: &str) {
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            loop {
-                if runtime.account_setup_readiness(account_ref).unwrap()
-                    == AccountSetupReadiness::NetworkReady
-                {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("generated identity must become network-ready");
-    }
 
     #[test]
     fn user_relay_lists_cached_path_reads_without_network() {
@@ -363,12 +348,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn user_relay_list_bindings_cover_published_missing_and_invalid_ids() {
-        let relay = MockRelay::run().await.expect("start mock relay");
-        let relay_url = relay.url().await.to_string();
-        let root = tempfile::tempdir().expect("tempdir");
-        let app = MarmotApp::with_relays(root.path(), vec![relay_url.clone()]);
-        let runtime = app.runtime();
-        let kit = Marmot { app, runtime };
+        let (_relay, relay_url, _root, kit) = Marmot::test_relay_kit().await;
         let endpoint = TransportEndpoint(relay_url.clone());
         let account = kit
             .runtime
@@ -382,7 +362,7 @@ mod tests {
             .await
             .expect("create identity");
         let account_id_hex = account.account.account_id_hex;
-        wait_for_network_ready(&kit.runtime, &account_id_hex).await;
+        kit.wait_for_network_ready(&account_id_hex).await;
 
         let fetched = kit
             .refresh_user_relay_lists(account_id_hex.clone(), vec![relay_url.clone()])
@@ -485,26 +465,11 @@ mod tests {
     }
 
     async fn cached_identity_published_profile_body() {
-        let relay = MockRelay::run().await.expect("start mock relay");
-        let relay_url = relay.url().await.to_string();
-        let root = tempfile::tempdir().expect("tempdir");
-        let app = MarmotApp::with_relays(root.path(), vec![relay_url.clone()]);
-        let runtime = app.runtime();
-        let kit = Marmot { app, runtime };
-        let endpoint = TransportEndpoint(relay_url);
-        let account = kit
-            .runtime
-            .create_identity(AccountSetupRequest {
-                default_relays: vec![endpoint.clone()],
-                bootstrap_relays: vec![endpoint],
-                publish_missing_relay_lists: true,
-                publish_initial_key_package: true,
-                ..AccountSetupRequest::default()
-            })
-            .await
-            .expect("create identity");
-        let account_id_hex = account.account.account_id_hex;
-        wait_for_network_ready(&kit.runtime, &account_id_hex).await;
+        let (_relay, relay_url, _root, kit) = Marmot::test_relay_kit().await;
+        let account_id_hex = kit
+            .test_published_identity(TransportEndpoint(relay_url), "create identity")
+            .await;
+        kit.wait_for_network_ready(&account_id_hex).await;
 
         kit.publish_user_profile(
             account_id_hex.clone(),
@@ -581,7 +546,7 @@ mod tests {
             .await
             .expect("create publisher identity");
         let account_id_hex = account.account.account_id_hex;
-        wait_for_network_ready(&publisher_kit.runtime, &account_id_hex).await;
+        publisher_kit.wait_for_network_ready(&account_id_hex).await;
 
         let payload = "  first\r\nsecond\u{1b}[2J\n\nthird  ";
         publisher_kit
@@ -687,26 +652,11 @@ mod tests {
     }
 
     async fn user_search_stream_body() {
-        let relay = MockRelay::run().await.expect("start mock relay");
-        let relay_url = relay.url().await.to_string();
-        let root = tempfile::tempdir().expect("tempdir");
-        let app = MarmotApp::with_relays(root.path(), vec![relay_url.clone()]);
-        let runtime = app.runtime();
-        let kit = Marmot { app, runtime };
-        let endpoint = TransportEndpoint(relay_url);
-        let account = kit
-            .runtime
-            .create_identity(AccountSetupRequest {
-                default_relays: vec![endpoint.clone()],
-                bootstrap_relays: vec![endpoint],
-                publish_missing_relay_lists: true,
-                publish_initial_key_package: true,
-                ..AccountSetupRequest::default()
-            })
-            .await
-            .expect("create identity");
-        let account_id_hex = account.account.account_id_hex;
-        wait_for_network_ready(&kit.runtime, &account_id_hex).await;
+        let (_relay, relay_url, _root, kit) = Marmot::test_relay_kit().await;
+        let account_id_hex = kit
+            .test_published_identity(TransportEndpoint(relay_url), "create identity")
+            .await;
+        kit.wait_for_network_ready(&account_id_hex).await;
 
         // Publishing the local account's own profile caches it, which puts a
         // findable record at radius 0 without reaching past the relay boundary.

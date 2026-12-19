@@ -96,6 +96,28 @@ fn map_blob_row(row: &Row<'_>) -> rusqlite::Result<StorageResult<OutboundRatchet
     })())
 }
 
+fn require_live_blob(
+    conn: &rusqlite::Connection,
+    blob_sha256: &[u8; 32],
+    condemned: &str,
+) -> StorageResult<()> {
+    let state: Option<String> = conn
+        .query_row_cached(
+            "SELECT state FROM cgka_outbound_ratchet_tree_blobs WHERE blob_sha256 = ?1",
+            params![blob_sha256.as_slice()],
+            |row| row.get(0),
+        )
+        .optional()
+        .storage()?;
+    let Some(state) = state else {
+        return Err(StorageError::NotFound);
+    };
+    if state == OutboundRatchetTreeBlobState::Condemned.as_str() {
+        return Err(StorageError::Backend(condemned.into()));
+    }
+    Ok(())
+}
+
 fn map_blob_metadata_row(
     row: &Row<'_>,
 ) -> rusqlite::Result<StorageResult<OutboundRatchetTreeBlobMetadata>> {
@@ -452,22 +474,11 @@ impl RatchetTreeCustodyStorage for SqliteAccountStorage {
         let uploaded_at_i = u64_to_i64(uploaded_at)?;
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
-            let state: Option<String> = conn
-                .query_row_cached(
-                    "SELECT state FROM cgka_outbound_ratchet_tree_blobs WHERE blob_sha256 = ?1",
-                    params![blob_sha256.as_slice()],
-                    |row| row.get(0),
-                )
-                .optional()
-                .storage()?;
-            let Some(state) = state else {
-                return Err(StorageError::NotFound);
-            };
-            if state == OutboundRatchetTreeBlobState::Condemned.as_str() {
-                return Err(StorageError::Backend(
-                    "cannot attach locators to condemned ratchet_tree blob".into(),
-                ));
-            }
+            require_live_blob(
+                &conn,
+                blob_sha256,
+                "cannot attach locators to condemned ratchet_tree blob",
+            )?;
             conn.execute_cached(
                 "UPDATE cgka_outbound_ratchet_tree_blobs
                  SET locators_json = ?2,
@@ -491,22 +502,11 @@ impl RatchetTreeCustodyStorage for SqliteAccountStorage {
         let available_until_i = u64_to_i64(available_until)?;
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
-            let state: Option<String> = conn
-                .query_row_cached(
-                    "SELECT state FROM cgka_outbound_ratchet_tree_blobs WHERE blob_sha256 = ?1",
-                    params![blob_sha256.as_slice()],
-                    |row| row.get(0),
-                )
-                .optional()
-                .storage()?;
-            let Some(state) = state else {
-                return Err(StorageError::NotFound);
-            };
-            if state == OutboundRatchetTreeBlobState::Condemned.as_str() {
-                return Err(StorageError::Backend(
-                    "cannot release condemned ratchet_tree blob".into(),
-                ));
-            }
+            require_live_blob(
+                &conn,
+                blob_sha256,
+                "cannot release condemned ratchet_tree blob",
+            )?;
             conn.execute_cached(
                 "UPDATE cgka_outbound_ratchet_tree_blobs
                  SET state = 'released',

@@ -644,30 +644,9 @@ impl<C: MediaCatalog> MediaStore<C> {
         let Some(row) = self.inner.catalog.staged_file(*id)? else {
             return Ok(None);
         };
-        let file = match fs_private::open_existing_regular_nofollow(
-            &self.path(id),
-            OpenOptions::new().read(true),
-        ) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                self.inner.mark_lost(id)?;
-                self.inner.ensure_open()?;
-                return Ok(None);
-            }
-            Err(error) => return Err(io_error(&error)),
+        let Some(reader) = self.open_verified_reader(id, &row)? else {
+            return Ok(None);
         };
-        let verified = MediaFileReader::open(file, &row.key, &id.0)
-            .map_err(MediaError::from)
-            .and_then(|reader| {
-                if reader.plaintext_bytes() == row.byte_len {
-                    Ok(reader)
-                } else {
-                    Err(MediaError::Corruption(
-                        "media file length differs from its row",
-                    ))
-                }
-            });
-        let reader = self.inner.lose_on_corruption(id, verified)?;
         Ok(Some(MediaReader {
             inner: self.inner.clone(),
             id: *id,
@@ -837,6 +816,14 @@ impl<C: MediaCatalog> MediaStore<C> {
         let Some(row) = self.inner.catalog.ready_file(*id)? else {
             return Ok(None);
         };
+        self.open_verified_reader(id, &row)
+    }
+
+    fn open_verified_reader(
+        &self,
+        id: &FileId,
+        row: &crate::catalog::ReadyFile,
+    ) -> MediaResult<Option<MediaFileReader<File>>> {
         let file = match fs_private::open_existing_regular_nofollow(
             &self.path(id),
             OpenOptions::new().read(true),

@@ -1701,11 +1701,7 @@ mod tests {
         assert!(store.sticker_install_operations().unwrap().is_empty());
     }
 
-    #[test]
-    fn retained_message_asset_survives_history_trim() {
-        let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-        let coordinate = pack(&"11".repeat(32), 1, &"aa".repeat(32)).coordinate;
-        let referenced_hash = format!("{:064x}", 7);
+    fn seed_retained_reference(store: &SqliteAppStorage, coordinate: &str, referenced_hash: &str) {
         store
             .lock()
             .unwrap()
@@ -1717,14 +1713,22 @@ mod tests {
                 rusqlite::params![
                     serde_json::to_string(&vec![vec![
                         "sticker",
-                        coordinate.as_str(),
+                        coordinate,
                         "wave",
-                        referenced_hash.as_str(),
+                        referenced_hash,
                     ]])
                     .unwrap()
                 ],
             )
             .unwrap();
+    }
+
+    #[test]
+    fn retained_message_asset_survives_history_trim() {
+        let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
+        let coordinate = pack(&"11".repeat(32), 1, &"aa".repeat(32)).coordinate;
+        let referenced_hash = format!("{:064x}", 7);
+        seed_retained_reference(&store, &coordinate, &referenced_hash);
         for index in 0..=MAX_STICKER_ASSET_HISTORY_ROWS {
             let mut winner = pack(
                 &format!("{index:064x}"),
@@ -1781,25 +1785,7 @@ mod tests {
 
         // A retained message references a hash that no stored version holds.
         let referenced_hash = format!("{:064x}", 9_000);
-        store
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO message_timeline (
-                group_id_hex, message_id_hex, direction, sender, plaintext, kind,
-                tags_json, timeline_at, received_at, reactions_json, deleted
-             ) VALUES ('group', 'message', 'received', 'alice', '', 9, ?1, 1, 1, '{}', 0)",
-                rusqlite::params![
-                    serde_json::to_string(&vec![vec![
-                        "sticker",
-                        coordinate.as_str(),
-                        "wave",
-                        referenced_hash.as_str(),
-                    ]])
-                    .unwrap()
-                ],
-            )
-            .unwrap();
+        seed_retained_reference(&store, &coordinate, &referenced_hash);
         assert!(
             store
                 .sticker_for_ref(&coordinate, "wave", &referenced_hash)

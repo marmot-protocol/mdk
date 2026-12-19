@@ -1088,21 +1088,7 @@ fn reply(id: &str, sender: &str, target: &str, at: u64, plaintext: &str) -> Stor
 }
 
 fn delete(id: &str, sender: &str, target: &str, at: u64) -> StoredAppEvent {
-    StoredAppEvent {
-        group_id_hex: "11".repeat(32),
-        message_id_hex: id.to_owned(),
-        source_message_id_hex: Some(format!("source-{id}")),
-        source_epoch: None,
-        direction: "received".to_owned(),
-        sender: sender.to_owned(),
-        plaintext: String::new(),
-        kind: MARMOT_APP_EVENT_KIND_DELETE,
-        tags: vec![vec![EVENT_REF_TAG.to_owned(), target.to_owned()]],
-        recorded_at: at,
-        received_at: at,
-        origin_commit_id: None,
-        moderation_grant: false,
-    }
+    StoredAppEvent::test_delete(id, "11".repeat(32), sender, target, at)
 }
 
 fn moderated_delete(id: &str, sender: &str, target: &str, at: u64) -> StoredAppEvent {
@@ -6495,43 +6481,81 @@ fn discarding_a_send_updates_the_replies_that_quote_it() {
     );
 }
 
+impl SqliteAccountStorage {
+    pub(crate) fn seed_test_reinit_pair(
+        &self,
+        g1: &str,
+        g2: &str,
+        epoch: u64,
+        other: Option<&str>,
+    ) {
+        use cgka_traits::group::GroupReInitLineageEdge;
+        use cgka_traits::storage::GroupStorage;
+        use cgka_traits::transport::Timestamp;
+        use cgka_traits::types::{EpochId, GroupId};
+        for g in [g1, g2].into_iter().chain(other) {
+            self
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO account_groups(group_id_hex, endpoint, self_membership, updated_at)
+                     VALUES (?1, '', 'member', 100)",
+                    [g],
+                )
+                .unwrap();
+        }
+        self.record_group_reinit_lineage(&GroupReInitLineageEdge {
+            predecessor_group_id: GroupId::new(hex::decode(g1).unwrap()),
+            successor_group_id: GroupId::new(hex::decode(g2).unwrap()),
+            old_group_epoch: EpochId(epoch),
+            new_ciphersuite: 0x0021,
+            authenticated_at: Timestamp(150),
+        })
+        .unwrap();
+        self.stitch_all_pending_reinit_continuity(200).unwrap();
+    }
+
+    fn seed_test_reinit_chain(&self, groups: [&str; 3], epoch: u64, solo: Option<&str>) {
+        use cgka_traits::group::GroupReInitLineageEdge;
+        use cgka_traits::storage::GroupStorage;
+        use cgka_traits::transport::Timestamp;
+        use cgka_traits::types::{EpochId, GroupId};
+        let [g1, g2, g3] = groups;
+        for (idx, g) in groups.into_iter().chain(solo).enumerate() {
+            self
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO account_groups(group_id_hex, endpoint, self_membership, updated_at)
+                     VALUES (?1, '', 'member', ?2)",
+                    rusqlite::params![g, i64::try_from((idx + 1) * 100).unwrap()],
+                )
+                .unwrap();
+        }
+        for (pred, succ, at) in [(g1, g2, 200_u64), (g2, g3, 300_u64)] {
+            self.record_group_reinit_lineage(&GroupReInitLineageEdge {
+                predecessor_group_id: GroupId::new(hex::decode(pred).unwrap()),
+                successor_group_id: GroupId::new(hex::decode(succ).unwrap()),
+                old_group_epoch: EpochId(epoch),
+                new_ciphersuite: 0x0021,
+                authenticated_at: Timestamp(at),
+            })
+            .unwrap();
+        }
+        self.stitch_all_pending_reinit_continuity(350).unwrap();
+    }
+}
+
 #[test]
 fn reinit_multihop_timeline_stitches_pagination_edits_moderation_deletes_and_origin() {
     use cgka_traits::app_event::MARMOT_APP_EVENT_KIND_EDIT;
-    use cgka_traits::group::GroupReInitLineageEdge;
-    use cgka_traits::storage::GroupStorage;
-    use cgka_traits::transport::Timestamp;
-    use cgka_traits::types::{EpochId, GroupId};
-
     let account = SqliteAccountStorage::in_memory().unwrap();
     let app = account.app_storage();
     let g1 = "01".repeat(16);
     let g2 = "02".repeat(16);
     let g3 = "03".repeat(16);
 
-    for (idx, g) in [&g1, &g2, &g3].into_iter().enumerate() {
-        account
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO account_groups(group_id_hex, endpoint, self_membership, updated_at)
-                 VALUES (?1, '', 'member', ?2)",
-                rusqlite::params![g, i64::try_from((idx + 1) * 100).unwrap()],
-            )
-            .unwrap();
-    }
-    for (pred, succ, at) in [(&g1, &g2, 200_u64), (&g2, &g3, 300_u64)] {
-        account
-            .record_group_reinit_lineage(&GroupReInitLineageEdge {
-                predecessor_group_id: GroupId::new(hex::decode(pred).unwrap()),
-                successor_group_id: GroupId::new(hex::decode(succ).unwrap()),
-                old_group_epoch: EpochId(4),
-                new_ciphersuite: 0x0021,
-                authenticated_at: Timestamp(at),
-            })
-            .unwrap();
-    }
-    account.stitch_all_pending_reinit_continuity(350).unwrap();
+    account.seed_test_reinit_chain([&g1, &g2, &g3], 4, None);
 
     let msg_in = |group_id_hex: &str, id: &str, sender: &str, at: u64, text: &str| StoredAppEvent {
         group_id_hex: group_id_hex.to_owned(),
@@ -6678,39 +6702,12 @@ fn reinit_multihop_timeline_stitches_pagination_edits_moderation_deletes_and_ori
 
 #[test]
 fn reinit_lineage_hop_index_orders_canonical_key_across_epoch_reset_and_discard_failed_send() {
-    use cgka_traits::group::GroupReInitLineageEdge;
-    use cgka_traits::storage::GroupStorage;
-    use cgka_traits::transport::Timestamp;
-    use cgka_traits::types::{EpochId, GroupId};
-
     let account = SqliteAccountStorage::in_memory().unwrap();
     let app = account.app_storage();
     let g1 = "11".repeat(16);
     let g2 = "22".repeat(16);
     let g3 = "33".repeat(16);
-    for (idx, g) in [&g1, &g2, &g3].into_iter().enumerate() {
-        account
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO account_groups(group_id_hex, endpoint, self_membership, updated_at)
-                 VALUES (?1, '', 'member', ?2)",
-                rusqlite::params![g, i64::try_from((idx + 1) * 100).unwrap()],
-            )
-            .unwrap();
-    }
-    for (pred, succ, at) in [(&g1, &g2, 200_u64), (&g2, &g3, 300_u64)] {
-        account
-            .record_group_reinit_lineage(&GroupReInitLineageEdge {
-                predecessor_group_id: GroupId::new(hex::decode(pred).unwrap()),
-                successor_group_id: GroupId::new(hex::decode(succ).unwrap()),
-                old_group_epoch: EpochId(5),
-                new_ciphersuite: 0x0021,
-                authenticated_at: Timestamp(at),
-            })
-            .unwrap();
-    }
-    account.stitch_all_pending_reinit_continuity(350).unwrap();
+    account.seed_test_reinit_chain([&g1, &g2, &g3], 5, None);
 
     let ev = |g: &str, id: &str, epoch: u64, at: u64| StoredAppEvent {
         group_id_hex: g.to_owned(),
@@ -6940,37 +6937,12 @@ fn timeline_through_a_pruned_predecessor_uses_its_order_key_not_a_tied_copy() {
 
 #[test]
 fn reinit_account_search_paginates_stitched_hops_and_stamps_head() {
-    use cgka_traits::group::GroupReInitLineageEdge;
-    use cgka_traits::storage::GroupStorage;
-    use cgka_traits::transport::Timestamp;
-    use cgka_traits::types::{EpochId, GroupId};
-
     let account = SqliteAccountStorage::in_memory().unwrap();
     let app = account.app_storage();
     let g1 = "a1".repeat(16);
     let g2 = "a2".repeat(16);
     let other = "b1".repeat(16);
-    for g in [&g1, &g2, &other] {
-        account
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO account_groups(group_id_hex, endpoint, self_membership, updated_at)
-                 VALUES (?1, '', 'member', 100)",
-                [g],
-            )
-            .unwrap();
-    }
-    account
-        .record_group_reinit_lineage(&GroupReInitLineageEdge {
-            predecessor_group_id: GroupId::new(hex::decode(&g1).unwrap()),
-            successor_group_id: GroupId::new(hex::decode(&g2).unwrap()),
-            old_group_epoch: EpochId(2),
-            new_ciphersuite: 0x0021,
-            authenticated_at: Timestamp(150),
-        })
-        .unwrap();
-    account.stitch_all_pending_reinit_continuity(200).unwrap();
+    account.seed_test_reinit_pair(&g1, &g2, 2, Some(&other));
 
     for (g, id, at) in [
         (&g1, "s1", 10_u64),
@@ -7040,36 +7012,11 @@ fn reinit_account_search_paginates_stitched_hops_and_stamps_head() {
 
 #[test]
 fn reinit_presentation_page_validates_predecessor_group_system_provenance() {
-    use cgka_traits::group::GroupReInitLineageEdge;
-    use cgka_traits::storage::GroupStorage;
-    use cgka_traits::transport::Timestamp;
-    use cgka_traits::types::{EpochId, GroupId};
-
     let account = SqliteAccountStorage::in_memory().unwrap();
     let app = account.app_storage();
     let g1 = "c1".repeat(16);
     let g2 = "c2".repeat(16);
-    for g in [&g1, &g2] {
-        account
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO account_groups(group_id_hex, endpoint, self_membership, updated_at)
-                 VALUES (?1, '', 'member', 100)",
-                [g],
-            )
-            .unwrap();
-    }
-    account
-        .record_group_reinit_lineage(&GroupReInitLineageEdge {
-            predecessor_group_id: GroupId::new(hex::decode(&g1).unwrap()),
-            successor_group_id: GroupId::new(hex::decode(&g2).unwrap()),
-            old_group_epoch: EpochId(1),
-            new_ciphersuite: 0x0021,
-            authenticated_at: Timestamp(150),
-        })
-        .unwrap();
-    account.stitch_all_pending_reinit_continuity(200).unwrap();
+    account.seed_test_reinit_pair(&g1, &g2, 1, None);
 
     let mut auth_sys = group_system("g1-sys", "member_added", 15);
     auth_sys.group_id_hex = g1.clone();
@@ -7150,36 +7097,11 @@ fn reinit_presentation_page_validates_predecessor_group_system_provenance() {
 
 #[test]
 fn reinit_secure_prune_predecessor_root_scrubs_and_deletes_successor_edits() {
-    use cgka_traits::group::GroupReInitLineageEdge;
-    use cgka_traits::storage::GroupStorage;
-    use cgka_traits::transport::Timestamp;
-    use cgka_traits::types::{EpochId, GroupId};
-
     let account = SqliteAccountStorage::in_memory().unwrap();
     let app = account.app_storage();
     let g1 = "d1".repeat(16);
     let g2 = "d2".repeat(16);
-    for g in [&g1, &g2] {
-        account
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO account_groups(group_id_hex, endpoint, self_membership, updated_at)
-                 VALUES (?1, '', 'member', 100)",
-                [g],
-            )
-            .unwrap();
-    }
-    account
-        .record_group_reinit_lineage(&GroupReInitLineageEdge {
-            predecessor_group_id: GroupId::new(hex::decode(&g1).unwrap()),
-            successor_group_id: GroupId::new(hex::decode(&g2).unwrap()),
-            old_group_epoch: EpochId(2),
-            new_ciphersuite: 0x0021,
-            authenticated_at: Timestamp(150),
-        })
-        .unwrap();
-    account.stitch_all_pending_reinit_continuity(200).unwrap();
+    account.seed_test_reinit_pair(&g1, &g2, 2, None);
 
     let root_id = "aa".repeat(32);
     let valid_edit_id = "bb".repeat(32);
@@ -7261,11 +7183,6 @@ fn reinit_secure_prune_predecessor_root_scrubs_and_deletes_successor_edits() {
 
 #[test]
 fn message_origin_group_id_hex_resolves_origin_across_multihop_chain_and_app_events_fallback() {
-    use cgka_traits::group::GroupReInitLineageEdge;
-    use cgka_traits::storage::GroupStorage;
-    use cgka_traits::transport::Timestamp;
-    use cgka_traits::types::{EpochId, GroupId};
-
     let account = SqliteAccountStorage::in_memory().unwrap();
     let app = account.app_storage();
     let g1 = "a1".repeat(16);
@@ -7275,29 +7192,7 @@ fn message_origin_group_id_hex_resolves_origin_across_multihop_chain_and_app_eve
     let g3_upper = g3.to_ascii_uppercase();
     assert_ne!(g3_upper, g3);
 
-    for (idx, g) in [&g1, &g2, &g3, &solo].into_iter().enumerate() {
-        account
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO account_groups(group_id_hex, endpoint, self_membership, updated_at)
-                 VALUES (?1, '', 'member', ?2)",
-                rusqlite::params![g, i64::try_from((idx + 1) * 100).unwrap()],
-            )
-            .unwrap();
-    }
-    for (pred, succ, at) in [(&g1, &g2, 200_u64), (&g2, &g3, 300_u64)] {
-        account
-            .record_group_reinit_lineage(&GroupReInitLineageEdge {
-                predecessor_group_id: GroupId::new(hex::decode(pred).unwrap()),
-                successor_group_id: GroupId::new(hex::decode(succ).unwrap()),
-                old_group_epoch: EpochId(4),
-                new_ciphersuite: 0x0021,
-                authenticated_at: Timestamp(at),
-            })
-            .unwrap();
-    }
-    account.stitch_all_pending_reinit_continuity(350).unwrap();
+    account.seed_test_reinit_chain([&g1, &g2, &g3], 4, Some(&solo));
 
     let mut m1 = chat("g1-m1", "alice", 10, "origin g1");
     m1.group_id_hex = g1.clone();

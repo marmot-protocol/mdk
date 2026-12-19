@@ -1394,8 +1394,8 @@ impl<S: StorageProvider> Engine<S> {
 )]
 mod tests {
     use super::RowEpochs;
-    use crate::account_identity_proof::{AccountIdentityProofRequest, AccountIdentityProofSigner};
     use crate::engine::EngineBuilder;
+    use crate::engine::test_support::{SeedProofSigner, legacy_group};
     use cgka_traits::error::PeelerError;
     use cgka_traits::group_context::GroupContextSnapshot;
     use cgka_traits::ingest::PeeledMessage;
@@ -1406,7 +1406,7 @@ mod tests {
         EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage, TransportSource,
     };
     use cgka_traits::types::{EpochId, GroupId, MessageId};
-    use k256::schnorr::{SigningKey, signature::hazmat::PrehashSigner};
+    use k256::schnorr::SigningKey;
     use sha2::{Digest, Sha256};
     use std::sync::Arc;
     use storage_sqlite::SqliteAccountStorage;
@@ -1428,21 +1428,6 @@ mod tests {
             _ctx: &GroupContextSnapshot,
         ) -> Result<TransportMessage, PeelerError> {
             Err(PeelerError::DecryptFailed)
-        }
-    }
-
-    struct TestProofSigner(SigningKey);
-
-    impl AccountIdentityProofSigner for TestProofSigner {
-        fn sign_account_identity_proof(
-            &self,
-            request: &AccountIdentityProofRequest,
-        ) -> Result<[u8; 64], String> {
-            let signature = self
-                .0
-                .sign_prehash(&request.proof_event_id()?)
-                .map_err(|e| e.to_string())?;
-            Ok(signature.to_bytes())
         }
     }
 
@@ -1485,35 +1470,14 @@ mod tests {
         let engine = EngineBuilder::new(storage.clone())
             .legacy_compatibility_profile()
             .identity(identity)
-            .account_identity_proof_signer(Arc::new(TestProofSigner(signing_key)))
+            .account_identity_proof_signer(Arc::new(SeedProofSigner(signing_key)))
             .peeler(Box::new(UnreachablePeeler))
             .build()
             .unwrap();
 
         let group_id = GroupId::new(vec![7u8; 16]);
         storage
-            .put_group(&cgka_traits::group::Group {
-                id: group_id.clone(),
-                name: "store-test".into(),
-                description: String::new(),
-                epoch: EpochId(3),
-                members: vec![],
-                required_capabilities: Default::default(),
-                protocol_profile: cgka_traits::group::ProtocolProfile::Legacy,
-                removed: false,
-                unrecoverable: false,
-                disbanded: None,
-                join_epoch: EpochId(0),
-                local_copy_install_epoch: EpochId(0),
-                self_removed_sibling_slots: Default::default(),
-                local_copy_welcome_created_at: None,
-                local_copy_welcome_created_at_is_lower_bound: false,
-                device_roster_departures: Vec::new(),
-                leaf_incarnations: Default::default(),
-                reinit_offers: Vec::new(),
-                reinitialized: None,
-                reinit_origin: None,
-            })
+            .put_group(&legacy_group(&group_id, 3, "store-test"))
             .unwrap();
         (storage, engine, group_id)
     }

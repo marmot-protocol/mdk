@@ -251,28 +251,32 @@ pub fn crash_mid_write_drops_the_row_and_the_partial_file<H: Harness>(mut harnes
     assert_eq!(files_on_disk(&harness), 0);
 }
 
+fn pending_body<'a, C: MediaCatalog>(
+    store: &'a MediaStore<C>,
+    content: &[u8],
+) -> (FileId, crate::FileKey, crate::store::InFlight<'a>) {
+    let hash = digest(content);
+    let (own, key, in_flight) = store
+        .insert_pending(Category::Retained, content.len() as u64, &hash, NOW)
+        .unwrap();
+    store
+        .write_body(
+            &own,
+            &key,
+            &mut Cursor::new(content),
+            content.len() as u64,
+            &hash,
+            &|| false,
+        )
+        .unwrap();
+    (own, key, in_flight)
+}
+
 pub fn crash_before_the_ready_commit_drops_the_complete_file<H: Harness>(mut harness: H) {
     let content = body(70_000, 3);
     let id = {
         let store = store(&harness);
-        let (id, key, in_flight) = store
-            .insert_pending(
-                Category::Retained,
-                content.len() as u64,
-                &digest(&content),
-                NOW,
-            )
-            .unwrap();
-        store
-            .write_body(
-                &id,
-                &key,
-                &mut Cursor::new(&content),
-                content.len() as u64,
-                &digest(&content),
-                &|| false,
-            )
-            .unwrap();
+        let (id, _key, in_flight) = pending_body(&store, &content);
         std::mem::forget(in_flight);
         id
     };
@@ -330,24 +334,7 @@ pub fn reuse_skips_a_twin_whose_file_is_gone<H: Harness>(harness: H) {
 pub fn ready_commit_keeps_its_file_when_the_twin_is_gone<H: Harness>(harness: H) {
     let store = store(&harness);
     let content = body(4_000, 6);
-    let (own, key, _in_flight) = store
-        .insert_pending(
-            Category::Retained,
-            content.len() as u64,
-            &digest(&content),
-            NOW,
-        )
-        .unwrap();
-    store
-        .write_body(
-            &own,
-            &key,
-            &mut Cursor::new(&content),
-            content.len() as u64,
-            &digest(&content),
-            &|| false,
-        )
-        .unwrap();
+    let (own, _key, _in_flight) = pending_body(&store, &content);
     let twin = published(&harness, &store, 0, &content);
     std::fs::remove_file(store.path(&twin)).unwrap();
     let outcome = harness
@@ -374,24 +361,7 @@ pub fn a_failed_presence_check_leaves_the_twin_untouched<H: Harness>(harness: H)
             .commit_existing(Category::Retained, &digest(&content), &failing)
             .is_err()
     );
-    let (own, key, _in_flight) = store
-        .insert_pending(
-            Category::Retained,
-            content.len() as u64,
-            &digest(&content),
-            NOW,
-        )
-        .unwrap();
-    store
-        .write_body(
-            &own,
-            &key,
-            &mut Cursor::new(&content),
-            content.len() as u64,
-            &digest(&content),
-            &|| false,
-        )
-        .unwrap();
+    let (own, _key, _in_flight) = pending_body(&store, &content);
     assert!(
         harness
             .target(1)

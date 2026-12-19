@@ -185,21 +185,28 @@ impl AccountIdentityProofRequest {
     }
 
     pub fn signature_from_signed_event(&self, event: Event) -> Result<[u8; 64], String> {
-        let proof_event = self.proof_event()?;
-        if event.pubkey.to_bytes().as_slice() != self.account_identity.as_slice() {
-            return Err("proof event signer does not match account identity".into());
-        }
-        let proof_event_id = proof_event
-            .id
-            .ok_or_else(|| "proof event id was not set".to_string())?;
-        if event.id != proof_event_id {
-            return Err("signed proof event does not match proof request".into());
-        }
-        event
-            .verify()
-            .map_err(|err| format!("invalid signed proof event: {err}"))?;
-        Ok(event.sig.to_bytes())
+        verified_proof_signature(&self.account_identity, self.proof_event()?, event)
     }
+}
+
+fn verified_proof_signature(
+    account_identity: &[u8],
+    proof_event: UnsignedEvent,
+    event: Event,
+) -> Result<[u8; SCHNORR_SIGNATURE_LEN], String> {
+    if event.pubkey.to_bytes().as_slice() != account_identity {
+        return Err("proof event signer does not match account identity".into());
+    }
+    let proof_event_id = proof_event
+        .id
+        .ok_or_else(|| "proof event id was not set".to_string())?;
+    if event.id != proof_event_id {
+        return Err("signed proof event does not match proof request".into());
+    }
+    event
+        .verify()
+        .map_err(|err| format!("invalid signed proof event: {err}"))?;
+    Ok(event.sig.to_bytes())
 }
 
 /// Account-key signing hook supplied by the account/session layer.
@@ -344,20 +351,7 @@ impl AccountIdentityProofV3Request {
         &self,
         event: Event,
     ) -> Result<[u8; SCHNORR_SIGNATURE_LEN], String> {
-        let proof_event = self.proof_event()?;
-        if event.pubkey.to_bytes().as_slice() != self.account_identity.as_slice() {
-            return Err("proof event signer does not match account identity".into());
-        }
-        let proof_event_id = proof_event
-            .id
-            .ok_or_else(|| "proof event id was not set".to_string())?;
-        if event.id != proof_event_id {
-            return Err("signed proof event does not match proof request".into());
-        }
-        event
-            .verify()
-            .map_err(|err| format!("invalid signed proof event: {err}"))?;
-        Ok(event.sig.to_bytes())
+        verified_proof_signature(&self.account_identity, self.proof_event()?, event)
     }
 }
 

@@ -1661,6 +1661,44 @@ fn validate_key_package_lifetime_range(key_package: &MlsKeyPackage) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::account_identity_proof::{AccountIdentityProofRequest, AccountIdentityProofSigner};
+    use crate::feature_registry::FeatureRegistry;
+    use crate::identity::Identity;
+    use nostr::prelude::{FinalizeEvent, Keys};
+    use openmls::prelude::Ciphersuite;
+    use openmls_rust_crypto::OpenMlsRustCrypto;
+
+    struct TestProofSigner(Keys);
+    impl AccountIdentityProofSigner for TestProofSigner {
+        fn sign_account_identity_proof(
+            &self,
+            request: &AccountIdentityProofRequest,
+        ) -> Result<[u8; 64], String> {
+            Ok(request
+                .proof_event()?
+                .finalize(&self.0)
+                .map_err(|e| e.to_string())?
+                .sig
+                .to_bytes())
+        }
+    }
+
+    fn test_identity(suites: &[Ciphersuite], crypto: &OpenMlsRustCrypto) -> Identity {
+        let store = storage_sqlite::SqliteAccountStorage::in_memory_for_test().unwrap();
+        let proof_signer = TestProofSigner(Keys::generate());
+        let account_bytes = proof_signer.0.public_key().to_bytes().to_vec();
+        Identity::load_or_generate_for_ciphersuites(
+            crate::DEFAULT_CIPHERSUITE,
+            suites,
+            account_bytes,
+            &store,
+            crypto.crypto(),
+            ProtocolProfile::Current,
+            Timestamp(1_700_000_000),
+            &proof_signer,
+        )
+        .unwrap()
+    }
 
     fn lifetime_failure() -> Result<(), EngineError> {
         Err(EngineError::InvalidKeyPackageLifetime {
@@ -1804,50 +1842,13 @@ mod tests {
 
     #[test]
     fn key_package_metadata_emits_48_byte_sha384_refs() {
-        use crate::account_identity_proof::{
-            AccountIdentityProofRequest, AccountIdentityProofSigner,
-        };
-        use crate::feature_registry::FeatureRegistry;
-        use crate::identity::Identity;
-        use nostr::prelude::{FinalizeEvent, Keys};
-        use openmls::prelude::Ciphersuite;
-        use openmls_rust_crypto::OpenMlsRustCrypto;
-
-        struct TestProofSigner(Keys);
-        impl AccountIdentityProofSigner for TestProofSigner {
-            fn sign_account_identity_proof(
-                &self,
-                request: &AccountIdentityProofRequest,
-            ) -> Result<[u8; 64], String> {
-                Ok(request
-                    .proof_event()?
-                    .finalize(&self.0)
-                    .map_err(|e| e.to_string())?
-                    .sig
-                    .to_bytes())
-            }
-        }
-
-        let store = storage_sqlite::SqliteAccountStorage::in_memory_for_test().unwrap();
-        let proof_signer = TestProofSigner(Keys::generate());
-        let account_bytes = proof_signer.0.public_key().to_bytes().to_vec();
         let crypto = OpenMlsRustCrypto::default();
         let suites = [
             Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44,
             Ciphersuite::MLS_192_MLKEM768_AES256GCM_SHA384_MLDSA65,
             Ciphersuite::MLS_256_MLKEM1024_AES256GCM_SHA384_MLDSA87,
         ];
-        let identity = Identity::load_or_generate_for_ciphersuites(
-            crate::DEFAULT_CIPHERSUITE,
-            &suites,
-            account_bytes,
-            &store,
-            crypto.crypto(),
-            ProtocolProfile::Current,
-            Timestamp(1_700_000_000),
-            &proof_signer,
-        )
-        .unwrap();
+        let identity = test_identity(&suites, &crypto);
         let registry = FeatureRegistry::default();
         let components = cgka_traits::app_components::AppComponentSet::from(
             cgka_traits::default_group_components(),
@@ -1889,49 +1890,12 @@ mod tests {
 
     #[test]
     fn validate_for_ciphersuite_ids_accepts_allowed_and_reports_incompatible_suite() {
-        use crate::account_identity_proof::{
-            AccountIdentityProofRequest, AccountIdentityProofSigner,
-        };
-        use crate::feature_registry::FeatureRegistry;
-        use crate::identity::Identity;
-        use nostr::prelude::{FinalizeEvent, Keys};
-        use openmls::prelude::Ciphersuite;
-        use openmls_rust_crypto::OpenMlsRustCrypto;
-
-        struct TestProofSigner(Keys);
-        impl AccountIdentityProofSigner for TestProofSigner {
-            fn sign_account_identity_proof(
-                &self,
-                request: &AccountIdentityProofRequest,
-            ) -> Result<[u8; 64], String> {
-                Ok(request
-                    .proof_event()?
-                    .finalize(&self.0)
-                    .map_err(|e| e.to_string())?
-                    .sig
-                    .to_bytes())
-            }
-        }
-
-        let store = storage_sqlite::SqliteAccountStorage::in_memory_for_test().unwrap();
-        let proof_signer = TestProofSigner(Keys::generate());
-        let account_bytes = proof_signer.0.public_key().to_bytes().to_vec();
         let crypto = OpenMlsRustCrypto::default();
         let suites = [
             crate::DEFAULT_CIPHERSUITE,
             Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44,
         ];
-        let identity = Identity::load_or_generate_for_ciphersuites(
-            crate::DEFAULT_CIPHERSUITE,
-            &suites,
-            account_bytes,
-            &store,
-            crypto.crypto(),
-            ProtocolProfile::Current,
-            Timestamp(1_700_000_000),
-            &proof_signer,
-        )
-        .unwrap();
+        let identity = test_identity(&suites, &crypto);
         let registry = FeatureRegistry::default();
         let components = cgka_traits::app_components::AppComponentSet::from(
             cgka_traits::default_group_components(),
@@ -1996,9 +1960,6 @@ mod tests {
     #[test]
     fn nostr_welcome_wrap_key_0x8014_lifecycle_fail_closed_and_join_guards() {
         use crate::EngineBuilder;
-        use crate::account_identity_proof::{
-            AccountIdentityProofRequest, AccountIdentityProofSigner,
-        };
         use cgka_traits::CgkaEngine as _;
         use cgka_traits::app_components::{
             GROUP_ADMIN_POLICY_COMPONENT_ID, GROUP_LIFECYCLE_COMPONENT_ID,
@@ -2010,24 +1971,8 @@ mod tests {
         use cgka_traits::storage::KeyPackageBundleStorage as _;
         use cgka_traits::transport::{TransportEnvelope, TransportMessage, TransportSource};
         use cgka_traits::{MemberId, MessageId};
-        use nostr::prelude::{FinalizeEvent, Keys};
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-
-        struct TestProofSigner(Keys);
-        impl AccountIdentityProofSigner for TestProofSigner {
-            fn sign_account_identity_proof(
-                &self,
-                request: &AccountIdentityProofRequest,
-            ) -> Result<[u8; 64], String> {
-                Ok(request
-                    .proof_event()?
-                    .finalize(&self.0)
-                    .map_err(|e| e.to_string())?
-                    .sig
-                    .to_bytes())
-            }
-        }
 
         struct TestClock(AtomicU64);
         impl cgka_traits::maintenance::WallClock for TestClock {

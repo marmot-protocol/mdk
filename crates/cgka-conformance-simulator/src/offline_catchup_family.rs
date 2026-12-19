@@ -8,10 +8,9 @@
 use crate::family::{add_strict_reliability_oracle, push_labelled_confirmation_expectations};
 use crate::{
     GeneratedScenarioCase, GeneratedSubjectKind, GeneratedWorkloadProfileV1,
-    POST_QUANTUM_CIPHERSUITE, ScenarioAccountV2, ScenarioAssertionV2, ScenarioDeviceV2,
-    ScenarioOutboundSelection, ScenarioPredicateV2, ScenarioProcessV2, ScenarioRelayOrderV2,
-    ScenarioRelaySyncModeV2, ScenarioRelayV2, ScenarioSpec, ScenarioStep, ScenarioTopologyV2,
-    SubjectOutboundOutcome, TraceExpectation,
+    POST_QUANTUM_CIPHERSUITE, ScenarioAssertionV2, ScenarioOutboundSelection, ScenarioPredicateV2,
+    ScenarioRelayOrderV2, ScenarioRelaySyncModeV2, ScenarioRelayV2, ScenarioSpec, ScenarioStep,
+    ScenarioTopologyV2, SubjectOutboundOutcome, TraceExpectation,
 };
 use cgka_engine::DEFAULT_CIPHERSUITE;
 use cgka_traits::app_components::{
@@ -475,39 +474,16 @@ fn accept_all_outbound(client: &str) -> ScenarioStep {
 
 /// Builds the explicit four-client, retain-all relay topology used by the family.
 fn retained_relay_topology(clients: &[String]) -> ScenarioTopologyV2 {
-    ScenarioTopologyV2 {
-        accounts: clients
-            .iter()
-            .map(|client| ScenarioAccountV2 {
-                id: format!("account:{client}"),
-                roles: vec!["member".into()],
-            })
-            .collect(),
-        devices: clients
-            .iter()
-            .map(|client| ScenarioDeviceV2 {
-                id: format!("device:{client}"),
-                account: format!("account:{client}"),
-                process: format!("process:{client}"),
-                client: client.clone(),
-            })
-            .collect(),
-        processes: clients
-            .iter()
-            .map(|client| ScenarioProcessV2 {
-                id: format!("process:{client}"),
-                binary_version: "mdk-current".into(),
-                policy_version: "marmot-convergence-v1".into(),
-                relays: vec![RELAY_ID.into()],
-            })
-            .collect(),
-        groups: vec![],
-        relays: vec![ScenarioRelayV2 {
+    ScenarioTopologyV2::for_clients(
+        clients,
+        "mdk-current",
+        "marmot-convergence-v1",
+        vec![ScenarioRelayV2 {
             id: RELAY_ID.into(),
             implementation_version: "memory/v1".into(),
             policy_version: "retain-all/v1".into(),
         }],
-    }
+    )
 }
 
 /// Converts a fixed array of labels into owned scenario strings.

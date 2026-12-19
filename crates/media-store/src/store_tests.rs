@@ -803,6 +803,51 @@ fn dual_checkpoint_readers_keep_wire_file_in_flight_until_last_handle_drops() {
     );
 }
 
+#[derive(Clone)]
+struct HookedCatalog {
+    inner: MemoryCatalog,
+    on_ready_file: Arc<Mutex<Option<Hook>>>,
+    on_mark_lost: Option<Arc<Mutex<Option<Hook>>>>,
+}
+
+impl MediaCatalog for HookedCatalog {
+    fn is_closed(&self) -> bool {
+        self.inner.is_closed()
+    }
+    fn insert_pending(&self, file: &NewFile) -> CatalogResult<()> {
+        self.inner.insert_pending(file)
+    }
+    fn abandon_pending(&self, id: FileId) -> CatalogResult<bool> {
+        self.inner.abandon_pending(id)
+    }
+    fn ready_file(&self, id: FileId) -> CatalogResult<Option<crate::catalog::ReadyFile>> {
+        let row = self.inner.ready_file(id)?;
+        run(&self.on_ready_file);
+        Ok(row)
+    }
+    fn file_state(&self, id: FileId) -> CatalogResult<Option<FileState>> {
+        self.inner.file_state(id)
+    }
+    fn mark_lost(&self, id: FileId) -> CatalogResult<bool> {
+        if let Some(hook) = &self.on_mark_lost {
+            run(hook);
+        }
+        self.inner.mark_lost(id)
+    }
+    fn page(&self, after: Option<FileId>, limit: usize) -> CatalogResult<Vec<(FileId, FileState)>> {
+        self.inner.page(after, limit)
+    }
+    fn wire_partial_received(&self, id: FileId) -> CatalogResult<Option<u64>> {
+        self.inner.wire_partial_received(id)
+    }
+    fn staged_file(&self, id: FileId) -> CatalogResult<Option<crate::catalog::ReadyFile>> {
+        self.inner.staged_file(id)
+    }
+    fn abandon_unowned_staged(&self, id: FileId) -> CatalogResult<bool> {
+        self.inner.abandon_unowned_staged(id)
+    }
+}
+
 #[test]
 fn read_at_does_not_resurrect_revoked_reader_and_not_found_evicts_cache() {
     // Part 1: open_file_reader hitting NotFound must evict any cached reader.
@@ -822,59 +867,13 @@ fn read_at_does_not_resurrect_revoked_reader_and_not_found_evicts_cache() {
 
     // Part 2: a revocation happening while read_at is in flight outside the
     // reader cache lock must prevent read_at from re-inserting the reader.
-    #[derive(Clone)]
-    struct RevokingCatalog {
-        inner: MemoryCatalog,
-        on_ready_file: Arc<Mutex<Option<Hook>>>,
-    }
-
-    impl MediaCatalog for RevokingCatalog {
-        fn is_closed(&self) -> bool {
-            self.inner.is_closed()
-        }
-        fn insert_pending(&self, file: &NewFile) -> CatalogResult<()> {
-            self.inner.insert_pending(file)
-        }
-        fn abandon_pending(&self, id: FileId) -> CatalogResult<bool> {
-            self.inner.abandon_pending(id)
-        }
-        fn ready_file(&self, id: FileId) -> CatalogResult<Option<crate::catalog::ReadyFile>> {
-            let row = self.inner.ready_file(id)?;
-            if let Some(hook) = self.on_ready_file.lock().unwrap().take() {
-                hook();
-            }
-            Ok(row)
-        }
-        fn file_state(&self, id: FileId) -> CatalogResult<Option<FileState>> {
-            self.inner.file_state(id)
-        }
-        fn mark_lost(&self, id: FileId) -> CatalogResult<bool> {
-            self.inner.mark_lost(id)
-        }
-        fn page(
-            &self,
-            after: Option<FileId>,
-            limit: usize,
-        ) -> CatalogResult<Vec<(FileId, FileState)>> {
-            self.inner.page(after, limit)
-        }
-        fn wire_partial_received(&self, id: FileId) -> CatalogResult<Option<u64>> {
-            self.inner.wire_partial_received(id)
-        }
-        fn staged_file(&self, id: FileId) -> CatalogResult<Option<crate::catalog::ReadyFile>> {
-            self.inner.staged_file(id)
-        }
-        fn abandon_unowned_staged(&self, id: FileId) -> CatalogResult<bool> {
-            self.inner.abandon_unowned_staged(id)
-        }
-    }
-
     let dir = tempfile::tempdir().unwrap();
     let inner = MemoryCatalog::default();
     let hook = Arc::new(Mutex::new(None));
-    let catalog = RevokingCatalog {
+    let catalog = HookedCatalog {
         inner: inner.clone(),
         on_ready_file: Arc::clone(&hook),
+        on_mark_lost: None,
     };
     let store = MediaStore::new(dir.path().join(MEDIA_DIRECTORY), catalog);
     let body = b"revoked-mid-read";
@@ -1070,65 +1069,14 @@ fn sweep_rows_marks_non_regular_and_truncated_files_lost() {
 
 #[test]
 fn read_at_does_not_cache_lost_reader_from_mark_lost_window() {
-    #[derive(Clone)]
-    struct MarkLostHookCatalog {
-        inner: MemoryCatalog,
-        on_ready_file: Arc<Mutex<Option<Hook>>>,
-        on_mark_lost: Arc<Mutex<Option<Hook>>>,
-    }
-
-    impl MediaCatalog for MarkLostHookCatalog {
-        fn is_closed(&self) -> bool {
-            self.inner.is_closed()
-        }
-        fn insert_pending(&self, file: &NewFile) -> CatalogResult<()> {
-            self.inner.insert_pending(file)
-        }
-        fn abandon_pending(&self, id: FileId) -> CatalogResult<bool> {
-            self.inner.abandon_pending(id)
-        }
-        fn ready_file(&self, id: FileId) -> CatalogResult<Option<crate::catalog::ReadyFile>> {
-            let row = self.inner.ready_file(id)?;
-            if let Some(hook) = self.on_ready_file.lock().unwrap().take() {
-                hook();
-            }
-            Ok(row)
-        }
-        fn file_state(&self, id: FileId) -> CatalogResult<Option<FileState>> {
-            self.inner.file_state(id)
-        }
-        fn mark_lost(&self, id: FileId) -> CatalogResult<bool> {
-            if let Some(hook) = self.on_mark_lost.lock().unwrap().take() {
-                hook();
-            }
-            self.inner.mark_lost(id)
-        }
-        fn page(
-            &self,
-            after: Option<FileId>,
-            limit: usize,
-        ) -> CatalogResult<Vec<(FileId, FileState)>> {
-            self.inner.page(after, limit)
-        }
-        fn wire_partial_received(&self, id: FileId) -> CatalogResult<Option<u64>> {
-            self.inner.wire_partial_received(id)
-        }
-        fn staged_file(&self, id: FileId) -> CatalogResult<Option<crate::catalog::ReadyFile>> {
-            self.inner.staged_file(id)
-        }
-        fn abandon_unowned_staged(&self, id: FileId) -> CatalogResult<bool> {
-            self.inner.abandon_unowned_staged(id)
-        }
-    }
-
     let dir = tempfile::tempdir().unwrap();
     let inner = MemoryCatalog::default();
     let on_ready_file = Arc::new(Mutex::new(None));
     let on_mark_lost = Arc::new(Mutex::new(None));
-    let catalog = MarkLostHookCatalog {
+    let catalog = HookedCatalog {
         inner: inner.clone(),
         on_ready_file: Arc::clone(&on_ready_file),
-        on_mark_lost: Arc::clone(&on_mark_lost),
+        on_mark_lost: Some(Arc::clone(&on_mark_lost)),
     };
     let store = MediaStore::new(dir.path().join(MEDIA_DIRECTORY), catalog);
 

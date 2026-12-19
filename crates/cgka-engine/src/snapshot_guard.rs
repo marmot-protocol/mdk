@@ -784,10 +784,9 @@ impl<'a, S: StorageProvider> Drop for SnapshotRollbackGuard<'a, S> {
 )]
 mod tests {
     use super::{RewindSite, Rewinds, SnapshotRollbackGuard};
+    use crate::engine::test_support::legacy_group as group;
     use cgka_traits::StorageProvider;
-    use cgka_traits::capabilities::GroupCapabilities;
     use cgka_traits::engine::SendIntent;
-    use cgka_traits::group::{Group, ProtocolProfile};
     use cgka_traits::message::{MessageRecord, MessageState};
     use cgka_traits::storage::{
         GroupStorage, MessageStorage, OutboundIntentStorage, QueuedOutboundIntent, StorageError,
@@ -795,31 +794,6 @@ mod tests {
     };
     use cgka_traits::types::{EpochId, GroupId, MessageId};
     use storage_sqlite::SqliteAccountStorage;
-
-    fn group(group_id: &GroupId, epoch: u64, name: &str) -> Group {
-        Group {
-            id: group_id.clone(),
-            name: name.into(),
-            description: String::new(),
-            epoch: EpochId(epoch),
-            members: Vec::new(),
-            required_capabilities: GroupCapabilities::default(),
-            protocol_profile: ProtocolProfile::Legacy,
-            removed: false,
-            unrecoverable: false,
-            disbanded: None,
-            join_epoch: EpochId(0),
-            local_copy_install_epoch: EpochId(0),
-            self_removed_sibling_slots: Default::default(),
-            local_copy_welcome_created_at: None,
-            local_copy_welcome_created_at_is_lower_bound: false,
-            device_roster_departures: Vec::new(),
-            leaf_incarnations: Default::default(),
-            reinit_offers: Vec::new(),
-            reinitialized: None,
-            reinit_origin: None,
-        }
-    }
 
     fn message(group_id: &GroupId, id: u8, epoch: u64) -> MessageRecord {
         MessageRecord {

@@ -7,9 +7,8 @@ use std::path::PathBuf;
 
 use cgka_conformance_simulator::process_orchestrator::{ProcessNodeLaunchV1, ProcessOrchestrator};
 use cgka_conformance_simulator::{
-    LoopbackBlossomServer, QuiescencePolicy, ScenarioAccountV2, ScenarioDeviceV2,
-    ScenarioProcessV2, ScenarioRelayV2, ScenarioSpec, ScenarioStep, ScenarioTopologyV2,
-    expected_default_app_ciphersuite_id, harness_relay_builder,
+    LoopbackBlossomServer, ScenarioSpec, ScenarioStep, expected_default_app_ciphersuite_id,
+    harness_relay_builder,
 };
 
 use crate::node_driver::{
@@ -21,111 +20,65 @@ fn node_binary() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_cgka-conformance-node"))
 }
 
-fn in_group(action: ScenarioStep) -> ScenarioStep {
-    ScenarioStep::InGroup {
-        group: "main".into(),
-        action: Box::new(action),
-    }
-}
+use super::container_runtime::{in_group, pair_topology, post_restart_steps, terminal_pair};
 
 fn mixed_pq_offline_and_restart_scenario() -> ScenarioSpec {
     let clients = vec!["alice".to_owned(), "bob".to_owned()];
+    let mut steps = vec![
+        in_group(ScenarioStep::CreateGroup {
+            creator: "alice".into(),
+            name: "mixed classical pq".into(),
+            invitees: vec!["bob".into()],
+            required_features: Vec::new(),
+            initial_admins: Some(vec!["alice".into()]),
+            pending: "create".into(),
+        }),
+        ScenarioStep::DeliverAll,
+        ScenarioStep::Tick {
+            clients: clients.clone(),
+        },
+        in_group(ScenarioStep::SendAppMessage {
+            sender: "alice".into(),
+            payload: "pre-partition-from-pq-alice".into(),
+        }),
+        in_group(ScenarioStep::SendAppMessage {
+            sender: "bob".into(),
+            payload: "pre-partition-from-classical-bob".into(),
+        }),
+        ScenarioStep::DeliverAll,
+        ScenarioStep::Tick {
+            clients: clients.clone(),
+        },
+        ScenarioStep::SetClientOffline {
+            client: "bob".into(),
+        },
+        in_group(ScenarioStep::SendAppMessage {
+            sender: "alice".into(),
+            payload: "while-bob-offline-1".into(),
+        }),
+        in_group(ScenarioStep::UpdateGroupData {
+            client: "alice".into(),
+            name: "mixed classical pq updated".into(),
+            pending: "rename".into(),
+        }),
+        in_group(ScenarioStep::SendAppMessage {
+            sender: "alice".into(),
+            payload: "while-bob-offline-2".into(),
+        }),
+        ScenarioStep::ReconnectClient {
+            client: "bob".into(),
+        },
+        ScenarioStep::RestartClient {
+            client: "bob".into(),
+        },
+    ];
+    steps.extend(post_restart_steps(clients.clone()));
     ScenarioSpec {
         name: "mixed-classical-pq-offline-restart/v1".into(),
         spec_version: "2".into(),
-        clients: clients.clone(),
-        topology: ScenarioTopologyV2 {
-            accounts: clients
-                .iter()
-                .map(|id| ScenarioAccountV2 {
-                    id: id.clone(),
-                    roles: vec!["member".into()],
-                })
-                .collect(),
-            devices: clients
-                .iter()
-                .map(|id| ScenarioDeviceV2 {
-                    id: format!("device:{id}"),
-                    account: id.clone(),
-                    process: format!("process:{id}"),
-                    client: id.clone(),
-                })
-                .collect(),
-            processes: clients
-                .iter()
-                .map(|id| ScenarioProcessV2 {
-                    id: format!("process:{id}"),
-                    binary_version: "process-current".into(),
-                    policy_version: "marmot-convergence-v1".into(),
-                    relays: vec!["relay:primary".into()],
-                })
-                .collect(),
-            groups: Vec::new(),
-            relays: vec![ScenarioRelayV2 {
-                id: "relay:primary".into(),
-                implementation_version: "retained-local-v1".into(),
-                policy_version: "retain-all-v1".into(),
-            }],
-        },
-        steps: vec![
-            in_group(ScenarioStep::CreateGroup {
-                creator: "alice".into(),
-                name: "mixed classical pq".into(),
-                invitees: vec!["bob".into()],
-                required_features: Vec::new(),
-                initial_admins: Some(vec!["alice".into()]),
-                pending: "create".into(),
-            }),
-            ScenarioStep::DeliverAll,
-            ScenarioStep::Tick {
-                clients: clients.clone(),
-            },
-            in_group(ScenarioStep::SendAppMessage {
-                sender: "alice".into(),
-                payload: "pre-partition-from-pq-alice".into(),
-            }),
-            in_group(ScenarioStep::SendAppMessage {
-                sender: "bob".into(),
-                payload: "pre-partition-from-classical-bob".into(),
-            }),
-            ScenarioStep::DeliverAll,
-            ScenarioStep::Tick {
-                clients: clients.clone(),
-            },
-            ScenarioStep::SetClientOffline {
-                client: "bob".into(),
-            },
-            in_group(ScenarioStep::SendAppMessage {
-                sender: "alice".into(),
-                payload: "while-bob-offline-1".into(),
-            }),
-            in_group(ScenarioStep::UpdateGroupData {
-                client: "alice".into(),
-                name: "mixed classical pq updated".into(),
-                pending: "rename".into(),
-            }),
-            in_group(ScenarioStep::SendAppMessage {
-                sender: "alice".into(),
-                payload: "while-bob-offline-2".into(),
-            }),
-            ScenarioStep::ReconnectClient {
-                client: "bob".into(),
-            },
-            ScenarioStep::RestartClient {
-                client: "bob".into(),
-            },
-            in_group(ScenarioStep::SendAppMessage {
-                sender: "bob".into(),
-                payload: "post-restart-from-classical-bob".into(),
-            }),
-            ScenarioStep::DeliverAll,
-            ScenarioStep::Tick {
-                clients: clients.clone(),
-            },
-            ScenarioStep::AwaitQuiescence {
-                policy: QuiescencePolicy::default(),
-            },
-        ],
+        topology: pair_topology(&clients, "process-current", "retained-local-v1"),
+        clients,
+        steps,
     }
 }
 
@@ -151,18 +104,7 @@ async fn mixed_classical_and_pq_process_campaign_converges_on_classical_across_o
 
     assert!(report.completed, "{report:#?}");
     assert!(report.failure_capsules.is_empty(), "{report:#?}");
-    let terminal: Vec<_> = report.observations.iter().rev().take(2).collect();
-    assert_eq!(terminal.len(), 2);
-    let alice = terminal
-        .iter()
-        .find(|obs| obs.participant == "alice")
-        .copied()
-        .unwrap();
-    let bob = terminal
-        .iter()
-        .find(|obs| obs.participant == "bob")
-        .copied()
-        .unwrap();
+    let (alice, bob) = terminal_pair(&report);
     assert_converged_pair(
         alice,
         bob,
@@ -185,22 +127,35 @@ async fn mixed_classical_and_pq_process_campaign_converges_on_classical_across_o
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn rolling_upgrade_reopens_persisted_classical_node_with_pq_without_losing_state() {
-    let root = tempfile::tempdir().unwrap();
-    let alice_root = root.path().join("alice");
-    let bob_root = root.path().join("bob");
-    let log_dir = root.path().join("logs");
+fn node_directories(root: &std::path::Path) -> (PathBuf, PathBuf, PathBuf) {
+    let alice_root = root.join("alice");
+    let bob_root = root.join("bob");
+    let log_dir = root.join("logs");
     fs_private::create_dir_all_private(&alice_root).unwrap();
     fs_private::create_dir_all_private(&bob_root).unwrap();
     fs_private::create_dir_all_private(&log_dir).unwrap();
+    (alice_root, bob_root, log_dir)
+}
 
+async fn loopback_servers() -> (
+    nostr_sdk::local_relay::LocalRelay,
+    String,
+    LoopbackBlossomServer,
+) {
     let relay = harness_relay_builder()
         .addr(IpAddr::V4(Ipv4Addr::LOCALHOST))
         .build();
     relay.run().await.unwrap();
     let relay_url = relay.url().await.to_string();
     let blossom = LoopbackBlossomServer::start().await.unwrap();
+    (relay, relay_url, blossom)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rolling_upgrade_reopens_persisted_classical_node_with_pq_without_losing_state() {
+    let root = tempfile::tempdir().unwrap();
+    let (alice_root, bob_root, log_dir) = node_directories(root.path());
+    let (_relay, relay_url, blossom) = loopback_servers().await;
     let blossom_urls = vec![blossom.url().to_owned()];
 
     let mut alice = NodeClient::spawn("alice", node_binary(), &[], &log_dir.join("alice.log"));
@@ -336,19 +291,8 @@ async fn rolling_upgrade_classical_to_pq_converges_on_single_reinit_successor() 
     );
 
     let root = tempfile::tempdir().unwrap();
-    let alice_root = root.path().join("alice");
-    let bob_root = root.path().join("bob");
-    let log_dir = root.path().join("logs");
-    fs_private::create_dir_all_private(&alice_root).unwrap();
-    fs_private::create_dir_all_private(&bob_root).unwrap();
-    fs_private::create_dir_all_private(&log_dir).unwrap();
-
-    let relay = harness_relay_builder()
-        .addr(IpAddr::V4(Ipv4Addr::LOCALHOST))
-        .build();
-    relay.run().await.unwrap();
-    let relay_url = relay.url().await.to_string();
-    let blossom = LoopbackBlossomServer::start().await.unwrap();
+    let (alice_root, bob_root, log_dir) = node_directories(root.path());
+    let (_relay, relay_url, blossom) = loopback_servers().await;
     let blossom_urls = vec![blossom.url().to_owned()];
 
     run_rolling_upgrade_reinit_journey(

@@ -674,38 +674,58 @@ mod tests {
         let orig_id = MessageId::new(vec![0xAA; 32]);
         let retry_id = MessageId::new(vec![0xBB; 32]);
 
-        // 1. Ok + Ok replaces retried failure with acceptance and normalizes id.
-        let merged = merge_pow_retry_result(
-            Ok(TransportPublishReport {
-                message_id: orig_id.clone(),
-                accepted: vec![],
-                failed: vec![pow_fail("wss://a.example"), blocked_fail("wss://b.example")],
-                required_acks: 1,
-            }),
-            Ok(TransportPublishReport {
-                message_id: retry_id.clone(),
-                accepted: vec![receipt("wss://a.example")],
-                failed: vec![],
-                required_acks: 1,
-            }),
-            &[ep("wss://a.example")],
-            &orig_id,
-            1,
-        )
-        .unwrap();
-        assert_eq!(merged.message_id, orig_id);
-        assert_eq!(merged.accepted.len(), 1);
-        assert_eq!(merged.failed.len(), 1);
-        assert_eq!(merged.failed[0].endpoint, ep("wss://b.example"));
-
-        // 2. Ok + Err(PublishEndpoints) replaces retried endpoint failure in Ok report.
-        let merged = merge_pow_retry_result(
+        let assert_retry_accepted = |original| {
+            let merged = merge_pow_retry_result(
+                original,
+                Ok(TransportPublishReport {
+                    message_id: retry_id.clone(),
+                    accepted: vec![receipt("wss://a.example")],
+                    failed: vec![],
+                    required_acks: 1,
+                }),
+                &[ep("wss://a.example")],
+                &orig_id,
+                1,
+            )
+            .unwrap();
+            assert_eq!(merged.message_id, orig_id);
+            assert_eq!(merged.accepted.len(), 1);
+            assert_eq!(merged.failed.len(), 1);
+            assert_eq!(merged.failed[0].endpoint, ep("wss://b.example"));
+        };
+        let partial = || {
             Ok(TransportPublishReport {
                 message_id: orig_id.clone(),
                 accepted: vec![receipt("wss://ok.example")],
                 failed: vec![pow_fail("wss://a.example")],
                 required_acks: 2,
-            }),
+            })
+        };
+        let all_failed = || {
+            Err(TransportAdapterError::PublishEndpoints(
+                TransportPublishFailure {
+                    summary: "all failed".into(),
+                    message_id: Some(orig_id.clone()),
+                    endpoint_failures: vec![
+                        pow_fail("wss://a.example"),
+                        blocked_fail("wss://b.example"),
+                    ],
+                    event_size_class: None,
+                },
+            ))
+        };
+
+        // 1. Ok + Ok replaces retried failure with acceptance and normalizes id.
+        assert_retry_accepted(Ok(TransportPublishReport {
+            message_id: orig_id.clone(),
+            accepted: vec![],
+            failed: vec![pow_fail("wss://a.example"), blocked_fail("wss://b.example")],
+            required_acks: 1,
+        }));
+
+        // 2. Ok + Err(PublishEndpoints) replaces retried endpoint failure in Ok report.
+        let merged = merge_pow_retry_result(
+            partial(),
             Err(TransportAdapterError::PublishEndpoints(
                 TransportPublishFailure {
                     summary: "retry failed".into(),
@@ -728,12 +748,7 @@ mod tests {
         // 3. Ok + Err(other) preserves partial Ok report when other endpoints exist,
         //    and returns Err(other) when all failed endpoints were retried with no accepts.
         let preserved = merge_pow_retry_result(
-            Ok(TransportPublishReport {
-                message_id: orig_id.clone(),
-                accepted: vec![receipt("wss://ok.example")],
-                failed: vec![pow_fail("wss://a.example")],
-                required_acks: 2,
-            }),
+            partial(),
             Err(TransportAdapterError::Publish("disconnected".into())),
             &[ep("wss://a.example")],
             &orig_id,
@@ -756,47 +771,11 @@ mod tests {
         assert!(matches!(propagated, Err(TransportAdapterError::Publish(_))));
 
         // 4. Err(PublishEndpoints) + Ok promotes to Ok report while retaining non-retried failures.
-        let merged = merge_pow_retry_result(
-            Err(TransportAdapterError::PublishEndpoints(
-                TransportPublishFailure {
-                    summary: "all failed".into(),
-                    message_id: Some(orig_id.clone()),
-                    endpoint_failures: vec![
-                        pow_fail("wss://a.example"),
-                        blocked_fail("wss://b.example"),
-                    ],
-                    event_size_class: None,
-                },
-            )),
-            Ok(TransportPublishReport {
-                message_id: retry_id.clone(),
-                accepted: vec![receipt("wss://a.example")],
-                failed: vec![],
-                required_acks: 1,
-            }),
-            &[ep("wss://a.example")],
-            &orig_id,
-            1,
-        )
-        .unwrap();
-        assert_eq!(merged.message_id, orig_id);
-        assert_eq!(merged.accepted.len(), 1);
-        assert_eq!(merged.failed.len(), 1);
-        assert_eq!(merged.failed[0].endpoint, ep("wss://b.example"));
+        assert_retry_accepted(all_failed());
 
         // 5. Err(PublishEndpoints) + Err(PublishEndpoints) merges endpoint failures and keeps orig_id.
         let err = merge_pow_retry_result(
-            Err(TransportAdapterError::PublishEndpoints(
-                TransportPublishFailure {
-                    summary: "all failed".into(),
-                    message_id: Some(orig_id.clone()),
-                    endpoint_failures: vec![
-                        pow_fail("wss://a.example"),
-                        blocked_fail("wss://b.example"),
-                    ],
-                    event_size_class: None,
-                },
-            )),
+            all_failed(),
             Err(TransportAdapterError::PublishEndpoints(
                 TransportPublishFailure {
                     summary: "still pow".into(),

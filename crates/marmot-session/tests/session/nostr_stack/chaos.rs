@@ -33,25 +33,32 @@ async fn seeded_delivery_chaos_variants_preserve_stack_invariants() {
     }
 }
 
-#[tokio::test]
-async fn invite_lifecycle_chaos_handles_wrong_routes_replays_and_welcome_before_commit() {
-    let seed = 0x1FEC7_u64;
-    let stack = NostrStackHarness::new();
-    let mut alice = stack.client("alice").await;
-    let mut bob = stack.client("bob").await;
-    let mut carol = stack.client("carol").await;
-    let created = create_group_for_bob(&mut alice, &mut bob, seed).await;
+async fn establish_group(
+    stack: &NostrStackHarness,
+    alice: &mut StackClient,
+    bob: &mut StackClient,
+    seed: u64,
+) -> GroupId {
+    let created = create_group_for_bob(alice, bob, seed).await;
     let group_id = created.group_id.clone();
-    publish_confirm_and_deliver_welcome(&stack, &mut alice, &mut bob, created).await;
-    stack.sync_group(&bob, &group_id).await;
+    publish_confirm_and_deliver_welcome(stack, alice, bob, created).await;
+    stack.sync_group(bob, &group_id).await;
+    group_id
+}
 
-    let invite = invite_carol(&mut alice, &mut carol, &group_id).await;
+async fn publish_carol_invite(
+    stack: &NostrStackHarness,
+    alice: &mut StackClient,
+    carol: &mut StackClient,
+    group_id: &GroupId,
+) -> MessageId {
+    let invite = invite_carol(alice, carol, group_id).await;
     let commit_report = stack
-        .publish_group(&alice, &group_id, invite.commit.clone(), 1)
+        .publish_group(alice, group_id, invite.commit, 1)
         .await
         .unwrap();
     let welcome_report = stack
-        .publish_welcome(&alice, &carol, invite.welcome.clone(), 1)
+        .publish_welcome(alice, carol, invite.welcome, 1)
         .await
         .unwrap();
     assert!(commit_report.met_required_acks());
@@ -61,6 +68,40 @@ async fn invite_lifecycle_chaos_handles_wrong_routes_replays_and_welcome_before_
         .confirm_published(invite.pending)
         .await
         .unwrap();
+    welcome_report.message_id
+}
+
+fn assert_carol_joined(
+    carol: &StackClient,
+    alice: &StackClient,
+    group_id: &GroupId,
+    welcome_id: MessageId,
+    carol_joined: &IngestEffects,
+) {
+    assert_eq!(carol_joined.outcome, IngestOutcome::Processed);
+    assert_eq!(
+        carol_joined.effects.events,
+        vec![GroupEvent::GroupJoined {
+            group_id: group_id.clone(),
+            via_welcome: welcome_id,
+            explicitly_confirmed: false,
+            welcomer: Some(alice.account_id.clone()),
+            forwarded: Default::default(),
+        }]
+    );
+    assert_eq!(carol.session.epoch(group_id).unwrap(), EpochId(2));
+}
+
+#[tokio::test]
+async fn invite_lifecycle_chaos_handles_wrong_routes_replays_and_welcome_before_commit() {
+    let seed = 0x1FEC7_u64;
+    let stack = NostrStackHarness::new();
+    let mut alice = stack.client("alice").await;
+    let mut bob = stack.client("bob").await;
+    let mut carol = stack.client("carol").await;
+    let group_id = establish_group(&stack, &mut alice, &mut bob, seed).await;
+
+    let welcome_id = publish_carol_invite(&stack, &mut alice, &mut carol, &group_id).await;
     bob.session
         .set_convergence_policy(CanonicalizationPolicy {
             settlement_quiescence_ms: 0,
@@ -103,18 +144,7 @@ async fn invite_lifecycle_chaos_handles_wrong_routes_replays_and_welcome_before_
         )
         .await
         .expect("valid welcome should route to Carol");
-    assert_eq!(carol_joined.outcome, IngestOutcome::Processed);
-    assert_eq!(
-        carol_joined.effects.events,
-        vec![GroupEvent::GroupJoined {
-            group_id: group_id.clone(),
-            via_welcome: welcome_report.message_id,
-            explicitly_confirmed: false,
-            welcomer: Some(alice.account_id.clone()),
-            forwarded: Default::default(),
-        }]
-    );
-    assert_eq!(carol.session.epoch(&group_id).unwrap(), EpochId(2));
+    assert_carol_joined(&carol, &alice, &group_id, welcome_id, &carol_joined);
     assert_eq!(carol.session.members(&group_id).unwrap().len(), 3);
 
     let carol_welcome_replay = stack
@@ -179,10 +209,7 @@ async fn invite_lifecycle_chaos_handles_commit_before_welcome_and_shared_replay(
     let mut alice = stack.client("alice").await;
     let mut bob = stack.client("bob").await;
     let mut carol = stack.client("carol").await;
-    let created = create_group_for_bob(&mut alice, &mut bob, seed).await;
-    let group_id = created.group_id.clone();
-    publish_confirm_and_deliver_welcome(&stack, &mut alice, &mut bob, created).await;
-    stack.sync_group(&bob, &group_id).await;
+    let group_id = establish_group(&stack, &mut alice, &mut bob, seed).await;
     bob.session
         .set_convergence_policy(CanonicalizationPolicy {
             settlement_quiescence_ms: 0,
@@ -190,22 +217,7 @@ async fn invite_lifecycle_chaos_handles_commit_before_welcome_and_shared_replay(
         })
         .expect("convergence policy accepted");
 
-    let invite = invite_carol(&mut alice, &mut carol, &group_id).await;
-    let commit_report = stack
-        .publish_group(&alice, &group_id, invite.commit.clone(), 1)
-        .await
-        .unwrap();
-    let welcome_report = stack
-        .publish_welcome(&alice, &carol, invite.welcome.clone(), 1)
-        .await
-        .unwrap();
-    assert!(commit_report.met_required_acks());
-    assert!(welcome_report.met_required_acks());
-    alice
-        .session
-        .confirm_published(invite.pending)
-        .await
-        .unwrap();
+    let welcome_id = publish_carol_invite(&stack, &mut alice, &mut carol, &group_id).await;
 
     let commit_event = stack.take_next_published();
     let welcome_event = stack.take_next_published();
@@ -242,18 +254,7 @@ async fn invite_lifecycle_chaos_handles_commit_before_welcome_and_shared_replay(
         )
         .await
         .expect("valid welcome should route to Carol");
-    assert_eq!(carol_joined.outcome, IngestOutcome::Processed);
-    assert_eq!(
-        carol_joined.effects.events,
-        vec![GroupEvent::GroupJoined {
-            group_id: group_id.clone(),
-            via_welcome: welcome_report.message_id,
-            explicitly_confirmed: false,
-            welcomer: Some(alice.account_id.clone()),
-            forwarded: Default::default(),
-        }]
-    );
-    assert_eq!(carol.session.epoch(&group_id).unwrap(), EpochId(2));
+    assert_carol_joined(&carol, &alice, &group_id, welcome_id, &carol_joined);
 
     stack.sync_group(&carol, &group_id).await;
     let bob_account_id = bob.account_id.clone();
@@ -434,10 +435,7 @@ async fn run_stack_chaos_scenario(scenario: &StackChaosScenario) -> StackChaosRe
     let stack = NostrStackHarness::new();
     let mut alice = stack.client("alice").await;
     let mut bob = stack.client("bob").await;
-    let created = create_group_for_bob(&mut alice, &mut bob, scenario.seed).await;
-    let group_id = created.group_id.clone();
-    publish_confirm_and_deliver_welcome(&stack, &mut alice, &mut bob, created).await;
-    stack.sync_group(&bob, &group_id).await;
+    let group_id = establish_group(&stack, &mut alice, &mut bob, scenario.seed).await;
 
     let events = publish_app_events(
         &stack,

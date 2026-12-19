@@ -1373,22 +1373,25 @@ mod tests {
         store
             .forget_group_local(&dg1, cgka_traits::Timestamp(100))
             .unwrap();
-        assert_eq!(
-            app.list_held_ratchet_tree_welcomes()
-                .unwrap()
-                .into_iter()
-                .map(|r| r.kind)
-                .collect::<Vec<_>>(),
-            vec![HeldRatchetTreeWelcomeKind::External]
-        );
-        assert_eq!(
-            app.list_expired_ratchet_tree_invites(false)
-                .unwrap()
-                .into_iter()
-                .map(|r| r.kind)
-                .collect::<Vec<_>>(),
-            vec![HeldRatchetTreeWelcomeKind::External]
-        );
+        let assert_only_external = || {
+            assert_eq!(
+                app.list_held_ratchet_tree_welcomes()
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| r.kind)
+                    .collect::<Vec<_>>(),
+                vec![HeldRatchetTreeWelcomeKind::External]
+            );
+            assert_eq!(
+                app.list_expired_ratchet_tree_invites(false)
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| r.kind)
+                    .collect::<Vec<_>>(),
+                vec![HeldRatchetTreeWelcomeKind::External]
+            );
+        };
+        assert_only_external();
 
         // Case 2: committing a device-group move clears only sibling rows.
         app.upsert_held_ratchet_tree_welcome(
@@ -1465,22 +1468,7 @@ mod tests {
                 .commit_device_group_move_made(&movement, &roster, &roster, 5)
                 .unwrap()
         );
-        assert_eq!(
-            app.list_held_ratchet_tree_welcomes()
-                .unwrap()
-                .into_iter()
-                .map(|r| r.kind)
-                .collect::<Vec<_>>(),
-            vec![HeldRatchetTreeWelcomeKind::External]
-        );
-        assert_eq!(
-            app.list_expired_ratchet_tree_invites(false)
-                .unwrap()
-                .into_iter()
-                .map(|r| r.kind)
-                .collect::<Vec<_>>(),
-            vec![HeldRatchetTreeWelcomeKind::External]
-        );
+        assert_only_external();
     }
 
     #[test]

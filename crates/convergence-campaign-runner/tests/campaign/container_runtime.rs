@@ -56,11 +56,82 @@ impl ContainerArtifactRoot {
     }
 }
 
-fn in_group(action: ScenarioStep) -> ScenarioStep {
+pub(super) fn in_group(action: ScenarioStep) -> ScenarioStep {
     ScenarioStep::InGroup {
         group: "main".into(),
         action: Box::new(action),
     }
+}
+
+pub(super) fn pair_topology(clients: &[String], binary: &str, relay: &str) -> ScenarioTopologyV2 {
+    ScenarioTopologyV2 {
+        accounts: clients
+            .iter()
+            .map(|id| ScenarioAccountV2 {
+                id: id.clone(),
+                roles: vec!["member".into()],
+            })
+            .collect(),
+        devices: clients
+            .iter()
+            .map(|id| ScenarioDeviceV2 {
+                id: format!("device:{id}"),
+                account: id.clone(),
+                process: format!("process:{id}"),
+                client: id.clone(),
+            })
+            .collect(),
+        processes: clients
+            .iter()
+            .map(|id| ScenarioProcessV2 {
+                id: format!("process:{id}"),
+                binary_version: binary.into(),
+                policy_version: "marmot-convergence-v1".into(),
+                relays: vec!["relay:primary".into()],
+            })
+            .collect(),
+        groups: Vec::new(),
+        relays: vec![ScenarioRelayV2 {
+            id: "relay:primary".into(),
+            implementation_version: relay.into(),
+            policy_version: "retain-all-v1".into(),
+        }],
+    }
+}
+
+pub(super) fn post_restart_steps(clients: Vec<String>) -> [ScenarioStep; 4] {
+    [
+        in_group(ScenarioStep::SendAppMessage {
+            sender: "bob".into(),
+            payload: "post-restart-from-classical-bob".into(),
+        }),
+        ScenarioStep::DeliverAll,
+        ScenarioStep::Tick { clients },
+        ScenarioStep::AwaitQuiescence {
+            policy: QuiescencePolicy::default(),
+        },
+    ]
+}
+
+pub(super) fn terminal_pair(
+    report: &ProcessScenarioReportV1,
+) -> (
+    &cgka_conformance_simulator::node_protocol::NodeObservationV1,
+    &cgka_conformance_simulator::node_protocol::NodeObservationV1,
+) {
+    let terminal: Vec<_> = report.observations.iter().rev().take(2).collect();
+    assert_eq!(terminal.len(), 2);
+    let alice = terminal
+        .iter()
+        .find(|obs| obs.participant == "alice")
+        .copied()
+        .unwrap();
+    let bob = terminal
+        .iter()
+        .find(|obs| obs.participant == "bob")
+        .copied()
+        .unwrap();
+    (alice, bob)
 }
 
 fn smoke_scenario() -> ScenarioSpec {
@@ -69,39 +140,7 @@ fn smoke_scenario() -> ScenarioSpec {
         name: "distributed-container-smoke/v1".into(),
         spec_version: "2".into(),
         clients: clients.clone(),
-        topology: ScenarioTopologyV2 {
-            accounts: clients
-                .iter()
-                .map(|id| ScenarioAccountV2 {
-                    id: id.clone(),
-                    roles: vec!["member".into()],
-                })
-                .collect(),
-            devices: clients
-                .iter()
-                .map(|id| ScenarioDeviceV2 {
-                    id: format!("device:{id}"),
-                    account: id.clone(),
-                    process: format!("process:{id}"),
-                    client: id.clone(),
-                })
-                .collect(),
-            processes: clients
-                .iter()
-                .map(|id| ScenarioProcessV2 {
-                    id: format!("process:{id}"),
-                    binary_version: "container-current".into(),
-                    policy_version: "marmot-convergence-v1".into(),
-                    relays: vec!["relay:primary".into()],
-                })
-                .collect(),
-            groups: Vec::new(),
-            relays: vec![ScenarioRelayV2 {
-                id: "relay:primary".into(),
-                implementation_version: "retained-container-v1".into(),
-                policy_version: "retain-all-v1".into(),
-            }],
-        },
+        topology: pair_topology(&clients, "container-current", "retained-container-v1"),
         steps: vec![
             in_group(ScenarioStep::CreateGroup {
                 creator: "alice".into(),
@@ -296,99 +335,58 @@ async fn four_party_cross_route_recovery_containers_match_unified_route() {
 
 fn mixed_classical_pq_container_scenario() -> ScenarioSpec {
     let clients = vec!["alice".to_owned(), "bob".to_owned()];
+    let mut steps = vec![
+        in_group(ScenarioStep::CreateGroup {
+            creator: "alice".into(),
+            name: "mixed container pq".into(),
+            invitees: vec!["bob".into()],
+            required_features: Vec::new(),
+            initial_admins: Some(vec!["alice".into()]),
+            pending: "create".into(),
+        }),
+        ScenarioStep::DeliverAll,
+        ScenarioStep::Tick {
+            clients: clients.clone(),
+        },
+        ScenarioStep::Barrier {
+            name: "shape-loss".into(),
+        },
+        in_group(ScenarioStep::SendAppMessage {
+            sender: "alice".into(),
+            payload: "pre-partition-under-loss".into(),
+        }),
+        ScenarioStep::DeliverAll,
+        ScenarioStep::Tick {
+            clients: clients.clone(),
+        },
+        ScenarioStep::Barrier {
+            name: "reset-shape".into(),
+        },
+        ScenarioStep::Barrier {
+            name: "partition-bob".into(),
+        },
+        in_group(ScenarioStep::SendAppMessage {
+            sender: "alice".into(),
+            payload: "while-bob-partitioned".into(),
+        }),
+        ScenarioStep::Barrier {
+            name: "heal-bob".into(),
+        },
+        ScenarioStep::DeliverAll,
+        ScenarioStep::Tick {
+            clients: clients.clone(),
+        },
+        ScenarioStep::Barrier {
+            name: "crash-bob".into(),
+        },
+    ];
+    steps.extend(post_restart_steps(clients.clone()));
     ScenarioSpec {
         name: "mixed-classical-pq-container-faults/v1".into(),
         spec_version: "2".into(),
-        clients: clients.clone(),
-        topology: ScenarioTopologyV2 {
-            accounts: clients
-                .iter()
-                .map(|id| ScenarioAccountV2 {
-                    id: id.clone(),
-                    roles: vec!["member".into()],
-                })
-                .collect(),
-            devices: clients
-                .iter()
-                .map(|id| ScenarioDeviceV2 {
-                    id: format!("device:{id}"),
-                    account: id.clone(),
-                    process: format!("process:{id}"),
-                    client: id.clone(),
-                })
-                .collect(),
-            processes: clients
-                .iter()
-                .map(|id| ScenarioProcessV2 {
-                    id: format!("process:{id}"),
-                    binary_version: "container-current".into(),
-                    policy_version: "marmot-convergence-v1".into(),
-                    relays: vec!["relay:primary".into()],
-                })
-                .collect(),
-            groups: Vec::new(),
-            relays: vec![ScenarioRelayV2 {
-                id: "relay:primary".into(),
-                implementation_version: "retained-container-v1".into(),
-                policy_version: "retain-all-v1".into(),
-            }],
-        },
-        steps: vec![
-            in_group(ScenarioStep::CreateGroup {
-                creator: "alice".into(),
-                name: "mixed container pq".into(),
-                invitees: vec!["bob".into()],
-                required_features: Vec::new(),
-                initial_admins: Some(vec!["alice".into()]),
-                pending: "create".into(),
-            }),
-            ScenarioStep::DeliverAll,
-            ScenarioStep::Tick {
-                clients: clients.clone(),
-            },
-            ScenarioStep::Barrier {
-                name: "shape-loss".into(),
-            },
-            in_group(ScenarioStep::SendAppMessage {
-                sender: "alice".into(),
-                payload: "pre-partition-under-loss".into(),
-            }),
-            ScenarioStep::DeliverAll,
-            ScenarioStep::Tick {
-                clients: clients.clone(),
-            },
-            ScenarioStep::Barrier {
-                name: "reset-shape".into(),
-            },
-            ScenarioStep::Barrier {
-                name: "partition-bob".into(),
-            },
-            in_group(ScenarioStep::SendAppMessage {
-                sender: "alice".into(),
-                payload: "while-bob-partitioned".into(),
-            }),
-            ScenarioStep::Barrier {
-                name: "heal-bob".into(),
-            },
-            ScenarioStep::DeliverAll,
-            ScenarioStep::Tick {
-                clients: clients.clone(),
-            },
-            ScenarioStep::Barrier {
-                name: "crash-bob".into(),
-            },
-            in_group(ScenarioStep::SendAppMessage {
-                sender: "bob".into(),
-                payload: "post-restart-from-classical-bob".into(),
-            }),
-            ScenarioStep::DeliverAll,
-            ScenarioStep::Tick {
-                clients: clients.clone(),
-            },
-            ScenarioStep::AwaitQuiescence {
-                policy: QuiescencePolicy::default(),
-            },
-        ],
+        topology: pair_topology(&clients, "container-current", "retained-container-v1"),
+        clients,
+        steps,
     }
 }
 
@@ -488,18 +486,7 @@ async fn mixed_classical_and_pq_containers_converge_on_classical_under_faults_an
         serde_json::from_slice(&std::fs::read(receipt.process_report.as_ref().unwrap()).unwrap())
             .unwrap();
     assert!(process_report.completed, "{process_report:#?}");
-    let terminal: Vec<_> = process_report.observations.iter().rev().take(2).collect();
-    assert_eq!(terminal.len(), 2);
-    let alice = terminal
-        .iter()
-        .find(|obs| obs.participant == "alice")
-        .copied()
-        .unwrap();
-    let bob = terminal
-        .iter()
-        .find(|obs| obs.participant == "bob")
-        .copied()
-        .unwrap();
+    let (alice, bob) = terminal_pair(&process_report);
     assert_converged_pair(
         alice,
         bob,

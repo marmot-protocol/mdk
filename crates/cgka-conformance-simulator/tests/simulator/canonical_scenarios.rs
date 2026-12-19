@@ -31,7 +31,7 @@ use cgka_traits::storage::MessageStorage;
 use cgka_traits::transport::TransportMessage;
 use cgka_traits::types::EpochId;
 
-fn pad32(name: &[u8]) -> Vec<u8> {
+pub(super) fn pad32(name: &[u8]) -> Vec<u8> {
     // MIP-01 admin pubkeys MUST be 32 bytes. Test identities get
     // zero-padded to 32 so engine-layer admin tracking works without
     // breaking ergonomic test names.
@@ -49,7 +49,7 @@ fn application_selector(sender: &str) -> ScenarioMessageSelectorV2 {
     }
 }
 
-fn selfremove_registry() -> FeatureRegistry {
+pub(super) fn selfremove_registry() -> FeatureRegistry {
     let mut r = FeatureRegistry::new();
     r.register(
         Feature("self-remove"),
@@ -62,7 +62,7 @@ fn selfremove_registry() -> FeatureRegistry {
     r
 }
 
-async fn openmls_projection_messages(
+pub(super) async fn openmls_projection_messages(
     client: &HarnessClient,
     messages: Vec<TransportMessage>,
 ) -> Vec<TransportMessage> {
@@ -73,6 +73,17 @@ async fn openmls_projection_messages(
         }
     }
     out
+}
+
+pub(super) fn selfremove_clients<const N: usize>(
+    bus: &TransportBus,
+    names: [&str; N],
+) -> [HarnessClient; N] {
+    names.map(|name| {
+        ClientBuilder::new(pad32(name.as_bytes()))
+            .registry(selfremove_registry())
+            .attach(bus)
+    })
 }
 
 #[tokio::test]
@@ -1575,22 +1586,26 @@ fn bounded_convergence_pressure_family_generates_the_declared_campaign_shape() {
 #[tokio::test(flavor = "multi_thread")]
 async fn bounded_convergence_pressure_family_settles_every_seeded_permutation() {
     for case in &generate_bounded_convergence_pressure_family(2026, 6) {
-        let report = run_generated_case_report(case, None)
-            .await
-            .unwrap_or_else(|error| panic!("{}: {error}", case.scenario.name));
-        assert!(
-            report.expectation_failures.is_empty(),
-            "{} expectation failures: {:#?}",
-            case.scenario.name,
-            report.expectation_failures
-        );
-        assert!(
-            report.invariant_failures.is_empty(),
-            "{} invariant failures: {:#?}",
-            case.scenario.name,
-            report.invariant_failures
-        );
+        assert_strict_generated_case(case).await;
     }
+}
+
+pub(super) async fn assert_strict_generated_case(case: &GeneratedScenarioCase) {
+    let report = run_generated_case_report(case, None)
+        .await
+        .unwrap_or_else(|error| panic!("{}: {error}", case.scenario.name));
+    assert!(
+        report.expectation_failures.is_empty(),
+        "{} expectation failures: {:#?}",
+        case.scenario.name,
+        report.expectation_failures
+    );
+    assert!(
+        report.invariant_failures.is_empty(),
+        "{} invariant failures: {:#?}",
+        case.scenario.name,
+        report.invariant_failures
+    );
 }
 
 #[tokio::test]
@@ -3292,21 +3307,8 @@ async fn seven_member_future_epoch_backlog_queues_send_and_regenerates_after_res
 #[tokio::test]
 async fn harness_captures_and_asserts_convergence_decision() {
     let bus = TransportBus::ordered();
-    let mut alice = ClientBuilder::new(pad32(b"alice"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut bob = ClientBuilder::new(pad32(b"bob"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut carol = ClientBuilder::new(pad32(b"carol"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut david = ClientBuilder::new(pad32(b"david"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut eve = ClientBuilder::new(pad32(b"eve"))
-        .registry(selfremove_registry())
-        .attach(&bus);
+    let [mut alice, mut bob, mut carol, mut david, mut eve] =
+        selfremove_clients(&bus, ["alice", "bob", "carol", "david", "eve"]);
 
     let bob_kp = bob.fresh_key_package().await;
     let carol_kp = carol.fresh_key_package().await;
@@ -3399,6 +3401,10 @@ async fn cross_route_own_commit_recovery_survives_restart_with_exact_agreement()
     );
 
     let trace = report.observed_trace.expect("cross-route trace");
+    assert_cross_route_dispositions(&trace, "durable");
+}
+
+fn assert_cross_route_dispositions(trace: &ScenarioTrace, route: &str) {
     // Portable expectations cover recovery, restart progression, exact state,
     // and decryptability. Keep only this semantic ledger subset harness-local:
     // a complete portable ledger would also pin unrelated probe ids/counters.
@@ -3423,7 +3429,7 @@ async fn cross_route_own_commit_recovery_survives_restart_with_exact_agreement()
                 .find(|entry| entry.scenario_id == scenario_id)
                 .unwrap_or_else(|| {
                     panic!(
-                        "{} missing durable disposition for {scenario_id}",
+                        "{} missing {route} disposition for {scenario_id}",
                         observation.client
                     )
                 });
@@ -3434,7 +3440,7 @@ async fn cross_route_own_commit_recovery_survives_restart_with_exact_agreement()
             );
         }
     }
-    assert_own_commit_was_withdrawn(&trace, "alpha", "step-6:update_group_data");
+    assert_own_commit_was_withdrawn(trace, "alpha", "step-6:update_group_data");
 }
 
 /// Pin the own-commit withdrawal as the engine's event pair, not just as a
@@ -3540,39 +3546,7 @@ async fn cross_route_recovery_uses_retained_history_after_restart() {
     }
 
     let trace = report.observed_trace.expect("retained cross-route trace");
-    for observation in &trace.observations {
-        for (scenario_id, disposition) in [
-            (
-                "step-5:update_group_data",
-                ScenarioInputDisposition::Accepted,
-            ),
-            (
-                "step-6:update_group_data",
-                ScenarioInputDisposition::Invalidated,
-            ),
-            (
-                "step-12:update_group_data",
-                ScenarioInputDisposition::Accepted,
-            ),
-        ] {
-            let entry = observation
-                .scenario_input_ledger
-                .iter()
-                .find(|entry| entry.scenario_id == scenario_id)
-                .unwrap_or_else(|| {
-                    panic!(
-                        "{} missing retained-route disposition for {scenario_id}",
-                        observation.client
-                    )
-                });
-            assert_eq!(
-                entry.disposition, disposition,
-                "{} disposition for {scenario_id}",
-                observation.client
-            );
-        }
-    }
-    assert_own_commit_was_withdrawn(&trace, "alpha", "step-6:update_group_data");
+    assert_cross_route_dispositions(&trace, "retained-route");
 }
 
 #[tokio::test]

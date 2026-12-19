@@ -207,10 +207,9 @@ fn nested_and_non_group_actions_fail_ir_preflight() {
     );
 }
 
-#[tokio::test]
-async fn typoed_group_label_fails_closed_at_execution() {
-    let scenario = ScenarioSpec {
-        name: "scenario-ir/unknown-group".into(),
+fn red_group_scenario(name: &str, group: &str, action: ScenarioStep) -> ScenarioSpec {
+    ScenarioSpec {
+        name: name.into(),
         spec_version: "2".into(),
         clients: vec!["alice".into()],
         topology: Default::default(),
@@ -227,13 +226,22 @@ async fn typoed_group_label_fails_closed_at_execution() {
                 }),
             },
             ScenarioStep::InGroup {
-                group: "reed".into(),
-                action: Box::new(ScenarioStep::Observe {
-                    clients: vec!["alice".into()],
-                }),
+                group: group.into(),
+                action: Box::new(action),
             },
         ],
-    };
+    }
+}
+
+#[tokio::test]
+async fn typoed_group_label_fails_closed_at_execution() {
+    let scenario = red_group_scenario(
+        "scenario-ir/unknown-group",
+        "reed",
+        ScenarioStep::Observe {
+            clients: vec!["alice".into()],
+        },
+    );
     let report = run_scenario_report(&scenario, None)
         .await
         .expect("execution failures are reported structurally");
@@ -249,31 +257,13 @@ async fn refused_admin_leave_fails_the_step_without_unwinding() {
     // A sole admin may not self-remove (MIP-03 admin policy), so the engine
     // refuses this leave. The refusal must surface as a failed scenario step
     // in the report, not unwind the harness.
-    let scenario = ScenarioSpec {
-        name: "scenario-ir/refused-admin-leave".into(),
-        spec_version: "2".into(),
-        clients: vec!["alice".into()],
-        topology: Default::default(),
-        steps: vec![
-            ScenarioStep::InGroup {
-                group: "red".into(),
-                action: Box::new(ScenarioStep::CreateGroup {
-                    creator: "alice".into(),
-                    name: "red".into(),
-                    invitees: vec![],
-                    required_features: vec![],
-                    initial_admins: Some(vec!["alice".into()]),
-                    pending: "red-create".into(),
-                }),
-            },
-            ScenarioStep::InGroup {
-                group: "red".into(),
-                action: Box::new(ScenarioStep::Leave {
-                    client: "alice".into(),
-                }),
-            },
-        ],
-    };
+    let scenario = red_group_scenario(
+        "scenario-ir/refused-admin-leave",
+        "red",
+        ScenarioStep::Leave {
+            client: "alice".into(),
+        },
+    );
     let report = run_scenario_report(&scenario, None)
         .await
         .expect("engine refusals are reported structurally");

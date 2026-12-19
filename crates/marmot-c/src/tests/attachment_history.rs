@@ -1,38 +1,9 @@
+use crate::MarmotStatus;
 use crate::attachment_history::*;
 use crate::memory::{CFree, boxed};
-use crate::{MarmotClient, MarmotStatus};
 use marmot_uniffi::conversions::*;
-use marmot_uniffi::{Marmot, MarmotKitError, SecretStore};
-use std::sync::Arc;
-use std::{collections::HashMap, ffi::CString, ptr, sync::Mutex};
-#[derive(Default)]
-struct Store(Mutex<HashMap<String, String>>);
-impl SecretStore for Store {
-    fn has_secret_for_label(&self, label: String) -> Result<bool, MarmotKitError> {
-        Ok(self.0.lock().unwrap().contains_key(&label))
-    }
-    fn has_secret_for_account_id(&self, _: String) -> Result<bool, MarmotKitError> {
-        Ok(false)
-    }
-    fn write_secret(&self, label: String, _: String, key: String) -> Result<(), MarmotKitError> {
-        self.0.lock().unwrap().insert(label, key);
-        Ok(())
-    }
-    fn load_secret(&self, label: String, _: String) -> Result<String, MarmotKitError> {
-        self.0
-            .lock()
-            .unwrap()
-            .get(&label)
-            .cloned()
-            .ok_or(MarmotKitError::SecretNotFound {
-                details: "test".into(),
-            })
-    }
-    fn remove_secret(&self, label: String, _: String) -> Result<(), MarmotKitError> {
-        self.0.lock().unwrap().remove(&label);
-        Ok(())
-    }
-}
+use std::{ffi::CString, ptr};
+
 // A real upload supplies the local provenance that an outbound reference needs.
 async fn upload_sink() -> (String, tokio::task::JoinHandle<()>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -92,36 +63,9 @@ fn attachment_c_handles_preflight_borrowing_and_deep_free() {
     let _guard = crate::memory::audit::test_lock();
     #[cfg(feature = "alloc-audit")]
     let before = crate::memory::audit::live_allocations();
-    let dir = tempfile::tempdir().unwrap();
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap();
-    let relay = rt
-        .block_on(nostr_sdk::local_relay::MockRelay::run())
-        .unwrap();
-    let url = rt.block_on(relay.url()).to_string();
-    let kit = Marmot::new_with_options(
-        dir.path().to_str().unwrap().into(),
-        vec![url.clone()],
+    let (_dir, _relay, client, account) = crate::subscriptions_tests::loopback_client(
         marmot_uniffi::RelayPolicyFfi::AllowLoopbackRelaysAndBlobs,
-        Some(Arc::new(Store::default())),
-        marmot_uniffi::marmot_deployment_white_noise(),
-    )
-    .unwrap();
-    let client = MarmotClient {
-        runtime: rt,
-        marmot: kit,
-    };
-    let account = client
-        .block_on(
-            client
-                .marmot
-                .create_identity(vec![url.clone()], vec![url], Vec::new()),
-        )
-        .unwrap()
-        .account_id_hex;
+    );
     let group = client
         .block_on(
             client

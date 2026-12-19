@@ -104,9 +104,7 @@ fn table_ragged_row_truncated() {
     );
 }
 
-#[test]
-fn table_closed_by_blank_then_paragraph() {
-    let input = "| a |\n| - |\n| 1 |\n\nfoo";
+fn assert_table_then_paragraph(input: &str) {
     use common::paragraph;
     assert_eq!(
         parse_blocks(input),
@@ -122,21 +120,16 @@ fn table_closed_by_blank_then_paragraph() {
 }
 
 #[test]
+fn table_closed_by_blank_then_paragraph() {
+    let input = "| a |\n| - |\n| 1 |\n\nfoo";
+    assert_table_then_paragraph(input);
+}
+
+#[test]
 fn table_closed_by_non_row_line() {
     // A line without `|` closes the table.
     let input = "| a |\n| - |\n| 1 |\nfoo";
-    use common::paragraph;
-    assert_eq!(
-        parse_blocks(input),
-        vec![
-            table(
-                vec![Alignment::None],
-                vec![cell("a")],
-                vec![vec![cell("1")]],
-            ),
-            paragraph("foo"),
-        ]
-    );
+    assert_table_then_paragraph(input);
 }
 
 #[test]
