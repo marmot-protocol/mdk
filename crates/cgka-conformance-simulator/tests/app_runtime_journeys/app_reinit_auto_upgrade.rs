@@ -21,11 +21,10 @@
 //! The delays and maintenance windows are zeroed (`test-policy-overrides`);
 //! `just simulator-pq-auto-upgrade` runs it.
 
-use std::{collections::BTreeSet, error::Error, path::Path, time::Duration};
+use std::{collections::BTreeSet, path::Path, time::Duration};
 
 use cgka_conformance_simulator::{
-    AppRuntimeHarness, ConvergenceSubject, SubjectCreateGroup, SubjectSelfUpdate,
-    SubjectSendApplication, expected_default_app_ciphersuite_id,
+    AppRuntimeHarness, ConvergenceSubject, SubjectSelfUpdate, expected_default_app_ciphersuite_id,
 };
 use cgka_traits::GroupId;
 use cgka_traits::app_components::{
@@ -34,84 +33,26 @@ use cgka_traits::app_components::{
 use marmot_app::{AppGroupMlsState, MarmotAppConfig, ReInitAutoUpgradeTiers};
 use serde_json::json;
 
-type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+use super::{SETTLEMENT, TestResult, close_clients, labels, save, send_in_group as send, states};
 
 /// Generous for zeroed windows: a leaf refresh, or a whole upgrade (request,
 /// offers, Commit, settlement, Phase 2, Welcome), takes a few passes and the
 /// 1,000 ms settlement window.
 const STEP_BUDGET: Duration = Duration::from_secs(120);
-const SETTLEMENT: Duration = Duration::from_secs(60);
 const KIND_CHAT: u64 = cgka_traits::app_event::MARMOT_APP_EVENT_KIND_CHAT;
 const REINIT_KINDS: [u64; 2] = [
     cgka_engine::reinit::KIND_REINIT_KEY_PACKAGE_REQUEST,
     cgka_engine::reinit::KIND_REINIT_KEY_PACKAGE_OFFER,
 ];
 
-fn labels(clients: &[&str]) -> Vec<String> {
-    clients.iter().map(|client| (*client).to_owned()).collect()
-}
-
-fn save(out: &Path, name: &str, value: &impl serde::Serialize) -> TestResult {
-    fs_private::write_private(&out.join(name), &serde_json::to_vec_pretty(value)?)?;
-    Ok(())
-}
-
 async fn create_group(
     subject: &mut AppRuntimeHarness,
     group: &str,
-    invitees: &[String],
+    members: &[String],
     admins: &[String],
 ) -> TestResult<GroupId> {
-    subject.select_scenario_group(group, true)?;
-    subject
-        .create_group(SubjectCreateGroup {
-            action_id: group,
-            creator: "alice",
-            name: &format!("{group} chat"),
-            invitees,
-            required_features: &[],
-            initial_admins: admins,
-            pending: group,
-        })
-        .await?;
-    let mut members = labels(&["alice"]);
-    members.extend(invitees.iter().cloned());
-    subject.tick(&members).await?;
-    subject
-        .await_observable_settlement(&members, SETTLEMENT)
-        .await?;
+    super::create_group(subject, group, &format!("{group} chat"), members, admins).await?;
     Ok(subject.scenario_group_id(group)?)
-}
-
-async fn send(
-    subject: &mut AppRuntimeHarness,
-    group: &str,
-    sender: &str,
-    text: &str,
-) -> TestResult {
-    subject.select_scenario_group(group, false)?;
-    subject
-        .send_application(SubjectSendApplication {
-            action_id: text,
-            sender,
-            payload: text,
-        })
-        .await?;
-    Ok(())
-}
-
-/// Each member's public MLS state of `group`: the successor that holds its
-/// chat once a `ReInit` replaced it.
-async fn states(
-    subject: &AppRuntimeHarness,
-    group: &GroupId,
-    members: &[String],
-) -> TestResult<Vec<AppGroupMlsState>> {
-    let mut states = Vec::new();
-    for member in members {
-        states.push(subject.probe(member)?.group_mls_state(group).await?);
-    }
-    Ok(states)
 }
 
 /// The one successor every member holds `original`'s chat in, if they have
@@ -247,7 +188,7 @@ async fn upgrade(subject: &mut AppRuntimeHarness, out: &Path) -> TestResult {
     // Alice's notes to self, made while every device is on 0x0001: a chat of
     // one account, in the direct-message tier.
     let alone = labels(&["alice"]);
-    let notes = create_group(subject, "notes", &[], &alone).await?;
+    let notes = create_group(subject, "notes", &alone, &alone).await?;
     send(subject, "notes", "alice", "notes before the upgrade").await?;
     let notes_state = &states(subject, &notes, &alone).await?[0];
     assert_eq!(notes_state.ciphersuite, cgka_traits::DEFAULT_CIPHERSUITE_ID);
@@ -272,14 +213,8 @@ async fn upgrade(subject: &mut AppRuntimeHarness, out: &Path) -> TestResult {
         })
         .await?;
     subject.reopen_post_quantum("carol", direct_only).await?;
-    let direct = create_group(subject, "direct", &labels(&["bob"]), &labels(&["alice"])).await?;
-    let group = create_group(
-        subject,
-        "group",
-        &labels(&["bob", "carol"]),
-        &labels(&["alice", "carol"]),
-    )
-    .await?;
+    let direct = create_group(subject, "direct", &pair, &alone).await?;
+    let group = create_group(subject, "group", &everyone, &labels(&["alice", "carol"])).await?;
     send(subject, "direct", "alice", "direct before the upgrade").await?;
     send(subject, "group", "carol", "group before the upgrade").await?;
 
@@ -457,12 +392,7 @@ async fn check() {
     };
     // Close every runtime before asserting: never exit while a SQLCipher
     // worker may still be writing (see APP_PATH_COVERAGE.md).
-    let mut close_errors = Vec::new();
-    for client in &clients {
-        if let Err(error) = subject.set_online(client, false).await {
-            close_errors.push(error.to_string());
-        }
-    }
+    let close_errors = close_clients(&mut subject, &clients).await;
     subject.shutdown().await.expect("app shutdown");
     drop(subject);
     if result.is_err() {

@@ -10,8 +10,9 @@ use std::{
 
 use cgka_conformance_simulator::{
     AppRuntimeHarness, AppRuntimeObservationV1, ConvergenceSubject, ScenarioStep,
-    SubjectCreateGroup, SubjectInviteMembers, SubjectRemoveMembers, SubjectSendApplication,
-    SubjectUpdateGroupData, expected_default_app_ciphersuite_id, resolve_scenario_input_bytes,
+    SubjectCreateGroup, SubjectError, SubjectInviteMembers, SubjectRemoveMembers,
+    SubjectSendApplication, SubjectUpdateGroupData, expected_default_app_ciphersuite_id,
+    resolve_scenario_input_bytes,
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -58,6 +59,16 @@ struct RecoveryProgress {
     restarts: usize,
 }
 
+fn labels(clients: &[&str]) -> Vec<String> {
+    clients.iter().map(|client| (*client).to_owned()).collect()
+}
+
+fn push_all(expected: &mut Timeline, payload: &str) {
+    for payloads in expected.values_mut() {
+        payloads.push(payload.to_owned());
+    }
+}
+
 fn save(out: &Path, name: &str, value: &impl serde::Serialize) -> TestResult {
     fs_private::write_private(&out.join(name), &serde_json::to_vec_pretty(value)?)?;
     Ok(())
@@ -65,9 +76,12 @@ fn save(out: &Path, name: &str, value: &impl serde::Serialize) -> TestResult {
 
 /// Private evidence directory, under `MDK_APP_JOURNEY_ARTIFACTS` when set.
 fn journey_artifacts(label: &str) -> tempfile::TempDir {
+    artifact_directory(&format!("app-journey-{label}-"))
+}
+
+fn artifact_directory(prefix: &str) -> tempfile::TempDir {
     let mut builder = tempfile::Builder::new();
-    let prefix = format!("app-journey-{label}-");
-    builder.prefix(&prefix);
+    builder.prefix(prefix);
     let artifacts = if let Some(root) = std::env::var_os("MDK_APP_JOURNEY_ARTIFACTS") {
         fs_private::create_dir_all_private(Path::new(&root)).unwrap();
         builder.tempdir_in(root).unwrap()
@@ -101,19 +115,20 @@ fn save_recovery_checkpoint(
     Ok(())
 }
 
-fn multiset(payloads: &[String]) -> BTreeMap<String, usize> {
+type Timeline = BTreeMap<String, Vec<String>>;
+
+fn multiset(payloads: &[String]) -> BTreeMap<&str, usize> {
     let mut counts = BTreeMap::new();
     for payload in payloads {
-        *counts.entry(payload.clone()).or_default() += 1;
+        *counts.entry(payload.as_str()).or_default() += 1;
     }
     counts
 }
 
-fn complete(
-    observations: &[AppRuntimeObservationV1],
-    expected: &BTreeMap<String, Vec<String>>,
-    members: usize,
-) -> bool {
+/// Every named participant exposes exactly the expected visible chat history,
+/// the same public group commitment, the expected roster size, no pending
+/// confirmation, and an encrypted on-disk database.
+fn complete(observations: &[AppRuntimeObservationV1], expected: &Timeline, members: usize) -> bool {
     let expected_ciphersuite = expected_default_app_ciphersuite_id();
     let expects_pq = cgka_engine::provider::is_post_quantum_ciphersuite_id(expected_ciphersuite);
     observations.len() == expected.len()
@@ -136,35 +151,92 @@ fn complete(
         })
 }
 
-async fn send(subject: &mut AppRuntimeHarness, sender: &str, payload: &str) -> TestResult {
+async fn create_group(
+    subject: &mut AppRuntimeHarness,
+    group: &str,
+    name: &str,
+    members: &[String],
+    admins: &[String],
+) -> TestResult {
+    subject.select_scenario_group(group, true)?;
+    subject
+        .create_group(SubjectCreateGroup {
+            action_id: group,
+            creator: "alice",
+            name,
+            invitees: &members[1..],
+            required_features: &[],
+            initial_admins: admins,
+            pending: group,
+        })
+        .await?;
+    subject.tick(members).await?;
+    subject
+        .await_observable_settlement(members, SETTLEMENT)
+        .await?;
+    Ok(())
+}
+
+async fn send_in_group(
+    subject: &mut AppRuntimeHarness,
+    group: &str,
+    sender: &str,
+    payload: &str,
+) -> Result<(), SubjectError> {
+    subject.select_scenario_group(group, false)?;
+    send(subject, sender, payload).await
+}
+
+async fn send(
+    subject: &mut AppRuntimeHarness,
+    sender: &str,
+    payload: &str,
+) -> Result<(), SubjectError> {
     subject
         .send_application(SubjectSendApplication {
             action_id: payload,
             sender,
             payload,
         })
-        .await?;
-    Ok(())
+        .await
 }
 
 async fn expect_timeline(
     subject: &mut AppRuntimeHarness,
-    expected: &BTreeMap<String, Vec<String>>,
+    expected: &Timeline,
     out: &Path,
     checkpoint: &str,
 ) -> TestResult {
+    check_timeline(subject, None, expected, out, checkpoint, expected.len()).await?;
+    Ok(())
+}
+
+async fn check_timeline(
+    subject: &mut AppRuntimeHarness,
+    group: Option<&str>,
+    expected: &Timeline,
+    out: &Path,
+    checkpoint: &str,
+    members: usize,
+) -> TestResult<Vec<AppRuntimeObservationV1>> {
     let clients = expected.keys().cloned().collect::<Vec<_>>();
     let deadline = tokio::time::Instant::now() + SETTLEMENT;
     loop {
+        if let Some(group) = group {
+            subject.select_scenario_group(group, false)?;
+        }
         subject.catch_up(&clients).await?;
         let observations = subject.observations(&clients).await?;
-        if complete(&observations, expected, clients.len()) {
+        if complete(&observations, expected, members) {
             save(out, checkpoint, &observations)?;
-            return Ok(());
+            return Ok(observations);
         }
         if tokio::time::Instant::now() >= deadline {
             save(out, checkpoint, &observations)?;
-            return Err(format!("public payload/state mismatch at {checkpoint}").into());
+            let context = group
+                .map(|name| format!(" in group {name}"))
+                .unwrap_or_default();
+            return Err(format!("public payload/state mismatch at {checkpoint}{context}").into());
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -286,9 +358,7 @@ async fn exercise(
             for index in 0..12 {
                 let payload = format!("offline-{index:02}");
                 send(subject, "alice", &payload).await?;
-                for payloads in expected.values_mut() {
-                    payloads.push(payload.clone());
-                }
+                push_all(&mut expected, &payload);
             }
             subject
                 .update_group_data(SubjectUpdateGroupData {
@@ -312,9 +382,7 @@ async fn exercise(
     for client in &active {
         let payload = format!("fresh-from-{client}");
         send(subject, client, &payload).await?;
-        for payloads in expected.values_mut() {
-            payloads.push(payload.clone());
-        }
+        push_all(&mut expected, &payload);
     }
     expect_timeline(subject, &expected, out, "fresh-messages.json").await?;
     if matches!(journey, Journey::Removal) {
@@ -526,15 +594,27 @@ async fn large_backlog(
     for client in clients {
         let payload = format!("post-recovery-{client}");
         send(subject, client, &payload).await?;
-        for messages in expected.values_mut() {
-            messages.push(payload.clone());
-        }
+        push_all(&mut expected, &payload);
     }
     expect_timeline(subject, &expected, out, "post-recovery-messaging.json").await?;
     recovery_progress.phase = "restart_persistence";
     subject.reopen("bob").await?;
     subject.repair_full_history(&["bob".into()]).await?;
     expect_timeline(subject, &expected, out, "after-restart.json").await
+}
+
+/// Each member's public MLS state of `group`: the successor that holds its
+/// chat once a `ReInit` replaced it.
+async fn states(
+    subject: &AppRuntimeHarness,
+    group: &cgka_traits::GroupId,
+    members: &[String],
+) -> TestResult<Vec<marmot_app::AppGroupMlsState>> {
+    let mut states = Vec::with_capacity(members.len());
+    for member in members {
+        states.push(subject.probe(member)?.group_mls_state(group).await?);
+    }
+    Ok(states)
 }
 
 async fn check(journey: Journey) {
@@ -547,14 +627,14 @@ async fn check(journey: Journey) {
     }
     let label = format!("{journey:?}").to_lowercase();
     let artifacts = journey_artifacts(&label);
-    let labels: &[&str] = match journey {
+    let names: &[&str] = match journey {
         Journey::Invite | Journey::Removal => &["alice", "bob", "carol"],
         Journey::LargeBacklog | Journey::LargeBacklogExtraEpochs => {
             &["alice", "bob", "carol", "david"]
         }
         _ => &["alice", "bob"],
     };
-    let clients = labels.iter().map(|c| (*c).to_owned()).collect::<Vec<_>>();
+    let clients = labels(names);
     let backlog_source = matches!(
         journey,
         Journey::LargeBacklog | Journey::LargeBacklogExtraEpochs
@@ -620,16 +700,32 @@ async fn check(journey: Journey) {
     }
     // Close every runtime before asserting. Never exit the process while a
     // SQLCipher worker may still be writing (see APP_PATH_COVERAGE.md).
-    let mut close_errors = Vec::new();
-    for client in &clients {
-        if let Err(error) = subject.set_online(client, false).await {
-            close_errors.push(error.to_string());
-        }
-    }
+    let mut close_errors = close_clients(&mut subject, &clients).await;
     if let Err(error) = subject.shutdown().await {
         close_errors.push(format!("shutdown: {error}"));
     }
     drop(subject);
+    let retain = !close_errors.is_empty();
+    finish_journey(&label, artifacts, result, close_errors, retain);
+}
+
+async fn close_clients(subject: &mut AppRuntimeHarness, clients: &[String]) -> Vec<String> {
+    let mut close_errors = Vec::new();
+    for client in clients {
+        if let Err(error) = subject.set_online(client, false).await {
+            close_errors.push(error.to_string());
+        }
+    }
+    close_errors
+}
+
+fn finish_journey(
+    label: &str,
+    artifacts: tempfile::TempDir,
+    result: TestResult,
+    close_errors: Vec<String>,
+    retain: bool,
+) {
     save(
         artifacts.path(),
         "result.json",
@@ -639,10 +735,7 @@ async fn check(journey: Journey) {
         }),
     )
     .unwrap();
-    if result.is_err()
-        || !close_errors.is_empty()
-        || std::env::var_os("MDK_APP_JOURNEY_ARTIFACTS").is_some()
-    {
+    if result.is_err() || retain || std::env::var_os("MDK_APP_JOURNEY_ARTIFACTS").is_some() {
         eprintln!("public journey evidence: {}", artifacts.keep().display());
     }
     assert!(

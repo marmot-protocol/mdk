@@ -20,26 +20,19 @@ use cgka_conformance_simulator::{
     run_vector_fixture_report, run_vector_fixture_report_with_storage_mode,
 };
 use cgka_engine::ManualConvergenceClock;
-use cgka_engine::feature_registry::FeatureRegistry;
 use cgka_engine::openmls_projection::{OpenMlsContentKind, project_mls_message};
-use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, RequirementLevel};
 use cgka_traits::engine::GroupEvent;
 use cgka_traits::group::ProtocolProfile;
 use cgka_traits::ingest::IngestOutcome;
 use cgka_traits::message::MessageState;
 use cgka_traits::storage::MessageStorage;
-use cgka_traits::transport::TransportMessage;
 use cgka_traits::types::EpochId;
 
-fn pad32(name: &[u8]) -> Vec<u8> {
-    // MIP-01 admin pubkeys MUST be 32 bytes. Test identities get
-    // zero-padded to 32 so engine-layer admin tracking works without
-    // breaking ergonomic test names.
-    let mut out = vec![0u8; 32];
-    let n = name.len().min(32);
-    out[..n].copy_from_slice(&name[..n]);
-    out
-}
+use super::{
+    create_group, join_trio, labels, observe, observe_exact, openmls_projection_messages, pad32,
+    scenario_v2, self_remove_client, self_remove_clients, send, tick,
+};
+use cgka_conformance_simulator::{ClientObservation, ExpectationFailure};
 
 fn application_selector(sender: &str) -> ScenarioMessageSelectorV2 {
     ScenarioMessageSelectorV2 {
@@ -49,30 +42,73 @@ fn application_selector(sender: &str) -> ScenarioMessageSelectorV2 {
     }
 }
 
-fn selfremove_registry() -> FeatureRegistry {
-    let mut r = FeatureRegistry::new();
-    r.register(
-        Feature("self-remove"),
-        CapabilityRequirement {
-            requires: Capability::Proposal(10),
-            level: RequirementLevel::Required,
-            description: "MIP-03",
-        },
-    );
-    r
+fn joined_scenario(
+    name: &str,
+    group: &str,
+    invitees: &[&str],
+    actions: impl IntoIterator<Item = ScenarioStep>,
+) -> ScenarioSpec {
+    let mut clients = vec!["alice".into()];
+    clients.extend(invitees.iter().map(|client| (*client).into()));
+    let setup = [
+        create_group(group, invitees, None, "create"),
+        ScenarioStep::accept_publication("alice", "create"),
+        ScenarioStep::DeliverAll,
+        tick(invitees),
+    ];
+    ScenarioSpec {
+        name: name.into(),
+        spec_version: "2".into(),
+        topology: Default::default(),
+        clients,
+        steps: setup.into_iter().chain(actions).collect(),
+    }
 }
 
-async fn openmls_projection_messages(
-    client: &HarnessClient,
-    messages: Vec<TransportMessage>,
-) -> Vec<TransportMessage> {
-    let mut out = Vec::new();
-    for message in messages {
-        if let Ok(message) = client.openmls_projection_message(&message).await {
-            out.push(message);
-        }
+fn trace_with(name: &str, observations: Vec<ClientObservation>) -> ScenarioTrace {
+    ScenarioTrace {
+        name: name.into(),
+        pending_resolutions: vec![],
+        errors: vec![],
+        admin_policies: vec![],
+        group_ciphersuites: vec![],
+        decryptability_probes: vec![],
+        observations,
     }
-    out
+}
+
+fn check_pending(trace: &ScenarioTrace, clients: &[&str]) -> Vec<ExpectationFailure> {
+    compare_trace_expectations(
+        None,
+        &[TraceExpectation::NoPendingWork {
+            clients: labels(clients),
+        }],
+        trace,
+    )
+}
+
+async fn join_bob(
+    bus: &TransportBus,
+    name: &str,
+    alice: &mut HarnessClient,
+    bob: &mut HarnessClient,
+) {
+    let (_, pending) = alice
+        .create_group(name, vec![bob.fresh_key_package().await], vec![])
+        .await;
+    alice.confirm(pending).await;
+    bus.deliver_all();
+    bob.tick().await;
+}
+
+async fn joined_pair(name: &str) -> (TransportBus, HarnessClient, HarnessClient) {
+    let bus = TransportBus::ordered();
+    let mut alice = ClientBuilder::new(pad32(b"alice")).attach(&bus);
+    let mut bob = ClientBuilder::new(pad32(b"bob")).attach(&bus);
+    join_bob(&bus, name, &mut alice, &mut bob).await;
+    alice.drain_events();
+    bob.drain_events();
+    (bus, alice, bob)
 }
 
 #[tokio::test]
@@ -80,14 +116,7 @@ async fn exact_oracle_matches_full_canonical_state_after_join() {
     let bus = TransportBus::ordered();
     let mut alice = ClientBuilder::new(pad32(b"alice")).attach(&bus);
     let mut bob = ClientBuilder::new(pad32(b"bob")).attach(&bus);
-    let bob_key_package = bob.fresh_key_package().await;
-
-    let (_group_id, pending) = alice
-        .create_group("exact-state", vec![bob_key_package], vec![])
-        .await;
-    alice.confirm(pending).await;
-    bus.deliver_all();
-    bob.tick().await;
+    join_bob(&bus, "exact-state", &mut alice, &mut bob).await;
 
     let alice_snapshot = alice.canonical_group_snapshot();
     let bob_snapshot = bob.canonical_group_snapshot();
@@ -97,18 +126,13 @@ async fn exact_oracle_matches_full_canonical_state_after_join() {
     assert_eq!(alice_snapshot.exporter_commitment_sha256.len(), 64);
     assert_eq!(alice_snapshot.group_context_sha256.len(), 64);
 
-    let trace = ScenarioTrace {
-        name: "exact-state-after-join/v1".into(),
-        pending_resolutions: vec![],
-        errors: vec![],
-        admin_policies: vec![],
-        group_ciphersuites: vec![],
-        decryptability_probes: vec![],
-        observations: vec![
+    let trace = trace_with(
+        "exact-state-after-join/v1",
+        vec![
             observe_client_exact("alice", &mut alice),
             observe_client_exact("bob", &mut bob),
         ],
-    };
+    );
     let failures = compare_trace_expectations(
         None,
         &[
@@ -175,15 +199,10 @@ async fn exact_oracle_projects_terminal_disband_tombstone_across_restart() {
     assert_eq!(tombstone.former_member_identities_hex.len(), 1);
     assert_eq!(tombstone.commit_digest_hex.len(), 64);
 
-    let trace = ScenarioTrace {
-        name: "exact-disband-tombstone".into(),
-        pending_resolutions: vec![],
-        errors: vec![],
-        admin_policies: vec![],
-        group_ciphersuites: vec![],
-        decryptability_probes: vec![],
-        observations: vec![observe_client_exact("alice", &mut alice)],
-    };
+    let trace = trace_with(
+        "exact-disband-tombstone",
+        vec![observe_client_exact("alice", &mut alice)],
+    );
     let failures = compare_trace_expectations(
         None,
         &[
@@ -246,9 +265,7 @@ async fn open_convergence_pass_survives_restart_and_walks_the_backlog_to_the_tip
         pending: pending.into(),
     };
     let confirm = |pending: &str| ScenarioStep::accept_publication("alice", pending);
-    let tick_carol = || ScenarioStep::Tick {
-        clients: vec!["carol".into()],
-    };
+    let tick_carol = || tick(&["carol"]);
     let both = || vec!["alice".to_owned(), "carol".to_owned()];
 
     let spec = ScenarioSpec {
@@ -258,14 +275,7 @@ async fn open_convergence_pass_survives_restart_and_walks_the_backlog_to_the_tip
         clients: both(),
         steps: vec![
             // 0-4: alice and carol settle at epoch 1.
-            ScenarioStep::CreateGroup {
-                creator: "alice".into(),
-                name: "open-pass-restart-catchup".into(),
-                invitees: vec!["carol".into()],
-                required_features: vec![],
-                initial_admins: None,
-                pending: "create".into(),
-            },
+            create_group("open-pass-restart-catchup", &["carol"], None, "create"),
             confirm("create"),
             ScenarioStep::DeliverAll,
             tick_carol(),
@@ -384,33 +394,17 @@ async fn open_convergence_pass_survives_restart_and_walks_the_backlog_to_the_tip
 
 #[tokio::test]
 async fn bidirectional_decryptability_probe_passes_for_settled_members() {
-    let spec = ScenarioSpec {
-        name: "bidirectional-decryptability/settled".into(),
-        spec_version: "2".into(),
-        topology: Default::default(),
-        clients: vec!["alice".into(), "bob".into(), "carol".into()],
-        steps: vec![
-            ScenarioStep::CreateGroup {
-                creator: "alice".into(),
-                name: "decryptability".into(),
-                invitees: vec!["bob".into(), "carol".into()],
-                required_features: vec![],
-                initial_admins: None,
-                pending: "create".into(),
-            },
-            ScenarioStep::accept_publication("alice", "create"),
-            ScenarioStep::DeliverAll,
-            ScenarioStep::Tick {
-                clients: vec!["bob".into(), "carol".into()],
-            },
+    let spec = joined_scenario(
+        "bidirectional-decryptability/settled",
+        "decryptability",
+        &["bob", "carol"],
+        [
             ScenarioStep::ProbeBidirectionalDecryptability {
                 clients: vec!["alice".into(), "bob".into(), "carol".into()],
             },
-            ScenarioStep::ObserveExact {
-                clients: vec!["alice".into(), "bob".into(), "carol".into()],
-            },
+            observe_exact(&["alice", "bob", "carol"]),
         ],
-    };
+    );
     let report = run_scenario_report_with_outcomes(
         &spec,
         None,
@@ -445,25 +439,11 @@ async fn bidirectional_decryptability_probe_passes_for_settled_members() {
 
 #[tokio::test]
 async fn bidirectional_decryptability_probe_exposes_asymmetric_epoch_reachability() {
-    let spec = ScenarioSpec {
-        name: "bidirectional-decryptability/asymmetric-epoch".into(),
-        spec_version: "2".into(),
-        topology: Default::default(),
-        clients: vec!["alice".into(), "bob".into()],
-        steps: vec![
-            ScenarioStep::CreateGroup {
-                creator: "alice".into(),
-                name: "decryptability".into(),
-                invitees: vec!["bob".into()],
-                required_features: vec![],
-                initial_admins: None,
-                pending: "create".into(),
-            },
-            ScenarioStep::accept_publication("alice", "create"),
-            ScenarioStep::DeliverAll,
-            ScenarioStep::Tick {
-                clients: vec!["bob".into()],
-            },
+    let spec = joined_scenario(
+        "bidirectional-decryptability/asymmetric-epoch",
+        "decryptability",
+        &["bob"],
+        [
             ScenarioStep::UpdateGroupData {
                 client: "alice".into(),
                 name: "advanced-without-bob".into(),
@@ -481,7 +461,7 @@ async fn bidirectional_decryptability_probe_exposes_asymmetric_epoch_reachabilit
                 clients: vec!["alice".into(), "bob".into()],
             },
         ],
-    };
+    );
     let report = run_scenario_report_with_outcomes(
         &spec,
         None,
@@ -528,30 +508,15 @@ async fn bidirectional_decryptability_probe_exposes_asymmetric_epoch_reachabilit
 
 #[tokio::test]
 async fn bidirectional_decryptability_probe_rejects_a_named_nonmember() {
-    let spec = ScenarioSpec {
-        name: "bidirectional-decryptability/nonmember".into(),
-        spec_version: "2".into(),
-        topology: Default::default(),
-        clients: vec!["alice".into(), "bob".into(), "carol".into()],
-        steps: vec![
-            ScenarioStep::CreateGroup {
-                creator: "alice".into(),
-                name: "decryptability".into(),
-                invitees: vec!["bob".into()],
-                required_features: vec![],
-                initial_admins: None,
-                pending: "create".into(),
-            },
-            ScenarioStep::accept_publication("alice", "create"),
-            ScenarioStep::DeliverAll,
-            ScenarioStep::Tick {
-                clients: vec!["bob".into()],
-            },
-            ScenarioStep::ProbeBidirectionalDecryptability {
-                clients: vec!["alice".into(), "bob".into(), "carol".into()],
-            },
-        ],
-    };
+    let mut spec = joined_scenario(
+        "bidirectional-decryptability/nonmember",
+        "decryptability",
+        &["bob"],
+        [ScenarioStep::ProbeBidirectionalDecryptability {
+            clients: vec!["alice".into(), "bob".into(), "carol".into()],
+        }],
+    );
+    spec.clients.push("carol".into());
     let report = run_scenario_report_with_outcomes(
         &spec,
         None,
@@ -580,38 +545,15 @@ async fn bidirectional_decryptability_probe_rejects_a_named_nonmember() {
 
 #[tokio::test]
 async fn no_pending_work_rejects_delayed_transport_then_accepts_drained_delivery() {
-    let bus = TransportBus::ordered();
-    let mut alice = ClientBuilder::new(pad32(b"alice")).attach(&bus);
-    let mut bob = ClientBuilder::new(pad32(b"bob")).attach(&bus);
-    let bob_key_package = bob.fresh_key_package().await;
-
-    let (_group_id, pending) = alice
-        .create_group("pending-delayed", vec![bob_key_package], vec![])
-        .await;
-    alice.confirm(pending).await;
-    bus.deliver_all();
-    bob.tick().await;
-    alice.drain_events();
-    bob.drain_events();
+    let (bus, mut alice, mut bob) = joined_pair("pending-delayed").await;
 
     bob.send_app(b"held".to_vec()).await;
     assert!(bus.delay_queued(0, "held-message"));
-    let held_trace = ScenarioTrace {
-        name: "pending-delayed/held".into(),
-        pending_resolutions: vec![],
-        errors: vec![],
-        admin_policies: vec![],
-        group_ciphersuites: vec![],
-        decryptability_probes: vec![],
-        observations: vec![observe_client_exact("alice", &mut alice)],
-    };
-    let failures = compare_trace_expectations(
-        None,
-        &[TraceExpectation::NoPendingWork {
-            clients: vec!["alice".into()],
-        }],
-        &held_trace,
+    let held_trace = trace_with(
+        "pending-delayed/held",
+        vec![observe_client_exact("alice", &mut alice)],
     );
+    let failures = check_pending(&held_trace, &["alice"]);
     assert_eq!(failures.len(), 1, "expected delayed blocker: {failures:#?}");
     assert_eq!(failures[0].kind, "pending_work_remaining");
     assert!(
@@ -622,22 +564,11 @@ async fn no_pending_work_rejects_delayed_transport_then_accepts_drained_delivery
     assert!(bus.release_delayed("held-message"));
     bus.deliver_all();
     alice.tick().await;
-    let drained_trace = ScenarioTrace {
-        name: "pending-delayed/drained".into(),
-        pending_resolutions: vec![],
-        errors: vec![],
-        admin_policies: vec![],
-        group_ciphersuites: vec![],
-        decryptability_probes: vec![],
-        observations: vec![observe_client_exact("alice", &mut alice)],
-    };
-    let failures = compare_trace_expectations(
-        None,
-        &[TraceExpectation::NoPendingWork {
-            clients: vec!["alice".into()],
-        }],
-        &drained_trace,
+    let drained_trace = trace_with(
+        "pending-delayed/drained",
+        vec![observe_client_exact("alice", &mut alice)],
     );
+    let failures = check_pending(&drained_trace, &["alice"]);
     assert!(
         failures.is_empty(),
         "unexpected pending work: {failures:#?}"
@@ -646,19 +577,7 @@ async fn no_pending_work_rejects_delayed_transport_then_accepts_drained_delivery
 
 #[tokio::test]
 async fn no_pending_work_rejects_bus_queue_and_unread_mailbox() {
-    let bus = TransportBus::ordered();
-    let mut alice = ClientBuilder::new(pad32(b"alice")).attach(&bus);
-    let mut bob = ClientBuilder::new(pad32(b"bob")).attach(&bus);
-    let bob_key_package = bob.fresh_key_package().await;
-
-    let (_group_id, pending) = alice
-        .create_group("pending-bus", vec![bob_key_package], vec![])
-        .await;
-    alice.confirm(pending).await;
-    bus.deliver_all();
-    bob.tick().await;
-    alice.drain_events();
-    bob.drain_events();
+    let (bus, mut alice, mut bob) = joined_pair("pending-bus").await;
 
     bob.send_app(b"queued".to_vec()).await;
     let queued_for_alice = observe_client_exact("alice", &mut alice);
@@ -714,19 +633,7 @@ async fn no_pending_work_rejects_bus_queue_and_unread_mailbox() {
 
 #[tokio::test]
 async fn no_pending_work_does_not_claim_delivery_of_dropped_application_input() {
-    let bus = TransportBus::ordered();
-    let mut alice = ClientBuilder::new(pad32(b"alice")).attach(&bus);
-    let mut bob = ClientBuilder::new(pad32(b"bob")).attach(&bus);
-    let bob_key_package = bob.fresh_key_package().await;
-
-    let (_group_id, pending) = alice
-        .create_group("dropped-is-not-pending", vec![bob_key_package], vec![])
-        .await;
-    alice.confirm(pending).await;
-    bus.deliver_all();
-    bob.tick().await;
-    alice.drain_events();
-    bob.drain_events();
+    let (bus, mut alice, mut bob) = joined_pair("dropped-is-not-pending").await;
 
     alice.send_app(b"intentionally-dropped".to_vec()).await;
     assert!(bus.drop_queued(0), "drop the application transport object");
@@ -748,22 +655,11 @@ async fn no_pending_work_does_not_claim_delivery_of_dropped_application_input() 
         "a recipient cannot classify an object the scenario removed before delivery"
     );
 
-    let trace = ScenarioTrace {
-        name: "dropped-is-not-pending".into(),
-        pending_resolutions: vec![],
-        errors: vec![],
-        admin_policies: vec![],
-        group_ciphersuites: vec![],
-        decryptability_probes: vec![],
-        observations: vec![alice_observation, bob_observation],
-    };
-    let no_pending_failures = compare_trace_expectations(
-        None,
-        &[TraceExpectation::NoPendingWork {
-            clients: vec!["alice".into(), "bob".into()],
-        }],
-        &trace,
+    let trace = trace_with(
+        "dropped-is-not-pending",
+        vec![alice_observation, bob_observation],
     );
+    let no_pending_failures = check_pending(&trace, &["alice", "bob"]);
     assert!(
         no_pending_failures.is_empty(),
         "NoPendingWork is local execution quiescence, not transport completeness: \
@@ -795,14 +691,7 @@ async fn no_pending_work_rejects_unconfirmed_publish() {
     let mut alice = ClientBuilder::new(pad32(b"alice")).attach(&bus);
     let mut bob = ClientBuilder::new(pad32(b"bob")).attach(&bus);
     let mut carol = ClientBuilder::new(pad32(b"carol")).attach(&bus);
-    let bob_key_package = bob.fresh_key_package().await;
-
-    let (_group_id, pending) = alice
-        .create_group("pending-publish", vec![bob_key_package], vec![])
-        .await;
-    alice.confirm(pending).await;
-    bus.deliver_all();
-    bob.tick().await;
+    join_bob(&bus, "pending-publish", &mut alice, &mut bob).await;
     alice.drain_events();
     bob.drain_events();
 
@@ -817,22 +706,8 @@ async fn no_pending_work_rejects_unconfirmed_publish() {
             .non_stable_epoch_state,
         1
     );
-    let trace = ScenarioTrace {
-        name: "pending-publish/unconfirmed".into(),
-        pending_resolutions: vec![],
-        errors: vec![],
-        admin_policies: vec![],
-        group_ciphersuites: vec![],
-        decryptability_probes: vec![],
-        observations: vec![observation],
-    };
-    let failures = compare_trace_expectations(
-        None,
-        &[TraceExpectation::NoPendingWork {
-            clients: vec!["alice".into()],
-        }],
-        &trace,
-    );
+    let trace = trace_with("pending-publish/unconfirmed", vec![observation]);
+    let failures = check_pending(&trace, &["alice"]);
     assert_eq!(failures.len(), 1, "expected publish blocker: {failures:#?}");
     assert!(
         failures[0].message.contains("engine"),
@@ -845,28 +720,17 @@ async fn no_pending_work_rejects_unconfirmed_publish() {
 #[tokio::test]
 async fn delayed_past_epoch_app_message_peels_from_retained_anchor() {
     let bus = TransportBus::ordered();
-    let mut alice = ClientBuilder::new(pad32(b"alice"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut bob = ClientBuilder::new(pad32(b"bob"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut carol = ClientBuilder::new(pad32(b"carol"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut david = ClientBuilder::new(pad32(b"david"))
-        .registry(selfremove_registry())
-        .attach(&bus);
+    let [mut alice, mut bob, mut carol, mut david] =
+        self_remove_clients(&bus, ["alice", "bob", "carol", "david"]);
 
-    let bob_kp = bob.fresh_key_package().await;
-    let carol_kp = carol.fresh_key_package().await;
-    let (_group_id, pending) = alice
-        .create_group("delayed-past-epoch-app", vec![bob_kp, carol_kp], vec![])
-        .await;
-    alice.confirm(pending).await;
-    bus.deliver_all();
-    bob.tick().await;
-    carol.tick().await;
+    join_trio(
+        &bus,
+        "delayed-past-epoch-app",
+        &mut alice,
+        &mut bob,
+        &mut carol,
+    )
+    .await;
 
     let delayed = bob.send_app_capture(b"epoch-one-delayed".to_vec()).await;
     assert!(bus.delay_queued(0, "old-app"));
@@ -925,26 +789,15 @@ async fn delayed_past_epoch_app_message_peels_from_retained_anchor() {
 
 #[tokio::test]
 async fn scenario_spec_supports_publish_fail() {
-    let spec = ScenarioSpec {
-        name: "publish-fail/v1".into(),
-        spec_version: "2".into(),
-        topology: Default::default(),
-        clients: vec!["alice".into(), "bob".into()],
-        steps: vec![
-            ScenarioStep::CreateGroup {
-                creator: "alice".into(),
-                name: "publish-fail".into(),
-                invitees: vec!["bob".into()],
-                required_features: vec![],
-                initial_admins: None,
-                pending: "create".into(),
-            },
+    let spec = scenario_v2(
+        "publish-fail/v1",
+        &["alice", "bob"],
+        vec![
+            create_group("publish-fail", &["bob"], None, "create"),
             ScenarioStep::fail_publication("alice", "create"),
-            ScenarioStep::Observe {
-                clients: vec!["alice".into()],
-            },
+            observe(&["alice"]),
         ],
-    };
+    );
 
     let trace = run_scenario_spec(&spec).await.expect("scenario runs");
 
@@ -964,25 +817,11 @@ async fn scenario_spec_supports_publish_fail() {
 
 #[tokio::test]
 async fn definite_publish_failure_retracts_commit_before_local_rollback() {
-    let spec = ScenarioSpec {
-        name: "transported-commit-after-local-rollback/minimal/v1".into(),
-        spec_version: "2".into(),
-        topology: Default::default(),
-        clients: vec!["alice".into(), "bob".into()],
-        steps: vec![
-            ScenarioStep::CreateGroup {
-                creator: "alice".into(),
-                name: "before".into(),
-                invitees: vec!["bob".into()],
-                required_features: vec![],
-                initial_admins: None,
-                pending: "create".into(),
-            },
-            ScenarioStep::accept_publication("alice", "create"),
-            ScenarioStep::DeliverAll,
-            ScenarioStep::Tick {
-                clients: vec!["bob".into()],
-            },
+    let spec = joined_scenario(
+        "transported-commit-after-local-rollback/minimal/v1",
+        "before",
+        &["bob"],
+        [
             ScenarioStep::UpdateGroupData {
                 client: "alice".into(),
                 name: "after".into(),
@@ -990,14 +829,10 @@ async fn definite_publish_failure_retracts_commit_before_local_rollback() {
             },
             ScenarioStep::fail_publication("alice", "update"),
             ScenarioStep::DeliverAll,
-            ScenarioStep::Tick {
-                clients: vec!["bob".into()],
-            },
-            ScenarioStep::ObserveExact {
-                clients: vec!["alice".into(), "bob".into()],
-            },
+            tick(&["bob"]),
+            observe_exact(&["alice", "bob"]),
         ],
-    };
+    );
 
     let report = run_scenario_report_with_outcomes(
         &spec,
@@ -1126,61 +961,31 @@ async fn publication_failure_rejects_artifact_that_already_reached_a_recipient()
 
 #[tokio::test]
 async fn scenario_spec_supports_leave_and_clear_partition() {
-    let spec = ScenarioSpec {
-        name: "leave-and-clear-partition/v1".into(),
-        spec_version: "2".into(),
-        topology: Default::default(),
-        clients: vec!["alice".into(), "bob".into()],
-        steps: vec![
-            ScenarioStep::CreateGroup {
-                creator: "alice".into(),
-                name: "partition".into(),
-                invitees: vec!["bob".into()],
-                required_features: vec![],
-                initial_admins: None,
-                pending: "create".into(),
-            },
-            ScenarioStep::accept_publication("alice", "create"),
-            ScenarioStep::DeliverAll,
-            ScenarioStep::Tick {
-                clients: vec!["bob".into()],
-            },
+    let spec = joined_scenario(
+        "leave-and-clear-partition/v1",
+        "partition",
+        &["bob"],
+        [
             ScenarioStep::SetPartition {
                 allow: vec!["bob".into()],
             },
-            ScenarioStep::SendAppMessage {
-                sender: "bob".into(),
-                payload: "bob:hidden".into(),
-            },
+            send("bob", "bob:hidden"),
             ScenarioStep::DeliverAll,
-            ScenarioStep::Tick {
-                clients: vec!["alice".into()],
-            },
+            tick(&["alice"]),
             ScenarioStep::ClearPartition,
-            ScenarioStep::SendAppMessage {
-                sender: "bob".into(),
-                payload: "bob:visible".into(),
-            },
+            send("bob", "bob:visible"),
             ScenarioStep::DeliverAll,
-            ScenarioStep::Tick {
-                clients: vec!["alice".into()],
-            },
+            tick(&["alice"]),
             ScenarioStep::Leave {
                 client: "bob".into(),
             },
             ScenarioStep::DeliverAll,
-            ScenarioStep::Tick {
-                clients: vec!["alice".into()],
-            },
+            tick(&["alice"]),
             ScenarioStep::DeliverAll,
-            ScenarioStep::Tick {
-                clients: vec!["bob".into()],
-            },
-            ScenarioStep::Observe {
-                clients: vec!["alice".into()],
-            },
+            tick(&["bob"]),
+            observe(&["alice"]),
         ],
-    };
+    );
 
     let trace = run_scenario_spec(&spec).await.expect("scenario runs");
     let alice = &trace.observations[0];
@@ -1192,41 +997,20 @@ async fn scenario_spec_supports_leave_and_clear_partition() {
 
 #[tokio::test]
 async fn scenario_spec_can_omit_semantically_selected_message() {
-    let spec = ScenarioSpec {
-        name: "drop-queued/v1".into(),
-        spec_version: "2".into(),
-        topology: Default::default(),
-        clients: vec!["alice".into(), "bob".into()],
-        steps: vec![
-            ScenarioStep::CreateGroup {
-                creator: "alice".into(),
-                name: "drop".into(),
-                invitees: vec!["bob".into()],
-                required_features: vec![],
-                initial_admins: None,
-                pending: "create".into(),
-            },
-            ScenarioStep::accept_publication("alice", "create"),
-            ScenarioStep::DeliverAll,
-            ScenarioStep::Tick {
-                clients: vec!["bob".into()],
-            },
-            ScenarioStep::SendAppMessage {
-                sender: "bob".into(),
-                payload: "bob:dropped".into(),
-            },
+    let spec = joined_scenario(
+        "drop-queued/v1",
+        "drop",
+        &["bob"],
+        [
+            send("bob", "bob:dropped"),
             ScenarioStep::OmitMessage {
                 selector: application_selector("bob"),
             },
             ScenarioStep::DeliverAll,
-            ScenarioStep::Tick {
-                clients: vec!["alice".into()],
-            },
-            ScenarioStep::Observe {
-                clients: vec!["alice".into()],
-            },
+            tick(&["alice"]),
+            observe(&["alice"]),
         ],
-    };
+    );
 
     let trace = run_scenario_spec(&spec).await.expect("scenario runs");
 
@@ -1238,33 +1022,13 @@ async fn scenario_spec_can_omit_semantically_selected_message() {
 
 #[tokio::test]
 async fn scenario_spec_can_duplicate_withhold_and_reorder_selected_messages() {
-    let spec = ScenarioSpec {
-        name: "queue-faults/v1".into(),
-        spec_version: "2".into(),
-        topology: Default::default(),
-        clients: vec!["alice".into(), "bob".into(), "carol".into()],
-        steps: vec![
-            ScenarioStep::CreateGroup {
-                creator: "alice".into(),
-                name: "faults".into(),
-                invitees: vec!["bob".into(), "carol".into()],
-                required_features: vec![],
-                initial_admins: None,
-                pending: "create".into(),
-            },
-            ScenarioStep::accept_publication("alice", "create"),
-            ScenarioStep::DeliverAll,
-            ScenarioStep::Tick {
-                clients: vec!["bob".into(), "carol".into()],
-            },
-            ScenarioStep::SendAppMessage {
-                sender: "bob".into(),
-                payload: "bob:first".into(),
-            },
-            ScenarioStep::SendAppMessage {
-                sender: "carol".into(),
-                payload: "carol:second".into(),
-            },
+    let spec = joined_scenario(
+        "queue-faults/v1",
+        "faults",
+        &["bob", "carol"],
+        [
+            send("bob", "bob:first"),
+            send("carol", "carol:second"),
             ScenarioStep::DuplicateMessage {
                 selector: application_selector("bob"),
             },
@@ -1279,21 +1043,15 @@ async fn scenario_spec_can_duplicate_withhold_and_reorder_selected_messages() {
                 order: vec![application_selector("carol"), application_selector("bob")],
             },
             ScenarioStep::DeliverAll,
-            ScenarioStep::Tick {
-                clients: vec!["alice".into()],
-            },
+            tick(&["alice"]),
             ScenarioStep::ReleaseWithheld {
                 label: "delayed-copy".into(),
             },
             ScenarioStep::DeliverAll,
-            ScenarioStep::Tick {
-                clients: vec!["alice".into()],
-            },
-            ScenarioStep::ObserveExact {
-                clients: vec!["alice".into()],
-            },
+            tick(&["alice"]),
+            observe_exact(&["alice"]),
         ],
-    };
+    );
 
     let trace = run_scenario_spec(&spec).await.expect("scenario runs");
 
@@ -1315,25 +1073,11 @@ async fn scenario_spec_can_duplicate_withhold_and_reorder_selected_messages() {
 
 #[tokio::test]
 async fn exact_observation_ledgers_commit_proposal_and_application_dispositions() {
-    let spec = ScenarioSpec {
-        name: "generalized-scenario-input-ledger/v1".into(),
-        spec_version: "2".into(),
-        topology: Default::default(),
-        clients: vec!["alice".into(), "bob".into()],
-        steps: vec![
-            ScenarioStep::CreateGroup {
-                creator: "alice".into(),
-                name: "ledger".into(),
-                invitees: vec!["bob".into()],
-                required_features: vec![],
-                initial_admins: None,
-                pending: "create".into(),
-            },
-            ScenarioStep::accept_publication("alice", "create"),
-            ScenarioStep::DeliverAll,
-            ScenarioStep::Tick {
-                clients: vec!["bob".into()],
-            },
+    let spec = joined_scenario(
+        "generalized-scenario-input-ledger/v1",
+        "ledger",
+        &["bob"],
+        [
             ScenarioStep::UpdateGroupData {
                 client: "alice".into(),
                 name: "ledger-updated".into(),
@@ -1341,29 +1085,18 @@ async fn exact_observation_ledgers_commit_proposal_and_application_dispositions(
             },
             ScenarioStep::accept_publication("alice", "rename"),
             ScenarioStep::DeliverAll,
-            ScenarioStep::Tick {
-                clients: vec!["bob".into()],
-            },
-            ScenarioStep::SendAppMessage {
-                sender: "alice".into(),
-                payload: "ledger-message".into(),
-            },
+            tick(&["bob"]),
+            send("alice", "ledger-message"),
             ScenarioStep::DeliverAll,
-            ScenarioStep::Tick {
-                clients: vec!["bob".into()],
-            },
+            tick(&["bob"]),
             ScenarioStep::Leave {
                 client: "bob".into(),
             },
             ScenarioStep::DeliverAll,
-            ScenarioStep::Tick {
-                clients: vec!["alice".into()],
-            },
-            ScenarioStep::ObserveExact {
-                clients: vec!["alice".into()],
-            },
+            tick(&["alice"]),
+            observe_exact(&["alice"]),
         ],
-    };
+    );
 
     let trace = run_scenario_spec(&spec).await.expect("scenario runs");
     let ledger = &trace.observations[0].scenario_input_ledger;
@@ -2106,30 +1839,14 @@ async fn strict_chaos_boundary_retires_pre_join_opaque_resource_work() {
 
 #[tokio::test]
 async fn failing_generated_case_records_bounded_minimization_outcome() {
-    let mut scenario = ScenarioSpec {
-        name: "convergence-chaos/minimizer-smoke/v1".into(),
-        spec_version: "2".into(),
-        topology: Default::default(),
-        clients: vec!["alice".into(), "bob".into()],
-        steps: vec![
-            ScenarioStep::CreateGroup {
-                creator: "alice".into(),
-                name: "minimizer".into(),
-                invitees: vec!["bob".into()],
-                required_features: vec![],
-                initial_admins: None,
-                pending: "create".into(),
-            },
-            ScenarioStep::accept_publication("alice", "create"),
-            ScenarioStep::DeliverAll,
-            ScenarioStep::Tick {
-                clients: vec!["bob".into()],
-            },
-            ScenarioStep::ClearEvents {
-                clients: vec!["alice".into(), "bob".into()],
-            },
-        ],
-    };
+    let mut scenario = joined_scenario(
+        "convergence-chaos/minimizer-smoke/v1",
+        "minimizer",
+        &["bob"],
+        [ScenarioStep::ClearEvents {
+            clients: vec!["alice".into(), "bob".into()],
+        }],
+    );
     for index in 0..24 {
         scenario.steps.push(ScenarioStep::SendAppMessage {
             sender: "bob".into(),
@@ -2138,12 +1855,8 @@ async fn failing_generated_case_records_bounded_minimization_outcome() {
     }
     scenario.steps.extend([
         ScenarioStep::DeliverAll,
-        ScenarioStep::Tick {
-            clients: vec!["alice".into()],
-        },
-        ScenarioStep::Observe {
-            clients: vec!["alice".into()],
-        },
+        tick(&["alice"]),
+        observe(&["alice"]),
     ]);
     let case = GeneratedScenarioCase {
         family_name: "convergence-chaos/v1".into(),
@@ -2263,25 +1976,11 @@ async fn vector_fixture_report_records_semantic_expectation_failures() {
 }
 
 fn group_data_fork_recovery_spec() -> ScenarioSpec {
-    ScenarioSpec {
-        name: "group-data-fork-recovery/v1".into(),
-        spec_version: "2".into(),
-        topology: Default::default(),
-        clients: vec!["alice".into(), "bob".into()],
-        steps: vec![
-            ScenarioStep::CreateGroup {
-                creator: "alice".into(),
-                name: "fork".into(),
-                invitees: vec!["bob".into()],
-                required_features: vec![],
-                initial_admins: None,
-                pending: "create".into(),
-            },
-            ScenarioStep::accept_publication("alice", "create"),
-            ScenarioStep::DeliverAll,
-            ScenarioStep::Tick {
-                clients: vec!["bob".into()],
-            },
+    joined_scenario(
+        "group-data-fork-recovery/v1",
+        "fork",
+        &["bob"],
+        [
             ScenarioStep::ClearEvents {
                 clients: vec!["alice".into(), "bob".into()],
             },
@@ -2298,51 +1997,21 @@ fn group_data_fork_recovery_spec() -> ScenarioSpec {
             ScenarioStep::accept_publication("alice", "alice-update"),
             ScenarioStep::accept_publication("bob", "bob-update"),
             ScenarioStep::DeliverAll,
-            ScenarioStep::Tick {
-                clients: vec!["alice".into(), "bob".into()],
-            },
-            ScenarioStep::Observe {
-                clients: vec!["alice".into(), "bob".into()],
-            },
+            tick(&["alice", "bob"]),
+            observe(&["alice", "bob"]),
         ],
-    }
+    )
 }
 
 #[tokio::test]
 async fn scenario_report_records_mismatch_as_invariant_failure() {
-    let spec = ScenarioSpec {
-        name: "report-mismatch/v1".into(),
-        spec_version: "2".into(),
-        topology: Default::default(),
-        clients: vec!["alice".into(), "bob".into()],
-        steps: vec![
-            ScenarioStep::CreateGroup {
-                creator: "alice".into(),
-                name: "report-mismatch".into(),
-                invitees: vec!["bob".into()],
-                required_features: vec![],
-                initial_admins: None,
-                pending: "create".into(),
-            },
-            ScenarioStep::accept_publication("alice", "create"),
-            ScenarioStep::DeliverAll,
-            ScenarioStep::Tick {
-                clients: vec!["bob".into()],
-            },
-            ScenarioStep::Observe {
-                clients: vec!["alice".into()],
-            },
-        ],
-    };
-    let expected = ScenarioTrace {
-        name: spec.name.clone(),
-        pending_resolutions: vec![],
-        errors: vec![],
-        admin_policies: vec![],
-        group_ciphersuites: vec![],
-        decryptability_probes: vec![],
-        observations: vec![],
-    };
+    let spec = joined_scenario(
+        "report-mismatch/v1",
+        "report-mismatch",
+        &["bob"],
+        [observe(&["alice"])],
+    );
+    let expected = trace_with(&spec.name, vec![]);
 
     let report = run_scenario_report(&spec, Some(expected))
         .await
@@ -2358,20 +2027,9 @@ async fn refused_leave_releases_named_scenario_input_reservation() {
     // name_next_scenario_input; otherwise the next named action panics on the
     // unconsumed-id assertion or inherits the failed leave's id.
     let bus = TransportBus::ordered();
-    let mut alice = ClientBuilder::new(pad32(b"alice"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut bob = ClientBuilder::new(pad32(b"bob"))
-        .registry(selfremove_registry())
-        .attach(&bus);
+    let [mut alice, mut bob] = self_remove_clients(&bus, ["alice", "bob"]);
 
-    let bob_kp = bob.fresh_key_package().await;
-    let (_gid, pending) = alice
-        .create_group("leave-refusal", vec![bob_kp], vec![])
-        .await;
-    alice.confirm(pending).await;
-    bus.deliver_all();
-    bob.tick().await;
+    join_bob(&bus, "leave-refusal", &mut alice, &mut bob).await;
 
     // Alice is the sole admin, so the engine refuses her SelfRemove.
     alice.name_next_scenario_input("refused-leave");
@@ -2394,25 +2052,9 @@ async fn add_then_self_remove_via_harness() {
     // members may both publish SelfRemove-only commits, and convergence handles
     // the same-epoch race.
     let bus = TransportBus::ordered();
-    let mut alice = ClientBuilder::new(pad32(b"alice"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut bob = ClientBuilder::new(pad32(b"bob"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut carol = ClientBuilder::new(pad32(b"carol"))
-        .registry(selfremove_registry())
-        .attach(&bus);
+    let [mut alice, mut bob, mut carol] = self_remove_clients(&bus, ["alice", "bob", "carol"]);
 
-    let bob_kp = bob.fresh_key_package().await;
-    let carol_kp = carol.fresh_key_package().await;
-    let (_gid, pending) = alice
-        .create_group("leave-test", vec![bob_kp, carol_kp], vec![])
-        .await;
-    alice.confirm(pending).await;
-    bus.deliver_all();
-    bob.tick().await;
-    carol.tick().await;
+    join_trio(&bus, "leave-test", &mut alice, &mut bob, &mut carol).await;
 
     // Bob (non-admin) leaves.
     bob.leave().await.expect("leave");
@@ -2456,18 +2098,8 @@ async fn deliberate_fork_via_harness() {
     // have committed locally. When the partition lifts, fork recovery rolls
     // both clients onto the same deterministic winner.
     let bus = TransportBus::ordered();
-    let mut alice = ClientBuilder::new(pad32(b"alice"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut bob = ClientBuilder::new(pad32(b"bob"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut david = ClientBuilder::new(pad32(b"david"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut eve = ClientBuilder::new(pad32(b"eve"))
-        .registry(selfremove_registry())
-        .attach(&bus);
+    let [mut alice, mut bob, mut david, mut eve] =
+        self_remove_clients(&bus, ["alice", "bob", "david", "eve"]);
 
     let bob_kp = bob.fresh_key_package().await;
     let (group_id, pending) = alice
@@ -2529,24 +2161,8 @@ async fn deliberate_fork_via_harness() {
 #[tokio::test]
 async fn convergence_e2e_from_peeler_ingest_to_group_events() {
     let bus = TransportBus::ordered();
-    let mut alice = ClientBuilder::new(pad32(b"alice"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut bob = ClientBuilder::new(pad32(b"bob"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut carol = ClientBuilder::new(pad32(b"carol"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut frank = ClientBuilder::new(pad32(b"frank"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut david = ClientBuilder::new(pad32(b"david"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut eve = ClientBuilder::new(pad32(b"eve"))
-        .registry(selfremove_registry())
-        .attach(&bus);
+    let [mut alice, mut bob, mut carol, mut frank, mut david, mut eve] =
+        self_remove_clients(&bus, ["alice", "bob", "carol", "frank", "david", "eve"]);
 
     let bob_kp = bob.fresh_key_package().await;
     let carol_kp = carol.fresh_key_package().await;
@@ -2668,18 +2284,13 @@ async fn convergence_e2e_from_peeler_ingest_to_group_events() {
     // The losing branch leaves nothing behind. Its transport object is peeled
     // under its own branch state, adjudicated, and resolved, so both observers
     // end the schedule fully quiescent.
-    let settled_trace = ScenarioTrace {
-        name: "convergence-e2e/settled-losing-transport".into(),
-        pending_resolutions: vec![],
-        errors: vec![],
-        admin_policies: vec![],
-        group_ciphersuites: vec![],
-        decryptability_probes: vec![],
-        observations: vec![
+    let settled_trace = trace_with(
+        "convergence-e2e/settled-losing-transport",
+        vec![
             observe_client_exact("carol", &mut carol),
             observe_client_exact("frank", &mut frank),
         ],
-    };
+    );
     for observation in &settled_trace.observations {
         let pending = observation
             .pending_work
@@ -2696,13 +2307,7 @@ async fn convergence_e2e_from_peeler_ingest_to_group_events() {
             observation.client
         );
     }
-    let failures = compare_trace_expectations(
-        None,
-        &[TraceExpectation::NoPendingWork {
-            clients: vec!["carol".into(), "frank".into()],
-        }],
-        &settled_trace,
-    );
+    let failures = check_pending(&settled_trace, &["carol", "frank"]);
     assert!(
         failures.is_empty(),
         "both observers should reach quiescence: {failures:#?}"
@@ -2804,33 +2409,11 @@ async fn canonical_vector_fixtures_match_generated_traces() {
 }
 
 fn convergence_e2e_group_events_spec() -> ScenarioSpec {
-    ScenarioSpec {
-        name: "convergence-e2e-group-events/v1".into(),
-        spec_version: "2".into(),
-        topology: Default::default(),
-        clients: vec![
-            "alice".into(),
-            "bob".into(),
-            "carol".into(),
-            "frank".into(),
-            "david".into(),
-            "eve".into(),
-            "grace".into(),
-        ],
-        steps: vec![
-            ScenarioStep::CreateGroup {
-                creator: "alice".into(),
-                name: "convergence-e2e".into(),
-                invitees: vec!["bob".into(), "carol".into(), "frank".into()],
-                required_features: vec![],
-                initial_admins: None,
-                pending: "create".into(),
-            },
-            ScenarioStep::accept_publication("alice", "create"),
-            ScenarioStep::DeliverAll,
-            ScenarioStep::Tick {
-                clients: vec!["bob".into(), "carol".into(), "frank".into()],
-            },
+    let mut spec = joined_scenario(
+        "convergence-e2e-group-events/v1",
+        "convergence-e2e",
+        &["bob", "carol", "frank"],
+        [
             ScenarioStep::ClearEvents {
                 clients: vec!["alice".into(), "bob".into(), "carol".into(), "frank".into()],
             },
@@ -2852,23 +2435,16 @@ fn convergence_e2e_group_events_spec() -> ScenarioSpec {
                 pending: "bob-invite-eve".into(),
             },
             ScenarioStep::accept_publication("bob", "bob-invite-eve"),
-            ScenarioStep::SendAppMessage {
-                sender: "alice".into(),
-                payload: "alice canonical payload".into(),
-            },
-            ScenarioStep::SendAppMessage {
-                sender: "bob".into(),
-                payload: "bob losing payload".into(),
-            },
+            send("alice", "alice canonical payload"),
+            send("bob", "bob losing payload"),
             ScenarioStep::DeliverAll,
-            ScenarioStep::Tick {
-                clients: vec!["carol".into(), "frank".into()],
-            },
-            ScenarioStep::Observe {
-                clients: vec!["carol".into(), "frank".into()],
-            },
+            tick(&["carol", "frank"]),
+            observe(&["carol", "frank"]),
         ],
-    }
+    );
+    spec.clients
+        .extend(["david".into(), "eve".into(), "grace".into()]);
+    spec
 }
 
 fn assert_canonical_scenario_input_ledger(
@@ -3137,21 +2713,9 @@ async fn welcome_before_commit_rejects_commit_echo_cleanly_via_harness() {
     // around the invite commit. The important behavior is fail-closed stale
     // handling, not a hard ingest error.
     let bus = TransportBus::ordered();
-    let mut alice = ClientBuilder::new(pad32(b"alice"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut bob = ClientBuilder::new(pad32(b"bob"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut carol = ClientBuilder::new(pad32(b"carol"))
-        .registry(selfremove_registry())
-        .attach(&bus);
+    let [mut alice, mut bob, mut carol] = self_remove_clients(&bus, ["alice", "bob", "carol"]);
 
-    let bob_kp = bob.fresh_key_package().await;
-    let (_gid, pending) = alice.create_group("wbc", vec![bob_kp], vec![]).await;
-    alice.confirm(pending).await;
-    bus.deliver_all();
-    bob.tick().await;
+    join_bob(&bus, "wbc", &mut alice, &mut bob).await;
 
     let carol_kp = carol.fresh_key_package().await;
     let invite_pending = alice.invite(vec![carol_kp]).await;
@@ -3189,19 +2753,10 @@ async fn welcome_before_commit_rejects_commit_echo_cleanly_via_harness() {
 #[tokio::test]
 async fn seven_member_future_epoch_backlog_queues_send_and_regenerates_after_restart() {
     let bus = TransportBus::ordered();
-    let mut alice = ClientBuilder::new(pad32(b"alice"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut observer = ClientBuilder::new(pad32(b"observer"))
-        .registry(selfremove_registry())
-        .attach(&bus);
+    let [mut alice, mut observer] = self_remove_clients(&bus, ["alice", "observer"]);
     let mut additional = Vec::new();
     for index in 0..5 {
-        additional.push(
-            ClientBuilder::new(pad32(format!("member-{index}").as_bytes()))
-                .registry(selfremove_registry())
-                .attach(&bus),
-        );
+        additional.push(self_remove_client(&format!("member-{index}")).attach(&bus));
     }
 
     let mut key_packages = vec![observer.fresh_key_package().await];
@@ -3292,21 +2847,8 @@ async fn seven_member_future_epoch_backlog_queues_send_and_regenerates_after_res
 #[tokio::test]
 async fn harness_captures_and_asserts_convergence_decision() {
     let bus = TransportBus::ordered();
-    let mut alice = ClientBuilder::new(pad32(b"alice"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut bob = ClientBuilder::new(pad32(b"bob"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut carol = ClientBuilder::new(pad32(b"carol"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut david = ClientBuilder::new(pad32(b"david"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut eve = ClientBuilder::new(pad32(b"eve"))
-        .registry(selfremove_registry())
-        .attach(&bus);
+    let [mut alice, mut bob, mut carol, mut david, mut eve] =
+        self_remove_clients(&bus, ["alice", "bob", "carol", "david", "eve"]);
 
     let bob_kp = bob.fresh_key_package().await;
     let carol_kp = carol.fresh_key_package().await;
@@ -3344,15 +2886,10 @@ async fn harness_captures_and_asserts_convergence_decision() {
     let carol_outcomes = carol.tick().await;
     assert_tick_reached_convergence("carol", &carol_outcomes);
 
-    let observed = ScenarioTrace {
-        name: "convergence-decision-capture".into(),
-        pending_resolutions: Vec::new(),
-        errors: Vec::new(),
-        admin_policies: Vec::new(),
-        group_ciphersuites: Vec::new(),
-        decryptability_probes: Vec::new(),
-        observations: vec![observe_client("carol", &mut carol)],
-    };
+    let observed = trace_with(
+        "convergence-decision-capture",
+        vec![observe_client("carol", &mut carol)],
+    );
     let failures = compare_trace_expectations(
         None,
         &[TraceExpectation::ConvergenceDecision {
@@ -3586,21 +3123,16 @@ async fn failed_invite_staging_does_not_poison_fork_detection_via_harness() {
     // commit for the poisoned epoch failed closed with ForkedEpoch and stuck
     // the group in Recovering.
     let bus = TransportBus::ordered();
-    let mut alice = ClientBuilder::new(pad32(b"phantom-alice"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut bob = ClientBuilder::new(pad32(b"phantom-bob"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut carol = ClientBuilder::new(pad32(b"phantom-carol"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut dave = ClientBuilder::new(pad32(b"phantom-dave"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut erin = ClientBuilder::new(pad32(b"phantom-erin"))
-        .registry(selfremove_registry())
-        .attach(&bus);
+    let [mut alice, mut bob, mut carol, mut dave, mut erin] = self_remove_clients(
+        &bus,
+        [
+            "phantom-alice",
+            "phantom-bob",
+            "phantom-carol",
+            "phantom-dave",
+            "phantom-erin",
+        ],
+    );
 
     // Bob and Dave are admins: each later commits an invite from epoch 1.
     let bob_kp = bob.fresh_key_package().await;
@@ -3680,9 +3212,7 @@ async fn failed_invite_staging_does_not_poison_fork_detection_via_harness() {
     );
     // Usability probe: a fresh valid invite from Alice must stage normally.
     // A group stuck in Recovering rejects the send outright.
-    let mut frank = ClientBuilder::new(pad32(b"phantom-frank"))
-        .registry(selfremove_registry())
-        .attach(&bus);
+    let [mut frank] = self_remove_clients(&bus, ["phantom-frank"]);
     let frank_kp = frank.fresh_key_package().await;
     let probe_pending = alice
         .try_invite(vec![frank_kp])
@@ -3698,25 +3228,9 @@ async fn removed_member_rejoins_via_fresh_welcome() {
     // re-add is product-legal (leaver.rb re-add leg); Carol must land on the
     // new epoch and exchange application traffic again.
     let bus = TransportBus::ordered();
-    let mut alice = ClientBuilder::new(pad32(b"alice"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut bob = ClientBuilder::new(pad32(b"bob"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut carol = ClientBuilder::new(pad32(b"carol"))
-        .registry(selfremove_registry())
-        .attach(&bus);
+    let [mut alice, mut bob, mut carol] = self_remove_clients(&bus, ["alice", "bob", "carol"]);
 
-    let bob_kp = bob.fresh_key_package().await;
-    let carol_kp = carol.fresh_key_package().await;
-    let (_gid, pending) = alice
-        .create_group("readd", vec![bob_kp, carol_kp], vec![])
-        .await;
-    alice.confirm(pending).await;
-    bus.deliver_all();
-    bob.tick().await;
-    carol.tick().await;
+    join_trio(&bus, "readd", &mut alice, &mut bob, &mut carol).await;
 
     let pending = alice.remove_members(vec![carol.member_id()]).await;
     alice.confirm(pending).await;
@@ -3778,25 +3292,9 @@ async fn commit_missing_proposal_defers_and_applies_after_proposal_backfill() {
     // not hold. The commit must stay deferred, and a later re-delivery of
     // the proposal (relay backfill) must complete the removal at Bob.
     let bus = TransportBus::ordered();
-    let mut alice = ClientBuilder::new(pad32(b"alice"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut bob = ClientBuilder::new(pad32(b"bob"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut carol = ClientBuilder::new(pad32(b"carol"))
-        .registry(selfremove_registry())
-        .attach(&bus);
+    let [mut alice, mut bob, mut carol] = self_remove_clients(&bus, ["alice", "bob", "carol"]);
 
-    let bob_kp = bob.fresh_key_package().await;
-    let carol_kp = carol.fresh_key_package().await;
-    let (_gid, pending) = alice
-        .create_group("missing-proposal", vec![bob_kp, carol_kp], vec![])
-        .await;
-    alice.confirm(pending).await;
-    bus.deliver_all();
-    bob.tick().await;
-    carol.tick().await;
+    join_trio(&bus, "missing-proposal", &mut alice, &mut bob, &mut carol).await;
 
     // Carol leaves while only Alice can hear her.
     bus.set_partition(Some(vec![alice.bus_id]));
@@ -3852,23 +3350,9 @@ async fn late_welcome_join_catches_up_via_redelivered_commits() {
     // redelivery of those same events must process rather than dedup
     // against the pre-join drop.
     let bus = TransportBus::ordered();
-    let mut alice = ClientBuilder::new(pad32(b"alice"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut bob = ClientBuilder::new(pad32(b"bob"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut dave = ClientBuilder::new(pad32(b"dave"))
-        .registry(selfremove_registry())
-        .attach(&bus);
+    let [mut alice, mut bob, mut dave] = self_remove_clients(&bus, ["alice", "bob", "dave"]);
 
-    let bob_kp = bob.fresh_key_package().await;
-    let (_gid, pending) = alice
-        .create_group("late-welcome", vec![bob_kp], vec![])
-        .await;
-    alice.confirm(pending).await;
-    bus.deliver_all();
-    bob.tick().await;
+    join_bob(&bus, "late-welcome", &mut alice, &mut bob).await;
 
     // Invite Dave but delay his Welcome; the invite commit still broadcasts.
     let dave_kp = dave.fresh_key_package().await;
