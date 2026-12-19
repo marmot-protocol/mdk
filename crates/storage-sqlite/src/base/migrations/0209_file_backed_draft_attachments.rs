@@ -63,12 +63,9 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::count;
     use crate::base::migrations::run_through;
     use rusqlite::Connection;
-
-    fn count(conn: &Connection, query: &str) -> i64 {
-        conn.query_row(query, [], |row| row.get(0)).unwrap()
-    }
 
     /// Inline drafts survive the upgrade unchanged; a file-backed row must
     /// keep no inline bytes, and deleting it or replacing its file deletes

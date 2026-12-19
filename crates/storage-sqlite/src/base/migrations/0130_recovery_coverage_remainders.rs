@@ -38,6 +38,7 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::query_tuples;
     use crate::base::migrations::{MIGRATIONS, run};
     use rusqlite::Connection;
 
@@ -55,16 +56,11 @@ mod tests {
         )
         .unwrap();
         run(&mut conn, &MIGRATIONS[..end + 1]).unwrap();
-        let settled: Vec<(i64, i64)> = conn
-            .prepare(
-                "SELECT since_seconds, settled_below_seconds
+        let settled: Vec<(i64, i64)> = query_tuples(
+            &conn,
+            "SELECT since_seconds, settled_below_seconds
                  FROM account_recovery_coverage_goals ORDER BY route_kind",
-            )
-            .unwrap()
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
+        );
         assert_eq!(settled, [(40, 40), (700, 700)]);
         assert!(
             conn.execute(

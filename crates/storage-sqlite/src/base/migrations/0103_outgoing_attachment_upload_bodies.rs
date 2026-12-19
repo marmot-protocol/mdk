@@ -33,6 +33,7 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::query_value;
     use rusqlite::Connection;
 
     #[test]
@@ -55,12 +56,7 @@ mod tests {
         )
         .unwrap();
         let used = |conn: &Connection| -> i64 {
-            conn.query_row(
-                "SELECT byte_count FROM attachment_retention_usage",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap()
+            query_value(conn, "SELECT byte_count FROM attachment_retention_usage")
         };
         assert_eq!(used(&conn), 5);
         // Same length, so only the immutability trigger can refuse it.

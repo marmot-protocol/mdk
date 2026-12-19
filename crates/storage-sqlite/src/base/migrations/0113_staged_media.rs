@@ -86,19 +86,15 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{count, query_value, schema_at};
     use crate::base::migrations::{MIGRATIONS, run};
-
-    fn count(conn: &rusqlite::Connection, query: &str) -> i64 {
-        conn.query_row(query, [], |row| row.get(0)).unwrap()
-    }
 
     /// Existing pending, ready and lost rows and their references survive the
     /// rebuild; the recreated triggers still guard references and delete a
     /// file with its last one; staged rows are allowed and owned by uploads.
     #[test]
     fn staged_media_upgrade_keeps_rows_and_triggers() {
-        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
-        run(&mut conn, &MIGRATIONS[..112]).unwrap();
+        let mut conn = schema_at(112);
         assert_eq!(MIGRATIONS[112].version, 113);
         conn.execute_batch(
             "PRAGMA foreign_keys=OFF;
@@ -110,13 +106,10 @@ mod tests {
         .unwrap();
         run(&mut conn, MIGRATIONS).unwrap();
         assert_eq!(count(&conn, "SELECT count(*) FROM media_files"), 3);
-        let states: String = conn
-            .query_row(
-                "SELECT group_concat(state) FROM (SELECT state FROM media_files ORDER BY id)",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let states: String = query_value(
+            &conn,
+            "SELECT group_concat(state) FROM (SELECT state FROM media_files ORDER BY id)",
+        );
         assert_eq!(
             states, "0,1,2",
             "pending, ready and lost rows keep their state"

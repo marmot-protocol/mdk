@@ -36,11 +36,10 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_value, schema_at};
     #[test]
     fn populated_v106_upgrade_preserves_group_pages_and_installs_global_mutation_fences() {
-        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
-        crate::base::migrations::run(&mut conn, &crate::base::migrations::MIGRATIONS[..106])
-            .unwrap();
+        let mut conn = schema_at(106);
         conn.execute_batch("INSERT INTO message_timeline(group_id_hex,message_id_hex,source_message_id_hex,source_epoch,direction,sender,plaintext,kind,tags_json,timeline_at,received_at,reactions_json,media_json)
             VALUES('aa','old','old',0,'received','alice','private',9,'[]',1,1,'[]','{\"imeta\":[[\"imeta\",\"v future\"]]}');").unwrap();
         assert_eq!(
@@ -48,35 +47,24 @@ mod tests {
             crate::base::migrations::MIGRATIONS.len() - 106
         );
         assert_eq!(crate::base::migrations::run_all(&mut conn).unwrap(), 0);
-        let count: i64 = conn
-            .query_row("SELECT count(*) FROM attachment_history", [], |r| r.get(0))
-            .unwrap();
+        let count: i64 = query_value(&conn, "SELECT count(*) FROM attachment_history");
         assert_eq!(count, 1);
-        let before: i64 = conn
-            .query_row(
-                "SELECT revision FROM account_attachment_history_version",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let before: i64 = query_value(
+            &conn,
+            "SELECT revision FROM account_attachment_history_version",
+        );
         conn.execute_batch("UPDATE message_timeline SET deleted=1 WHERE message_id_hex='old';")
             .unwrap();
-        let after: i64 = conn
-            .query_row(
-                "SELECT revision FROM account_attachment_history_version",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let after: i64 = query_value(
+            &conn,
+            "SELECT revision FROM account_attachment_history_version",
+        );
         assert!(after > before);
         conn.execute_batch("UPDATE message_timeline SET deleted=0 WHERE message_id_hex='old'; INSERT INTO user_blocks VALUES('alice',0,0);").unwrap();
-        let visible: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM attachment_history WHERE visible=1",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let visible: i64 = query_value(
+            &conn,
+            "SELECT count(*) FROM attachment_history WHERE visible=1",
+        );
         assert_eq!(visible, 0);
     }
 }

@@ -58,11 +58,11 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_tuple, query_value, schema_at};
     #[test]
     fn populated_upgrade_resolves_edits_and_keeps_raw_history() {
         use crate::base::migrations::{MIGRATIONS, run};
-        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
-        run(&mut conn, &MIGRATIONS[..75]).unwrap();
+        let mut conn = schema_at(75);
         conn.execute_batch(r#"
             INSERT INTO account_groups(group_id_hex,endpoint,updated_at) VALUES ('11','fixture',0);
             INSERT INTO chat_list_rows(group_id_hex,updated_at,last_message_id_hex,last_message_preview,last_message_timeline_at,unread_count)
@@ -86,18 +86,15 @@ mod tests {
             VALUES ('11','delete','retracted',5,'alice',7);
         "#).unwrap();
         run(&mut conn, MIGRATIONS).unwrap();
-        let (text, edit): (String, String) = conn
-            .query_row(
-                "SELECT plaintext,edit_json FROM message_timeline WHERE message_id_hex='target'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
+        let (text, edit): (String, String) = query_tuple(
+            &conn,
+            "SELECT plaintext,edit_json FROM message_timeline WHERE message_id_hex='target'",
+        );
         assert_eq!(text, "winner");
-        let preview: (String,i64,i64) = conn.query_row(
+        let preview: (String, i64, i64) = query_tuple(
+            &conn,
             "SELECT last_message_preview,last_message_timeline_at,unread_count FROM chat_list_rows WHERE group_id_hex='11'",
-            [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
-        ).unwrap();
+        );
         assert_eq!(preview, ("winner".into(), 1, 2));
         assert_eq!(
             serde_json::from_str::<crate::app::timeline::TimelineEditSummary>(&edit)
@@ -106,15 +103,11 @@ mod tests {
             2
         );
         assert_eq!(
-            conn.query_row("SELECT count(*) FROM message_timeline", [], |r| r
-                .get::<_, i64>(0))
-                .unwrap(),
+            query_value::<i64>(&conn, "SELECT count(*) FROM message_timeline"),
             1
         );
         assert_eq!(
-            conn.query_row("SELECT count(*) FROM app_events", [], |r| r
-                .get::<_, i64>(0))
-                .unwrap(),
+            query_value::<i64>(&conn, "SELECT count(*) FROM app_events"),
             8
         );
         run(&mut conn, MIGRATIONS).unwrap();

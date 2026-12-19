@@ -21,13 +21,12 @@ ALTER TABLE message_timeline DROP COLUMN agent_stream_json;
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_tuples, query_value, schema_at};
     use crate::base::migrations::run_through;
-    use rusqlite::Connection;
 
     #[test]
     fn stream_storage_goes_and_stream_starts_leave_the_timeline() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 217).unwrap();
+        let mut conn = schema_at(217);
         conn.execute_batch(
             r#"
             INSERT INTO account_groups(group_id_hex, endpoint, updated_at) VALUES ('11', 'fixture', 0);
@@ -47,44 +46,27 @@ mod tests {
 
         run_through(&mut conn, 218).unwrap();
 
-        let tables: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM sqlite_schema
+        let tables: i64 = query_value(
+            &conn,
+            "SELECT count(*) FROM sqlite_schema
                  WHERE name IN ('agent_stream_starts', 'agent_stream_publisher_sequences',
                                 'idx_agent_stream_starts_group_stream')",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        );
         assert_eq!(tables, 0);
-        let stream_column: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM pragma_table_info('message_timeline')
+        let stream_column: i64 = query_value(
+            &conn,
+            "SELECT count(*) FROM pragma_table_info('message_timeline')
                  WHERE name = 'agent_stream_json'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        );
         assert_eq!(stream_column, 0);
         // The stream-final chat message stays an ordinary row, read through the
         // visibility view as every timeline reader does.
-        let rows = conn
-            .prepare("SELECT message_id_hex, kind, plaintext FROM visible_message_timeline")
-            .unwrap()
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
+        let rows = query_tuples::<(String, i64, String)>(
+            &conn,
+            "SELECT message_id_hex, kind, plaintext FROM visible_message_timeline",
+        );
         assert_eq!(rows, vec![("final".to_owned(), 9, "done".to_owned())]);
-        let sources: i64 = conn
-            .query_row("SELECT count(*) FROM app_events", [], |row| row.get(0))
-            .unwrap();
+        let sources: i64 = query_value(&conn, "SELECT count(*) FROM app_events");
         assert_eq!(sources, 2);
     }
 }

@@ -28,15 +28,14 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_value, schema_at};
     use crate::base::migrations::{MIGRATIONS, run};
-    use rusqlite::Connection;
 
     /// Existing suppressions stay "removed by you", existing jobs have no
     /// explicit request time, and the setting starts as Forever.
     #[test]
     fn existing_rows_keep_their_meaning() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run(&mut conn, &MIGRATIONS[..115]).unwrap();
+        let mut conn = schema_at(115);
         conn.execute_batch(
             "PRAGMA foreign_keys=OFF;
             INSERT INTO attachment_removal_suppression VALUES('aa','m',0);
@@ -46,25 +45,12 @@ mod tests {
         )
         .unwrap();
         run(&mut conn, MIGRATIONS).unwrap();
-        let reason: i64 = conn
-            .query_row(
-                "SELECT reason FROM attachment_removal_suppression",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let reason: i64 = query_value(&conn, "SELECT reason FROM attachment_removal_suppression");
         assert_eq!(reason, 0);
-        let keep_from: Option<i64> = conn
-            .query_row("SELECT keep_from FROM attachment_acquisition", [], |r| {
-                r.get(0)
-            })
-            .unwrap();
+        let keep_from: Option<i64> =
+            query_value(&conn, "SELECT keep_from FROM attachment_acquisition");
         assert_eq!(keep_from, None);
-        let settings: i64 = conn
-            .query_row("SELECT count(*) FROM attachment_keep_media", [], |r| {
-                r.get(0)
-            })
-            .unwrap();
+        let settings: i64 = query_value(&conn, "SELECT count(*) FROM attachment_keep_media");
         assert_eq!(settings, 0);
         assert!(
             conn.execute("INSERT INTO attachment_keep_media VALUES(1,7)", [])

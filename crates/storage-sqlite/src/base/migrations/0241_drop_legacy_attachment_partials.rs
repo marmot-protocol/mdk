@@ -12,14 +12,12 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_tuple, query_value, schema_at_fk};
     use crate::base::migrations::run_through;
-    use rusqlite::Connection;
 
     #[test]
     fn dropping_legacy_attachment_partials_preserves_wire_checkpoint() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        run_through(&mut conn, 240).unwrap();
+        let mut conn = schema_at_fk(240);
         conn.execute_batch(
             "INSERT INTO account_groups(group_id_hex,endpoint,updated_at) VALUES('aa','',0);
              INSERT INTO app_events(group_id_hex,message_id_hex,direction,sender,plaintext,kind,
@@ -37,23 +35,17 @@ mod tests {
 
         run_through(&mut conn, 241).unwrap();
 
-        let obsolete_tables: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM sqlite_schema WHERE type='table'
+        let obsolete_tables: i64 = query_value(
+            &conn,
+            "SELECT count(*) FROM sqlite_schema WHERE type='table'
                  AND name IN ('attachment_partial_chunk','attachment_partial_usage')",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        );
         assert_eq!(obsolete_tables, 0);
-        let checkpoint: (String, i64, i64, i64) = conn
-            .query_row(
-                "SELECT lower(hex(wire_file_id)), received, expires_at, progress_floor
+        let checkpoint: (String, i64, i64, i64) = query_tuple(
+            &conn,
+            "SELECT lower(hex(wire_file_id)), received, expires_at, progress_floor
                  FROM attachment_partial WHERE token=zeroblob(16)",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .unwrap();
+        );
         assert_eq!(
             checkpoint,
             ("0102030405060708090a0b0c0d0e0f10".to_owned(), 3, 100, 2)

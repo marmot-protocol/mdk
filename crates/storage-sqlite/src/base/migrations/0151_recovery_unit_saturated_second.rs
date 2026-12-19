@@ -25,14 +25,13 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_tuple, schema_at};
     use crate::base::migrations::run_through;
-    use rusqlite::Connection;
 
     /// A unit row from the schema before has no saturated second.
     #[test]
     fn an_existing_unit_has_no_saturated_second() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 150).unwrap();
+        let mut conn = schema_at(150);
         conn.execute(
             "INSERT INTO account_recovery_units (route_kind, route_id, relay, no_progress)
              VALUES (0, x'', 'wss://a', 2)",
@@ -40,13 +39,10 @@ mod tests {
         )
         .unwrap();
         run_through(&mut conn, 151).unwrap();
-        let (no_progress, saturated): (i64, Option<i64>) = conn
-            .query_row(
-                "SELECT no_progress, saturated_second FROM account_recovery_units",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
+        let (no_progress, saturated): (i64, Option<i64>) = query_tuple(
+            &conn,
+            "SELECT no_progress, saturated_second FROM account_recovery_units",
+        );
         assert_eq!((no_progress, saturated), (2, None));
         assert!(
             conn.execute(

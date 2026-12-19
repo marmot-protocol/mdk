@@ -17,13 +17,12 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_value, schema_at};
     use crate::base::migrations::run_through;
-    use rusqlite::Connection;
 
     #[test]
     fn upgrade_keeps_link_chat_rows_with_a_zero_closed_count() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 230).unwrap();
+        let mut conn = schema_at(230);
         conn.execute_batch(
             "INSERT INTO link_chat_reports
                  (group_id,slot,link_ref,digest,revision,total,remaining,expires_at)
@@ -34,10 +33,8 @@ mod tests {
         )
         .unwrap();
         run_through(&mut conn, 231).unwrap();
-        let closed = |table: &str| -> i64 {
-            conn.query_row(&format!("SELECT closed FROM {table}"), [], |row| row.get(0))
-                .unwrap()
-        };
+        let closed =
+            |table: &str| -> i64 { query_value(&conn, &format!("SELECT closed FROM {table}")) };
         assert_eq!(closed("link_chat_reports"), 0);
         assert_eq!(closed("link_chat_report_pages"), 0);
     }

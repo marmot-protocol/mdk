@@ -89,8 +89,9 @@ pub(super) fn settle_and_drop_deleted_failed_sends(tx: &rusqlite::Connection) ->
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_column, schema_at};
     use crate::base::migrations::run_through;
-    use rusqlite::{Connection, params};
+    use rusqlite::params;
 
     /// The migration runs on a schema-203 database and drops a deleted failed
     /// send with no confirmation; a delivered, pending, received or undeleted
@@ -98,8 +99,7 @@ mod tests {
     /// `timeline::tests`.
     #[test]
     fn drops_unconfirmed_deleted_failed_sends() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 203).unwrap();
+        let mut conn = schema_at(203);
         let failed = Some("local_publish_failed");
         for (id, direction, source, deleted, status) in [
             ("deleted_failed", "sent", None, true, failed),
@@ -119,13 +119,10 @@ mod tests {
             .unwrap();
         }
         run_through(&mut conn, 204).unwrap();
-        let ids = conn
-            .prepare("SELECT message_id_hex FROM message_timeline ORDER BY message_id_hex")
-            .unwrap()
-            .query_map([], |row| row.get::<_, String>(0))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
+        let ids = query_column::<String>(
+            &conn,
+            "SELECT message_id_hex FROM message_timeline ORDER BY message_id_hex",
+        );
         assert_eq!(
             ids,
             [

@@ -106,6 +106,7 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_tuple, query_tuples, query_value, schema_at};
     use crate::base::migrations::run_through;
     use cgka_traits::push_notifications::{
         PUSH_PLATFORM_FCM_BYTE, local_push_token_fingerprint_v1_str,
@@ -113,8 +114,7 @@ mod tests {
     use rusqlite::Connection;
 
     fn before_migration(native_push_enabled: bool) -> (Connection, [u8; 32], Vec<u8>) {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 260).unwrap();
+        let conn = schema_at(260);
         let member_id = [0xaa_u8; 32];
         let member_id_hex = hex::encode(member_id);
         let token_bytes = b"legacy-fcm-token".to_vec();
@@ -149,26 +149,18 @@ mod tests {
         let expected_fp =
             local_push_token_fingerprint_v1_str(&member_id, PUSH_PLATFORM_FCM_BYTE, &token_bytes)
                 .unwrap();
-        let (stored_fp, last_shared): (String, Option<i64>) = conn
-            .query_row(
-                "SELECT token_fingerprint, last_shared_at_ms FROM push_registration WHERE account_label = 'alice'",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
+        let (stored_fp, last_shared): (String, Option<i64>) = query_tuple(
+            &conn,
+            "SELECT token_fingerprint, last_shared_at_ms FROM push_registration WHERE account_label = 'alice'",
+        );
         assert_eq!(stored_fp, expected_fp);
         assert_eq!(last_shared, None);
 
-        let pending: Vec<(String, String, i64)> = conn
-            .prepare(
-                "SELECT group_id_hex, token_fingerprint, registration_updated_at_ms
+        let pending: Vec<(String, String, i64)> = query_tuples(
+            &conn,
+            "SELECT group_id_hex, token_fingerprint, registration_updated_at_ms
                  FROM pending_push_registration_shares ORDER BY group_id_hex",
-            )
-            .unwrap()
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
+        );
         assert_eq!(
             pending,
             vec![(
@@ -187,23 +179,17 @@ mod tests {
         let expected_fp =
             local_push_token_fingerprint_v1_str(&member_id, PUSH_PLATFORM_FCM_BYTE, &token_bytes)
                 .unwrap();
-        let (stored_fp, last_shared): (String, Option<i64>) = conn
-            .query_row(
-                "SELECT token_fingerprint, last_shared_at_ms FROM push_registration WHERE account_label = 'alice'",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
+        let (stored_fp, last_shared): (String, Option<i64>) = query_tuple(
+            &conn,
+            "SELECT token_fingerprint, last_shared_at_ms FROM push_registration WHERE account_label = 'alice'",
+        );
         assert_eq!(stored_fp, expected_fp);
         assert_eq!(last_shared, Some(12));
 
-        let count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM pending_push_registration_shares",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let count: i64 = query_value(
+            &conn,
+            "SELECT COUNT(*) FROM pending_push_registration_shares",
+        );
         assert_eq!(count, 0);
     }
 }

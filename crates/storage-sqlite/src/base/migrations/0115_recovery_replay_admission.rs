@@ -58,6 +58,7 @@ CREATE UNIQUE INDEX account_recovery_single_replay ON account_recovery_obligatio
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_tuple, query_value, schema_at_fk};
     use crate::base::migrations::run_through;
     use rusqlite::{Connection, types::Value};
 
@@ -83,9 +84,7 @@ mod tests {
     /// urgency, and incremental history with its scope window.
     #[test]
     fn native_replay_upgrade_preserves_existing_debt_scopes_and_retry_cost() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        run_through(&mut conn, 114).unwrap();
+        let mut conn = schema_at_fk(114);
         conn.execute_batch(
             "INSERT INTO account_state(label,updated_at) VALUES ('alice',100);
              INSERT INTO cgka_groups(id,epoch,record) VALUES (x'aa',7,x'00');
@@ -122,13 +121,10 @@ mod tests {
         for (table, (columns, expected)) in tables.iter().zip(&before) {
             assert_eq!(&rows(&conn, table, columns), expected, "{table}");
         }
-        let retry: (i64, i64, i64) = conn
-            .query_row(
-                "SELECT next_attempt,retry_ordinal,retry_not_before_ms FROM account_recovery_state",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .unwrap();
+        let retry: (i64, i64, i64) = query_tuple(
+            &conn,
+            "SELECT next_attempt,retry_ordinal,retry_not_before_ms FROM account_recovery_state",
+        );
         assert_eq!(retry, (8, 5, 12345));
         conn.execute_batch(
             "INSERT INTO account_recovery_obligations(demand_key,cause,predicate,created_at_ms,updated_at_ms)
@@ -152,11 +148,7 @@ mod tests {
         );
         conn.execute("DELETE FROM account_recovery_obligations WHERE cause=5", [])
             .unwrap();
-        let scopes: i64 = conn
-            .query_row("SELECT count(*) FROM account_recovery_scopes", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
+        let scopes: i64 = query_value(&conn, "SELECT count(*) FROM account_recovery_scopes");
         assert_eq!(scopes, 0, "foreign-key cascade is restored after rebuild");
     }
 }

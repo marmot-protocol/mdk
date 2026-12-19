@@ -77,6 +77,7 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::base::migrations::fixtures::query_value;
 
     fn upgraded() -> rusqlite::Connection {
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();
@@ -98,12 +99,10 @@ mod tests {
     fn chunk_upgrade_preserves_legacy_bytes_and_fences_unfinished_attempts() {
         let conn = upgraded();
         assert_eq!(
-            conn.query_row(
-                "SELECT bytes FROM retained_attachment_bytes WHERE token=x'01'",
-                [],
-                |r| r.get::<_, Vec<u8>>(0)
-            )
-            .unwrap(),
+            query_value::<Vec<u8>>(
+                &conn,
+                "SELECT bytes FROM retained_attachment_bytes WHERE token=x'01'"
+            ),
             vec![1, 2, 3, 4]
         );
         conn.execute_batch(
@@ -129,15 +128,11 @@ mod tests {
         .unwrap();
         assert_eq!(usage(&conn), 4);
         assert_eq!(
-            conn.query_row("SELECT count(*) FROM retained_attachment_chunks", [], |r| r
-                .get::<_, i64>(0))
-                .unwrap(),
+            query_value::<i64>(&conn, "SELECT count(*) FROM retained_attachment_chunks"),
             0
         );
         assert_eq!(
-            conn.query_row("SELECT count(*) FROM attachment_chunk_bodies", [], |r| r
-                .get::<_, i64>(0))
-                .unwrap(),
+            query_value::<i64>(&conn, "SELECT count(*) FROM attachment_chunk_bodies"),
             0
         );
     }

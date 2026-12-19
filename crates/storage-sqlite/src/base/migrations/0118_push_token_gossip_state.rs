@@ -31,12 +31,12 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_tuple, query_value, schema_at};
     use crate::base::migrations::{MIGRATIONS, run};
     use rusqlite::Connection;
 
     fn before_migration() -> Connection {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run(&mut conn, &MIGRATIONS[..117]).unwrap();
+        let conn = schema_at(117);
         conn.execute_batch(
             "INSERT INTO account_groups(group_id_hex, endpoint, self_membership, updated_at)
              VALUES ('aa', '', 'member', 0);
@@ -55,20 +55,13 @@ mod tests {
     fn existing_tombstones_stay_local_only() {
         let mut conn = before_migration();
         run(&mut conn, MIGRATIONS).unwrap();
-        let row: (i64, String, Option<String>, Option<String>) = conn
-            .query_row(
-                "SELECT owner_ts, record_digest, token_fingerprint, owner_sig
+        let row: (i64, String, Option<String>, Option<String>) = query_tuple(
+            &conn,
+            "SELECT owner_ts, record_digest, token_fingerprint, owner_sig
                  FROM group_push_token_tombstones",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .unwrap();
+        );
         assert_eq!(row, (100, "digest".to_owned(), None, None));
-        let states: i64 = conn
-            .query_row("SELECT COUNT(*) FROM group_push_gossip_state", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
+        let states: i64 = query_value(&conn, "SELECT COUNT(*) FROM group_push_gossip_state");
         assert_eq!(states, 0);
     }
 
@@ -104,11 +97,7 @@ mod tests {
              DELETE FROM account_groups WHERE group_id_hex = 'aa';",
         )
         .unwrap();
-        let states: i64 = conn
-            .query_row("SELECT COUNT(*) FROM group_push_gossip_state", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
+        let states: i64 = query_value(&conn, "SELECT COUNT(*) FROM group_push_gossip_state");
         assert_eq!(states, 0);
     }
 }

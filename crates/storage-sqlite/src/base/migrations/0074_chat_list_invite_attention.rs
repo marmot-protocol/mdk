@@ -51,13 +51,13 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_column, schema_at};
     use crate::base::migrations::{MIGRATIONS, run};
     use rusqlite::Connection;
 
     #[test]
     fn populated_upgrade_uses_authoritative_invites_and_does_not_reapply() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run(&mut conn, &MIGRATIONS[..73]).unwrap();
+        let mut conn = schema_at(73);
         conn.execute_batch(
             "INSERT INTO account_groups(group_id_hex, endpoint, updated_at, pending_confirmation)
                  VALUES ('01','',0,1), ('02','',0,0);
@@ -68,15 +68,11 @@ mod tests {
         run(&mut conn, MIGRATIONS).unwrap();
         run(&mut conn, MIGRATIONS).unwrap();
         let eligible = |conn: &Connection| {
-            conn.prepare(
+            query_column::<String>(
+                conn,
                 "SELECT group_id_hex FROM chat_list_rows INDEXED BY idx_chat_list_invite_attention
                  WHERE list_scope = 0 AND list_pending_invite = 1 ORDER BY group_id_hex",
             )
-            .unwrap()
-            .query_map([], |r| r.get::<_, String>(0))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap()
         };
         assert_eq!(eligible(&conn), ["01"]);
         // Acceptance/reinvitation must win over stale display-row state.

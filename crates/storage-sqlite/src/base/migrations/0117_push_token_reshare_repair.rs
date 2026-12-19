@@ -54,12 +54,12 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_tuples, query_value, schema_at};
     use crate::base::migrations::{MIGRATIONS, run};
     use rusqlite::Connection;
 
     fn before_repair(native_push_enabled: bool) -> Connection {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run(&mut conn, &MIGRATIONS[..116]).unwrap();
+        let conn = schema_at(116);
         conn.execute_batch(&format!(
             "INSERT INTO account_groups(group_id_hex, endpoint, self_membership, updated_at)
              VALUES ('shared', '', 'member', 0), ('unshared', '', 'member', 0),
@@ -82,27 +82,16 @@ mod tests {
     }
 
     fn pending(conn: &Connection) -> Vec<(String, String, i64, Option<i64>)> {
-        conn.prepare(
+        query_tuples(
+            conn,
             "SELECT group_id_hex, token_fingerprint, registration_updated_at_ms,
                     last_attempted_at_ms
              FROM pending_push_registration_shares ORDER BY group_id_hex",
         )
-        .unwrap()
-        .query_map([], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-        })
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap()
     }
 
     fn last_shared_at_ms(conn: &Connection) -> Option<i64> {
-        conn.query_row(
-            "SELECT last_shared_at_ms FROM push_registration",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap()
+        query_value(conn, "SELECT last_shared_at_ms FROM push_registration")
     }
 
     /// Every joined group is queued for the current revision, including one

@@ -255,30 +255,19 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{
+        query_column, query_tuple, query_value, schema_at_fk, table_exists,
+    };
     use crate::base::migrations::run_through;
     use rusqlite::Connection;
 
-    fn table_exists(conn: &Connection, name: &str) -> bool {
-        conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
-            [name],
-            |row| row.get(0),
-        )
-        .unwrap()
-    }
-
     fn count(conn: &Connection, table: &str) -> i64 {
-        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-            row.get(0)
-        })
-        .unwrap()
+        query_value(conn, &format!("SELECT COUNT(*) FROM {table}"))
     }
 
     #[test]
     fn schema_233_drops_gen2_tables_and_cleans_leaked_group_route_rows() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        run_through(&mut conn, 232).unwrap();
+        let mut conn = schema_at_fk(232);
 
         let live_route = "11".repeat(32);
         let leaked_route = "22".repeat(32);
@@ -430,22 +419,16 @@ mod tests {
         assert_eq!(count(&conn, "account_recovery_copy_units"), 1);
         assert_eq!(count(&conn, "account_recovery_epoch_gaps"), 1);
 
-        let pruned_through: i64 = conn
-            .query_row(
-                "SELECT pruned_through FROM account_recovery_coverage_uncover_state WHERE singleton = 1",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let pruned_through: i64 = query_value(
+            &conn,
+            "SELECT pruned_through FROM account_recovery_coverage_uncover_state WHERE singleton = 1",
+        );
         assert_eq!(pruned_through, 8);
 
-        let relays: Vec<String> = conn
-            .prepare("SELECT relay FROM account_recovery_relays ORDER BY relay")
-            .unwrap()
-            .query_map([], |row| row.get(0))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
+        let relays: Vec<String> = query_column(
+            &conn,
+            "SELECT relay FROM account_recovery_relays ORDER BY relay",
+        );
         assert_eq!(
             relays,
             vec![
@@ -458,9 +441,7 @@ mod tests {
 
     #[test]
     fn schema_233_preserves_unconverted_live_loss_and_pending_explicit_repair() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        run_through(&mut conn, 232).unwrap();
+        let mut conn = schema_at_fk(232);
 
         let live_route = "33".repeat(32);
         let now_secs: i64 = 1_750_000_000;
@@ -517,55 +498,37 @@ mod tests {
         assert_eq!(count(&conn, "account_recovery_coverage_remainders"), 0);
 
         // Live loss became importable again (imported_count IS NULL); retired loss was untouched.
-        let live_imported: Option<i64> = conn
-            .query_row(
-                "SELECT imported_count FROM account_delivery_loss_evidence WHERE marker_token = 1",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let live_imported: Option<i64> = query_value(
+            &conn,
+            "SELECT imported_count FROM account_delivery_loss_evidence WHERE marker_token = 1",
+        );
         assert_eq!(live_imported, None);
-        let retired_imported: Option<i64> = conn
-            .query_row(
-                "SELECT imported_count FROM account_delivery_loss_evidence WHERE marker_token = 2",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let retired_imported: Option<i64> = query_value(
+            &conn,
+            "SELECT imported_count FROM account_delivery_loss_evidence WHERE marker_token = 2",
+        );
         assert_eq!(retired_imported, Some(3));
 
         // Explicit repair widened both inbox and live group route goals to the retention floor and rearmed units.
-        let inbox_goal: i64 = conn
-            .query_row(
-                "SELECT since_seconds FROM account_recovery_coverage_goals WHERE route_kind = 0 AND route_id = x''",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let inbox_goal: i64 = query_value(
+            &conn,
+            "SELECT since_seconds FROM account_recovery_coverage_goals WHERE route_kind = 0 AND route_id = x''",
+        );
         assert_eq!(inbox_goal, expected_floor);
-        let (group_goal, group_settled): (i64, i64) = conn
-            .query_row(
-                &format!(
-                    "SELECT since_seconds, settled_below_seconds FROM account_recovery_coverage_goals
+        let (group_goal, group_settled): (i64, i64) = query_tuple(
+            &conn,
+            &format!(
+                "SELECT since_seconds, settled_below_seconds FROM account_recovery_coverage_goals
                      WHERE route_kind = 1 AND route_id = x'{live_route}'"
-                ),
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
+            ),
+        );
         assert_eq!(group_goal, expected_floor);
         assert_eq!(group_settled, later_welcome_floor);
 
-        let (unit_state, broken_reason, next_attempt): (i64, Option<i64>, i64) = conn
-            .query_row(
-                &format!(
+        let (unit_state, broken_reason, next_attempt): (i64, Option<i64>, i64) = query_tuple(&conn, &format!(
                     "SELECT state, broken_reason, next_attempt_at_seconds FROM account_recovery_units
                      WHERE route_kind = 1 AND route_id = x'{live_route}' AND relay = 'wss://live.example'"
-                ),
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .unwrap();
+                ));
         assert_eq!(unit_state, 0);
         assert_eq!(broken_reason, None);
         assert_eq!(next_attempt, 0);

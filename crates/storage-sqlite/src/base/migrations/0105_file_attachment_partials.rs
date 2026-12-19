@@ -52,6 +52,7 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::base::migrations::fixtures::query_value;
 
     #[test]
     fn populated_partial_upgrade_preserves_chunks_quota_and_cascades() {
@@ -75,24 +76,15 @@ mod tests {
         tx.commit().unwrap();
         let check = |conn: &rusqlite::Connection| {
             assert_eq!(
-                conn.query_row("SELECT bytes FROM attachment_partial_chunk", [], |r| r
-                    .get::<_, Vec<u8>>(0))
-                    .unwrap(),
+                query_value::<Vec<u8>>(conn, "SELECT bytes FROM attachment_partial_chunk"),
                 vec![1, 2, 3]
             );
             assert_eq!(
-                conn.query_row(
-                    "SELECT reserved_bytes FROM attachment_partial_usage",
-                    [],
-                    |r| r.get::<_, i64>(0)
-                )
-                .unwrap(),
+                query_value::<i64>(conn, "SELECT reserved_bytes FROM attachment_partial_usage"),
                 10
             );
             assert_eq!(
-                conn.query_row("SELECT received FROM attachment_partial", [], |r| r
-                    .get::<_, i64>(0))
-                    .unwrap(),
+                query_value::<i64>(conn, "SELECT received FROM attachment_partial"),
                 3
             );
             assert_eq!(
@@ -134,24 +126,14 @@ mod tests {
             0
         );
         assert_eq!(
-            conn.query_row(
-                "SELECT reserved_bytes FROM attachment_partial_usage",
-                [],
-                |r| r.get::<_, i64>(0)
-            )
-            .unwrap(),
+            query_value::<i64>(&conn, "SELECT reserved_bytes FROM attachment_partial_usage"),
             0
         );
         conn.execute("INSERT INTO attachment_partial(token,ciphertext_digest,locator_digest,etag,total,expires_at) VALUES(x'01',zeroblob(32),zeroblob(32),'\"v2\"',758000016,100)",[]).unwrap();
         conn.execute("DELETE FROM attachment_acquisition", [])
             .unwrap();
         assert_eq!(
-            conn.query_row(
-                "SELECT reserved_bytes FROM attachment_partial_usage",
-                [],
-                |r| r.get::<_, i64>(0)
-            )
-            .unwrap(),
+            query_value::<i64>(&conn, "SELECT reserved_bytes FROM attachment_partial_usage"),
             0
         );
     }

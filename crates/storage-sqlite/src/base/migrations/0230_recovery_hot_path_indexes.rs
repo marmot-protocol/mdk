@@ -33,13 +33,11 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use crate::base::migrations::run_through;
-    use rusqlite::Connection;
+    use crate::base::migrations::fixtures::schema_at;
 
     #[test]
     fn schema_230_creates_recovery_unit_hot_path_indexes() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 230).unwrap();
+        let conn = schema_at(230);
         for name in [
             "account_recovery_units_pending_probes",
             "account_recovery_units_broken",

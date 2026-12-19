@@ -16,40 +16,30 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_value, schema_at};
 
     /// Upgrading a populated older database preserves slots and fences later tag edits.
     #[test]
     fn retained_slots_gain_role_invalidation_without_backfill() {
-        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
-        crate::base::migrations::run(&mut conn, &crate::base::migrations::MIGRATIONS[..101])
-            .unwrap();
+        let mut conn = schema_at(101);
         conn.execute_batch("INSERT INTO message_timeline(group_id_hex,message_id_hex,source_message_id_hex,direction,sender,plaintext,kind,tags_json,timeline_at,received_at,reactions_json,media_json)
             VALUES('aa','old','source','received','alice','private body',9,'[]',1,1,'[]','{\"imeta\":[[\"imeta\",\"v future\"]]}');").unwrap();
         crate::base::migrations::run_all(&mut conn).unwrap();
         assert_eq!(crate::base::migrations::run_all(&mut conn).unwrap(), 0);
-        let revision: i64 = conn
-            .query_row(
-                "SELECT revision FROM attachment_history_versions WHERE group_id_hex='aa'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let revision: i64 = query_value(
+            &conn,
+            "SELECT revision FROM attachment_history_versions WHERE group_id_hex='aa'",
+        );
         conn.execute_batch("UPDATE message_timeline SET tags_json='[[\"emoji\",\"wave\",\"https://example.com/a\"]]' WHERE message_id_hex='old';").unwrap();
-        let after: i64 = conn
-            .query_row(
-                "SELECT revision FROM attachment_history_versions WHERE group_id_hex='aa'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let after: i64 = query_value(
+            &conn,
+            "SELECT revision FROM attachment_history_versions WHERE group_id_hex='aa'",
+        );
         assert!(after > revision);
-        let slots: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM attachment_history WHERE message_id_hex='old'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let slots: i64 = query_value(
+            &conn,
+            "SELECT count(*) FROM attachment_history WHERE message_id_hex='old'",
+        );
         assert_eq!(slots, 1);
     }
 }

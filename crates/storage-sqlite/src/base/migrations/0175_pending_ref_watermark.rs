@@ -66,6 +66,7 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_value, schema_at};
     use crate::base::migrations::run_through;
     use crate::base::test_support::{gid, mid, sample_group};
     use crate::serialize;
@@ -86,8 +87,7 @@ mod tests {
         (id, group_id, insert_order, record) VALUES (X'02', ?1, 1, ?2)";
 
     fn legacy_connection() -> Connection {
-        let mut connection = Connection::open_in_memory().unwrap();
-        run_through(&mut connection, 174).unwrap();
+        let connection = schema_at(174);
         connection
             .execute(
                 "INSERT INTO cgka_groups (id, epoch, record) VALUES (?1, 0, ?2)",
@@ -151,13 +151,10 @@ mod tests {
                 .execute(insert, params![gid(1).as_slice(), record])
                 .unwrap();
             run_through(&mut connection, 175).unwrap();
-            let bound: Vec<u8> = connection
-                .query_row(
-                    "SELECT high_water FROM cgka_pending_ref_watermark WHERE singleton = 1",
-                    [],
-                    |row| row.get(0),
-                )
-                .unwrap();
+            let bound: Vec<u8> = query_value(
+                &connection,
+                "SELECT high_water FROM cgka_pending_ref_watermark WHERE singleton = 1",
+            );
             assert_eq!(bound, u64::MAX.to_be_bytes());
         }
     }
@@ -175,13 +172,10 @@ mod tests {
             })
         ));
         assert_eq!(connection.total_changes(), before);
-        let bound: Vec<u8> = connection
-            .query_row(
-                "SELECT high_water FROM cgka_pending_ref_watermark WHERE singleton = 1",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let bound: Vec<u8> = query_value(
+            &connection,
+            "SELECT high_water FROM cgka_pending_ref_watermark WHERE singleton = 1",
+        );
         assert_eq!(bound, 0u64.to_be_bytes());
     }
 
@@ -194,21 +188,15 @@ mod tests {
                 .unwrap();
             let error = run_through(&mut connection, 175).unwrap_err();
             assert!(matches!(error, StorageError::Backend(_)));
-            let version: i64 = connection
-                .query_row(
-                    "SELECT max(version) FROM cgka_schema_migrations",
-                    [],
-                    |row| row.get(0),
-                )
-                .unwrap();
+            let version: i64 = query_value(
+                &connection,
+                "SELECT max(version) FROM cgka_schema_migrations",
+            );
             assert_eq!(version, 174);
-            let tables: i64 = connection
-                .query_row(
-                    "SELECT count(*) FROM sqlite_master WHERE name = 'cgka_pending_ref_watermark'",
-                    [],
-                    |row| row.get(0),
-                )
-                .unwrap();
+            let tables: i64 = query_value(
+                &connection,
+                "SELECT count(*) FROM sqlite_master WHERE name = 'cgka_pending_ref_watermark'",
+            );
             assert_eq!(tables, 0);
         }
     }

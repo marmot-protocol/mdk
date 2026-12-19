@@ -39,13 +39,12 @@ UPDATE chat_list_rows
 
 #[cfg(test)]
 mod tests {
+    use crate::base::migrations::fixtures::{query_tuples, schema_at};
     use crate::base::migrations::run_through;
-    use rusqlite::Connection;
 
     #[test]
     fn creation_orders_only_a_chat_with_no_activity() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_through(&mut conn, 219).unwrap();
+        let mut conn = schema_at(219);
         // '11'-'44' were written by the old rule, creation 1000 outranking
         // their activity. '55' sorts by newer activity, and '66' holds a key
         // with no recorded preview, so both keep theirs.
@@ -70,17 +69,10 @@ mod tests {
 
         run_through(&mut conn, 220).unwrap();
 
-        let rows = conn
-            .prepare(
-                "SELECT group_id_hex, activity_sort_at FROM chat_list_rows ORDER BY group_id_hex",
-            )
-            .unwrap()
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-            })
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
+        let rows = query_tuples::<(String, i64)>(
+            &conn,
+            "SELECT group_id_hex, activity_sort_at FROM chat_list_rows ORDER BY group_id_hex",
+        );
         let expected = [
             ("11", 20),
             ("22", 30),
