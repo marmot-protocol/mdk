@@ -226,46 +226,28 @@ impl AppClient {
         };
         let sender = (*epoch, *sender_leaf_index);
         let result = match message.kind {
+            KIND_LINK_CHAT_INVENTORY if !message.tags.is_empty() => return Ok(()),
             KIND_LINK_CHAT_INVENTORY => {
-                if !message.tags.is_empty() {
-                    return Ok(());
-                }
-                match self.receive_link_chat_page(group_id, message_id, sender, &message.content) {
-                    Err(error) if !matches!(error, AppError::DeviceGroupRefused(_)) => {
-                        return Err(error);
-                    }
-                    result => result,
-                }
+                self.receive_link_chat_page(group_id, message_id, sender, &message.content)
             }
             KIND_DEVICE_HEARTBEAT => {
                 self.receive_device_heartbeat(group_id, sender, message.created_at)
             }
             // Its linker repeats it, so a failure, like a refusal, drops it.
+            KIND_ACCOUNT_PQ_SEED if !message.tags.is_empty() => Err(
+                AppError::InvalidAppMessagePayload("account PQ seed tags".into()),
+            ),
             KIND_ACCOUNT_PQ_SEED => {
-                if message.tags.is_empty() {
-                    self.receive_account_pq_seed(group_id, sender, &message.content)
-                } else {
-                    Err(AppError::InvalidAppMessagePayload(
-                        "account PQ seed tags".into(),
-                    ))
-                }
+                self.receive_account_pq_seed(group_id, sender, &message.content)
             }
             KIND_PRIVATE_KEY_PACKAGE_REQUEST => {
                 self.receive_key_package_request(group_id, message_id, sender, &message.content)
             }
+            KIND_GAP_FILL_CLAIM if !message.tags.is_empty() => Err(
+                AppError::InvalidAppMessagePayload("gap-fill claim tags".into()),
+            ),
             KIND_GAP_FILL_CLAIM => {
-                if message.tags.is_empty() {
-                    self.receive_gap_fill_claim(
-                        group_id,
-                        sender,
-                        message.created_at,
-                        &message.content,
-                    )
-                } else {
-                    Err(AppError::InvalidAppMessagePayload(
-                        "gap-fill claim tags".into(),
-                    ))
-                }
+                self.receive_gap_fill_claim(group_id, sender, message.created_at, &message.content)
             }
             KIND_PRIVATE_KEY_PACKAGE_HAND_OFF => {
                 self.receive_key_package_hand_off(group_id, sender, &message.content)
@@ -284,30 +266,30 @@ impl AppClient {
                 SiblingWelcomeAdmission::Refused(refused) => Err(refused),
             },
             KIND_HISTORY_DELIVERY => {
-                match self.receive_history_delivery(group_id, &message.id, sender, &message.content)
-                {
-                    // Only a refusal drops a delivery: with no receipts it is
-                    // never sent again, so any other failure fails the
-                    // projection, which reads it again, as for 461.
-                    Err(error) if !matches!(error, AppError::DeviceGroupRefused(_)) => {
-                        return Err(error);
-                    }
-                    result => result,
-                }
+                self.receive_history_delivery(group_id, &message.id, sender, &message.content)
             }
-            KIND_SMALL_STATE_UPDATE => {
-                self.ensure_small_state_sender(group_id, sender)
-                    .and_then(|()| {
-                        self.receive_small_state_update(group_id, epoch.0, &message.content)
-                    })
-            }
-            KIND_SMALL_STATE_BROADCAST_REQUEST => self
+            KIND_SMALL_STATE_UPDATE | KIND_SMALL_STATE_BROADCAST_REQUEST => self
                 .ensure_small_state_sender(group_id, sender)
                 .and_then(|()| {
-                    self.receive_small_state_broadcast_request(group_id, &message.content)
+                    if message.kind == KIND_SMALL_STATE_UPDATE {
+                        self.receive_small_state_update(group_id, epoch.0, &message.content)
+                    } else {
+                        self.receive_small_state_broadcast_request(group_id, &message.content)
+                    }
                 }),
             _ => return Ok(()),
         };
+        // Only a refusal drops a delivery: with no receipts it is never sent
+        // again, so any other failure fails the projection, which reads it
+        // again, as for 461.
+        if matches!(
+            message.kind,
+            KIND_LINK_CHAT_INVENTORY | KIND_HISTORY_DELIVERY
+        ) && let Err(error) = &result
+            && !matches!(error, AppError::DeviceGroupRefused(_))
+        {
+            return result;
+        }
         let result = result.and_then(|()| {
             if withdrawal_handled(message.kind) {
                 self.record_device_group_message(
@@ -522,39 +504,31 @@ impl AppClient {
         &self,
         effects: &marmot_session::AccountDeviceEffects,
     ) {
+        let sent_id = |group: &GroupId, event: &str, id: &cgka_traits::MessageId| {
+            (
+                hex::encode(group.as_slice()),
+                event.to_owned(),
+                hex::encode(id.as_slice()),
+            )
+        };
         let sent: Vec<_> = effects
             .published_app_messages
             .iter()
-            .map(|message| {
-                (
-                    &message.group_id,
-                    &message.app_event_id,
-                    &message.message_id,
-                )
-            })
-            .chain(effects.unresolved_app_messages.iter().map(|message| {
-                (
-                    &message.group_id,
-                    &message.app_event_id,
-                    &message.message_id,
-                )
-            }))
+            .map(|m| sent_id(&m.group_id, &m.app_event_id, &m.message_id))
+            .chain(
+                effects
+                    .unresolved_app_messages
+                    .iter()
+                    .map(|m| sent_id(&m.group_id, &m.app_event_id, &m.message_id)),
+            )
             // One that reached no one is never withdrawn; filling it in only
             // keeps later drains from looking for it.
-            .chain(effects.failed_app_messages.iter().map(|message| {
-                (
-                    &message.group_id,
-                    &message.app_event_id,
-                    &message.message_id,
-                )
-            }))
-            .map(|(group_id, app_event_id, message_id)| {
-                (
-                    hex::encode(group_id.as_slice()),
-                    app_event_id.clone(),
-                    hex::encode(message_id.as_slice()),
-                )
-            })
+            .chain(
+                effects
+                    .failed_app_messages
+                    .iter()
+                    .map(|m| sent_id(&m.group_id, &m.app_event_id, &m.message_id)),
+            )
             .collect();
         if sent.is_empty() {
             return;

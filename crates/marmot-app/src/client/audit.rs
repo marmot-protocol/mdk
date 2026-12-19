@@ -50,8 +50,8 @@ impl AppClient {
     /// Record one recovery-runner row (`WorkerTurn::audit`): about the MLS
     /// group given, or account-scoped.
     pub(crate) fn record_runner_audit(&self, group: Option<&[u8]>, kind: AuditEventKind) {
-        let group = group.map(|group| GroupId::new(group.to_vec()));
-        self.record_audit_event(group.as_ref(), None, kind);
+        self.audit
+            .record(AuditRecord::new(group.map(hex::encode), kind));
     }
 
     /// Drain only current-operation events into the installed recorder. They
@@ -135,19 +135,11 @@ impl AppClient {
         component_ids: Vec<u16>,
         target_count: Option<u64>,
     ) -> AuditEventContext {
-        AuditEventContext {
-            human_action: Some(AuditHumanActionContext {
-                action: action.into(),
-                origin: "local_user".into(),
-                fields: fields.into_iter().map(str::to_string).collect(),
-                component_ids,
-                target_count,
-            }),
-            ..AuditEventContext::default()
-        }
+        Self::human_action_context("local_user", action, fields, component_ids, target_count)
     }
 
-    fn observed_human_action_context(
+    fn human_action_context(
+        origin: &'static str,
         action: impl Into<String>,
         fields: Vec<&'static str>,
         component_ids: Vec<u16>,
@@ -156,7 +148,7 @@ impl AppClient {
         AuditEventContext {
             human_action: Some(AuditHumanActionContext {
                 action: action.into(),
-                origin: "observed_group_event".into(),
+                origin: origin.into(),
                 fields: fields.into_iter().map(str::to_string).collect(),
                 component_ids,
                 target_count,
@@ -181,17 +173,18 @@ impl AppClient {
             AppMessageIntent::Reply { .. } => ("reply_message", None),
             AppMessageIntent::Edit { .. } => ("edit_message", None),
             AppMessageIntent::Reaction { .. } => ("react", None),
-            AppMessageIntent::Unreact { .. } => ("unreact", None),
-            AppMessageIntent::DeleteReactions { .. } => ("unreact", None),
+            AppMessageIntent::Unreact { .. } | AppMessageIntent::DeleteReactions { .. } => {
+                ("unreact", None)
+            }
             AppMessageIntent::Delete { .. } => ("delete_message", None),
             AppMessageIntent::RemoveMessage { .. } => ("remove_message", None),
-            AppMessageIntent::Media { attachments, .. } => {
+            AppMessageIntent::ThreadMessage { attachments, .. } if attachments.is_empty() => {
+                ("reply_message", None)
+            }
+            AppMessageIntent::Media { attachments, .. }
+            | AppMessageIntent::ThreadMessage { attachments, .. } => {
                 ("send_media", Some(attachments.len() as u64))
             }
-            AppMessageIntent::ThreadMessage { attachments, .. } if !attachments.is_empty() => {
-                ("send_media", Some(attachments.len() as u64))
-            }
-            AppMessageIntent::ThreadMessage { .. } => ("reply_message", None),
             // An agent item is the agent's own traffic, not a person's action.
             AppMessageIntent::Custom { kind, .. }
                 if *kind == cgka_traits::MARMOT_APP_EVENT_KIND_AGENT_ITEM =>
@@ -507,25 +500,15 @@ impl AppClient {
         updated: Option<&AppGroupRecord>,
         source_message_id_hex: &str,
     ) {
-        match event {
-            cgka_traits::engine::GroupEvent::GroupCreated { group_id } => {
-                self.record_observed_human_action(
-                    group_id,
-                    ObservedHumanActionAudit::source(
-                        "create_group",
-                        vec!["membership"],
-                        Vec::new(),
-                        source_message_id_hex,
-                    )
-                    .with_target_count(1),
-                );
-            }
-            cgka_traits::engine::GroupEvent::GroupJoined {
+        use cgka_traits::engine::{GroupEvent, GroupStateChange};
+        let (group_id, action, field) = match event {
+            GroupEvent::GroupCreated { group_id } => (group_id, "create_group", "membership"),
+            GroupEvent::GroupJoined {
                 group_id,
                 via_welcome,
                 ..
             } => {
-                self.record_observed_human_action(
+                return self.record_observed_human_action(
                     group_id,
                     ObservedHumanActionAudit::messages(
                         "group_joined",
@@ -536,39 +519,23 @@ impl AppClient {
                     .with_target_count(1),
                 );
             }
-            cgka_traits::engine::GroupEvent::GroupStateChanged {
+            GroupEvent::GroupStateChanged {
                 group_id, change, ..
             } => {
                 // Keep a self-leave distinct from a moderator removal so the
                 // audit trail preserves the split that GroupStateChanged makes.
-                let membership_action = match change {
-                    cgka_traits::engine::GroupStateChange::MemberAdded { .. } => {
-                        Some(("invite_members", "members"))
+                match change {
+                    GroupStateChange::MemberAdded { .. } => (group_id, "invite_members", "members"),
+                    GroupStateChange::MemberRemoved { .. } => {
+                        (group_id, "remove_members", "members")
                     }
-                    cgka_traits::engine::GroupStateChange::MemberRemoved { .. } => {
-                        Some(("remove_members", "members"))
-                    }
-                    cgka_traits::engine::GroupStateChange::MemberLeft { .. } => {
-                        Some(("leave_group", "membership"))
-                    }
+                    GroupStateChange::MemberLeft { .. } => (group_id, "leave_group", "membership"),
                     // Admin/profile changes are audited from the projection
                     // delta on the accompanying EpochChanged event.
-                    _ => None,
-                };
-                if let Some((action, field)) = membership_action {
-                    self.record_observed_human_action(
-                        group_id,
-                        ObservedHumanActionAudit::source(
-                            action,
-                            vec![field],
-                            Vec::new(),
-                            source_message_id_hex,
-                        )
-                        .with_target_count(1),
-                    );
+                    _ => return,
                 }
             }
-            cgka_traits::engine::GroupEvent::EpochChanged { group_id, from, to } => {
+            GroupEvent::EpochChanged { group_id, from, to } => {
                 if let (Some(previous), Some(updated)) = (previous, updated)
                     && self.audit_observed_group_projection_delta(
                         group_id,
@@ -581,7 +548,7 @@ impl AppClient {
                 {
                     return;
                 }
-                self.record_observed_human_action(
+                return self.record_observed_human_action(
                     group_id,
                     ObservedHumanActionAudit::source(
                         "epoch_changed",
@@ -592,8 +559,18 @@ impl AppClient {
                     .with_epoch_range(Some(from.0), Some(to.0)),
                 );
             }
-            _ => {}
-        }
+            _ => return,
+        };
+        self.record_observed_human_action(
+            group_id,
+            ObservedHumanActionAudit::source(
+                action,
+                vec![field],
+                Vec::new(),
+                source_message_id_hex,
+            )
+            .with_target_count(1),
+        );
     }
 
     fn audit_observed_group_projection_delta(
@@ -606,6 +583,18 @@ impl AppClient {
         to_epoch: Option<u64>,
     ) -> bool {
         let mut recorded = false;
+        let mut record = |action, fields, component, target_count| {
+            let mut audit = ObservedHumanActionAudit::source(
+                action,
+                fields,
+                vec![component],
+                source_message_id_hex,
+            )
+            .with_epoch_range(from_epoch, to_epoch);
+            audit.target_count = target_count;
+            self.record_observed_human_action(group_id, audit);
+            recorded = true;
+        };
         let mut profile_fields = Vec::new();
         if previous.profile.name != updated.profile.name {
             profile_fields.push("name");
@@ -614,105 +603,66 @@ impl AppClient {
             profile_fields.push("description");
         }
         if !profile_fields.is_empty() {
-            self.record_observed_human_action(
-                group_id,
-                ObservedHumanActionAudit::source(
-                    "update_group_profile",
-                    profile_fields,
-                    vec![GROUP_PROFILE_COMPONENT_ID],
-                    source_message_id_hex,
-                )
-                .with_epoch_range(from_epoch, to_epoch),
+            record(
+                "update_group_profile",
+                profile_fields,
+                GROUP_PROFILE_COMPONENT_ID,
+                None,
             );
-            recorded = true;
         }
         if previous.admin_policy.admins != updated.admin_policy.admins {
-            let action = match updated
-                .admin_policy
-                .admins
-                .len()
-                .cmp(&previous.admin_policy.admins.len())
-            {
+            let before = previous.admin_policy.admins.len();
+            let after = updated.admin_policy.admins.len();
+            let action = match after.cmp(&before) {
                 std::cmp::Ordering::Greater => "promote_admin",
                 std::cmp::Ordering::Less => "demote_admin",
                 std::cmp::Ordering::Equal => "update_admin_policy",
             };
-            let delta = previous
-                .admin_policy
-                .admins
-                .len()
-                .abs_diff(updated.admin_policy.admins.len());
-            self.record_observed_human_action(
-                group_id,
-                ObservedHumanActionAudit::source(
-                    action,
-                    vec!["admins"],
-                    vec![GROUP_ADMIN_POLICY_COMPONENT_ID],
-                    source_message_id_hex,
-                )
-                .with_target_count(delta.max(1) as u64)
-                .with_epoch_range(from_epoch, to_epoch),
+            record(
+                action,
+                vec!["admins"],
+                GROUP_ADMIN_POLICY_COMPONENT_ID,
+                Some(before.abs_diff(after).max(1) as u64),
             );
-            recorded = true;
         }
         if previous.message_retention.data_hex != updated.message_retention.data_hex {
-            self.record_observed_human_action(
-                group_id,
-                ObservedHumanActionAudit::source(
-                    "update_message_retention",
-                    vec!["message_retention"],
-                    vec![GROUP_MESSAGE_RETENTION_COMPONENT_ID],
-                    source_message_id_hex,
-                )
-                .with_epoch_range(from_epoch, to_epoch),
+            record(
+                "update_message_retention",
+                vec!["message_retention"],
+                GROUP_MESSAGE_RETENTION_COMPONENT_ID,
+                None,
             );
-            recorded = true;
         }
         if previous.avatar_url.data_hex != updated.avatar_url.data_hex {
-            self.record_observed_human_action(
-                group_id,
-                ObservedHumanActionAudit::source(
-                    "update_group_avatar_url",
-                    vec!["avatar_url"],
-                    vec![GROUP_AVATAR_URL_COMPONENT_ID],
-                    source_message_id_hex,
-                )
-                .with_epoch_range(from_epoch, to_epoch),
+            record(
+                "update_group_avatar_url",
+                vec!["avatar_url"],
+                GROUP_AVATAR_URL_COMPONENT_ID,
+                None,
             );
-            recorded = true;
         }
         if previous.image.data_hex != updated.image.data_hex {
-            self.record_observed_human_action(
-                group_id,
-                ObservedHumanActionAudit::source(
-                    "update_group_image",
-                    vec!["image"],
-                    vec![GROUP_BLOSSOM_IMAGE_COMPONENT_ID],
-                    source_message_id_hex,
-                )
-                .with_epoch_range(from_epoch, to_epoch),
+            record(
+                "update_group_image",
+                vec!["image"],
+                GROUP_BLOSSOM_IMAGE_COMPONENT_ID,
+                None,
             );
-            recorded = true;
         }
         if previous.encrypted_media.data_hex != updated.encrypted_media.data_hex {
-            self.record_observed_human_action(
-                group_id,
-                ObservedHumanActionAudit::source(
-                    "replace_encrypted_media_blob_endpoints",
-                    vec!["encrypted_media"],
-                    vec![updated.encrypted_media.component_id],
-                    source_message_id_hex,
-                )
-                .with_target_count(updated.encrypted_media.default_blob_endpoints.len() as u64)
-                .with_epoch_range(from_epoch, to_epoch),
+            record(
+                "replace_encrypted_media_blob_endpoints",
+                vec!["encrypted_media"],
+                updated.encrypted_media.component_id,
+                Some(updated.encrypted_media.default_blob_endpoints.len() as u64),
             );
-            recorded = true;
         }
         recorded
     }
 
     fn record_observed_human_action(&self, group_id: &GroupId, audit: ObservedHumanActionAudit) {
-        let context = Self::observed_human_action_context(
+        let context = Self::human_action_context(
+            "observed_group_event",
             audit.action,
             audit.fields,
             audit.component_ids,
