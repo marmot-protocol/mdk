@@ -95,11 +95,8 @@ impl KeyPackagePublishError {
     /// before failing.
     pub fn exposed(message: impl Into<String>) -> Self {
         Self {
-            message: message.into(),
             externally_exposed: true,
-            artifact_unusable: false,
-            event_size_class: None,
-            endpoint_failures: Vec::new(),
+            ..Self::unexposed(message)
         }
     }
 
@@ -107,11 +104,8 @@ impl KeyPackagePublishError {
     /// refuse it on every retry.
     pub fn unusable_artifact(message: impl Into<String>) -> Self {
         Self {
-            message: message.into(),
-            externally_exposed: false,
             artifact_unusable: true,
-            event_size_class: None,
-            endpoint_failures: Vec::new(),
+            ..Self::unexposed(message)
         }
     }
 
