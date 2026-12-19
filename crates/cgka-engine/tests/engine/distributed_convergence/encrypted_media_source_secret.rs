@@ -11,24 +11,7 @@ use cgka_traits::app_event::MARMOT_APP_EVENT_KIND_REACTION;
 fn replayed_media_application_carries_source_secret_past_anchor_horizon() {
     let (mut alice, _alice_storage) = build_client(b"alice");
     let (mut carol, _carol_storage) = build_client(b"carol");
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "media source secret".into(),
-            description: "".into(),
-            members: vec![carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = create_with_member(&mut alice, &mut carol, b"carol", "media source secret");
     let start = carol.epoch(&group_id).unwrap().0;
 
     // One frozen backlog: the commit to E+1, a media application at E+1,
@@ -54,9 +37,7 @@ fn replayed_media_application_carries_source_secret_past_anchor_horizon() {
         backlog.push(self_update(&mut alice, &group_id));
     }
     for message in backlog {
-        carol
-            .buffer_openmls_convergence_message_at(&group_id, message, 1_000)
-            .unwrap();
+        buffer_at(&mut carol, &group_id, message, 1_000);
     }
 
     // A pass admits commits only up to its future horizon, so the backlog
@@ -64,9 +45,7 @@ fn replayed_media_application_carries_source_secret_past_anchor_horizon() {
     // sync batch. The last pass advances the tip past the source epoch's
     // anchor horizon.
     for now_ms in (1..=4).map(|step| step * 1_000_000) {
-        carol
-            .converge_stored_openmls_messages_at(&group_id, now_ms)
-            .unwrap();
+        converge_at(&mut carol, &group_id, now_ms);
     }
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(start + 7));
     assert!(
@@ -109,24 +88,7 @@ fn replayed_media_application_carries_source_secret_past_anchor_horizon() {
 fn late_media_application_carries_source_secret_past_anchor_horizon() {
     let (mut alice, _alice_storage) = build_client(b"alice");
     let (mut carol, _carol_storage) = build_client(b"carol");
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "late media".into(),
-            description: "".into(),
-            members: vec![carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let group_id = create_with_member(&mut alice, &mut carol, b"carol", "late media");
     let start = carol.epoch(&group_id).unwrap().0;
 
     let mut on_time = vec![self_update(&mut alice, &group_id)];
@@ -147,25 +109,17 @@ fn late_media_application_carries_source_secret_past_anchor_horizon() {
     }
 
     for message in on_time {
-        carol
-            .buffer_openmls_convergence_message_at(&group_id, message, 1_000)
-            .unwrap();
+        buffer_at(&mut carol, &group_id, message, 1_000);
     }
-    carol
-        .converge_stored_openmls_messages_at(&group_id, 1_000_000)
-        .unwrap();
+    converge_at(&mut carol, &group_id, 1_000_000);
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(start + 3));
     carol.drain_events();
 
     for message in late {
-        carol
-            .buffer_openmls_convergence_message_at(&group_id, message, 2_000_000)
-            .unwrap();
+        buffer_at(&mut carol, &group_id, message, 2_000_000);
     }
     for now_ms in (3..=5).map(|step| step * 1_000_000) {
-        carol
-            .converge_stored_openmls_messages_at(&group_id, now_ms)
-            .unwrap();
+        converge_at(&mut carol, &group_id, now_ms);
     }
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(start + 7));
     assert!(
@@ -264,16 +218,4 @@ fn received_messages(
             _ => None,
         })
         .collect()
-}
-
-fn self_update(engine: &mut Engine<SqliteAccountStorage>, group_id: &GroupId) -> TransportMessage {
-    let (commit, pending) = evolution(
-        engine
-            .send(SendIntent::SelfUpdate {
-                group_id: group_id.clone(),
-            })
-            .unwrap(),
-    );
-    engine.confirm_published(pending).unwrap();
-    route(commit, group_id)
 }

@@ -47,25 +47,15 @@ fn check_historical_sender(
     let (mut bob, bob_storage) = build_client(b"bob");
     let (mut carol, _) = build_client(b"carol");
     let (mut david, _) = build_client(b"david");
-    let (group, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "historical sender".into(),
-            description: "".into(),
-            members: vec![
-                bob.fresh_key_package().unwrap(),
-                carol.fresh_key_package().unwrap(),
-            ],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected group creation, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
+    let (group, welcomes) = create_with_welcomes(
+        &mut alice,
+        "historical sender",
+        vec![
+            bob.fresh_key_package().unwrap(),
+            carol.fresh_key_package().unwrap(),
+        ],
+        vec![],
+    );
     join_raw(&mut bob, welcome_for(&welcomes, b"bob")).unwrap();
     join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
     let source_epoch = bob.epoch(&group).unwrap();
@@ -91,10 +81,8 @@ fn check_historical_sender(
     if matches!(change, MembershipChange::Rejoin) {
         // The returning device must learn its removal before accepting a
         // replacement Welcome through the normal authenticated join path.
-        bob.buffer_openmls_convergence_message_at(&group, route(removal, &group), 1_000)
-            .unwrap();
-        bob.converge_stored_openmls_messages_at(&group, 2_000_000)
-            .unwrap();
+        buffer_at(&mut bob, &group, route(removal, &group), 1_000);
+        converge_at(&mut bob, &group, 2_000_000);
     }
     if !matches!(change, MembershipChange::Remove) {
         let joining = if matches!(change, MembershipChange::Rejoin) {
@@ -102,13 +90,7 @@ fn check_historical_sender(
         } else {
             &mut david
         };
-        let invite = alice
-            .send(SendIntent::Invite {
-                group_id: group.clone(),
-                key_packages: vec![joining.fresh_key_package().unwrap()],
-                initial_admins: vec![],
-            })
-            .unwrap();
+        let invite = send_invite(&mut alice, &group, joining.fresh_key_package().unwrap());
         let (pending, welcomes) = match invite {
             SendResult::GroupEvolution {
                 pending, welcomes, ..
@@ -137,9 +119,7 @@ fn check_historical_sender(
             }
         }
         Delivery::BufferedAfterRestart => {
-            alice
-                .buffer_openmls_convergence_message_at(&group, message.clone(), 1_000)
-                .unwrap();
+            buffer_at(&mut alice, &group, message.clone(), 1_000);
             drop(alice);
             alice = build_client_with_storage(b"alice", storage.clone());
             alice.hydrate_all_stored_groups().unwrap();
