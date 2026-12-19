@@ -1135,6 +1135,24 @@ pub(crate) enum MessageCommand {
         )]
         reply_to: Option<String>,
         #[arg(
+            long = "client-token",
+            value_name = "TOKEN",
+            help = "Send at most once under this token, 1 to 128 bytes (use with --group, before the text)"
+        )]
+        #[serde(default)]
+        client_token: Option<String>,
+        #[arg(
+            long = "text-stdin",
+            help = "Read the message text from stdin, not the arguments (before the group)"
+        )]
+        #[serde(default)]
+        text_stdin: bool,
+        /// What `--text-stdin` read. The client fills it in before the command
+        /// runs or is forwarded to `wnd`, whose stdin is not the caller's.
+        #[arg(skip)]
+        #[serde(default)]
+        stdin_text: Option<String>,
+        #[arg(
             value_name = "GROUP_OR_TEXT",
             allow_hyphen_values = true,
             help = "Either GROUP TEXT... or TEXT... when --group is provided"
@@ -1165,6 +1183,16 @@ pub(crate) enum MessageCommand {
         group_id: String,
         #[arg(help = "Message id to delete; recipients hide it, but this is not secure erasure")]
         message_id: String,
+    },
+    #[command(
+        name = "send-status",
+        about = "Show what became of a message sent with --client-token"
+    )]
+    SendStatus {
+        #[arg(help = "Group id the message was sent to")]
+        group_id: String,
+        #[arg(help = "The --client-token the message was sent with")]
+        client_token: String,
     },
     #[command(
         about = "Retry pending group convergence for a group; retained events are republished, never fresh plaintext"

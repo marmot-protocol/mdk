@@ -233,6 +233,10 @@ async fn run_cli_with_secrets(
     if let Ok(caller_dir) = std::env::current_dir() {
         resolve_relative_paths(&mut cli, &caller_dir);
     }
+    // Likewise the caller's stdin: `wnd` has its own.
+    if let Err(err) = read_message_text_for_cli(&mut cli) {
+        return command_output_result(cli.json, Err(err));
+    }
 
     let home = resolve_home(cli.home.clone());
     if is_messages_subscribe(&cli) {
@@ -296,24 +300,48 @@ async fn run_cli_with_secrets(
         let explicit_daemon_socket =
             cli.socket.is_some() || std::env::var_os("WN_SOCKET").is_some();
         let json_output = cli.json;
-        match daemon::send_execute(&socket, cli, import_nsec, import_bunker).await {
-            Ok(output) => return output,
-            Err(recover) => {
-                if matches!(
-                    recover.err,
-                    daemon::DaemonClientError::RequestTooLarge { .. }
-                ) {
-                    return daemon_client_error(json_output, recover.err);
+        let mut forward_to_daemon = true;
+        if is_client_token_send(&cli) {
+            match daemon::DaemonClient::new(socket.clone()).status().await {
+                Ok(status) if status.client_token_send => {}
+                Ok(_) => {
+                    return command_output_result(
+                        json_output,
+                        Err(WnError::DaemonUnsupportedClientToken),
+                    );
                 }
-                if should_fallback_to_local_after_daemon_execute_error(
-                    explicit_daemon_socket,
-                    &recover.err,
-                ) {
-                    cli = *recover.cli;
-                    import_nsec = recover.import_nsec;
-                    import_bunker = recover.import_bunker;
-                } else {
-                    return daemon_execute_error(json_output, recover.err);
+                Err(err) => {
+                    if should_fallback_to_local_after_daemon_execute_error(
+                        explicit_daemon_socket,
+                        &err,
+                    ) {
+                        forward_to_daemon = false;
+                    } else {
+                        return daemon_execute_error(json_output, err);
+                    }
+                }
+            }
+        }
+        if forward_to_daemon {
+            match daemon::send_execute(&socket, cli, import_nsec, import_bunker).await {
+                Ok(output) => return output,
+                Err(recover) => {
+                    if matches!(
+                        recover.err,
+                        daemon::DaemonClientError::RequestTooLarge { .. }
+                    ) {
+                        return daemon_client_error(json_output, recover.err);
+                    }
+                    if should_fallback_to_local_after_daemon_execute_error(
+                        explicit_daemon_socket,
+                        &recover.err,
+                    ) {
+                        cli = *recover.cli;
+                        import_nsec = recover.import_nsec;
+                        import_bunker = recover.import_bunker;
+                    } else {
+                        return daemon_execute_error(json_output, recover.err);
+                    }
                 }
             }
         }
@@ -537,6 +565,49 @@ pub(crate) fn validate_materialized_secret_identity(
 ) -> Result<(), WnError> {
     if identity.as_deref().is_some_and(is_nostr_secret) && !nsec_stdin {
         return Err(WnError::SecretArgumentRejected { command });
+    }
+    Ok(())
+}
+
+fn is_client_token_send(cli: &Cli) -> bool {
+    matches!(
+        &cli.command,
+        Command::Message {
+            command: MessageCommand::Send {
+                client_token: Some(_),
+                ..
+            }
+        } | Command::Messages {
+            command: MessageCommand::Send {
+                client_token: Some(_),
+                ..
+            }
+        }
+    )
+}
+
+/// Read what `messages send --text-stdin` asks for from the caller's stdin
+/// into the command, before it runs here or is forwarded to `wnd`.
+fn read_message_text_for_cli(cli: &mut Cli) -> Result<(), WnError> {
+    let (Command::Message { command } | Command::Messages { command }) = &mut cli.command else {
+        return Ok(());
+    };
+    if let MessageCommand::Send {
+        group_flag,
+        text_stdin: true,
+        stdin_text,
+        args,
+        ..
+    } = command
+    {
+        let (_, text) =
+            commands::messages::message_target_and_text(group_flag.clone(), args.clone())?;
+        if !text.is_empty() {
+            return Err(WnError::TextStdinWithMessageText);
+        }
+        let mut read = String::new();
+        std::io::stdin().read_to_string(&mut read)?;
+        *stdin_text = Some(commands::messages::message_text_from_stdin(read));
     }
     Ok(())
 }
@@ -2246,6 +2317,7 @@ mod tests {
                         group_flag,
                         reply_to,
                         args,
+                        ..
                     },
             }
             | Command::Messages {
@@ -2254,10 +2326,70 @@ mod tests {
                         group_flag,
                         reply_to,
                         args,
+                        ..
                     },
             } => (group_flag, reply_to, args),
             other => panic!("expected a message send command, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn message_send_client_token_is_a_flag_only_before_the_text() {
+        let client_token = |argv: &[&str]| {
+            let cli = Cli::try_parse_from(argv.iter().copied()).expect("send args parse");
+            match cli.command {
+                Command::Messages {
+                    command:
+                        crate::MessageCommand::Send {
+                            client_token, args, ..
+                        },
+                } => (client_token, args),
+                other => panic!("expected a message send command, got {other:?}"),
+            }
+        };
+        let send = ["wn", "messages", "send", "--group", "GROUP"];
+        let (token, args) =
+            client_token(&[&send[..], &["--client-token", "alert-1", "hi"]].concat());
+        assert_eq!(token.as_deref(), Some("alert-1"));
+        assert_eq!(args, ["hi"]);
+        // After the text the flag is text, which the send then refuses.
+        let (token, args) =
+            client_token(&[&send[..], &["hi", "--client-token", "alert-1"]].concat());
+        assert_eq!(token, None);
+        assert_eq!(args, ["hi", "--client-token", "alert-1"]);
+    }
+
+    #[test]
+    fn text_stdin_rejects_missing_group_or_extra_text_before_reading_stdin() {
+        let mut missing_group =
+            Cli::try_parse_from(["wn", "messages", "send", "--text-stdin"]).expect("parse");
+        let err = super::read_message_text_for_cli(&mut missing_group).unwrap_err();
+        assert_eq!(super::wn_error_json(&err)["code"], "missing_group_id");
+
+        let mut extra_with_flag = Cli::try_parse_from([
+            "wn",
+            "messages",
+            "send",
+            "--text-stdin",
+            "--group",
+            "GROUP",
+            "extra",
+        ])
+        .expect("parse");
+        let err = super::read_message_text_for_cli(&mut extra_with_flag).unwrap_err();
+        assert_eq!(
+            super::wn_error_json(&err)["code"],
+            "text_stdin_with_message_text"
+        );
+
+        let mut extra_positional =
+            Cli::try_parse_from(["wn", "messages", "send", "--text-stdin", "GROUP", "extra"])
+                .expect("parse");
+        let err = super::read_message_text_for_cli(&mut extra_positional).unwrap_err();
+        assert_eq!(
+            super::wn_error_json(&err)["code"],
+            "text_stdin_with_message_text"
+        );
     }
 
     #[test]
