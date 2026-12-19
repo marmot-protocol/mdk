@@ -3,10 +3,59 @@
 
 use std::time::{Duration, Instant};
 
+use marmot_account::AccountSummary;
 use nostr_directory::MEMBER_PREWARM_CACHE_TTL;
 use nostr_directory::MemberResolutionPurpose;
+use nostr_directory::MemberResolutionStatus::{
+    Incomplete, InvalidKeyPackage, MissingInboxRoute, MissingKeyPackage, Selected,
+};
+use nostr_directory::error::DirectoryError;
 use nostr_directory::{MemberResolutionOutcome, MemberResolutionPolicy, MemberResolutionStatus};
 use nostr_sdk::prelude::FinalizeEvent;
+
+fn group_request(name: &str) -> cgka_traits::engine::CreateGroupRequest {
+    cgka_traits::engine::CreateGroupRequest {
+        name: name.into(),
+        description: String::new(),
+        members: Vec::new(),
+        required_features: Vec::new(),
+        app_components: Vec::new(),
+        initial_admins: Vec::new(),
+    }
+}
+
+fn resolve(
+    app: &crate::MarmotApp,
+    members: Vec<String>,
+    requirements: &cgka_engine::key_package::KeyPackageRequirements,
+    policy: MemberResolutionPolicy,
+) -> impl Future<Output = Result<nostr_directory::ResolvedMemberKeyPackages, DirectoryError>> {
+    crate::client::boxed(|| async move {
+        app.directory()
+            .resolve_compatible_member_key_packages(
+                members,
+                requirements,
+                MemberResolutionPurpose::Commit,
+                policy,
+            )
+            .await
+    })
+}
+
+fn member_ids(accounts: &[AccountSummary]) -> Vec<String> {
+    accounts
+        .iter()
+        .map(|account| account.account_id_hex.clone())
+        .collect()
+}
+
+fn expected_outcomes<const N: usize>(
+    accounts: &[AccountSummary],
+    order: [usize; N],
+    statuses: [MemberResolutionStatus; N],
+) -> [MemberResolutionOutcome; N] {
+    std::array::from_fn(|i| outcome(&accounts[order[i]].account_id_hex, statuses[i]))
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn member_batch_settles_with_a_stalled_handshake() {
@@ -166,7 +215,6 @@ fn resolve_with_stalled_relay(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn partial_members_stay_fresh() {
-    use nostr_directory::error::DirectoryError;
     use transport_nostr_adapter::{KIND_MARMOT_INBOX_RELAY_LIST, KIND_MARMOT_KEY_PACKAGE};
 
     let (_directory, app, accounts, fetcher) =
@@ -174,14 +222,7 @@ async fn partial_members_stay_fresh() {
     let client = crate::tests::client_on_app_relay_plane(&app, &accounts[0].label).await;
     let requirements = client
         .runtime
-        .create_key_package_requirements(&cgka_traits::engine::CreateGroupRequest {
-            name: "partial resolution".into(),
-            description: String::new(),
-            members: Vec::new(),
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
+        .create_key_package_requirements(&group_request("partial resolution"))
         .unwrap();
     let ordered = [2, 4, 1, 0, 3];
     let mut members = ordered
@@ -192,18 +233,16 @@ async fn partial_members_stay_fresh() {
     members.push(accounts[4].account_id_hex.clone());
 
     fetcher.requests.lock().unwrap().clear();
-    let invalid_request = app
-        .directory()
-        .resolve_compatible_member_key_packages(
-            vec![
-                accounts[0].account_id_hex.clone(),
-                "not-a-public-key-or-label".into(),
-            ],
-            &requirements,
-            MemberResolutionPurpose::Commit,
-            MemberResolutionPolicy::Partial,
-        )
-        .await;
+    let invalid_request = resolve(
+        &app,
+        vec![
+            accounts[0].account_id_hex.clone(),
+            "not-a-public-key-or-label".into(),
+        ],
+        &requirements,
+        MemberResolutionPolicy::Partial,
+    )
+    .await;
     assert!(matches!(
         invalid_request,
         Err(DirectoryError::InvalidPublicKey)
@@ -225,34 +264,28 @@ async fn partial_members_stay_fresh() {
             .unwrap()
             .content = "not-base64".into();
     }
-    let partial = app
-        .directory()
-        .resolve_compatible_member_key_packages(
-            members.clone(),
-            &requirements,
-            MemberResolutionPurpose::Commit,
-            MemberResolutionPolicy::Partial,
-        )
-        .await
-        .unwrap();
+    let partial = resolve(
+        &app,
+        members.clone(),
+        &requirements,
+        MemberResolutionPolicy::Partial,
+    )
+    .await
+    .unwrap();
     assert_eq!(partial.stats.unique_members, 5);
     assert_eq!(
         partial.member_outcomes,
-        ordered
-            .into_iter()
-            .zip([
-                MemberResolutionStatus::InvalidKeyPackage,
-                MemberResolutionStatus::Selected,
-                MemberResolutionStatus::MissingKeyPackage,
-                MemberResolutionStatus::Selected,
-                MemberResolutionStatus::MissingInboxRoute,
-            ])
-            .map(|(index, status)| MemberResolutionOutcome {
-                account_id_hex: accounts[index].account_id_hex.clone(),
-                status,
-                selected_device_count: u32::from(status == MemberResolutionStatus::Selected),
-            })
-            .collect::<Vec<_>>()
+        expected_outcomes(
+            &accounts,
+            ordered,
+            [
+                InvalidKeyPackage,
+                Selected,
+                MissingKeyPackage,
+                Selected,
+                MissingInboxRoute
+            ]
+        )
     );
     assert_eq!(
         partial
@@ -270,15 +303,13 @@ async fn partial_members_stay_fresh() {
         ]
     );
 
-    let atomic = app
-        .directory()
-        .resolve_compatible_member_key_packages(
-            members.clone(),
-            &requirements,
-            MemberResolutionPurpose::Commit,
-            MemberResolutionPolicy::Atomic,
-        )
-        .await;
+    let atomic = resolve(
+        &app,
+        members.clone(),
+        &requirements,
+        MemberResolutionPolicy::Atomic,
+    )
+    .await;
     assert!(matches!(
         atomic,
         Err(DirectoryError::InvalidKeyPackageEvent(_))
@@ -289,16 +320,14 @@ async fn partial_members_stay_fresh() {
         .lock()
         .unwrap()
         .retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE);
-    let absent = app
-        .directory()
-        .resolve_compatible_member_key_packages(
-            members.clone(),
-            &requirements,
-            MemberResolutionPurpose::Commit,
-            MemberResolutionPolicy::Partial,
-        )
-        .await
-        .unwrap();
+    let absent = resolve(
+        &app,
+        members.clone(),
+        &requirements,
+        MemberResolutionPolicy::Partial,
+    )
+    .await
+    .unwrap();
     assert!(
         absent.key_packages.is_empty(),
         "cached selections cannot authorize another invitation"
@@ -308,57 +337,45 @@ async fn partial_members_stay_fresh() {
     // members it never read a valid package for have none.
     assert_eq!(
         absent.member_outcomes,
-        ordered
-            .into_iter()
-            .zip([
-                MemberResolutionStatus::MissingKeyPackage,
-                MemberResolutionStatus::Incomplete,
-                MemberResolutionStatus::MissingKeyPackage,
-                MemberResolutionStatus::Incomplete,
-                MemberResolutionStatus::Incomplete,
-            ])
-            .map(|(index, status)| MemberResolutionOutcome {
-                account_id_hex: accounts[index].account_id_hex.clone(),
-                status,
-                selected_device_count: 0,
-            })
-            .collect::<Vec<_>>()
+        expected_outcomes(
+            &accounts,
+            ordered,
+            [
+                MissingKeyPackage,
+                Incomplete,
+                MissingKeyPackage,
+                Incomplete,
+                Incomplete
+            ]
+        )
     );
 
     *fetcher.failing_single_author.lock().unwrap() = Some(accounts[4].account_id_hex.clone());
-    let incomplete = app
-        .directory()
-        .resolve_compatible_member_key_packages(
-            vec![accounts[4].account_id_hex.clone()],
-            &requirements,
-            MemberResolutionPurpose::Commit,
-            MemberResolutionPolicy::Partial,
-        )
-        .await
-        .unwrap();
+    let incomplete = resolve(
+        &app,
+        vec![accounts[4].account_id_hex.clone()],
+        &requirements,
+        MemberResolutionPolicy::Partial,
+    )
+    .await
+    .unwrap();
     assert!(incomplete.key_packages.is_empty());
     assert_eq!(
         incomplete.member_outcomes,
-        vec![MemberResolutionOutcome {
-            account_id_hex: accounts[4].account_id_hex.clone(),
-            status: MemberResolutionStatus::Incomplete,
-            selected_device_count: 0,
-        }]
+        [outcome(&accounts[4].account_id_hex, Incomplete)]
     );
     *fetcher.failing_single_author.lock().unwrap() = None;
 
     let (entered, release) = fetcher.hold_fetches();
     let lookup_app = app.clone();
     let lookup = tokio::spawn(async move {
-        lookup_app
-            .directory()
-            .resolve_compatible_member_key_packages(
-                members,
-                &requirements,
-                MemberResolutionPurpose::Commit,
-                MemberResolutionPolicy::Partial,
-            )
-            .await
+        resolve(
+            &lookup_app,
+            members,
+            &requirements,
+            MemberResolutionPolicy::Partial,
+        )
+        .await
     });
     entered.notified().await;
     app.close_storage().unwrap();
@@ -406,61 +423,13 @@ async fn discovery_recovery_refreshes_routes_for_fresh_commit_resolution() {
 async fn member_recovery_journals_malformed_replacement() {
     let (_directory, app, accounts, fetcher) =
         crate::tests::member_resolution_fixture(1, false).await;
-    let owner = app
-        .account_home()
-        .create_account("availability-owner")
-        .unwrap();
-    app.directory()
-        .remember_directory_follow_list_for_test(
-            &owner.account_id_hex,
-            &nostr_directory::FetchedFollowList {
-                follows: vec![accounts[0].account_id_hex.clone()],
-                source_relays: Vec::new(),
-                created_at: 0,
-            },
-        )
-        .unwrap();
+    let owner = super::following_owner(&app, &accounts);
     app.directory()
         .prewarm_group_member_key_packages(&[accounts[0].account_id_hex.as_str()])
         .await
         .unwrap();
 
-    let replacement = {
-        let mut replacement = fetcher
-            .events
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|event| {
-                event.kind == transport_nostr_adapter::KIND_MARMOT_KEY_PACKAGE
-                    && event.pubkey == accounts[0].account_id_hex
-            })
-            .unwrap()
-            .clone();
-        replacement.id = "ff".repeat(32);
-        replacement.created_at = replacement.created_at.saturating_add(1);
-        replacement.content = "not-base64".into();
-        let signed = nostr_sdk::prelude::EventBuilder::new(
-            nostr_sdk::prelude::Kind::from(replacement.kind as u16),
-            replacement.content.clone(),
-        )
-        .tags(
-            replacement
-                .tags
-                .iter()
-                .map(|tag| nostr_sdk::prelude::Tag::parse(tag.clone()).unwrap()),
-        )
-        .custom_created_at(nostr_sdk::prelude::Timestamp::from_secs(
-            replacement.created_at,
-        ))
-        .finalize(
-            &app.account_home()
-                .load_signing_keys(&accounts[0].label)
-                .unwrap(),
-        )
-        .unwrap();
-        transport_nostr_peeler::NostrTransportEvent::from_nostr_event(&signed).unwrap()
-    };
+    let replacement = super::malformed_replacement(&app, &accounts[0], &fetcher);
     fetcher.events.lock().unwrap().push(replacement.clone());
     let _ = app
         .directory()
@@ -484,7 +453,7 @@ async fn member_recovery_journals_malformed_replacement() {
         app.directory()
             .prewarm_group_member_key_packages(&[accounts[0].account_id_hex.as_str()])
             .await,
-        Err(nostr_directory::error::DirectoryError::DirectoryLookupIncomplete(_))
+        Err(DirectoryError::DirectoryLookupIncomplete(_))
     ));
     let page = app
         .directory()
@@ -572,46 +541,26 @@ async fn resolve_past_held_fetch(
     let requirements = crate::tests::client_on_app_relay_plane(app, requester)
         .await
         .runtime
-        .create_key_package_requirements(&cgka_traits::engine::CreateGroupRequest {
-            name: "held fetch".into(),
-            description: String::new(),
-            members: Vec::new(),
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
+        .create_key_package_requirements(&group_request("held fetch"))
         .unwrap();
     tokio::time::pause();
     fetcher.never_answer(held);
 
     let started = tokio::time::Instant::now();
-    let partial = app
-        .directory()
-        .resolve_compatible_member_key_packages(
-            members.clone(),
-            &requirements,
-            MemberResolutionPurpose::Commit,
-            MemberResolutionPolicy::Partial,
-        )
-        .await
-        .unwrap();
+    let partial = resolve(
+        app,
+        members.clone(),
+        &requirements,
+        MemberResolutionPolicy::Partial,
+    )
+    .await
+    .unwrap();
     let partial_elapsed = started.elapsed();
 
     let started = tokio::time::Instant::now();
-    let atomic = app
-        .directory()
-        .resolve_compatible_member_key_packages(
-            members,
-            &requirements,
-            MemberResolutionPurpose::Commit,
-            MemberResolutionPolicy::Atomic,
-        )
-        .await;
+    let atomic = resolve(app, members, &requirements, MemberResolutionPolicy::Atomic).await;
     assert!(
-        matches!(
-            atomic,
-            Err(nostr_directory::error::DirectoryError::DirectoryLookupIncomplete(_))
-        ),
+        matches!(atomic, Err(DirectoryError::DirectoryLookupIncomplete(_))),
         "Atomic resolution must fail incomplete"
     );
     assert!(started.elapsed() >= RESOLUTION_BUDGET);
@@ -700,10 +649,7 @@ fn partial_resolution_keeps_a_finished_retry_beside_a_held_one() {
             .reject_multi_author
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let held_author = accounts[1].account_id_hex.clone();
-        let members = accounts
-            .iter()
-            .map(|account| account.account_id_hex.clone())
-            .collect::<Vec<_>>();
+        let members = member_ids(&accounts);
 
         let (outcomes, elapsed) = resolve_past_held_fetch(
             &app,
@@ -722,20 +668,7 @@ fn partial_resolution_keeps_a_finished_retry_beside_a_held_one() {
 
         assert_eq!(
             outcomes,
-            vec![
-                outcome(
-                    &accounts[0].account_id_hex,
-                    MemberResolutionStatus::Selected
-                ),
-                outcome(
-                    &accounts[1].account_id_hex,
-                    MemberResolutionStatus::Incomplete
-                ),
-                outcome(
-                    &accounts[2].account_id_hex,
-                    MemberResolutionStatus::Selected
-                ),
-            ]
+            expected_outcomes(&accounts, [0, 1, 2], [Selected, Incomplete, Selected])
         );
         assert_ends_at(elapsed, FIRST_HOP_CUT_OFF);
     });
@@ -788,14 +721,7 @@ fn a_hop_judges_relay_list_freshness_when_it_ends() {
         let requirements = crate::tests::client_on_app_relay_plane(&app, &accounts[0].label)
             .await
             .runtime
-            .create_key_package_requirements(&cgka_traits::engine::CreateGroupRequest {
-                name: "hop freshness".into(),
-                description: String::new(),
-                members: Vec::new(),
-                required_features: Vec::new(),
-                app_components: Vec::new(),
-                initial_admins: Vec::new(),
-            })
+            .create_key_package_requirements(&group_request("hop freshness"))
             .unwrap();
         tokio::time::pause();
         tokio::spawn(async move {
@@ -803,24 +729,19 @@ fn a_hop_judges_relay_list_freshness_when_it_ends() {
             clock.fetch_add(10, std::sync::atomic::Ordering::SeqCst);
         });
 
-        let atomic = app
-            .directory()
-            .resolve_compatible_member_key_packages(
-                accounts
-                    .iter()
-                    .map(|account| account.account_id_hex.clone())
-                    .collect(),
-                &requirements,
-                MemberResolutionPurpose::Commit,
-                MemberResolutionPolicy::Atomic,
-            )
-            .await;
+        let atomic = resolve(
+            &app,
+            member_ids(&accounts),
+            &requirements,
+            MemberResolutionPolicy::Atomic,
+        )
+        .await;
 
         // The finished lookup gives a verdict: member 0 has no inbox route.
         assert!(
             matches!(
                 atomic,
-                Err(nostr_directory::error::DirectoryError::MissingMemberInboxRoute(ref account))
+                Err(DirectoryError::MissingMemberInboxRoute(ref account))
                     if *account == member
             ),
             "{:?}",
@@ -845,10 +766,7 @@ fn partial_resolution_passes_a_held_outbox_hop() {
             !(event.kind == transport_nostr_adapter::KIND_MARMOT_KEY_PACKAGE
                 && event.pubkey == without_package)
         });
-        let members = accounts
-            .iter()
-            .map(|account| account.account_id_hex.clone())
-            .collect::<Vec<_>>();
+        let members = member_ids(&accounts);
 
         let (outcomes, elapsed) =
             resolve_past_held_fetch(&app, &fetcher, &accounts[0].label, members, |request| {
@@ -862,17 +780,11 @@ fn partial_resolution_passes_a_held_outbox_hop() {
 
         assert_eq!(
             outcomes,
-            vec![
-                outcome(
-                    &accounts[0].account_id_hex,
-                    MemberResolutionStatus::Selected
-                ),
-                outcome(
-                    &accounts[1].account_id_hex,
-                    MemberResolutionStatus::Incomplete
-                ),
-                outcome(&without_package, MemberResolutionStatus::MissingKeyPackage),
-            ]
+            expected_outcomes(
+                &accounts,
+                [0, 1, 2],
+                [Selected, Incomplete, MissingKeyPackage]
+            )
         );
         assert_ends_at(elapsed, OUTBOX_HOP_CUT_OFF);
         let remembered_inbox = |account: &str| {
@@ -901,10 +813,7 @@ fn partial_resolution_passes_a_held_key_package_batch() {
         // split-b.
         let (_directory, app, accounts, fetcher) =
             crate::tests::member_resolution_fixture(3, true).await;
-        let members = accounts
-            .iter()
-            .map(|account| account.account_id_hex.clone())
-            .collect::<Vec<_>>();
+        let members = member_ids(&accounts);
 
         let (outcomes, elapsed) =
             resolve_past_held_fetch(&app, &fetcher, &accounts[0].label, members, |request| {
@@ -918,20 +827,7 @@ fn partial_resolution_passes_a_held_key_package_batch() {
 
         assert_eq!(
             outcomes,
-            vec![
-                outcome(
-                    &accounts[0].account_id_hex,
-                    MemberResolutionStatus::Selected
-                ),
-                outcome(
-                    &accounts[1].account_id_hex,
-                    MemberResolutionStatus::Incomplete
-                ),
-                outcome(
-                    &accounts[2].account_id_hex,
-                    MemberResolutionStatus::Selected
-                ),
-            ]
+            expected_outcomes(&accounts, [0, 1, 2], [Selected, Incomplete, Selected])
         );
         assert_ends_at(elapsed, KEY_PACKAGE_BATCH_CUT_OFF);
     });
@@ -1121,8 +1017,6 @@ async fn discovery_indexers_are_not_read_when_runtime_relays_serve_the_inbox() {
 /// verdict is the one the relays that answered support, not a lookup to
 /// retry forever.
 async fn unanswered_indexers_leave_the_answered_relays_verdict() {
-    use nostr_directory::error::DirectoryError;
-
     let (_directory, app, account_id, fetcher) = member_with_relay_lists_only_on_indexer().await;
     fetcher.leave_unanswered("wss://indexer.example");
 

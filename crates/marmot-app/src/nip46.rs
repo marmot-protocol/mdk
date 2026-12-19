@@ -218,6 +218,19 @@ struct Data {
     account: Option<String>,
     registration: Option<Weak<dyn crate::ExternalAccountSigner>>,
 }
+impl Data {
+    fn require_approval(&self) -> Result<()> {
+        if self
+            .approved
+            .as_ref()
+            .is_some_and(Nip46Permissions::is_current)
+        {
+            Ok(())
+        } else {
+            Err(Nip46Error::PermissionApprovalRequired)
+        }
+    }
+}
 struct Shared {
     data: Mutex<Data>,
     owner: Weak<()>,
@@ -642,13 +655,7 @@ impl Nip46Session {
     pub fn uri(&self) -> Result<String> {
         let data = lock(&self.core.shared.data);
         Shared::check(&data, data.status.generation)?;
-        if !data
-            .approved
-            .as_ref()
-            .is_some_and(Nip46Permissions::is_current)
-        {
-            return Err(Nip46Error::PermissionApprovalRequired);
-        }
+        data.require_approval()?;
         protocol::uri(&data, &data.relays)
     }
     pub(crate) fn bind_account(
@@ -902,13 +909,7 @@ impl Nip46Session {
         {
             let mut data = lock(&self.core.shared.data);
             Shared::check(&data, data.status.generation)?;
-            if !data
-                .approved
-                .as_ref()
-                .is_some_and(Nip46Permissions::is_current)
-            {
-                return Err(Nip46Error::PermissionApprovalRequired);
-            }
+            data.require_approval()?;
             if data.status.state == Nip46State::Disconnected
                 && !matches!(
                     operation,

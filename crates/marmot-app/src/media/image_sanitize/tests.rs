@@ -109,6 +109,30 @@ fn webp_container(chunks: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
+fn jpeg_with_exif(orientation: u8, big_endian: bool, secret: &[u8]) -> Vec<u8> {
+    let mut jpeg = vec![0xFF, 0xD8];
+    let mut exif = EXIF_HEADER.to_vec();
+    exif.extend(build_rich_exif_tiff(Some(orientation), big_endian, secret));
+    jpeg.extend(jpeg_segment(0xE1, &exif));
+    jpeg.extend_from_slice(&JPEG_2X1[2..]);
+    jpeg
+}
+
+#[track_caller]
+fn assert_2x1(bytes: &[u8], mime: &str) {
+    let inspected = inspect_image(bytes).unwrap();
+    assert_eq!(inspected.mime, mime);
+    assert_eq!((inspected.width, inspected.height), (2, 1));
+}
+
+#[track_caller]
+fn assert_unchanged(bytes: &[u8]) {
+    assert!(matches!(
+        sanitize_image_bytes(bytes).unwrap(),
+        Cow::Borrowed(_)
+    ));
+}
+
 #[test]
 fn jpeg_strips_exif_xmp_iptc_mpf_com_jfif_thumbnail_and_trailing_bytes() {
     let base = JPEG_2X1;
@@ -176,9 +200,7 @@ fn jpeg_strips_exif_xmp_iptc_mpf_com_jfif_thumbnail_and_trailing_bytes() {
     assert!(contains_subslice(&cleaned, adobe_payload));
     assert!(contains_subslice(&cleaned, b"JFIF\0"));
 
-    let inspected = inspect_image(&cleaned).unwrap();
-    assert_eq!(inspected.mime, "image/jpeg");
-    assert_eq!((inspected.width, inspected.height), (2, 1));
+    assert_2x1(&cleaned, "image/jpeg");
 
     // Idempotent and zero-copy on second pass.
     let second = sanitize_image_bytes(&cleaned).unwrap();
@@ -188,19 +210,9 @@ fn jpeg_strips_exif_xmp_iptc_mpf_com_jfif_thumbnail_and_trailing_bytes() {
 
 #[test]
 fn jpeg_preserves_canonical_orientation_only_for_non_default_orientations() {
-    let base = JPEG_2X1;
-
     for orient in 2_u8..=8 {
         for big_endian in [false, true] {
-            let mut jpeg = vec![0xFF, 0xD8];
-            let mut exif = EXIF_HEADER.to_vec();
-            exif.extend(build_rich_exif_tiff(
-                Some(orient),
-                big_endian,
-                b"GPS:48.8566,2.3522;SecretCamera\0",
-            ));
-            jpeg.extend(jpeg_segment(0xE1, &exif));
-            jpeg.extend_from_slice(&base[2..]);
+            let jpeg = jpeg_with_exif(orient, big_endian, b"GPS:48.8566,2.3522;SecretCamera\0");
 
             let cleaned = sanitize_image_bytes(&jpeg).unwrap();
             assert!(!contains_subslice(&cleaned, b"GPS:48.8566"));
@@ -217,9 +229,7 @@ fn jpeg_preserves_canonical_orientation_only_for_non_default_orientations() {
                 Some(orient),
                 "orientation {orient}, big_endian={big_endian}"
             );
-            let inspected = inspect_image(&cleaned).unwrap();
-            assert_eq!(inspected.mime, "image/jpeg");
-            assert_eq!((inspected.width, inspected.height), (2, 1));
+            assert_2x1(&cleaned, "image/jpeg");
 
             // Second pass hits the zero-copy Unchanged fast path.
             let second = sanitize_image_bytes(&cleaned).unwrap();
@@ -330,15 +340,10 @@ fn png_strips_metadata_chunks_preserves_color_apng_and_canonical_orientation() {
         u32::from_be_bytes(canonical_exif[34..38].try_into().unwrap()),
         crc_hasher.finalize()
     );
-    let inspected = inspect_image(&cleaned).unwrap();
-    assert_eq!(inspected.mime, "image/png");
-    assert_eq!((inspected.width, inspected.height), (2, 1));
+    assert_2x1(&cleaned, "image/png");
 
     // Second pass is zero-copy Unchanged.
-    assert!(matches!(
-        sanitize_image_bytes(&cleaned).unwrap(),
-        Cow::Borrowed(_)
-    ));
+    assert_unchanged(&cleaned);
 }
 
 #[test]
@@ -375,13 +380,8 @@ fn webp_strips_exif_and_xmp_downgrades_simple_and_preserves_iccp_orientation_and
     ] {
         assert!(!contains_subslice(&cleaned1, secret));
     }
-    let inspected1 = inspect_image(&cleaned1).unwrap();
-    assert_eq!(inspected1.mime, "image/webp");
-    assert_eq!((inspected1.width, inspected1.height), (2, 1));
-    assert!(matches!(
-        sanitize_image_bytes(&cleaned1).unwrap(),
-        Cow::Borrowed(_)
-    ));
+    assert_2x1(&cleaned1, "image/webp");
+    assert_unchanged(&cleaned1);
 
     // Case 2: Extended WebP with ICCP + EXIF (Orientation=8 + GPS) + XMP -> keeps ICCP + canonical EXIF.
     let mut vp8x_iccp_exif = vec![0x2C, 0, 0, 0]; // ICCP | EXIF | XMP
@@ -406,13 +406,8 @@ fn webp_strips_exif_and_xmp_downgrades_simple_and_preserves_iccp_orientation_and
     assert_eq!(cleaned2[20], 0x28);
     let canonical_webp_exif = minimal_webp_exif_chunk(8);
     assert!(cleaned2.ends_with(&canonical_webp_exif));
-    let inspected2 = inspect_image(&cleaned2).unwrap();
-    assert_eq!(inspected2.mime, "image/webp");
-    assert_eq!((inspected2.width, inspected2.height), (2, 1));
-    assert!(matches!(
-        sanitize_image_bytes(&cleaned2).unwrap(),
-        Cow::Borrowed(_)
-    ));
+    assert_2x1(&cleaned2, "image/webp");
+    assert_unchanged(&cleaned2);
 
     // Case 3: Animated WebP with a hidden metadata sub-chunk inside ANMF.
     let mut vp8x_anim = vec![0x0A, 0, 0, 0]; // ANIM | EXIF
@@ -476,28 +471,14 @@ fn gif_strips_comments_xmp_magic_trailer_and_keeps_netscape_looping() {
     assert!(contains_subslice(&cleaned, netscape));
     assert_eq!(cleaned.last(), Some(&0x3B));
 
-    let inspected = inspect_image(&cleaned).unwrap();
-    assert_eq!(inspected.mime, "image/gif");
-    assert_eq!((inspected.width, inspected.height), (2, 1));
-    assert!(matches!(
-        sanitize_image_bytes(&cleaned).unwrap(),
-        Cow::Borrowed(_)
-    ));
+    assert_2x1(&cleaned, "image/gif");
+    assert_unchanged(&cleaned);
 }
 
 #[test]
 fn streaming_file_plan_matches_in_memory_and_honors_cancellation() {
     let dir = tempfile::tempdir().unwrap();
-    let base = JPEG_2X1;
-    let mut jpeg = vec![0xFF, 0xD8];
-    let mut exif = EXIF_HEADER.to_vec();
-    exif.extend(build_rich_exif_tiff(
-        Some(6),
-        false,
-        b"GPS:37.3346,-122.0090;StreamingSecret\0",
-    ));
-    jpeg.extend(jpeg_segment(0xE1, &exif));
-    jpeg.extend_from_slice(&base[2..]);
+    let jpeg = jpeg_with_exif(6, false, b"GPS:37.3346,-122.0090;StreamingSecret\0");
     let path = dir.path().join("photo.jpg");
     std::fs::write(&path, &jpeg).unwrap();
 

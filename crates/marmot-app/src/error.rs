@@ -1300,11 +1300,11 @@ mod directory_error_tests {
         let json = || serde_json::from_str::<u8>("x").unwrap_err();
         let hex = || hex::decode("zz").unwrap_err();
         let io = || std::io::Error::other("disk");
-        let carry = |app_error: AppError| {
-            let directory_error = DirectoryError::from(app_error);
+        fn carry(make: impl Fn() -> AppError) -> (DirectoryError, AppError) {
+            let directory_error = DirectoryError::from(make());
             assert!(matches!(directory_error, DirectoryError::Resource(_)));
-            directory_error
-        };
+            (directory_error, make())
+        }
         vec![
             (
                 DirectoryError::InvalidKeyPackageEvent("tag".into()),
@@ -1394,43 +1394,17 @@ mod directory_error_tests {
             ),
             // App failures that reach directory code through a resource call:
             // account lookup,
-            (
-                carry(AppError::from(AccountHomeError::UnknownAccount(
-                    "alice".into(),
-                ))),
-                AppError::from(AccountHomeError::UnknownAccount("alice".into())),
-            ),
+            carry(|| AccountHomeError::UnknownAccount("alice".into()).into()),
             // the cache key's signing or external secret,
-            (
-                carry(AppError::from(AccountHomeError::SecretNotFound(
-                    "alice".into(),
-                ))),
-                AppError::from(AccountHomeError::SecretNotFound("alice".into())),
-            ),
-            (
-                carry(AppError::from(AccountHomeError::SecretStoreUnavailable(
-                    "keychain".into(),
-                ))),
-                AppError::from(AccountHomeError::SecretStoreUnavailable("keychain".into())),
-            ),
+            carry(|| AccountHomeError::SecretNotFound("alice".into()).into()),
+            carry(|| AccountHomeError::SecretStoreUnavailable("keychain".into()).into()),
             // closed app storage,
-            (
-                carry(AppError::Storage(StorageError::Closed(
-                    "app storage".into(),
-                ))),
-                AppError::Storage(StorageError::Closed("app storage".into())),
-            ),
+            carry(|| AppError::Storage(StorageError::Closed("app storage".into()))),
             // a cache or shared-storage open, and its salt file,
-            (
-                carry(AppError::Sqlite(sqlite_busy())),
-                AppError::Sqlite(sqlite_busy()),
-            ),
-            (carry(AppError::Io(io())), AppError::Io(io())),
+            carry(|| AppError::Sqlite(sqlite_busy())),
+            carry(|| AppError::Io(io())),
             // and the block list.
-            (
-                carry(AppError::BlockListUnavailable),
-                AppError::BlockListUnavailable,
-            ),
+            carry(|| AppError::BlockListUnavailable),
         ]
     }
 
@@ -1502,26 +1476,21 @@ mod directory_error_tests {
                 None,
             ))
         };
+        let io = |kind, message: &'static str| AppError::Io(std::io::Error::new(kind, message));
+        let session_storage = |error| {
+            AppError::Session(marmot_session::SessionError::from(EngineError::Storage(
+                error,
+            )))
+        };
 
         let transient = [
             AppError::Storage(StorageError::Busy("locked".into())),
             sqlite(rusqlite::ffi::SQLITE_BUSY),
             sqlite(rusqlite::ffi::SQLITE_LOCKED),
-            AppError::Io(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "interrupted",
-            )),
-            AppError::Io(std::io::Error::new(
-                std::io::ErrorKind::WouldBlock,
-                "would block",
-            )),
-            AppError::Io(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "timed out",
-            )),
-            AppError::Session(marmot_session::SessionError::from(EngineError::Storage(
-                StorageError::Busy("engine busy".into()),
-            ))),
+            io(std::io::ErrorKind::Interrupted, "interrupted"),
+            io(std::io::ErrorKind::WouldBlock, "would block"),
+            io(std::io::ErrorKind::TimedOut, "timed out"),
+            session_storage(StorageError::Busy("engine busy".into())),
             AppError::Account(AccountError::Engine(EngineError::Storage(
                 StorageError::Busy("account engine busy".into()),
             ))),
@@ -1560,19 +1529,10 @@ mod directory_error_tests {
             }),
             sqlite(rusqlite::ffi::SQLITE_CORRUPT),
             sqlite(rusqlite::ffi::SQLITE_FULL),
-            AppError::Io(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "denied",
-            )),
-            AppError::Session(marmot_session::SessionError::from(EngineError::Storage(
-                StorageError::Closed("closed".into()),
-            ))),
-            AppError::Session(marmot_session::SessionError::from(EngineError::Storage(
-                StorageError::Corruption("corrupt".into()),
-            ))),
-            AppError::Session(marmot_session::SessionError::from(EngineError::Storage(
-                StorageError::Backend("backend".into()),
-            ))),
+            io(std::io::ErrorKind::PermissionDenied, "denied"),
+            session_storage(StorageError::Closed("closed".into())),
+            session_storage(StorageError::Corruption("corrupt".into())),
+            session_storage(StorageError::Backend("backend".into())),
         ];
         for error in fatal {
             assert!(

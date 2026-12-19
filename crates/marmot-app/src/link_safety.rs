@@ -620,34 +620,21 @@ mod tests {
 
     #[test]
     fn display_host_has_both_forms_without_hidden_characters() {
-        assert_eq!(
-            display_host_of("<https://аpple.com/x>"),
-            Some(LinkDisplayHost {
-                ascii: "xn--pple-43d.com".into(),
-                unicode: "аpple.com".into(),
-            })
-        );
-        assert_eq!(
-            display_host_of("<https://Example.COM/>"),
-            Some(LinkDisplayHost {
-                ascii: "example.com".into(),
-                unicode: "example.com".into(),
-            })
-        );
-        assert_eq!(
-            display_host_of("<http://[::1]:8080/>"),
-            Some(LinkDisplayHost {
-                ascii: "[::1]".into(),
-                unicode: "[::1]".into(),
-            })
-        );
-        assert_eq!(
-            display_host_of("<mailto:alice@аpple.com>"),
-            Some(LinkDisplayHost {
-                ascii: "xn--pple-43d.com".into(),
-                unicode: "аpple.com".into(),
-            })
-        );
+        for (markdown, ascii, unicode) in [
+            ("<https://аpple.com/x>", "xn--pple-43d.com", "аpple.com"),
+            ("<https://Example.COM/>", "example.com", "example.com"),
+            ("<http://[::1]:8080/>", "[::1]", "[::1]"),
+            ("<mailto:alice@аpple.com>", "xn--pple-43d.com", "аpple.com"),
+        ] {
+            assert_eq!(
+                display_host_of(markdown),
+                Some(LinkDisplayHost {
+                    ascii: ascii.into(),
+                    unicode: unicode.into()
+                }),
+                "{markdown}"
+            );
+        }
         assert_eq!(display_host_of("[x](mailto:?subject=hi)"), None);
         // IDNA drops a zero-width space from a host before it is shown.
         assert_eq!(

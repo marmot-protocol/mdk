@@ -219,46 +219,24 @@ fn ciphertext_digest_plaintext_digest_and_length_are_verified_independently() {
     )
     .unwrap();
     let plaintext_directory = directory.path().join("never-created-plaintext");
-    assert!(
+    let decrypt = |file: &PrivateMediaFile, digest| {
         decrypt_file(
-            &encrypted,
+            file,
             &plaintext_directory,
             &key,
             &nonce,
             b"metadata",
-            [0; 32],
-            &control
+            digest,
+            &control,
         )
-        .is_err()
-    );
+    };
+    assert!(decrypt(&encrypted, [0; 32]).is_err());
     let digest = encrypted.digest;
     encrypted.digest = [0; 32];
-    assert!(
-        decrypt_file(
-            &encrypted,
-            &plaintext_directory,
-            &key,
-            &nonce,
-            b"metadata",
-            source.digest,
-            &control
-        )
-        .is_err()
-    );
+    assert!(decrypt(&encrypted, source.digest).is_err());
     encrypted.digest = digest;
     encrypted.file.as_file().set_len(encrypted.len - 1).unwrap();
-    assert!(
-        decrypt_file(
-            &encrypted,
-            &plaintext_directory,
-            &key,
-            &nonce,
-            b"metadata",
-            source.digest,
-            &control
-        )
-        .is_err()
-    );
+    assert!(decrypt(&encrypted, source.digest).is_err());
     assert!(
         !plaintext_directory.exists(),
         "failed hashes/length never create plaintext"

@@ -101,9 +101,9 @@ fn page(messages: Vec<TimelineMessageRecord>) -> TimelinePage {
 fn project(
     app: &MarmotApp,
     input: &ChatPresentationInput,
-    page: &TimelinePage,
+    page: TimelinePage,
 ) -> ConversationWindowPresentation {
-    let prepared = prepare(app, page.clone());
+    let prepared = prepare(app, page);
     app.conversation_window_presentation("alice", input, state(), &prepared)
         .unwrap()
 }
@@ -161,77 +161,16 @@ fn conversation_capabilities_follow_membership_and_lifecycle_without_profiles() 
     assert!(!input.capabilities().requires_self_demote_before_leave);
     input.admin_count = 2;
     input.admin_leave_steps_down = false;
-    for (membership, leaving, pending, lifecycle, expected) in [
-        (
-            SelfMembership::Member,
-            false,
-            true,
-            AppGroupLifecycleState::Stable,
-            ConversationParticipation::PendingInvitation,
-        ),
-        (
-            SelfMembership::Member,
-            true,
-            false,
-            AppGroupLifecycleState::Stable,
-            ConversationParticipation::Leaving,
-        ),
-        (
-            SelfMembership::Left,
-            true,
-            false,
-            AppGroupLifecycleState::Stable,
-            ConversationParticipation::Leaving,
-        ),
-        (
-            SelfMembership::Left,
-            false,
-            false,
-            AppGroupLifecycleState::Stable,
-            ConversationParticipation::Left,
-        ),
-        (
-            SelfMembership::Removed,
-            false,
-            false,
-            AppGroupLifecycleState::Stable,
-            ConversationParticipation::Removed,
-        ),
-        (
-            SelfMembership::DeviceRemoved,
-            false,
-            false,
-            AppGroupLifecycleState::Stable,
-            ConversationParticipation::DeviceRemoved,
-        ),
-        (
-            SelfMembership::Member,
-            false,
-            false,
-            AppGroupLifecycleState::Disbanded,
-            ConversationParticipation::Disbanded,
-        ),
-        (
-            SelfMembership::Member,
-            false,
-            false,
-            AppGroupLifecycleState::Reinitialized,
-            ConversationParticipation::Unavailable,
-        ),
-    ] {
-        let a = ConversationAuthority {
-            self_membership: membership,
-            leave_request_pending: leaving,
-            leave_blocked: false,
-            pending_confirmation: pending,
-            lifecycle,
-            ..input
-        };
+    use AppGroupLifecycleState::{Disbanded, Reinitialized};
+    use ConversationParticipation as Participation;
+    use SelfMembership::{DeviceRemoved, Left, Member, Removed};
+
+    let check = |a: ConversationAuthority, expected| {
         let c = a.capabilities();
         assert_eq!(c.participation, expected);
         assert!(!c.can_send && !c.can_invite && !c.can_disband && !c.can_leave);
         assert!(!a.member_actions(false, false).can_promote);
-        assert_eq!(c.is_self_admin, membership == SelfMembership::Member);
+        assert_eq!(c.is_self_admin, a.self_membership == Member);
         assert!(!c.is_last_admin); // Two actual admins in this fixture.
         // Declining is a Leave: an admin invitee demotes first.
         assert_eq!(
@@ -260,6 +199,35 @@ fn conversation_capabilities_follow_membership_and_lifecycle_without_profiles() 
             blocked.can_cancel_leave,
             expected == ConversationParticipation::Leaving
         );
+    };
+    check(
+        ConversationAuthority {
+            pending_confirmation: true,
+            ..input
+        },
+        Participation::PendingInvitation,
+    );
+    for (self_membership, leave_request_pending, expected) in [
+        (Member, true, Participation::Leaving),
+        (Left, true, Participation::Leaving),
+        (Left, false, Participation::Left),
+        (Removed, false, Participation::Removed),
+        (DeviceRemoved, false, Participation::DeviceRemoved),
+    ] {
+        check(
+            ConversationAuthority {
+                self_membership,
+                leave_request_pending,
+                ..input
+            },
+            expected,
+        );
+    }
+    for (lifecycle, expected) in [
+        (Disbanded, Participation::Disbanded),
+        (Reinitialized, Participation::Unavailable),
+    ] {
+        check(ConversationAuthority { lifecycle, ..input }, expected);
     }
     input.unrecoverable = true;
     assert!(!input.capabilities().can_send);
@@ -277,22 +245,10 @@ fn conversation_dictionary_includes_former_members_replies_mentions_and_peer() {
     let mut row = message(&input.group_id_hex, &former.to_uppercase());
     row.plaintext = format!("hello @{}", npub_for_account_id(&mentioned).unwrap());
     row.reply_preview = Some(TimelineReplyPreview {
-        message_id_hex: "03".repeat(32),
-        reply_to_message_id_hex: None,
-        sender: reply.clone(),
         plaintext: "earlier".into(),
-        tags: Vec::new(),
-        kind: 9,
-        source_epoch: Some(0),
-        retention_seconds: None,
-        retention_expires_at: None,
-        media: None,
-        deleted: false,
-        deletion_source: Default::default(),
-        invalidation_status: None,
-        thread: None,
+        ..row_reply_preview(&reply)
     });
-    let result = project(&app, &input, &page(vec![row]));
+    let result = project(&app, &input, page(vec![row]));
     assert_eq!(result.identities.len(), 4);
     for id in [&former, &reply, &mentioned, &"bb".repeat(32)] {
         assert!(result.identities.contains_key(id));
@@ -319,7 +275,7 @@ fn conversation_dictionary_includes_former_members_replies_mentions_and_peer() {
             plaintext: thread.plaintext.clone(),
             ..row_reply_preview(&reply)
         });
-        let result = project(&app, &input, &page(vec![thread, quoting]));
+        let result = project(&app, &input, page(vec![thread, quoting]));
         let expected = if mentions {
             vec![mentioned.clone()]
         } else {
@@ -354,7 +310,7 @@ fn conversation_header_reuses_custom_name_and_encrypted_avatar_precedence() {
     let (_dir, app, mut input) = setup();
     profile(&app, &"bb".repeat(32), "Peer", 1);
     let empty = page(vec![]);
-    let initial = project(&app, &input, &empty);
+    let initial = project(&app, &input, empty.clone());
     assert!(initial.header.selected.title == PresentationText::Literal("Peer".into()));
     input.group_name = "Custom".into();
     input.avatar_url = Some("https://example.com/group.png".into());
@@ -365,7 +321,7 @@ fn conversation_header_reuses_custom_name_and_encrypted_avatar_precedence() {
         image_upload_key_hex: "44".repeat(32),
         media_type: Some("image/png".into()),
     });
-    let result = project(&app, &input, &empty);
+    let result = project(&app, &input, empty);
     assert!(result.header.selected.title == PresentationText::Literal("Custom".into()));
     assert!(matches!(
         result.header.selected.avatar,
@@ -378,12 +334,12 @@ fn conversation_profile_only_commit_invalidates_historical_author_and_refreshes(
     let (_dir, app, input) = setup();
     let id = "cc".repeat(32);
     let page = page(vec![message(&input.group_id_hex, &id)]);
-    let before = project(&app, &input, &page);
+    let before = project(&app, &input, page.clone());
     let mut signals = app.inner.presentation_signals.profile_updates.subscribe();
     profile(&app, &id, "New name", 1);
     let changed = signals.try_recv().unwrap();
     assert!(before.depends_on_profile(&changed));
-    let after = project(&app, &input, &page);
+    let after = project(&app, &input, page);
     assert_eq!(after.identities[&id].display_name, "New name");
     assert!(after.header == before.header);
     assert!(after.messages == before.messages);
@@ -415,7 +371,7 @@ fn conversation_bounds_ancillary_references_but_preserves_reaction_counts() {
         "emoji11".into(),
         (0..100).map(|i| format!("{:064x}", 1000 + i)).collect(),
     );
-    let result = project(&app, &input, &page(vec![row]));
+    let result = project(&app, &input, page(vec![row]));
     let row = &result.messages[0];
     assert!(row.mentions_truncated);
     assert_eq!(row.mentions.len(), MAX_CONVERSATION_MENTIONS);
@@ -450,7 +406,7 @@ fn conversation_system_references_require_matching_stored_commit_provenance() {
         r#"{{"v":1,"system_type":"member_added","text":"added","data":{{"actor":"{actor}","subject":"{subject}"}}}}"#
     );
     // Parsing member-authored JSON is not evidence.
-    let untrusted = project(&app, &input, &page(vec![row.clone()]));
+    let untrusted = project(&app, &input, page(vec![row.clone()]));
     assert!(untrusted.messages[0].system.is_none());
     row.direction = "system".into();
     row.source_message_id_hex = None;
@@ -489,7 +445,7 @@ fn conversation_system_references_require_matching_stored_commit_provenance() {
             .as_ref(),
         Some(&subject)
     );
-    let trusted = project(&app, &input, &page(vec![row.clone()]));
+    let trusted = project(&app, &input, page(vec![row.clone()]));
     let system = trusted.messages[0]
         .system
         .as_ref()
@@ -507,7 +463,7 @@ fn conversation_system_references_require_matching_stored_commit_provenance() {
             _ => altered.source_epoch = Some(2),
         }
         assert!(
-            project(&app, &input, &page(vec![altered])).messages[0]
+            project(&app, &input, page(vec![altered])).messages[0]
                 .system
                 .is_none()
         );
@@ -545,7 +501,7 @@ fn conversation_system_references_require_matching_stored_commit_provenance() {
     );
     row.plaintext.push(' ');
     assert!(
-        project(&app, &input, &page(vec![row])).messages[0]
+        project(&app, &input, page(vec![row])).messages[0]
             .system
             .is_none()
     );
@@ -575,7 +531,7 @@ fn conversation_scope_and_row_limit_fail_before_directory_hydration() {
     // Opaque MLS ids are not pubkeys or 32-byte routing ids. The input id is
     // not copied into this bounded output, so do not impose a new length rule.
     input.group_id_hex = "ab".repeat(600);
-    project(&app, &input, &page(vec![]));
+    project(&app, &input, page(vec![]));
     input.source_version.store_epoch = vec![0; 32];
     assert!(matches!(
         app.conversation_window_presentation(
@@ -603,10 +559,10 @@ fn conversation_prepared_page_cannot_cross_account_stores() {
 fn conversation_peer_avatar_keys_match_header_and_change_with_store_identity() {
     let (_dir, app, mut input) = setup();
     let peer = "bb".repeat(32);
-    let fallback = project(&app, &input, &page(vec![]));
+    let fallback = project(&app, &input, page(vec![]));
     assert!(fallback.header.selected.avatar == fallback.identities[&peer].avatar);
     profile(&app, &peer, "Peer", 1);
-    let loaded = project(&app, &input, &page(vec![]));
+    let loaded = project(&app, &input, page(vec![]));
     assert!(loaded.header.selected.avatar == loaded.identities[&peer].avatar);
     let local = app.account_home().account("alice").unwrap().account_id_hex;
     input.source_version.store_epoch.reverse();
@@ -624,16 +580,12 @@ fn conversation_review_mentions_keep_visible_document_order_before_tags() {
     row.tags = (0..8)
         .map(|i| vec!["p".into(), format!("{i:064x}")])
         .collect();
-    let result = project(&app, &input, &page(vec![row.clone()]));
+    let result = project(&app, &input, page(vec![row.clone()]));
     assert_eq!(result.messages[0].mentions.first(), Some(&visible[0]));
     assert!(result.identities.contains_key(&visible[0]));
-    row.plaintext = visible
-        .iter()
-        .map(|id| format!("@{}", npub_for_account_id(id).unwrap()))
-        .collect::<Vec<_>>()
-        .join(" ");
+    row.plaintext = mentions(&visible);
     row.tags.clear();
-    let result = project(&app, &input, &page(vec![row]));
+    let result = project(&app, &input, page(vec![row]));
     assert_eq!(result.messages[0].mentions, visible[..8]);
     assert!(result.messages[0].mentions_truncated);
 }
@@ -645,7 +597,7 @@ fn conversation_review_large_window_acquires_directory_handles_once() {
         .map(|i| message(&input.group_id_hex, &format!("{i:064x}")))
         .collect();
     let before = app.directory_handle_acquire_count_for_test();
-    let result = project(&app, &input, &page(rows));
+    let result = project(&app, &input, page(rows));
     assert_eq!(result.identities.len(), 201);
     assert_eq!(app.directory_handle_acquire_count_for_test(), before + 1);
 }
@@ -680,6 +632,13 @@ fn conversation_input_guards_reject_inconsistent_membership_and_oversized_fields
     ));
 }
 
+fn mentions(ids: &[String]) -> String {
+    ids.iter()
+        .map(|id| format!("@{}", npub_for_account_id(id).unwrap()))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 #[test]
 fn conversation_reply_mentions_have_independent_limits_and_complete_identities() {
     let (_dir, app, input) = setup();
@@ -689,26 +648,10 @@ fn conversation_reply_mentions_have_independent_limits_and_complete_identities()
     let mut row = message(&input.group_id_hex, &"bb".repeat(32));
     row.plaintext = format!("@{}", npub_for_account_id(&main).unwrap());
     row.reply_preview = Some(TimelineReplyPreview {
-        message_id_hex: "03".repeat(32),
-        reply_to_message_id_hex: None,
-        sender: reply_author.clone(),
-        plaintext: reply_ids
-            .iter()
-            .map(|id| format!("@{}", npub_for_account_id(id).unwrap()))
-            .collect::<Vec<_>>()
-            .join(" "),
-        tags: Vec::new(),
-        kind: 9,
-        source_epoch: Some(0),
-        retention_seconds: None,
-        retention_expires_at: None,
-        media: None,
-        deleted: false,
-        deletion_source: Default::default(),
-        invalidation_status: None,
-        thread: None,
+        plaintext: mentions(&reply_ids),
+        ..row_reply_preview(&reply_author)
     });
-    let result = project(&app, &input, &page(vec![row.clone()]));
+    let result = project(&app, &input, page(vec![row.clone()]));
     assert_eq!(result.messages[0].mentions, vec![main]);
     assert!(!result.messages[0].mentions_truncated);
     assert_eq!(result.messages[0].reply_mentions, reply_ids[..8]);
@@ -721,7 +664,7 @@ fn conversation_reply_mentions_have_independent_limits_and_complete_identities()
     assert!(!result.identities.contains_key(&reply_ids[8]));
     let mention = format!("@{}", npub_for_account_id(&reply_ids[0]).unwrap());
     row.reply_preview.as_mut().unwrap().plaintext = format!("{mention} {mention}");
-    let complete = project(&app, &input, &page(vec![row]));
+    let complete = project(&app, &input, page(vec![row]));
     assert_eq!(complete.messages[0].reply_mentions, reply_ids[..1]);
     assert!(!complete.messages[0].reply_mentions_truncated);
 }
@@ -737,7 +680,7 @@ fn conversation_viewer_reaction_is_account_scoped_and_independent_of_preview() {
     reactors.push(viewer.to_uppercase());
     row.reactions.by_emoji.insert("👍".into(), reactors);
     row.reactions.by_emoji.insert("🎉".into(), previews.clone());
-    let result = project(&app, &input, &page(vec![row.clone()]));
+    let result = project(&app, &input, page(vec![row.clone()]));
     let reactions = &result.messages[0].reactions;
     let mine = reactions.items.iter().find(|r| r.emoji == "👍").unwrap();
     assert!(mine.viewer_reacted);
@@ -756,7 +699,7 @@ fn conversation_viewer_reaction_is_account_scoped_and_independent_of_preview() {
 
     // The same reaction content viewed by a different account is not "mine".
     let (_other_dir, other_app, other_input) = setup();
-    let other = project(&other_app, &other_input, &page(vec![row.clone()]));
+    let other = project(&other_app, &other_input, page(vec![row.clone()]));
     assert!(
         other.messages[0]
             .reactions
@@ -767,7 +710,7 @@ fn conversation_viewer_reaction_is_account_scoped_and_independent_of_preview() {
 
     // Removing the viewer leaves peers' reactions visible but unselected.
     row.reactions.by_emoji.get_mut("👍").unwrap().pop();
-    let removed = project(&app, &input, &page(vec![row]));
+    let removed = project(&app, &input, page(vec![row]));
     let reaction = removed.messages[0]
         .reactions
         .items
@@ -799,7 +742,7 @@ fn custom_emoji_reaction_names_its_earliest_event() {
     row.reactions
         .by_emoji
         .insert(":cat:".into(), vec!["00".repeat(32)]);
-    let result = project(&app, &input, &page(vec![row]));
+    let result = project(&app, &input, page(vec![row]));
     let cat = &result.messages[0].reactions.items[0];
     assert_eq!(cat.reaction_message_id_hex.as_deref(), Some("first-cat"));
 }
@@ -888,7 +831,7 @@ fn conversation_mentions_viewer_matches_shared_classifier_across_bounds_accounts
         deleted,
         other_mention,
     ];
-    let result = project(&app, &input, &page(rows.clone()));
+    let result = project(&app, &input, page(rows.clone()));
     let flags: Vec<bool> = result.messages.iter().map(|m| m.mentions_viewer).collect();
     assert_eq!(
         flags,
@@ -905,13 +848,13 @@ fn conversation_mentions_viewer_matches_shared_classifier_across_bounds_accounts
         assert_eq!(overflow_row.mentions.len(), MAX_CONVERSATION_MENTIONS);
         assert!(!overflow_row.mentions.contains(&viewer));
     }
-    let overflow_only = project(&app, &input, &page(vec![inline_overflow, tag_overflow]));
+    let overflow_only = project(&app, &input, page(vec![inline_overflow, tag_overflow]));
     assert!(overflow_only.messages.iter().all(|m| m.mentions_viewer));
     assert!(!overflow_only.identities.contains_key(&viewer));
 
     // Account isolation: the same rows viewed by a different account do not mention that viewer.
     let (_other_dir, other_app, other_input) = setup();
-    let other_result = project(&other_app, &other_input, &page(rows));
+    let other_result = project(&other_app, &other_input, page(rows));
     assert!(other_result.messages.iter().all(|m| !m.mentions_viewer));
 
     // Edits: mention classification follows the original message body, matching unread_mention_count.
@@ -1008,7 +951,7 @@ fn conversation_mentions_viewer_matches_shared_classifier_across_bounds_accounts
             ..Default::default()
         })
         .unwrap();
-    let edited_presentation = project(&app, &input, &stored_page);
+    let edited_presentation = project(&app, &input, stored_page);
     let by_id: BTreeMap<_, _> = edited_presentation
         .messages
         .iter()

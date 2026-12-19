@@ -1436,42 +1436,68 @@ pub struct GroupRejoinInvitation {
 }
 
 #[cfg(test)]
+fn test_group(epoch: u64, name: &str, protocol_profile: ProtocolProfile) -> Group {
+    use cgka_traits::types::EpochId;
+    Group {
+        id: GroupId::new(vec![1; 16]),
+        name: name.to_owned(),
+        description: String::new(),
+        epoch: EpochId(epoch),
+        members: Vec::new(),
+        required_capabilities: Default::default(),
+        protocol_profile,
+        removed: false,
+        unrecoverable: false,
+        disbanded: None,
+        join_epoch: EpochId(0),
+        local_copy_install_epoch: EpochId(0),
+        self_removed_sibling_slots: Default::default(),
+        local_copy_welcome_created_at: None,
+        local_copy_welcome_created_at_is_lower_bound: false,
+        device_roster_departures: Vec::new(),
+        leaf_incarnations: Default::default(),
+        reinit_offers: Vec::new(),
+        reinitialized: None,
+        reinit_origin: None,
+    }
+}
+
+#[cfg(test)]
+fn routing(id: u8, relay: &str) -> AppGroupNostrRoutingComponent {
+    AppGroupNostrRoutingComponent::new(NostrRoutingV1 {
+        nostr_group_id: [id; 32],
+        relays: vec![relay.to_owned()],
+    })
+    .unwrap()
+}
+
+#[cfg(test)]
+fn group_record(
+    group_id: &[u8],
+    route: AppGroupNostrRoutingComponent,
+    description: &str,
+    admins: Vec<[u8; 32]>,
+) -> AppGroupRecord {
+    AppGroupRecord::new(
+        hex::encode(group_id),
+        route,
+        "group".to_owned(),
+        description.to_owned(),
+        AppGroupImageInput::default(),
+        AppGroupAdminPolicyComponent::new(admins),
+        AppGroupMessageRetentionComponent::disabled(),
+    )
+}
+
+#[cfg(test)]
 mod prior_nostr_route_tests {
     use super::*;
-    use cgka_traits::capabilities::GroupCapabilities;
-    use cgka_traits::types::EpochId;
-
-    fn routing(id: u8, relay: &str) -> AppGroupNostrRoutingComponent {
-        AppGroupNostrRoutingComponent::new(NostrRoutingV1 {
-            nostr_group_id: [id; 32],
-            relays: vec![relay.to_owned()],
-        })
-        .unwrap()
+    fn group(epoch: u64) -> Group {
+        test_group(epoch, "group", ProtocolProfile::Current)
     }
 
-    fn group(epoch: u64) -> Group {
-        Group {
-            id: GroupId::new(vec![1; 16]),
-            name: "group".to_owned(),
-            description: String::new(),
-            epoch: EpochId(epoch),
-            members: Vec::new(),
-            required_capabilities: GroupCapabilities::default(),
-            protocol_profile: ProtocolProfile::Current,
-            removed: false,
-            unrecoverable: false,
-            disbanded: None,
-            join_epoch: EpochId(0),
-            local_copy_install_epoch: EpochId(0),
-            self_removed_sibling_slots: Default::default(),
-            local_copy_welcome_created_at: None,
-            local_copy_welcome_created_at_is_lower_bound: false,
-            device_roster_departures: Vec::new(),
-            leaf_incarnations: Default::default(),
-            reinit_offers: Vec::new(),
-            reinitialized: None,
-            reinit_origin: None,
-        }
+    fn record_on(id: u8, relay: &str) -> AppGroupRecord {
+        group_record(&[1; 16], routing(id, relay), "", Vec::new())
     }
 
     /// When every projection below is read.
@@ -1498,15 +1524,7 @@ mod prior_nostr_route_tests {
 
     #[test]
     fn rotation_retains_prior_route_until_both_epoch_windows_expire() {
-        let mut record = AppGroupRecord::new(
-            hex::encode([1u8; 16]),
-            routing(1, "wss://old.example"),
-            "group".to_owned(),
-            String::new(),
-            AppGroupImageInput::default(),
-            AppGroupAdminPolicyComponent::new(Vec::new()),
-            AppGroupMessageRetentionComponent::disabled(),
-        );
+        let mut record = record_on(1, "wss://old.example");
         let at_epoch_six = group(6);
 
         record.refresh_from_group(&projection(
@@ -1546,15 +1564,7 @@ mod prior_nostr_route_tests {
 
     #[test]
     fn rotating_back_to_a_prior_address_deduplicates_history() {
-        let mut record = AppGroupRecord::new(
-            hex::encode([1u8; 16]),
-            routing(1, "wss://one.example"),
-            "group".to_owned(),
-            String::new(),
-            AppGroupImageInput::default(),
-            AppGroupAdminPolicyComponent::new(Vec::new()),
-            AppGroupMessageRetentionComponent::disabled(),
-        );
+        let mut record = record_on(1, "wss://one.example");
         let epoch_two = group(2);
         record.refresh_from_group(&projection(routing(2, "wss://two.example"), &epoch_two));
         let epoch_three = group(3);
@@ -1569,15 +1579,7 @@ mod prior_nostr_route_tests {
 
     #[test]
     fn refresh_projects_and_clears_unrecoverable_repair_requirement() {
-        let mut record = AppGroupRecord::new(
-            hex::encode([1u8; 16]),
-            routing(1, "wss://relay.example"),
-            "group".to_owned(),
-            String::new(),
-            AppGroupImageInput::default(),
-            AppGroupAdminPolicyComponent::new(Vec::new()),
-            AppGroupMessageRetentionComponent::disabled(),
-        );
+        let mut record = record_on(1, "wss://relay.example");
         let mut halted = group(6);
         halted.unrecoverable = true;
         record.refresh_from_group(&projection(routing(1, "wss://relay.example"), &halted));
@@ -1590,15 +1592,7 @@ mod prior_nostr_route_tests {
 
     #[test]
     fn relay_only_rotation_retains_the_prior_relay_set_for_the_same_id() {
-        let mut record = AppGroupRecord::new(
-            hex::encode([1u8; 16]),
-            routing(1, "wss://old.example"),
-            "group".to_owned(),
-            String::new(),
-            AppGroupImageInput::default(),
-            AppGroupAdminPolicyComponent::new(Vec::new()),
-            AppGroupMessageRetentionComponent::disabled(),
-        );
+        let mut record = record_on(1, "wss://old.example");
         record.nostr_routing_last_epoch = 5;
         let epoch_six = group(6);
 
@@ -1624,15 +1618,7 @@ mod prior_nostr_route_tests {
 
     #[test]
     fn rollback_retains_losing_route_through_its_last_observed_epoch() {
-        let mut record = AppGroupRecord::new(
-            hex::encode([1u8; 16]),
-            routing(2, "wss://losing.example"),
-            "group".to_owned(),
-            String::new(),
-            AppGroupImageInput::default(),
-            AppGroupAdminPolicyComponent::new(Vec::new()),
-            AppGroupMessageRetentionComponent::disabled(),
-        );
+        let mut record = record_on(2, "wss://losing.example");
         record.nostr_routing_last_epoch = 10;
         let rolled_back = group(6);
 
@@ -1655,15 +1641,7 @@ mod prior_nostr_route_tests {
 
     #[test]
     fn malformed_prior_route_does_not_discard_current_or_valid_history() {
-        let mut record = AppGroupRecord::new(
-            hex::encode([1u8; 16]),
-            routing(1, "wss://current.example"),
-            "group".to_owned(),
-            String::new(),
-            AppGroupImageInput::default(),
-            AppGroupAdminPolicyComponent::new(Vec::new()),
-            AppGroupMessageRetentionComponent::disabled(),
-        );
+        let mut record = record_on(1, "wss://current.example");
         record.prior_nostr_routes = vec![
             AppPriorNostrRoute {
                 nostr_group_id_hex: "not-hex".to_owned(),
@@ -1690,15 +1668,7 @@ mod prior_nostr_route_tests {
 
     #[test]
     fn retained_route_floor_follows_its_earliest_known_switch() {
-        let mut record = AppGroupRecord::new(
-            hex::encode([1u8; 16]),
-            routing(1, "wss://current.example"),
-            "group".to_owned(),
-            String::new(),
-            AppGroupImageInput::default(),
-            AppGroupAdminPolicyComponent::new(Vec::new()),
-            AppGroupMessageRetentionComponent::disabled(),
-        );
+        let mut record = record_on(1, "wss://current.example");
         let retained = |id: u8, replaced_at| AppPriorNostrRoute {
             nostr_group_id_hex: hex::encode([id; 32]),
             relays: vec![format!("wss://retained-{id}.example")],
@@ -1739,15 +1709,7 @@ mod prior_nostr_route_tests {
 
     #[test]
     fn unsettled_prior_route_history_has_a_fixed_operational_bound() {
-        let mut record = AppGroupRecord::new(
-            hex::encode([1u8; 16]),
-            routing(1, "wss://one.example"),
-            "group".to_owned(),
-            String::new(),
-            AppGroupImageInput::default(),
-            AppGroupAdminPolicyComponent::new(Vec::new()),
-            AppGroupMessageRetentionComponent::disabled(),
-        );
+        let mut record = record_on(1, "wss://one.example");
 
         for epoch in 2..=34 {
             let next_group = group(epoch);
@@ -1771,14 +1733,11 @@ mod prior_nostr_route_tests {
 
     #[test]
     fn refresh_from_group_preserves_admin_policy_when_projection_is_incomplete() {
-        let mut record = AppGroupRecord::new(
-            hex::encode([9u8; 16]),
+        let mut record = group_record(
+            &[9; 16],
             routing(1, "wss://current.example"),
-            "group".to_owned(),
-            String::new(),
-            AppGroupImageInput::default(),
-            AppGroupAdminPolicyComponent::new(vec![[0xaa; 32]]),
-            AppGroupMessageRetentionComponent::disabled(),
+            "",
+            vec![[0xaa; 32]],
         );
         let group = group(1);
 
@@ -2048,13 +2007,29 @@ impl AppGroupNostrRoutingComponent {
     }
 }
 
+impl AppBlobEndpoint {
+    fn from_v1(endpoint: BlobStoreEndpointV1) -> Self {
+        Self {
+            locator_kind: endpoint.locator_kind,
+            base_url: endpoint.base_url,
+        }
+    }
+
+    fn from_v2(endpoint: BlobStoreEndpointV2) -> Self {
+        Self {
+            locator_kind: endpoint.locator_kind,
+            base_url: endpoint.base_url,
+        }
+    }
+}
+
 impl AppGroupEncryptedMediaComponent {
     pub(crate) fn new_v1(policy: EncryptedMediaPolicyV1) -> Result<Self, AppError> {
         let data =
             encode_encrypted_media_policy_v1(&policy).map_err(AppError::InvalidEncryptedMedia)?;
         let decoded =
             decode_encrypted_media_policy_v1(&data).map_err(AppError::InvalidEncryptedMedia)?;
-        Ok(Self::from_policy_v1(decoded, data))
+        Ok(Self::from_policy_v1(decoded, &data))
     }
 
     pub(crate) fn new_v2(policy: EncryptedMediaPolicyV2) -> Result<Self, AppError> {
@@ -2062,28 +2037,21 @@ impl AppGroupEncryptedMediaComponent {
             encode_encrypted_media_policy_v2(&policy).map_err(AppError::InvalidEncryptedMedia)?;
         let decoded =
             decode_encrypted_media_policy_v2(&data).map_err(AppError::InvalidEncryptedMedia)?;
-        Ok(Self::from_policy_v2(decoded, data))
+        Ok(Self::from_policy_v2(decoded, &data))
     }
 
     pub(crate) fn from_bytes(component_id: u16, bytes: &[u8]) -> Self {
-        match component_id {
-            GROUP_ENCRYPTED_MEDIA_V1_COMPONENT_ID => {
-                match decode_encrypted_media_policy_v1(bytes) {
-                    Ok(policy) => Self::from_policy_v1(policy, bytes.to_vec()),
-                    Err(_) => Self::invalid(component_id, bytes),
-                }
-            }
-            GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID => {
-                match decode_encrypted_media_policy_v2(bytes) {
-                    Ok(policy) => Self::from_policy_v2(policy, bytes.to_vec()),
-                    Err(_) => Self::invalid(component_id, bytes),
-                }
-            }
-            _ => Self::invalid(component_id, bytes),
-        }
+        let decoded = match component_id {
+            GROUP_ENCRYPTED_MEDIA_V1_COMPONENT_ID => decode_encrypted_media_policy_v1(bytes)
+                .map(|policy| Self::from_policy_v1(policy, bytes)),
+            GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID => decode_encrypted_media_policy_v2(bytes)
+                .map(|policy| Self::from_policy_v2(policy, bytes)),
+            _ => return Self::empty(component_id, true, bytes),
+        };
+        decoded.unwrap_or_else(|_| Self::empty(component_id, true, bytes))
     }
 
-    fn invalid(component_id: u16, bytes: &[u8]) -> Self {
+    fn empty(component_id: u16, required: bool, bytes: &[u8]) -> Self {
         let component = match component_id {
             GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID => GROUP_ENCRYPTED_MEDIA_V2_COMPONENT,
             _ => GROUP_ENCRYPTED_MEDIA_V1_COMPONENT,
@@ -2091,7 +2059,7 @@ impl AppGroupEncryptedMediaComponent {
         Self {
             component_id,
             component: component.to_owned(),
-            required: true,
+            required,
             media_format: String::new(),
             allowed_locator_kinds: Vec::new(),
             default_blob_endpoints: Vec::new(),
@@ -2099,7 +2067,7 @@ impl AppGroupEncryptedMediaComponent {
         }
     }
 
-    fn from_policy_v1(policy: EncryptedMediaPolicyV1, data: Vec<u8>) -> Self {
+    fn from_policy_v1(policy: EncryptedMediaPolicyV1, data: &[u8]) -> Self {
         Self {
             component_id: GROUP_ENCRYPTED_MEDIA_V1_COMPONENT_ID,
             component: GROUP_ENCRYPTED_MEDIA_V1_COMPONENT.to_owned(),
@@ -2109,16 +2077,13 @@ impl AppGroupEncryptedMediaComponent {
             default_blob_endpoints: policy
                 .default_blob_endpoints
                 .into_iter()
-                .map(|endpoint| AppBlobEndpoint {
-                    locator_kind: endpoint.locator_kind,
-                    base_url: endpoint.base_url,
-                })
+                .map(AppBlobEndpoint::from_v1)
                 .collect(),
             data_hex: hex::encode(data),
         }
     }
 
-    fn from_policy_v2(policy: EncryptedMediaPolicyV2, data: Vec<u8>) -> Self {
+    fn from_policy_v2(policy: EncryptedMediaPolicyV2, data: &[u8]) -> Self {
         Self {
             component_id: GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
             component: GROUP_ENCRYPTED_MEDIA_V2_COMPONENT.to_owned(),
@@ -2128,35 +2093,18 @@ impl AppGroupEncryptedMediaComponent {
             default_blob_endpoints: policy
                 .default_blob_endpoints
                 .into_iter()
-                .map(|endpoint| AppBlobEndpoint {
-                    locator_kind: endpoint.locator_kind,
-                    base_url: endpoint.base_url,
-                })
+                .map(AppBlobEndpoint::from_v2)
                 .collect(),
             data_hex: hex::encode(data),
         }
     }
 
     pub(crate) fn disabled_for_profile(profile: AppProtocolProfile) -> Self {
-        let (component_id, component) = match profile {
-            AppProtocolProfile::Legacy => (
-                GROUP_ENCRYPTED_MEDIA_V1_COMPONENT_ID,
-                GROUP_ENCRYPTED_MEDIA_V1_COMPONENT,
-            ),
-            AppProtocolProfile::Current => (
-                GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
-                GROUP_ENCRYPTED_MEDIA_V2_COMPONENT,
-            ),
+        let component_id = match profile {
+            AppProtocolProfile::Legacy => GROUP_ENCRYPTED_MEDIA_V1_COMPONENT_ID,
+            AppProtocolProfile::Current => GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
         };
-        Self {
-            component_id,
-            component: component.to_owned(),
-            required: false,
-            media_format: String::new(),
-            allowed_locator_kinds: Vec::new(),
-            default_blob_endpoints: Vec::new(),
-            data_hex: String::new(),
-        }
+        Self::empty(component_id, false, &[])
     }
 
     pub(crate) fn disabled() -> Self {
@@ -2199,10 +2147,7 @@ impl AppGroupEncryptedMediaComponent {
                     default_blob_endpoints: policy
                         .default_blob_endpoints
                         .into_iter()
-                        .map(|endpoint| AppBlobEndpoint {
-                            locator_kind: endpoint.locator_kind,
-                            base_url: endpoint.base_url,
-                        })
+                        .map(AppBlobEndpoint::from_v1)
                         .collect(),
                 })
             }
@@ -2225,10 +2170,7 @@ impl AppGroupEncryptedMediaComponent {
                     default_blob_endpoints: policy
                         .default_blob_endpoints
                         .into_iter()
-                        .map(|endpoint| AppBlobEndpoint {
-                            locator_kind: endpoint.locator_kind,
-                            base_url: endpoint.base_url,
-                        })
+                        .map(AppBlobEndpoint::from_v2)
                         .collect(),
                 })
             }
@@ -2405,48 +2347,29 @@ mod disclosed_blockers_tests {
 mod delete_moderation_grant_tests {
     use super::*;
     use cgka_traits::group::Member;
-    use cgka_traits::types::{EpochId, MemberId};
 
     fn group_with(name: &str, member_count: usize) -> Group {
         Group {
-            id: GroupId::new(vec![1u8; 16]),
-            name: name.to_owned(),
-            description: String::new(),
-            epoch: EpochId(3),
             members: (0..member_count)
                 .map(|index| Member {
                     id: MemberId::new(vec![index as u8; 32]),
                     credential: Vec::new(),
                 })
                 .collect(),
-            required_capabilities: Default::default(),
-            protocol_profile: cgka_traits::group::ProtocolProfile::Legacy,
-            removed: false,
-            unrecoverable: false,
-            disbanded: None,
-            join_epoch: EpochId(0),
-            local_copy_install_epoch: EpochId(0),
-            self_removed_sibling_slots: Default::default(),
-            local_copy_welcome_created_at: None,
-            local_copy_welcome_created_at_is_lower_bound: false,
-            device_roster_departures: Vec::new(),
-            leaf_incarnations: Default::default(),
-            reinit_offers: Vec::new(),
-            reinitialized: None,
-            reinit_origin: None,
+            ..test_group(3, name, ProtocolProfile::Legacy)
         }
     }
 
     const ADMIN: [u8; 32] = [0u8; 32];
 
+    fn admin_has_grant(group: &Group) -> bool {
+        delete_moderation_grant(group, &[ADMIN], &hex::encode(ADMIN))
+    }
+
     #[test]
     fn admin_in_named_group_gets_grant() {
         let group = group_with("ops", 3);
-        assert!(delete_moderation_grant(
-            &group,
-            &[ADMIN],
-            &hex::encode(ADMIN)
-        ));
+        assert!(admin_has_grant(&group));
     }
 
     #[test]
@@ -2462,38 +2385,22 @@ mod delete_moderation_grant_tests {
     #[test]
     fn unnamed_pair_allows_admin_removal() {
         let group = group_with("", 2);
-        assert!(delete_moderation_grant(
-            &group,
-            &[ADMIN],
-            &hex::encode(ADMIN)
-        ));
+        assert!(admin_has_grant(&group));
         // Display names do not affect protocol authorization.
         let group = group_with("  ", 2);
-        assert!(delete_moderation_grant(
-            &group,
-            &[ADMIN],
-            &hex::encode(ADMIN)
-        ));
+        assert!(admin_has_grant(&group));
     }
 
     #[test]
     fn named_pair_allows_admin_removal() {
         let group = group_with("pair", 2);
-        assert!(delete_moderation_grant(
-            &group,
-            &[ADMIN],
-            &hex::encode(ADMIN)
-        ));
+        assert!(admin_has_grant(&group));
     }
 
     #[test]
     fn unnamed_larger_group_allows_admin_removal() {
         let group = group_with("", 3);
-        assert!(delete_moderation_grant(
-            &group,
-            &[ADMIN],
-            &hex::encode(ADMIN)
-        ));
+        assert!(admin_has_grant(&group));
     }
 
     #[test]
@@ -2511,17 +2418,9 @@ mod delete_moderation_grant_tests {
     fn multiple_devices_and_display_name_do_not_change_admin_authority() {
         let mut group = group_with("\u{00a0}\u{2007}\u{3000}", 2);
         group.members.push(group.members[0].clone());
-        assert!(delete_moderation_grant(
-            &group,
-            &[ADMIN],
-            &hex::encode(ADMIN)
-        ));
+        assert!(admin_has_grant(&group));
         group.name = "pair".into();
-        assert!(delete_moderation_grant(
-            &group,
-            &[ADMIN],
-            &hex::encode(ADMIN)
-        ));
+        assert!(admin_has_grant(&group));
     }
 
     #[test]
@@ -2626,38 +2525,34 @@ pub(crate) fn observe_event(
     outer_transport_at: Option<u64>,
     allow_loopback_http: bool,
 ) -> Option<ReceivedMessage> {
+    if let Some(projection) = group_projection
+        && let Some(group_id) = event_group_id(event)
+    {
+        let confirmation = match event {
+            GroupEvent::GroupCreated { .. } => GroupConfirmationProjection::Accepted,
+            GroupEvent::GroupJoined {
+                via_welcome,
+                welcomer,
+                explicitly_confirmed,
+                forwarded,
+                ..
+            } => GroupConfirmationProjection::Welcome {
+                explicitly_confirmed: *explicitly_confirmed,
+                via_welcome_message_id_hex: hex::encode(via_welcome.as_slice()),
+                // A sibling Welcome's author is this account; the
+                // invitation came from whoever its sender names.
+                welcomer_account_id_hex: forwarded.inviter.map(hex::encode).or_else(|| {
+                    welcomer
+                        .as_ref()
+                        .map(|member_id| hex::encode(member_id.as_slice()))
+                }),
+            },
+            _ => GroupConfirmationProjection::Preserve,
+        };
+        add_group(state, group_id, projection, confirmation);
+    }
     match event {
         GroupEvent::GroupJoined { group_id, .. } | GroupEvent::GroupCreated { group_id } => {
-            if let Some(projection) = group_projection {
-                add_group(
-                    state,
-                    group_id,
-                    projection,
-                    match event {
-                        GroupEvent::GroupCreated { .. } => GroupConfirmationProjection::Accepted,
-                        GroupEvent::GroupJoined {
-                            via_welcome,
-                            welcomer,
-                            explicitly_confirmed,
-                            forwarded,
-                            ..
-                        } => GroupConfirmationProjection::Welcome {
-                            explicitly_confirmed: *explicitly_confirmed,
-                            via_welcome_message_id_hex: hex::encode(via_welcome.as_slice()),
-                            // A sibling Welcome's author is this account; the
-                            // invitation came from whoever its sender names.
-                            welcomer_account_id_hex: forwarded.inviter.map(hex::encode).or_else(
-                                || {
-                                    welcomer
-                                        .as_ref()
-                                        .map(|member_id| hex::encode(member_id.as_slice()))
-                                },
-                            ),
-                        },
-                        _ => GroupConfirmationProjection::Preserve,
-                    },
-                );
-            }
             summary.joined_groups.push(group_id.clone());
             summary.events.push(event.clone());
             None
@@ -2671,14 +2566,6 @@ pub(crate) fn observe_event(
             authority,
             ..
         } => {
-            if let Some(projection) = group_projection {
-                add_group(
-                    state,
-                    group_id,
-                    projection,
-                    GroupConfirmationProjection::Preserve,
-                );
-            }
             let sender_hex = hex::encode(sender.as_slice());
             let sender_display_name = display_names.get(&sender_hex).cloned();
             // The MLS layer authenticated `sender`; the inner Nostr-shaped event
@@ -2730,14 +2617,6 @@ pub(crate) fn observe_event(
             Some(message)
         }
         _ => {
-            if let (Some(group_id), Some(projection)) = (event_group_id(event), group_projection) {
-                add_group(
-                    state,
-                    group_id,
-                    projection,
-                    GroupConfirmationProjection::Preserve,
-                );
-            }
             summary.events.push(host_group_event(event));
             None
         }
@@ -3055,19 +2934,11 @@ mod confirmation_state_tests {
     use super::*;
 
     fn test_record() -> AppGroupRecord {
-        let routing = AppGroupNostrRoutingComponent::new(NostrRoutingV1 {
-            nostr_group_id: [0u8; 32],
-            relays: vec!["wss://relay.example.com".to_owned()],
-        })
-        .expect("routing component");
-        AppGroupRecord::new(
-            hex::encode([1u8; 32]),
-            routing,
-            "group".to_owned(),
-            "desc".to_owned(),
-            AppGroupImageInput::default(),
-            AppGroupAdminPolicyComponent::new(Vec::new()),
-            AppGroupMessageRetentionComponent::disabled(),
+        group_record(
+            &[1; 32],
+            routing(0, "wss://relay.example.com"),
+            "desc",
+            Vec::new(),
         )
     }
 
@@ -3372,7 +3243,7 @@ mod fail_if_publish_failed_tests {
             ..failure("insufficient publish acknowledgements")
         };
         let mut effects = AccountDeviceEffects::default();
-        effects.failures.push(no_usable_relay.clone());
+        effects.failures.push(no_usable_relay);
         let err = fail_if_publish_failed(&effects).unwrap_err();
         assert!(matches!(err, AppError::NoUsableRelay), "{err:?}");
 
@@ -3450,9 +3321,8 @@ mod fail_if_publish_failed_tests {
         };
         let mut first = failure("relay rejected event (too-large)");
         first.oversized = Some(cause);
-        let mut second = first.clone();
         let mut effects = AccountDeviceEffects {
-            failures: vec![first.clone(), second.clone()],
+            failures: vec![first.clone(), first],
             ..Default::default()
         };
         assert!(matches!(
@@ -3462,31 +3332,24 @@ mod fail_if_publish_failed_tests {
                 size_class: crate::EventSizeClass::Under64Kib,
             })
         ));
-        second.oversized = None;
-        effects.failures[1] = second.clone();
-        assert!(matches!(
-            fail_if_publish_failed(&effects),
-            Err(AppError::Publish(_))
-        ));
-        second.oversized = Some(marmot_session::OversizedEvent {
-            artifact: cause.artifact,
-            size_class: crate::EventSizeClass::Over4Mib,
-        });
-        effects.failures[1] = second.clone();
-        assert!(matches!(
-            fail_if_publish_failed(&effects),
-            Err(AppError::Publish(_))
-        ));
-        second.oversized = Some(marmot_session::OversizedEvent {
-            artifact: crate::OversizedArtifact::Welcome,
-            size_class: cause.size_class,
-        });
-        effects.failures[1] = second;
-        assert!(matches!(
-            fail_if_publish_failed(&effects),
-            Err(AppError::Publish(_))
-        ));
-        effects.failures = vec![first];
+        for oversized in [
+            None,
+            Some(marmot_session::OversizedEvent {
+                artifact: cause.artifact,
+                size_class: crate::EventSizeClass::Over4Mib,
+            }),
+            Some(marmot_session::OversizedEvent {
+                artifact: crate::OversizedArtifact::Welcome,
+                size_class: cause.size_class,
+            }),
+        ] {
+            effects.failures[1].oversized = oversized;
+            assert!(matches!(
+                fail_if_publish_failed(&effects),
+                Err(AppError::Publish(_))
+            ));
+        }
+        effects.failures.truncate(1);
         effects.pending.push(PendingResolution::Confirmed {
             pending: pending_ref(),
         });
@@ -3513,22 +3376,12 @@ mod group_roster_api_tests {
     use super::*;
     use std::collections::HashMap;
 
-    use cgka_traits::NostrRoutingV1;
-
     fn test_record() -> AppGroupRecord {
-        let routing = AppGroupNostrRoutingComponent::new(NostrRoutingV1 {
-            nostr_group_id: [0u8; 32],
-            relays: vec!["wss://relay.example.com".to_owned()],
-        })
-        .expect("routing component");
-        AppGroupRecord::new(
-            hex::encode([1u8; 16]),
-            routing,
-            "group".to_owned(),
-            String::new(),
-            AppGroupImageInput::default(),
-            AppGroupAdminPolicyComponent::new(Vec::new()),
-            AppGroupMessageRetentionComponent::disabled(),
+        group_record(
+            &[1; 16],
+            routing(0, "wss://relay.example.com"),
+            "",
+            Vec::new(),
         )
     }
 
@@ -3654,34 +3507,34 @@ mod group_roster_api_tests {
         };
         let display_names = HashMap::new();
 
-        // 1. Payload that fails `decode_received_event` (invalid inner JSON).
-        let mut summary = SyncSummary::default();
-        let malformed = GroupEvent::MessageReceived {
-            group_id: group_id.clone(),
-            message_id: cgka_traits::MessageId::new(vec![0xaa; 32]),
-            sender: sender.clone(),
-            sender_leaf_index: Some(1),
-            epoch: cgka_traits::EpochId(1),
-            payload: b"{}".to_vec(),
-            retention: None,
-            authority: None,
-            encrypted_media_secret: None,
-        };
-        let source_a = "aa".repeat(32);
-        assert!(
+        let mut observe = |id: u8, payload, summary: &mut SyncSummary| {
+            let event = GroupEvent::MessageReceived {
+                group_id: group_id.clone(),
+                message_id: cgka_traits::MessageId::new(vec![id; 32]),
+                sender: sender.clone(),
+                sender_leaf_index: Some(1),
+                epoch: cgka_traits::EpochId(1),
+                payload,
+                retention: None,
+                authority: None,
+                encrypted_media_secret: None,
+            };
             observe_event(
                 &mut state,
                 &display_names,
-                &mut summary,
-                &malformed,
+                summary,
+                &event,
                 None,
-                &source_a,
+                &hex::encode([id; 32]),
                 100,
                 None,
                 false,
             )
-            .is_none()
-        );
+        };
+
+        // 1. Payload that fails `decode_received_event` (invalid inner JSON).
+        let mut summary = SyncSummary::default();
+        assert!(observe(0xaa, b"{}".to_vec(), &mut summary).is_none());
         assert!(summary.messages.is_empty());
         assert!(
             summary.events.is_empty(),
@@ -3706,32 +3559,9 @@ mod group_roster_api_tests {
                 Vec::new(),
                 "{}",
             );
-            let protocol_event = GroupEvent::MessageReceived {
-                group_id: group_id.clone(),
-                message_id: cgka_traits::MessageId::new(vec![0xb0 + index as u8; 32]),
-                sender: sender.clone(),
-                sender_leaf_index: Some(1),
-                epoch: cgka_traits::EpochId(1),
-                payload: inner.encode().unwrap(),
-                retention: None,
-                authority: None,
-                encrypted_media_secret: None,
-            };
             let mut summary = SyncSummary::default();
-            let source = format!("{:02x}", 0xb0 + index).repeat(32);
             assert!(
-                observe_event(
-                    &mut state,
-                    &display_names,
-                    &mut summary,
-                    &protocol_event,
-                    None,
-                    &source,
-                    100,
-                    None,
-                    false,
-                )
-                .is_none(),
+                observe(0xb0 + index as u8, inner.encode().unwrap(), &mut summary).is_none(),
                 "kind {kind}"
             );
             assert!(summary.messages.is_empty(), "kind {kind}");

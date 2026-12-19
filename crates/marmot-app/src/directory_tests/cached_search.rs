@@ -8,14 +8,6 @@ use crate::{MarmotApp, UserDirectoryLocalAccount, UserProfileMetadata};
 use nostr_directory::DirectorySearchGraphRecord;
 use nostr_directory::public_directory_user_record;
 
-/// Wall-clock seconds for fixture timestamps.
-fn unix_now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn connected_searcher_ignores_another_accounts_stale_follows() {
     let dir = tempfile::tempdir().unwrap();
@@ -39,20 +31,15 @@ async fn connected_searcher_ignores_another_accounts_stale_follows() {
         });
         own_cache.put(&record).unwrap();
     }
-    own_cache
-        .remember_search_graph_follows_for_test(
-            &searcher.account_id_hex,
-            &nostr_directory::npub_for_account_id_lossy(&searcher.account_id_hex),
-            std::slice::from_ref(&followed),
-        )
-        .unwrap();
-    other_cache
-        .remember_search_graph_follows_for_test(
-            &searcher.account_id_hex,
-            &nostr_directory::npub_for_account_id_lossy(&searcher.account_id_hex),
-            std::slice::from_ref(&stale),
-        )
-        .unwrap();
+    for (cache, id) in [(&own_cache, &followed), (&other_cache, &stale)] {
+        cache
+            .remember_search_graph_follows_for_test(
+                &searcher.account_id_hex,
+                &nostr_directory::npub_for_account_id_lossy(&searcher.account_id_hex),
+                std::slice::from_ref(id),
+            )
+            .unwrap();
+    }
     let cached = app
         .directory()
         .search_cached_users(&searcher.account_id_hex, "needle", 100)
@@ -65,9 +52,9 @@ async fn connected_searcher_ignores_another_accounts_stale_follows() {
         cached
             .iter()
             .filter(|r| r.is_followed_by_searcher)
-            .map(|r| r.account_id_hex.clone())
+            .map(|r| r.account_id_hex.as_str())
             .collect::<Vec<_>>(),
-        vec![followed.clone()]
+        [followed.as_str()]
     );
     let mut stream = app
         .directory()
@@ -99,16 +86,7 @@ async fn connected_searcher_ignores_another_accounts_stale_follows() {
     assert_eq!(latest[&stale].radius, OFF_GRAPH_SEARCH_RADIUS);
 
     // The refresh path's explicit empty kind-3 clears stale graph edges too.
-    app.directory()
-        .remember_directory_follow_list_for_test(
-            &searcher.account_id_hex,
-            &nostr_directory::FetchedFollowList {
-                follows: Vec::new(),
-                source_relays: Vec::new(),
-                created_at: 0,
-            },
-        )
-        .unwrap();
+    super::remember_follows(&app, &searcher, Vec::new());
     assert!(
         app.directory()
             .search_cached_users(&searcher.account_id_hex, "needle", 100)
@@ -169,7 +147,7 @@ fn public_cache_spans_accounts_but_follow_labels_do_not() {
         .unwrap()
         .put_public_directory_user(&public_directory_user_record(&record).unwrap())
         .unwrap();
-    let now = unix_now();
+    let now = crate::unix_now_seconds() as i64;
     for (id, expires) in [(&search_peer, now + 100), (&expired_peer, now)] {
         bob_cache
             .put_search_graph_record_for_test(
@@ -185,10 +163,12 @@ fn public_cache_spans_accounts_but_follow_labels_do_not() {
             )
             .unwrap();
     }
-    let results = app
-        .directory()
-        .search_cached_users(&alice.account_id_hex, " needle ", 100)
-        .unwrap();
+    let search = |id: &str, query: &str, limit| {
+        app.directory()
+            .search_cached_users(id, query, limit)
+            .unwrap()
+    };
+    let results = search(&alice.account_id_hex, " needle ", 100);
     assert_eq!(results.len(), 3);
     assert_eq!(results[0].account_id_hex, peer);
     assert!(results[0].is_followed_by_searcher);
@@ -198,10 +178,7 @@ fn public_cache_spans_accounts_but_follow_labels_do_not() {
             .iter()
             .all(|r| !r.is_followed_by_searcher && r.radius == OFF_GRAPH_SEARCH_RADIUS)
     );
-    let other = app
-        .directory()
-        .search_cached_users(&bob.account_id_hex, "needle", 100)
-        .unwrap();
+    let other = search(&bob.account_id_hex, "needle", 100);
     assert_eq!(other[0].account_id_hex, shared_peer);
     assert!(other[0].is_followed_by_searcher);
     assert!(
@@ -211,31 +188,10 @@ fn public_cache_spans_accounts_but_follow_labels_do_not() {
             .unwrap()
             .is_followed_by_searcher
     );
-    assert!(
-        app.directory()
-            .search_cached_users(&alice.account_id_hex, "private-", 100)
-            .unwrap()
-            .is_empty()
-    );
-    assert_eq!(
-        app.directory()
-            .search_cached_users(&alice.account_id_hex, "needle", 1)
-            .unwrap()
-            .len(),
-        1
-    );
-    assert!(
-        app.directory()
-            .search_cached_users(&alice.account_id_hex, "needle", 0)
-            .unwrap()
-            .is_empty()
-    );
-    assert!(
-        app.directory()
-            .search_cached_users(&alice.account_id_hex, "   ", 100)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(search(&alice.account_id_hex, "private-", 100).is_empty());
+    assert_eq!(search(&alice.account_id_hex, "needle", 1).len(), 1);
+    assert!(search(&alice.account_id_hex, "needle", 0).is_empty());
+    assert!(search(&alice.account_id_hex, "   ", 100).is_empty());
     assert!(
         bob_cache.entry(&search_peer).unwrap().is_none(),
         "cache search must never promote strangers"
