@@ -103,6 +103,51 @@ fn group_messages_since(relay: &ScriptedPushRelayClient, from: usize) -> Vec<Nos
         .collect()
 }
 
+pub(super) fn invite_member(
+    inviter: &mut Device,
+    group: &GroupId,
+    account_id: &str,
+) -> impl Future<Output = ()> {
+    crate::client::boxed(move || async move {
+        inviter
+            .client
+            .invite_members(group, &[account_id])
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members");
+    })
+}
+
+fn close_device(device: Device) -> (MarmotApp, String, String, usize) {
+    let app = device.client.app.clone();
+    drop(device.client);
+    (app, device.label, device.account_id_hex, device.cursor)
+}
+
+pub(super) fn restart_device(device: Device) -> impl Future<Output = Device> {
+    crate::client::boxed(move || async move {
+        let (app, label, account_id_hex, cursor) = close_device(device);
+        Device::open(&app, &label, &account_id_hex, cursor).await
+    })
+}
+
+fn join_and_check_snapshot(
+    carol: &mut Device,
+    bob: &Device,
+    relay: &ScriptedPushRelayClient,
+    group: &GroupId,
+) -> impl Future<Output = ()> {
+    crate::client::boxed(move || async move {
+        carol.join(relay, group).await;
+        carol.receive(relay).await;
+        assert!(
+            carol.token_leaves(group).contains(&bob.leaf(group)),
+            "the offline member's record arrived in the snapshot"
+        );
+    })
+}
+
 /// The adder relays an offline member's record and tombstone exactly as the
 /// owner signed them, and the new member applies both after verifying Bob's
 /// signatures, though Alice sent them.
@@ -125,13 +170,7 @@ async fn snapshot_relays_an_offline_members_record_and_tombstone() {
         .unwrap();
 
     // Bob stays offline from here on, so he never re-shares to Carol.
-    fx.alice
-        .client
-        .invite_members(&group, &[fx.carol.account_id_hex.as_str()])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    invite_member(&mut fx.alice, &group, &fx.carol.account_id_hex).await;
     assert_eq!(
         owed(&fx.alice, &group_hex),
         Some(current_epoch(&fx.alice, &group) - 1),
@@ -198,13 +237,7 @@ async fn snapshot_splits_into_group_messages_that_fit_64_kib() {
             .unwrap();
     }
 
-    fx.alice
-        .client
-        .invite_members(&group, &[fx.carol.account_id_hex.as_str()])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    invite_member(&mut fx.alice, &group, &fx.carol.account_id_hex).await;
     let before = relay.published_events.lock().unwrap().len();
     assert!(!fx.alice.client.send_owed_push_snapshots().await);
     let sent = group_messages_since(&relay, before);
@@ -233,29 +266,14 @@ async fn owed_snapshot_is_sent_after_a_restart() {
         _dir,
         relay,
         group,
-        alice,
+        mut alice,
         bob,
         mut carol,
         ..
     } = Fixture::new().await;
     let group_hex = hex::encode(group.as_slice());
-    let mut alice = alice;
-    alice
-        .client
-        .invite_members(&group, &[carol.account_id_hex.as_str()])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    let app = alice.client.app.clone();
-    let (label, account_id_hex, cursor) = (
-        alice.label.clone(),
-        alice.account_id_hex.clone(),
-        alice.cursor,
-    );
-    drop(alice);
-
-    let mut alice = Device::open(&app, &label, &account_id_hex, cursor).await;
+    invite_member(&mut alice, &group, &carol.account_id_hex).await;
+    let mut alice = restart_device(alice).await;
     assert!(owed(&alice, &group_hex).is_some());
     assert!(alice.client.has_pending_push_registration_work());
     assert!(
@@ -267,12 +285,7 @@ async fn owed_snapshot_is_sent_after_a_restart() {
     assert_eq!(owed(&alice, &group_hex), None);
     assert!(!alice.client.has_pending_push_registration_work());
 
-    carol.join(&relay, &group).await;
-    carol.receive(&relay).await;
-    assert!(
-        carol.token_leaves(&group).contains(&bob.leaf(&group)),
-        "the offline member's record arrived in the snapshot"
-    );
+    join_and_check_snapshot(&mut carol, &bob, &relay, &group).await;
     alice.receive(&relay).await;
 }
 
@@ -288,13 +301,7 @@ async fn device_that_holds_nothing_sends_no_snapshot() {
         .raw_connection()
         .execute("DELETE FROM group_push_tokens", [])
         .unwrap();
-    fx.alice
-        .client
-        .invite_members(&group, &[fx.carol.account_id_hex.as_str()])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    invite_member(&mut fx.alice, &group, &fx.carol.account_id_hex).await;
     assert!(owed(&fx.alice, &group_hex).is_some());
 
     let before = group_message_count(&relay);
@@ -441,13 +448,7 @@ async fn queued_invite_owes_a_snapshot_across_a_restart() {
         .unwrap();
     alice.receive(&relay).await;
     let epoch = current_epoch(&alice, &group);
-    alice
-        .client
-        .invite_members(&group, &[carol.account_id_hex.as_str()])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    invite_member(&mut alice, &group, &carol.account_id_hex).await;
     assert!(
         alice
             .client
@@ -482,15 +483,7 @@ async fn queued_invite_owes_a_snapshot_across_a_restart() {
             .unwrap()
     );
     assert!(current_epoch(&alice, &group) > epoch);
-    let app = alice.client.app.clone();
-    let (label, account_id_hex, cursor) = (
-        alice.label.clone(),
-        alice.account_id_hex.clone(),
-        alice.cursor,
-    );
-    drop(alice);
-
-    let mut alice = Device::open(&app, &label, &account_id_hex, cursor).await;
+    let mut alice = restart_device(alice).await;
     assert!(
         !alice
             .client
@@ -498,12 +491,7 @@ async fn queued_invite_owes_a_snapshot_across_a_restart() {
             .await
     );
     assert_eq!(owed(&alice, &group_hex), None);
-    carol.join(&relay, &group).await;
-    carol.receive(&relay).await;
-    assert!(
-        carol.token_leaves(&group).contains(&bob.leaf(&group)),
-        "the offline member's record arrived in the snapshot"
-    );
+    join_and_check_snapshot(&mut carol, &bob, &relay, &group).await;
     alice.receive(&relay).await;
 }
 
@@ -521,22 +509,10 @@ async fn unhydrated_group_keeps_its_owed_snapshot() {
         ..
     } = Fixture::new().await;
     let group_hex = hex::encode(group.as_slice());
-    alice
-        .client
-        .invite_members(&group, &[carol.account_id_hex.as_str()])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    invite_member(&mut alice, &group, &carol.account_id_hex).await;
     // Leave the snapshot as the only push work.
     alice.client.share_push_registration().await.unwrap();
-    let app = alice.client.app.clone();
-    let (label, account_id_hex, cursor) = (
-        alice.label.clone(),
-        alice.account_id_hex.clone(),
-        alice.cursor,
-    );
-    drop(alice);
+    let (app, label, account_id_hex, cursor) = close_device(alice);
 
     let plane = transport_nostr::MarmotRelayPlane::new(None, relay.clone());
     let mut alice = app
@@ -568,9 +544,7 @@ async fn unhydrated_group_keeps_its_owed_snapshot() {
     assert!(!alice.client.send_owed_push_snapshots().await);
     assert!(group_message_count(&relay) > before);
     assert_eq!(owed(&alice, &group_hex), None);
-    carol.join(&relay, &group).await;
-    carol.receive(&relay).await;
-    assert!(carol.token_leaves(&group).contains(&bob.leaf(&group)));
+    join_and_check_snapshot(&mut carol, &bob, &relay, &group).await;
 }
 
 /// A disband that is still in progress can fail and leave the group going, so
@@ -581,13 +555,7 @@ async fn disband_in_progress_keeps_the_owed_snapshot() {
     let relay = fx.relay.clone();
     let group = fx.group.clone();
     let group_hex = fx.group_hex();
-    fx.alice
-        .client
-        .invite_members(&group, &[fx.carol.account_id_hex.as_str()])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    invite_member(&mut fx.alice, &group, &fx.carol.account_id_hex).await;
     // Leave the snapshot as the only push work.
     fx.alice.client.share_push_registration().await.unwrap();
     fx.alice.client.disband_group(&group).await.unwrap();
@@ -617,13 +585,7 @@ async fn inviter_push_snapshot_waits_for_randomized_jitter_before_sending() {
     let now_ms = notifications::unix_now_ms();
     fx.alice.client.push_announce_timing = crate::client::push::PushAnnounceTiming::default();
     fx.alice.client.test_push_now_ms = Some(now_ms);
-    fx.alice
-        .client
-        .invite_members(&group, &[fx.carol.account_id_hex.as_str()])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    invite_member(&mut fx.alice, &group, &fx.carol.account_id_hex).await;
     assert!(owed(&fx.alice, &group_hex).is_some());
 
     // At 0 ms after merge: jitter holds the snapshot back while push_timing_owed stays true.

@@ -20,6 +20,24 @@ impl MarmotAppRuntime {
         Ok(Nip46Session::new(&self.accounts.app, config_json)?)
     }
 
+    fn require_own_nip46_session(&self, session: &Nip46Session) -> Result<(), AppError> {
+        self.shared.lifecycle().ensure_running()?;
+        if !session.belongs_to(&self.accounts.app) {
+            return Err(Nip46Error::Mismatch.into());
+        }
+        Ok(())
+    }
+
+    fn ready_nip46_signer(&self, session: &Nip46Session) -> Result<(PublicKey, u64), AppError> {
+        self.require_own_nip46_session(session)?;
+        let public_key = session.public_key()?;
+        let status = session.status();
+        if status.state != crate::Nip46State::Ready {
+            return Err(Nip46Error::Unavailable.into());
+        }
+        Ok((public_key, status.generation))
+    }
+
     /// Adopt a verified Ready signer; complete explicit pairing before this call.
     /// Persist it before setup signs. Once adoption starts,
     /// dropping this waiter does not cancel it; use the session's explicit controls.
@@ -30,16 +48,7 @@ impl MarmotAppRuntime {
         bootstrap_relays: Vec<TransportEndpoint>,
         inbox_relays: Vec<TransportEndpoint>,
     ) -> Result<AccountSummary, AppError> {
-        self.shared.lifecycle().ensure_running()?;
-        if !session.belongs_to(&self.accounts.app) {
-            return Err(Nip46Error::Mismatch.into());
-        }
-        let public_key = session.public_key()?;
-        let status = session.status();
-        if status.state != crate::Nip46State::Ready {
-            return Err(Nip46Error::Unavailable.into());
-        }
-        let generation = status.generation;
+        let (public_key, generation) = self.ready_nip46_signer(&session)?;
         let public_key = public_key.to_hex();
         let request = AccountSetupRequest {
             default_relays,
@@ -81,16 +90,7 @@ impl MarmotAppRuntime {
         session: Nip46Session,
         options: OnboardingOptions,
     ) -> Result<OnboardingSnapshot, AppError> {
-        self.shared.lifecycle().ensure_running()?;
-        if !session.belongs_to(&self.accounts.app) {
-            return Err(Nip46Error::Mismatch.into());
-        }
-        let public_key = session.public_key()?;
-        let status = session.status();
-        if status.state != crate::Nip46State::Ready {
-            return Err(Nip46Error::Unavailable.into());
-        }
-        let generation = status.generation;
+        let (public_key, generation) = self.ready_nip46_signer(&session)?;
         self.account_setup().validate_onboarding_options(&options)?;
         let runtime = self.clone();
         self.own_nip46_adoption(
@@ -112,10 +112,7 @@ impl MarmotAppRuntime {
         account_ref: &str,
         session: Nip46Session,
     ) -> Result<(), AppError> {
-        self.shared.lifecycle().ensure_running()?;
-        if !session.belongs_to(&self.accounts.app) {
-            return Err(Nip46Error::Mismatch.into());
-        }
+        self.require_own_nip46_session(&session)?;
         let account = self.accounts.resolve(account_ref)?;
         if !account.external_signing {
             return Err(Nip46Error::Mismatch.into());
@@ -439,7 +436,7 @@ impl AccountManager {
         }
     }
 
-    pub(super) async fn reconcile_nip46_cleanup(&self, account: &str) -> Result<(), AppError> {
+    fn nip46_cleanup_stopping(&self) -> bool {
         let closing = self
             .app
             .inner
@@ -447,7 +444,11 @@ impl AccountManager {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .closed;
-        if closing || self.shared.lifecycle().is_stopping() {
+        closing || self.shared.lifecycle().is_stopping()
+    }
+
+    pub(super) async fn reconcile_nip46_cleanup(&self, account: &str) -> Result<(), AppError> {
+        if self.nip46_cleanup_stopping() {
             return Ok(());
         }
         self.reconcile_for_account(account).await
@@ -457,14 +458,7 @@ impl AccountManager {
         &self,
         account: &str,
     ) -> Result<(), AppError> {
-        let closing = self
-            .app
-            .inner
-            .nip46_adoptions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .closed;
-        if closing || self.shared.lifecycle().is_stopping() {
+        if self.nip46_cleanup_stopping() {
             return Ok(());
         }
         self.reconcile_locked_report_for(Some(account))

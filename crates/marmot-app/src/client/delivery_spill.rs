@@ -430,18 +430,52 @@ mod tests {
         }
     }
 
+    fn spill_client(
+        dir: &tempfile::TempDir,
+    ) -> impl Future<Output = (MarmotApp, marmot_account::AccountSummary, crate::AppClient)> {
+        crate::client::boxed(move || async move {
+            let account = AccountHome::open(dir.path())
+                .create_account("alice")
+                .unwrap();
+            let relay = Arc::new(ScriptedPushRelayClient::default());
+            let mut app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
+                .with_test_relay_client(relay.clone());
+            app.inner_mut().relay_plane =
+                MarmotRelayPlane::new_with_loopback(Some(Duration::from_secs(120)), relay, true);
+            let client = client_on_app_relay_plane(&app, "alice").await;
+            (app, account, client)
+        })
+    }
+
+    fn fail_receipt_check(client: &mut crate::AppClient) {
+        client
+            .history_recovery
+            .test_state()
+            .released_backfill_reload_pending = true;
+        client.fail_next_released_backfill_reload = true;
+    }
+
+    fn receive_delivery(
+        client: &mut crate::AppClient,
+        expected: &'static str,
+    ) -> impl Future<Output = Box<TransportDelivery>> {
+        crate::client::boxed(move || async move {
+            let transport_nostr::AccountDeliveryReceive::Delivery(popped) =
+                tokio::time::timeout(Duration::from_secs(5), client.receive_next_delivery())
+                    .await
+                    .expect(expected)
+                    .unwrap()
+            else {
+                panic!("expected a delivery: {expected}");
+            };
+            popped
+        })
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn spilled_row_stays_until_its_event_is_seen() {
         let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let relay = Arc::new(ScriptedPushRelayClient::default());
-        let mut app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(relay.clone());
-        app.inner_mut().relay_plane =
-            MarmotRelayPlane::new_with_loopback(Some(Duration::from_secs(120)), relay, true);
-        let mut client = client_on_app_relay_plane(&app, "alice").await;
+        let (app, _, mut client) = spill_client(&dir).await;
         let storage = app.account_storage("alice").unwrap().app_storage();
         let now = unix_now_seconds();
         storage
@@ -488,15 +522,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn retained_spill_inbox_fair() {
         let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let relay = Arc::new(ScriptedPushRelayClient::default());
-        let mut app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(relay.clone());
-        app.inner_mut().relay_plane =
-            MarmotRelayPlane::new_with_loopback(Some(Duration::from_secs(120)), relay, true);
-        let mut client = client_on_app_relay_plane(&app, "alice").await;
+        let (app, _, mut client) = spill_client(&dir).await;
         let storage = app.account_storage("alice").unwrap().app_storage();
         let now = unix_now_seconds();
         let mut rows = (1..=34).map(delivery).collect::<Vec<_>>();
@@ -553,15 +579,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn unreadable_receipts_keep_the_row_without_spending_an_attempt() {
         let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let relay = Arc::new(ScriptedPushRelayClient::default());
-        let mut app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(relay.clone());
-        app.inner_mut().relay_plane =
-            MarmotRelayPlane::new_with_loopback(Some(Duration::from_secs(120)), relay, true);
-        let mut client = client_on_app_relay_plane(&app, "alice").await;
+        let (app, _, mut client) = spill_client(&dir).await;
         let storage = app.account_storage("alice").unwrap().app_storage();
         let now = unix_now_seconds();
         storage
@@ -574,11 +592,7 @@ mod tests {
             .seq;
 
         client.delivery_spill.in_flight = Some((seq, hex::encode([3_u8; 32])));
-        client
-            .history_recovery
-            .test_state()
-            .released_backfill_reload_pending = true;
-        client.fail_next_released_backfill_reload = true;
+        fail_receipt_check(&mut client);
         client.settle_spilled_delivery_with(None);
         assert_eq!(
             storage
@@ -598,15 +612,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_failed_spill_read_waits_instead_of_blocking_live_delivery() {
         let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let relay = Arc::new(ScriptedPushRelayClient::default());
-        let mut app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(relay.clone());
-        app.inner_mut().relay_plane =
-            MarmotRelayPlane::new_with_loopback(Some(Duration::from_secs(120)), relay, true);
-        let mut client = client_on_app_relay_plane(&app, "alice").await;
+        let (app, _, mut client) = spill_client(&dir).await;
         let storage = app.account_storage("alice").unwrap();
         storage
             .app_storage()
@@ -640,15 +646,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_failed_undecodable_discard_keeps_a_paced_retry() {
         let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let relay = Arc::new(ScriptedPushRelayClient::default());
-        let mut app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(relay.clone());
-        app.inner_mut().relay_plane =
-            MarmotRelayPlane::new_with_loopback(Some(Duration::from_secs(120)), relay, true);
-        let mut client = client_on_app_relay_plane(&app, "alice").await;
+        let (app, _, mut client) = spill_client(&dir).await;
         let storage = app.account_storage("alice").unwrap().app_storage();
         let now = unix_now_seconds();
         storage
@@ -688,15 +686,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn unsettled_hand_off_is_read_again() {
         let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let relay = Arc::new(ScriptedPushRelayClient::default());
-        let mut app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(relay.clone());
-        app.inner_mut().relay_plane =
-            MarmotRelayPlane::new_with_loopback(Some(Duration::from_secs(120)), relay, true);
-        let mut client = client_on_app_relay_plane(&app, "alice").await;
+        let (app, _, mut client) = spill_client(&dir).await;
         let storage = app.account_storage("alice").unwrap();
         storage
             .app_storage()
@@ -732,15 +722,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn unadmitted_row_becomes_ledger_debt_after_its_last_retry() {
         let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let relay = Arc::new(ScriptedPushRelayClient::default());
-        let mut app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(relay.clone());
-        app.inner_mut().relay_plane =
-            MarmotRelayPlane::new_with_loopback(Some(Duration::from_secs(120)), relay, true);
-        let mut client = client_on_app_relay_plane(&app, "alice").await;
+        let (app, _, mut client) = spill_client(&dir).await;
         let storage = app.account_storage("alice").unwrap();
         let now = unix_now_seconds();
         let lost_at = now - 600;
@@ -851,15 +833,7 @@ mod tests {
     async fn consecutive_transient_failures_use_initial_floor_then_durable_spill_backoff_and_non_transient_surfaces()
      {
         let dir = tempfile::tempdir().unwrap();
-        let account = AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let relay = Arc::new(ScriptedPushRelayClient::default());
-        let mut app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(relay.clone());
-        app.inner_mut().relay_plane =
-            MarmotRelayPlane::new_with_loopback(Some(Duration::from_secs(120)), relay, true);
-        let mut client = client_on_app_relay_plane(&app, "alice").await;
+        let (app, account, mut client) = spill_client(&dir).await;
         let storage = app.account_storage("alice").unwrap().app_storage();
 
         // 1st transient failure on a live delivery: spilled with the short
@@ -869,20 +843,9 @@ mod tests {
         app.inner
             .relay_plane
             .route_account_delivery_for_test(live.clone());
-        let transport_nostr::AccountDeliveryReceive::Delivery(popped) =
-            tokio::time::timeout(Duration::from_secs(5), client.receive_next_delivery())
-                .await
-                .expect("live delivery arrives")
-                .unwrap()
-        else {
-            panic!("expected live delivery");
-        };
+        let popped = receive_delivery(&mut client, "live delivery arrives").await;
         let before_first = unix_now_seconds();
-        client
-            .history_recovery
-            .test_state()
-            .released_backfill_reload_pending = true;
-        client.fail_next_released_backfill_reload = true;
+        fail_receipt_check(&mut client);
         assert!(matches!(
             client
                 .ingest_live_received_delivery(*popped)
@@ -905,21 +868,14 @@ mod tests {
         // 2nd consecutive transient failure once the spilled row becomes due:
         // stays isolated (`DeferredToSpill`) and `defer_spilled_account_delivery`
         // moves it onto the durable 60s+ exponential spill schedule.
-        let transport_nostr::AccountDeliveryReceive::Delivery(spilled_retry) =
-            tokio::time::timeout(Duration::from_secs(5), client.receive_next_delivery())
-                .await
-                .expect("initial 2s spill floor wakes receive_next_delivery")
-                .unwrap()
-        else {
-            panic!("expected spilled retry delivery");
-        };
+        let spilled_retry = receive_delivery(
+            &mut client,
+            "initial 2s spill floor wakes receive_next_delivery",
+        )
+        .await;
         assert_eq!(spilled_retry.message.id, live.message.id);
         let before_second = unix_now_seconds();
-        client
-            .history_recovery
-            .test_state()
-            .released_backfill_reload_pending = true;
-        client.fail_next_released_backfill_reload = true;
+        fail_receipt_check(&mut client);
         assert!(matches!(
             client
                 .ingest_live_received_delivery(*spilled_retry)
@@ -947,14 +903,7 @@ mod tests {
         app.inner
             .relay_plane
             .route_account_delivery_for_test(fatal.clone());
-        let transport_nostr::AccountDeliveryReceive::Delivery(popped_fatal) =
-            tokio::time::timeout(Duration::from_secs(5), client.receive_next_delivery())
-                .await
-                .expect("fatal delivery arrives")
-                .unwrap()
-        else {
-            panic!("expected fatal delivery");
-        };
+        let popped_fatal = receive_delivery(&mut client, "fatal delivery arrives").await;
         client.fail_ingest_of = Some(popped_fatal.message.id.clone());
         let err = client
             .ingest_live_received_delivery(*popped_fatal)
@@ -972,15 +921,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn live_receipt_check_busy_spills_without_dropping_and_releases_pin_only_when_stored() {
         let dir = tempfile::tempdir().unwrap();
-        let account = AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let relay = Arc::new(ScriptedPushRelayClient::default());
-        let mut app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(relay.clone());
-        app.inner_mut().relay_plane =
-            MarmotRelayPlane::new_with_loopback(Some(Duration::from_secs(120)), relay, true);
-        let mut client = client_on_app_relay_plane(&app, "alice").await;
+        let (app, account, mut client) = spill_client(&dir).await;
         let storage = app.account_storage("alice").unwrap();
         let now = unix_now_seconds();
         let pinned_at = now.saturating_sub(2_000);
@@ -994,22 +935,11 @@ mod tests {
             .relay_plane
             .route_account_delivery_for_test(live.clone());
 
-        client
-            .history_recovery
-            .test_state()
-            .released_backfill_reload_pending = true;
-        client.fail_next_released_backfill_reload = true;
+        fail_receipt_check(&mut client);
 
         // `receive_next_delivery` no longer runs fallible receipt checks, so it
         // hands the delivery to the ingest boundary intact.
-        let transport_nostr::AccountDeliveryReceive::Delivery(popped) =
-            tokio::time::timeout(Duration::from_secs(5), client.receive_next_delivery())
-                .await
-                .expect("live delivery arrives")
-                .unwrap()
-        else {
-            panic!("expected live delivery");
-        };
+        let popped = receive_delivery(&mut client, "live delivery arrives").await;
         assert_eq!(popped.message.id, live.message.id);
         assert!(
             client.fail_next_released_backfill_reload,
@@ -1051,14 +981,7 @@ mod tests {
         app.inner
             .relay_plane
             .route_account_delivery_for_test(blocked.clone());
-        let transport_nostr::AccountDeliveryReceive::Delivery(popped_blocked) =
-            tokio::time::timeout(Duration::from_secs(5), client.receive_next_delivery())
-                .await
-                .expect("second live delivery arrives")
-                .unwrap()
-        else {
-            panic!("expected second live delivery");
-        };
+        let popped_blocked = receive_delivery(&mut client, "second live delivery arrives").await;
         let full = client
             .spill_failed_live_delivery_with_limits(
                 &popped_blocked,

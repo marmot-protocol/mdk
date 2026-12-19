@@ -659,6 +659,25 @@ impl Fixture {
             .event_id_hex
     }
 
+    async fn sync_and_show(&self) -> String {
+        self.app
+            .sync_emoji_sets(self.account(), None)
+            .await
+            .unwrap();
+        self.shown_event_id().await
+    }
+
+    async fn install(&self, shown: &str) -> Result<AppEmojiSetInstallResult, AppError> {
+        self.app
+            .install_emoji_set(
+                self.account(),
+                &self.set_coordinate,
+                shown,
+                &EmojiSetInstallControl::new(),
+            )
+            .await
+    }
+
     /// Put an event on the fixture relay, as its author publishing it would.
     async fn publish(&self, event: &Event) {
         use nostr_sdk::prelude::NostrDatabase;
@@ -1097,19 +1116,10 @@ async fn emoji_sets_round_trip_against_a_local_relay_and_image_host() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn install_with_no_usable_emoji_installs_nothing() {
     let fixture = fixture().await;
-    let (app, account) = (&fixture.app, fixture.account_id.as_str());
-    app.sync_emoji_sets(account, None).await.unwrap();
-    let shown = fixture.shown_event_id().await;
+    let shown = fixture.sync_and_show().await;
     fixture.host.routes.lock().unwrap().clear();
 
-    let result = app
-        .install_emoji_set(
-            account,
-            &fixture.set_coordinate,
-            &shown,
-            &EmojiSetInstallControl::new(),
-        )
-        .await;
+    let result = fixture.install(&shown).await;
 
     assert!(
         matches!(result, Err(AppError::EmojiSetNetwork(_))),
@@ -1124,31 +1134,14 @@ async fn install_with_no_usable_emoji_installs_nothing() {
 async fn a_partial_reinstall_preserves_downloaded_emoji_and_fills_missing_entries() {
     let fixture = fixture().await;
     let (app, account, host) = (&fixture.app, fixture.account(), &fixture.host);
-    app.sync_emoji_sets(account, None).await.unwrap();
-    let shown = fixture.shown_event_id().await;
-    let first = app
-        .install_emoji_set(
-            account,
-            &fixture.set_coordinate,
-            &shown,
-            &EmojiSetInstallControl::new(),
-        )
-        .await
-        .unwrap();
+    let shown = fixture.sync_and_show().await;
+    let first = fixture.install(&shown).await.unwrap();
     assert_eq!(first.installed_count, 2);
     let expected = png(32, 32, None);
     host.routes.lock().unwrap().clear();
     host.serve("/missing.png", Canned::image("image/png", expected.clone()));
 
-    let retried = app
-        .install_emoji_set(
-            account,
-            &fixture.set_coordinate,
-            &shown,
-            &EmojiSetInstallControl::new(),
-        )
-        .await
-        .unwrap();
+    let retried = fixture.install(&shown).await.unwrap();
     assert_eq!(retried.installed_count, 3);
     for code in ["good", "mislabeled", "missing"] {
         let read = app
@@ -1169,15 +1162,7 @@ async fn a_partial_reinstall_preserves_downloaded_emoji_and_fills_missing_entrie
 
     // A fully failed subsequent retry also keeps every successful entry.
     host.routes.lock().unwrap().clear();
-    let retried = app
-        .install_emoji_set(
-            account,
-            &fixture.set_coordinate,
-            &shown,
-            &EmojiSetInstallControl::new(),
-        )
-        .await
-        .unwrap();
+    let retried = fixture.install(&shown).await.unwrap();
     assert_eq!(retried.installed_count, 3);
     assert!(!skips_installed(&retried));
     assert_eq!(app.installed_custom_emoji(account).await.unwrap().len(), 3);
@@ -1189,16 +1174,8 @@ async fn a_partial_reinstall_preserves_downloaded_emoji_and_fills_missing_entrie
 async fn reinstall_repairs_corrupt_images_and_drops_unrecoverable_pixels() {
     let fixture = fixture().await;
     let (app, account, host) = (&fixture.app, fixture.account(), &fixture.host);
-    app.sync_emoji_sets(account, None).await.unwrap();
-    let shown = fixture.shown_event_id().await;
-    app.install_emoji_set(
-        account,
-        &fixture.set_coordinate,
-        &shown,
-        &EmojiSetInstallControl::new(),
-    )
-    .await
-    .unwrap();
+    let shown = fixture.sync_and_show().await;
+    fixture.install(&shown).await.unwrap();
     let owner = app.account_home().account(account).unwrap();
     let path = app.account_storage_path(&owner.label);
     let lock = crate::sqlcipher::database_open_lock(&path);
@@ -1225,15 +1202,7 @@ async fn reinstall_repairs_corrupt_images_and_drops_unrecoverable_pixels() {
         if !recoverable {
             host.routes.lock().unwrap().clear();
         }
-        let result = app
-            .install_emoji_set(
-                account,
-                &fixture.set_coordinate,
-                &shown,
-                &EmojiSetInstallControl::new(),
-            )
-            .await
-            .unwrap();
+        let result = fixture.install(&shown).await.unwrap();
         let good = app
             .read_installed_custom_emoji(account, &fixture.set_coordinate, "good")
             .await;
@@ -1267,26 +1236,11 @@ async fn reinstall_repairs_corrupt_images_and_drops_unrecoverable_pixels() {
 async fn reinstall_refreshes_images_and_a_new_version_replaces_the_snapshot() {
     let fixture = fixture().await;
     let (app, account, host) = (&fixture.app, fixture.account(), &fixture.host);
-    app.sync_emoji_sets(account, None).await.unwrap();
-    let shown = fixture.shown_event_id().await;
-    app.install_emoji_set(
-        account,
-        &fixture.set_coordinate,
-        &shown,
-        &EmojiSetInstallControl::new(),
-    )
-    .await
-    .unwrap();
+    let shown = fixture.sync_and_show().await;
+    fixture.install(&shown).await.unwrap();
     let changed = png(48, 48, None);
     host.serve("/good.png", Canned::image("image/png", changed.clone()));
-    app.install_emoji_set(
-        account,
-        &fixture.set_coordinate,
-        &shown,
-        &EmojiSetInstallControl::new(),
-    )
-    .await
-    .unwrap();
+    fixture.install(&shown).await.unwrap();
     assert_eq!(
         app.read_installed_custom_emoji(account, &fixture.set_coordinate, "good")
             .await
@@ -1304,15 +1258,7 @@ async fn reinstall_refreshes_images_and_a_new_version_replaces_the_snapshot() {
         .fetch_emoji_set(account, &fixture.set_coordinate)
         .await
         .unwrap();
-    let replaced = app
-        .install_emoji_set(
-            account,
-            &fixture.set_coordinate,
-            &next.event_id_hex,
-            &EmojiSetInstallControl::new(),
-        )
-        .await
-        .unwrap();
+    let replaced = fixture.install(&next.event_id_hex).await.unwrap();
     assert_eq!(replaced.installed_count, 1);
     assert_eq!(
         app.installed_custom_emoji(account)
@@ -1568,8 +1514,7 @@ async fn downloads_refuse_a_version_the_user_was_not_shown() {
             .await,
         Err(AppError::EmojiSetNotFound)
     ));
-    app.sync_emoji_sets(account, None).await.unwrap();
-    let shown = fixture.shown_event_id().await;
+    let shown = fixture.sync_and_show().await;
 
     // The author moves the set to another image host, and a sync lands
     // before the user taps Install.
@@ -1666,16 +1611,8 @@ async fn a_set_cover_loads_only_on_request() {
 async fn a_cancelled_reinstall_keeps_the_previous_snapshot() {
     let fixture = fixture().await;
     let (app, account, host) = (&fixture.app, fixture.account(), &fixture.host);
-    app.sync_emoji_sets(account, None).await.unwrap();
-    let first = fixture.shown_event_id().await;
-    app.install_emoji_set(
-        account,
-        &fixture.set_coordinate,
-        &first,
-        &EmojiSetInstallControl::new(),
-    )
-    .await
-    .unwrap();
+    let first = fixture.sync_and_show().await;
+    fixture.install(&first).await.unwrap();
 
     // Two quick entries, then four that never answer and fill the
     // download window, then more that must never be requested.
@@ -1816,15 +1753,7 @@ async fn runtime_shutdown_cancels_a_running_install() {
     let shown = fixture.shown_event_id().await;
     let requests = fixture.host.requests();
     assert!(matches!(
-        fixture
-            .app
-            .install_emoji_set(
-                fixture.account(),
-                &fixture.set_coordinate,
-                &shown,
-                &EmojiSetInstallControl::new()
-            )
-            .await,
+        fixture.install(&shown).await,
         Err(AppError::EmojiSetInstallCancelled)
     ));
     assert_eq!(fixture.host.requests(), requests);

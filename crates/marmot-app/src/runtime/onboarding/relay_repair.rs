@@ -534,14 +534,7 @@ impl AccountSetup<'_> {
         account_ref: &str,
         step: OnboardingStep,
     ) -> Result<OnboardingSnapshot, AppError> {
-        let (account_id, attempt) = self.records().peek_onboarding_attempt(account_ref)?;
-        let transaction = self.app().onboarding_transaction(&account_id);
-        let _transaction = transaction.lock().await;
-        let mut c = self
-            .records()
-            .onboarding_checkpoint(account_ref)?
-            .ok_or_else(onboarding_error)?;
-        self.require_captured_attempt(&c, attempt)?;
+        let (_locked, mut c) = self.lock_onboarding_checkpoint(account_ref).await?;
         let RelayRepairPreview {
             repair,
             read_relays,

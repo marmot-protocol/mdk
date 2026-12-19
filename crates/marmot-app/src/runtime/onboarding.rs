@@ -236,6 +236,12 @@ struct OnboardingAttempt {
     epoch: Option<[u8; 32]>,
 }
 
+struct LockedOnboardingAttempt {
+    account_id: String,
+    attempt: OnboardingAttempt,
+    _transaction: tokio::sync::OwnedMutexGuard<()>,
+}
+
 struct OnboardingCancellationInflight {
     attempt: OnboardingAttempt,
     outcome: watch::Sender<Option<OnboardingCancelOutcome>>,
@@ -994,6 +1000,21 @@ impl OnboardingCheckpoint {
         }
     }
 
+    fn discard_unsent_auto_inbox(&mut self) {
+        if self
+            .auto_inbox
+            .as_ref()
+            .is_some_and(|pending| !pending.send_started())
+        {
+            self.auto_inbox = None;
+            self.set(
+                OnboardingStep::InboxRelays,
+                OnboardingStatus::Checking,
+                Vec::new(),
+            );
+        }
+    }
+
     fn set(
         &mut self,
         step: OnboardingStep,
@@ -1120,6 +1141,13 @@ fn missing_record_finding() -> OnboardingFinding {
 }
 
 impl OnboardingFinding {
+    fn at_repair_approval(self) -> Self {
+        self.in_context(
+            OnboardingFindingContext::RepairApproval,
+            OnboardingCheckPurpose::SourceFreshness,
+        )
+    }
+
     fn in_context(
         mut self,
         context: OnboardingFindingContext,
@@ -1607,6 +1635,31 @@ impl<'a> SetupRecords<'a> {
 }
 
 impl AccountSetup<'_> {
+    async fn lock_onboarding_checkpoint(
+        &self,
+        account_ref: &str,
+    ) -> Result<(LockedOnboardingAttempt, OnboardingCheckpoint), AppError> {
+        let (account_id, attempt) = self.records().peek_onboarding_attempt(account_ref)?;
+        let transaction = self
+            .app()
+            .onboarding_transaction(&account_id)
+            .lock_owned()
+            .await;
+        let checkpoint = self
+            .records()
+            .onboarding_checkpoint(account_ref)?
+            .ok_or_else(onboarding_error)?;
+        self.require_captured_attempt(&checkpoint, attempt)?;
+        Ok((
+            LockedOnboardingAttempt {
+                account_id,
+                attempt,
+                _transaction: transaction,
+            },
+            checkpoint,
+        ))
+    }
+
     fn require_captured_attempt(
         &self,
         checkpoint: &OnboardingCheckpoint,
@@ -2602,14 +2655,7 @@ impl AccountSetup<'_> {
     /// Run pending checks until a decision or retry is needed. Cancelling this
     /// future is safe: the next call retries its last checkpointed operation.
     pub async fn run_onboarding(&self, account_ref: &str) -> Result<OnboardingSnapshot, AppError> {
-        let (account_id, attempt) = self.records().peek_onboarding_attempt(account_ref)?;
-        let transaction = self.app().onboarding_transaction(&account_id);
-        let _transaction = transaction.lock().await;
-        let mut c = self
-            .records()
-            .onboarding_checkpoint(account_ref)?
-            .ok_or_else(onboarding_error)?;
-        self.require_captured_attempt(&c, attempt)?;
+        let (_locked, mut c) = self.lock_onboarding_checkpoint(account_ref).await?;
         self.run_onboarding_locked(&mut c).await?;
         Ok(c.snapshot)
     }
@@ -2797,14 +2843,7 @@ impl AccountSetup<'_> {
         account_ref: &str,
         step: OnboardingStep,
     ) -> Result<OnboardingSnapshot, AppError> {
-        let (account_id, attempt) = self.records().peek_onboarding_attempt(account_ref)?;
-        let transaction = self.app().onboarding_transaction(&account_id);
-        let _transaction = transaction.lock().await;
-        let mut c = self
-            .records()
-            .onboarding_checkpoint(account_ref)?
-            .ok_or_else(onboarding_error)?;
-        self.require_captured_attempt(&c, attempt)?;
+        let (locked, mut c) = self.lock_onboarding_checkpoint(account_ref).await?;
         if !c.snapshot.steps[step.index()]
             .actions
             .contains(&OnboardingAction::Retry)
@@ -2812,7 +2851,7 @@ impl AccountSetup<'_> {
             return Err(onboarding_error());
         }
         if c.approved || (c.auto_inbox.is_some() && step == OnboardingStep::InboxRelays) {
-            self.manager.reset_startup_retry(&account_id).await;
+            self.manager.reset_startup_retry(&locked.account_id).await;
             self.run_onboarding_locked(&mut c).await?;
         } else {
             if c.auto_inbox
@@ -2833,7 +2872,7 @@ impl AccountSetup<'_> {
             }
             self.save_onboarding(&mut c)?;
             self.manager
-                .retry_and_reconcile_for_account(&account_id)
+                .retry_and_reconcile_for_account(&locked.account_id)
                 .await?;
             self.run_onboarding_locked(&mut c).await?;
         }
@@ -2849,14 +2888,7 @@ impl AccountSetup<'_> {
         account_ref: &str,
         discovery_relays: Vec<String>,
     ) -> Result<OnboardingSnapshot, AppError> {
-        let (account_id, attempt) = self.records().peek_onboarding_attempt(account_ref)?;
-        let transaction = self.app().onboarding_transaction(&account_id);
-        let _transaction = transaction.lock().await;
-        let mut c = self
-            .records()
-            .onboarding_checkpoint(account_ref)?
-            .ok_or_else(onboarding_error)?;
-        self.require_captured_attempt(&c, attempt)?;
+        let (locked, mut c) = self.lock_onboarding_checkpoint(account_ref).await?;
         let inbox_status = c.snapshot.steps[OnboardingStep::InboxRelays.index()].status;
         if c.approved
             || c.auto_inbox
@@ -2884,7 +2916,7 @@ impl AccountSetup<'_> {
         }
         self.save_onboarding(&mut c)?;
         self.manager
-            .retry_and_reconcile_for_account(&account_id)
+            .retry_and_reconcile_for_account(&locked.account_id)
             .await?;
         self.run_onboarding_locked(&mut c).await?;
         Ok(c.snapshot)
@@ -2894,14 +2926,7 @@ impl AccountSetup<'_> {
         account_ref: &str,
         step: OnboardingStep,
     ) -> Result<OnboardingSnapshot, AppError> {
-        let (account_id, attempt) = self.records().peek_onboarding_attempt(account_ref)?;
-        let transaction = self.app().onboarding_transaction(&account_id);
-        let _transaction = transaction.lock().await;
-        let mut c = self
-            .records()
-            .onboarding_checkpoint(account_ref)?
-            .ok_or_else(onboarding_error)?;
-        self.require_captured_attempt(&c, attempt)?;
+        let (locked, mut c) = self.lock_onboarding_checkpoint(account_ref).await?;
         if c.approved
             || c.auto_inbox.is_some()
             || !step.optional()
@@ -2913,7 +2938,7 @@ impl AccountSetup<'_> {
         }
         c.set(step, OnboardingStatus::Skipped, Vec::new());
         self.save_onboarding(&mut c)?;
-        self.manager.reset_startup_retry(&account_id).await;
+        self.manager.reset_startup_retry(&locked.account_id).await;
         self.run_onboarding_locked(&mut c).await?;
         Ok(c.snapshot)
     }
@@ -3174,6 +3199,26 @@ enum StepCheckOutcome {
         event: Option<NostrTransportEvent>,
     },
     CreateMissingInbox(auto_inbox::AutoInboxCandidate),
+}
+
+impl StepCheckOutcome {
+    fn incomplete_lookup(
+        failures: Vec<OnboardingFinding>,
+        event: Option<NostrTransportEvent>,
+    ) -> Self {
+        Self::Checked {
+            status: OnboardingStatus::RetryableFailure,
+            findings: if failures.is_empty() {
+                vec![finding(OnboardingIssue::Unreachable).in_context(
+                    OnboardingFindingContext::RecordDiscovery,
+                    OnboardingCheckPurpose::RecordLookup,
+                )]
+            } else {
+                failures
+            },
+            event,
+        }
+    }
 }
 
 impl AccountSetup<'_> {
@@ -3721,18 +3766,10 @@ impl AccountSetup<'_> {
         let found = records.into_iter().next();
         let event = match (found, prior_relay_record) {
             (None, Some(prior)) if discovery_completed.is_empty() => {
-                return Ok(StepCheckOutcome::Checked {
-                    status: OnboardingStatus::RetryableFailure,
-                    findings: if failures.is_empty() {
-                        vec![finding(OnboardingIssue::Unreachable).in_context(
-                            OnboardingFindingContext::RecordDiscovery,
-                            OnboardingCheckPurpose::RecordLookup,
-                        )]
-                    } else {
-                        failures
-                    },
-                    event: Some(prior.clone()),
-                });
+                return Ok(StepCheckOutcome::incomplete_lookup(
+                    failures,
+                    Some(prior.clone()),
+                ));
             }
             (None, Some(prior)) => Some(prior.clone()),
             (Some(found), Some(prior)) if is_newer_event(prior, &found) => Some(prior.clone()),
@@ -3752,18 +3789,7 @@ impl AccountSetup<'_> {
                         ),
                     );
                 }
-                return Ok(StepCheckOutcome::Checked {
-                    status: OnboardingStatus::RetryableFailure,
-                    findings: if failures.is_empty() {
-                        vec![finding(OnboardingIssue::Unreachable).in_context(
-                            OnboardingFindingContext::RecordDiscovery,
-                            OnboardingCheckPurpose::RecordLookup,
-                        )]
-                    } else {
-                        failures
-                    },
-                    event: None,
-                });
+                return Ok(StepCheckOutcome::incomplete_lookup(failures, None));
             }
             if let Some(recommended) = recommended_inbox
                 && !c.seen_signed_inbox_list
@@ -3801,17 +3827,7 @@ impl AccountSetup<'_> {
         {
             if c.options.create_missing_inbox_list {
                 c.seen_signed_inbox_list = true;
-                if c.auto_inbox
-                    .as_ref()
-                    .is_some_and(|pending| !pending.send_started())
-                {
-                    c.auto_inbox = None;
-                    c.set(
-                        OnboardingStep::InboxRelays,
-                        OnboardingStatus::Checking,
-                        Vec::new(),
-                    );
-                }
+                c.discard_unsent_auto_inbox();
                 c.snapshot.created_inbox_list = None;
                 self.save_onboarding(c)?;
             }
@@ -3830,17 +3846,7 @@ impl AccountSetup<'_> {
             // treat this account as missing a kind-10050 and auto-create one.
             c.seen_signed_inbox_list = true;
             c.records[OnboardingStep::InboxRelays.index()] = Some(event.clone());
-            if c.auto_inbox
-                .as_ref()
-                .is_some_and(|pending| !pending.send_started())
-            {
-                c.auto_inbox = None;
-                c.set(
-                    OnboardingStep::InboxRelays,
-                    OnboardingStatus::Checking,
-                    Vec::new(),
-                );
-            }
+            c.discard_unsent_auto_inbox();
             if c.snapshot
                 .created_inbox_list
                 .as_ref()
@@ -4153,14 +4159,7 @@ impl AccountSetup<'_> {
         step: OnboardingStep,
         selection: Option<(Vec<String>, Vec<String>)>,
     ) -> Result<OnboardingSnapshot, AppError> {
-        let (account_id, attempt) = self.records().peek_onboarding_attempt(account_ref)?;
-        let transaction = self.app().onboarding_transaction(&account_id);
-        let _transaction = transaction.lock().await;
-        let mut c = self
-            .records()
-            .onboarding_checkpoint(account_ref)?
-            .ok_or_else(onboarding_error)?;
-        self.require_captured_attempt(&c, attempt)?;
+        let (_locked, mut c) = self.lock_onboarding_checkpoint(account_ref).await?;
         let status = c.snapshot.steps[step.index()].status;
         let replacing_refused_repair = c.approved
             && status == OnboardingStatus::RetryableFailure
@@ -4363,14 +4362,7 @@ impl AccountSetup<'_> {
         profile: Option<UserProfileMetadata>,
         follows: Option<Vec<String>>,
     ) -> Result<OnboardingSnapshot, AppError> {
-        let (account_id, attempt) = self.records().peek_onboarding_attempt(account_ref)?;
-        let transaction = self.app().onboarding_transaction(&account_id);
-        let _transaction = transaction.lock().await;
-        let mut c = self
-            .records()
-            .onboarding_checkpoint(account_ref)?
-            .ok_or_else(onboarding_error)?;
-        self.require_captured_attempt(&c, attempt)?;
+        let (_locked, mut c) = self.lock_onboarding_checkpoint(account_ref).await?;
         let step = if profile.is_some() {
             OnboardingStep::Profile
         } else {
@@ -4410,14 +4402,7 @@ impl AccountSetup<'_> {
         &self,
         account_ref: &str,
     ) -> Result<OnboardingSnapshot, AppError> {
-        let (account_id, attempt) = self.records().peek_onboarding_attempt(account_ref)?;
-        let transaction = self.app().onboarding_transaction(&account_id);
-        let _transaction = transaction.lock().await;
-        let mut c = self
-            .records()
-            .onboarding_checkpoint(account_ref)?
-            .ok_or_else(onboarding_error)?;
-        self.require_captured_attempt(&c, attempt)?;
+        let (_locked, mut c) = self.lock_onboarding_checkpoint(account_ref).await?;
         if c.snapshot.proposal.is_none() {
             let status = c.snapshot.steps[OnboardingStep::InboxRelays.index()].status;
             if c.auto_inbox
@@ -4493,14 +4478,7 @@ impl AccountSetup<'_> {
         revision: u64,
         recovery_epoch: Option<&str>,
     ) -> Result<OnboardingSnapshot, AppError> {
-        let (account_id, attempt) = self.records().peek_onboarding_attempt(account_ref)?;
-        let transaction = self.app().onboarding_transaction(&account_id);
-        let _transaction = transaction.lock().await;
-        let mut c = self
-            .records()
-            .onboarding_checkpoint(account_ref)?
-            .ok_or_else(onboarding_error)?;
-        self.require_captured_attempt(&c, attempt)?;
+        let (locked, mut c) = self.lock_onboarding_checkpoint(account_ref).await?;
         if c.snapshot.recovery_epoch.as_deref() != recovery_epoch {
             return Err(onboarding_error());
         }
@@ -4511,8 +4489,8 @@ impl AccountSetup<'_> {
         self.validate_typed_onboarding_repair(&c, &proposal)?;
         let sources = self
             .await_while_onboarding_live(
-                &account_id,
-                attempt,
+                &locked.account_id,
+                locked.attempt,
                 self.onboarding_sources(&c, proposal.step),
             )
             .await?;
@@ -4523,8 +4501,8 @@ impl AccountSetup<'_> {
             completed,
         } = self
             .await_while_onboarding_live(
-                &account_id,
-                attempt,
+                &locked.account_id,
+                locked.attempt,
                 self.inspect_onboarding_relays(
                     &c.snapshot.account_id_hex,
                     proposal.step.kind(),
@@ -4588,10 +4566,7 @@ impl AccountSetup<'_> {
             c.set(
                 proposal.step,
                 OnboardingStatus::RetryableFailure,
-                vec![finding(OnboardingIssue::RecordChanged).in_context(
-                    OnboardingFindingContext::RepairApproval,
-                    OnboardingCheckPurpose::SourceFreshness,
-                )],
+                vec![finding(OnboardingIssue::RecordChanged).at_repair_approval()],
             );
         } else if renew_inconclusive {
             let next_revision = c
@@ -4610,12 +4585,7 @@ impl AccountSetup<'_> {
                 OnboardingStatus::RetryableFailure,
                 failures
                     .into_iter()
-                    .map(|failure| {
-                        failure.in_context(
-                            OnboardingFindingContext::RepairApproval,
-                            OnboardingCheckPurpose::SourceFreshness,
-                        )
-                    })
+                    .map(OnboardingFinding::at_repair_approval)
                     .collect(),
             );
             let mut renewed = proposal;
@@ -4639,12 +4609,7 @@ impl AccountSetup<'_> {
                 OnboardingStatus::RetryableFailure,
                 failures
                     .into_iter()
-                    .map(|failure| {
-                        failure.in_context(
-                            OnboardingFindingContext::RepairApproval,
-                            OnboardingCheckPurpose::SourceFreshness,
-                        )
-                    })
+                    .map(OnboardingFinding::at_repair_approval)
                     .collect(),
             );
             c.snapshot.proposal = None;
@@ -4657,12 +4622,7 @@ impl AccountSetup<'_> {
                 OnboardingStatus::Checking,
                 failures
                     .into_iter()
-                    .map(|failure| {
-                        failure.in_context(
-                            OnboardingFindingContext::RepairApproval,
-                            OnboardingCheckPurpose::SourceFreshness,
-                        )
-                    })
+                    .map(OnboardingFinding::at_repair_approval)
                     .collect(),
             );
             // All route-dependent checks must be repeated after publication.
