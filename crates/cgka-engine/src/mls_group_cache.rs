@@ -393,20 +393,7 @@ mod tests {
         let mut engine = test_engine_with_storage(storage.clone());
 
         for return_kind in ["cached", "modified", "unmodified"] {
-            let (group_id, created) = engine
-                .create_group(CreateGroupRequest {
-                    name: "cache".into(),
-                    description: String::new(),
-                    members: vec![],
-                    required_features: vec![],
-                    app_components: vec![],
-                    initial_admins: vec![],
-                })
-                .unwrap();
-            let SendResult::GroupCreated { pending, .. } = created else {
-                panic!("expected a legacy creation");
-            };
-            engine.confirm_published(pending).unwrap();
+            let group_id = create_confirmed_group(&mut engine);
             assert_eq!(engine.group_context(&group_id).unwrap().epoch(), EpochId(0));
             assert_eq!(engine.group_context(&group_id).unwrap().epoch(), EpochId(0));
 
