@@ -10,12 +10,7 @@ use storage_sqlite::{
     open_hardened_sqlcipher,
 };
 
-fn pad32(name: &[u8]) -> Vec<u8> {
-    let mut out = vec![0u8; 32];
-    let n = name.len().min(32);
-    out[..n].copy_from_slice(&name[..n]);
-    out
-}
+use super::pad32;
 
 #[tokio::test]
 async fn encrypted_file_restart_closes_reopens_and_hydrates_group_state() {

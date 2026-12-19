@@ -1,30 +1,22 @@
 use std::collections::BTreeSet;
 
 use cgka_conformance_simulator::{
-    GeneratedScenarioInputV1, LARGE_GROUP_PRESSURE_FAMILY, LARGE_GROUP_PRESSURE_GENERATOR_VERSION,
+    GeneratedScenarioCase, LARGE_GROUP_PRESSURE_FAMILY, LARGE_GROUP_PRESSURE_GENERATOR_VERSION,
     LARGE_GROUP_PRESSURE_PROFILE_VERSION, ScenarioStep, TraceExpectation, compile_scenario,
-    generate_family_case, generate_large_group_pressure_case, generate_large_group_pressure_family,
-    resolve_scenario_input_bytes, run_scenario_report_with_outcomes,
+    generate_large_group_pressure_case, generate_large_group_pressure_family,
+    run_scenario_report_with_outcomes,
 };
 
 const COMPLETE_PROFILE_CASES: usize = 54;
 
 #[test]
 fn large_group_profiles_are_deterministic_prefix_stable_and_registered() {
-    let seed = 0x5ca1e;
-    let short = generate_large_group_pressure_family(seed, 6);
-    let long = generate_large_group_pressure_family(seed, 12);
-
-    assert_eq!(short, generate_large_group_pressure_family(seed, 6));
-    assert_eq!(short, long[..short.len()]);
-    assert_ne!(short, generate_large_group_pressure_family(seed + 1, 6));
-    for (case_index, case) in short.iter().enumerate() {
-        assert_eq!(
-            case,
-            &generate_family_case(LARGE_GROUP_PRESSURE_FAMILY, seed, case_index as u64)
-                .expect("large-group family is registered")
-        );
-    }
+    super::assert_pressure_family(
+        LARGE_GROUP_PRESSURE_FAMILY,
+        "large-group family is registered",
+        0x5ca1e,
+        generate_large_group_pressure_family,
+    );
 }
 
 #[test]
@@ -96,12 +88,7 @@ fn complete_catalog_covers_sizes_admin_regimes_traffic_and_disruptions() {
 
     let arms = &cases[..6];
     assert_eq!(
-        arms[0]
-            .scenario
-            .steps
-            .iter()
-            .filter(|step| matches!(step, ScenarioStep::SendAppMessage { .. }))
-            .count(),
+        super::application_count(&arms[0].scenario.steps),
         arms[0].scenario.clients.len(),
         "application-heavy arm authors one full member round"
     );
@@ -109,41 +96,12 @@ fn complete_catalog_covers_sizes_admin_regimes_traffic_and_disruptions() {
         step,
         ScenarioStep::InviteMembers { invitees, .. } if !invitees.is_empty()
     )));
-    assert!(
-        arms[2]
-            .scenario
-            .steps
-            .iter()
-            .any(|step| matches!(step, ScenarioStep::ExpectUpdateAdminPolicyError { .. }))
-    );
-    assert!(
-        arms[3]
-            .scenario
-            .steps
-            .iter()
-            .any(|step| matches!(step, ScenarioStep::DuplicateMessage { .. }))
-    );
-    assert!(
-        arms[4]
-            .scenario
-            .steps
-            .iter()
-            .any(|step| matches!(step, ScenarioStep::ReorderMessages { .. }))
-    );
-    assert!(
-        arms[5]
-            .scenario
-            .steps
-            .iter()
-            .any(|step| matches!(step, ScenarioStep::RestartClient { .. }))
-    );
-    assert!(
-        arms[5]
-            .scenario
-            .steps
-            .iter()
-            .any(|step| matches!(step, ScenarioStep::RemoveMembers { .. }))
-    );
+    let steps = |index: usize| arms[index].scenario.steps.iter();
+    assert!(steps(2).any(|step| matches!(step, ScenarioStep::ExpectUpdateAdminPolicyError { .. })));
+    assert!(steps(3).any(|step| matches!(step, ScenarioStep::DuplicateMessage { .. })));
+    assert!(steps(4).any(|step| matches!(step, ScenarioStep::ReorderMessages { .. })));
+    assert!(steps(5).any(|step| matches!(step, ScenarioStep::RestartClient { .. })));
+    assert!(steps(5).any(|step| matches!(step, ScenarioStep::RemoveMembers { .. })));
 
     for case in &cases {
         let profile = case
@@ -159,11 +117,7 @@ fn complete_catalog_covers_sizes_admin_regimes_traffic_and_disruptions() {
         assert_eq!(profile.member_count, case.scenario.clients.len());
         assert_eq!(
             profile.application_message_count,
-            case.scenario
-                .steps
-                .iter()
-                .filter(|step| matches!(step, ScenarioStep::SendAppMessage { .. }))
-                .count()
+            super::application_count(&case.scenario.steps)
         );
         compile_scenario(&case.scenario)
             .unwrap_or_else(|error| panic!("{}: {error}", case.scenario.name));
@@ -268,28 +222,13 @@ fn every_case_carries_whole_group_and_sampled_delivery_oracles() {
 
 #[test]
 fn workload_profile_survives_generated_input_replay_provenance() {
-    let case = generate_large_group_pressure_case(42, 18);
-    let bytes = serde_json::to_vec(&GeneratedScenarioInputV1::new(case.clone())).unwrap();
-    let resolved = resolve_scenario_input_bytes(&bytes).expect("generated input resolves");
-    assert_eq!(resolved.generated_case.as_ref(), Some(&case));
-    assert_eq!(
-        resolved
-            .provenance
-            .generated
-            .expect("generated provenance")
-            .workload_profile,
-        case.workload_profile
-    );
+    super::assert_workload_provenance(generate_large_group_pressure_case(42, 18));
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn mid_size_application_heavy_canary_passes_strict_oracles() {
-    let case = generate_large_group_pressure_case(2026, 0);
-    assert_eq!(case.scenario.clients.len(), 10);
-    let report =
-        run_scenario_report_with_outcomes(&case.scenario, None, case.expected_outcomes.clone())
-            .await
-            .expect("mid-size large-group canary executes");
+async fn run_canary(case: GeneratedScenarioCase, message: &str) {
+    let report = run_scenario_report_with_outcomes(&case.scenario, None, case.expected_outcomes)
+        .await
+        .expect(message);
     assert!(
         report.expectation_failures.is_empty(),
         "expectation failures: {:#?}",
@@ -300,6 +239,13 @@ async fn mid_size_application_heavy_canary_passes_strict_oracles() {
         "invariant failures: {:#?}",
         report.invariant_failures
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mid_size_application_heavy_canary_passes_strict_oracles() {
+    let case = generate_large_group_pressure_case(2026, 0);
+    assert_eq!(case.scenario.clients.len(), 10);
+    run_canary(case, "mid-size large-group canary executes").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -310,20 +256,7 @@ async fn mid_size_incremental_join_canary_passes_strict_oracles() {
         expectation,
         TraceExpectation::NoPendingWorkExceptRetainedJoinCommit { .. }
     )));
-    let report =
-        run_scenario_report_with_outcomes(&case.scenario, None, case.expected_outcomes.clone())
-            .await
-            .expect("mid-size incremental-join canary executes");
-    assert!(
-        report.expectation_failures.is_empty(),
-        "expectation failures: {:#?}",
-        report.expectation_failures
-    );
-    assert!(
-        report.invariant_failures.is_empty(),
-        "invariant failures: {:#?}",
-        report.invariant_failures
-    );
+    run_canary(case, "mid-size incremental-join canary executes").await;
 }
 
 #[ignore = "six real-engine arms; run explicitly or in a scheduled lane"]

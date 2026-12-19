@@ -75,23 +75,21 @@ fn commit_edge(
     resulting_epoch: u64,
     tip_digest: u8,
 ) -> PeeledMessage {
-    commit_edge_with_proposals(
+    commit_with_proposals(
         id,
         branch_id,
         parent_branch_id,
-        fork_epoch,
-        resulting_epoch,
+        (fork_epoch, fork_epoch, resulting_epoch),
         tip_digest,
         &[],
     )
 }
 
-fn commit_edge_with_proposals(
+fn commit_with_proposals(
     id: &str,
     branch_id: &str,
     parent_branch_id: Option<&str>,
-    fork_epoch: u64,
-    resulting_epoch: u64,
+    (fork_epoch, source_epoch, resulting_epoch): (u64, u64, u64),
     tip_digest: u8,
     consumed_proposal_ids: &[&str],
 ) -> PeeledMessage {
@@ -99,7 +97,7 @@ fn commit_edge_with_proposals(
         message_id: id.into(),
         group_id: "group".into(),
         sender: b"alice".to_vec(),
-        source_epoch: fork_epoch,
+        source_epoch,
         kind: PeeledMessageKind::Commit {
             branch_id: branch_id.into(),
             parent_branch_id: parent_branch_id.map(str::to_owned),
@@ -107,21 +105,9 @@ fn commit_edge_with_proposals(
             resulting_epoch,
             tip_priority: CommitOrderingPriority::Ordinary,
             tip_digest: digest(tip_digest),
-            consumed_proposal_ids: consumed_proposal_ids
-                .iter()
-                .map(|proposal_id| (*proposal_id).to_owned())
-                .collect(),
+            consumed_proposal_ids: super::labels(consumed_proposal_ids),
         },
     }
-}
-
-struct ChildCommitEdge<'a> {
-    branch_id: &'a str,
-    parent_branch_id: &'a str,
-    fork_epoch: u64,
-    source_epoch: u64,
-    resulting_epoch: u64,
-    tip_digest: u8,
 }
 
 fn child_commit_edge(
@@ -133,42 +119,42 @@ fn child_commit_edge(
     resulting_epoch: u64,
     tip_digest: u8,
 ) -> PeeledMessage {
-    child_commit_edge_with_proposals(
+    commit_with_proposals(
         id,
-        ChildCommitEdge {
-            branch_id,
-            parent_branch_id,
-            fork_epoch,
-            source_epoch,
-            resulting_epoch,
-            tip_digest,
-        },
+        branch_id,
+        Some(parent_branch_id),
+        (fork_epoch, source_epoch, resulting_epoch),
+        tip_digest,
         &[],
     )
 }
 
-fn child_commit_edge_with_proposals(
-    id: &str,
-    edge: ChildCommitEdge<'_>,
-    consumed_proposal_ids: &[&str],
-) -> PeeledMessage {
-    PeeledMessage {
+fn deferred(id: &str, kind: MessageKind, reason: DeferredMessageReason) -> DeferredMessage {
+    DeferredMessage {
         message_id: id.into(),
-        group_id: "group".into(),
-        sender: b"alice".to_vec(),
-        source_epoch: edge.source_epoch,
-        kind: PeeledMessageKind::Commit {
-            branch_id: edge.branch_id.into(),
-            parent_branch_id: Some(edge.parent_branch_id.into()),
-            fork_epoch: edge.fork_epoch,
-            resulting_epoch: edge.resulting_epoch,
-            tip_priority: CommitOrderingPriority::Ordinary,
-            tip_digest: digest(edge.tip_digest),
-            consumed_proposal_ids: consumed_proposal_ids
-                .iter()
-                .map(|proposal_id| (*proposal_id).to_owned())
-                .collect(),
-        },
+        kind,
+        reason,
+    }
+}
+
+fn dropped(id: &str, kind: MessageKind, reason: DroppedMessageReason) -> DroppedMessage {
+    DroppedMessage {
+        message_id: id.into(),
+        kind,
+        reason,
+        rejection_category: None,
+    }
+}
+
+fn materialized(
+    branch: BranchCandidate,
+    commits: &[&str],
+    proposals: &[&str],
+) -> MaterializedCandidate {
+    MaterializedCandidate {
+        branch,
+        commit_message_ids: super::labels(commits),
+        consumed_proposal_ids: super::labels(proposals),
     }
 }
 
@@ -198,10 +184,7 @@ fn app_message(
         source_epoch: epoch,
         kind: PeeledMessageKind::AppMessage {
             epoch,
-            decrypts_on_branches: decrypts_on_branches
-                .iter()
-                .map(|branch| (*branch).to_owned())
-                .collect(),
+            decrypts_on_branches: super::labels(decrypts_on_branches),
             decrypted_payload_ref: payload_ref.map(str::to_owned),
             already_delivered: false,
         },
@@ -274,16 +257,16 @@ fn commit_edges_materialize_candidate_branches_before_selection() {
     assert_eq!(
         result.deferred_messages,
         vec![
-            DeferredMessage {
-                message_id: "withheld-1".into(),
-                kind: MessageKind::Commit,
-                reason: DeferredMessageReason::NonSelectedEligibleBranch,
-            },
-            DeferredMessage {
-                message_id: "wrong-source-child".into(),
-                kind: MessageKind::Commit,
-                reason: DeferredMessageReason::MissingCandidateParent,
-            },
+            deferred(
+                "withheld-1",
+                MessageKind::Commit,
+                DeferredMessageReason::NonSelectedEligibleBranch
+            ),
+            deferred(
+                "wrong-source-child",
+                MessageKind::Commit,
+                DeferredMessageReason::MissingCandidateParent
+            ),
         ]
     );
     assert!(result.dropped_messages.is_empty());
@@ -303,11 +286,11 @@ fn commit_with_missing_parent_is_deferred() {
     assert!(result.dropped_messages.is_empty());
     assert_eq!(
         result.deferred_messages,
-        vec![DeferredMessage {
-            message_id: "orphan".into(),
-            kind: MessageKind::Commit,
-            reason: DeferredMessageReason::MissingCandidateParent,
-        }]
+        vec![deferred(
+            "orphan",
+            MessageKind::Commit,
+            DeferredMessageReason::MissingCandidateParent
+        )]
     );
 }
 
@@ -344,12 +327,8 @@ fn duplicate_commit_proposal_and_app_message_return_already_seen() {
     );
 }
 
-/// The losing branch is inside the rewind horizon, so a later pass holding
-/// deeper evidence can still adopt it. The application that rode it is parked
-/// with that branch's commits rather than withdrawn.
-#[test]
-fn app_message_on_a_losing_but_eligible_branch_is_parked_for_revival() {
-    let result = canonicalize(input(
+fn losing_app_input() -> CanonicalizationInput {
+    input(
         vec![app_message(
             "losing-app",
             "mallory",
@@ -358,17 +337,25 @@ fn app_message_on_a_losing_but_eligible_branch_is_parked_for_revival() {
             Some("stored-payload"),
         )],
         vec![branch("live", 1, 3, 0x00), branch("losing", 1, 2, 0xff)],
-    ));
+    )
+}
+
+/// The losing branch is inside the rewind horizon, so a later pass holding
+/// deeper evidence can still adopt it. The application that rode it is parked
+/// with that branch's commits rather than withdrawn.
+#[test]
+fn app_message_on_a_losing_but_eligible_branch_is_parked_for_revival() {
+    let result = canonicalize(losing_app_input());
 
     assert_eq!(result.selected_branch_id.as_deref(), Some("live"));
     assert_eq!(result.invalidated_app_messages, vec![]);
     assert_eq!(
         result.deferred_messages,
-        vec![DeferredMessage {
-            message_id: "losing-app".into(),
-            kind: MessageKind::AppMessage,
-            reason: DeferredMessageReason::NonSelectedEligibleBranch,
-        }]
+        vec![deferred(
+            "losing-app",
+            MessageKind::AppMessage,
+            DeferredMessageReason::NonSelectedEligibleBranch
+        )]
     );
 }
 
@@ -381,16 +368,7 @@ fn losing_branch_app_message_is_invalidated_with_payload_ref() {
         // The anchor has moved past both forks, so the rival branch can no
         // longer be materialized from retained state.
         state: state(3, 2),
-        ..input(
-            vec![app_message(
-                "losing-app",
-                "mallory",
-                2,
-                &["losing"],
-                Some("stored-payload"),
-            )],
-            vec![branch("live", 1, 3, 0x00), branch("losing", 1, 2, 0xff)],
-        )
+        ..losing_app_input()
     });
 
     assert_eq!(result.selected_branch_id.as_deref(), Some("live"));
@@ -412,28 +390,20 @@ fn proposals_are_accepted_only_when_consumed_by_canonical_commits() {
             proposal("accepted-proposal", "live-parent"),
             proposal("pending-proposal", "live-parent"),
             proposal("losing-proposal", "losing-parent"),
-            child_commit_edge_with_proposals(
+            commit_with_proposals(
                 "live-commit",
-                ChildCommitEdge {
-                    branch_id: "live-tip",
-                    parent_branch_id: "live-parent",
-                    fork_epoch: 1,
-                    source_epoch: 3,
-                    resulting_epoch: 4,
-                    tip_digest: 0x00,
-                },
+                "live-tip",
+                Some("live-parent"),
+                (1, 3, 4),
+                0x00,
                 &["accepted-proposal"],
             ),
-            child_commit_edge_with_proposals(
+            commit_with_proposals(
                 "losing-commit",
-                ChildCommitEdge {
-                    branch_id: "losing-tip",
-                    parent_branch_id: "losing-parent",
-                    fork_epoch: 1,
-                    source_epoch: 3,
-                    resulting_epoch: 4,
-                    tip_digest: 0xff,
-                },
+                "losing-tip",
+                Some("losing-parent"),
+                (1, 3, 4),
+                0xff,
                 &["losing-proposal"],
             ),
         ],
@@ -446,26 +416,25 @@ fn proposals_are_accepted_only_when_consumed_by_canonical_commits() {
     assert_eq!(result.accepted_proposals, vec!["accepted-proposal"]);
     assert_eq!(
         result.dropped_messages,
-        vec![DroppedMessage {
-            message_id: "pending-proposal".into(),
-            kind: MessageKind::Proposal,
-            reason: DroppedMessageReason::InvalidAgainstCandidateState,
-            rejection_category: None,
-        }]
+        vec![dropped(
+            "pending-proposal",
+            MessageKind::Proposal,
+            DroppedMessageReason::InvalidAgainstCandidateState
+        )]
     );
     assert_eq!(
         result.deferred_messages,
         vec![
-            DeferredMessage {
-                message_id: "losing-commit".into(),
-                kind: MessageKind::Commit,
-                reason: DeferredMessageReason::NonSelectedEligibleBranch,
-            },
-            DeferredMessage {
-                message_id: "losing-proposal".into(),
-                kind: MessageKind::Proposal,
-                reason: DeferredMessageReason::NonSelectedEligibleBranch,
-            },
+            deferred(
+                "losing-commit",
+                MessageKind::Commit,
+                DeferredMessageReason::NonSelectedEligibleBranch
+            ),
+            deferred(
+                "losing-proposal",
+                MessageKind::Proposal,
+                DeferredMessageReason::NonSelectedEligibleBranch
+            ),
         ]
     );
     assert!(
@@ -477,8 +446,7 @@ fn proposals_are_accepted_only_when_consumed_by_canonical_commits() {
 
 #[test]
 fn proposal_below_retained_anchor_expires_instead_of_witnessing_selection() {
-    let mut expired = proposal("expired-proposal", "live");
-    expired.source_epoch = 2;
+    let expired = proposal("expired-proposal", "live");
     let mut canonicalization = input(vec![expired], vec![branch("live", 3, 4, 0x00)]);
     canonicalization.state = state(4, 3);
 
@@ -487,12 +455,11 @@ fn proposal_below_retained_anchor_expires_instead_of_witnessing_selection() {
     assert!(result.accepted_proposals.is_empty());
     assert_eq!(
         result.dropped_messages,
-        vec![DroppedMessage {
-            message_id: "expired-proposal".into(),
-            kind: MessageKind::Proposal,
-            reason: DroppedMessageReason::BeyondAnchor,
-            rejection_category: None,
-        }]
+        vec![dropped(
+            "expired-proposal",
+            MessageKind::Proposal,
+            DroppedMessageReason::BeyondAnchor
+        )]
     );
 }
 
@@ -506,16 +473,12 @@ fn canonical_commit_can_close_multiple_proposal_dependencies_atomically() {
         vec![
             proposal("proposal-a", "live-parent"),
             proposal("proposal-b", "live-parent"),
-            child_commit_edge_with_proposals(
+            commit_with_proposals(
                 "multi-dependency-commit",
-                ChildCommitEdge {
-                    branch_id: "live-tip",
-                    parent_branch_id: "live-parent",
-                    fork_epoch: 1,
-                    source_epoch: 3,
-                    resulting_epoch: 4,
-                    tip_digest: 0x00,
-                },
+                "live-tip",
+                Some("live-parent"),
+                (1, 3, 4),
+                0x00,
                 &["proposal-a", "proposal-b"],
             ),
         ],
@@ -544,16 +507,16 @@ fn materialized_candidates_drive_commit_and_proposal_dispositions() {
             vec![],
         ),
         vec![
-            MaterializedCandidate {
-                branch: branch("live", 1, 4, 0x00),
-                commit_message_ids: vec!["live-commit".into()],
-                consumed_proposal_ids: vec!["accepted-proposal".into()],
-            },
-            MaterializedCandidate {
-                branch: branch("losing", 1, 4, 0xff),
-                commit_message_ids: vec!["losing-commit".into()],
-                consumed_proposal_ids: vec!["losing-proposal".into()],
-            },
+            materialized(
+                branch("live", 1, 4, 0x00),
+                &["live-commit"],
+                &["accepted-proposal"],
+            ),
+            materialized(
+                branch("losing", 1, 4, 0xff),
+                &["losing-commit"],
+                &["losing-proposal"],
+            ),
         ],
     );
 
@@ -563,16 +526,16 @@ fn materialized_candidates_drive_commit_and_proposal_dispositions() {
     assert_eq!(
         result.deferred_messages,
         vec![
-            DeferredMessage {
-                message_id: "losing-commit".into(),
-                kind: MessageKind::Commit,
-                reason: DeferredMessageReason::NonSelectedEligibleBranch,
-            },
-            DeferredMessage {
-                message_id: "losing-proposal".into(),
-                kind: MessageKind::Proposal,
-                reason: DeferredMessageReason::NonSelectedEligibleBranch,
-            },
+            deferred(
+                "losing-commit",
+                MessageKind::Commit,
+                DeferredMessageReason::NonSelectedEligibleBranch
+            ),
+            deferred(
+                "losing-proposal",
+                MessageKind::Proposal,
+                DeferredMessageReason::NonSelectedEligibleBranch
+            ),
         ]
     );
     assert!(result.dropped_messages.is_empty());
@@ -600,23 +563,17 @@ fn proposal_consumed_only_by_permanently_ineligible_branch_is_dropped() {
         // ineligibility, not the proposal's source epoch alone.
         stale_proposal.source_epoch = 6;
         let mut canonicalization_input = input(vec![stale_proposal], vec![]);
-        canonicalization_input.state.current_tip_epoch = 10;
-        canonicalization_input.state.retained_anchor_epoch = retained_anchor_epoch;
-        canonicalization_input.policy.convergence.max_rewind_commits = 5;
+        canonicalization_input.state = state(10, retained_anchor_epoch);
 
         let result = canonicalize_with_materialized_candidates(
             canonicalization_input,
             vec![
-                MaterializedCandidate {
-                    branch: branch("live", 8, 10, 0x00),
-                    commit_message_ids: vec![],
-                    consumed_proposal_ids: vec![],
-                },
-                MaterializedCandidate {
-                    branch: branch("stale", 4, 7, 0xff),
-                    commit_message_ids: vec!["stale-commit".into()],
-                    consumed_proposal_ids: vec!["stale-proposal".into()],
-                },
+                materialized(branch("live", 8, 10, 0x00), &[], &[]),
+                materialized(
+                    branch("stale", 4, 7, 0xff),
+                    &["stale-commit"],
+                    &["stale-proposal"],
+                ),
             ],
         );
 
@@ -624,18 +581,8 @@ fn proposal_consumed_only_by_permanently_ineligible_branch_is_dropped() {
         assert_eq!(
             result.dropped_messages,
             vec![
-                DroppedMessage {
-                    message_id: "stale-commit".into(),
-                    kind: MessageKind::Commit,
-                    reason: expected_reason,
-                    rejection_category: None,
-                },
-                DroppedMessage {
-                    message_id: "stale-proposal".into(),
-                    kind: MessageKind::Proposal,
-                    reason: expected_reason,
-                    rejection_category: None,
-                },
+                dropped("stale-commit", MessageKind::Commit, expected_reason),
+                dropped("stale-proposal", MessageKind::Proposal, expected_reason),
             ],
             "{case}"
         );
@@ -647,11 +594,11 @@ fn proposal_consumed_only_by_permanently_ineligible_branch_is_dropped() {
 fn materialized_candidate_preserves_commit_application_order() {
     let result = canonicalize_with_materialized_candidates(
         input(vec![], vec![]),
-        vec![MaterializedCandidate {
-            branch: branch("live", 1, 4, 0x00),
-            commit_message_ids: vec!["z-first-commit".into(), "a-second-commit".into()],
-            consumed_proposal_ids: vec![],
-        }],
+        vec![materialized(
+            branch("live", 1, 4, 0x00),
+            &["z-first-commit", "a-second-commit"],
+            &[],
+        )],
     );
 
     assert_eq!(
@@ -667,7 +614,6 @@ fn app_message_beyond_mls_past_epoch_limit_is_invalidated() {
         vec![branch("live", 1, 8, 0x00)],
     );
     input.state.current_tip_epoch = 8;
-    input.policy.app_message_past_epoch_limit = 5;
 
     let result = canonicalize(input);
 
@@ -694,8 +640,7 @@ fn a_pass_that_selects_no_branch_keeps_only_epoch_verdicts_terminal() {
         ],
         vec![],
     );
-    input.state.current_tip_epoch = 10;
-    input.state.retained_anchor_epoch = 3;
+    input.state = state(10, 3);
 
     let result = canonicalize(input);
 
@@ -720,26 +665,25 @@ fn a_pass_that_selects_no_branch_keeps_only_epoch_verdicts_terminal() {
     );
     assert_eq!(
         result.dropped_messages,
-        vec![DroppedMessage {
-            message_id: "stale-commit".into(),
-            kind: MessageKind::Commit,
-            reason: DroppedMessageReason::BeyondRollbackHorizon,
-            rejection_category: None,
-        }]
+        vec![dropped(
+            "stale-commit",
+            MessageKind::Commit,
+            DroppedMessageReason::BeyondRollbackHorizon
+        )]
     );
     assert_eq!(
         result.deferred_messages,
         vec![
-            DeferredMessage {
-                message_id: "at-tip-app".into(),
-                kind: MessageKind::AppMessage,
-                reason: DeferredMessageReason::NoCanonicalBranchSelected,
-            },
-            DeferredMessage {
-                message_id: "future-app".into(),
-                kind: MessageKind::AppMessage,
-                reason: DeferredMessageReason::FutureEpoch,
-            },
+            deferred(
+                "at-tip-app",
+                MessageKind::AppMessage,
+                DeferredMessageReason::NoCanonicalBranchSelected
+            ),
+            deferred(
+                "future-app",
+                MessageKind::AppMessage,
+                DeferredMessageReason::FutureEpoch
+            ),
         ]
     );
 }
@@ -751,18 +695,16 @@ fn commit_beyond_rollback_horizon_is_discarded() {
         vec![branch("live", 8, 10, 0x00), branch("stale", 4, 7, 0xff)],
     );
     input.state.current_tip_epoch = 10;
-    input.policy.convergence.max_rewind_commits = 5;
 
     let result = canonicalize(input);
 
     assert_eq!(
         result.dropped_messages,
-        vec![DroppedMessage {
-            message_id: "stale-commit".into(),
-            kind: MessageKind::Commit,
-            reason: DroppedMessageReason::BeyondRollbackHorizon,
-            rejection_category: None,
-        }]
+        vec![dropped(
+            "stale-commit",
+            MessageKind::Commit,
+            DroppedMessageReason::BeyondRollbackHorizon
+        )]
     );
 }
 
@@ -770,7 +712,6 @@ fn commit_beyond_rollback_horizon_is_discarded() {
 fn outbound_intents_are_queued_while_syncing() {
     let mut input = input(vec![], vec![branch("live", 1, 3, 0x00)]);
     input.state.last_convergence_relevant_input_ms = 1_500;
-    input.now_ms = 2_000;
     input.outbound_intents = vec![OutboundIntent::SendAppMessage {
         payload: "hello".into(),
     }];
@@ -790,7 +731,6 @@ fn outbound_intents_are_queued_while_syncing() {
 #[test]
 fn quiescence_with_no_input_is_settled() {
     let mut input = input(vec![], vec![branch("live", 1, 3, 0x00)]);
-    input.state.last_convergence_relevant_input_ms = 0;
     input.now_ms = 5_000; // window definitely closed
 
     let result = canonicalize(input);
@@ -818,7 +758,6 @@ fn frozen_batch_defers_orphan_commit_and_settles_at_fixed_point() {
         0x99,
     );
     let mut inp = input(vec![orphan], vec![]);
-    inp.state.last_convergence_relevant_input_ms = 0;
     inp.now_ms = 5_000; // window closed
 
     let result = canonicalize(inp);
@@ -833,10 +772,10 @@ fn frozen_batch_defers_orphan_commit_and_settles_at_fixed_point() {
     assert!(result.invalidated_app_messages.is_empty());
     assert_eq!(
         result.deferred_messages,
-        vec![DeferredMessage {
-            message_id: "orphan-1".into(),
-            kind: MessageKind::Commit,
-            reason: DeferredMessageReason::MissingCandidateParent,
-        }]
+        vec![deferred(
+            "orphan-1",
+            MessageKind::Commit,
+            DeferredMessageReason::MissingCandidateParent
+        )]
     );
 }

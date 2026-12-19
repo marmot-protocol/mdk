@@ -33,7 +33,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use cgka_conformance_simulator::bus::DeliveryPolicy;
 use cgka_conformance_simulator::canonicalization::{
     AlreadySeen, CanonicalizationInput, CanonicalizationPolicy, CanonicalizationState,
     ConvergenceStatus, DeferredMessageReason, DroppedMessageReason, InvalidatedAppMessageReason,
@@ -69,6 +68,17 @@ use proptest::prelude::*;
 const REACTIONS_PROPOSAL: u16 = 0xF210;
 const PROP_FEATURE: Feature = Feature("prop-generated-feature");
 const PROP_FEATURE_PROPOSAL: u16 = 0xF211;
+
+fn case_counts(default: u32, slow: u32) -> ProptestConfig {
+    ProptestConfig {
+        cases: if cfg!(feature = "conformance-slow") {
+            slow
+        } else {
+            default
+        },
+        ..ProptestConfig::default()
+    }
+}
 
 fn digest_from_u64(value: u64) -> [u8; 32] {
     let mut digest = [0u8; 32];
@@ -153,44 +163,8 @@ fn rt() -> tokio::runtime::Runtime {
 /// Set up an N-client group via the harness. Returns the clients (alice
 /// is index 0) all at epoch 1 and on Stable.
 async fn setup_group(n: usize, bus: &TransportBus) -> Vec<HarnessClient> {
-    setup_group_with_admins(n, bus, &[]).await
-}
-
-async fn setup_group_with_admins(
-    n: usize,
-    bus: &TransportBus,
-    initial_admin_indices: &[usize],
-) -> Vec<HarnessClient> {
     assert!(n >= 2, "need at least 2 clients");
-    let mut clients: Vec<HarnessClient> = (0..n)
-        .map(|i| {
-            ClientBuilder::new(pad32(format!("client-{i}").as_bytes()))
-                .registry(registry())
-                .attach(bus)
-        })
-        .collect();
-    let initial_admins = initial_admin_indices
-        .iter()
-        .copied()
-        .filter(|index| *index > 0 && *index < n)
-        .map(|index| clients[index].member_id())
-        .collect::<Vec<_>>();
-    let mut invite_kps = Vec::with_capacity(n - 1);
-    for c in clients.iter_mut().skip(1) {
-        invite_kps.push(c.fresh_key_package().await);
-    }
-    let (_gid, pending) = clients[0]
-        .create_group_with_admins("prop", invite_kps, vec![], initial_admins)
-        .await;
-    clients[0].confirm(pending).await;
-    bus.deliver_all();
-    for c in clients.iter_mut().skip(1) {
-        c.tick().await;
-    }
-    for c in clients.iter_mut() {
-        c.drain_events();
-    }
-    clients
+    setup_group_with_standby(n, n, bus, &[]).await
 }
 
 fn prop_assert<T: PartialEq + std::fmt::Debug>(actual: T, expected: T, msg: &str) {
@@ -363,10 +337,7 @@ fn selector_is_order_invariant(case: SelectorCase) {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig {
-        cases: if cfg!(feature = "conformance-slow") { 1000 } else { 128 },
-        .. ProptestConfig::default()
-    })]
+    #![proptest_config(case_counts(128, 1000))]
 
     /// Property (e) — a generated candidate graph selects the same winner
     /// regardless of candidate enumeration order.
@@ -751,10 +722,7 @@ fn canonical_dispositions_are_order_invariant(case: CanonicalDispositionCase) {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig {
-        cases: if cfg!(feature = "conformance-slow") { 1000 } else { 128 },
-        .. ProptestConfig::default()
-    })]
+    #![proptest_config(case_counts(128, 1000))]
 
     /// Property (f) — generated canonicalization batches preserve app and
     /// proposal dispositions under reordered duplicate delivery.
@@ -837,10 +805,7 @@ fn canonicalization_replay_is_already_seen(case: CanonicalDispositionCase) {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig {
-        cases: if cfg!(feature = "conformance-slow") { 1000 } else { 128 },
-        .. ProptestConfig::default()
-    })]
+    #![proptest_config(case_counts(128, 1000))]
 
     /// Property (g) — canonicalizing the same batch again after those
     /// message ids are known must not produce app-visible output twice.
@@ -966,10 +931,7 @@ fn canonicalization_quiescence_gate_holds(
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig {
-        cases: if cfg!(feature = "conformance-slow") { 1000 } else { 128 },
-        .. ProptestConfig::default()
-    })]
+    #![proptest_config(case_counts(128, 1000))]
 
     /// Property (h) — convergence input is gated by the settlement window:
     /// before the window closes, output stays queued; once it closes, the
@@ -1084,10 +1046,7 @@ fn capability_negotiation_matches_matrix(case: CapabilityNegotiationCase) {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig {
-        cases: if cfg!(feature = "conformance-slow") { 200 } else { 24 },
-        .. ProptestConfig::default()
-    })]
+    #![proptest_config(case_counts(24, 200))]
 
     /// Property (i) — generated capability matrices either reject missing
     /// required support or report the exact feature availability state.
@@ -1101,22 +1060,13 @@ proptest! {
 
 // ── Property (b) — convergence under send/leave schedules ─────────────────
 
-/// Keep a `TransportMessage` on the transport route chosen by the engine.
-/// Nostr-routed harness groups use a transport group id that is distinct from
-/// the MLS group id, so tests that drive the engine directly must preserve it.
-fn reroute(
-    msg: cgka_traits::transport::TransportMessage,
-    _gid: &cgka_traits::types::GroupId,
-) -> cgka_traits::transport::TransportMessage {
-    msg
-}
-
 /// Set up a group with `active` founding members (`client-0` is admin) and
 /// `total - active` standby clients attached to the bus for mid-sequence `Invite`.
 async fn setup_group_with_standby(
     active: usize,
     total: usize,
     bus: &TransportBus,
+    initial_admin_indices: &[usize],
 ) -> Vec<HarnessClient> {
     assert!(active >= 2 && active <= total, "need active in 2..=total");
     let mut clients: Vec<HarnessClient> = (0..total)
@@ -1126,22 +1076,36 @@ async fn setup_group_with_standby(
                 .attach(bus)
         })
         .collect();
+    let initial_admins = founding_admins(&clients[..active], initial_admin_indices);
     let mut invite_kps = Vec::with_capacity(active - 1);
     for c in clients.iter_mut().take(active).skip(1) {
         invite_kps.push(c.fresh_key_package().await);
     }
     let (_gid, pending) = clients[0]
-        .create_group_with_admins("prop", invite_kps, vec![], vec![])
+        .create_group_with_admins("prop", invite_kps, vec![], initial_admins)
         .await;
     clients[0].confirm(pending).await;
-    bus.deliver_all();
-    for c in clients.iter_mut().take(active).skip(1) {
-        c.tick().await;
-    }
-    for c in clients.iter_mut() {
-        c.drain_events();
-    }
+    deliver_welcomes(&mut clients, active, bus).await;
     clients
+}
+
+fn founding_admins(founders: &[HarnessClient], indices: &[usize]) -> Vec<MemberId> {
+    indices
+        .iter()
+        .copied()
+        .filter(|&i| i > 0 && i < founders.len())
+        .map(|i| founders[i].member_id())
+        .collect()
+}
+
+async fn deliver_welcomes(clients: &mut [HarnessClient], active: usize, bus: &TransportBus) {
+    bus.deliver_all();
+    for client in &mut clients[1..active] {
+        client.tick().await;
+    }
+    for client in clients {
+        client.drain_events();
+    }
 }
 
 /// Set up a native `0x0020` (`ProtocolProfile::Current` + `0x8011` + `0x8014` + `0x8010`)
@@ -1168,12 +1132,7 @@ async fn setup_pq_group_with_accounts(
                 .attach(bus)
         })
         .collect();
-    let initial_admins = initial_admin_indices
-        .iter()
-        .copied()
-        .filter(|index| *index > 0 && *index < active)
-        .map(|index| clients[index].member_id())
-        .collect::<Vec<_>>();
+    let initial_admins = founding_admins(&clients[..active], initial_admin_indices);
     let mut invite_kps = Vec::with_capacity(active - 1);
     for c in clients.iter_mut().take(active).skip(1) {
         invite_kps.push(
@@ -1189,13 +1148,7 @@ async fn setup_pq_group_with_accounts(
         pending.is_none(),
         "Current founding creation must return no pending ref"
     );
-    bus.deliver_all();
-    for c in clients.iter_mut().take(active).skip(1) {
-        c.tick().await;
-    }
-    for c in clients.iter_mut() {
-        c.drain_events();
-    }
+    deliver_welcomes(&mut clients, active, bus).await;
     clients
 }
 
@@ -1307,20 +1260,6 @@ async fn drain_quiescence(clients: &mut [HarnessClient], bus: &TransportBus) {
     }
 }
 
-async fn record_confirmed_commit(
-    clients: &mut [HarnessClient],
-    bus: &TransportBus,
-    invited_in_flight: &mut [bool],
-    commits_authored: &mut usize,
-    drain_each_commit: bool,
-) {
-    *commits_authored += 1;
-    if drain_each_commit {
-        drain_quiescence(clients, bus).await;
-        invited_in_flight.fill(false);
-    }
-}
-
 async fn drive_intents(
     clients: &mut [HarnessClient],
     bus: &TransportBus,
@@ -1339,6 +1278,14 @@ async fn drive_intents(
     let mut own_sent_payloads: Vec<Vec<Vec<u8>>> = vec![Vec::new(); n];
     let mut app_event_seq = 0_u64;
 
+    let mut record_confirmed_commit =
+        async |clients: &mut [HarnessClient], invited: &mut [bool]| {
+            commits_authored += 1;
+            if drain_each_commit {
+                drain_quiescence(clients, bus).await;
+                invited.fill(false);
+            }
+        };
     for intent in intents {
         match intent {
             HarnessIntent::Send {
@@ -1353,7 +1300,7 @@ async fn drive_intents(
                 let bus_id = clients[idx].bus_id;
                 let sender = clients[idx].member_id();
                 let res = clients[idx].engine_mut().send(SendIntent::AppMessage {
-                    group_id: gid.clone(),
+                    group_id: gid,
                     payload: cgka_conformance_simulator::client::encode_harness_app_payload(
                         &sender,
                         app_event_seq,
@@ -1367,7 +1314,9 @@ async fn drive_intents(
                     .expect("app event sequence exhausted");
                 if let Ok(SendResult::ApplicationMessage { msg, .. }) = res {
                     own_sent_payloads[idx].push(payload.clone());
-                    bus.send(bus_id, reroute(msg, &gid));
+                    // Preserve the transport route chosen by the engine. A Nostr route id
+                    // is distinct from the MLS group id.
+                    bus.send(bus_id, msg);
                 }
             }
             HarnessIntent::SelfUpdate { sender_idx } => {
@@ -1378,14 +1327,7 @@ async fn drive_intents(
                 let res = clients[idx].try_self_update().await;
                 if let Ok(pending) = res {
                     clients[idx].confirm(pending).await;
-                    record_confirmed_commit(
-                        clients,
-                        bus,
-                        &mut invited_in_flight,
-                        &mut commits_authored,
-                        drain_each_commit,
-                    )
-                    .await;
+                    record_confirmed_commit(clients, &mut invited_in_flight).await;
                 } else if drain_each_commit {
                     panic!(
                         "SelfUpdate for active member client-{idx} must succeed in sequential mode: {res:?}"
@@ -1411,14 +1353,7 @@ async fn drive_intents(
                     );
                 } else if let Ok(pending) = res {
                     clients[idx].confirm(pending).await;
-                    record_confirmed_commit(
-                        clients,
-                        bus,
-                        &mut invited_in_flight,
-                        &mut commits_authored,
-                        drain_each_commit,
-                    )
-                    .await;
+                    record_confirmed_commit(clients, &mut invited_in_flight).await;
                 } else if drain_each_commit {
                     panic!(
                         "admin UpdateGroupProfile for client-{idx} must succeed in sequential mode: {res:?}"
@@ -1466,14 +1401,7 @@ async fn drive_intents(
                     );
                 } else if let Ok(pending) = res {
                     clients[promoter].confirm(pending).await;
-                    record_confirmed_commit(
-                        clients,
-                        bus,
-                        &mut invited_in_flight,
-                        &mut commits_authored,
-                        drain_each_commit,
-                    )
-                    .await;
+                    record_confirmed_commit(clients, &mut invited_in_flight).await;
                 } else if drain_each_commit {
                     panic!(
                         "admin PromoteAdmin for client-{promoter} must succeed in sequential mode: {res:?}"
@@ -1524,14 +1452,7 @@ async fn drive_intents(
                     ever_invited[invitee] = true;
                     leave_requested[invitee] = false;
                     invited_in_flight[invitee] = true;
-                    record_confirmed_commit(
-                        clients,
-                        bus,
-                        &mut invited_in_flight,
-                        &mut commits_authored,
-                        drain_each_commit,
-                    )
-                    .await;
+                    record_confirmed_commit(clients, &mut invited_in_flight).await;
                 } else if drain_each_commit {
                     panic!(
                         "admin Invite for client-{inviter} -> client-{invitee} must succeed in sequential mode: {res:?}"
@@ -1587,14 +1508,7 @@ async fn drive_intents(
                             invited_in_flight[i] = false;
                         }
                     }
-                    record_confirmed_commit(
-                        clients,
-                        bus,
-                        &mut invited_in_flight,
-                        &mut commits_authored,
-                        drain_each_commit,
-                    )
-                    .await;
+                    record_confirmed_commit(clients, &mut invited_in_flight).await;
                 } else if drain_each_commit {
                     panic!(
                         "admin Remove for client-{remover} -> client-{target} must succeed in sequential mode: {res:?}"
@@ -1649,14 +1563,7 @@ async fn drive_intents(
                     continuous_founder[target] = false;
                     ever_removed[target] = true;
                     invited_in_flight[target] = false;
-                    record_confirmed_commit(
-                        clients,
-                        bus,
-                        &mut invited_in_flight,
-                        &mut commits_authored,
-                        drain_each_commit,
-                    )
-                    .await;
+                    record_confirmed_commit(clients, &mut invited_in_flight).await;
                 } else if drain_each_commit {
                     panic!(
                         "same-account RemoveOwnAccountDevices for client-{sender} -> client-{target} must succeed in sequential mode: {res:?}"
@@ -1688,40 +1595,21 @@ async fn drive_intents(
                         .collect();
                     if let Ok(pending) = clients[idx].update_admin_policy(remaining).await {
                         clients[idx].confirm(pending).await;
-                        record_confirmed_commit(
-                            clients,
-                            bus,
-                            &mut invited_in_flight,
-                            &mut commits_authored,
-                            drain_each_commit,
-                        )
-                        .await;
+                        record_confirmed_commit(clients, &mut invited_in_flight).await;
                     } else {
                         continue;
                     }
-                    if clients[idx].leave().await.is_ok() {
-                        still_member[idx] = false;
-                        continuous_founder[idx] = false;
-                        leave_requested[idx] = true;
-                        invited_in_flight[idx] = false;
-                        if drain_each_commit {
-                            drain_quiescence(clients, bus).await;
-                            invited_in_flight.fill(false);
-                        }
-                    }
-                } else {
-                    if active_member_count(clients, &still_member) <= 2 {
-                        continue;
-                    }
-                    if clients[idx].leave().await.is_ok() {
-                        still_member[idx] = false;
-                        continuous_founder[idx] = false;
-                        leave_requested[idx] = true;
-                        invited_in_flight[idx] = false;
-                        if drain_each_commit {
-                            drain_quiescence(clients, bus).await;
-                            invited_in_flight.fill(false);
-                        }
+                } else if active_member_count(clients, &still_member) <= 2 {
+                    continue;
+                }
+                if clients[idx].leave().await.is_ok() {
+                    still_member[idx] = false;
+                    continuous_founder[idx] = false;
+                    leave_requested[idx] = true;
+                    invited_in_flight[idx] = false;
+                    if drain_each_commit {
+                        drain_quiescence(clients, bus).await;
+                        invited_in_flight.fill(false);
                     }
                 }
             }
@@ -1737,6 +1625,30 @@ async fn drive_intents(
         own_sent_payloads,
     }
 }
+fn active_members(clients: &[HarnessClient]) -> Vec<usize> {
+    (0..clients.len())
+        .filter(|&i| {
+            clients[i].has_active_group()
+                && clients[i].own_leaf_signature_key().is_ok_and(|key| {
+                    let hex_key = hex::encode(key);
+                    clients[i]
+                        .canonical_group_snapshot()
+                        .leaves
+                        .iter()
+                        .any(|leaf| leaf.signature_public_key_hex == hex_key)
+                })
+        })
+        .collect()
+}
+
+fn anchor_index(active: &[usize], outcome: &DriveOutcome) -> usize {
+    active
+        .iter()
+        .copied()
+        .find(|&i| outcome.continuous_founder[i])
+        .or_else(|| active.iter().copied().find(|&i| outcome.initial_founder[i]))
+        .unwrap_or(active[0])
+}
 
 /// Assert that every currently active member converged on epoch, sorted member
 /// roster, group name, admin policy, (for sequential runs) continuous-founder
@@ -1747,37 +1659,12 @@ async fn assert_live_clients_converged(
     outcome: &DriveOutcome,
     check_payload_conservation: bool,
 ) {
-    let all_active: Vec<usize> = (0..clients.len())
-        .filter(|&i| {
-            if !clients[i].has_active_group() {
-                return false;
-            }
-            let Ok(own_leaf_key) = clients[i].own_leaf_signature_key() else {
-                return false;
-            };
-            let own_leaf_hex = hex::encode(own_leaf_key);
-            clients[i]
-                .canonical_group_snapshot()
-                .leaves
-                .iter()
-                .any(|leaf| leaf.signature_public_key_hex == own_leaf_hex)
-        })
-        .collect();
+    let all_active = active_members(clients);
     assert!(
         all_active.len() >= 2,
         "expected at least 2 active clients after intent sequence, got {all_active:?}"
     );
-    let anchor_idx = all_active
-        .iter()
-        .copied()
-        .find(|&i| outcome.continuous_founder[i])
-        .or_else(|| {
-            all_active
-                .iter()
-                .copied()
-                .find(|&i| outcome.initial_founder[i])
-        })
-        .unwrap_or(all_active[0]);
+    let anchor_idx = anchor_index(&all_active, outcome);
     let canonical_leaf_keys: BTreeSet<String> = clients[anchor_idx]
         .canonical_group_snapshot()
         .leaves
@@ -1948,22 +1835,21 @@ async fn assert_live_clients_converged(
     }
 }
 
-fn convergence_with_event_conservation(intents: Vec<HarnessIntent>) {
-    rt().block_on(async {
-        let bus = TransportBus::ordered();
-        let mut clients = setup_group_with_standby(3, 4, &bus).await;
-        let outcome = drive_intents(&mut clients, &bus, &intents, true).await;
-        drain_quiescence(&mut clients, &bus).await;
-
-        assert_live_clients_converged(&mut clients, &bus, &outcome, true).await;
-    });
+async fn check_convergence(
+    clients: &mut [HarnessClient],
+    bus: &TransportBus,
+    intents: &[HarnessIntent],
+    sequential: bool,
+) -> DriveOutcome {
+    let outcome = drive_intents(clients, bus, intents, sequential).await;
+    drain_quiescence(clients, bus).await;
+    let check_payloads = sequential || outcome.commits_authored == 0;
+    assert_live_clients_converged(clients, bus, &outcome, check_payloads).await;
+    outcome
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig {
-        cases: if cfg!(feature = "conformance-slow") { 1000 } else { 24 },
-        .. ProptestConfig::default()
-    })]
+    #![proptest_config(case_counts(24, 1000))]
 
     /// Property (b) — convergence across Send, SelfUpdate, UpdateGroupProfile,
     /// PromoteAdmin, Invite, Remove, and Leave sequences.
@@ -1971,31 +1857,26 @@ proptest! {
     fn prop_convergence_under_intent_sequence(
         intents in intent_seq(4, 1..12)
     ) {
-        convergence_with_event_conservation(intents);
+        convergence_under_profile(intents, DeliveryProfile::Ordered, true);
     }
 }
 
 // ── Property (b) under varied delivery profiles ───────────────────────────
 
-fn convergence_under_profile(intents: Vec<HarnessIntent>, profile: DeliveryProfile) {
+fn convergence_under_profile(
+    intents: Vec<HarnessIntent>,
+    profile: DeliveryProfile,
+    sequential: bool,
+) {
     rt().block_on(async {
-        let policy: DeliveryPolicy = profile.into_policy();
-        let bus = TransportBus::with_policy(policy);
-        let mut clients = setup_group_with_standby(3, 4, &bus).await;
-        let outcome = drive_intents(&mut clients, &bus, &intents, false).await;
-        drain_quiescence(&mut clients, &bus).await;
-
-        let check_payload_conservation = outcome.commits_authored == 0;
-        assert_live_clients_converged(&mut clients, &bus, &outcome, check_payload_conservation)
-            .await;
+        let bus = TransportBus::with_policy(profile.into_policy());
+        let mut clients = setup_group_with_standby(3, 4, &bus, &[]).await;
+        check_convergence(&mut clients, &bus, &intents, sequential).await;
     });
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig {
-        cases: if cfg!(feature = "conformance-slow") { 500 } else { 12 },
-        .. ProptestConfig::default()
-    })]
+    #![proptest_config(case_counts(12, 500))]
 
     /// Property (b) again across all `HarnessIntent` operations under a
     /// randomly-chosen `DeliveryProfile`. Convergence and post-convergence
@@ -2006,7 +1887,7 @@ proptest! {
         intents in intent_seq(4, 1..10),
         profile in delivery_profile(),
     ) {
-        convergence_under_profile(intents, profile);
+        convergence_under_profile(intents, profile, false);
     }
 }
 
@@ -2015,30 +1896,13 @@ fn assert_pq_group_invariants(
     outcome: &DriveOutcome,
     require_account_devices: bool,
 ) {
-    let active: Vec<usize> = (0..clients.len())
-        .filter(|&i| {
-            clients[i].has_active_group()
-                && clients[i].own_leaf_signature_key().is_ok_and(|key| {
-                    let hex_key = hex::encode(key);
-                    clients[i]
-                        .canonical_group_snapshot()
-                        .leaves
-                        .iter()
-                        .any(|leaf| leaf.signature_public_key_hex == hex_key)
-                })
-        })
-        .collect();
+    let active = active_members(clients);
     assert!(
         active.len() >= 2,
         "expected at least 2 active PQ members, got {}",
         active.len()
     );
-    let anchor_idx = active
-        .iter()
-        .copied()
-        .find(|&i| outcome.continuous_founder[i])
-        .or_else(|| active.iter().copied().find(|&i| outcome.initial_founder[i]))
-        .unwrap_or(active[0]);
+    let anchor_idx = anchor_index(&active, outcome);
     let anchor = clients[anchor_idx].canonical_group_snapshot();
     let canonical_leaf_keys: BTreeSet<&str> = anchor
         .leaves
@@ -2122,8 +1986,7 @@ fn assert_pq_group_invariants(
 
 fn pq_convergence_under_profile(intents: Vec<HarnessIntent>, profile: DeliveryProfile) {
     rt().block_on(async {
-        let policy: DeliveryPolicy = profile.into_policy();
-        let bus = TransportBus::with_policy(policy);
+        let bus = TransportBus::with_policy(profile.into_policy());
         let mut clients = setup_pq_group_with_accounts(
             &["pq-client-0", "pq-client-1", "pq-client-2", "pq-client-3"],
             3,
@@ -2132,21 +1995,13 @@ fn pq_convergence_under_profile(intents: Vec<HarnessIntent>, profile: DeliveryPr
             false,
         )
         .await;
-        let outcome = drive_intents(&mut clients, &bus, &intents, false).await;
-        drain_quiescence(&mut clients, &bus).await;
-
-        let check_payload_conservation = outcome.commits_authored == 0;
-        assert_live_clients_converged(&mut clients, &bus, &outcome, check_payload_conservation)
-            .await;
+        let outcome = check_convergence(&mut clients, &bus, &intents, false).await;
         assert_pq_group_invariants(&clients, &outcome, false);
     });
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig {
-        cases: if cfg!(feature = "conformance-slow") { 200 } else { 8 },
-        .. ProptestConfig::default()
-    })]
+    #![proptest_config(case_counts(8, 200))]
 
     /// Property (b-pq) — native `0x0020` + `ProtocolProfile::Current` + `0x8011`
     /// + `0x8014` convergence and bidirectional decryptability across FIFO,
@@ -2165,8 +2020,7 @@ fn pq_multi_device_account_devices_convergence(
     profile: DeliveryProfile,
 ) {
     rt().block_on(async {
-        let policy: DeliveryPolicy = profile.into_policy();
-        let bus = TransportBus::with_policy(policy);
+        let bus = TransportBus::with_policy(profile.into_policy());
         // N:1 devices-per-account: alice (2 devices), bob (2 devices), carol (1 device).
         let mut clients = setup_pq_group_with_accounts(
             &["pq-alice", "pq-alice", "pq-bob", "pq-bob", "pq-carol"],
@@ -2176,21 +2030,13 @@ fn pq_multi_device_account_devices_convergence(
             true,
         )
         .await;
-        let outcome = drive_intents(&mut clients, &bus, &intents, false).await;
-        drain_quiescence(&mut clients, &bus).await;
-
-        let check_payload_conservation = outcome.commits_authored == 0;
-        assert_live_clients_converged(&mut clients, &bus, &outcome, check_payload_conservation)
-            .await;
+        let outcome = check_convergence(&mut clients, &bus, &intents, false).await;
         assert_pq_group_invariants(&clients, &outcome, true);
     });
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig {
-        cases: if cfg!(feature = "conformance-slow") { 120 } else { 6 },
-        .. ProptestConfig::default()
-    })]
+    #![proptest_config(case_counts(6, 120))]
 
     /// Property (b-multidevice) — N:1 devices-per-account under native `0x0020`
     /// + `0x800d` + `0x8011` + `0x8014` with concurrent sends, self-updates,
@@ -2204,32 +2050,32 @@ proptest! {
     }
 }
 
+fn remove(target_idx: usize) -> HarnessIntent {
+    HarnessIntent::Remove {
+        remover_idx: 0,
+        target_idx,
+    }
+}
+
+fn witness(sender_idx: usize) -> HarnessIntent {
+    HarnessIntent::Send {
+        sender_idx,
+        payload: vec![0],
+    }
+}
+
 /// Regression for #4057 / CI runs 47495297025 & 47622948093: under `Reverse`
 /// delivery, follow-up commits after an `Invite` arrive at the standby client
 /// before its Welcome (`UnknownGroup`), and must catch the invitee up via
 /// post-join relay backfill once the Welcome lands.
 #[test]
 fn regression_reverse_invite_then_followup_commit_converges() {
-    for intents in [
-        vec![
-            HarnessIntent::Invite {
-                inviter_idx: 0,
-                invitee_idx: 3,
-            },
-            HarnessIntent::SelfUpdate { sender_idx: 0 },
-        ],
-        vec![
-            HarnessIntent::Invite {
-                inviter_idx: 0,
-                invitee_idx: 3,
-            },
-            HarnessIntent::Remove {
-                remover_idx: 0,
-                target_idx: 1,
-            },
-        ],
-    ] {
-        convergence_under_profile(intents, DeliveryProfile::Reverse);
+    for followup in [HarnessIntent::SelfUpdate { sender_idx: 0 }, remove(1)] {
+        let invite = HarnessIntent::Invite {
+            inviter_idx: 0,
+            invitee_idx: 3,
+        };
+        convergence_under_profile(vec![invite, followup], DeliveryProfile::Reverse, false);
     }
 }
 
@@ -2239,36 +2085,23 @@ fn regression_reverse_invite_then_followup_commit_converges() {
 /// freezing a branch so all live clients converge on the witnessed branch.
 #[test]
 fn regression_contested_remove_vs_witnessed_self_update_converges() {
-    convergence_under_profile(
-        vec![
-            HarnessIntent::Remove {
-                remover_idx: 0,
-                target_idx: 2,
+    for (target, sender_idx, profile) in [
+        (2, 1, DeliveryProfile::Ordered),
+        (
+            1,
+            2,
+            DeliveryProfile::SeededRandom {
+                seed: 353_759_627_224_408,
             },
-            HarnessIntent::SelfUpdate { sender_idx: 1 },
-            HarnessIntent::Send {
-                sender_idx: 1,
-                payload: vec![0],
-            },
-        ],
-        DeliveryProfile::Ordered,
-    );
-    convergence_under_profile(
-        vec![
-            HarnessIntent::Remove {
-                remover_idx: 0,
-                target_idx: 1,
-            },
-            HarnessIntent::SelfUpdate { sender_idx: 2 },
-            HarnessIntent::Send {
-                sender_idx: 2,
-                payload: vec![0],
-            },
-        ],
-        DeliveryProfile::SeededRandom {
-            seed: 353_759_627_224_408,
-        },
-    );
+        ),
+    ] {
+        let update = HarnessIntent::SelfUpdate { sender_idx };
+        convergence_under_profile(
+            vec![remove(target), update, witness(sender_idx)],
+            profile,
+            false,
+        );
+    }
 }
 
 /// Regression for #4135 / #4155 (CI runs 48044405400 & 48289502528): when a
@@ -2286,110 +2119,141 @@ fn regression_removed_member_stranded_on_losing_branch_converges_live_roster() {
     convergence_under_profile(
         vec![
             HarnessIntent::SelfUpdate { sender_idx: 1 },
-            HarnessIntent::Remove {
-                remover_idx: 0,
-                target_idx: 2,
-            },
-            HarnessIntent::Send {
-                sender_idx: 1,
-                payload: vec![0],
-            },
-            HarnessIntent::Send {
-                sender_idx: 0,
-                payload: vec![0],
-            },
+            remove(2),
+            witness(1),
+            witness(0),
         ],
         DeliveryProfile::Ordered,
+        false,
     );
     // Run 48044405400 (Dec 8): post-removal follow-up commit gives the Remove
     // branch depth 2 on surviving members while the evicted target cannot peel
     // the depth-2 commit.
     convergence_under_profile(
         vec![
-            HarnessIntent::Remove {
-                remover_idx: 0,
-                target_idx: 2,
-            },
+            remove(2),
             HarnessIntent::SelfUpdate { sender_idx: 1 },
-            HarnessIntent::Send {
-                sender_idx: 1,
-                payload: vec![0],
-            },
+            witness(1),
             HarnessIntent::SelfUpdate { sender_idx: 0 },
         ],
         DeliveryProfile::Ordered,
+        false,
     );
 }
 
 // ── Property (k) — restart equivalence for stored convergence input ───────
 
-fn stored_convergence_restart_equivalence(name: String, committer_idx: usize) {
+fn stored_convergence_restart_equivalence(name: String, committer_idx: usize, pq: bool) {
     rt().block_on(async {
         let bus = TransportBus::ordered();
         let committer_idx = committer_idx % 2;
-        let initial_admin_indices = if committer_idx == 0 {
-            Vec::new()
+        let admins = &[committer_idx];
+        let (mut clients, checkpoint) = if pq {
+            let clients = setup_pq_group_with_accounts(
+                &["pq-restart-0", "pq-restart-1", "pq-restart-2"],
+                3,
+                &bus,
+                admins,
+                false,
+            )
+            .await;
+            (clients, "pq-restart-equivalence")
         } else {
-            vec![committer_idx]
+            (
+                setup_group_with_standby(3, 3, &bus, admins).await,
+                "restart-equivalence",
+            )
         };
-        let mut clients = setup_group_with_admins(3, &bus, &initial_admin_indices).await;
         let group_id = clients[0].group_id();
         let res = clients[committer_idx]
             .engine_mut()
             .send(SendIntent::UpdateGroupData {
                 group_id: group_id.clone(),
-                name: Some(name.clone()),
+                name: Some(name),
                 description: None,
             })
-            .expect("committer creates group-data update");
+            .expect(if pq {
+                "committer creates PQ group-data update"
+            } else {
+                "committer creates group-data update"
+            });
         let (commit, pending) = match res {
             SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
             other => panic!("expected GroupEvolution, got {other:?}"),
         };
         clients[committer_idx].confirm(pending).await;
-        let commit = reroute(commit, &group_id);
-        clients[2]
-            .engine_mut()
-            .ingest(commit)
-            .expect("observer buffers stored convergence input");
+        clients[2].engine_mut().ingest(commit).expect(if pq {
+            "observer buffers stored PQ convergence input"
+        } else {
+            "observer buffers stored convergence input"
+        });
         clients[2].freeze_convergence_pass(&group_id);
-        clients[2].checkpoint_convergence(&group_id, "restart-equivalence");
+        clients[2].checkpoint_convergence(&group_id, checkpoint);
         let live_result = clients[2].converge_stored_at(&group_id, 1_000_000);
         let live_epoch = clients[2].epoch().0;
         let live_name = clients[2].group_name();
         let live_member_count = clients[2].members().len();
-
-        clients[2].restore_convergence_checkpoint("restart-equivalence");
+        if pq {
+            let live_suite = clients[2].group_ciphersuite().expect("PQ suite");
+            prop_assert(
+                live_suite,
+                POST_QUANTUM_CIPHERSUITE,
+                "live PQ stored convergence must stay on 0x0020",
+            );
+        }
+        clients[2].restore_convergence_checkpoint(checkpoint);
         let restarted_result = clients[2].converge_stored_at(&group_id, 1_000_000);
 
         prop_assert(
             restarted_result,
             live_result,
-            "restart should not change stored convergence result",
+            if pq {
+                "restart should not change PQ stored convergence result"
+            } else {
+                "restart should not change stored convergence result"
+            },
         );
         prop_assert(
             clients[2].epoch().0,
             live_epoch,
-            "restart should not change converged epoch",
+            if pq {
+                "restart should not change PQ converged epoch"
+            } else {
+                "restart should not change converged epoch"
+            },
         );
         prop_assert(
             clients[2].group_name(),
             live_name,
-            "restart should not change converged group name",
+            if pq {
+                "restart should not change PQ converged group name"
+            } else {
+                "restart should not change converged group name"
+            },
         );
         prop_assert(
             clients[2].members().len(),
             live_member_count,
-            "restart should not change converged membership",
+            if pq {
+                "restart should not change PQ converged membership"
+            } else {
+                "restart should not change converged membership"
+            },
         );
+        if pq {
+            prop_assert(
+                clients[2]
+                    .group_ciphersuite()
+                    .expect("PQ suite after restart"),
+                POST_QUANTUM_CIPHERSUITE,
+                "restart should preserve 0x0020 ciphersuite",
+            );
+        }
     });
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig {
-        cases: if cfg!(feature = "conformance-slow") { 40 } else { 8 },
-        .. ProptestConfig::default()
-    })]
+    #![proptest_config(case_counts(8, 40))]
 
     /// Property (k) — stored convergence input produces the same result
     /// before and after rebuilding the engine over the same storage snapshot.
@@ -2398,97 +2262,12 @@ proptest! {
         name in ascii_label(12),
         committer_idx in 0usize..2,
     ) {
-        stored_convergence_restart_equivalence(name, committer_idx);
+        stored_convergence_restart_equivalence(name, committer_idx, false);
     }
 }
 
-fn pq_stored_convergence_restart_equivalence(name: String, committer_idx: usize) {
-    rt().block_on(async {
-        let bus = TransportBus::ordered();
-        let committer_idx = committer_idx % 2;
-        let initial_admin_indices = if committer_idx == 0 {
-            Vec::new()
-        } else {
-            vec![committer_idx]
-        };
-        let mut clients = setup_pq_group_with_accounts(
-            &["pq-restart-0", "pq-restart-1", "pq-restart-2"],
-            3,
-            &bus,
-            &initial_admin_indices,
-            false,
-        )
-        .await;
-        let group_id = clients[0].group_id();
-        let res = clients[committer_idx]
-            .engine_mut()
-            .send(SendIntent::UpdateGroupData {
-                group_id: group_id.clone(),
-                name: Some(name.clone()),
-                description: None,
-            })
-            .expect("committer creates PQ group-data update");
-        let (commit, pending) = match res {
-            SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
-            other => panic!("expected GroupEvolution, got {other:?}"),
-        };
-        clients[committer_idx].confirm(pending).await;
-        let commit = reroute(commit, &group_id);
-        clients[2]
-            .engine_mut()
-            .ingest(commit)
-            .expect("observer buffers stored PQ convergence input");
-        clients[2].freeze_convergence_pass(&group_id);
-        clients[2].checkpoint_convergence(&group_id, "pq-restart-equivalence");
-        let live_result = clients[2].converge_stored_at(&group_id, 1_000_000);
-        let live_epoch = clients[2].epoch().0;
-        let live_name = clients[2].group_name();
-        let live_member_count = clients[2].members().len();
-        let live_suite = clients[2].group_ciphersuite().expect("PQ suite");
-        prop_assert(
-            live_suite,
-            POST_QUANTUM_CIPHERSUITE,
-            "live PQ stored convergence must stay on 0x0020",
-        );
-
-        clients[2].restore_convergence_checkpoint("pq-restart-equivalence");
-        let restarted_result = clients[2].converge_stored_at(&group_id, 1_000_000);
-
-        prop_assert(
-            restarted_result,
-            live_result,
-            "restart should not change PQ stored convergence result",
-        );
-        prop_assert(
-            clients[2].epoch().0,
-            live_epoch,
-            "restart should not change PQ converged epoch",
-        );
-        prop_assert(
-            clients[2].group_name(),
-            live_name,
-            "restart should not change PQ converged group name",
-        );
-        prop_assert(
-            clients[2].members().len(),
-            live_member_count,
-            "restart should not change PQ converged membership",
-        );
-        prop_assert(
-            clients[2]
-                .group_ciphersuite()
-                .expect("PQ suite after restart"),
-            POST_QUANTUM_CIPHERSUITE,
-            "restart should preserve 0x0020 ciphersuite",
-        );
-    });
-}
-
 proptest! {
-    #![proptest_config(ProptestConfig {
-        cases: if cfg!(feature = "conformance-slow") { 40 } else { 6 },
-        .. ProptestConfig::default()
-    })]
+    #![proptest_config(case_counts(6, 40))]
 
     /// Property (k-pq) — stored convergence input under native `0x0020` +
     /// `ProtocolProfile::Current` + `0x8011` + `0x8014` produces the same
@@ -2498,7 +2277,7 @@ proptest! {
         name in ascii_label(12),
         committer_idx in 0usize..2,
     ) {
-        pq_stored_convergence_restart_equivalence(name, committer_idx);
+        stored_convergence_restart_equivalence(name, committer_idx, true);
     }
 }
 
@@ -2570,10 +2349,7 @@ fn group_data_update_publish_lifecycle(name: String, outcome: ConfirmOutcome) {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig {
-        cases: if cfg!(feature = "conformance-slow") { 200 } else { 12 },
-        .. ProptestConfig::default()
-    })]
+    #![proptest_config(case_counts(12, 200))]
 
     /// Property (j) — group-data update publish success keeps the projected
     /// state; publish failure restores the prior stable state and permits a
@@ -2638,10 +2414,7 @@ fn true_same_id_replay(payload: Vec<u8>) {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig {
-        cases: if cfg!(feature = "conformance-slow") { 500 } else { 16 },
-        .. ProptestConfig::default()
-    })]
+    #![proptest_config(case_counts(16, 500))]
 
     /// Property (a) — same `MessageId` ingested twice is exactly one
     /// `Processed` followed by `Stale { AlreadySeen }`. State unchanged.
@@ -2689,10 +2462,7 @@ fn rollback_property(outcome: ConfirmOutcome) {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig {
-        cases: if cfg!(feature = "conformance-slow") { 200 } else { 8 },
-        .. ProptestConfig::default()
-    })]
+    #![proptest_config(case_counts(8, 200))]
 
     /// Property (c) — confirm advances; fail rolls back; group is
     /// immediately re-usable in either case. Each iteration freshly

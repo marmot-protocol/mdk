@@ -1,13 +1,12 @@
 use std::collections::BTreeSet;
 
 use cgka_conformance_simulator::{
-    GeneratedScenarioInputV1, GeneratedSubjectKind, HarnessStorageMode,
+    GeneratedScenarioCase, GeneratedSubjectKind, HarnessStorageMode,
     OFFLINE_CATCHUP_PRESSURE_FAMILY, OFFLINE_CATCHUP_PRESSURE_GENERATOR_VERSION,
     OFFLINE_CATCHUP_PRESSURE_PROFILE_VERSION, ScenarioAssertionV2, ScenarioPredicateV2,
-    ScenarioRelayOrderV2, ScenarioRelaySyncModeV2, ScenarioStep, TraceExpectation,
-    compile_scenario, generate_family_case, generate_offline_catchup_pressure_case,
-    generate_offline_catchup_pressure_family, resolve_scenario_input_bytes,
-    run_generated_case_report_with_storage_mode,
+    ScenarioRelayOrderV2, ScenarioRelaySyncModeV2, ScenarioReport, ScenarioStep, TraceExpectation,
+    compile_scenario, generate_offline_catchup_pressure_case,
+    generate_offline_catchup_pressure_family, run_generated_case_report_with_storage_mode,
 };
 #[cfg(feature = "test-policy-overrides")]
 use cgka_conformance_simulator::{RetainedRelaySubject, run_scenario_report_with_subject};
@@ -18,20 +17,20 @@ const COMPLETE_PROFILE_CASES: usize = 24;
 
 #[test]
 fn offline_catchup_profiles_are_deterministic_prefix_stable_and_registered() {
-    let seed = 0x000f_f11e;
-    let short = generate_offline_catchup_pressure_family(seed, 6);
-    let long = generate_offline_catchup_pressure_family(seed, 12);
+    super::assert_pressure_family(
+        OFFLINE_CATCHUP_PRESSURE_FAMILY,
+        "offline catch-up family is registered",
+        0x000f_f11e,
+        generate_offline_catchup_pressure_family,
+    );
+}
 
-    assert_eq!(short, generate_offline_catchup_pressure_family(seed, 6));
-    assert_eq!(short, long[..short.len()]);
-    assert_ne!(short, generate_offline_catchup_pressure_family(seed + 1, 6));
-    for (case_index, case) in short.iter().enumerate() {
-        assert_eq!(
-            case,
-            &generate_family_case(OFFLINE_CATCHUP_PRESSURE_FAMILY, seed, case_index as u64,)
-                .expect("offline catch-up family is registered")
-        );
-    }
+fn updates(case: &GeneratedScenarioCase) -> usize {
+    case.scenario
+        .steps
+        .iter()
+        .filter(|step| matches!(step, ScenarioStep::UpdateGroupData { .. }))
+        .count()
 }
 
 #[test]
@@ -53,27 +52,16 @@ fn complete_catalog_covers_volume_relay_and_recovery_boundaries() {
             );
             assert_eq!(profile.version, OFFLINE_CATCHUP_PRESSURE_PROFILE_VERSION);
             assert_eq!(
-                case.scenario
-                    .steps
-                    .iter()
-                    .filter(|step| matches!(step, ScenarioStep::SendAppMessage { .. }))
-                    .count(),
+                super::application_count(&case.scenario.steps),
                 expected_volume
             );
-            assert_eq!(
-                case.scenario
-                    .steps
-                    .iter()
-                    .filter(|step| matches!(step, ScenarioStep::UpdateGroupData { .. }))
-                    .count(),
-                profile.workload_commit_count
-            );
+            assert_eq!(updates(case), profile.workload_commit_count);
             let distinct_committers = case
                 .scenario
                 .steps
                 .iter()
                 .filter_map(|step| match step {
-                    ScenarioStep::UpdateGroupData { client, .. } => Some(client.clone()),
+                    ScenarioStep::UpdateGroupData { client, .. } => Some(client),
                     _ => None,
                 })
                 .collect::<BTreeSet<_>>();
@@ -106,71 +94,32 @@ fn complete_catalog_covers_volume_relay_and_recovery_boundaries() {
                 .iter()
                 .any(|step| matches!(step, ScenarioStep::ConfigureRelay { .. }))
         );
-        assert!(block[1].scenario.steps.iter().any(|step| matches!(
-            step,
-            ScenarioStep::ConfigureRelay {
-                order: ScenarioRelayOrderV2::Reverse,
-                duplicate_copies: 1,
-                ..
-            }
-        )));
-        assert!(block[2].scenario.steps.iter().any(|step| matches!(
-            step,
-            ScenarioStep::ConfigureRelay {
-                order: ScenarioRelayOrderV2::Reverse,
-                duplicate_copies: 3,
-                ..
-            }
-        )));
-        assert!(block[3].scenario.steps.iter().any(|step| matches!(
-            step,
-            ScenarioStep::ConfigureRelay {
-                order: ScenarioRelayOrderV2::Natural,
-                duplicate_copies: 2,
-                ..
-            }
-        )));
-        assert!(block[3].scenario.steps.iter().any(|step| matches!(
-            step,
-            ScenarioStep::SyncRelayHistory {
-                sync: ScenarioRelaySyncModeV2::Incremental,
-                ..
-            }
-        )));
-        assert!(block[3].scenario.steps.iter().any(|step| matches!(
-            step,
-            ScenarioStep::SyncRelayHistory {
-                sync: ScenarioRelaySyncModeV2::FullHistory,
-                ..
-            }
-        )));
-        assert!(block[4].scenario.steps.iter().any(|step| matches!(
-            step,
-            ScenarioStep::ConfigureRelay {
-                order: ScenarioRelayOrderV2::Reverse,
-                duplicate_copies: 2,
-                ..
-            }
-        )));
+        let configured = |arm: usize, expected_order, copies| {
+            block[arm].scenario.steps.iter().any(|step| {
+                matches!(
+                    step,
+                    ScenarioStep::ConfigureRelay { order, duplicate_copies, .. }
+                        if *order == expected_order && *duplicate_copies == copies
+                )
+            })
+        };
+        assert!(configured(1, ScenarioRelayOrderV2::Reverse, 1));
+        assert!(configured(2, ScenarioRelayOrderV2::Reverse, 3));
+        assert!(configured(3, ScenarioRelayOrderV2::Natural, 2));
+        for mode in [
+            ScenarioRelaySyncModeV2::Incremental,
+            ScenarioRelaySyncModeV2::FullHistory,
+        ] {
+            assert!(block[3].scenario.steps.iter().any(
+                |step| matches!(step, ScenarioStep::SyncRelayHistory { sync, .. } if *sync == mode)
+            ));
+        }
+        assert!(configured(4, ScenarioRelayOrderV2::Reverse, 2));
         assert!(block[4].scenario.steps.iter().any(|step| matches!(
             step,
             ScenarioStep::RestartClient { client } if client == "bob"
         )));
-        assert_eq!(
-            block[5]
-                .scenario
-                .steps
-                .iter()
-                .filter(|step| matches!(step, ScenarioStep::UpdateGroupData { .. }))
-                .count(),
-            block[0]
-                .scenario
-                .steps
-                .iter()
-                .filter(|step| matches!(step, ScenarioStep::UpdateGroupData { .. }))
-                .count()
-                * 2
-        );
+        assert_eq!(updates(&block[5]), updates(&block[0]) * 2);
     }
 }
 
@@ -285,43 +234,26 @@ fn every_case_keeps_bob_offline_until_the_terminal_catchup_and_has_strict_oracle
 
 #[test]
 fn workload_profile_survives_generated_input_replay_provenance() {
-    let case = generate_offline_catchup_pressure_case(42, 12);
-    let bytes = serde_json::to_vec(&GeneratedScenarioInputV1::new(case.clone())).unwrap();
-    let resolved = resolve_scenario_input_bytes(&bytes).expect("generated input resolves");
-    assert_eq!(resolved.generated_case.as_ref(), Some(&case));
-    assert_eq!(
-        resolved
-            .provenance
-            .generated
-            .expect("generated provenance")
-            .workload_profile,
-        case.workload_profile
-    );
+    super::assert_workload_provenance(generate_offline_catchup_pressure_case(42, 12));
+}
+
+async fn file_backed_report(case: &GeneratedScenarioCase) -> ScenarioReport {
+    let report = run_generated_case_report_with_storage_mode(
+        case,
+        None,
+        HarnessStorageMode::TempFileBackedSqlite,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{}: {error}", case.scenario.name));
+    super::assert_case_passed(&case.scenario.name, &report);
+    report
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn smoke_natural_and_duplicate_history_cases_pass_file_backed_strict_oracles() {
     for case_index in [0, 2] {
         let case = generate_offline_catchup_pressure_case(2026, case_index);
-        let report = run_generated_case_report_with_storage_mode(
-            &case,
-            None,
-            HarnessStorageMode::TempFileBackedSqlite,
-        )
-        .await
-        .unwrap_or_else(|error| panic!("{}: {error}", case.scenario.name));
-        assert!(
-            report.expectation_failures.is_empty(),
-            "{} expectation failures: {:#?}",
-            case.scenario.name,
-            report.expectation_failures
-        );
-        assert!(
-            report.invariant_failures.is_empty(),
-            "{} invariant failures: {:#?}",
-            case.scenario.name,
-            report.invariant_failures
-        );
+        let report = file_backed_report(&case).await;
         assert!(report.relay_sync_observations.iter().any(|observation| {
             observation.client == "bob"
                 && matches!(observation.mode, ScenarioRelaySyncModeV2::FullHistory)
@@ -338,26 +270,7 @@ async fn smoke_natural_and_duplicate_history_cases_pass_file_backed_strict_oracl
 #[tokio::test(flavor = "multi_thread")]
 async fn large_natural_history_fits_raised_deferred_capacity() {
     let case = generate_offline_catchup_pressure_case(9101, 12);
-    let report = run_generated_case_report_with_storage_mode(
-        &case,
-        None,
-        HarnessStorageMode::TempFileBackedSqlite,
-    )
-    .await
-    .unwrap_or_else(|error| panic!("{}: {error}", case.scenario.name));
-
-    assert!(
-        report.expectation_failures.is_empty(),
-        "{} expectation failures: {:#?}",
-        case.scenario.name,
-        report.expectation_failures
-    );
-    assert!(
-        report.invariant_failures.is_empty(),
-        "{} invariant failures: {:#?}",
-        case.scenario.name,
-        report.invariant_failures
-    );
+    let report = file_backed_report(&case).await;
     assert_eq!(
         full_history_sync_count(&report),
         1,

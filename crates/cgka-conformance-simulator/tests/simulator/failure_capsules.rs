@@ -14,11 +14,7 @@ use cgka_traits::group::ProtocolProfile;
 use cgka_traits::transport::{Timestamp, TransportEnvelope, TransportMessage, TransportSource};
 use cgka_traits::types::MessageId;
 
-fn pad32(name: &[u8]) -> Vec<u8> {
-    let mut out = vec![0_u8; 32];
-    out[..name.len()].copy_from_slice(name);
-    out
-}
+use super::{create_group, observe_exact, pad32, scenario_v2, tick};
 
 #[tokio::test]
 async fn exact_captured_commit_replays_from_sensitive_checkpoint() {
@@ -145,36 +141,18 @@ async fn exact_captured_commit_replays_from_sensitive_checkpoint() {
 
 #[tokio::test]
 async fn capsule_round_trip_records_schedule_policy_and_resources() {
-    let scenario = ScenarioSpec {
-        name: "failure-capsule-contract/v1".into(),
-        spec_version: "2".into(),
-        topology: Default::default(),
-        clients: vec!["alice".into(), "bob".into()],
-        steps: vec![
-            ScenarioStep::CreateGroup {
-                creator: "alice".into(),
-                name: "capsule".into(),
-                invitees: vec!["bob".into()],
-                required_features: vec![],
-                initial_admins: None,
-                pending: "create".into(),
-            },
-            ScenarioStep::AcknowledgeOutbound {
-                client: "alice".into(),
-                publication: Some("create".into()),
-                selection: cgka_conformance_simulator::ScenarioOutboundSelection::All,
-                outcome: cgka_conformance_simulator::SubjectOutboundOutcome::Accepted,
-            },
+    let scenario = scenario_v2(
+        "failure-capsule-contract/v1",
+        &["alice", "bob"],
+        vec![
+            create_group("capsule", &["bob"], None, "create"),
+            ScenarioStep::accept_publication("alice", "create"),
             ScenarioStep::AdvanceTime { delta_ms: 250 },
             ScenarioStep::DeliverAll,
-            ScenarioStep::Tick {
-                clients: vec!["bob".into()],
-            },
-            ScenarioStep::ObserveExact {
-                clients: vec!["alice".into(), "bob".into()],
-            },
+            tick(&["bob"]),
+            observe_exact(&["alice", "bob"]),
         ],
-    };
+    );
     let mut report = run_scenario_report(&scenario, None)
         .await
         .expect("scenario report");
