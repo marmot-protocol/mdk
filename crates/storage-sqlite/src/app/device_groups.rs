@@ -80,7 +80,7 @@ impl SqliteAppStorage {
                 "SELECT group_id_hex, trust, key_package_ref_hex, recorded_at
                  FROM device_groups WHERE group_id_hex = ?1",
                 params![group_id_hex.as_ref()],
-                device_group_row,
+                |row| row.try_into(),
             )
             .optional()
             .storage()?
@@ -98,7 +98,7 @@ impl SqliteAppStorage {
             )
             .storage()?;
         let rows = stmt
-            .query_map([], device_group_row)
+            .query_map([], |row| row.try_into())
             .storage()?
             .collect::<Result<Vec<_>, _>>()
             .storage()?;
@@ -218,10 +218,6 @@ impl SqliteAppStorage {
 }
 
 type DeviceGroupRow = (String, String, Option<String>, i64);
-
-fn device_group_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeviceGroupRow> {
-    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-}
 
 fn device_group_record(
     (group_id_hex, trust, key_package_ref_hex, recorded_at): DeviceGroupRow,

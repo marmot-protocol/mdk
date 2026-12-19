@@ -1,3 +1,4 @@
+use super::super::tests::{batch_sql, query_plan, record_lineage, seed_engine_group, write_sql};
 use super::*;
 use crate::{
     ChatListMessageDeliveryState, ChatListPageError, ChatListSelectionError, SqliteAccountStorage,
@@ -10,7 +11,6 @@ use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MARMOT_APP_EVENT_KIND_R
 use cgka_traits::storage::{
     DisbandRequest, DisbandRequestStatus, DisbandRequestStorage, LeaveRequest, LeaveRequestStorage,
 };
-use cgka_traits::types::GroupId;
 use rusqlite::params;
 
 /// The time every read here runs at, unless a test sets its own.
@@ -67,38 +67,17 @@ fn seed(store: &SqliteAccountStorage, id: &str, facts: &[&str]) {
 
 /// Mute a chat until `until_ms`, or until unmuted with `None`.
 fn mute(store: &SqliteAccountStorage, id: &str, until_ms: Option<i64>) {
-    store
-        .lock()
-        .unwrap()
-        .execute(
-            "INSERT INTO chat_notification_settings(group_id_hex, muted_until_ms, updated_at_ms)
+    write_sql(
+        store,
+        "INSERT INTO chat_notification_settings(group_id_hex, muted_until_ms, updated_at_ms)
              VALUES (?1, ?2, 0)",
-            params![id, until_ms],
-        )
-        .unwrap();
+        params![id, until_ms],
+    );
 }
 
 /// Install base rows as complete: the fixture writes them directly.
 fn ready(store: &SqliteAccountStorage) {
-    store
-        .lock()
-        .unwrap()
-        .execute("DELETE FROM chat_presentation_row_work", [])
-        .unwrap();
-}
-
-/// The engine's group row, which leave and disband records reference.
-fn engine_group(store: &SqliteAccountStorage, id: &str) -> GroupId {
-    let bytes = hex::decode(id).unwrap();
-    store
-        .lock()
-        .unwrap()
-        .execute(
-            "INSERT INTO cgka_groups(id, epoch, record) VALUES (?1, 0, x'00')",
-            [&bytes],
-        )
-        .unwrap();
-    GroupId::new(bytes)
+    write_sql(store, "DELETE FROM chat_presentation_row_work", []);
 }
 
 fn draft(store: &SqliteAccountStorage, id: &str, content: &str, attachment: bool) {
@@ -119,7 +98,13 @@ fn draft(store: &SqliteAccountStorage, id: &str, content: &str, attachment: bool
 }
 
 /// A sent event still waiting for relay acceptance (no source message yet).
+#[track_caller]
 fn send(app: &SqliteAppStorage, group: &str, id: &str, kind: u64) {
+    send_text(app, group, id, kind, "hello", 10);
+}
+
+#[track_caller]
+fn send_text(app: &SqliteAppStorage, group: &str, id: &str, kind: u64, text: &str, at: u64) {
     app.record_app_event(&StoredAppEvent {
         group_id_hex: group.to_owned(),
         message_id_hex: id.to_owned(),
@@ -127,11 +112,11 @@ fn send(app: &SqliteAppStorage, group: &str, id: &str, kind: u64) {
         source_epoch: None,
         direction: "sent".to_owned(),
         sender: "aa".to_owned(),
-        plaintext: "hello".to_owned(),
+        plaintext: text.to_owned(),
         kind,
         tags: Vec::new(),
-        recorded_at: 10,
-        received_at: 10,
+        recorded_at: at,
+        received_at: at,
         origin_commit_id: None,
         moderation_grant: false,
     })
@@ -277,14 +262,11 @@ fn present(
 }
 
 fn describe(store: &SqliteAccountStorage, id: &str, description: &str) {
-    store
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE account_groups SET profile_description = ?2 WHERE group_id_hex = ?1",
-            params![id, description],
-        )
-        .unwrap();
+    write_sql(
+        store,
+        "UPDATE account_groups SET profile_description = ?2 WHERE group_id_hex = ?1",
+        params![id, description],
+    );
 }
 
 fn text(query: &str) -> ChatListFilter {
@@ -340,14 +322,11 @@ fn every_condition_matches_exactly_the_chats_with_that_fact() {
         .unwrap();
     // A failed send a recipient confirmed is delivered, though it keeps rank 0.
     send(&app, "ac", "ac", MARMOT_APP_EVENT_KIND_CHAT);
-    store
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE message_timeline SET recipient_confirmed = 1 WHERE message_id_hex = 'ac'",
-            [],
-        )
-        .unwrap();
+    write_sql(
+        &store,
+        "UPDATE message_timeline SET recipient_confirmed = 1 WHERE message_id_hex = 'ac'",
+        [],
+    );
     // A pending reaction is not chat activity.
     send(&app, "af", "af", MARMOT_APP_EVENT_KIND_REACTION);
     // Older unresolved sends behind newer accepted history: each leaf follows
@@ -364,7 +343,7 @@ fn every_condition_matches_exactly_the_chats_with_that_fact() {
             .unwrap();
     }
     // Leave and disband move a chat to Left.
-    let leaving = engine_group(&store, "b0");
+    let leaving = seed_engine_group(&store, "b0");
     store
         .put_leave_request(&LeaveRequest {
             group_id: leaving,
@@ -376,22 +355,19 @@ fn every_condition_matches_exactly_the_chats_with_that_fact() {
     seed(&store, "b1", &[]);
     store
         .put_disband_request(&DisbandRequest {
-            group_id: engine_group(&store, "b1"),
+            group_id: seed_engine_group(&store, "b1"),
             requested_at_ms: 1,
             status: DisbandRequestStatus::Pending,
             last_prepared_epoch: None,
         })
         .unwrap();
     seed(&store, "b2", &[]);
-    engine_group(&store, "b2");
-    store
-        .lock()
-        .unwrap()
-        .execute(
-            "INSERT INTO cgka_disband_candidates VALUES (x'b2', x'01', x'00')",
-            [],
-        )
-        .unwrap();
+    seed_engine_group(&store, "b2");
+    write_sql(
+        &store,
+        "INSERT INTO cgka_disband_candidates VALUES (x'b2', x'01', x'00')",
+        [],
+    );
     ready(&store);
 
     let all = |view| ids(&app, view, F::All(Vec::new()));
@@ -621,17 +597,14 @@ fn kind_leaves_follow_the_classifier_inputs_through_every_write() {
         ("07", Group),
     ]);
     // Member counts change in `account_groups`, names in `chat_list_rows`.
-    store
-        .lock()
-        .unwrap()
-        .execute_batch(
-            "UPDATE account_groups SET member_count = 2 WHERE group_id_hex = '01';
+    batch_sql(
+        &store,
+        "UPDATE account_groups SET member_count = 2 WHERE group_id_hex = '01';
              UPDATE account_groups SET member_count = 3 WHERE group_id_hex = '02';
              UPDATE account_groups SET member_count = NULL WHERE group_id_hex = '03';
              UPDATE chat_list_rows SET group_name = '' WHERE group_id_hex = '06';
              UPDATE chat_list_rows SET group_name = 'Renamed' WHERE group_id_hex = '05';",
-        )
-        .unwrap();
+    );
     ready(&store);
     check(&[
         ("01", Direct),
@@ -881,13 +854,7 @@ fn text_queries_are_not_ready_while_any_presentation_in_the_view_is_pending() {
             Err(ChatListSelectionError::ProjectionNotReady)
         ));
         assert!(matches!(
-            app.read_chat_list_window(crate::ChatListWindowQuery {
-                query,
-                limit: 10,
-                anchors: Vec::new(),
-                before_anchor: 0,
-                now_ms: NOW,
-            }),
+            app.read_chat_list_window(window(query)),
             Err(ChatListPageError::SearchTextNotReady)
         ));
     };
@@ -921,10 +888,7 @@ fn bounds_and_node_lists_fail_with_typed_errors_and_no_partial_result() {
     seed(&store, "01", &[]);
     let nested =
         |depth: usize| (1..depth).fold(cond(C::Pinned), |inner, _| F::Not(Box::new(inner)));
-    let query = |filter| ChatListViewQuery {
-        view: ChatListView::Chats,
-        filter: Some(filter),
-    };
+    let query = chats_matching;
     assert!(query(nested(MAX_CHAT_LIST_FILTER_DEPTH)).validate().is_ok());
     assert_eq!(
         query(nested(MAX_CHAT_LIST_FILTER_DEPTH + 1)).validate(),
@@ -972,11 +936,11 @@ fn bounds_and_node_lists_fail_with_typed_errors_and_no_partial_result() {
     // Every read path refuses before reading, whether or not base rows are ready.
     for pending in [true, false] {
         if pending {
-            store
-                .lock()
-                .unwrap()
-                .execute("INSERT INTO chat_presentation_row_work VALUES ('01')", [])
-                .unwrap();
+            write_sql(
+                &store,
+                "INSERT INTO chat_presentation_row_work VALUES ('01')",
+                [],
+            );
         } else {
             ready(&store);
         }
@@ -999,13 +963,7 @@ fn bounds_and_node_lists_fail_with_typed_errors_and_no_partial_result() {
             ))
         ));
         assert!(matches!(
-            app.read_chat_list_window(crate::ChatListWindowQuery {
-                query: too_many_ids.clone(),
-                limit: 10,
-                anchors: Vec::new(),
-                before_anchor: 0,
-                now_ms: NOW,
-            }),
+            app.read_chat_list_window(window(too_many_ids.clone())),
             Err(ChatListPageError::InvalidQuery(
                 ChatListQueryError::TooManyGroupIds
             ))
@@ -1128,16 +1086,7 @@ fn filtered_queries_walk_the_page_index_with_keyed_lookups() {
             compiled.predicate,
             super::super::pages::KEY_COLUMNS
         );
-        let plan = conn
-            .prepare(&sql)
-            .unwrap()
-            .query_map(rusqlite::params_from_iter(&compiled.params), |r| {
-                r.get::<_, String>(3)
-            })
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        let plan = plan.join("\n");
+        let plan = query_plan(&conn, &sql, rusqlite::params_from_iter(&compiled.params));
         assert!(
             plan.contains(&format!("USING COVERING INDEX {}", view.index()))
                 || plan.contains(&format!("USING INDEX {}", view.index())),
@@ -1222,15 +1171,12 @@ fn windows_over_a_filtered_query_agree_with_its_complete_id_set() {
         every_chat.push(id);
     }
     ready(&store);
-    let query = ChatListViewQuery {
-        view: ChatListView::Chats,
-        filter: Some(F::All(vec![
-            F::Any(vec![cond(C::Unread), cond(C::Pinned)]),
-            F::Not(Box::new(group_ids(&excluded))),
-            F::Not(Box::new(F::All(vec![cond(C::Direct), cond(C::Muted)]))),
-            text(" WEEK"),
-        ])),
-    };
+    let query = chats_matching(F::All(vec![
+        F::Any(vec![cond(C::Unread), cond(C::Pinned)]),
+        F::Not(Box::new(group_ids(&excluded))),
+        F::Not(Box::new(F::All(vec![cond(C::Direct), cond(C::Muted)]))),
+        text(" WEEK"),
+    ]));
     let all = app.chat_list_ids(query.clone(), NOW).unwrap();
     assert_eq!(all.len(), expected.len());
     assert!(all.len() > 200);
@@ -1300,6 +1246,23 @@ fn event(
     .unwrap();
 }
 
+fn window(query: ChatListViewQuery) -> crate::ChatListWindowQuery {
+    crate::ChatListWindowQuery {
+        query,
+        limit: 10,
+        anchors: Vec::new(),
+        before_anchor: 0,
+        now_ms: NOW,
+    }
+}
+
+fn chats_matching(filter: ChatListFilter) -> ChatListViewQuery {
+    ChatListViewQuery {
+        view: ChatListView::Chats,
+        filter: Some(filter),
+    }
+}
+
 fn message_text(query: &str) -> ChatListFilter {
     F::MessageText(query.to_owned())
 }
@@ -1307,10 +1270,7 @@ fn message_text(query: &str) -> ChatListFilter {
 /// Select-all IDs at `now_ms`, checked against revalidation of every chat.
 /// A window refuses message text, so it is not compared here.
 fn selected_at(app: &SqliteAppStorage, filter: ChatListFilter, now_ms: i64) -> Vec<String> {
-    let query = ChatListViewQuery {
-        view: ChatListView::Chats,
-        filter: Some(filter),
-    };
+    let query = chats_matching(filter);
     let ids = app.chat_list_ids(query.clone(), now_ms).unwrap();
     let every_chat = app.chat_list_ids(ChatListView::Chats, now_ms).unwrap();
     assert_eq!(
@@ -1406,25 +1366,19 @@ fn message_text_leaf_matches_only_text_the_timeline_shows() {
     );
     // From an account this account blocked.
     event(&app, "07", "m07", "cc", chat, "blocked lunch vote", vec![]);
-    store
-        .lock()
-        .unwrap()
-        .execute(
-            "INSERT INTO user_blocks(public_key, is_private, created_at_ms) VALUES ('cc', 0, 0)",
-            [],
-        )
-        .unwrap();
+    write_sql(
+        &store,
+        "INSERT INTO user_blocks(public_key, is_private, created_at_ms) VALUES ('cc', 0, 0)",
+        [],
+    );
     // Disappearing: shown until its expiry, gone from the expiry second on.
     event(&app, "08", "m08", "bb", chat, "fleeting note", vec![]);
-    store
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE app_events SET retention_seconds = 60, retention_expires_at = ?1
+    write_sql(
+        &store,
+        "UPDATE app_events SET retention_seconds = 60, retention_expires_at = ?1
              WHERE message_id_hex = 'm08'",
-            [NOW / 1000 + 5],
-        )
-        .unwrap();
+        [NOW / 1000 + 5],
+    );
     // A reaction is not a timeline row of its own.
     event(&app, "09", "m09", "bb", chat, "plain", vec![]);
     event(
@@ -1437,22 +1391,7 @@ fn message_text_leaf_matches_only_text_the_timeline_shows() {
         e("m09"),
     );
     // An own send that reached no one still shows, as failed.
-    app.record_app_event(&StoredAppEvent {
-        group_id_hex: "0b".to_owned(),
-        message_id_hex: "m0b".to_owned(),
-        source_message_id_hex: None,
-        source_epoch: None,
-        direction: "sent".to_owned(),
-        sender: "aa".to_owned(),
-        plaintext: "meet at the dock".to_owned(),
-        kind: chat,
-        tags: Vec::new(),
-        recorded_at: 30,
-        received_at: 30,
-        origin_commit_id: None,
-        moderation_grant: false,
-    })
-    .unwrap();
+    send_text(&app, "0b", "m0b", chat, "meet at the dock", 30);
     app.invalidate_app_event_by_message_id(
         "0b",
         "m0b",
@@ -1531,13 +1470,10 @@ fn a_window_refuses_message_text_before_reading() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
     seed(&store, "01", &[]);
-    let nested = ChatListViewQuery {
-        view: ChatListView::Chats,
-        filter: Some(F::All(vec![
-            cond(C::Active),
-            F::Not(Box::new(F::Any(vec![message_text("x"), cond(C::Pinned)]))),
-        ])),
-    };
+    let nested = chats_matching(F::All(vec![
+        cond(C::Active),
+        F::Not(Box::new(F::Any(vec![message_text("x"), cond(C::Pinned)]))),
+    ]));
     assert_eq!(nested.validate(), Ok(()));
     assert_eq!(
         nested.validate_for_window(),
@@ -1549,25 +1485,16 @@ fn a_window_refuses_message_text_before_reading() {
     );
     for pending in [true, false] {
         if pending {
-            store
-                .lock()
-                .unwrap()
-                .execute(
-                    "INSERT OR IGNORE INTO chat_presentation_row_work VALUES ('01')",
-                    [],
-                )
-                .unwrap();
+            write_sql(
+                &store,
+                "INSERT OR IGNORE INTO chat_presentation_row_work VALUES ('01')",
+                [],
+            );
         } else {
             ready(&store);
         }
         assert!(matches!(
-            app.read_chat_list_window(crate::ChatListWindowQuery {
-                query: nested.clone(),
-                limit: 10,
-                anchors: Vec::new(),
-                before_anchor: 0,
-                now_ms: NOW,
-            }),
+            app.read_chat_list_window(window(nested.clone())),
             Err(ChatListPageError::InvalidQuery(
                 ChatListQueryError::MessageTextInWindow
             ))
@@ -1601,19 +1528,13 @@ fn message_text_queries_are_not_ready_while_the_deletion_backfill_is_owed() {
     );
     ready(&store);
     let set_backfill = |after: i64, through: i64| {
-        store
-            .lock()
-            .unwrap()
-            .execute(
-                "UPDATE content_report_backfill SET after_order = ?1, through_order = ?2",
-                [after, through],
-            )
-            .unwrap();
+        write_sql(
+            &store,
+            "UPDATE content_report_backfill SET after_order = ?1, through_order = ?2",
+            [after, through],
+        );
     };
-    let query = ChatListViewQuery {
-        view: ChatListView::Chats,
-        filter: Some(F::Not(Box::new(message_text("hello")))),
-    };
+    let query = chats_matching(F::Not(Box::new(message_text("hello"))));
     set_backfill(0, 1);
     assert!(matches!(
         app.chat_list_ids(query.clone(), NOW),
@@ -1624,13 +1545,7 @@ fn message_text_queries_are_not_ready_while_the_deletion_backfill_is_owed() {
         Err(ChatListSelectionError::ProjectionNotReady)
     ));
     let mut active = app
-        .chat_list_ids(
-            ChatListViewQuery {
-                view: ChatListView::Chats,
-                filter: Some(cond(C::Active)),
-            },
-            NOW,
-        )
+        .chat_list_ids(chats_matching(cond(C::Active)), NOW)
         .unwrap();
     active.sort();
     assert_eq!(active, ["01", "02"]);
@@ -1645,12 +1560,9 @@ fn message_text_searches_each_chats_history_by_key() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     seed(&store, "01", &[]);
     ready(&store);
-    let compiled = ChatListViewQuery {
-        view: ChatListView::Chats,
-        filter: Some(message_text("plans")),
-    }
-    .compile(NOW, QueryScope::Selection)
-    .unwrap();
+    let compiled = chats_matching(message_text("plans"))
+        .compile(NOW, QueryScope::Selection)
+        .unwrap();
     let sql = format!(
         "EXPLAIN QUERY PLAN SELECT group_id_hex FROM chat_list_rows INDEXED BY {} WHERE {} ORDER BY {}",
         ChatListView::Chats.index(),
@@ -1658,16 +1570,7 @@ fn message_text_searches_each_chats_history_by_key() {
         super::super::pages::KEY_COLUMNS
     );
     let conn = store.lock().unwrap();
-    let plan = conn
-        .prepare(&sql)
-        .unwrap()
-        .query_map(rusqlite::params_from_iter(&compiled.params), |r| {
-            r.get::<_, String>(3)
-        })
-        .unwrap()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap()
-        .join("\n");
+    let plan = query_plan(&conn, &sql, rusqlite::params_from_iter(&compiled.params));
     // The view `visible_message_timeline` flattens to its table.
     assert!(!plan.contains("SCAN message_timeline"), "{plan}");
     assert!(!plan.contains("SCAN source"), "{plan}");
@@ -1776,10 +1679,7 @@ fn message_text_selection_cost_on_a_large_history() {
     );
     let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
     let app = store.app_storage();
-    let query = |text: &str| ChatListViewQuery {
-        view: ChatListView::Chats,
-        filter: Some(message_text(text)),
-    };
+    let query = |text: &str| chats_matching(message_text(text));
     for (label, needle, expected) in [
         ("no match (full scan)", "zzqx", 0),
         ("ASCII, every chat early", "message 1 ", chats),
@@ -1875,11 +1775,6 @@ fn message_text_selection_cost_on_a_large_history() {
 
 #[test]
 fn message_text_filter_matches_reinit_predecessor_events_under_head() {
-    use cgka_traits::group::GroupReInitLineageEdge;
-    use cgka_traits::storage::GroupStorage;
-    use cgka_traits::transport::Timestamp;
-    use cgka_traits::types::{EpochId, GroupId};
-
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
     let g1 = "01".repeat(32);
@@ -1887,15 +1782,7 @@ fn message_text_filter_matches_reinit_predecessor_events_under_head() {
     seed(&store, &g1, &[]);
     seed(&store, &g2, &[]);
 
-    store
-        .record_group_reinit_lineage(&GroupReInitLineageEdge {
-            predecessor_group_id: GroupId::new(hex::decode(&g1).unwrap()),
-            successor_group_id: GroupId::new(hex::decode(&g2).unwrap()),
-            old_group_epoch: EpochId(2),
-            new_ciphersuite: 0x0021,
-            authenticated_at: Timestamp(100),
-        })
-        .unwrap();
+    record_lineage(&store, &g1, &g2, 2, 100);
     store.stitch_all_pending_reinit_continuity(200).unwrap();
 
     event(
@@ -1910,14 +1797,8 @@ fn message_text_filter_matches_reinit_predecessor_events_under_head() {
     ready(&store);
 
     let search_ids = |needle: &str| {
-        app.chat_list_ids(
-            crate::app::chat_list::query::ChatListViewQuery {
-                view: ChatListView::Chats,
-                filter: Some(message_text(needle)),
-            },
-            NOW,
-        )
-        .unwrap()
+        app.chat_list_ids(chats_matching(message_text(needle)), NOW)
+            .unwrap()
     };
     assert_eq!(search_ids("pq upgrade"), vec![g2]);
     assert!(search_ids("absent").is_empty());

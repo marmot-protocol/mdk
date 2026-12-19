@@ -167,12 +167,7 @@ impl SqliteAppStorage {
             .storage()?;
         let rows = stmt
             .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, i64>(3)?,
-                ))
+                <(String, String, Option<String>, i64)>::try_from(row)
             })
             .storage()?
             .collect::<Result<Vec<_>, _>>()

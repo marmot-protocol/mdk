@@ -1,3 +1,4 @@
+use super::super::tests::{batch_sql, query_plan, seed_engine_group, write_sql};
 use super::*;
 use crate::{SqliteAccountStorage, SqliteAppStorage};
 use cgka_traits::storage::{DisbandFailureReason, DisbandRequestStorage, LeaveRequestStorage};
@@ -44,18 +45,24 @@ fn ids(page: &ChatListPage) -> Vec<&str> {
     page.rows.iter().map(|r| r.group_id_hex.as_str()).collect()
 }
 
-fn engine_group(store: &SqliteAccountStorage, id: &str) -> GroupId {
-    let bytes = hex::decode(id).unwrap();
-    store
-        .lock()
-        .unwrap()
-        .execute(
-            "INSERT INTO cgka_groups(id, epoch, record) VALUES (?1, 0, x'00')",
-            [&bytes],
-        )
-        .unwrap();
-    GroupId::new(bytes)
+fn leave_request(group_id: GroupId) -> LeaveRequest {
+    LeaveRequest {
+        group_id,
+        requested_at_ms: 123,
+        last_proposed_epoch: None,
+        blocked: None,
+    }
 }
+
+fn disband_request(group_id: GroupId, requested_at_ms: u64) -> DisbandRequest {
+    DisbandRequest {
+        group_id,
+        requested_at_ms,
+        status: DisbandRequestStatus::Pending,
+        last_prepared_epoch: None,
+    }
+}
+
 fn query(
     view: ChatListView,
     limit: usize,
@@ -74,20 +81,19 @@ fn query(
 #[test]
 fn mixed_case_ids_follow_engine_lifecycle_writes_and_read_operation_overlays() {
     let set_archived = |store: &SqliteAccountStorage, id: &str, archived: bool| {
-        store
-            .lock()
-            .unwrap()
-            .execute_batch(&format!(
+        batch_sql(
+            store,
+            &format!(
                 "UPDATE account_groups SET archived = {archived} WHERE group_id_hex = '{id}';
                  UPDATE chat_list_rows SET archived = {archived} WHERE group_id_hex = '{id}';"
-            ))
-            .unwrap();
+            ),
+        );
     };
     for id in ["ABCD", "aBcD"] {
         let store = SqliteAccountStorage::in_memory().unwrap();
         let app = store.app_storage();
         seed(&store, id, false, "member", 4, false);
-        let group = engine_group(&store, id);
+        let group = seed_engine_group(&store, id);
         // An anchor accepts the normalized id in both directions; a view
         // without the row has no anchor.
         for direction in [
@@ -103,12 +109,7 @@ fn mixed_case_ids_follow_engine_lifecycle_writes_and_read_operation_overlays() {
             ));
         }
         store
-            .put_leave_request(&LeaveRequest {
-                group_id: group.clone(),
-                requested_at_ms: 123,
-                last_proposed_epoch: None,
-                blocked: None,
-            })
+            .put_leave_request(&leave_request(group.clone()))
             .unwrap();
         assert!(page(&app, ChatListView::Chats).rows.is_empty(), "{id}");
         let left = page(&app, ChatListView::Left);
@@ -124,12 +125,7 @@ fn mixed_case_ids_follow_engine_lifecycle_writes_and_read_operation_overlays() {
         set_archived(&store, id, false);
         store.clear_leave_request(&group).unwrap();
         assert_eq!(ids(&page(&app, ChatListView::Chats)), [id]);
-        let mut request = DisbandRequest {
-            group_id: group.clone(),
-            requested_at_ms: 124,
-            status: DisbandRequestStatus::Pending,
-            last_prepared_epoch: None,
-        };
+        let mut request = disband_request(group.clone(), 124);
         store.put_disband_request(&request).unwrap();
         assert!(page(&app, ChatListView::Left).rows[0].disbanding);
         request.status = DisbandRequestStatus::Failed(DisbandFailureReason::NoLongerAdmin);
@@ -138,45 +134,33 @@ fn mixed_case_ids_follow_engine_lifecycle_writes_and_read_operation_overlays() {
         assert!(!active.rows[0].disbanding);
         assert_eq!(active.rows[0].disband_request, Some(request));
         // An authenticated candidate gates work even when our own request failed.
-        store
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO cgka_disband_candidates VALUES (?1, x'01', x'00')",
-                [group.as_slice()],
-            )
-            .unwrap();
+        write_sql(
+            &store,
+            "INSERT INTO cgka_disband_candidates VALUES (?1, x'01', x'00')",
+            [group.as_slice()],
+        );
         assert!(page(&app, ChatListView::Left).rows[0].disbanding);
-        store
-            .lock()
-            .unwrap()
-            .execute(
-                "DELETE FROM cgka_disband_candidates WHERE group_id = ?1",
-                [group.as_slice()],
-            )
-            .unwrap();
+        write_sql(
+            &store,
+            "DELETE FROM cgka_disband_candidates WHERE group_id = ?1",
+            [group.as_slice()],
+        );
         assert_eq!(ids(&page(&app, ChatListView::Chats)), [id]);
-        store
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO cgka_disband_tombstones VALUES (?1, x'00')",
-                [group.as_slice()],
-            )
-            .unwrap();
+        write_sql(
+            &store,
+            "INSERT INTO cgka_disband_tombstones VALUES (?1, x'00')",
+            [group.as_slice()],
+        );
         assert!(page(&app, ChatListView::Chats).rows.is_empty());
         assert_eq!(
             page(&app, ChatListView::Left).rows[0].lifecycle_state,
             cgka_traits::GroupLifecycleState::Disbanded
         );
-        store
-            .lock()
-            .unwrap()
-            .execute(
-                "DELETE FROM cgka_disband_tombstones WHERE group_id = ?1",
-                [group.as_slice()],
-            )
-            .unwrap();
+        write_sql(
+            &store,
+            "DELETE FROM cgka_disband_tombstones WHERE group_id = ?1",
+            [group.as_slice()],
+        );
         assert_eq!(ids(&page(&app, ChatListView::Chats)), [id]);
     }
 }
@@ -189,15 +173,8 @@ fn a_queued_leave_still_lists_as_left_after_reopen() {
     let key = crate::SqlCipherKey::raw([0x07; 32]);
     let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
     seed(&store, "01", true, "member", 3, false);
-    let group = engine_group(&store, "01");
-    store
-        .put_leave_request(&LeaveRequest {
-            group_id: group,
-            requested_at_ms: 123,
-            last_proposed_epoch: None,
-            blocked: None,
-        })
-        .unwrap();
+    let group = seed_engine_group(&store, "01");
+    store.put_leave_request(&leave_request(group)).unwrap();
     store.close().unwrap();
     let store = SqliteAccountStorage::open_encrypted(&path, &key)
         .unwrap()
@@ -215,7 +192,7 @@ fn a_queued_leave_still_lists_as_left_after_reopen() {
 fn a_blocked_leave_lists_as_blocked() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     seed(&store, "01", true, "member", 3, false);
-    let group = engine_group(&store, "01");
+    let group = seed_engine_group(&store, "01");
     store
         .put_leave_request(&LeaveRequest {
             group_id: group,
@@ -264,30 +241,24 @@ fn pins_filter_before_paging_and_keep_normalized_positions_with_gaps() {
         ids(&page(&app, ChatListView::Unread)),
         ["03", "01", "05", "04"]
     );
-    store
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE account_groups SET archived = 1 WHERE group_id_hex = '02'",
-            [],
-        )
-        .unwrap();
+    write_sql(
+        &store,
+        "UPDATE account_groups SET archived = 1 WHERE group_id_hex = '02'",
+        [],
+    );
     let all = page(&app, ChatListView::Chats);
     assert_eq!(all.rows[1].pinned_position, Some(1));
     // Changing ordinal and inserting ahead maintain ranks without a read-time pin scan.
-    store
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE chat_pin_positions SET ordinal = 5 WHERE group_id_hex = '01'",
-            [],
-        )
-        .unwrap();
-    store
-        .lock()
-        .unwrap()
-        .execute("INSERT INTO chat_pin_positions VALUES ('04', 1)", [])
-        .unwrap();
+    write_sql(
+        &store,
+        "UPDATE chat_pin_positions SET ordinal = 5 WHERE group_id_hex = '01'",
+        [],
+    );
+    write_sql(
+        &store,
+        "INSERT INTO chat_pin_positions VALUES ('04', 1)",
+        [],
+    );
     let all = page(&app, ChatListView::Chats);
     assert_eq!(ids(&all), ["04", "01", "03", "05"]);
     assert_eq!(all.rows[2].pinned_position, Some(2));
@@ -359,14 +330,11 @@ fn manual_unread_invite_acceptance_and_source_membership_change_are_immediate() 
     .unwrap();
     drop(conn);
     assert_eq!(ids(&page(&app, ChatListView::Unread)), ["01"]);
-    store
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE account_groups SET pending_confirmation = 0 WHERE group_id_hex = '02'",
-            [],
-        )
-        .unwrap();
+    write_sql(
+        &store,
+        "UPDATE account_groups SET pending_confirmation = 0 WHERE group_id_hex = '02'",
+        [],
+    );
     let unread = page(&app, ChatListView::Unread);
     assert_eq!(ids(&unread), ["01", "02"]);
     assert!(!unread.rows[1].pending_confirmation);
@@ -409,23 +377,17 @@ fn list_membership_rolls_back_with_failed_source_write() {
 fn page_does_not_decode_unrelated_operation_records() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     seed(&store, "01", false, "member", 0, false);
-    let group = engine_group(&store, "02");
-    store
-        .lock()
-        .unwrap()
-        .execute(
-            "INSERT INTO cgka_leave_requests VALUES (?1, x'00')",
-            [group.as_slice()],
-        )
-        .unwrap();
-    store
-        .lock()
-        .unwrap()
-        .execute(
-            "INSERT INTO cgka_disband_requests VALUES (?1, x'00')",
-            [group.as_slice()],
-        )
-        .unwrap();
+    let group = seed_engine_group(&store, "02");
+    write_sql(
+        &store,
+        "INSERT INTO cgka_leave_requests VALUES (?1, x'00')",
+        [group.as_slice()],
+    );
+    write_sql(
+        &store,
+        "INSERT INTO cgka_disband_requests VALUES (?1, x'00')",
+        [group.as_slice()],
+    );
     assert_eq!(
         ids(&page(&store.app_storage(), ChatListView::Chats)),
         ["01"]
@@ -504,16 +466,13 @@ fn filtered_page_query_work_stays_bounded_with_unrelated_rows_and_history() {
                             false
                         )
                     );
-                    let mut values = cursor.as_ref().map(key_params).unwrap_or_default();
-                    values.push((limit as i64).into());
+                    let limit = limit as i64;
+                    let values = cursor
+                        .iter()
+                        .flat_map(key_params)
+                        .chain([&limit as &dyn ToSql]);
                     let conn = store.lock().unwrap();
-                    let mut stmt = conn.prepare(&sql).unwrap();
-                    let plan = stmt
-                        .query_map(params_from_iter(values), |r| r.get::<_, String>(3))
-                        .unwrap()
-                        .collect::<Result<Vec<_>, _>>()
-                        .unwrap()
-                        .join("\n");
+                    let plan = query_plan(&conn, &sql, params_from_iter(values));
                     assert!(!plan.contains("TEMP B-TREE"), "{plan}");
                     if cursor.is_some() {
                         assert!(plan.contains("SEARCH"), "{plan}");
@@ -551,15 +510,10 @@ fn filtered_page_query_work_stays_bounded_with_unrelated_rows_and_history() {
             });
             eprintln!("rows={count} source_update_vm_steps={steps}");
             assert!(steps < 1000, "{count} source write: {steps} VM steps");
-            let group = engine_group(&store, &group);
+            let group = seed_engine_group(&store, &group);
             let (_, steps) = measure(&store, || {
                 store
-                    .put_leave_request(&LeaveRequest {
-                        group_id: group.clone(),
-                        requested_at_ms: 123,
-                        last_proposed_epoch: None,
-                        blocked: None,
-                    })
+                    .put_leave_request(&leave_request(group.clone()))
                     .unwrap();
             });
             eprintln!("rows={count} engine_write_vm_steps={steps}");
@@ -575,38 +529,29 @@ fn missing_projected_pin_and_row_recreation_keep_authoritative_global_pin_ranks(
     for id in ["01", "02", "03"] {
         seed(&store, id, false, "member", 1, false);
     }
-    store
-        .lock()
-        .unwrap()
-        .execute_batch(
-            "INSERT INTO chat_pin_positions VALUES ('01',0), ('02',5), ('03',9);
+    batch_sql(
+        &store,
+        "INSERT INTO chat_pin_positions VALUES ('01',0), ('02',5), ('03',9);
         DELETE FROM chat_list_rows WHERE group_id_hex = '02';",
-        )
-        .unwrap();
+    );
     assert_eq!(
         page(&app, ChatListView::Chats).rows[1].pinned_position,
         Some(2)
     );
-    store
-        .lock()
-        .unwrap()
-        .execute(
-            "DELETE FROM chat_pin_positions WHERE group_id_hex = '02'",
-            [],
-        )
-        .unwrap();
+    write_sql(
+        &store,
+        "DELETE FROM chat_pin_positions WHERE group_id_hex = '02'",
+        [],
+    );
     assert_eq!(
         page(&app, ChatListView::Chats).rows[1].pinned_position,
         Some(1)
     );
-    store
-        .lock()
-        .unwrap()
-        .execute_batch(
-            "INSERT INTO chat_pin_positions VALUES ('02',5);
+    batch_sql(
+        &store,
+        "INSERT INTO chat_pin_positions VALUES ('02',5);
         INSERT INTO chat_list_rows(group_id_hex, updated_at) VALUES('02',0);",
-        )
-        .unwrap();
+    );
     let result = page(&app, ChatListView::Chats);
     assert_eq!(ids(&result), ["01", "02", "03"]);
     assert_eq!(
@@ -628,14 +573,9 @@ fn legacy_disband_record_without_status_retains_pending_semantics() {
     );
     let store = SqliteAccountStorage::in_memory().unwrap();
     seed(&store, "01", false, "member", 0, false);
-    let group = engine_group(&store, "01");
+    let group = seed_engine_group(&store, "01");
     store
-        .put_disband_request(&DisbandRequest {
-            group_id: group,
-            requested_at_ms: 123,
-            status: DisbandRequestStatus::Pending,
-            last_prepared_epoch: None,
-        })
+        .put_disband_request(&disband_request(group, 123))
         .unwrap();
     store.lock().unwrap().execute_batch("UPDATE cgka_disband_requests SET record = CAST(json_remove(CAST(record AS TEXT),'$.status') AS BLOB)").unwrap();
     assert!(page(&store.app_storage(), ChatListView::Left).rows[0].disbanding);
@@ -654,14 +594,11 @@ fn stable_anchor_recovers_deep_page_after_unrelated_traffic_without_restarting_a
         seed(&store, &format!("{n:04x}"), false, "member", 1, false);
     }
     for tick in 1..=3 {
-        store
-            .lock()
-            .unwrap()
-            .execute(
-                "UPDATE chat_list_rows SET activity_sort_at = ?1 WHERE group_id_hex = '0001'",
-                [tick],
-            )
-            .unwrap();
+        write_sql(
+            &store,
+            "UPDATE chat_list_rows SET activity_sort_at = ?1 WHERE group_id_hex = '0001'",
+            [tick],
+        );
         let anchored = read_from_anchor(
             &app,
             ChatListView::Chats,
@@ -693,11 +630,11 @@ fn stable_anchor_recovers_deep_page_after_unrelated_traffic_without_restarting_a
         ),
         Err(ChatListPageError::AnchorUnavailable)
     ));
-    store
-        .lock()
-        .unwrap()
-        .execute("DELETE FROM chat_list_rows WHERE group_id_hex = '00c8'", [])
-        .unwrap();
+    write_sql(
+        &store,
+        "DELETE FROM chat_list_rows WHERE group_id_hex = '00c8'",
+        [],
+    );
     assert!(matches!(
         read_from_anchor(
             &app,
@@ -715,14 +652,11 @@ fn accepting_an_archived_invite_preserves_archive_and_source_fields() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
     seed(&store, "01", true, "member", 7, true);
-    store
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE account_groups SET pending_confirmation = 0 WHERE group_id_hex = '01'",
-            [],
-        )
-        .unwrap();
+    write_sql(
+        &store,
+        "UPDATE account_groups SET pending_confirmation = 0 WHERE group_id_hex = '01'",
+        [],
+    );
     let archived = page(&app, ChatListView::Archived);
     assert_eq!(ids(&archived), ["01"]);
     assert!(archived.rows[0].archived);
@@ -730,14 +664,11 @@ fn accepting_an_archived_invite_preserves_archive_and_source_fields() {
     assert_eq!(archived.rows[0].unread_count, 7);
     assert!(page(&app, ChatListView::Chats).rows.is_empty());
     assert!(page(&app, ChatListView::Unread).rows.is_empty());
-    store
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE account_groups SET archived = 0 WHERE group_id_hex = '01'",
-            [],
-        )
-        .unwrap();
+    write_sql(
+        &store,
+        "UPDATE account_groups SET archived = 0 WHERE group_id_hex = '01'",
+        [],
+    );
     let active = page(&app, ChatListView::Unread);
     assert!(!active.rows[0].archived);
     // The source overlay is observable even before the legacy row is refreshed.
@@ -754,11 +685,11 @@ fn batched_pin_rewrite_preserves_missing_rows_and_rolls_back_inside_outer_transa
     for id in ["01", "02", "03"] {
         store.app_storage().set_chat_pinned(id, true).unwrap();
     }
-    store
-        .lock()
-        .unwrap()
-        .execute("DELETE FROM chat_list_rows WHERE group_id_hex = '02'", [])
-        .unwrap();
+    write_sql(
+        &store,
+        "DELETE FROM chat_list_rows WHERE group_id_hex = '02'",
+        [],
+    );
     let order = ["01", "02", "03"].map(String::from);
     store.app_storage().set_pinned_chat_order(&order).unwrap();
     let current = page(&store.app_storage(), ChatListView::Chats);
@@ -771,15 +702,12 @@ fn batched_pin_rewrite_preserves_missing_rows_and_rolls_back_inside_outer_transa
             .collect::<Vec<_>>(),
         [Some(0), Some(2), None]
     );
-    store
-        .lock()
-        .unwrap()
-        .execute_batch(
-            "CREATE TRIGGER reject_pin_rebuild BEFORE UPDATE OF list_pin_ordinal ON chat_list_rows
+    batch_sql(
+        &store,
+        "CREATE TRIGGER reject_pin_rebuild BEFORE UPDATE OF list_pin_ordinal ON chat_list_rows
         WHEN NEW.group_id_hex = '04' AND NEW.list_pin_ordinal = 0
         BEGIN SELECT RAISE(ABORT, 'injected pin rebuild failure'); END;",
-        )
-        .unwrap();
+    );
     StorageProvider::with_transaction(&store, |store| -> Result<(), StorageError> {
         assert!(store.app_storage().set_chat_pinned("04", true).is_err());
         // Catching the command error must not commit a disabled trigger or half-rebuilt pins.
@@ -805,14 +733,11 @@ fn batched_pin_rewrite_preserves_missing_rows_and_rolls_back_inside_outer_transa
         Ok(())
     })
     .unwrap();
-    store
-        .lock()
-        .unwrap()
-        .execute_batch(
-            "DROP TRIGGER reject_pin_rebuild;
+    batch_sql(
+        &store,
+        "DROP TRIGGER reject_pin_rebuild;
         INSERT INTO chat_list_rows(group_id_hex, updated_at) VALUES ('02',0);",
-        )
-        .unwrap();
+    );
     store.app_storage().set_chat_pinned("03", false).unwrap();
     let current = page(&store.app_storage(), ChatListView::Chats);
     assert_eq!(ids(&current), ["01", "02", "03", "04"]);
@@ -825,14 +750,11 @@ fn batched_pin_rewrite_preserves_missing_rows_and_rolls_back_inside_outer_transa
         [Some(0), Some(1), None, None]
     );
     // Ordinary source writes still maintain ranks after the batched path, without a caller.
-    store
-        .lock()
-        .unwrap()
-        .execute(
-            "DELETE FROM chat_pin_positions WHERE group_id_hex = '01'",
-            [],
-        )
-        .unwrap();
+    write_sql(
+        &store,
+        "DELETE FROM chat_pin_positions WHERE group_id_hex = '01'",
+        [],
+    );
     let current = page(&store.app_storage(), ChatListView::Chats);
     assert_eq!(current.rows[0].group_id_hex, "02");
     assert_eq!(current.rows[0].pinned_position, Some(0));
@@ -1007,14 +929,11 @@ fn authoritative_self_arrival_restores_departed_archive_once_and_preserves_ordin
     assert!(!app.restore_group_self_membership("03").unwrap());
     assert_eq!(ids(&page(&app, ChatListView::Chats)), ["01", "02"]);
     assert_eq!(ids(&page(&app, ChatListView::Archived)), ["03"]);
-    store
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE account_groups SET archived=1 WHERE group_id_hex='01'",
-            [],
-        )
-        .unwrap();
+    write_sql(
+        &store,
+        "UPDATE account_groups SET archived=1 WHERE group_id_hex='01'",
+        [],
+    );
     assert!(!app.restore_group_self_membership("01").unwrap());
     assert_eq!(ids(&page(&app, ChatListView::Archived)), ["01", "03"]);
 }
@@ -1068,26 +987,16 @@ fn account_attention_tracks_queued_departure_cancellation_and_caller_rollback() 
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
     seed(&store, "01", false, "member", 3, false);
-    let group = engine_group(&store, "01");
+    let group = seed_engine_group(&store, "01");
     let baseline = app.account_attention_total().unwrap();
     let result = store.with_transaction(|s| -> Result<(), StorageError> {
-        s.put_leave_request(&LeaveRequest {
-            group_id: group.clone(),
-            requested_at_ms: 123,
-            last_proposed_epoch: None,
-            blocked: None,
-        })?;
+        s.put_leave_request(&leave_request(group.clone()))?;
         assert!(!s.app_storage().account_attention_total()?.has_unread());
         Err(StorageError::NotFound)
     });
     assert!(result.is_err());
     assert_eq!(app.account_attention_total().unwrap(), baseline);
-    let mut request = DisbandRequest {
-        group_id: group.clone(),
-        requested_at_ms: 123,
-        status: DisbandRequestStatus::Pending,
-        last_prepared_epoch: None,
-    };
+    let mut request = disband_request(group.clone(), 123);
     store.put_disband_request(&request).unwrap();
     assert!(!app.account_attention_total().unwrap().has_unread());
     request.status = DisbandRequestStatus::Failed(DisbandFailureReason::NoLongerAdmin);
@@ -1131,7 +1040,7 @@ fn invite_attention_follows_source_acceptance_archive_and_departure_before_row_r
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
     seed(&store, "01", false, "member", 3, true);
-    let group = engine_group(&store, "01");
+    let group = seed_engine_group(&store, "01");
     let invite = app.account_attention_total().unwrap();
     assert_eq!(invite.unread_count, 0);
     assert_eq!(invite.attention_only_conversations, 1);
@@ -1148,24 +1057,14 @@ fn invite_attention_follows_source_acceptance_archive_and_departure_before_row_r
         assert_eq!(total.attention_only_conversations, attention);
     }
     let result = store.with_transaction(|s| -> Result<(), StorageError> {
-        s.put_leave_request(&LeaveRequest {
-            group_id: group.clone(),
-            requested_at_ms: 123,
-            last_proposed_epoch: None,
-            blocked: None,
-        })?;
+        s.put_leave_request(&leave_request(group.clone()))?;
         assert!(!s.app_storage().account_attention_total()?.has_unread());
         Err(StorageError::NotFound)
     });
     assert!(result.is_err());
     assert_eq!(app.account_attention_total().unwrap(), invite);
     store
-        .put_disband_request(&DisbandRequest {
-            group_id: group,
-            requested_at_ms: 123,
-            status: DisbandRequestStatus::Pending,
-            last_prepared_epoch: None,
-        })
+        .put_disband_request(&disband_request(group, 123))
         .unwrap();
     assert!(!app.account_attention_total().unwrap().has_unread());
 }
@@ -1191,14 +1090,11 @@ fn window_reads_reject_invalid_queries_and_missing_base_rows() {
     }
 
     // A group without its base chat row: the window is unavailable, not empty.
-    store
-        .lock()
-        .unwrap()
-        .execute(
-            "INSERT INTO account_groups(group_id_hex, endpoint, updated_at) VALUES ('01', '', 0)",
-            [],
-        )
-        .unwrap();
+    write_sql(
+        &store,
+        "INSERT INTO account_groups(group_id_hex, endpoint, updated_at) VALUES ('01', '', 0)",
+        [],
+    );
     assert!(matches!(
         app.read_chat_list_window(window_query(10, &[], 0)),
         Err(ChatListPageError::Storage(
