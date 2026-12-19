@@ -56,6 +56,37 @@ impl Fixture {
         (reference, job)
     }
 
+    fn store(
+        &self,
+        job: &AvatarAcquisition,
+        image: &AvatarImage,
+        refresh_at: Option<u64>,
+        free: &dyn Fn() -> std::io::Result<u64>,
+    ) -> StoredAvatar {
+        store_acquired(
+            &self.storage(),
+            &self.media,
+            RESERVE,
+            free,
+            job,
+            image,
+            refresh_at,
+        )
+        .unwrap()
+    }
+
+    fn publish(&self, owner: &str, image: &AvatarImage) -> AvatarAssetRef {
+        let reference = self.storage().bind_avatar_source(owner, "source").unwrap();
+        self.storage()
+            .publish_avatar(&reference, 0, image, None)
+            .unwrap();
+        reference
+    }
+
+    fn migrate(&self, free: &dyn Fn() -> std::io::Result<u64>) -> AvatarMigrationBatch {
+        migrate_batch(&self.storage(), &self.media, RESERVE, free)
+    }
+
     fn count(&self, query: &str) -> i64 {
         raw_connection(&self.app)
             .query_row(query, [], |r| r.get(0))
@@ -135,16 +166,7 @@ fn a_fetched_avatar_is_stored_as_a_cache_file() {
     let (reference, job) = f.claim("chat:aa");
     let fetched = image(1, 20_000);
     assert_eq!(
-        store_acquired(
-            &f.storage(),
-            &f.media,
-            RESERVE,
-            &plenty,
-            &job,
-            &fetched,
-            Some(9)
-        )
-        .unwrap(),
+        f.store(&job, &fetched, Some(9), &plenty),
         StoredAvatar::Stored
     );
     assert_eq!(
@@ -169,16 +191,7 @@ fn a_stale_attempt_stores_nothing() {
     let (reference, job) = f.claim("chat:aa");
     f.storage().resume_avatar_acquisition().unwrap();
     assert_eq!(
-        store_acquired(
-            &f.storage(),
-            &f.media,
-            RESERVE,
-            &plenty,
-            &job,
-            &image(2, 5_000),
-            None
-        )
-        .unwrap(),
+        f.store(&job, &image(2, 5_000), None, &plenty),
         StoredAvatar::Superseded
     );
     assert_eq!(f.count("SELECT count(*) FROM media_files"), 0);
@@ -200,32 +213,11 @@ fn a_full_disk_stores_no_avatar() {
     let (_, job) = f.claim("chat:aa");
     let fetched = image(3, 5_000);
     let tight = || Ok(RESERVE + DiskPolicy::cache_need(5_000) - 1);
-    assert_eq!(
-        store_acquired(
-            &f.storage(),
-            &f.media,
-            RESERVE,
-            &tight,
-            &job,
-            &fetched,
-            None
-        )
-        .unwrap(),
-        StoredAvatar::NoRoom
-    );
+    assert_eq!(f.store(&job, &fetched, None, &tight), StoredAvatar::NoRoom);
     assert_eq!(f.count("SELECT count(*) FROM media_files"), 0);
     let unknown = || Err(std::io::Error::other("statvfs"));
     assert_eq!(
-        store_acquired(
-            &f.storage(),
-            &f.media,
-            RESERVE,
-            &unknown,
-            &job,
-            &fetched,
-            None
-        )
-        .unwrap(),
+        f.store(&job, &fetched, None, &unknown),
         StoredAvatar::NoRoom,
         "unknown free space admits nothing"
     );
@@ -237,16 +229,7 @@ fn a_full_disk_stores_no_avatar() {
 fn a_missing_cache_file_is_refetched() {
     let f = Fixture::new();
     let (reference, job) = f.claim("chat:aa");
-    store_acquired(
-        &f.storage(),
-        &f.media,
-        RESERVE,
-        &plenty,
-        &job,
-        &image(4, 3_000),
-        None,
-    )
-    .unwrap();
+    f.store(&job, &image(4, 3_000), None, &plenty);
     let file = f
         .storage()
         .read_avatar(&reference, crate::unix_now_seconds())
@@ -273,11 +256,8 @@ fn database_avatars_move_into_cache_files() {
     let f = Fixture::new();
     let mut images = Vec::new();
     for (owner, seed) in [("chat:aa", 5), ("chat:bb", 6), ("chat:cc", 7)] {
-        let reference = f.storage().bind_avatar_source(owner, "source").unwrap();
         let held = image(seed, 4_000 + seed as usize);
-        f.storage()
-            .publish_avatar(&reference, 0, &held, None)
-            .unwrap();
+        let reference = f.publish(owner, &held);
         images.push((reference, held));
     }
     raw_connection(&f.app)
@@ -287,7 +267,7 @@ fn database_avatars_move_into_cache_files() {
         )
         .unwrap();
     let usage_before = f.storage().avatar_cache_usage().unwrap();
-    let batch = migrate_batch(&f.storage(), &f.media, RESERVE, &plenty);
+    let batch = f.migrate(&plenty);
     assert_eq!(
         (
             batch.moved,
@@ -310,7 +290,7 @@ fn database_avatars_move_into_cache_files() {
         "only the corrupt image's bytes went"
     );
     assert_eq!(
-        migrate_batch(&f.storage(), &f.media, RESERVE, &plenty),
+        f.migrate(&plenty),
         AvatarMigrationBatch::default(),
         "nothing is left to move"
     );
@@ -321,16 +301,11 @@ fn database_avatars_move_into_cache_files() {
 #[test]
 fn a_full_disk_makes_the_move_wait() {
     let f = Fixture::new();
-    let mut held = Vec::new();
     for (owner, seed) in [("chat:aa", 8), ("chat:bb", 9)] {
-        let reference = f.storage().bind_avatar_source(owner, "source").unwrap();
-        f.storage()
-            .publish_avatar(&reference, 0, &image(seed, 2_000), None)
-            .unwrap();
-        held.push(reference);
+        f.publish(owner, &image(seed, 2_000));
     }
     let tight = || Ok(RESERVE);
-    let batch = migrate_batch(&f.storage(), &f.media, RESERVE, &tight);
+    let batch = f.migrate(&tight);
     assert_eq!((batch.moved, batch.waiting_for_space), (0, true));
     assert_eq!(
         f.count("SELECT count(*) FROM avatar_assets WHERE bytes IS NOT NULL"),
@@ -340,7 +315,7 @@ fn a_full_disk_makes_the_move_wait() {
     assert_eq!(f.files_on_disk(), 0);
     assert!(!run_batch(&f.storage(), &f.media, RESERVE, &tight));
 
-    let batch = migrate_batch(&f.storage(), &f.media, RESERVE, &plenty);
+    let batch = f.migrate(&plenty);
     assert_eq!((batch.moved, batch.waiting_for_space), (2, false));
     assert_eq!(f.storage().database_avatar_bytes().unwrap(), 0);
 }
@@ -353,18 +328,8 @@ fn a_corrupt_identical_file_is_not_reused_by_the_move() {
     let f = Fixture::new();
     let shared = image(9, 70_000);
     let (_, job) = f.claim("chat:aa");
-    store_acquired(
-        &f.storage(),
-        &f.media,
-        RESERVE,
-        &plenty,
-        &job,
-        &shared,
-        None,
-    )
-    .unwrap();
-    let held = f.storage().bind_avatar_source("chat:bb", "source").unwrap();
-    f.storage().publish_avatar(&held, 0, &shared, None).unwrap();
+    f.store(&job, &shared, None, &plenty);
+    let held = f.publish("chat:bb", &shared);
     // Damage a segment in the middle of the existing file; its header and
     // length still look right.
     let id = f
@@ -378,7 +343,7 @@ fn a_corrupt_identical_file_is_not_reused_by_the_move() {
     bytes[middle] ^= 0xff;
     std::fs::write(&path, bytes).unwrap();
 
-    let batch = migrate_batch(&f.storage(), &f.media, RESERVE, &plenty);
+    let batch = f.migrate(&plenty);
     assert_eq!((batch.moved, batch.deferred), (1, false));
     assert_eq!(f.read(&held).image, Some(shared));
     assert_ne!(
@@ -400,26 +365,13 @@ fn a_full_disk_still_attaches_an_image_already_on_disk() {
     let f = Fixture::new();
     let shared = image(10, 6_000);
     let (_, first) = f.claim("chat:aa");
-    store_acquired(
-        &f.storage(),
-        &f.media,
-        RESERVE,
-        &plenty,
-        &first,
-        &shared,
-        None,
-    )
-    .unwrap();
-    let held = f.storage().bind_avatar_source("chat:bb", "source").unwrap();
-    f.storage().publish_avatar(&held, 0, &shared, None).unwrap();
-    let other = f.storage().bind_avatar_source("chat:cc", "source").unwrap();
+    f.store(&first, &shared, None, &plenty);
+    let held = f.publish("chat:bb", &shared);
     // Larger, so the smallest-first move reaches it after the shared copy.
-    f.storage()
-        .publish_avatar(&other, 0, &image(11, 7_000), None)
-        .unwrap();
+    let other = f.publish("chat:cc", &image(11, 7_000));
     let tight = || Ok(RESERVE);
 
-    let batch = migrate_batch(&f.storage(), &f.media, RESERVE, &tight);
+    let batch = f.migrate(&tight);
     assert_eq!((batch.moved, batch.waiting_for_space), (1, true));
     assert_eq!(f.read(&held).image, Some(shared.clone()));
     assert_eq!(f.files_on_disk(), 1);
@@ -434,16 +386,7 @@ fn a_full_disk_still_attaches_an_image_already_on_disk() {
 
     let (reference, second) = f.claim("chat:dd");
     assert_eq!(
-        store_acquired(
-            &f.storage(),
-            &f.media,
-            RESERVE,
-            &tight,
-            &second,
-            &shared,
-            None
-        )
-        .unwrap(),
+        f.store(&second, &shared, None, &tight),
         StoredAvatar::Stored
     );
     assert_eq!(f.read(&reference).image, Some(shared));
@@ -457,16 +400,7 @@ fn a_missing_identical_file_is_charged_as_a_new_one() {
     let f = Fixture::new();
     let shared = image(12, 6_000);
     let (_, first) = f.claim("chat:aa");
-    store_acquired(
-        &f.storage(),
-        &f.media,
-        RESERVE,
-        &plenty,
-        &first,
-        &shared,
-        None,
-    )
-    .unwrap();
+    f.store(&first, &shared, None, &plenty);
     let id = f
         .storage()
         .ready_media_file(Category::Cache, &Sha256::digest(shared.bytes()).into())
@@ -477,23 +411,13 @@ fn a_missing_identical_file_is_charged_as_a_new_one() {
 
     let (_, second) = f.claim("chat:bb");
     assert_eq!(
-        store_acquired(
-            &f.storage(),
-            &f.media,
-            RESERVE,
-            &tight,
-            &second,
-            &shared,
-            None
-        )
-        .unwrap(),
+        f.store(&second, &shared, None, &tight),
         StoredAvatar::NoRoom
     );
     assert_eq!(f.files_on_disk(), 0, "nothing was written into the reserve");
 
-    let held = f.storage().bind_avatar_source("chat:cc", "source").unwrap();
-    f.storage().publish_avatar(&held, 0, &shared, None).unwrap();
-    let batch = migrate_batch(&f.storage(), &f.media, RESERVE, &tight);
+    f.publish("chat:cc", &shared);
+    let batch = f.migrate(&tight);
     assert_eq!((batch.moved, batch.waiting_for_space), (0, true));
     assert_eq!(f.files_on_disk(), 0);
     assert_eq!(
@@ -507,12 +431,9 @@ fn a_missing_identical_file_is_charged_as_a_new_one() {
 #[test]
 fn an_unmeasurable_disk_drops_no_avatars() {
     let f = Fixture::new();
-    let held = f.storage().bind_avatar_source("chat:aa", "source").unwrap();
-    f.storage()
-        .publish_avatar(&held, 0, &image(13, 2_000), None)
-        .unwrap();
+    f.publish("chat:aa", &image(13, 2_000));
     let unknown = || Err(std::io::Error::other("statvfs"));
-    let batch = migrate_batch(&f.storage(), &f.media, RESERVE, &unknown);
+    let batch = f.migrate(&unknown);
     assert_eq!((batch.moved, batch.waiting_for_space), (0, true));
     assert_eq!(
         f.count("SELECT count(*) FROM avatar_assets WHERE bytes IS NOT NULL"),
@@ -528,16 +449,7 @@ fn an_unmeasurable_disk_drops_no_avatars() {
 fn a_read_follows_an_owner_that_moved_to_another_file() {
     let f = Fixture::new();
     let (reference, first) = f.claim("chat:aa");
-    store_acquired(
-        &f.storage(),
-        &f.media,
-        RESERVE,
-        &plenty,
-        &first,
-        &image(14, 3_000),
-        Some(0),
-    )
-    .unwrap();
+    f.store(&first, &image(14, 3_000), Some(0), &plenty);
     let now = crate::unix_now_seconds();
     let mut stale = f.storage().read_avatar(&reference, now).unwrap();
     assert!(stale.file.is_some());
@@ -545,16 +457,7 @@ fn a_read_follows_an_owner_that_moved_to_another_file() {
     let newer = image(15, 4_000);
     let second = f.storage().claim_avatar_acquisition(now).unwrap().unwrap();
     assert_eq!(
-        store_acquired(
-            &f.storage(),
-            &f.media,
-            RESERVE,
-            &plenty,
-            &second,
-            &newer,
-            None
-        )
-        .unwrap(),
+        f.store(&second, &newer, None, &plenty),
         StoredAvatar::Stored
     );
     assert_eq!(f.files_on_disk(), 1, "the old file is gone");

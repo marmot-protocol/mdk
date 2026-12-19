@@ -13,7 +13,7 @@ use super::tests::{
 };
 use super::{
     MAX_PROFILE_IMAGE_BYTES, download_profile_image, download_profile_image_with_test_loopback,
-    normalize_profile_image_max_bytes_for_test,
+    normalize_profile_image_max_bytes,
 };
 use crate::AppError;
 
@@ -60,18 +60,12 @@ fn profile_image_fetch_url_rejects_private_and_special_use_literals() {
 #[test]
 fn profile_image_fetch_url_length_boundary_and_over_limit() {
     let prefix = "https://media.example/";
-    let under = format!(
-        "{}{}",
-        prefix,
+    let mut over = format!(
+        "{prefix}{}",
         "a".repeat(ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN - prefix.len())
     );
-    assert!(validate_profile_image_fetch_url(&Url::parse(&under).unwrap()).is_ok());
-
-    let over = format!(
-        "{}{}",
-        prefix,
-        "a".repeat(ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN - prefix.len() + 1)
-    );
+    assert!(validate_profile_image_fetch_url(&Url::parse(&over).unwrap()).is_ok());
+    over.push('a');
     let err = validate_profile_image_fetch_url(&Url::parse(&over).unwrap()).unwrap_err();
     assert!(err.contains("exceeds"));
 }
@@ -89,16 +83,19 @@ fn profile_image_raw_url_length_checked_before_parse_normalization() {
     assert!(err.contains("exceeds"));
 }
 
-#[test]
-fn profile_image_raw_url_length_checked_before_whitespace_trimming() {
-    let valid = "https://media.example/avatar.png";
+fn whitespace_padded(value: &str) -> String {
     let raw = format!(
-        "{}{}",
-        " ".repeat(ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN),
-        valid
+        "{}{value}",
+        " ".repeat(ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN)
     );
     assert!(raw.len() > ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN);
-    assert_eq!(raw.trim(), valid);
+    assert_eq!(raw.trim(), value);
+    raw
+}
+
+#[test]
+fn profile_image_raw_url_length_checked_before_whitespace_trimming() {
+    let raw = whitespace_padded("https://media.example/avatar.png");
 
     let err = parse_profile_image_fetch_url(&raw).unwrap_err();
     assert!(err.contains("exceeds"));
@@ -107,13 +104,7 @@ fn profile_image_raw_url_length_checked_before_whitespace_trimming() {
 #[test]
 fn profile_image_redirect_length_checked_before_whitespace_trimming() {
     let current = Url::parse("https://media.example/start.png").unwrap();
-    let raw_location = format!(
-        "{}{}",
-        " ".repeat(ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN),
-        "/avatar.png"
-    );
-    assert!(raw_location.len() > ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN);
-    assert_eq!(raw_location.trim(), "/avatar.png");
+    let raw_location = whitespace_padded("/avatar.png");
 
     let err =
         super::host_safety::parse_profile_image_redirect_url(&current, &raw_location).unwrap_err();
@@ -174,22 +165,16 @@ fn profile_image_redirect_validation_rejects_unsafe_targets_before_resolve() {
 
 #[test]
 fn profile_image_max_bytes_zero_ceiling_and_exact_ceiling() {
-    assert!(
-        normalize_profile_image_max_bytes_for_test(0)
-            .unwrap_err()
-            .to_string()
-            .contains("positive")
-    );
-    assert!(
-        normalize_profile_image_max_bytes_for_test(MAX_PROFILE_IMAGE_BYTES as u64 + 1)
-            .unwrap_err()
-            .to_string()
-            .contains("ceiling")
-    );
-    assert_eq!(
-        normalize_profile_image_max_bytes_for_test(MAX_PROFILE_IMAGE_BYTES as u64).unwrap(),
-        MAX_PROFILE_IMAGE_BYTES as u64
-    );
+    let ceiling = MAX_PROFILE_IMAGE_BYTES as u64;
+    for (size, reason) in [(0, "positive"), (ceiling + 1, "ceiling")] {
+        assert!(
+            normalize_profile_image_max_bytes(size)
+                .unwrap_err()
+                .to_string()
+                .contains(reason)
+        );
+    }
+    assert_eq!(normalize_profile_image_max_bytes(ceiling).unwrap(), ceiling);
 }
 
 #[test]

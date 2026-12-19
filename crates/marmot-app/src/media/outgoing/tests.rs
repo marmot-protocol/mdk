@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::media::UploadRules;
+use crate::media::tests::{SignerReply, read_headers, read_upload_body};
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
 use media_store::memory::MemoryCatalog;
@@ -193,7 +194,7 @@ async fn scripted_upload_server(
     String,
     tokio::sync::mpsc::UnboundedReceiver<(String, nostr::prelude::PublicKey)>,
 ) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let server_url = url.clone();
@@ -203,32 +204,12 @@ async fn scripted_upload_server(
             let Ok((mut socket, _)) = listener.accept().await else {
                 return;
             };
-            let mut request = Vec::new();
-            let mut buffer = [0u8; 16 * 1024];
-            let end = loop {
-                let count = socket.read(&mut buffer).await.unwrap();
-                assert!(count > 0, "client closed before headers");
-                request.extend_from_slice(&buffer[..count]);
-                if let Some(i) = request.windows(4).position(|b| b == b"\r\n\r\n") {
-                    break i + 4;
-                }
-            };
-            let headers = String::from_utf8_lossy(&request[..end]).to_string();
+            let mut reader = tokio::io::BufReader::new(&mut socket);
+            let headers = read_headers(&mut reader).await;
             assert!(headers.starts_with("PUT /upload "));
-            let size = headers
-                .lines()
-                .find_map(|line| {
-                    line.split_once(':')
-                        .filter(|(key, _)| key.eq_ignore_ascii_case("content-length"))
-                        .map(|(_, v)| v.trim().parse::<usize>().unwrap())
-                })
-                .expect("fixed-length upload body");
-            while request.len() < end + size {
-                let count = socket.read(&mut buffer).await.unwrap();
-                assert!(count > 0, "truncated upload body");
-                request.extend_from_slice(&buffer[..count]);
-            }
-            let hash = hex::encode(Sha256::digest(&request[end..end + size]));
+            let body = read_upload_body(&mut reader, &headers).await;
+            let size = body.len();
+            let hash = hex::encode(Sha256::digest(&body));
             let author = crate::media::tests::blossom_upload_author(&headers, &server_url, &hash);
             let _ = bodies.send((hash.clone(), author));
             let (status, body) = match reply {
@@ -455,22 +436,14 @@ impl StubSigner {
 }
 
 impl MarmotNostrSigner for StubSigner {
-    fn get_public_key(
-        &self,
-    ) -> transport_nostr_peeler::SignerFuture<
-        '_,
-        Result<nostr::prelude::PublicKey, transport_nostr_peeler::MarmotSignerError>,
-    > {
+    fn get_public_key(&self) -> SignerReply<'_, nostr::prelude::PublicKey> {
         MarmotNostrSigner::get_public_key(&self.keys)
     }
 
     fn sign_event(
         &self,
         _unsigned: nostr::prelude::UnsignedEvent,
-    ) -> transport_nostr_peeler::SignerFuture<
-        '_,
-        Result<nostr::prelude::Event, transport_nostr_peeler::MarmotSignerError>,
-    > {
+    ) -> SignerReply<'_, nostr::prelude::Event> {
         self.signs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         match &self.refusal {
             Some(refusal) => {
@@ -487,10 +460,7 @@ impl MarmotNostrSigner for StubSigner {
         &'a self,
         public_key: &'a nostr::prelude::PublicKey,
         content: &'a str,
-    ) -> transport_nostr_peeler::SignerFuture<
-        'a,
-        Result<String, transport_nostr_peeler::MarmotSignerError>,
-    > {
+    ) -> SignerReply<'a, String> {
         MarmotNostrSigner::nip04_encrypt(&self.keys, public_key, content)
     }
 
@@ -498,10 +468,7 @@ impl MarmotNostrSigner for StubSigner {
         &'a self,
         public_key: &'a nostr::prelude::PublicKey,
         payload: &'a str,
-    ) -> transport_nostr_peeler::SignerFuture<
-        'a,
-        Result<String, transport_nostr_peeler::MarmotSignerError>,
-    > {
+    ) -> SignerReply<'a, String> {
         MarmotNostrSigner::nip04_decrypt(&self.keys, public_key, payload)
     }
 
@@ -509,10 +476,7 @@ impl MarmotNostrSigner for StubSigner {
         &'a self,
         public_key: &'a nostr::prelude::PublicKey,
         content: &'a str,
-    ) -> transport_nostr_peeler::SignerFuture<
-        'a,
-        Result<String, transport_nostr_peeler::MarmotSignerError>,
-    > {
+    ) -> SignerReply<'a, String> {
         MarmotNostrSigner::nip44_encrypt(&self.keys, public_key, content)
     }
 
@@ -520,10 +484,7 @@ impl MarmotNostrSigner for StubSigner {
         &'a self,
         public_key: &'a nostr::prelude::PublicKey,
         payload: &'a str,
-    ) -> transport_nostr_peeler::SignerFuture<
-        'a,
-        Result<String, transport_nostr_peeler::MarmotSignerError>,
-    > {
+    ) -> SignerReply<'a, String> {
         MarmotNostrSigner::nip44_decrypt(&self.keys, public_key, payload)
     }
 }

@@ -66,202 +66,66 @@ fn signatures_name_their_kind_and_extension() {
     let mut dmg = vec![0x42; 4096];
     let trailer = dmg.len() - 512;
     dmg[trailer..trailer + 4].copy_from_slice(b"koly");
-    let cases: &[(&str, Vec<u8>, AttachmentKind, &str)] = &[
-        (
-            "jpeg",
-            with_tail(&[0xFF, 0xD8, 0xFF, 0xE0], 64),
-            AttachmentKind::Jpeg,
-            "jpg",
-        ),
-        (
-            "png",
-            with_tail(b"\x89PNG\r\n\x1a\n", 64),
-            AttachmentKind::Png,
-            "png",
-        ),
-        ("gif", with_tail(b"GIF89a", 64), AttachmentKind::Gif, "gif"),
-        (
-            "webp",
-            with_tail(b"RIFF\0\0\0\0WEBPVP8 ", 64),
-            AttachmentKind::Webp,
-            "webp",
-        ),
-        (
-            "heic",
-            with_tail(b"\0\0\0\x18ftypheic", 64),
-            AttachmentKind::Heic,
-            "heic",
-        ),
-        (
-            "heif",
-            with_tail(b"\0\0\0\x18ftypmif1", 64),
-            AttachmentKind::Heic,
-            "heic",
-        ),
-        (
-            "heif avc",
-            with_tail(b"\0\0\0\x18ftypavci", 64),
-            AttachmentKind::Heic,
-            "heic",
-        ),
-        (
-            "avif",
-            with_tail(b"\0\0\0\x1cftypavif", 64),
-            AttachmentKind::Avif,
-            "avif",
-        ),
-        (
-            "mp4",
-            with_tail(b"\0\0\0\x18ftypisom", 64),
-            AttachmentKind::Mp4,
-            "mp4",
-        ),
-        (
-            "mp4 by compatible brand",
-            with_tail(b"\0\0\0\x18ftypXYZW\0\0\0\0isommp42", 64),
-            AttachmentKind::Mp4,
-            "mp4",
-        ),
-        // A brand naming no kind is not taken for video.
-        (
-            "unknown brand",
-            with_tail(b"\0\0\0\x14ftypcrx \0\0\0\x01", 64),
-            AttachmentKind::Unknown,
-            "bin",
-        ),
-        (
-            "mov",
-            with_tail(b"\0\0\0\x14ftypqt  ", 64),
-            AttachmentKind::Mp4,
-            "mov",
-        ),
-        (
-            "classic mov",
-            with_tail(b"\0\0\0\x08wide", 64),
-            AttachmentKind::Mp4,
-            "mov",
-        ),
-        (
-            "m4a",
-            with_tail(b"\0\0\0\x1cftypM4A ", 64),
-            AttachmentKind::M4a,
-            "m4a",
-        ),
-        (
-            "adts",
-            with_tail(&[0xFF, 0xF1, 0x50, 0x80], 64),
-            AttachmentKind::M4a,
-            "aac",
-        ),
-        (
-            "id3",
-            with_tail(b"ID3\x04\0", 64),
-            AttachmentKind::Mp3,
-            "mp3",
-        ),
-        (
-            "mpeg frame",
-            with_tail(&[0xFF, 0xFB, 0x90, 0x64], 64),
-            AttachmentKind::Mp3,
-            "mp3",
-        ),
-        (
-            "ogg opus",
-            ogg(b"OpusHead\x01\x02"),
-            AttachmentKind::Ogg,
-            "ogg",
-        ),
-        (
-            "ogg vorbis",
-            ogg(b"\x01vorbis\0\0\0\0"),
-            AttachmentKind::Ogg,
-            "ogg",
-        ),
-        // Ogg video is not audio.
-        (
-            "ogg theora",
-            ogg(b"\x80theora\x03\x02"),
-            AttachmentKind::Unknown,
-            "bin",
-        ),
-        (
-            "wave",
-            with_tail(b"RIFF\0\0\0\0WAVEfmt ", 64),
-            AttachmentKind::Wave,
-            "wav",
-        ),
-        (
-            "pdf",
-            with_tail(b"%PDF-1.7\n", 64),
-            AttachmentKind::Pdf,
-            "pdf",
-        ),
-        (
-            "text",
-            "plain words\n".as_bytes().to_vec(),
-            AttachmentKind::PlainText,
-            "txt",
-        ),
-        (
-            "zip",
-            zip(&[("a.txt", b"a")], b""),
-            AttachmentKind::Zip,
-            "zip",
-        ),
-        (
-            "apk",
-            zip(&[("AndroidManifest.xml", b"m"), ("classes.dex", b"d")], b""),
-            AttachmentKind::Apk,
-            "apk",
-        ),
-        (
-            "elf",
-            with_tail(b"\x7fELF\x02", 64),
-            AttachmentKind::Executable,
-            "bin",
-        ),
-        (
-            "mach-o",
-            with_tail(&[0xCF, 0xFA, 0xED, 0xFE], 64),
-            AttachmentKind::Executable,
-            "bin",
-        ),
-        ("pe", pe, AttachmentKind::Executable, "exe"),
-        (
-            "script",
-            b"#!/bin/sh\necho hi\n".to_vec(),
-            AttachmentKind::Executable,
-            "txt",
-        ),
-        (
-            "applescript",
-            with_tail(b"FasdUAS 1.101.10", 64),
-            AttachmentKind::Executable,
-            "scpt",
-        ),
-        (
-            "xar",
-            with_tail(b"xar!\0\x1c", 64),
-            AttachmentKind::Executable,
-            "pkg",
-        ),
-        ("dmg", dmg, AttachmentKind::Executable, "dmg"),
-        (
-            "binary",
-            with_tail(&[0x00, 0x01, 0x02], 64),
-            AttachmentKind::Unknown,
-            "bin",
-        ),
-        ("empty", Vec::new(), AttachmentKind::Unknown, "bin"),
-    ];
-    for (name, bytes, kind, extension) in cases {
+    use AttachmentKind::*;
+
+    let check = |name: &str, bytes: &[u8], kind, extension: &str| {
         let sniffed = sniff_bytes(bytes);
         assert_eq!(
             (sniffed.kind, sniffed.extension),
-            (*kind, *extension),
+            (kind, extension),
             "{name}"
         );
-    }
+    };
+    let header = |name: &str, head: &[u8], kind, extension: &str| {
+        check(name, &with_tail(head, 64), kind, extension);
+    };
+    header("jpeg", &[0xFF, 0xD8, 0xFF, 0xE0], Jpeg, "jpg");
+    header("png", b"\x89PNG\r\n\x1a\n", Png, "png");
+    header("gif", b"GIF89a", Gif, "gif");
+    header("webp", b"RIFF\0\0\0\0WEBPVP8 ", Webp, "webp");
+    header("heic", b"\0\0\0\x18ftypheic", Heic, "heic");
+    header("heif", b"\0\0\0\x18ftypmif1", Heic, "heic");
+    header("heif avc", b"\0\0\0\x18ftypavci", Heic, "heic");
+    header("avif", b"\0\0\0\x1cftypavif", Avif, "avif");
+    header("mp4", b"\0\0\0\x18ftypisom", Mp4, "mp4");
+    header(
+        "mp4 by compatible brand",
+        b"\0\0\0\x18ftypXYZW\0\0\0\0isommp42",
+        Mp4,
+        "mp4",
+    );
+    // A brand naming no kind is not taken for video.
+    header(
+        "unknown brand",
+        b"\0\0\0\x14ftypcrx \0\0\0\x01",
+        Unknown,
+        "bin",
+    );
+    header("mov", b"\0\0\0\x14ftypqt  ", Mp4, "mov");
+    header("classic mov", b"\0\0\0\x08wide", Mp4, "mov");
+    header("m4a", b"\0\0\0\x1cftypM4A ", M4a, "m4a");
+    header("adts", &[0xFF, 0xF1, 0x50, 0x80], M4a, "aac");
+    header("id3", b"ID3\x04\0", Mp3, "mp3");
+    header("mpeg frame", &[0xFF, 0xFB, 0x90, 0x64], Mp3, "mp3");
+    check("ogg opus", &ogg(b"OpusHead\x01\x02"), Ogg, "ogg");
+    check("ogg vorbis", &ogg(b"\x01vorbis\0\0\0\0"), Ogg, "ogg");
+    // Ogg video is not audio.
+    check("ogg theora", &ogg(b"\x80theora\x03\x02"), Unknown, "bin");
+    header("wave", b"RIFF\0\0\0\0WAVEfmt ", Wave, "wav");
+    header("pdf", b"%PDF-1.7\n", Pdf, "pdf");
+    check("text", b"plain words\n", PlainText, "txt");
+    check("zip", &zip(&[("a.txt", b"a")], b""), Zip, "zip");
+    let apk = zip(&[("AndroidManifest.xml", b"m"), ("classes.dex", b"d")], b"");
+    check("apk", &apk, Apk, "apk");
+    header("elf", b"\x7fELF\x02", Executable, "bin");
+    header("mach-o", &[0xCF, 0xFA, 0xED, 0xFE], Executable, "bin");
+    check("pe", &pe, Executable, "exe");
+    check("script", b"#!/bin/sh\necho hi\n", Executable, "txt");
+    header("applescript", b"FasdUAS 1.101.10", Executable, "scpt");
+    header("xar", b"xar!\0\x1c", Executable, "pkg");
+    check("dmg", &dmg, Executable, "dmg");
+    header("binary", &[0x00, 0x01, 0x02], Unknown, "bin");
+    check("empty", &[], Unknown, "bin");
 }
 
 /// Text is recognized by content, and text that happens to begin like a
@@ -303,27 +167,16 @@ fn text_is_judged_by_content_not_by_a_lucky_prefix() {
 #[test]
 fn zip_directories_reveal_packages_and_app_bundles() {
     let comment = vec![b'c'; 1000];
-    for (entries, apk, app) in [
-        (
-            &[("Payload/Evil.app/Info.plist", &b"p"[..])][..],
-            false,
-            true,
-        ),
-        (
-            &[("Evil.APP/Contents/MacOS/Evil", &b"x"[..])][..],
-            false,
-            true,
-        ),
-        (&[("docs/app/readme.txt", &b"r"[..])][..], false, false),
-        (
-            &[("notes.app", &b"a file, not a bundle"[..])][..],
-            false,
-            false,
-        ),
-        (&[("lib/AndroidManifest.xml", &b"m"[..])][..], false, false),
-        (&[("AndroidManifest.xml", &b"m"[..])][..], true, false),
+    for (name, body, apk, app) in [
+        ("Payload/Evil.app/Info.plist", "p", false, true),
+        ("Evil.APP/Contents/MacOS/Evil", "x", false, true),
+        ("docs/app/readme.txt", "r", false, false),
+        ("notes.app", "a file, not a bundle", false, false),
+        ("lib/AndroidManifest.xml", "m", false, false),
+        ("AndroidManifest.xml", "m", true, false),
     ] {
-        let sniffed = sniff_bytes(&zip(entries, &comment));
+        let entries = [(name, body.as_bytes())];
+        let sniffed = sniff_bytes(&zip(&entries, &comment));
         assert_eq!(
             (
                 sniffed.kind == AttachmentKind::Apk,
@@ -437,18 +290,6 @@ fn an_unavailable_body_is_not_judged() {
     );
 }
 
-/// Bytes, declared type and sender's name, then the expected kind, match,
-/// open class and written name.
-type VerdictCase<'a> = (
-    &'a [u8],
-    &'a str,
-    &'a str,
-    AttachmentKind,
-    AttachmentDeclaredMatch,
-    AttachmentOpenClass,
-    &'a str,
-);
-
 fn verify(bytes: &[u8], declared: &str, name: &str) -> AttachmentVerification {
     AttachmentVerification::of_bytes(bytes, declared, name)
 }
@@ -458,7 +299,35 @@ fn verify(bytes: &[u8], declared: &str, name: &str) -> AttachmentVerification {
 #[test]
 fn verdicts_take_type_and_extension_from_the_bytes() {
     use AttachmentDeclaredMatch::{Differs, Matches, Unrecognized};
+    use AttachmentKind::{Apk, Executable, Jpeg, Ogg, PlainText, Unknown, Zip};
     use AttachmentOpenClass::{Archive, Document, Media, RunsCode};
+
+    fn check(
+        bytes: &[u8],
+        declared: &str,
+        name: &str,
+        expected: (
+            AttachmentKind,
+            AttachmentDeclaredMatch,
+            AttachmentOpenClass,
+            &str,
+        ),
+    ) {
+        let verdict = verify(bytes, declared, name);
+        let (kind, declared_match, open_class, file_name) = expected;
+        assert_eq!(
+            (
+                verdict.kind,
+                verdict.declared_match,
+                verdict.open_class,
+                verdict.file_name.as_str(),
+                verdict.declared_media_type.as_str()
+            ),
+            (kind, declared_match, open_class, file_name, declared),
+            "{name} declared {declared}"
+        );
+    }
+
     let jpeg = with_tail(&[0xFF, 0xD8, 0xFF, 0xE0], 64);
     let apk = zip(&[("AndroidManifest.xml", b"m")], b"");
     let app_zip = zip(&[("Payload/Evil.app/Evil", b"x")], b"");
@@ -477,317 +346,182 @@ fn verdicts_take_type_and_extension_from_the_bytes() {
     // An Ogg page in front of a disk image's trailer.
     let mut ogg_dmg = with_tail(&theora, 4096);
     ogg_dmg[4096 - 512..4096 - 508].copy_from_slice(b"koly");
-    let text = b"plain words\n".to_vec();
+    let text = b"plain words\n";
     let apk_type = "application/vnd.android.package-archive";
-    let cases: &[VerdictCase] = &[
+    let octets = "application/octet-stream";
+    check(
+        &jpeg,
+        "image/jpeg",
+        "photo.jpeg",
+        (Jpeg, Matches, Media, "photo.jpeg"),
+    );
+    // A PNG declaration over JPEG bytes is the same family.
+    check(
+        &jpeg,
+        "image/png",
+        "photo.png",
+        (Jpeg, Matches, Media, "photo.jpg"),
+    );
+    // The issue's case, both ways round.
+    check(
+        &apk,
+        "image/jpeg",
+        "cat.jpg",
+        (Apk, Differs, RunsCode, "cat.apk"),
+    );
+    check(&jpeg, apk_type, "x.apk", (Jpeg, Differs, Media, "x.jpg"));
+    check(
+        &apk,
+        apk_type,
+        "update",
+        (Apk, Matches, RunsCode, "update.apk"),
+    );
+    check(
+        &macho,
+        "application/pdf",
+        "Invoice.pdf",
+        (Executable, Differs, RunsCode, "Invoice.bin"),
+    );
+    check(
+        &macho,
+        octets,
+        "tool.command",
+        (Executable, Matches, RunsCode, "tool.command"),
+    );
+    // Text keeps a name the system runs, and says so.
+    check(
+        text,
+        "application/pdf",
+        "Invoice.command",
+        (PlainText, Differs, RunsCode, "Invoice.command"),
+    );
+    check(
+        text,
+        "text/html",
+        "page.html",
+        (PlainText, Matches, RunsCode, "page.html"),
+    );
+    check(
+        text,
+        "text/markdown",
+        "README.md",
+        (PlainText, Matches, Document, "README.md"),
+    );
+    check(
+        text,
+        "image/jpeg",
+        "cat.jpg",
+        (PlainText, Differs, Document, "cat.txt"),
+    );
+    check(
+        &docx,
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "a.docx",
+        (Zip, Matches, Document, "a.docx"),
+    );
+    check(
+        &docx,
+        "application/zip",
+        "macro.xlsm",
+        (Zip, Matches, RunsCode, "macro.xlsm"),
+    );
+    check(
+        &docx,
+        "application/vnd.apple.pages",
+        "notes.pages",
+        (Zip, Matches, Document, "notes.pages"),
+    );
+    // Not every Apple type is a ZIP.
+    check(
+        &docx,
+        "application/vnd.apple.installer+xml",
+        "setup.zip",
+        (Zip, Differs, Archive, "setup.zip"),
+    );
+    check(
+        &app_zip,
+        "application/zip",
+        "photos.zip",
+        (Zip, Matches, RunsCode, "photos.zip"),
+    );
+    check(
+        &concatenated,
+        "application/zip",
+        "photos.zip",
+        (Zip, Matches, Archive, "photos.zip"),
+    );
+    // A ZIP sent as a photo is copied as an archive, not as the document
+    // format it might be.
+    check(
+        &docx,
+        "image/jpeg",
+        "photos.jpg",
+        (Zip, Differs, Archive, "photos.zip"),
+    );
+    // Unrecognized bytes keep a name unless it claims a recognized kind;
+    // a legacy Office document can carry macros.
+    for (declared, name, class, written) in [
+        ("application/msword", "report.doc", RunsCode, "report.doc"),
+        ("image/jpeg", "fake.jpg", Document, "fake.bin"),
+        (octets, "backup.7z", Archive, "backup.7z"),
+        (octets, "Open Me.webloc", RunsCode, "Open Me.webloc"),
         (
-            &jpeg,
-            "image/jpeg",
-            "photo.jpeg",
-            AttachmentKind::Jpeg,
-            Matches,
-            Media,
-            "photo.jpeg",
-        ),
-        // A PNG declaration over JPEG bytes is the same family.
-        (
-            &jpeg,
-            "image/png",
-            "photo.png",
-            AttachmentKind::Jpeg,
-            Matches,
-            Media,
-            "photo.jpg",
-        ),
-        // The issue's case, both ways round.
-        (
-            &apk,
-            "image/jpeg",
-            "cat.jpg",
-            AttachmentKind::Apk,
-            Differs,
-            RunsCode,
-            "cat.apk",
-        ),
-        (
-            &jpeg,
-            apk_type,
-            "x.apk",
-            AttachmentKind::Jpeg,
-            Differs,
-            Media,
-            "x.jpg",
-        ),
-        (
-            &apk,
-            apk_type,
-            "update",
-            AttachmentKind::Apk,
-            Matches,
-            RunsCode,
-            "update.apk",
-        ),
-        (
-            &macho,
-            "application/pdf",
-            "Invoice.pdf",
-            AttachmentKind::Executable,
-            Differs,
-            RunsCode,
-            "Invoice.bin",
-        ),
-        (
-            &macho,
-            "application/octet-stream",
-            "tool.command",
-            AttachmentKind::Executable,
-            Matches,
-            RunsCode,
-            "tool.command",
-        ),
-        // Text keeps a name the system runs, and says so.
-        (
-            &text,
-            "application/pdf",
-            "Invoice.command",
-            AttachmentKind::PlainText,
-            Differs,
-            RunsCode,
-            "Invoice.command",
-        ),
-        (
-            &text,
-            "text/html",
-            "page.html",
-            AttachmentKind::PlainText,
-            Matches,
-            RunsCode,
-            "page.html",
-        ),
-        (
-            &text,
-            "text/markdown",
-            "README.md",
-            AttachmentKind::PlainText,
-            Matches,
-            Document,
-            "README.md",
-        ),
-        (
-            &text,
-            "image/jpeg",
-            "cat.jpg",
-            AttachmentKind::PlainText,
-            Differs,
-            Document,
-            "cat.txt",
-        ),
-        (
-            &docx,
-            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            "a.docx",
-            AttachmentKind::Zip,
-            Matches,
-            Document,
-            "a.docx",
-        ),
-        (
-            &docx,
-            "application/zip",
-            "macro.xlsm",
-            AttachmentKind::Zip,
-            Matches,
-            RunsCode,
-            "macro.xlsm",
-        ),
-        (
-            &docx,
-            "application/vnd.apple.pages",
-            "notes.pages",
-            AttachmentKind::Zip,
-            Matches,
-            Document,
-            "notes.pages",
-        ),
-        // Not every Apple type is a ZIP.
-        (
-            &docx,
-            "application/vnd.apple.installer+xml",
-            "setup.zip",
-            AttachmentKind::Zip,
-            Differs,
-            Archive,
-            "setup.zip",
-        ),
-        (
-            &app_zip,
-            "application/zip",
-            "photos.zip",
-            AttachmentKind::Zip,
-            Matches,
-            RunsCode,
-            "photos.zip",
-        ),
-        (
-            &concatenated,
-            "application/zip",
-            "photos.zip",
-            AttachmentKind::Zip,
-            Matches,
-            Archive,
-            "photos.zip",
-        ),
-        // A ZIP sent as a photo is copied as an archive, not as the document
-        // format it might be.
-        (
-            &docx,
-            "image/jpeg",
-            "photos.jpg",
-            AttachmentKind::Zip,
-            Differs,
-            Archive,
-            "photos.zip",
-        ),
-        // Unrecognized bytes keep a name unless it claims a recognized kind;
-        // a legacy Office document can carry macros.
-        (
-            &binary,
-            "application/msword",
-            "report.doc",
-            AttachmentKind::Unknown,
-            Unrecognized,
-            RunsCode,
-            "report.doc",
-        ),
-        (
-            &binary,
-            "image/jpeg",
-            "fake.jpg",
-            AttachmentKind::Unknown,
-            Unrecognized,
-            Document,
-            "fake.bin",
-        ),
-        (
-            &binary,
-            "application/octet-stream",
-            "backup.7z",
-            AttachmentKind::Unknown,
-            Unrecognized,
-            Archive,
-            "backup.7z",
-        ),
-        (
-            &binary,
-            "application/octet-stream",
-            "Open Me.webloc",
-            AttachmentKind::Unknown,
-            Unrecognized,
-            RunsCode,
-            "Open Me.webloc",
-        ),
-        (
-            &binary,
-            "application/octet-stream",
+            octets,
             "profile.mobileconfig",
-            AttachmentKind::Unknown,
-            Unrecognized,
             RunsCode,
             "profile.mobileconfig",
         ),
-        // Ogg Opus and Ogg Vorbis are both `Ogg`, but only Opus keeps
-        // `.opus`.
-        (
-            &opus,
-            "audio/ogg",
-            "voice.opus",
-            AttachmentKind::Ogg,
-            Matches,
-            Media,
-            "voice.opus",
-        ),
-        (
-            &vorbis,
-            "audio/ogg",
-            "recording.opus",
-            AttachmentKind::Ogg,
-            Matches,
-            Media,
-            "recording.ogg",
-        ),
-        // An Ogg stream that is not audio is not judged, but keeps an Ogg
-        // name; it still may not claim another recognized kind.
-        (
-            &theora,
-            "video/ogg",
-            "clip.ogg",
-            AttachmentKind::Unknown,
-            Unrecognized,
-            Document,
-            "clip.ogg",
-        ),
-        (
-            &theora,
-            "video/ogg",
-            "clip.oga",
-            AttachmentKind::Unknown,
-            Unrecognized,
-            Document,
-            "clip.oga",
-        ),
-        (
-            &theora,
-            "audio/ogg",
-            "clip.opus",
-            AttachmentKind::Unknown,
-            Unrecognized,
-            Document,
-            "clip.bin",
-        ),
-        // An Ogg head does not hide a disk image's trailer.
-        (
-            &ogg_dmg,
-            "video/ogg",
-            "clip.ogg",
-            AttachmentKind::Executable,
-            Differs,
-            RunsCode,
-            "clip.dmg",
-        ),
-        // An image never keeps a name that runs.
-        (
-            &jpeg,
-            "image/jpeg",
-            "photo.terminal",
-            AttachmentKind::Jpeg,
-            Matches,
-            Media,
-            "photo.jpg",
-        ),
-        (
-            &jpeg,
-            "",
-            "",
-            AttachmentKind::Jpeg,
-            Matches,
-            Media,
-            "attachment.jpg",
-        ),
-    ];
-    for (bytes, declared, name, kind, declared_match, open_class, file_name) in cases {
-        let verdict = verify(bytes, declared, name);
-        assert_eq!(
-            (
-                verdict.kind,
-                verdict.declared_match,
-                verdict.open_class,
-                verdict.file_name.as_str(),
-                verdict.declared_media_type.as_str()
-            ),
-            (*kind, *declared_match, *open_class, *file_name, *declared),
-            "{name} declared {declared}"
+    ] {
+        check(
+            &binary,
+            declared,
+            name,
+            (Unknown, Unrecognized, class, written),
         );
     }
+    // Ogg Opus and Ogg Vorbis are both `Ogg`, but only Opus keeps
+    // `.opus`.
+    check(
+        &opus,
+        "audio/ogg",
+        "voice.opus",
+        (Ogg, Matches, Media, "voice.opus"),
+    );
+    check(
+        &vorbis,
+        "audio/ogg",
+        "recording.opus",
+        (Ogg, Matches, Media, "recording.ogg"),
+    );
+    // An Ogg stream that is not audio is not judged, but keeps an Ogg
+    // name; it still may not claim another recognized kind.
+    for (declared, name, written) in [
+        ("video/ogg", "clip.ogg", "clip.ogg"),
+        ("video/ogg", "clip.oga", "clip.oga"),
+        ("audio/ogg", "clip.opus", "clip.bin"),
+    ] {
+        check(
+            &theora,
+            declared,
+            name,
+            (Unknown, Unrecognized, Document, written),
+        );
+    }
+    // An Ogg head does not hide a disk image's trailer.
+    check(
+        &ogg_dmg,
+        "video/ogg",
+        "clip.ogg",
+        (Executable, Differs, RunsCode, "clip.dmg"),
+    );
+    // An image never keeps a name that runs.
+    check(
+        &jpeg,
+        "image/jpeg",
+        "photo.terminal",
+        (Jpeg, Matches, Media, "photo.jpg"),
+    );
+    check(&jpeg, "", "", (Jpeg, Matches, Media, "attachment.jpg"));
     // A declaration that could not be read back is never a match.
     let unread = AttachmentVerification::new(&sniff_bytes(&jpeg), None, "photo.jpg");
     assert_eq!(

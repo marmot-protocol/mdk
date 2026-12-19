@@ -285,8 +285,7 @@ impl MarmotApp {
     ) -> Result<storage_sqlite::SqliteAccountStorage, AppError> {
         let account = self.account_home().account(account_ref)?;
         self.ensure_account_state(&account.label)?;
-        let storage = self.account_storage(&account.label)?;
-        Ok(storage)
+        self.account_storage(&account.label)
     }
     pub(crate) fn draft_commit_observer(
         &self,
@@ -504,10 +503,8 @@ impl MarmotApp {
     /// revision-bound sends clear on durable acceptance. Deleting a group
     /// cascades its remaining draft.
     pub fn message_drafts(&self, account_ref: &str) -> Result<Vec<MessageDraftSummary>, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
         Ok(self
-            .account_storage(&account.label)?
+            .draft_storage(account_ref)?
             .app_storage()
             .message_drafts()?
             .into_iter()
@@ -523,10 +520,8 @@ impl MarmotApp {
         account_ref: &str,
         group_id_hex: &str,
     ) -> Result<Option<MessageDraft>, AppError> {
-        let account = self.account_home().account(account_ref)?;
-        self.ensure_account_state(&account.label)?;
         Ok(self
-            .account_storage(&account.label)?
+            .draft_storage(account_ref)?
             .app_storage()
             .message_draft(group_id_hex)
             .map_err(|error| revision_error(error, group_id_hex))?
@@ -556,24 +551,14 @@ impl MarmotApp {
             .map(Into::into)
             .collect::<Vec<_>>();
         let storage = self.account_storage(&account.label)?;
-        let files = self.draft_files(&storage, group_id_hex);
-        let result = storage.app_storage().save_message_draft(
-            group_id_hex,
-            content,
-            reply_to_message_id_hex,
-            &attachments,
-        );
-        if result.is_ok() {
-            self.unlink_released_media_files(&account.label, &storage, &files);
-        }
-        match result {
-            Ok(draft) => {
-                self.notify_draft_changed(&account.label, &draft.group_id_hex);
-                Ok(draft.into())
-            }
-            Err(StorageError::NotFound) => Err(AppError::UnknownGroup(group_id_hex.to_owned())),
-            Err(error) => Err(error.into()),
-        }
+        let draft = self.releasing_draft_files(&account.label, &storage, group_id_hex, || {
+            storage
+                .app_storage()
+                .save_message_draft(group_id_hex, content, reply_to_message_id_hex, &attachments)
+                .map_err(|error| draft_storage_error(error, group_id_hex))
+        })?;
+        self.notify_draft_changed(&account.label, &draft.group_id_hex);
+        Ok(draft.into())
     }
 
     /// Delete one composer draft. Missing drafts are treated as already deleted.

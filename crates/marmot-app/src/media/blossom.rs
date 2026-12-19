@@ -1298,12 +1298,12 @@ pub(crate) async fn fetch_public_image_limited(
     allow_loopback_http: bool,
 ) -> Result<(Vec<u8>, Option<String>), PublicImageFetchError> {
     let transport = BlossomHttpTransport::new(allow_loopback_http).with_download_limit(max_bytes);
-    fetch_blossom_blob_bounded_classified(
+    fetch_blossom_blob_classified_until_with_origins(
         url,
         &transport,
         None,
         tokio::time::Instant::now() + transport.transfer_timeout,
-        transport.download_limit,
+        None,
     )
     .await
     .map(|blob| (blob.bytes, blob.content_type))
@@ -1542,22 +1542,8 @@ pub(crate) async fn fetch_blossom_file_with_transport_and_origins(
                     "unexpected file partial response".into(),
                 )));
             };
-            let wanted = format!(
-                "bytes {prefix_length}-{}/{}",
-                identity.total - 1,
-                identity.total
-            );
-            let mut ranges = response
-                .headers()
-                .get_all(reqwest::header::CONTENT_RANGE)
-                .iter();
-            let range = ranges.next().and_then(|v| v.to_str().ok());
-            if range != Some(wanted.as_str())
-                || ranges.next().is_some()
-                || etag.as_deref() != Some(identity.etag.as_str())
-                || response
-                    .content_length()
-                    .is_some_and(|len| len != identity.total - prefix_length)
+            if !super::attachment_resume::valid_range(&response, prefix_length, identity.total)
+                || etag != Some(identity.etag.as_str())
             {
                 observation.clear(Some(&current)).await?;
                 if !restarted_range {
@@ -1569,32 +1555,30 @@ pub(crate) async fn fetch_blossom_file_with_transport_and_origins(
                 )));
             }
         }
-        if response
-            .content_length()
-            .is_some_and(|length| length > limit)
-        {
-            return Err(AttachmentDownloadFailure::SizeLimit(
+        let too_large = |length| {
+            AttachmentDownloadFailure::SizeLimit(
                 AppError::BlobStore("file download exceeds transfer bound".into()),
-                response.content_length().unwrap_or(limit + 1),
-            ));
-        }
+                length,
+            )
+        };
+        let length = response.content_length();
         let total = if partial_response {
             prefix.as_ref().map(|part| part.identity.total)
         } else {
-            response.content_length()
+            length
         };
-        if total.is_some_and(|len| len > limit) {
-            return Err(AttachmentDownloadFailure::SizeLimit(
-                AppError::BlobStore("file download exceeds transfer bound".into()),
-                total.unwrap_or(limit + 1),
-            ));
+        if let Some(excess) = length
+            .filter(|n| *n > limit)
+            .or_else(|| total.filter(|n| *n > limit))
+        {
+            return Err(too_large(excess));
         }
         let identity =
             etag.zip(total)
                 .map(|(etag, total)| storage_sqlite::AttachmentPartialIdentity {
                     ciphertext_digest: expected_hash,
                     locator_digest: Sha256::digest(current.as_str().as_bytes()).into(),
-                    etag,
+                    etag: etag.to_owned(),
                     total,
                 });
         // The ciphertext and the store file, less the checkpoint already on
@@ -1673,12 +1657,7 @@ pub(crate) async fn fetch_blossom_file_with_transport_and_origins(
             len = len
                 .checked_add(chunk.len() as u64)
                 .filter(|length| *length <= limit)
-                .ok_or_else(|| {
-                    AttachmentDownloadFailure::SizeLimit(
-                        AppError::BlobStore("file download exceeds transfer bound".into()),
-                        limit + 1,
-                    )
-                })?;
+                .ok_or_else(|| too_large(limit + 1))?;
             if total.is_some_and(|total| len > total) {
                 observation.clear(Some(&current)).await?;
                 return Err(AttachmentDownloadFailure::Stop(AppError::BlobStore(
@@ -1786,29 +1765,11 @@ pub(super) async fn fetch_blossom_blob_with_observer(
     transport: &BlossomHttpTransport,
     telemetry: Option<&PerformanceRecorder>,
 ) -> Result<Vec<u8>, AppError> {
-    fetch_blossom_blob_with_observer_until(
-        url,
-        transport,
-        telemetry,
-        tokio::time::Instant::now() + transport.transfer_timeout,
-    )
-    .await
-}
-
-/// Fetch a bounded blob while enforcing a caller-owned absolute deadline so
-/// timeout failures remain observable across locator failover.
-#[cfg(any(test, feature = "media-benchmarks"))]
-pub(super) async fn fetch_blossom_blob_with_observer_until(
-    url: &str,
-    transport: &BlossomHttpTransport,
-    telemetry: Option<&PerformanceRecorder>,
-    deadline: tokio::time::Instant,
-) -> Result<Vec<u8>, AppError> {
     fetch_blossom_blob_bounded(
         url,
         transport,
         telemetry,
-        deadline,
+        tokio::time::Instant::now() + transport.transfer_timeout,
         MAX_ENCRYPTED_MEDIA_BLOB_BYTES,
     )
     .await
@@ -1822,10 +1783,12 @@ pub(super) async fn fetch_blossom_blob_bounded(
     deadline: tokio::time::Instant,
     max_bytes: u64,
 ) -> Result<Vec<u8>, AppError> {
-    fetch_blossom_blob_bounded_classified(url, transport, telemetry, deadline, max_bytes)
-        .await
-        .map(|blob| blob.bytes)
-        .map_err(AttachmentDownloadFailure::into_error)
+    fetch_blossom_blob_bounded_classified_with_origins(
+        url, transport, telemetry, deadline, max_bytes, None,
+    )
+    .await
+    .map(|blob| blob.bytes)
+    .map_err(AttachmentDownloadFailure::into_error)
 }
 
 /// Final validated locator is kept with the bytes so a hash failure only
@@ -1854,19 +1817,6 @@ pub(super) async fn fetch_blossom_blob_classified_until_with_origins(
         deadline,
         transport.download_limit,
         trusted_origins,
-    )
-    .await
-}
-
-pub(super) async fn fetch_blossom_blob_bounded_classified(
-    url: &str,
-    transport: &BlossomHttpTransport,
-    telemetry: Option<&PerformanceRecorder>,
-    deadline: tokio::time::Instant,
-    max_bytes: u64,
-) -> Result<FetchedBlob, AttachmentDownloadFailure> {
-    fetch_blossom_blob_bounded_classified_with_origins(
-        url, transport, telemetry, deadline, max_bytes, None,
     )
     .await
 }
@@ -2082,33 +2032,6 @@ where
     CFut: std::future::Future<Output = Result<reqwest::Client, AppError>>,
     R: FnMut(&Url, &str) -> Result<Url, AppError>,
 {
-    fetch_http_classified(
-        current,
-        max_body_bytes,
-        deadline,
-        startup_timeout,
-        telemetry,
-        client_for_url,
-        redirect_target,
-    )
-    .await
-    .map_err(AttachmentDownloadFailure::into_error)
-}
-
-pub(super) async fn fetch_http_classified<C, CFut, R>(
-    current: Url,
-    max_body_bytes: u64,
-    deadline: tokio::time::Instant,
-    startup_timeout: Option<Duration>,
-    telemetry: Option<&PerformanceRecorder>,
-    client_for_url: C,
-    redirect_target: R,
-) -> Result<Vec<u8>, AttachmentDownloadFailure>
-where
-    C: FnMut(Url) -> CFut,
-    CFut: std::future::Future<Output = Result<reqwest::Client, AppError>>,
-    R: FnMut(&Url, &str) -> Result<Url, AppError>,
-{
     fetch_http_resumable(
         current,
         max_body_bytes,
@@ -2121,6 +2044,23 @@ where
     )
     .await
     .map(|blob| blob.bytes)
+    .map_err(AttachmentDownloadFailure::into_error)
+}
+
+fn download_phase_result<T, E>(
+    result: Result<Result<T, NetworkPollError<E>>, tokio::time::error::Elapsed>,
+    telemetry: Option<&PerformanceRecorder>,
+    operation: AppPerformanceOperation,
+    started: PerformanceTimer,
+) -> Result<Result<T, E>, AttachmentDownloadFailure> {
+    let result = match result {
+        Ok(Err(NetworkPollError::Revoked(error))) => return Err(error),
+        Ok(Err(NetworkPollError::Operation(error))) => Ok(Err(error)),
+        Ok(Ok(value)) => Ok(Ok(value)),
+        Err(_) => Err(AppError::BlobStore("request timed out".into()).into()),
+    };
+    record_download_phase(telemetry, operation, started, matches!(result, Ok(Ok(_))));
+    result
 }
 
 #[expect(
@@ -2147,19 +2087,20 @@ where
     let mut restarted_range = false;
     let startup_deadline = startup_timeout.map(|timeout| tokio::time::Instant::now() + timeout);
     let retry_deadline = startup_deadline.unwrap_or(deadline).min(deadline);
-
-    loop {
+    let time_left = || -> Result<_, AppError> {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return Err(AppError::BlobStore("request timed out".into()).into());
-        }
         let startup_remaining = startup_deadline
             .map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()))
             .unwrap_or(remaining);
-        let operation_remaining = remaining.min(startup_remaining);
-        if operation_remaining.is_zero() {
-            return Err(AppError::BlobStore("request timed out".into()).into());
+        let operation = remaining.min(startup_remaining);
+        if operation.is_zero() {
+            return Err(AppError::BlobStore("request timed out".into()));
         }
+        Ok((remaining, operation))
+    };
+
+    loop {
+        let (_, operation_remaining) = time_left()?;
         let partial = match resume {
             Some(resume) => {
                 // Select the file sink from fenced metadata before the array
@@ -2209,54 +2150,19 @@ where
                     .map_err(NetworkPollError::Operation),
             }
         };
-        let client = match tokio::time::timeout(operation_remaining, setup).await {
-            Ok(Ok(client)) => {
-                record_download_phase(
-                    telemetry,
-                    AppPerformanceOperation::MediaDownloadHostSetup,
-                    host_setup_started,
-                    true,
-                );
-                client
-            }
-            Ok(Err(NetworkPollError::Revoked(error))) => return Err(error),
-            Ok(Err(NetworkPollError::Operation(error))) => {
-                record_download_phase(
-                    telemetry,
-                    AppPerformanceOperation::MediaDownloadHostSetup,
-                    host_setup_started,
-                    false,
-                );
-                return Err(match error {
-                    AppError::UnsafeMediaFetch(detail) if redirects > 0 => {
-                        AppError::BlobStore(format!(
-                            "redirect target refused by destination policy after a permitted request: {detail}"
-                        ))
-                    }
-                    other => other,
-                }.into());
-            }
-            Err(_) => {
-                record_download_phase(
-                    telemetry,
-                    AppPerformanceOperation::MediaDownloadHostSetup,
-                    host_setup_started,
-                    false,
-                );
-                return Err(AppError::BlobStore("request timed out".into()).into());
-            }
-        };
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return Err(AppError::BlobStore("request timed out".into()).into());
-        }
-        let startup_remaining = startup_deadline
-            .map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()))
-            .unwrap_or(remaining);
-        let operation_remaining = remaining.min(startup_remaining);
-        if operation_remaining.is_zero() {
-            return Err(AppError::BlobStore("request timed out".into()).into());
-        }
+        let client = download_phase_result(
+            tokio::time::timeout(operation_remaining, setup).await,
+            telemetry,
+            AppPerformanceOperation::MediaDownloadHostSetup,
+            host_setup_started,
+        )?
+        .map_err(|error| match error {
+            AppError::UnsafeMediaFetch(detail) if redirects > 0 => AppError::BlobStore(format!(
+                "redirect target refused by destination policy after a permitted request: {detail}"
+            )),
+            other => other,
+        })?;
+        let (remaining, operation_remaining) = time_left()?;
         let mut request = client.get(current.clone()).timeout(remaining);
         if resume.is_some() {
             request = request.header(reqwest::header::ACCEPT_ENCODING, "identity");
@@ -2273,24 +2179,14 @@ where
                 None => request.send().await.map_err(NetworkPollError::Operation),
             }
         };
-        let response = match tokio::time::timeout(operation_remaining, send).await {
-            Ok(Ok(response)) => {
-                record_download_phase(
-                    telemetry,
-                    AppPerformanceOperation::MediaDownloadResponseHeaders,
-                    response_headers_started,
-                    true,
-                );
-                response
-            }
-            Ok(Err(NetworkPollError::Revoked(error))) => return Err(error),
-            Ok(Err(NetworkPollError::Operation(error))) => {
-                record_download_phase(
-                    telemetry,
-                    AppPerformanceOperation::MediaDownloadResponseHeaders,
-                    response_headers_started,
-                    false,
-                );
+        let response = match download_phase_result(
+            tokio::time::timeout(operation_remaining, send).await,
+            telemetry,
+            AppPerformanceOperation::MediaDownloadResponseHeaders,
+            response_headers_started,
+        )? {
+            Ok(response) => response,
+            Err(error) => {
                 if error.is_connect() && !retried {
                     retried = true;
                     tokio::time::sleep_until(
@@ -2300,15 +2196,6 @@ where
                     continue;
                 }
                 return Err(reqwest_blob_error(error).into());
-            }
-            Err(_) => {
-                record_download_phase(
-                    telemetry,
-                    AppPerformanceOperation::MediaDownloadResponseHeaders,
-                    response_headers_started,
-                    false,
-                );
-                return Err(AppError::BlobStore("request timed out".into()).into());
             }
         };
         let status = response.status();
@@ -2324,8 +2211,8 @@ where
         }
         if let Some(context) = resume {
             let changed = partial.as_ref().is_some_and(|(part, _)| {
-                super::attachment_resume::strong_etag(response.headers()).as_ref()
-                    != Some(&part.identity.etag)
+                super::attachment_resume::strong_etag(response.headers())
+                    != Some(part.identity.etag.as_str())
             });
             if partial.is_some()
                 && (status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE
@@ -2337,9 +2224,13 @@ where
                 continue;
             }
             if status == reqwest::StatusCode::PARTIAL_CONTENT
-                && !partial
-                    .as_ref()
-                    .is_some_and(|(part, _)| super::attachment_resume::valid_range(&response, part))
+                && !partial.as_ref().is_some_and(|(part, _)| {
+                    super::attachment_resume::valid_range(
+                        &response,
+                        part.received,
+                        part.identity.total,
+                    )
+                })
             {
                 if partial.is_some() && !restarted_range {
                     context.clear(Some(&current)).await?;
@@ -2378,7 +2269,7 @@ where
                     response,
                     &current,
                     max_body_bytes,
-                    startup_deadline.unwrap_or(deadline).min(deadline),
+                    retry_deadline,
                     context,
                     prefix,
                 )
@@ -2399,13 +2290,10 @@ where
             }
         }
         if status.is_success() {
-            let first_byte_deadline = startup_deadline
-                .map(|startup_deadline| startup_deadline.min(deadline))
-                .unwrap_or(deadline);
             return read_limited_blossom_body_until(
                 response,
                 max_body_bytes,
-                Some(first_byte_deadline),
+                Some(retry_deadline),
                 telemetry,
             )
             .await

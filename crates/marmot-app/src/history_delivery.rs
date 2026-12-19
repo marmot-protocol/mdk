@@ -343,8 +343,9 @@ mod tests {
             ],
         ] {
             let located = blossom(&accepted);
-            assert!(located.encode().len() <= MAX_HISTORY_DELIVERY_CONTENT_BYTES);
-            assert_eq!(HistoryDelivery::decode(&located.encode()).unwrap(), located);
+            let encoded = located.encode();
+            assert!(encoded.len() <= MAX_HISTORY_DELIVERY_CONTENT_BYTES);
+            assert_eq!(HistoryDelivery::decode(&encoded).unwrap(), located);
         }
         let overlong = format!("{longest}p");
         for refused in [
@@ -391,7 +392,7 @@ mod tests {
         assert!(content.len() <= MAX_HISTORY_DELIVERY_CONTENT_BYTES);
         assert_eq!(HistoryDelivery::decode(&content).unwrap(), largest);
 
-        let mut overlong = largest.encode();
+        let mut overlong = content;
         overlong.push_str(&" ".repeat(MAX_HISTORY_DELIVERY_CONTENT_BYTES));
         assert!(HistoryDelivery::decode(&overlong).is_err());
     }
@@ -411,13 +412,14 @@ mod tests {
             INLINE_BUNDLE_MAX_PLAINTEXT
         );
 
-        let pq_delivery = HistoryDelivery {
+        let delivery = |sealed_len, limit: usize| HistoryDelivery {
             from: [1; 32],
             to: [2; 32],
             chat: vec![0xaa; MAX_CHAT_ID_BYTES],
-            sealed: vec![7; 1_204],
-            bundle: DeliveredBundle::Inline(vec![8; pq_ceiling + 16]),
+            sealed: vec![7; sealed_len],
+            bundle: DeliveredBundle::Inline(vec![8; limit + 16]),
         };
+        let pq_delivery = delivery(1_204, pq_ceiling);
         let encoded = pq_delivery.encode();
         assert!(encoded.len() <= MAX_HISTORY_DELIVERY_CONTENT_BYTES);
         assert_eq!(HistoryDelivery::decode(&encoded).unwrap(), pq_delivery);
@@ -427,13 +429,7 @@ mod tests {
         // when sealed alone saturates the 32 KiB envelope.
         let large_kem_max = inline_bundle_max_plaintext_for_sealed_len(10_000, MAX_CHAT_ID_BYTES);
         assert!(large_kem_max < pq_ceiling);
-        let probe = HistoryDelivery {
-            from: [1; 32],
-            to: [2; 32],
-            chat: vec![0xaa; MAX_CHAT_ID_BYTES],
-            sealed: vec![7; 10_000],
-            bundle: DeliveredBundle::Inline(vec![8; large_kem_max + 16]),
-        };
+        let probe = delivery(10_000, large_kem_max);
         assert!(probe.encode().len() <= MAX_HISTORY_DELIVERY_CONTENT_BYTES);
         assert_eq!(
             inline_bundle_max_plaintext_for_sealed_len(25_000, MAX_CHAT_ID_BYTES),

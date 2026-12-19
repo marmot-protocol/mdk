@@ -373,11 +373,7 @@ pub(crate) fn build_inner_event_with_media_reply(
         AppMessageIntent::TaggedChat { content, tags } => {
             validate_message_tags(tags)?;
             let mut tags = tags.clone();
-            for mention in mention_p_tags(content) {
-                if !tags.contains(&mention) {
-                    tags.push(mention);
-                }
-            }
+            append_distinct(&mut tags, mention_p_tags(content));
             Ok(event(MARMOT_APP_EVENT_KIND_CHAT, tags, content.clone()))
         }
         AppMessageIntent::Sticker {
@@ -484,15 +480,15 @@ pub(crate) fn build_inner_event_with_media_reply(
             for id in report_ids {
                 validate_message_ref(id)?;
             }
-            let mut ids = report_ids.clone();
-            ids.sort();
+            let mut ids: Vec<_> = report_ids.iter().collect();
+            ids.sort_unstable();
             ids.dedup();
             let namespace = cgka_traits::reporting::REPORT_REVIEW_NAMESPACE;
             let mut tags = vec![
                 vec!["L".into(), namespace.into()],
                 vec!["l".into(), "dismissed".into(), namespace.into()],
             ];
-            tags.extend(ids.iter().map(|id| event_ref_tag(id)));
+            tags.extend(ids.into_iter().map(|id| event_ref_tag(id)));
             Ok(event(
                 MARMOT_APP_EVENT_KIND_REVIEW,
                 tags,
@@ -1344,43 +1340,30 @@ mod application_tag_tests {
             vec!["turn".to_owned(), "turn-1".to_owned()],
             vec!["phase".to_owned(), "commentary".to_owned()],
         ];
-        let reply = AppMessageIntent::Reply {
+        let reply = |tags| AppMessageIntent::Reply {
             target_message_id: target.clone(),
             text: "hello".into(),
-            tags: words.clone(),
+            tags,
         };
-        let event = build_inner_event(&reply, &sender(), 1).unwrap();
+        let event = build_inner_event(&reply(words.clone()), &sender(), 1).unwrap();
         assert_eq!(event.tags[0], vec!["e".to_owned(), target.clone()]);
         assert_eq!(event.tags[1], vec!["q".to_owned(), target.clone()]);
         assert_eq!(&event.tags[2..], words);
-        let edit = AppMessageIntent::Edit {
+        let edit = |tags| AppMessageIntent::Edit {
             target_message_id: target.clone(),
             content: "hello".into(),
-            tags: words.clone(),
+            tags,
         };
-        let event = build_inner_event(&edit, &sender(), 1).unwrap();
+        let event = build_inner_event(&edit(words.clone()), &sender(), 1).unwrap();
         assert_eq!(event.kind, MARMOT_APP_EVENT_KIND_EDIT);
         assert_eq!(event.tags[0], vec!["e".to_owned(), target.clone()]);
         assert_eq!(&event.tags[1..], words);
 
         // A caller copy of an owned reference could name another target.
-        let other = vec![vec!["e".to_owned(), "def456".to_owned()]];
         for intent in [
-            AppMessageIntent::Reply {
-                target_message_id: target.clone(),
-                text: "hello".into(),
-                tags: vec![vec!["q".to_owned(), "def456".to_owned()]],
-            },
-            AppMessageIntent::Edit {
-                target_message_id: target.clone(),
-                content: "hello".into(),
-                tags: other,
-            },
-            AppMessageIntent::Edit {
-                target_message_id: target.clone(),
-                content: "hello".into(),
-                tags: vec![vec!["imeta".to_owned(), "url x".to_owned()]],
-            },
+            reply(vec![vec!["q".to_owned(), "def456".to_owned()]]),
+            edit(vec![vec!["e".to_owned(), "def456".to_owned()]]),
+            edit(vec![vec!["imeta".to_owned(), "url x".to_owned()]]),
         ] {
             assert!(matches!(
                 build_inner_event(&intent, &sender(), 1),

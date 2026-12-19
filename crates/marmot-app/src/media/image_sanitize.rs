@@ -887,7 +887,6 @@ fn plan_png(
     push_copy(&mut prefix_steps, 0, 8);
     let mut body_steps = Vec::new();
     let mut pos = 8_u64;
-    let mut saw_ihdr = false;
     let mut saw_idat = false;
     let mut saw_iend = false;
     let mut orientation: Option<u8> = None;
@@ -919,7 +918,6 @@ fn plan_png(
             if &kind != b"IHDR" || length != 13 {
                 return Err(SanitizeError::Malformed("invalid PNG IHDR chunk"));
             }
-            saw_ihdr = true;
             push_copy(&mut prefix_steps, pos, chunk_len);
             pos = chunk_end;
             continue;
@@ -932,7 +930,7 @@ fn plan_png(
                 push_copy(&mut body_steps, pos, chunk_len);
             }
             b"IEND" => {
-                if length != 0 || !saw_ihdr || !saw_idat {
+                if length != 0 || !saw_idat {
                     return Err(SanitizeError::Malformed("invalid PNG IEND chunk"));
                 }
                 push_copy(&mut body_steps, pos, chunk_len);
@@ -1030,7 +1028,6 @@ fn plan_webp(
     let mut saw_alph = false;
     let mut saw_anim = false;
     let mut orientation: Option<u8> = None;
-    let mut saw_canonical_exif_at_end = false;
     let mut chunk_idx = 0_usize;
 
     while pos < riff_end {
@@ -1056,14 +1053,8 @@ fn plan_webp(
         let padded_end = data_end
             .checked_add(pad)
             .ok_or(SanitizeError::Malformed("WebP chunk offset overflow"))?;
-        let has_source_pad = padded_end <= riff_end;
-        let chunk_copy_len = if has_source_pad {
-            padded_end - pos
-        } else {
-            data_end - pos
-        };
-
-        match &fourcc {
+        let chunk_end = padded_end.min(riff_end);
+        let copy_chunk = match &fourcc {
             b"VP8X" => {
                 if pos != 12 || chunk_size != 10 || vp8x_payload.is_some() {
                     return Err(SanitizeError::Malformed("invalid WebP VP8X chunk"));
@@ -1073,67 +1064,18 @@ fn plan_webp(
                     return Err(SanitizeError::Io);
                 }
                 vp8x_payload = Some(payload);
+                false
             }
             b"VP8 " | b"VP8L" => {
                 saw_image = true;
                 image_chunk_count = image_chunk_count.saturating_add(1);
-                push_webp_chunk(
-                    &mut body_steps,
-                    &mut body_len,
-                    &mut changed,
-                    pos,
-                    chunk_copy_len,
-                    pad == 1 && !has_source_pad,
-                );
-                saw_canonical_exif_at_end = false;
+                true
             }
-            b"ICCP" => {
-                if vp8x_payload.is_none() {
-                    changed = true;
-                } else {
-                    saw_iccp = true;
-                    push_webp_chunk(
-                        &mut body_steps,
-                        &mut body_len,
-                        &mut changed,
-                        pos,
-                        chunk_copy_len,
-                        pad == 1 && !has_source_pad,
-                    );
-                    saw_canonical_exif_at_end = false;
-                }
-            }
-            b"ALPH" => {
-                if vp8x_payload.is_none() {
-                    changed = true;
-                } else {
-                    saw_alph = true;
-                    push_webp_chunk(
-                        &mut body_steps,
-                        &mut body_len,
-                        &mut changed,
-                        pos,
-                        chunk_copy_len,
-                        pad == 1 && !has_source_pad,
-                    );
-                    saw_canonical_exif_at_end = false;
-                }
-            }
-            b"ANIM" => {
-                if vp8x_payload.is_none() {
-                    changed = true;
-                } else {
-                    saw_anim = true;
-                    push_webp_chunk(
-                        &mut body_steps,
-                        &mut body_len,
-                        &mut changed,
-                        pos,
-                        chunk_copy_len,
-                        pad == 1 && !has_source_pad,
-                    );
-                    saw_canonical_exif_at_end = false;
-                }
+            b"ICCP" | b"ALPH" | b"ANIM" if vp8x_payload.is_some() => {
+                saw_iccp |= &fourcc == b"ICCP";
+                saw_alph |= &fourcc == b"ALPH";
+                saw_anim |= &fourcc == b"ANIM";
+                true
             }
             b"ANMF" => {
                 if vp8x_payload.is_none() || chunk_size < 16 {
@@ -1145,21 +1087,10 @@ fn plan_webp(
                     plan_webp_anmf(source, pos, data_start, data_end, cancelled)?;
                 if frame_changed {
                     changed = true;
-                    for step in frame_steps {
-                        body_steps.push(step);
-                    }
+                    body_steps.extend(frame_steps);
                     body_len = body_len.saturating_add(frame_len);
-                } else {
-                    push_webp_chunk(
-                        &mut body_steps,
-                        &mut body_len,
-                        &mut changed,
-                        pos,
-                        chunk_copy_len,
-                        pad == 1 && !has_source_pad,
-                    );
                 }
-                saw_canonical_exif_at_end = false;
+                !frame_changed
             }
             b"EXIF" => {
                 let mut is_canonical_at_end = false;
@@ -1182,18 +1113,26 @@ fn plan_webp(
                         }
                     }
                 }
-                if !is_canonical_at_end {
-                    changed = true;
-                } else {
-                    saw_canonical_exif_at_end = true;
-                }
+                changed |= !is_canonical_at_end;
+                false
             }
             _ => {
                 // Drop `XMP ` and any unknown chunks.
                 changed = true;
+                false
             }
+        };
+        if copy_chunk {
+            push_webp_chunk(
+                &mut body_steps,
+                &mut body_len,
+                &mut changed,
+                pos,
+                chunk_end - pos,
+                padded_end > riff_end,
+            );
         }
-        pos = padded_end.min(riff_end);
+        pos = chunk_end;
     }
 
     if !saw_image {
@@ -1225,19 +1164,12 @@ fn plan_webp(
             new_flags |= 0x08;
         }
         // Clear XMP (0x04) and any reserved bits or reserved header bytes [1..4].
-        let downgrade_to_simple = new_flags == 0
-            && !saw_iccp
-            && !saw_alph
-            && !saw_anim
-            && emit_exif.is_none()
-            && image_chunk_count == 1;
+        let downgrade_to_simple = new_flags == 0 && image_chunk_count == 1;
         if downgrade_to_simple {
             changed = true;
+            vp8x_payload = None;
         } else {
             if new_flags != orig_flags || vp8x[1..4] != [0, 0, 0] {
-                changed = true;
-            }
-            if emit_exif.is_some() && !saw_canonical_exif_at_end {
                 changed = true;
             }
             vp8x[0] = new_flags;
@@ -1252,22 +1184,7 @@ fn plan_webp(
                     .ok_or(SanitizeError::Malformed("WebP size overflow"))?;
                 body_steps.push(PlanStep::Bytes(exif_chunk));
             }
-            let new_riff_size = u32::try_from(
-                4_u64
-                    .checked_add(final_body_len)
-                    .ok_or(SanitizeError::Malformed("WebP size overflow"))?,
-            )
-            .map_err(|_| SanitizeError::Malformed("WebP size exceeds RIFF bound"))?;
-            let mut prefix = Vec::with_capacity(30);
-            prefix.extend_from_slice(b"RIFF");
-            prefix.extend_from_slice(&new_riff_size.to_le_bytes());
-            prefix.extend_from_slice(b"WEBP");
-            prefix.extend_from_slice(b"VP8X");
-            prefix.extend_from_slice(&10_u32.to_le_bytes());
-            prefix.extend_from_slice(&vp8x);
-            steps.push(PlanStep::Bytes(prefix));
-            steps.extend(body_steps);
-            return finish_plan(steps, changed, source_len);
+            vp8x_payload = Some(vp8x);
         }
     }
 
@@ -1277,10 +1194,15 @@ fn plan_webp(
             .ok_or(SanitizeError::Malformed("WebP size overflow"))?,
     )
     .map_err(|_| SanitizeError::Malformed("WebP size exceeds RIFF bound"))?;
-    let mut header = Vec::with_capacity(12);
+    let mut header = Vec::with_capacity(if vp8x_payload.is_some() { 30 } else { 12 });
     header.extend_from_slice(b"RIFF");
     header.extend_from_slice(&new_riff_size.to_le_bytes());
     header.extend_from_slice(b"WEBP");
+    if let Some(vp8x) = vp8x_payload {
+        header.extend_from_slice(b"VP8X");
+        header.extend_from_slice(&10_u32.to_le_bytes());
+        header.extend_from_slice(&vp8x);
+    }
     steps.push(PlanStep::Bytes(header));
     steps.extend(body_steps);
     finish_plan(steps, changed, source_len)
@@ -1341,39 +1263,21 @@ fn plan_webp_anmf(
         let sub_padded_end = sub_data_end
             .checked_add(pad)
             .ok_or(SanitizeError::Malformed("WebP ANMF sub-chunk overflow"))?;
-        let has_pad = sub_padded_end <= data_end;
-        let copy_len = if has_pad {
-            sub_padded_end - pos
+        let sub_end = sub_padded_end.min(data_end);
+        if matches!(&fourcc, b"VP8 " | b"VP8L" | b"ALPH") {
+            saw_frame_image |= &fourcc != b"ALPH";
+            push_webp_chunk(
+                &mut sub_steps,
+                &mut sub_len,
+                &mut sub_changed,
+                pos,
+                sub_end - pos,
+                sub_padded_end > data_end,
+            );
         } else {
-            sub_data_end - pos
-        };
-        match &fourcc {
-            b"VP8 " | b"VP8L" => {
-                saw_frame_image = true;
-                push_webp_chunk(
-                    &mut sub_steps,
-                    &mut sub_len,
-                    &mut sub_changed,
-                    pos,
-                    copy_len,
-                    pad == 1 && !has_pad,
-                );
-            }
-            b"ALPH" => {
-                push_webp_chunk(
-                    &mut sub_steps,
-                    &mut sub_len,
-                    &mut sub_changed,
-                    pos,
-                    copy_len,
-                    pad == 1 && !has_pad,
-                );
-            }
-            _ => {
-                sub_changed = true;
-            }
+            sub_changed = true;
         }
-        pos = sub_padded_end.min(data_end);
+        pos = sub_end;
     }
 
     if !saw_frame_image {
