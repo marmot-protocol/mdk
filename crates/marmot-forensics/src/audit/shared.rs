@@ -145,7 +145,8 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use super::*;
-    use crate::{AuditEvent, AuditEventKind, JsonlRecorder};
+    use crate::JsonlRecorder;
+    use crate::audit::tests::{health_row, open_v5, recorded_events};
 
     struct DropFlag {
         dropped: Arc<AtomicBool>,
@@ -161,26 +162,6 @@ mod tests {
     impl Drop for DropFlag {
         fn drop(&mut self) {
             self.dropped.store(true, Ordering::SeqCst);
-        }
-    }
-
-    fn health_row() -> AuditRecord {
-        AuditRecord::new(
-            None,
-            AuditEventKind::RecorderHealth {
-                serialization_failures: 0,
-                write_failures: 0,
-                flush_failures: 0,
-            },
-        )
-    }
-
-    fn producer() -> crate::v5::Producer {
-        crate::v5::Producer {
-            mdk_revision: None,
-            build_profile: crate::v5::BuildProfile::Debug,
-            platform: crate::v5::Platform::Other,
-            host_build: None,
         }
     }
 
@@ -250,16 +231,12 @@ mod tests {
         }
         drop((engine, app, shared));
 
-        let events: Vec<AuditEvent> = std::fs::read_to_string(&path)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
+        let events = recorded_events(&path);
         let seqs: Vec<u64> = events.iter().map(|event| event.seq).collect();
         assert!(seqs.windows(2).all(|pair| pair[0] < pair[1]), "{seqs:?}");
         let sessions: std::collections::BTreeSet<_> = events
             .iter()
-            .map(|event| event.recorder_session_id.clone())
+            .map(|event| event.recorder_session_id.as_deref())
             .collect();
         assert_eq!(sessions.len(), 1);
     }
@@ -268,15 +245,10 @@ mod tests {
     fn finish_writes_the_stop_row_last_and_silences_surviving_clones() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("audit-shared-v5.jsonl");
-        let shared = SharedRecorder::new(Box::new(
-            JsonlRecorder::open_v5_with_account_ref(
-                &path,
-                "0123456789abcdef0123456789abcdef".into(),
-                None,
-                producer(),
-            )
-            .unwrap(),
-        ));
+        let shared = SharedRecorder::new(Box::new(open_v5(
+            &path,
+            "0123456789abcdef0123456789abcdef".into(),
+        )));
         let surviving = shared.clone();
         surviving.record(health_row());
 

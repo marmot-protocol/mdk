@@ -38,7 +38,6 @@ impl DeliveryCursorView {
                         .ok_or_else(|| invalid("version 1 delivery cursor names no source"))?;
                     state.source = source_family(Path::new(&journal.segment))?.0;
                 }
-                check_header(&state)?;
                 validate_state(&state, &state.source)?;
                 Some(state)
             }
@@ -123,7 +122,6 @@ pub(super) fn expire_with(
     unlink: impl FnOnce(&Path) -> io::Result<()>,
     publish: impl FnOnce(&mut LocalAuditDelivery) -> io::Result<()>,
 ) -> io::Result<bool> {
-    let state_path = state_dir.join("local-delivery.json");
     let Some(bytes) = read_cursor(state_dir)? else {
         return remove_without_cursor(path, unlink);
     };
@@ -138,14 +136,13 @@ pub(super) fn expire_with(
     let (active_name, segment_index) = source_family(path)?;
     let stem = active_name
         .strip_suffix(".jsonl")
-        .ok_or_else(|| invalid("invalid source name"))?
-        .to_owned();
+        .ok_or_else(|| invalid("invalid source name"))?;
     // One directory can retain files from a previous device identity. Its
     // current cursor has no authority over a different source family.
     let Some(mut state) = decode_for_family(&bytes, &active_name)? else {
         return remove_without_cursor(path, unlink);
     };
-    drop_retired(&mut state);
+    state.drop_retired();
     let mut matched = find_journal(&state, identity);
     // The cursor as published, if retiring a replaced generation changed it.
     let mut before_retirement = None;
@@ -186,24 +183,12 @@ pub(super) fn expire_with(
         }
     }
     let status = classify(&state, matched, segment_index, len, change_time);
-    if let Some(original) = before_retirement.clone()
-        && (status == SourceDelivery::Untracked
-            || (status == SourceDelivery::Delivered && len == 0))
+    if (status == SourceDelivery::Untracked || (status == SourceDelivery::Delivered && len == 0))
+        && let Some(original) = before_retirement.take()
     {
         // Nothing of these bytes needs adopting, but the retired
         // generation's loss evidence must be durable before the unlink.
-        let mut delivery = LocalAuditDelivery {
-            active: path.with_file_name(&active_name),
-            state_path,
-            state,
-            fenced: false,
-            state_limit: MAX_STATE_BYTES,
-        };
-        match fs::remove_file(delivery.state_path.with_extension("json.tmp")) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
+        let mut delivery = expiry_delivery(path, &active_name, state_dir, state)?;
         let result = publish(&mut delivery).and_then(|()| remove_without_cursor(path, unlink));
         if result.is_err() {
             delivery.state = original;
@@ -243,46 +228,20 @@ pub(super) fn expire_with(
         // Undelivered bytes the cursor has not adopted yet. Adopt them under
         // a fresh generation so the gap below names them.
         None => {
-            let fingerprint_len = (len as usize).min(FINGERPRINT_BYTES) as u8;
+            let fingerprint_len = len.min(FINGERPRINT_BYTES as u64) as u8;
             let fingerprint = fingerprint(&mut source, fingerprint_len as usize)?;
-            register_journal(
-                &mut state,
-                name.to_owned(),
-                identity.0,
-                identity.1,
-                fingerprint,
-                fingerprint_len,
-                len,
-            )?;
+            register_journal(&mut state, name.to_owned(), identity, fingerprint, len, 0)?;
             state.journals.len() - 1
         }
     };
-    let active = path.with_file_name(&active_name);
+    let mut delivery = expiry_delivery(path, &active_name, state_dir, state)?;
     let mut target = path.to_owned();
-    let mut delivery = LocalAuditDelivery {
-        active,
-        state_path,
-        state,
-        fenced: false,
-        state_limit: MAX_STATE_BYTES,
-    };
-    // Clear only an interrupted pre-commit state write, as open() does.
-    match fs::remove_file(delivery.state_path.with_extension("json.tmp")) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
     if renamed {
         // Bound probing rather than walking the account directory under local
         // admission. A collision defers this source; other files still expire.
         let start = (delivery.state.next_generation % 1_000_000) as u32;
         target = (0..16)
-            .map(|offset| {
-                path.with_file_name(format!(
-                    "{stem}-seg{:06}.jsonl",
-                    (start + offset) % 1_000_000
-                ))
-            })
+            .map(|offset| path.with_file_name(segment_name(stem, (start + offset) % 1_000_000)))
             .find(|candidate| {
                 fs::symlink_metadata(candidate).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
             })
@@ -332,11 +291,7 @@ pub(super) fn expire_with(
         // replaces it. Crash at any later point leaves either that closed
         // file or its absence.
         publish(&mut delivery)?;
-        match unlink(&target) {
-            Ok(()) => Ok(true),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e),
-        }
+        remove_without_cursor(&target, unlink)
     })();
     if let Err(error) = result {
         // Restore cursor authority before making an active filename adoptable
@@ -355,17 +310,25 @@ pub(super) fn expire_with(
     let journal = &mut delivery.state.journals[index];
     journal.missing = true;
     journal.prepared = None;
-    drop_retired(&mut delivery.state);
+    delivery.state.drop_retired();
     let _ = delivery.publish_inner();
     result
 }
 
-/// Drop retired journals that no recorded gap names, as discovery does.
-fn drop_retired(state: &mut State) {
-    let named: std::collections::HashSet<_> = state.gaps.iter().map(|gap| gap.generation).collect();
-    state
-        .journals
-        .retain(|journal| !journal.missing || named.contains(&journal.generation));
+fn expiry_delivery(
+    path: &Path,
+    active_name: &str,
+    state_dir: &Path,
+    state: State,
+) -> io::Result<LocalAuditDelivery> {
+    let state_path = state_dir.join("local-delivery.json");
+    // Clear only an interrupted pre-commit state write, as open() does.
+    clear_staging(&state_path)?;
+    Ok(LocalAuditDelivery::from_state(
+        path.with_file_name(active_name),
+        state_path,
+        state,
+    ))
 }
 
 /// The live journal with this file's identity. Callers confirm it still
@@ -400,15 +363,7 @@ fn classify(
         }
         None if len == 0 => SourceDelivery::Delivered,
         // An overflow gap already covers sealed segments it stopped tracking.
-        None if state
-            .overflow_floor
-            .zip(segment_index)
-            .is_some_and(|(floor, index)| {
-                index <= floor && change_time <= state.overflow_floor_change_time
-            }) =>
-        {
-            SourceDelivery::Untracked
-        }
+        None if state.below_overflow_floor(segment_index, change_time) => SourceDelivery::Untracked,
         None => SourceDelivery::Undelivered,
     }
 }
@@ -447,7 +402,6 @@ fn decode_for_family(bytes: &[u8], active_name: &str) -> io::Result<Option<State
     if !governs {
         return Ok(None);
     }
-    check_header(&state)?;
     validate_state(&state, active_name)?;
     Ok(Some(state))
 }

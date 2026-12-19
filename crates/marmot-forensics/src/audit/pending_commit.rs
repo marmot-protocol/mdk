@@ -29,7 +29,8 @@ pub enum PendingCommitChange {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audit::{AuditEventKind, AuditRecord, ForensicRecorder, JsonlRecorder};
+    use crate::audit::tests::{V5_SCHEMA, V5_VALIDATOR, assert_enum_catalog, v5_recorder};
+    use crate::audit::{AuditEventKind, AuditRecord, ForensicRecorder};
     use crate::v5;
 
     /// The change enum is a schema-visible catalog: a variant added on one
@@ -45,24 +46,7 @@ mod tests {
                 C::Stuck | C::ReadBackConfirmed | C::EchoConfirmed | C::GivenUp => {}
             }
         }
-        let names = changes
-            .iter()
-            .map(|change| {
-                serde_json::to_value(change)
-                    .unwrap()
-                    .as_str()
-                    .unwrap()
-                    .to_owned()
-            })
-            .collect::<std::collections::BTreeSet<_>>();
-        let schema: serde_json::Value = serde_json::from_str(v5::JSON_SCHEMA).unwrap();
-        let defined = schema["$defs"]["Operational_pendingCommitChange"]["enum"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|value| value.as_str().unwrap().to_owned())
-            .collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(names, defined);
+        assert_enum_catalog(&V5_SCHEMA, "Operational_pendingCommitChange", &changes);
     }
 
     /// A pending commit is always a group's: the writer refuses a row that
@@ -70,17 +54,7 @@ mod tests {
     /// ports.
     #[test]
     fn a_pending_commit_row_names_its_group() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = crate::audit::default_v5_jsonl_path(dir.path(), &"11".repeat(16));
-        let producer = v5::Producer {
-            mdk_revision: None,
-            build_profile: v5::BuildProfile::Debug,
-            platform: v5::Platform::Other,
-            host_build: None,
-        };
-        let recorder =
-            JsonlRecorder::open_v5_with_account_ref(&path, "11".repeat(16), None, producer)
-                .unwrap();
+        let (_dir, path, recorder) = v5_recorder();
         let kind = AuditEventKind::PendingCommitChanged {
             change: PendingCommitChange::GivenUp,
             msg_id: "5c".repeat(32),
@@ -96,8 +70,7 @@ mod tests {
         let [row] = rows.as_slice() else {
             panic!("only the group's row is written: {rows:?}")
         };
-        let schema: serde_json::Value = serde_json::from_str(v5::JSON_SCHEMA).unwrap();
-        let validator = jsonschema::validator_for(&schema).unwrap();
+        let validator = &*V5_VALIDATOR;
         let mut value: serde_json::Value = serde_json::from_str(row).unwrap();
         assert!(validator.is_valid(&value));
         value["group_ref"] = serde_json::Value::Null;

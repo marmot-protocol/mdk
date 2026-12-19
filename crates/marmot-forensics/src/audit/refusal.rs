@@ -70,7 +70,8 @@ pub struct SubscriptionRefusalEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audit::{AuditEventKind, AuditRecord, ForensicRecorder, JsonlRecorder};
+    use crate::audit::tests::{V5_SCHEMA, V5_VALIDATOR, v5_recorder};
+    use crate::audit::{AuditEventKind, AuditRecord, ForensicRecorder};
     use crate::v5;
 
     fn entry(count: u64) -> SubscriptionRefusalEntry {
@@ -89,46 +90,27 @@ mod tests {
 
     #[test]
     fn strict_writer_refuses_inconsistent_subscription_refusal_rows() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = crate::audit::default_v5_jsonl_path(dir.path(), &"11".repeat(16));
-        let recorder = JsonlRecorder::open_v5_with_account_ref(
-            &path,
-            "11".repeat(16),
-            None,
-            v5::Producer {
-                mdk_revision: None,
-                build_profile: v5::BuildProfile::Debug,
-                platform: v5::Platform::Other,
-                host_build: None,
-            },
-        )
-        .unwrap();
+        let (_dir, path, recorder) = v5_recorder();
         recorder.record(AuditRecord::new(None, refused(vec![entry(1)], 0)));
         // No refusal, a refusal that never happened, shed refusals while the
         // row still had room, and more entries than the bound: none written.
         recorder.record(AuditRecord::new(None, refused(Vec::new(), 0)));
         recorder.record(AuditRecord::new(None, refused(vec![entry(0)], 0)));
         recorder.record(AuditRecord::new(None, refused(vec![entry(1)], 3)));
+        let limit = SUBSCRIPTION_REFUSAL_AUDIT_MAX_ENTRIES;
         recorder.record(AuditRecord::new(
             None,
-            refused(
-                vec![entry(1); SUBSCRIPTION_REFUSAL_AUDIT_MAX_ENTRIES + 1],
-                0,
-            ),
+            refused(vec![entry(1); limit + 1], 0),
         ));
         // A full row may carry what the bound shed.
-        recorder.record(AuditRecord::new(
-            None,
-            refused(vec![entry(1); SUBSCRIPTION_REFUSAL_AUDIT_MAX_ENTRIES], 3),
-        ));
+        recorder.record(AuditRecord::new(None, refused(vec![entry(1); limit], 3)));
         let written = std::fs::read_to_string(&path).unwrap();
         let rows = written
             .lines()
             .filter(|line| line.contains("subscription_refused"))
             .collect::<Vec<_>>();
         assert_eq!(rows.len(), 2, "only the consistent rows are written");
-        let schema: serde_json::Value = serde_json::from_str(v5::JSON_SCHEMA).unwrap();
-        let validator = jsonschema::validator_for(&schema).unwrap();
+        let validator = &*V5_VALIDATOR;
         for row in rows {
             assert!(!row.contains("wss://"), "the relay is a hashed reference");
             let value: serde_json::Value = serde_json::from_str(row).unwrap();
@@ -141,40 +123,28 @@ mod tests {
 
     #[test]
     fn v5_schema_tracks_the_subscription_refusal_enum_catalogs() {
-        fn names<T: Serialize>(values: &[T]) -> Vec<String> {
-            values
-                .iter()
-                .map(|value| {
-                    serde_json::to_value(value)
-                        .unwrap()
-                        .as_str()
-                        .unwrap()
-                        .to_owned()
-                })
-                .collect()
+        fn catalog<T: Serialize>(name: &str, values: &[T]) {
+            use crate::audit::tests::enum_names;
+            let defined = &V5_SCHEMA["$defs"][name]["enum"];
+            let emitted = serde_json::to_value(values).unwrap();
+            assert_eq!(
+                enum_names(defined).collect::<Vec<_>>(),
+                enum_names(&emitted).collect::<Vec<_>>(),
+                "{name}"
+            );
         }
-        let schema: serde_json::Value = serde_json::from_str(v5::JSON_SCHEMA).unwrap();
-        let defs = &schema["$defs"];
-        let schema_names = |def: &str| -> Vec<String> {
-            defs[def]["enum"]
-                .as_array()
-                .unwrap_or_else(|| panic!("{def} is an enum"))
-                .iter()
-                .map(|value| value.as_str().unwrap().to_owned())
-                .collect()
-        };
         use SubscriptionRefusalCategory as C;
-        assert_eq!(
-            schema_names("Operational_subscriptionRefusalRoute"),
-            names(&[
+        catalog(
+            "Operational_subscriptionRefusalRoute",
+            &[
                 SubscriptionRefusalRoute::Inbox,
                 SubscriptionRefusalRoute::Group,
                 SubscriptionRefusalRoute::Maintenance,
-            ])
+            ],
         );
-        assert_eq!(
-            schema_names("Operational_subscriptionRefusalCategory"),
-            names(&[
+        catalog(
+            "Operational_subscriptionRefusalCategory",
+            &[
                 C::Duplicate,
                 C::Pow,
                 C::Blocked,
@@ -185,14 +155,14 @@ mod tests {
                 C::AuthRequired,
                 C::Restricted,
                 C::Unclassified,
-            ])
+            ],
         );
-        assert_eq!(
-            schema_names("Operational_subscriptionRefusalOutcome"),
-            names(&[
+        catalog(
+            "Operational_subscriptionRefusalOutcome",
+            &[
                 SubscriptionRefusalOutcome::Pending,
                 SubscriptionRefusalOutcome::Dropped,
-            ])
+            ],
         );
     }
 }

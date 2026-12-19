@@ -26,13 +26,13 @@ impl OperationalEvent {
         }
     }
 
-    pub(crate) fn to_wire(&self) -> Result<Value, ContractError> {
-        if let Some(wire) = &self.wire {
-            return Ok(wire.clone());
-        }
-        let mut wire = serde_json::to_value(&self.kind)
+    fn unprotected(
+        kind: &AuditEventKind,
+        context: Option<&AuditEventContext>,
+    ) -> Result<Value, ContractError> {
+        let mut wire = serde_json::to_value(kind)
             .map_err(|_| ContractError::rule("operation serialization failed"))?;
-        if let Some(context) = &self.context {
+        if let Some(context) = context {
             wire.as_object_mut()
                 .ok_or_else(|| ContractError::rule("operation shape invalid"))?
                 .insert(
@@ -42,6 +42,14 @@ impl OperationalEvent {
                     })?,
                 );
         }
+        Ok(wire)
+    }
+
+    pub(crate) fn to_wire(&self) -> Result<Value, ContractError> {
+        if let Some(wire) = &self.wire {
+            return Ok(wire.clone());
+        }
+        let mut wire = Self::unprotected(&self.kind, self.context.as_ref())?;
         protect(&mut wire)?;
         Ok(wire)
     }
@@ -49,7 +57,7 @@ impl OperationalEvent {
     pub(crate) fn from_wire(mut wire: Value) -> Result<Self, ContractError> {
         validate_protected(&wire)?;
         let original = wire.clone();
-        unprotect_names(&mut wire)?;
+        rename_fields(&mut wire, old_name)?;
         let context = wire
             .as_object_mut()
             .ok_or_else(|| ContractError::rule("operation shape invalid"))?
@@ -61,16 +69,8 @@ impl OperationalEvent {
             .transpose()?;
         let kind = serde_json::from_value(wire)
             .map_err(|_| ContractError::rule("operation kind shape invalid"))?;
-        let mut canonical = serde_json::to_value(&kind)
-            .map_err(|_| ContractError::rule("operation serialization failed"))?;
-        if let Some(context) = &context {
-            canonical.as_object_mut().expect("enum object").insert(
-                "record_context".to_owned(),
-                serde_json::to_value(context)
-                    .map_err(|_| ContractError::rule("operation context serialization failed"))?,
-            );
-        }
-        protect_names_only(&mut canonical)?;
+        let mut canonical = Self::unprotected(&kind, context.as_ref())?;
+        rename_fields(&mut canonical, renamed)?;
         if canonical != original {
             return Err(ContractError::rule("noncanonical operation shape"));
         }
@@ -128,22 +128,11 @@ fn diagnostic_ref(kind: &str, input: &str) -> String {
 fn message_ref(input: &str) -> Result<String, ContractError> {
     let bytes =
         hex::decode(input).map_err(|_| ContractError::rule("invalid legacy message reference"))?;
-    Ok(EngineMessageRef::from_message_id(&bytes)?
-        .as_str()
-        .to_owned())
+    Ok(EngineMessageRef::from_message_id(&bytes)?.into())
 }
 
 fn safe_category(input: &str) -> String {
-    if !input.is_empty()
-        && input.len() <= 64
-        && input
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-    {
-        input.to_owned()
-    } else {
-        "unclassified".to_owned()
-    }
+    safe_metadata(input, b"._-")
 }
 
 /// Error/reason fields may originate in generic adapters or `Display` text.
@@ -446,15 +435,11 @@ fn safe_failure_category(input: &str) -> String {
             "insufficient_publish_acknowledgements".to_owned()
         }
         "publish acknowledgement unknown" => "publish_acknowledgement_unknown".to_owned(),
-        "publish attempt failed before exposure" => {
-            "publish_attempt_failed_before_exposure".to_owned()
-        }
+        "publish attempt failed before exposure"
         // `TransportEndpointFailure::over_known_limit`: refused unsent (mdk#2334).
-        "event exceeds the endpoint's known limit" => {
-            "publish_attempt_failed_before_exposure".to_owned()
-        }
+        | "event exceeds the endpoint's known limit"
         // A relay the host-safety rule refused is never contacted (mdk#3276).
-        "relay endpoint refused by the host-safety rule" => {
+        | "relay endpoint refused by the host-safety rule" => {
             "publish_attempt_failed_before_exposure".to_owned()
         }
         // Fixed Nostr adapter failure phrases. The SDK's free-form relay
@@ -608,37 +593,18 @@ fn protect(value: &mut Value) -> Result<(), ContractError> {
                     continue;
                 }
                 protect(&mut child)?;
+                let name = renamed(&key);
                 match key.as_str() {
                     "relay_url" | "relay_urls" | "accepted_relay_urls" => {
                         map_strings(&mut child, |s| {
-                            Ok(EndpointRef::from_normalized_url(s)?.as_str().to_owned())
+                            Ok(EndpointRef::from_normalized_url(s)?.into())
                         })?;
                     }
                     "msg_id" | "origin_commit_id" | "basis_commit_id" | "invalidated_msg_id"
                     | "commit_ids" | "message_ids" => {
                         map_strings(&mut child, message_ref)?;
                     }
-                    "wire_id"
-                    | "wire_pubkey_hex"
-                    | "transport_group_id"
-                    | "nostr_event_id"
-                    | "nostr_pubkey_hex"
-                    | "gift_wrap_event_id"
-                    | "welcome_nostr_event_id"
-                    | "welcome_rumor_event_id"
-                    | "welcome_key_package_tag"
-                    | "publish_result_id"
-                    | "subscription_id"
-                    | "branch_id"
-                    | "selected_branch_id"
-                    | "losing_branch_ids"
-                    | "run_id"
-                    | "operation_id"
-                    | "snapshot_name"
-                    | "fallback_snapshot_name"
-                    | "device_id"
-                    | "obligation_id"
-                    | "obligation_ids" => {
+                    _ if name != key => {
                         map_strings(&mut child, |s| Ok(diagnostic_ref(&key, s)))?;
                     }
                     "hardware_model" => map_strings(&mut child, |s| Ok(safe_metadata(s, b",._-")))?,
@@ -731,7 +697,8 @@ fn protect(value: &mut Value) -> Result<(), ContractError> {
                         }
                     }
                 }
-                next.insert(renamed(&key).to_owned(), child);
+                let name = if name == key { key } else { name.to_owned() };
+                next.insert(name, child);
             }
             *object = next;
         }
@@ -745,14 +712,15 @@ fn protect(value: &mut Value) -> Result<(), ContractError> {
     Ok(())
 }
 
-fn unprotect_names(value: &mut Value) -> Result<(), ContractError> {
+fn rename_fields(value: &mut Value, rename: fn(&str) -> &str) -> Result<(), ContractError> {
     match value {
         Value::Object(object) => {
             let mut next = Map::new();
             for (key, mut child) in std::mem::take(object) {
-                unprotect_names(&mut child)?;
-                let old = old_name(&key);
-                if next.insert(old.to_owned(), child).is_some() {
+                rename_fields(&mut child, rename)?;
+                let name = rename(&key);
+                let name = if name == key { key } else { name.to_owned() };
+                if next.insert(name, child).is_some() {
                     return Err(ContractError::rule("duplicate operation field"));
                 }
             }
@@ -760,29 +728,7 @@ fn unprotect_names(value: &mut Value) -> Result<(), ContractError> {
         }
         Value::Array(items) => {
             for item in items {
-                unprotect_names(item)?;
-            }
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-fn protect_names_only(value: &mut Value) -> Result<(), ContractError> {
-    match value {
-        Value::Object(object) => {
-            let mut next = Map::new();
-            for (key, mut child) in std::mem::take(object) {
-                protect_names_only(&mut child)?;
-                if next.insert(renamed(&key).to_owned(), child).is_some() {
-                    return Err(ContractError::rule("duplicate operation field"));
-                }
-            }
-            *object = next;
-        }
-        Value::Array(items) => {
-            for item in items {
-                protect_names_only(item)?;
+                rename_fields(item, rename)?;
             }
         }
         _ => {}
@@ -799,40 +745,7 @@ fn validate_protected(value: &Value) -> Result<(), ContractError> {
                     // diagnostic-reference counterpart.
                     return Err(ContractError::rule("unsafe operation field"));
                 }
-                let hashed = matches!(
-                    key.as_str(),
-                    "endpoint_ref"
-                        | "endpoint_refs"
-                        | "accepted_endpoint_refs"
-                        | "message_ref"
-                        | "origin_commit_ref"
-                        | "basis_commit_ref"
-                        | "invalidated_message_ref"
-                        | "commit_refs"
-                        | "message_refs"
-                        | "wire_ref"
-                        | "wire_pubkey_ref"
-                        | "transport_group_ref"
-                        | "nostr_event_diagnostic_ref"
-                        | "nostr_pubkey_ref"
-                        | "gift_wrap_event_diagnostic_ref"
-                        | "welcome_nostr_event_diagnostic_ref"
-                        | "welcome_rumor_event_diagnostic_ref"
-                        | "welcome_key_package_tag_ref"
-                        | "publish_result_ref"
-                        | "subscription_ref"
-                        | "branch_ref"
-                        | "selected_branch_ref"
-                        | "losing_branch_refs"
-                        | "run_ref"
-                        | "operation_ref"
-                        | "snapshot_ref"
-                        | "fallback_snapshot_ref"
-                        | "device_ref"
-                        | "obligation_ref"
-                        | "obligation_refs"
-                );
-                if hashed {
+                if old_name(key) != key {
                     let valid = |s: &str| {
                         s.len() == 64
                             && s.bytes()
