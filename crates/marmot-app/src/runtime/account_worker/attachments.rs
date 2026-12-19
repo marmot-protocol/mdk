@@ -1180,16 +1180,17 @@ fn maintain(
     store_identity: &[u8],
 ) -> Result<bool, AppError> {
     // Abandoned ciphertext expires even after automatic acquisition is disabled.
-    let partials = storage.app_storage().prune_attachment_partials(now, 64)?;
-    let orphan_uploads = storage
-        .app_storage()
+    let app_storage = storage.app_storage();
+    let partials = app_storage.prune_attachment_partials(now, 64)?;
+    let orphan_uploads = app_storage
         .prune_attachment_uploads(now, 64)
         .unwrap_or_else(|_| {
             tracing::warn!(target: "marmot_app::runtime", method = "outgoing_retention_prune",
             "optional outgoing retention cleanup deferred");
             0
         });
-    if !admission.housekeeping_started {
+    let first_sweep = !admission.housekeeping_started;
+    if first_sweep {
         admission.housekeeping_started = true;
         // Private file-transfer snapshots cannot be deleted by RAII after a
         // crash; sweep stale ones once per worker ownership (bounded, local).
@@ -1205,34 +1206,21 @@ fn maintain(
                 crate::media::handoff::wipe_stale(&handoffs);
             }
         });
-        // Reclaim whatever a crash left in the media store before new work.
-        spawn_media_sweep(
-            admission,
-            &storage.app_storage(),
-            client
-                .app
-                .account_media_store(&client.state.label, storage)?,
-            true,
-            shared.observer.performance(),
-        );
-    } else {
-        spawn_media_sweep(
-            admission,
-            &storage.app_storage(),
-            client
-                .app
-                .account_media_store(&client.state.label, storage)?,
-            false,
-            shared.observer.performance(),
-        );
     }
-    let expired = storage
-        .app_storage()
-        .prune_expired_attachment_acquisitions(now, 64)?;
+    // Reclaim whatever a crash left in the media store before new work.
+    spawn_media_sweep(
+        admission,
+        &app_storage,
+        client
+            .app
+            .account_media_store(&client.state.label, storage)?,
+        first_sweep,
+        shared.observer.performance(),
+    );
+    let expired = app_storage.prune_expired_attachment_acquisitions(now, 64)?;
     // Legacy uploads (bodies in SQLCipher) keep their own recovery until
     // they expire; file-backed ones promote through the media store.
-    if storage
-        .app_storage()
+    if app_storage
         .recover_attachment_uploads(now, 32, policy.retained_bytes)
         .is_err()
     {
@@ -1260,18 +1248,15 @@ fn maintain(
             || super::super::attachment_permission::deployment_has_usable_media_endpoint(
                 &client.app.inner.config,
             );
-        storage
-            .app_storage()
-            .resume_permitted_attachments_with_policy(
-                now,
-                shared
-                    .attachment_permissions
-                    .categories(store_identity, mode, fetch_policy),
-                fetch_policy.sender_audience
-                    == storage_sqlite::AutoFetchSenderAudience::TrustedOnly,
-                &own_account_id_hex,
-                host_allowed,
-            )?
+        app_storage.resume_permitted_attachments_with_policy(
+            now,
+            shared
+                .attachment_permissions
+                .categories(store_identity, mode, fetch_policy),
+            fetch_policy.sender_audience == storage_sqlite::AutoFetchSenderAudience::TrustedOnly,
+            &own_account_id_hex,
+            host_allowed,
+        )?
     } else {
         0
     };
@@ -1281,7 +1266,7 @@ fn maintain(
             && admit_demands_with_policy(
                 client,
                 shared,
-                &storage.app_storage(),
+                &app_storage,
                 store_identity,
                 policy.automatic,
                 fetch_policy,
@@ -1331,23 +1316,20 @@ pub(super) fn run_transfer_pass(
         return Ok(false);
     }
     let storage = client.app.account_storage(&client.state.label)?;
+    let app_storage = storage.app_storage();
     let now = scheduler_now(&client);
     // Both passes share the ownership boundary. The first scheduled pass
     // must not reclaim a transfer started by its own startup pass.
     if !admission.attempts_reclaimed {
-        if storage
-            .app_storage()
-            .resume_attachment_acquisitions(now, 64)?
-            == 64
-        {
+        if app_storage.resume_attachment_acquisitions(now, 64)? == 64 {
             return Ok(true);
         }
         admission.attempts_reclaimed = true;
     }
-    let policy = storage.app_storage().attachment_download_policy(
+    let policy = app_storage.attachment_download_policy(
         &super::super::attachment_controls::default_policy(&client.app.inner.config),
     )?;
-    let store_identity = storage.app_storage().attachment_store_identity()?;
+    let store_identity = app_storage.attachment_store_identity()?;
     let own_account_id_hex = client
         .app
         .account_home()
@@ -1358,7 +1340,7 @@ pub(super) fn run_transfer_pass(
     let policy_epoch = shared
         .attachment_permissions
         .revocation_epoch(&store_identity);
-    let fetch_policy = storage.app_storage().automatic_fetch_policy()?;
+    let fetch_policy = app_storage.automatic_fetch_policy()?;
     let full = matches!(client, TransferPass::Scheduled(_));
     let mode = client.app.inner.config.attachment_acquisition_mode;
     let automatic = full && policy.automatic;
@@ -1396,7 +1378,7 @@ pub(super) fn run_transfer_pass(
     // publish them; their checkpoints make the readmitted attempt local work.
     // Unknown free space readmits nothing, as it admits nothing below.
     let readmitted = match free {
-        Some(free) => storage.app_storage().readmit_storage_blocked_attachments(
+        Some(free) => app_storage.readmit_storage_blocked_attachments(
             now,
             policy.disk_reserve,
             free,
@@ -1412,9 +1394,7 @@ pub(super) fn run_transfer_pass(
     }
     let more = more || readmitted == ATTACHMENT_ACQUISITION_BATCH_LIMIT;
     let free = free.unwrap_or(0);
-    let candidates = storage
-        .app_storage()
-        .attachment_transfer_candidates(now, 32, automatic)?;
+    let candidates = app_storage.attachment_transfer_candidates(now, 32, automatic)?;
     if candidates.is_empty() {
         admission.waiting = None;
         return Ok(more);
@@ -1436,18 +1416,13 @@ pub(super) fn run_transfer_pass(
     let count = candidates.len();
     for (position, candidate) in candidates.into_iter().enumerate() {
         let started = more || position + 1 < count;
-        let explicit = storage
-            .app_storage()
-            .attachment_request_is_explicit(&candidate)?;
+        let explicit = app_storage.attachment_request_is_explicit(&candidate)?;
         let max = if explicit {
             crate::MAX_FILE_MEDIA_CIPHERTEXT_BYTES
         } else {
             policy.transfer_limit
         };
-        let Some(source) = storage
-            .app_storage()
-            .prepare_attachment_acquisition(&candidate, now)?
-        else {
+        let Some(source) = app_storage.prepare_attachment_acquisition(&candidate, now)? else {
             continue;
         };
         let Some(reference) = reference(
@@ -1455,17 +1430,13 @@ pub(super) fn run_transfer_pass(
             source.source_epoch,
             client.app.inner.config.allow_loopback_blob_endpoints,
         ) else {
-            storage
-                .app_storage()
-                .finish_attachment_preparation(&candidate, now, None)?;
+            app_storage.finish_attachment_preparation(&candidate, now, None)?;
             continue;
         };
         let group = match hex::decode(&source.group_id_hex) {
             Ok(bytes) => GroupId::new(bytes),
             Err(_) => {
-                storage
-                    .app_storage()
-                    .finish_attachment_preparation(&candidate, now, None)?;
+                app_storage.finish_attachment_preparation(&candidate, now, None)?;
                 continue;
             }
         };
@@ -1475,9 +1446,7 @@ pub(super) fn run_transfer_pass(
             }
             client.open_read_state_unit();
             if !client.runtime.ensure_group_hydrated(&group)? {
-                storage
-                    .app_storage()
-                    .defer_attachment_preparation(&candidate, now)?;
+                app_storage.defer_attachment_preparation(&candidate, now)?;
                 continue;
             }
         }
@@ -1485,7 +1454,7 @@ pub(super) fn run_transfer_pass(
             let blocked = shared
                 .attachment_permissions
                 .evaluate_automatic_attachment(
-                    &storage.app_storage(),
+                    &app_storage,
                     &store_identity,
                     &own_account_id_hex,
                     &client.app.inner.config,
@@ -1495,9 +1464,7 @@ pub(super) fn run_transfer_pass(
                     &source.sender,
                 )?;
             if blocked.is_some() {
-                storage
-                    .app_storage()
-                    .park_attachment_permission(&candidate)?;
+                app_storage.park_attachment_permission(&candidate)?;
                 continue;
             }
             let Some(lease) = shared.attachment_permissions.lease_if_unchanged(
@@ -1507,9 +1474,7 @@ pub(super) fn run_transfer_pass(
                 &reference.media_type,
                 policy_epoch,
             ) else {
-                storage
-                    .app_storage()
-                    .park_attachment_permission(&candidate)?;
+                app_storage.park_attachment_permission(&candidate)?;
                 continue;
             };
             Some(lease)
@@ -1521,32 +1486,31 @@ pub(super) fn run_transfer_pass(
         } else {
             LEASE_SECONDS
         });
-        // Content another slot already retains needs no download: attach it
-        // before the download-only gates (disk headroom for a new body,
-        // source-key preparation) can defer or fail this job. The database
-        // records the twin; the blocking task confirms its file is on disk.
-        if storage
-            .app_storage()
-            .attachment_media_twin_recorded(&candidate)?
-        {
+        let claim = || -> Result<_, AppError> {
             if permission.as_ref().is_some_and(|p| !p.allowed()) {
-                continue;
+                return Ok(None);
             }
             if mode == crate::AttachmentAcquisitionMode::HostManaged && !explicit {
-                storage
-                    .app_storage()
-                    .enable_attachment_automatic_history(&candidate)?;
+                app_storage.enable_attachment_automatic_history(&candidate)?;
             }
             let Some(job) =
-                storage
-                    .app_storage()
-                    .claim_attachment_acquisition(&candidate, now, lease_until)?
+                app_storage.claim_attachment_acquisition(&candidate, now, lease_until)?
             else {
-                continue;
+                return Ok(None);
             };
             let media = client
                 .app
                 .account_media_store(&client.state.label, &storage)?;
+            Ok(Some((job, media)))
+        };
+        // Content another slot already retains needs no download: attach it
+        // before the download-only gates (disk headroom for a new body,
+        // source-key preparation) can defer or fail this job. The database
+        // records the twin; the blocking task confirms its file is on disk.
+        if app_storage.attachment_media_twin_recorded(&candidate)? {
+            let Some((job, media)) = claim()? else {
+                continue;
+            };
             let storage = storage.clone();
             let updates = shared.attachment_updates.clone();
             // Claimed: the row leaves Queued.
@@ -1619,14 +1583,12 @@ pub(super) fn run_transfer_pass(
         // automatic-sized object even for explicit work, then enforce actual
         // checkpoint/publication capacity as the transfer grows.
         let reservation = policy.transfer_limit;
-        let recorded = storage
-            .app_storage()
-            .attachment_checkpoint_recorded(&candidate)?;
+        let recorded = app_storage.attachment_checkpoint_recorded(&candidate)?;
         if !capacity(&policy, reservation, recorded, free) {
             // Park it storage-blocked with what admission needs, rather than
             // a timer: readmission releases it once the device can fund it,
             // and it keeps its place meanwhile (mdk#3414).
-            if storage.app_storage().park_attachment_admission(
+            if app_storage.park_attachment_admission(
                 &candidate,
                 admission_need(reservation, recorded),
                 now,
@@ -1642,9 +1604,7 @@ pub(super) fn run_transfer_pass(
             .ok()
             .and_then(|v| v.try_into().ok())
         else {
-            storage
-                .app_storage()
-                .finish_attachment_preparation(&candidate, now, None)?;
+            app_storage.finish_attachment_preparation(&candidate, now, None)?;
             continue;
         };
         // Queued explicit work (Retry, download again) derives a missing
@@ -1653,19 +1613,14 @@ pub(super) fn run_transfer_pass(
         let message = Some(source.message_id_hex.as_str());
         let allow_untrusted_locators = explicit
             || fetch_policy.host_policy == storage_sqlite::AutoFetchHostPolicy::AllowSenderLocators;
-        let prepared = if explicit {
-            client
-                .cache_attachment_source_epoch_secret(&group, &source.message_id_hex, &reference)
-                .and_then(|()| {
-                    client.prepare_background_attachment_download_for_message(
-                        &group,
-                        message,
-                        reference,
-                        max,
-                        allow_untrusted_locators,
-                    )
-                })
-        } else {
+        let prepared = (|| {
+            if explicit {
+                client.cache_attachment_source_epoch_secret(
+                    &group,
+                    &source.message_id_hex,
+                    &reference,
+                )?;
+            }
             client.prepare_background_attachment_download_for_message(
                 &group,
                 message,
@@ -1673,17 +1628,14 @@ pub(super) fn run_transfer_pass(
                 max,
                 allow_untrusted_locators,
             )
-        };
+        })();
         let prepared = match prepared {
             Ok(Some(prepared)) => prepared,
             // Local readiness is not a failed transfer. Defer only this candidate,
             // preserving siblings and their attempts. The deferral streak is
             // bounded: material that never arrives fails the job, not the loop.
             Ok(None) | Err(_) => {
-                if storage
-                    .app_storage()
-                    .defer_attachment_preparation(&candidate, now)?
-                {
+                if app_storage.defer_attachment_preparation(&candidate, now)? {
                     tracing::warn!(
                         target: "marmot_app::runtime",
                         method = "attachment_acquisition",
@@ -1695,24 +1647,9 @@ pub(super) fn run_transfer_pass(
         };
         // A source change replaces the asset token. Claim rechecks the same
         // token/source after preparation, so stale prepared material cannot run.
-        if permission.as_ref().is_some_and(|p| !p.allowed()) {
-            continue;
-        }
-        if mode == crate::AttachmentAcquisitionMode::HostManaged && !explicit {
-            storage
-                .app_storage()
-                .enable_attachment_automatic_history(&candidate)?;
-        }
-        let Some(job) =
-            storage
-                .app_storage()
-                .claim_attachment_acquisition(&candidate, now, lease_until)?
-        else {
+        let Some((job, media)) = claim()? else {
             continue;
         };
-        let media = client
-            .app
-            .account_media_store(&client.state.label, &storage)?;
         let resume = crate::media::attachment_resume::AttachmentResume {
             explicit_permission: Default::default(),
             storage: storage.clone(),
