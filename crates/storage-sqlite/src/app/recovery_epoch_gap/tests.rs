@@ -2,9 +2,11 @@
 
 use super::*;
 use crate::{
-    RecoveryCause, RecoveryCoverageProof, RecoveryCoverageSlice, SqlCipherKey,
-    SqliteAccountStorage, StoredEpochBackfillIntent,
+    RecoveryCause, RecoveryCoverageProof, SqlCipherKey, SqliteAccountStorage,
+    StoredEpochBackfillIntent,
 };
+
+use crate::app::recovery_coverage::fixtures::record;
 
 fn gap(app: &SqliteAppStorage) -> RecoveryDemandTicket {
     app.pending_recovery_demands()
@@ -36,17 +38,15 @@ fn epoch_gap_visits_survive_reopen_and_fence_stale_or_duplicate_work() {
     )
     .unwrap();
     for r in [&route, &other] {
-        app.record_recovery_coverage(
-            &[RecoveryCoverageSlice {
-                route: r,
-                relay,
-                since_seconds: 100,
-                until_seconds: 1000,
-                proof: RecoveryCoverageProof::SweepSlice,
-            }],
+        record(
+            &app,
+            r,
+            relay,
+            100,
             1000,
-        )
-        .unwrap();
+            RecoveryCoverageProof::SweepSlice,
+            1000,
+        );
     }
     let intent = StoredEpochBackfillIntent {
         group_id_hex: "0a".into(),
@@ -277,17 +277,15 @@ fn scoped_epoch_gap_visit_preserves_best_effort_coverage_and_group_delete_purges
     app.widen_recovery_coverage_goals(std::slice::from_ref(&route), 100, CopyFloorReason::Clamp)
         .unwrap();
     for relay in [required, best_effort] {
-        app.record_recovery_coverage(
-            &[RecoveryCoverageSlice {
-                route: &route,
-                relay,
-                since_seconds: 100,
-                until_seconds: 1000,
-                proof: RecoveryCoverageProof::SweepSlice,
-            }],
+        record(
+            &app,
+            &route,
+            relay,
+            100,
             1000,
-        )
-        .unwrap();
+            RecoveryCoverageProof::SweepSlice,
+            1000,
+        );
     }
     app.arm_epoch_backfill_intents(&[StoredEpochBackfillIntent {
         group_id_hex: hex::encode(group.as_slice()),

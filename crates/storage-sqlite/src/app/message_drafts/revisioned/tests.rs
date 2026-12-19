@@ -4,9 +4,7 @@ use crate::SqliteAccountStorage;
 
 #[test]
 fn chat_list_versions_preserve_newer_identical_drafts_and_reject_foreign_owners() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store);
+    let (_store, app) = seeded();
     let initial = app.selected_message_draft(GROUP).unwrap().revision;
     app.save_message_draft(GROUP, "same", None, &[]).unwrap();
     let sending = app.selected_message_draft(GROUP).unwrap().revision;
@@ -90,6 +88,14 @@ fn seed(store: &SqliteAccountStorage) {
         )
         .unwrap();
 }
+
+fn seeded() -> (SqliteAccountStorage, SqliteAppStorage) {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    seed(&store);
+    (store, app)
+}
+
 fn queued(payload: &[u8]) -> QueuedOutboundIntent {
     let group_id = GroupId::new(hex::decode(GROUP).unwrap());
     QueuedOutboundIntent {
@@ -177,9 +183,7 @@ fn attachment() -> StoredMessageDraftAttachment {
 }
 #[test]
 fn conditional_mutations_reject_stale_cross_store_and_failed_attachment_edits() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store);
+    let (store, app) = seeded();
     let initial = app.selected_message_draft(GROUP).unwrap();
     let first = app
         .save_message_draft_if_revision(&initial.revision, "first", None, &[])
@@ -248,9 +252,7 @@ fn conditional_mutations_reject_stale_cross_store_and_failed_attachment_edits() 
 }
 #[test]
 fn selected_metadata_and_keyed_bytes_are_revision_coherent_and_read_only() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store);
+    let (store, app) = seeded();
     let media = attachment();
     app.save_message_draft(GROUP, "voice", None, std::slice::from_ref(&media))
         .unwrap();
@@ -411,9 +413,7 @@ fn accepted_queue_and_draft_clear_commit_together_and_rollback_without_wakeup() 
 }
 #[test]
 fn mismatched_acceptance_cancellation_and_late_acceptance_keep_newer_drafts() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store);
+    let (store, app) = seeded();
     app.save_message_draft(GROUP, "old", None, &[]).unwrap();
     let old = app.selected_message_draft(GROUP).unwrap();
     app.stage_message_draft_submission(&old.revision, "event", b"old")
@@ -508,9 +508,7 @@ fn selected_query_work_ignores_other_drafts_and_attachment_blob_size() {
 }
 #[test]
 fn revision_exhaustion_fails_without_reusing_tokens_or_changing_draft() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store);
+    let (store, app) = seeded();
     app.save_message_draft(GROUP, "before", None, &[]).unwrap();
     let before = app.selected_message_draft(GROUP).unwrap();
     store
@@ -609,9 +607,7 @@ fn selected_draft_debug_redacts_content_identities_and_media_metadata() {
 
 #[test]
 fn cancelling_older_event_preserves_a_replacement_for_the_same_draft_revision() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store);
+    let (store, app) = seeded();
     app.save_message_draft(GROUP, "draft", None, &[]).unwrap();
     let selected = app.selected_message_draft(GROUP).unwrap();
     app.stage_message_draft_submission(&selected.revision, "first", b"first")
@@ -631,9 +627,7 @@ fn cancelling_older_event_preserves_a_replacement_for_the_same_draft_revision() 
 /// removing an id the draft no longer holds changes nothing.
 #[test]
 fn an_update_keeps_attachments_it_does_not_name_and_removes_only_named_ones() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store);
+    let (_store, app) = seeded();
     let inline = |id: &str| {
         StoredMessageDraftAttachmentInput::Inline(StoredMessageDraftAttachment {
             id: id.into(),

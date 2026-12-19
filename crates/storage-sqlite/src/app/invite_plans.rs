@@ -424,54 +424,30 @@ impl SqliteAppStorage {
         let conn = self.lock()?;
         // A chat's plans include those created on earlier hops of its `ReInit` chain.
         let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(&conn, group_id_hex)?;
-        let mut stmt = conn
-            .prepare_cached(&format!(
+        load_plans(
+            &conn,
+            &format!(
                 "SELECT {PLAN_COLUMNS} FROM app_invite_plans
                  WHERE {}
                  ORDER BY created_at_ms ASC, plan_id ASC",
                 crate::app::reinit_lineage::group_in_clause("group_id_hex", chain.len())
-            ))
-            .storage()?;
-        let headers = stmt
-            .query_map(rusqlite::params_from_iter(&chain), decode_plan_row)
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?
-            .into_iter()
-            .collect::<StorageResult<Vec<_>>>()?;
-        headers
-            .into_iter()
-            .map(|header| {
-                let members = load_plan_members(&conn, &header.plan_id)?;
-                Ok(assemble_plan(header, members))
-            })
-            .collect()
+            ),
+            rusqlite::params_from_iter(&chain),
+        )
     }
 
     /// List every active invite plan across all groups, oldest first.
     pub fn list_active_invite_plans(&self) -> StorageResult<Vec<StoredInvitePlan>> {
         let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare_cached(&format!(
+        load_plans(
+            &conn,
+            &format!(
                 "SELECT {PLAN_COLUMNS} FROM app_invite_plans
                  WHERE status = 'active'
                  ORDER BY next_attempt_at_ms ASC, created_at_ms ASC, plan_id ASC"
-            ))
-            .storage()?;
-        let headers = stmt
-            .query_map([], decode_plan_row)
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?
-            .into_iter()
-            .collect::<StorageResult<Vec<_>>>()?;
-        headers
-            .into_iter()
-            .map(|header| {
-                let members = load_plan_members(&conn, &header.plan_id)?;
-                Ok(assemble_plan(header, members))
-            })
-            .collect()
+            ),
+            [],
+        )
     }
 
     /// Whether `group_id_hex` currently has an active durable invite plan.
@@ -493,26 +469,15 @@ impl SqliteAppStorage {
     /// `worker_due` without loading member rows or pending batch JSON.
     pub fn active_invite_plan_schedules(&self) -> StorageResult<Vec<ActiveInvitePlanSchedule>> {
         let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT plan_id, group_id_hex, next_attempt_at_ms, in_flight_commit_id_hex
+        let rows = crate::app::query_rows::<(String, String, i64, Option<String>)>(
+            &conn,
+            "SELECT plan_id, group_id_hex, next_attempt_at_ms, in_flight_commit_id_hex
                  FROM app_invite_plans
                  WHERE status = 'active'
                  ORDER BY next_attempt_at_ms ASC, created_at_ms ASC, plan_id ASC",
-            )
-            .storage()?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                ))
-            })
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?;
+            [],
+            |row| row.try_into(),
+        )?;
         rows.into_iter()
             .map(
                 |(plan_id, group_id_hex, next_attempt_at_ms, in_flight_commit_id_hex)| {
@@ -758,6 +723,23 @@ fn prune_terminal_invite_plans_tx(tx: &rusqlite::Connection) -> StorageResult<()
     Ok(())
 }
 
+fn load_plans(
+    conn: &rusqlite::Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> StorageResult<Vec<StoredInvitePlan>> {
+    let headers = crate::app::query_rows(conn, sql, params, decode_plan_row)?
+        .into_iter()
+        .collect::<StorageResult<Vec<_>>>()?;
+    headers
+        .into_iter()
+        .map(|header| {
+            let members = load_plan_members(conn, &header.plan_id)?;
+            Ok(assemble_plan(header, members))
+        })
+        .collect()
+}
+
 fn decode_plan_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StorageResult<PlanRowFields>> {
     let plan_id: String = row.get(0)?;
     let group_id_hex: String = row.get(1)?;
@@ -851,34 +833,28 @@ fn load_plan_members(
     conn: &rusqlite::Connection,
     plan_id: &str,
 ) -> StorageResult<Vec<StoredInvitePlanMember>> {
-    let mut stmt = conn
-        .prepare_cached(
-            "SELECT position, account_id_hex, initial_admin, tree_mode, status,
+    let rows = crate::app::query_rows::<(
+        i64,
+        String,
+        bool,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        i64,
+    )>(
+        conn,
+        "SELECT position, account_id_hex, initial_admin, tree_mode, status,
                     commit_id_hex, failure_kind, failure_artifact, failure_size_class,
                     updated_at_ms
              FROM app_invite_plan_members
              WHERE plan_id = ?1
              ORDER BY position ASC, account_id_hex ASC",
-        )
-        .storage()?;
-    let rows = stmt
-        .query_map(params![plan_id], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, bool>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, Option<String>>(5)?,
-                row.get::<_, Option<String>>(6)?,
-                row.get::<_, Option<String>>(7)?,
-                row.get::<_, Option<String>>(8)?,
-                row.get::<_, i64>(9)?,
-            ))
-        })
-        .storage()?
-        .collect::<Result<Vec<_>, _>>()
-        .storage()?;
+        params![plan_id],
+        |row| row.try_into(),
+    )?;
     rows.into_iter()
         .map(
             |(
