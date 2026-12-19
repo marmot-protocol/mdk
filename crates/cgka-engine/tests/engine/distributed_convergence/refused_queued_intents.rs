@@ -235,7 +235,7 @@ fn an_invite_with_a_bad_key_package_signature_is_refused_before_it_is_queued() {
     let mut carol = build_client_with_storage_and_clock(b"carol", carol_storage.clone(), clock);
     let (mut dave, _dave_storage) = build_client(b"dave");
     let group_id = create_reservation_test_group(&mut alice, &mut carol, "bad-key-package");
-    let rename = alice_rename_commit(&mut alice, &group_id, "unsettled");
+    let rename = routed_rename_commit(&mut alice, &group_id, "unsettled");
     assert!(matches!(
         carol.ingest(rename).unwrap(),
         IngestOutcome::Buffered { .. }
@@ -255,27 +255,12 @@ fn an_invite_with_a_bad_key_package_signature_is_refused_before_it_is_queued() {
         "{sent:?}"
     );
     assert!(
-        carol_storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
-            .is_empty(),
+        queued_intents(&carol_storage, &group_id).is_empty(),
         "nothing was queued"
     );
-    let valid = carol
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![valid_key_package],
-            initial_admins: vec![],
-        })
-        .unwrap();
+    let valid = send_invite(&mut carol, &group_id, valid_key_package);
     assert!(matches!(valid, SendResult::Queued { .. }), "{valid:?}");
-    assert_eq!(
-        carol_storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(queued_intents(&carol_storage, &group_id).len(), 1);
 }
 
 /// A retired agent stream start (kind 1200) queued before an upgrade is
@@ -288,7 +273,7 @@ fn a_queued_retired_stream_start_is_retired_not_published() {
     let carol_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut carol = build_client_with_storage_and_clock(b"carol", carol_storage.clone(), clock);
     let group_id = create_reservation_test_group(&mut alice, &mut carol, "stream-start");
-    let rename = alice_rename_commit(&mut alice, &group_id, "unsettled");
+    let rename = routed_rename_commit(&mut alice, &group_id, "unsettled");
     assert!(matches!(
         carol.ingest(rename).unwrap(),
         IngestOutcome::Buffered { .. }
@@ -332,9 +317,7 @@ fn a_queued_retired_stream_start_is_retired_not_published() {
         )),
         "{events:?}"
     );
-    let queued_ids = carol_storage
-        .list_queued_outbound_intents(&group_id)
-        .unwrap()
+    let queued_ids = queued_intents(&carol_storage, &group_id)
         .into_iter()
         .map(|record| record.id)
         .collect::<Vec<_>>();
@@ -384,16 +367,7 @@ fn a_queued_message_not_for_a_new_member_is_refused_once_the_add_merges() {
         None,
     ));
     let dave_kp = dave.fresh_key_package().unwrap();
-    let (add, pending) = evolution(
-        alice
-            .send(SendIntent::Invite {
-                group_id: group_id.clone(),
-                key_packages: vec![dave_kp],
-                initial_admins: vec![],
-            })
-            .unwrap(),
-    );
-    alice.confirm_published(pending).unwrap();
+    let add = publish_invite(&mut alice, &group_id, dave_kp);
     assert!(matches!(
         carol.ingest(route(add, &group_id)).unwrap(),
         IngestOutcome::Buffered { .. }
@@ -433,9 +407,7 @@ fn a_queued_message_not_for_a_new_member_is_refused_once_the_add_merges() {
         );
     }
     assert!(
-        carol_storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
+        queued_intents(&carol_storage, &group_id)
             .iter()
             .all(|record| record.id != outbox_intent && record.id != sent_intent),
         "the refused messages are no longer queued"
