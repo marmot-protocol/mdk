@@ -20,6 +20,56 @@ fn route_for(idx: u16) -> Route {
     Route::Group(group_id_for(idx))
 }
 
+fn all_debt_policy() -> RecoveryRunnerPolicy {
+    RecoveryRunnerPolicy {
+        wake_scope: WakeScope::AllDebt,
+        ..test_policy()
+    }
+}
+
+fn fenced_host(
+    account: &Account,
+    clock: &Clock,
+    relays: &[&Arc<ModelRelay>],
+    routes: &[Route],
+    requested: u64,
+    since: u64,
+    oldest: u64,
+) -> Arc<TestHost> {
+    let urls: Vec<_> = relays.iter().map(|relay| relay.url).collect();
+    let required = routes.iter().map(|route| required(route, &urls)).collect();
+    let host = TestHost::new(account, clock, required, relays);
+    for route in routes {
+        for url in &urls {
+            host.tails.stand(route, url, requested);
+        }
+    }
+    let mut counts = Vec::new();
+    for url in urls {
+        for chunk in routes.chunks(50) {
+            counts.push(LiveCount {
+                routes: chunk.to_vec(),
+                relay: url.to_owned(),
+                since,
+                oldest_seen: Some(oldest),
+            });
+        }
+    }
+    host.set_counts(counts);
+    host
+}
+
+fn reopen_debt(account: &Account, route: &Route, since: u64) {
+    account
+        .app
+        .uncover_recovery_coverage(
+            std::slice::from_ref(route),
+            since,
+            storage_sqlite::CopyFloorReason::Loss,
+        )
+        .unwrap();
+}
+
 /// Multiple required relays + NIP-77 comparison:
 /// Under `WakeScope::AllDebt`, active background groups with actual buffered
 /// live frames (`survey.held_frames`) placed at the end of a 64-group keyspace
@@ -57,47 +107,29 @@ async fn recovery_runner_prioritizes_active_held_frames_over_quiet_fenced_groups
         .with_events(vec![msg_a, msg_b])
         .build();
 
-    let mut routes = Vec::with_capacity(usize::from(GROUPS));
-    let mut all_routes = Vec::with_capacity(usize::from(GROUPS));
-    for idx in 0..GROUPS {
-        let route = route_for(idx);
-        account.goal(&route, floor);
-        for relay in [RELAY, OTHER_RELAY] {
-            account.live_boundary(&route, relay, floor, since - 1);
-            account.rechecked(&route, relay, t0);
-        }
-        routes.push(required(&route, &[RELAY, OTHER_RELAY]));
-        all_routes.push(route);
-    }
-
-    let host = TestHost::new(&account, &clock, routes, &[&relay_a, &relay_b]);
+    let all_routes: Vec<_> = (0..GROUPS).map(route_for).collect();
     for route in &all_routes {
-        host.tails.stand(route, RELAY, requested);
-        host.tails.stand(route, OTHER_RELAY, requested);
-    }
-
-    let mut counts = Vec::new();
-    for relay in [RELAY, OTHER_RELAY] {
-        for chunk in all_routes.chunks(50) {
-            counts.push(LiveCount {
-                routes: chunk.to_vec(),
-                relay: relay.to_owned(),
-                since,
-                oldest_seen: Some(oldest),
-            });
+        account.goal(route, floor);
+        for relay in [RELAY, OTHER_RELAY] {
+            account.live_boundary(route, relay, floor, since - 1);
+            account.rechecked(route, relay, t0);
         }
     }
-    host.set_counts(counts);
+    let host = fenced_host(
+        &account,
+        &clock,
+        &[&relay_a, &relay_b],
+        &all_routes,
+        requested,
+        since,
+        oldest,
+    );
     host.set_held_frames(BTreeSet::from([
         active_route_a.clone(),
         active_route_b.clone(),
     ]));
 
-    let policy = RecoveryRunnerPolicy {
-        wake_scope: WakeScope::AllDebt,
-        ..test_policy()
-    };
-    let (mut runner, _handle) = runner(&host, policy);
+    let (mut runner, _handle) = runner(&host, all_debt_policy());
 
     let active_has_debt = || {
         [&active_route_a, &active_route_b].into_iter().any(|route| {
@@ -184,38 +216,24 @@ async fn recovery_runner_finishes_two_range_active_held_frames_before_quiet_fenc
         .with_events(vec![offline_msg])
         .build();
 
-    let mut routes = Vec::with_capacity(usize::from(GROUPS));
-    let mut all_routes = Vec::with_capacity(usize::from(GROUPS));
-    for idx in 0..GROUPS {
-        let route = route_for(idx);
-        account.goal(&route, old_hole_since);
-        account.live_boundary(&route, RELAY, old_hole_until + 1, recent_since - 1);
-        account.rechecked(&route, RELAY, t0);
-        routes.push(required(&route, &[RELAY]));
-        all_routes.push(route);
-    }
-
-    let host = TestHost::new(&account, &clock, routes, &[&relay_a]);
+    let all_routes: Vec<_> = (0..GROUPS).map(route_for).collect();
     for route in &all_routes {
-        host.tails.stand(route, RELAY, requested);
+        account.goal(route, old_hole_since);
+        account.live_boundary(route, RELAY, old_hole_until + 1, recent_since - 1);
+        account.rechecked(route, RELAY, t0);
     }
-    let counts = all_routes
-        .chunks(50)
-        .map(|chunk| LiveCount {
-            routes: chunk.to_vec(),
-            relay: RELAY.to_owned(),
-            since: recent_since,
-            oldest_seen: Some(oldest),
-        })
-        .collect();
-    host.set_counts(counts);
+    let host = fenced_host(
+        &account,
+        &clock,
+        &[&relay_a],
+        &all_routes,
+        requested,
+        recent_since,
+        oldest,
+    );
     host.set_held_frames(BTreeSet::from([active_route.clone()]));
 
-    let policy = RecoveryRunnerPolicy {
-        wake_scope: WakeScope::AllDebt,
-        ..test_policy()
-    };
-    let (mut runner, _handle) = runner(&host, policy);
+    let (mut runner, _handle) = runner(&host, all_debt_policy());
 
     let mut active_steps = 0usize;
     while !account.debt(&active_route, RELAY, requested - 1).is_empty() {
@@ -394,23 +412,15 @@ async fn recovery_runner_demoted_active_held_frames_yields_to_quiet_fenced_group
     account.live_boundary(&slow_active, RELAY, floor, t0 - 41);
     account.live_boundary(&quiet_fenced, RELAY, floor, t0 - 41);
 
-    let host = TestHost::new(
+    let host = fenced_host(
         &account,
         &clock,
-        vec![
-            required(&slow_active, &[RELAY]),
-            required(&quiet_fenced, &[RELAY]),
-        ],
         &[&relay],
-    );
-    host.tails.stand(&slow_active, RELAY, requested);
-    host.tails.stand(&quiet_fenced, RELAY, requested);
-    host.set_counts(vec![LiveCount {
-        routes: vec![slow_active.clone(), quiet_fenced.clone()],
-        relay: RELAY.to_owned(),
+        &[slow_active.clone(), quiet_fenced.clone()],
+        requested,
         since,
-        oldest_seen: Some(oldest),
-    }]);
+        oldest,
+    );
     host.set_held_frames(BTreeSet::from([slow_active.clone()]));
 
     let mut policy = test_policy();
@@ -424,14 +434,7 @@ async fn recovery_runner_demoted_active_held_frames_yields_to_quiet_fenced_group
     let (mut runner, _handle) = runner(&host, policy);
 
     for expected_streak in 1..=2 {
-        account
-            .app
-            .uncover_recovery_coverage(
-                std::slice::from_ref(&slow_active),
-                t0 - 40,
-                storage_sqlite::CopyFloorReason::Loss,
-            )
-            .unwrap();
+        reopen_debt(&account, &slow_active, t0 - 40);
         let ran_unit = ran(runner.step().await);
         assert_eq!(ran_unit.key.route, slow_active);
         let sched = account
@@ -445,14 +448,7 @@ async fn recovery_runner_demoted_active_held_frames_yields_to_quiet_fenced_group
     // Reopen debt on `slow_active` while it STILL has `held_frames`: now that
     // `route_demoted == true`, `quiet_fenced` (Class 3) MUST run ahead of
     // demoted `slow_active` (Class 5).
-    account
-        .app
-        .uncover_recovery_coverage(
-            std::slice::from_ref(&slow_active),
-            t0 - 40,
-            storage_sqlite::CopyFloorReason::Loss,
-        )
-        .unwrap();
+    reopen_debt(&account, &slow_active, t0 - 40);
     let next = ran(runner.step().await);
     assert_eq!(
         next.key.route, quiet_fenced,
@@ -493,29 +489,19 @@ async fn recovery_runner_continuously_active_held_frames_cannot_starve_quiet_fen
         account.live_boundary(route, RELAY, floor, since - 1);
     }
 
-    let host = TestHost::new(
+    let host = fenced_host(
         &account,
         &clock,
-        vec![
-            required(&noisy_active, &[RELAY]),
-            required(&stalled_active, &[RELAY]),
-            required(&quiet_fenced, &[RELAY]),
-        ],
         &[&relay],
-    );
-    for route in [&noisy_active, &stalled_active, &quiet_fenced] {
-        host.tails.stand(route, RELAY, requested);
-    }
-    host.set_counts(vec![LiveCount {
-        routes: vec![
+        &[
             noisy_active.clone(),
             stalled_active.clone(),
             quiet_fenced.clone(),
         ],
-        relay: RELAY.to_owned(),
+        requested,
         since,
-        oldest_seen: Some(oldest),
-    }]);
+        oldest,
+    );
     host.set_held_frames(BTreeSet::from([
         noisy_active.clone(),
         stalled_active.clone(),
@@ -529,14 +515,7 @@ async fn recovery_runner_continuously_active_held_frames_cannot_starve_quiet_fen
     let first = ran(runner.step().await);
     assert!(first.key.route == noisy_active || first.key.route == stalled_active);
     if first.key.route == noisy_active {
-        account
-            .app
-            .uncover_recovery_coverage(
-                std::slice::from_ref(&noisy_active),
-                since,
-                storage_sqlite::CopyFloorReason::Loss,
-            )
-            .unwrap();
+        reopen_debt(&account, &noisy_active, since);
     }
     let second = ran(runner.step().await);
     assert!(second.key.route == noisy_active || second.key.route == stalled_active);
@@ -545,28 +524,14 @@ async fn recovery_runner_continuously_active_held_frames_cannot_starve_quiet_fen
         "within Class 2, round-robin serves both active groups before repeating"
     );
 
-    account
-        .app
-        .uncover_recovery_coverage(
-            std::slice::from_ref(&noisy_active),
-            since,
-            storage_sqlite::CopyFloorReason::Loss,
-        )
-        .unwrap();
+    reopen_debt(&account, &noisy_active, since);
     let third = ran(runner.step().await);
     assert_eq!(third.key.route, noisy_active);
 
     // Even with newly uncovered debt while still in `held_frames`,
     // `noisy_active` has hit its per-route hourly quota and `stalled_active`
     // is backed off -> `quiet_fenced` runs immediately.
-    account
-        .app
-        .uncover_recovery_coverage(
-            std::slice::from_ref(&noisy_active),
-            since,
-            storage_sqlite::CopyFloorReason::Loss,
-        )
-        .unwrap();
+    reopen_debt(&account, &noisy_active, since);
     let fourth = ran(runner.step().await);
     assert_eq!(
         fourth.key.route, quiet_fenced,
@@ -603,25 +568,15 @@ async fn recovery_runner_held_frames_only_wake_scope_still_skips_quiet_fenced_gr
         account.rechecked(route, RELAY, t0);
     }
 
-    let host = TestHost::new(
+    let host = fenced_host(
         &account,
         &clock,
-        vec![
-            required(&active, &[RELAY]),
-            required(&quiet_a, &[RELAY]),
-            required(&quiet_b, &[RELAY]),
-        ],
         &[&relay],
-    );
-    for route in [&active, &quiet_a, &quiet_b] {
-        host.tails.stand(route, RELAY, requested);
-    }
-    host.set_counts(vec![LiveCount {
-        routes: vec![active.clone(), quiet_a.clone(), quiet_b.clone()],
-        relay: RELAY.to_owned(),
+        &[active.clone(), quiet_a.clone(), quiet_b.clone()],
+        requested,
         since,
-        oldest_seen: Some(oldest),
-    }]);
+        oldest,
+    );
     host.set_held_frames(BTreeSet::from([active.clone()]));
 
     let policy = RecoveryRunnerPolicy {
@@ -651,65 +606,84 @@ async fn recovery_runner_held_frames_only_wake_scope_still_skips_quiet_fenced_gr
 /// both open windows share the same fence state, they still batch normally.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_runner_separates_mixed_fence_open_windows_and_preserves_audit_purpose() {
-    for fenced_has_smaller_debt in [true, false] {
+    for (first, second, hours, both_fenced) in [
+        (1, 2, [2, 3], false),
+        (1, 2, [3, 2], false),
+        (10, 11, [2, 2], true),
+    ] {
         let account = account();
         let clock = Clock::frozen(1_760_000_000);
         let t0 = clock.now();
-        let since = t0 - HOUR;
-        let oldest = t0 - 25 * 60;
         let requested = t0 - 20 * 60;
-
-        let fenced_route = group(1);
-        let unfenced_route = group(2);
-        let fenced_group_id = vec![1u8; 16];
-        let unfenced_group_id = vec![2u8; 16];
+        let routes = [group(first), group(second)];
+        let group_ids = [vec![first; 16], vec![second; 16]];
 
         // Swap which open conversation has smaller debt (2h vs 3h) while
         // keeping both windows overlapping on `[t0 - 2h, requested - 1]` so
         // each direction exercises the other route as batch primary.
-        if fenced_has_smaller_debt {
-            account.goal(&fenced_route, t0 - 2 * HOUR);
-            account.goal(&unfenced_route, t0 - 3 * HOUR);
-        } else {
-            account.goal(&fenced_route, t0 - 3 * HOUR);
-            account.goal(&unfenced_route, t0 - 2 * HOUR);
+        for (route, hours) in routes.iter().zip(hours) {
+            account.goal(route, t0 - hours * HOUR);
         }
-        account.rechecked(&fenced_route, RELAY, t0);
-        account.rechecked(&unfenced_route, RELAY, t0);
-
+        for route in &routes {
+            account.rechecked(route, RELAY, t0);
+        }
         let relay = ModelRelay::new(RELAY, caps(500, true))
             .with_group_batching()
             .build();
-        let host = TestHost::new(
-            &account,
-            &clock,
-            vec![
-                RunnerRoute {
-                    window: true,
-                    group_id: Some(fenced_group_id.clone()),
-                    ..required(&fenced_route, &[RELAY])
-                },
-                RunnerRoute {
-                    window: true,
-                    group_id: Some(unfenced_group_id.clone()),
-                    ..required(&unfenced_route, &[RELAY])
-                },
-            ],
-            &[&relay],
-        );
-        host.tails.stand(&fenced_route, RELAY, requested);
-        host.tails.stand(&unfenced_route, RELAY, requested);
-        // Only `fenced_route` carries a quiet fence (no buffered live frames).
+        let windows = routes
+            .iter()
+            .zip(&group_ids)
+            .map(|(route, id)| RunnerRoute {
+                window: true,
+                group_id: Some(id.clone()),
+                ..required(route, &[RELAY])
+            })
+            .collect();
+        let host = TestHost::new(&account, &clock, windows, &[&relay]);
+        for route in &routes {
+            host.tails.stand(route, RELAY, requested);
+        }
         host.set_counts(vec![LiveCount {
-            routes: vec![fenced_route.clone()],
+            routes: if both_fenced {
+                routes.to_vec()
+            } else {
+                vec![routes[0].clone()]
+            },
             relay: RELAY.to_owned(),
-            since,
-            oldest_seen: Some(oldest),
+            since: t0 - HOUR,
+            oldest_seen: Some(t0 - 25 * 60),
         }]);
 
         let (mut runner, _handle) = runner(&host, test_policy());
         run_until_idle(&mut runner, 10).await;
 
+        // Matching fence states still batch and attribute `Fenced` to both entries.
+        if both_fenced {
+            let batches = relay.batch_queries();
+            assert_eq!(
+                batches.len(),
+                1,
+                "two quiet-fenced open windows with overlapping debt must still batch"
+            );
+            assert_eq!(batches[0].nostr_group_ids.len(), 2);
+            let audited = host.take_audited();
+            for group_id in &group_ids {
+                assert!(audited.iter().any(|(group, kind)| {
+                    group.as_deref() == Some(group_id.as_slice())
+                        && matches!(
+                            kind,
+                            AuditEventKind::RecoveryRunnerFetched {
+                                purpose: RecoveryRunnerPurpose::Fenced,
+                                ..
+                            }
+                        )
+                }));
+            }
+
+            continue;
+        }
+        let fenced_has_smaller_debt = hours[0] < hours[1];
+        let [fenced_group_id, unfenced_group_id] = group_ids;
         assert!(
             relay.batch_queries().is_empty(),
             "mixed-fence open windows must not share a sweep batch (fenced_has_smaller_debt={fenced_has_smaller_debt})"
@@ -746,76 +720,5 @@ async fn recovery_runner_separates_mixed_fence_open_windows_and_preserves_audit_
             vec![RecoveryRunnerPurpose::Debt],
             "unfenced open window must record Debt (fenced_has_smaller_debt={fenced_has_smaller_debt})"
         );
-    }
-
-    // Matching fence states on two open windows still batch together cleanly
-    // and attribute `Fenced` to both entries.
-    let account = account();
-    let clock = Clock::frozen(1_760_000_000);
-    let t0 = clock.now();
-    let since = t0 - HOUR;
-    let oldest = t0 - 25 * 60;
-    let requested = t0 - 20 * 60;
-
-    let open_a = group(10);
-    let open_b = group(11);
-    let group_a = vec![10u8; 16];
-    let group_b = vec![11u8; 16];
-    account.goal(&open_a, t0 - 2 * HOUR);
-    account.goal(&open_b, t0 - 2 * HOUR);
-    account.rechecked(&open_a, RELAY, t0);
-    account.rechecked(&open_b, RELAY, t0);
-
-    let relay = ModelRelay::new(RELAY, caps(500, true))
-        .with_group_batching()
-        .build();
-    let host = TestHost::new(
-        &account,
-        &clock,
-        vec![
-            RunnerRoute {
-                window: true,
-                group_id: Some(group_a.clone()),
-                ..required(&open_a, &[RELAY])
-            },
-            RunnerRoute {
-                window: true,
-                group_id: Some(group_b.clone()),
-                ..required(&open_b, &[RELAY])
-            },
-        ],
-        &[&relay],
-    );
-    host.tails.stand(&open_a, RELAY, requested);
-    host.tails.stand(&open_b, RELAY, requested);
-    host.set_counts(vec![LiveCount {
-        routes: vec![open_a.clone(), open_b.clone()],
-        relay: RELAY.to_owned(),
-        since,
-        oldest_seen: Some(oldest),
-    }]);
-
-    let (mut runner, _handle) = runner(&host, test_policy());
-    run_until_idle(&mut runner, 10).await;
-
-    let batches = relay.batch_queries();
-    assert_eq!(
-        batches.len(),
-        1,
-        "two quiet-fenced open windows with overlapping debt must still batch"
-    );
-    assert_eq!(batches[0].nostr_group_ids.len(), 2);
-    let audited = host.take_audited();
-    for group_id in [&group_a, &group_b] {
-        assert!(audited.iter().any(|(group, kind)| {
-            group.as_deref() == Some(group_id.as_slice())
-                && matches!(
-                    kind,
-                    AuditEventKind::RecoveryRunnerFetched {
-                        purpose: RecoveryRunnerPurpose::Fenced,
-                        ..
-                    }
-                )
-        }));
     }
 }

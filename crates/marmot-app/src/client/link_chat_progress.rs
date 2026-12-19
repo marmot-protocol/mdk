@@ -82,10 +82,7 @@ fn participating(entry: &DeviceEntryV1) -> bool {
 impl AppClient {
     pub(super) fn prune_link_chat_progress(&mut self, now: u64) -> Result<(), AppError> {
         if now >= self.link_chat_progress.prune_at {
-            self.app
-                .account_storage(&self.state.label)?
-                .app_storage()
-                .prune_link_chat_progress(now)?;
+            self.app_storage()?.prune_link_chat_progress(now)?;
             self.link_chat_progress
                 .links
                 .retain(|_, p| p.report.expires_at > now);
@@ -112,7 +109,7 @@ impl AppClient {
             .collect();
         tokens.sort_unstable();
         let now = unix_now_seconds();
-        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let storage = self.app_storage()?;
         let slot_hex = hex::encode(slot);
         let report = LinkChatReport {
             slot: slot_hex.clone(),
@@ -130,23 +127,23 @@ impl AppClient {
         let schedule = &mut self.link_chat_progress.links;
         if schedule.get(&key).is_none_or(|last| last.report != report) {
             let revision = storage.save_link_chat_report(&group, &report)?;
-            let restart = schedule.get(&key).is_none_or(|last| {
-                last.revision != revision || last.report.link_ref != report.link_ref
-            });
-            let cursor = schedule.entry(key.clone()).or_insert_with(|| Publication {
-                report: report.clone(),
-                revision,
-                next_page: 0,
-                due: 0,
-                repeat_after: RESEND_SECS,
-            });
-            if restart {
-                cursor.next_page = 0;
-                cursor.due = 0;
-                cursor.repeat_after = RESEND_SECS;
+            if let Some(cursor) = schedule.get_mut(&key)
+                && cursor.revision == revision
+                && cursor.report.link_ref == report.link_ref
+            {
+                cursor.report = report;
+            } else {
+                schedule.insert(
+                    key.clone(),
+                    Publication {
+                        report,
+                        revision,
+                        next_page: 0,
+                        due: 0,
+                        repeat_after: RESEND_SECS,
+                    },
+                );
             }
-            cursor.report = report;
-            cursor.revision = revision;
             self.device_link_changed = true;
         }
         let cursor = &schedule[&key];
@@ -255,7 +252,7 @@ impl AppClient {
         let Some(from) = entry.linked_by else {
             return Ok(());
         };
-        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let storage = self.app_storage()?;
         let group_hex = hex::encode(group.as_slice());
         let confirmed = storage
             .device_group(&group_hex)?
@@ -290,7 +287,7 @@ impl AppClient {
         &mut self,
         now: u64,
     ) -> Result<Vec<LinkChatProgress>, AppError> {
-        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let storage = self.app_storage()?;
         if !storage.has_link_chat_progress(now)? {
             return Ok(Vec::new());
         }
@@ -344,7 +341,7 @@ impl AppClient {
     ) -> Result<Option<LinkChatProgress>, AppError> {
         // The pairing drive compares snapshots after each delivery. Read and
         // validate the inventory only after a page changes or this client opens.
-        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let storage = self.app_storage()?;
         let cached = &mut self.link_chat_progress.received;
         let Some(report) = storage.received_link_chat_report(group, link_ref, now)? else {
             *cached = None;
