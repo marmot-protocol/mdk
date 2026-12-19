@@ -286,13 +286,9 @@ pub fn collect_lane_observation(
 
     let mut wall_clock_us = 0_u64;
     let mut cpu_us = 0_u64;
-    let mut peak_rss_bytes = 0_u64;
-    let mut executed_cases = 0_u64;
-    let mut flaky_cases = 0_u64;
-    let mut flake_retries = 0_u64;
+    let mut observation = CampaignLaneObservationV1::default();
     let mut failed_steps = Vec::new();
     for step in steps {
-        step.validate()?;
         let (Some(user_cpu_us), Some(system_cpu_us), Some(step_peak_rss_bytes)) =
             (step.user_cpu_us, step.system_cpu_us, step.peak_rss_bytes)
         else {
@@ -305,26 +301,23 @@ pub fn collect_lane_observation(
         cpu_us = cpu_us
             .saturating_add(user_cpu_us)
             .saturating_add(system_cpu_us);
-        peak_rss_bytes = peak_rss_bytes.max(step_peak_rss_bytes);
-        executed_cases = executed_cases.saturating_add(step.executed_cases);
-        flaky_cases = flaky_cases.saturating_add(step.flaky_cases);
-        flake_retries = flake_retries.saturating_add(step.flake_retries);
+        observation.peak_rss_bytes = observation.peak_rss_bytes.max(step_peak_rss_bytes);
+        observation.executed_cases = observation
+            .executed_cases
+            .saturating_add(step.executed_cases);
+        observation.flaky_cases = observation.flaky_cases.saturating_add(step.flaky_cases);
+        observation.flake_retries = observation.flake_retries.saturating_add(step.flake_retries);
         if !step.succeeded() {
             failed_steps.push(step.name);
         }
     }
 
+    observation.wall_clock_seconds = micros_to_seconds_ceil(wall_clock_us);
+    observation.cpu_seconds = micros_to_seconds_ceil(cpu_us);
+    observation.disk_bytes = measure_roots(disk_roots, false)?;
+    observation.artifact_bytes = measure_roots(&artifact_roots, true)?;
     Ok(CollectedLaneObservationV1 {
-        observation: CampaignLaneObservationV1 {
-            wall_clock_seconds: micros_to_seconds_ceil(wall_clock_us),
-            cpu_seconds: micros_to_seconds_ceil(cpu_us),
-            peak_rss_bytes,
-            disk_bytes: measure_roots(disk_roots, false)?,
-            artifact_bytes: measure_roots(&artifact_roots, true)?,
-            executed_cases,
-            flaky_cases,
-            flake_retries,
-        },
+        observation,
         failed_steps,
     })
 }
@@ -344,12 +337,7 @@ pub fn write_lane_observation_private(
 fn read_step_observations(
     step_dir: &Path,
 ) -> Result<Vec<CampaignLaneStepObservationV1>, RunnerError> {
-    let mut paths = fs::read_dir(step_dir)
-        .map_err(|error| RunnerError::environment("lane_step_directory", error))?
-        .map(|entry| entry.map(|entry| entry.path()))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| RunnerError::environment("lane_step_directory", error))?;
-    paths.sort();
+    let paths = crate::sorted_step_paths(step_dir, "lane_step_directory")?;
     let mut steps = Vec::new();
     let mut names = BTreeSet::new();
     for path in paths {

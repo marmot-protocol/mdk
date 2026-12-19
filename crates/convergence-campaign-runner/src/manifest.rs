@@ -250,13 +250,7 @@ impl DistributedCampaignManifestV1 {
                 "distributed campaigns require at least two participants",
             ));
         }
-        if self.scenario.sha256.len() != 64
-            || !self
-                .scenario
-                .sha256
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit())
-        {
+        if !is_sha256(&self.scenario.sha256) {
             return Err(RunnerError::validation(
                 "scenario_digest",
                 "scenario sha256 must be 64 hexadecimal characters",
@@ -266,9 +260,7 @@ impl DistributedCampaignManifestV1 {
             .scenario
             .canonical_ir_sha256
             .as_ref()
-            .is_some_and(|digest| {
-                digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit())
-            })
+            .is_some_and(|digest| !is_sha256(digest))
         {
             return Err(RunnerError::validation(
                 "canonical_scenario_ir_digest",
@@ -327,19 +319,14 @@ impl DistributedCampaignManifestV1 {
                         "container images and argv commands must be non-empty",
                     ));
                 }
-                if container.enable_retained_relay_control
-                    && container.relay_command.first().map(String::as_str)
-                        != Some("cgka-conformance-relay")
-                {
+                let repo_relay = container.relay_command[0] == "cgka-conformance-relay";
+                if container.enable_retained_relay_control && !repo_relay {
                     return Err(RunnerError::validation(
                         "retained_relay_control_command",
                         "file-backed retained relay control requires the repo-owned cgka-conformance-relay command",
                     ));
                 }
-                if container.enable_blossom_sidecar
-                    && container.relay_command.first().map(String::as_str)
-                        != Some("cgka-conformance-relay")
-                {
+                if container.enable_blossom_sidecar && !repo_relay {
                     return Err(RunnerError::validation(
                         "blossom_sidecar_command",
                         "isolated Blossom sidecar requires the repo-owned cgka-conformance-relay command",
@@ -407,8 +394,7 @@ impl DistributedCampaignManifestV1 {
                         "virtual-machine campaign timeout must be nonzero",
                     ));
                 }
-                if vm.cleanup_args.is_empty()
-                    || vm.cleanup_timeout_seconds == 0
+                if vm.cleanup_timeout_seconds == 0
                     || !vm
                         .cleanup_args
                         .iter()
@@ -441,29 +427,25 @@ impl DistributedCampaignManifestV1 {
     /// participant builds, and for containers two effective images, are used.
     pub fn validate_mixed_builds(&self) -> Result<(), RunnerError> {
         self.validate()?;
-        let build_ids = self
+        let first = &self.participants[0];
+        if self
             .participants
             .iter()
-            .map(|participant| participant.build_id.as_str())
-            .collect::<BTreeSet<_>>();
-        if build_ids.len() < 2 {
+            .all(|p| p.build_id == first.build_id)
+        {
             return Err(RunnerError::validation(
                 "mixed_build_ids",
                 "mixed-build campaigns require at least two participant build ids",
             ));
         }
         if let DistributedBackendV1::Container(container) = &self.backend {
-            let images = self
-                .participants
-                .iter()
-                .map(|participant| {
-                    participant
-                        .container_image
-                        .as_deref()
-                        .unwrap_or(&container.default_participant_image)
-                })
-                .collect::<BTreeSet<_>>();
-            if images.len() < 2 {
+            let mut images = self.participants.iter().map(|p| {
+                p.container_image
+                    .as_ref()
+                    .unwrap_or(&container.default_participant_image)
+            });
+            let first_image = images.next().unwrap();
+            if images.all(|image| image == first_image) {
                 return Err(RunnerError::validation(
                     "mixed_build_images",
                     "mixed-build container campaigns require at least two effective participant images",
@@ -594,12 +576,16 @@ fn validate_container_namespace(value: &str) -> Result<(), RunnerError> {
     Ok(())
 }
 
+fn is_sha256(digest: &str) -> bool {
+    digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 fn is_digest_pinned_image(image: &str) -> bool {
     if let Some(digest) = image.strip_prefix("sha256:") {
-        return digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit());
+        return is_sha256(digest);
     }
     let Some((name, digest)) = image.rsplit_once("@sha256:") else {
         return false;
     };
-    !name.is_empty() && digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+    !name.is_empty() && is_sha256(digest)
 }

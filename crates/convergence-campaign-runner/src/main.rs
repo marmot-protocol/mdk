@@ -158,6 +158,19 @@ async fn main() -> ExitCode {
     }
 }
 
+fn emit_json(
+    value: &impl serde::Serialize,
+    output: Option<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let bytes = serde_json::to_vec_pretty(value)?;
+    if let Some(path) = output {
+        fs_private::write_private(&path, &bytes)?;
+    } else {
+        println!("{}", String::from_utf8(bytes)?);
+    }
+    Ok(())
+}
+
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     match cli.command {
@@ -177,12 +190,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let manifest = load_manifest(&manifest)?;
             let scenario = verify_manifest_inputs(&manifest)?;
             validate_scenario_bytes(&manifest, &scenario)?;
-            let bytes = serde_json::to_vec_pretty(&build_execution_plan(&manifest)?)?;
-            if let Some(path) = output {
-                fs_private::write_private(&path, &bytes)?;
-            } else {
-                println!("{}", String::from_utf8(bytes)?);
-            }
+            emit_json(&build_execution_plan(&manifest)?, output)?;
         }
         Commands::Doctor { manifest } => {
             let manifest = load_manifest(&manifest)?;
@@ -239,13 +247,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             println!("release-manifest {}", manifest.display());
         }
         Commands::Lane { lane, output } => {
-            let config = CampaignLaneConfigV1::builtin(lane);
-            let bytes = serde_json::to_vec_pretty(&config)?;
-            if let Some(path) = output {
-                fs_private::write_private(&path, &bytes)?;
-            } else {
-                println!("{}", String::from_utf8(bytes)?);
-            }
+            emit_json(&CampaignLaneConfigV1::builtin(lane), output)?;
         }
         Commands::CheckBudget {
             lane,
@@ -255,12 +257,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let observed: CampaignLaneObservationV1 =
                 serde_json::from_slice(&std::fs::read(observation)?)?;
             let evaluation = CampaignLaneConfigV1::builtin(lane).evaluate(observed);
-            let bytes = serde_json::to_vec_pretty(&evaluation)?;
-            if let Some(path) = output {
-                fs_private::write_private(&path, &bytes)?;
-            } else {
-                println!("{}", String::from_utf8(bytes)?);
-            }
+            emit_json(&evaluation, output)?;
             if !evaluation.passed {
                 return Err("campaign exceeded its reviewed lane budget".into());
             }

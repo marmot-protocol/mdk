@@ -22,14 +22,9 @@ const DEFAULT_RELAY_PROXY_LISTEN: &str = "127.0.0.1:18080";
 const RELAY_PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const RELAY_PROXY_ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
-#[derive(Debug, PartialEq, Eq)]
-struct RelayProxyOptions {
-    listen: SocketAddr,
-}
-
 struct NodeOptions {
-    relay_proxy: Option<RelayProxyOptions>,
-    blossom_proxy: Option<RelayProxyOptions>,
+    relay_proxy: Option<SocketAddr>,
+    blossom_proxy: Option<SocketAddr>,
     node_config: NodeConfig,
 }
 
@@ -45,7 +40,7 @@ async fn main() -> ExitCode {
         };
     }
     init_diagnostics();
-    match run().await {
+    match run(args).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => {
             tracing::error!(
@@ -65,78 +60,60 @@ fn init_diagnostics() {
         .try_init();
 }
 
-async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let options = parse_node_options(std::env::args().skip(1))?;
-    if let Some(proxy) = options.relay_proxy {
-        let listener = TcpListener::bind(proxy.listen).await?;
-        tokio::spawn(run_isolated_service_proxy(listener, ISOLATED_RELAY_PORT));
-    }
-    if let Some(proxy) = options.blossom_proxy {
-        let listener = TcpListener::bind(proxy.listen).await?;
-        tokio::spawn(run_isolated_service_proxy(listener, ISOLATED_BLOSSOM_PORT));
+async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
+    let options = parse_node_options(args.into_iter())?;
+    for (proxy, port) in [
+        (options.relay_proxy, ISOLATED_RELAY_PORT),
+        (options.blossom_proxy, ISOLATED_BLOSSOM_PORT),
+    ] {
+        if let Some(listen) = proxy {
+            let listener = TcpListener::bind(listen).await?;
+            tokio::spawn(run_isolated_service_proxy(listener, port));
+        }
     }
     run_node_stdio_with_config(options.node_config).await?;
     Ok(())
 }
 
 fn parse_node_options(
-    args: impl Iterator<Item = String>,
+    mut args: impl Iterator<Item = String>,
 ) -> Result<NodeOptions, Box<dyn std::error::Error>> {
-    let args = args.collect::<Vec<_>>();
     let mut allow_cleartext_relay = false;
-    let mut relay_proxy_listen: Option<SocketAddr> = None;
-    let mut blossom_proxy_listen: Option<SocketAddr> = None;
+    let mut relay_proxy: Option<SocketAddr> = None;
+    let mut blossom_proxy: Option<SocketAddr> = None;
     let mut node_config = NodeConfig::default();
-    let mut index = 0;
-    while index < args.len() {
-        match args[index].as_str() {
-            "--allow-cleartext-isolated-relay" => {
-                allow_cleartext_relay = true;
-                index += 1;
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--allow-cleartext-isolated-relay" => allow_cleartext_relay = true,
+            "--relay-proxy-listen" if allow_cleartext_relay => {
+                relay_proxy = Some(
+                    args.next()
+                        .ok_or("missing relay proxy listen address")?
+                        .parse()?,
+                );
             }
-            "--relay-proxy-listen" => {
-                if !allow_cleartext_relay {
-                    return Err(usage().into());
-                }
-                let raw = args
-                    .get(index + 1)
-                    .ok_or("missing relay proxy listen address")?;
-                relay_proxy_listen = Some(raw.parse::<SocketAddr>()?);
-                index += 2;
-            }
-            "--blossom-proxy-listen" => {
-                if !allow_cleartext_relay {
-                    return Err(usage().into());
-                }
-                let raw = args
-                    .get(index + 1)
-                    .ok_or("missing blossom proxy listen address")?;
-                blossom_proxy_listen = Some(raw.parse::<SocketAddr>()?);
-                index += 2;
+            "--blossom-proxy-listen" if allow_cleartext_relay => {
+                blossom_proxy = Some(
+                    args.next()
+                        .ok_or("missing blossom proxy listen address")?
+                        .parse()?,
+                );
             }
             "--blossom-url" => {
-                let raw = args.get(index + 1).ok_or("missing blossom URL")?;
-                node_config.default_blossom_endpoints.push(raw.clone());
-                index += 2;
+                node_config
+                    .default_blossom_endpoints
+                    .push(args.next().ok_or("missing blossom URL")?);
             }
-            "--classical-only" => {
+            "--classical-only" | "--supported-ciphersuites" => {
                 if node_config.supported_ciphersuites.is_some() {
                     return Err("ciphersuite selection flags cannot be repeated or combined".into());
                 }
-                node_config.supported_ciphersuites =
-                    NodeConfig::classical_only().supported_ciphersuites;
-                index += 1;
-            }
-            "--supported-ciphersuites" => {
-                if node_config.supported_ciphersuites.is_some() {
-                    return Err("ciphersuite selection flags cannot be repeated or combined".into());
-                }
-                let raw = args
-                    .get(index + 1)
-                    .ok_or("missing supported ciphersuites CSV")?;
-                let suites = parse_ciphersuites_csv(raw)?;
-                node_config.supported_ciphersuites = Some(suites);
-                index += 2;
+                node_config.supported_ciphersuites = if flag == "--classical-only" {
+                    NodeConfig::classical_only().supported_ciphersuites
+                } else {
+                    let csv = args.next().ok_or("missing supported ciphersuites CSV")?;
+                    Some(parse_ciphersuites_csv(&csv)?)
+                };
             }
             "--immediate-maintenance" => {
                 if !honors_immediate_maintenance_override() {
@@ -145,7 +122,6 @@ fn parse_node_options(
                     );
                 }
                 node_config.immediate_maintenance = true;
-                index += 1;
             }
             _ => {
                 return Err(if allow_cleartext_relay {
@@ -156,26 +132,15 @@ fn parse_node_options(
             }
         }
     }
-    let relay_proxy = if allow_cleartext_relay {
-        let listen = match relay_proxy_listen {
-            Some(listen) => listen,
-            None => DEFAULT_RELAY_PROXY_LISTEN.parse::<SocketAddr>()?,
-        };
-        if !listen.ip().is_loopback() {
-            return Err("relay proxy listener must be loopback-only".into());
-        }
-        Some(RelayProxyOptions { listen })
-    } else {
-        None
-    };
-    let blossom_proxy = if let Some(listen) = blossom_proxy_listen {
-        if !listen.ip().is_loopback() {
-            return Err("blossom proxy listener must be loopback-only".into());
-        }
-        Some(RelayProxyOptions { listen })
-    } else {
-        None
-    };
+    if allow_cleartext_relay && relay_proxy.is_none() {
+        relay_proxy = Some(DEFAULT_RELAY_PROXY_LISTEN.parse()?);
+    }
+    if relay_proxy.is_some_and(|listen| !listen.ip().is_loopback()) {
+        return Err("relay proxy listener must be loopback-only".into());
+    }
+    if blossom_proxy.is_some_and(|listen| !listen.ip().is_loopback()) {
+        return Err("blossom proxy listener must be loopback-only".into());
+    }
     Ok(NodeOptions {
         relay_proxy,
         blossom_proxy,
@@ -306,9 +271,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             options.relay_proxy,
-            Some(RelayProxyOptions {
-                listen: "127.0.0.1:28080".parse().unwrap(),
-            })
+            Some("127.0.0.1:28080".parse().unwrap())
         );
     }
 
@@ -370,15 +333,11 @@ mod tests {
         .unwrap();
         assert_eq!(
             proxied.relay_proxy,
-            Some(RelayProxyOptions {
-                listen: "127.0.0.1:28080".parse().unwrap(),
-            })
+            Some("127.0.0.1:28080".parse().unwrap())
         );
         assert_eq!(
             proxied.blossom_proxy,
-            Some(RelayProxyOptions {
-                listen: "127.0.0.1:28081".parse().unwrap(),
-            })
+            Some("127.0.0.1:28081".parse().unwrap())
         );
         assert_eq!(
             proxied.node_config.default_blossom_endpoints,
