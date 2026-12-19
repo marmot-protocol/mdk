@@ -176,7 +176,7 @@ impl FailureCorpusV1 {
             .entries
             .entry(observation.fingerprint.clone())
             .or_insert_with(|| FailureCorpusEntryV1 {
-                fingerprint: observation.fingerprint.clone(),
+                fingerprint: observation.fingerprint,
                 classification: observation.classification,
                 adapters: BTreeSet::new(),
                 build_matrices: Vec::new(),
@@ -187,7 +187,7 @@ impl FailureCorpusV1 {
                 capsule_paths: BTreeSet::new(),
                 promoted_vectors: BTreeSet::new(),
                 minimum_diagnosis_seconds: None,
-                reduction_candidate: observation.reduction_candidate.clone(),
+                reduction_candidate: None,
             });
         entry.last_seen_sequence = sequence;
         entry.recurrence_count = entry.recurrence_count.saturating_add(1);
@@ -348,56 +348,22 @@ fn with_failure_corpus_lock<T>(
 }
 
 fn write_private_atomic(path: &Path, bytes: &[u8], code: &str) -> Result<(), RunnerError> {
-    let parent = artifact_parent(path);
-    fs_private::create_dir_all_private(parent)
-        .map_err(|error| RunnerError::environment(format!("{code}_directory"), error))?;
-    let file_name = path.file_name().ok_or_else(|| {
-        RunnerError::validation(format!("{code}_path"), "artifact path has no file name")
-    })?;
-    let temporary = loop {
-        let sequence = PRIVATE_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(
-            ".{}.tmp.{}.{}",
-            file_name.to_string_lossy(),
-            std::process::id(),
-            sequence
-        ));
-        match fs_private::create_new_private(&candidate) {
-            Ok(mut file) => {
-                let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
-                if let Err(error) = write_result {
-                    drop(file);
-                    let _ = std::fs::remove_file(&candidate);
-                    return Err(RunnerError::environment(format!("{code}_write"), error));
-                }
-                drop(file);
-                break candidate;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => {
-                return Err(RunnerError::environment(format!("{code}_write"), error));
-            }
-        }
-    };
+    let temporary = write_private_temporary(path, bytes, code)?;
     if let Err(error) = std::fs::rename(&temporary, path) {
         let _ = std::fs::remove_file(&temporary);
         return Err(RunnerError::environment(format!("{code}_replace"), error));
     }
-    #[cfg(unix)]
-    std::fs::File::open(parent)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|error| RunnerError::environment(format!("{code}_directory_sync"), error))?;
-    Ok(())
+    sync_artifact_directory(path, code)
 }
 
-fn write_private_atomic_new(path: &Path, bytes: &[u8], code: &str) -> Result<(), RunnerError> {
+fn write_private_temporary(path: &Path, bytes: &[u8], code: &str) -> Result<PathBuf, RunnerError> {
     let parent = artifact_parent(path);
     fs_private::create_dir_all_private(parent)
         .map_err(|error| RunnerError::environment(format!("{code}_directory"), error))?;
     let file_name = path.file_name().ok_or_else(|| {
         RunnerError::validation(format!("{code}_path"), "artifact path has no file name")
     })?;
-    let temporary = loop {
+    loop {
         let sequence = PRIVATE_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let candidate = parent.join(format!(
             ".{}.tmp.{}.{}",
@@ -414,14 +380,18 @@ fn write_private_atomic_new(path: &Path, bytes: &[u8], code: &str) -> Result<(),
                     return Err(RunnerError::environment(format!("{code}_write"), error));
                 }
                 drop(file);
-                break candidate;
+                return Ok(candidate);
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => {
                 return Err(RunnerError::environment(format!("{code}_write"), error));
             }
         }
-    };
+    }
+}
+
+fn write_private_atomic_new(path: &Path, bytes: &[u8], code: &str) -> Result<(), RunnerError> {
+    let temporary = write_private_temporary(path, bytes, code)?;
     if let Err(error) = std::fs::hard_link(&temporary, path) {
         let _ = std::fs::remove_file(&temporary);
         return if error.kind() == std::io::ErrorKind::AlreadyExists {
@@ -440,10 +410,14 @@ fn write_private_atomic_new(path: &Path, bytes: &[u8], code: &str) -> Result<(),
             error,
         ));
     }
+    sync_artifact_directory(path, code)
+}
+
+fn sync_artifact_directory(_path: &Path, _code: &str) -> Result<(), RunnerError> {
     #[cfg(unix)]
-    std::fs::File::open(parent)
+    std::fs::File::open(artifact_parent(_path))
         .and_then(|directory| directory.sync_all())
-        .map_err(|error| RunnerError::environment(format!("{code}_directory_sync"), error))?;
+        .map_err(|error| RunnerError::environment(format!("{_code}_directory_sync"), error))?;
     Ok(())
 }
 
@@ -603,11 +577,6 @@ pub fn observation_from_node_capsule(
         &capsule.action_id,
         &capsule.code,
     ]);
-    let terminal = if classification == FailureClassificationV1::EnvironmentFailure {
-        TerminalOutcomeClassification::EnvironmentFailure
-    } else {
-        TerminalOutcomeClassification::OracleViolation
-    };
     let mut observation = observation_from_scenario_failure(
         fingerprint,
         classification,
@@ -615,11 +584,12 @@ pub fn observation_from_node_capsule(
         build_matrix,
         scenario,
         FailureIdentityV1 {
-            classification: terminal,
+            classification: terminal_classification(classification),
             failing_action_type: capsule
                 .action_id
                 .split_once(':')
-                .map_or(capsule.action_id.clone(), |(_, kind)| kind.into()),
+                .map_or(capsule.action_id.as_str(), |(_, kind)| kind)
+                .to_owned(),
             failure_kind: capsule.code.clone(),
         },
         classification == FailureClassificationV1::EnvironmentFailure,
@@ -669,19 +639,8 @@ pub fn record_distributed_failure(
         .iter()
         .map(|participant| (participant.id.clone(), participant.build_id.clone()))
         .collect();
-    let terminal = match classification {
-        FailureClassificationV1::EnvironmentFailure => {
-            TerminalOutcomeClassification::EnvironmentFailure
-        }
-        FailureClassificationV1::ExpectedResourceRefusal => {
-            TerminalOutcomeClassification::ResourceFailure
-        }
-        FailureClassificationV1::ProductDefect | FailureClassificationV1::ProtocolAmbiguity => {
-            TerminalOutcomeClassification::OracleViolation
-        }
-    };
     let failure_identity = FailureIdentityV1 {
-        classification: terminal,
+        classification: terminal_classification(classification),
         failing_action_type: "distributed_run".into(),
         failure_kind: error.code.clone(),
     };
@@ -697,6 +656,22 @@ pub fn record_distributed_failure(
     );
     update_failure_corpus(&path, |corpus| corpus.record(observation))?;
     Ok(path)
+}
+
+fn terminal_classification(
+    classification: FailureClassificationV1,
+) -> TerminalOutcomeClassification {
+    match classification {
+        FailureClassificationV1::EnvironmentFailure => {
+            TerminalOutcomeClassification::EnvironmentFailure
+        }
+        FailureClassificationV1::ExpectedResourceRefusal => {
+            TerminalOutcomeClassification::ResourceFailure
+        }
+        FailureClassificationV1::ProductDefect | FailureClassificationV1::ProtocolAmbiguity => {
+            TerminalOutcomeClassification::OracleViolation
+        }
+    }
 }
 
 fn classify_runner_error(error: &RunnerError) -> FailureClassificationV1 {
@@ -747,11 +722,7 @@ fn semantic_failure_fingerprint(
 }
 
 fn validate_digest(digest: &str, code: &str) -> Result<(), RunnerError> {
-    if digest.len() == 64
-        && digest
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-    {
+    if crate::is_lower_hex(digest, 64) {
         Ok(())
     } else {
         Err(RunnerError::validation(

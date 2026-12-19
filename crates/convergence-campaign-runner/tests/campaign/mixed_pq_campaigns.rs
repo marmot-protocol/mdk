@@ -7,126 +7,52 @@ use std::path::PathBuf;
 
 use cgka_conformance_simulator::process_orchestrator::{ProcessNodeLaunchV1, ProcessOrchestrator};
 use cgka_conformance_simulator::{
-    LoopbackBlossomServer, QuiescencePolicy, ScenarioAccountV2, ScenarioDeviceV2,
-    ScenarioProcessV2, ScenarioRelayV2, ScenarioSpec, ScenarioStep, ScenarioTopologyV2,
-    expected_default_app_ciphersuite_id, harness_relay_builder,
+    LoopbackBlossomServer, ScenarioSpec, ScenarioStep, expected_default_app_ciphersuite_id,
+    harness_relay_builder,
 };
 
 use crate::node_driver::{
     CLASSICAL_CIPHERSUITE_ID, GROUP_REINIT_COMPONENT_ID, NodeClient, assert_converged_pair,
-    run_rolling_upgrade_reinit_journey, wait_for_pair,
+    run_rolling_upgrade_reinit_journey, terminal_pair, wait_for_classical_join, wait_for_messages,
 };
+use crate::{in_group, message, tick, two_party_scenario};
 
 fn node_binary() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_cgka-conformance-node"))
 }
 
-fn in_group(action: ScenarioStep) -> ScenarioStep {
-    ScenarioStep::InGroup {
-        group: "main".into(),
-        action: Box::new(action),
-    }
-}
-
 fn mixed_pq_offline_and_restart_scenario() -> ScenarioSpec {
-    let clients = vec!["alice".to_owned(), "bob".to_owned()];
-    ScenarioSpec {
-        name: "mixed-classical-pq-offline-restart/v1".into(),
-        spec_version: "2".into(),
-        clients: clients.clone(),
-        topology: ScenarioTopologyV2 {
-            accounts: clients
-                .iter()
-                .map(|id| ScenarioAccountV2 {
-                    id: id.clone(),
-                    roles: vec!["member".into()],
-                })
-                .collect(),
-            devices: clients
-                .iter()
-                .map(|id| ScenarioDeviceV2 {
-                    id: format!("device:{id}"),
-                    account: id.clone(),
-                    process: format!("process:{id}"),
-                    client: id.clone(),
-                })
-                .collect(),
-            processes: clients
-                .iter()
-                .map(|id| ScenarioProcessV2 {
-                    id: format!("process:{id}"),
-                    binary_version: "process-current".into(),
-                    policy_version: "marmot-convergence-v1".into(),
-                    relays: vec!["relay:primary".into()],
-                })
-                .collect(),
-            groups: Vec::new(),
-            relays: vec![ScenarioRelayV2 {
-                id: "relay:primary".into(),
-                implementation_version: "retained-local-v1".into(),
-                policy_version: "retain-all-v1".into(),
-            }],
-        },
-        steps: vec![
-            in_group(ScenarioStep::CreateGroup {
-                creator: "alice".into(),
-                name: "mixed classical pq".into(),
-                invitees: vec!["bob".into()],
-                required_features: Vec::new(),
-                initial_admins: Some(vec!["alice".into()]),
-                pending: "create".into(),
-            }),
+    two_party_scenario(
+        "mixed-classical-pq-offline-restart/v1",
+        "mixed classical pq",
+        "process-current",
+        "retained-local-v1",
+        [
+            message("alice", "pre-partition-from-pq-alice"),
+            message("bob", "pre-partition-from-classical-bob"),
             ScenarioStep::DeliverAll,
-            ScenarioStep::Tick {
-                clients: clients.clone(),
-            },
-            in_group(ScenarioStep::SendAppMessage {
-                sender: "alice".into(),
-                payload: "pre-partition-from-pq-alice".into(),
-            }),
-            in_group(ScenarioStep::SendAppMessage {
-                sender: "bob".into(),
-                payload: "pre-partition-from-classical-bob".into(),
-            }),
-            ScenarioStep::DeliverAll,
-            ScenarioStep::Tick {
-                clients: clients.clone(),
-            },
+            tick(),
             ScenarioStep::SetClientOffline {
                 client: "bob".into(),
             },
-            in_group(ScenarioStep::SendAppMessage {
-                sender: "alice".into(),
-                payload: "while-bob-offline-1".into(),
-            }),
+            message("alice", "while-bob-offline-1"),
             in_group(ScenarioStep::UpdateGroupData {
                 client: "alice".into(),
                 name: "mixed classical pq updated".into(),
                 pending: "rename".into(),
             }),
-            in_group(ScenarioStep::SendAppMessage {
-                sender: "alice".into(),
-                payload: "while-bob-offline-2".into(),
-            }),
+            message("alice", "while-bob-offline-2"),
             ScenarioStep::ReconnectClient {
                 client: "bob".into(),
             },
             ScenarioStep::RestartClient {
                 client: "bob".into(),
             },
-            in_group(ScenarioStep::SendAppMessage {
-                sender: "bob".into(),
-                payload: "post-restart-from-classical-bob".into(),
-            }),
+            message("bob", "post-restart-from-classical-bob"),
             ScenarioStep::DeliverAll,
-            ScenarioStep::Tick {
-                clients: clients.clone(),
-            },
-            ScenarioStep::AwaitQuiescence {
-                policy: QuiescencePolicy::default(),
-            },
+            tick(),
         ],
-    }
+    )
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -151,18 +77,7 @@ async fn mixed_classical_and_pq_process_campaign_converges_on_classical_across_o
 
     assert!(report.completed, "{report:#?}");
     assert!(report.failure_capsules.is_empty(), "{report:#?}");
-    let terminal: Vec<_> = report.observations.iter().rev().take(2).collect();
-    assert_eq!(terminal.len(), 2);
-    let alice = terminal
-        .iter()
-        .find(|obs| obs.participant == "alice")
-        .copied()
-        .unwrap();
-    let bob = terminal
-        .iter()
-        .find(|obs| obs.participant == "bob")
-        .copied()
-        .unwrap();
+    let (alice, bob) = terminal_pair(&report.observations);
     assert_converged_pair(
         alice,
         bob,
@@ -245,20 +160,7 @@ async fn rolling_upgrade_reopens_persisted_classical_node_with_pq_without_losing
     alice
         .send_application("pre-alice", "pre-upgrade-alice")
         .await;
-    let (a_pre, b_pre) = wait_for_pair(&mut alice, &mut bob, "pre-upgrade", false, |a, b| {
-        a.protocol.state_commitment_sha256 == b.protocol.state_commitment_sha256
-            && b.application
-                .visible_plaintexts
-                .iter()
-                .any(|text| text == "pre-upgrade-alice")
-    })
-    .await;
-    assert_converged_pair(
-        &a_pre,
-        &b_pre,
-        CLASSICAL_CIPHERSUITE_ID,
-        &["pre-upgrade-alice"],
-    );
+    wait_for_classical_join(&mut alice, &mut bob, "pre-upgrade", "pre-upgrade-alice").await;
 
     // Rolling upgrade: shut down classical-only Bob and relaunch PQ-enabled
     // against the exact same persisted account home directory.
@@ -283,36 +185,17 @@ async fn rolling_upgrade_reopens_persisted_classical_node_with_pq_without_losing
         .await;
     bob.send_application("post-bob", "post-reopen-from-bob")
         .await;
-    let (a_post, b_post) = wait_for_pair(&mut alice, &mut bob, "post-reopen", false, |a, b| {
-        a.protocol.state_commitment_sha256 == b.protocol.state_commitment_sha256
-            && [
-                "pre-upgrade-alice",
-                "post-reopen-from-alice",
-                "post-reopen-from-bob",
-            ]
-            .into_iter()
-            .all(|expected| {
-                a.application
-                    .visible_plaintexts
-                    .iter()
-                    .any(|t| t == expected)
-                    && b.application
-                        .visible_plaintexts
-                        .iter()
-                        .any(|t| t == expected)
-            })
-    })
-    .await;
-    assert_converged_pair(
-        &a_post,
-        &b_post,
-        CLASSICAL_CIPHERSUITE_ID,
+    wait_for_messages(
+        &mut alice,
+        &mut bob,
+        "post-reopen",
         &[
             "pre-upgrade-alice",
             "post-reopen-from-alice",
             "post-reopen-from-bob",
         ],
-    );
+    )
+    .await;
 
     alice.shutdown().await;
     bob.shutdown().await;

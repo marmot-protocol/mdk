@@ -167,42 +167,23 @@ fn information_response(document: &str) -> String {
 }
 
 fn parse_relay_options(
-    args: impl Iterator<Item = String>,
+    mut args: impl Iterator<Item = String>,
 ) -> Result<RelayOptions, Box<dyn std::error::Error>> {
-    let args = args.collect::<Vec<_>>();
+    const USAGE: &str = "usage: cgka-conformance-relay [--bind IP:PORT] [--advertise-ip IP] [--control-root PATH] [--blossom-bind IP:PORT] [--blossom-advertise-url URL]";
     let mut bind = "0.0.0.0:8080".parse::<SocketAddr>()?;
     let mut advertise_ip = None;
     let mut control_root = None;
     let mut blossom_bind = None;
     let mut blossom_advertise_url = None;
-    let mut index = 0;
-    while index < args.len() {
-        match args[index].as_str() {
-            "--bind" if index + 1 < args.len() => {
-                bind = args[index + 1].parse()?;
-                index += 2;
-            }
-            "--advertise-ip" if index + 1 < args.len() => {
-                advertise_ip = Some(args[index + 1].parse()?);
-                index += 2;
-            }
-            "--control-root" if index + 1 < args.len() => {
-                control_root = Some(PathBuf::from(&args[index + 1]));
-                index += 2;
-            }
-            "--blossom-bind" if index + 1 < args.len() => {
-                blossom_bind = Some(args[index + 1].parse()?);
-                index += 2;
-            }
-            "--blossom-advertise-url" if index + 1 < args.len() => {
-                blossom_advertise_url = Some(args[index + 1].clone());
-                index += 2;
-            }
-            _ => {
-                return Err(
-                    "usage: cgka-conformance-relay [--bind IP:PORT] [--advertise-ip IP] [--control-root PATH] [--blossom-bind IP:PORT] [--blossom-advertise-url URL]".into(),
-                );
-            }
+    while let Some(flag) = args.next() {
+        let value = args.next().ok_or(USAGE)?;
+        match flag.as_str() {
+            "--bind" => bind = value.parse()?,
+            "--advertise-ip" => advertise_ip = Some(value.parse()?),
+            "--control-root" => control_root = Some(PathBuf::from(value)),
+            "--blossom-bind" => blossom_bind = Some(value.parse()?),
+            "--blossom-advertise-url" => blossom_advertise_url = Some(value),
+            _ => return Err(USAGE.into()),
         }
     }
     let advertise_ip = advertise_ip.unwrap_or_else(|| {

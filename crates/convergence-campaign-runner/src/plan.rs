@@ -75,12 +75,7 @@ impl PlannedCommandV1 {
         program: impl Into<String>,
         args: Vec<String>,
     ) -> Self {
-        Self {
-            purpose: purpose.into(),
-            program: program.into(),
-            args,
-            success_exit_codes: vec![0, 1, 2],
-        }
+        Self::accepting(purpose, program, args, vec![0, 1, 2])
     }
 }
 
@@ -97,6 +92,7 @@ pub fn build_execution_plan(
             let scenario = utf8_path(&scenario_path, "scenario")?;
             let output_dir = utf8_path(&manifest.output_dir, "output_dir")?;
             let driver = utf8_path(&vm.driver, "vm_driver")?;
+            let participant_count = manifest.participants.len().to_string();
             let render_args = |args: &[String]| {
                 args.iter()
                     .map(|argument| {
@@ -105,10 +101,7 @@ pub fn build_execution_plan(
                             .replace("{scenario}", scenario)
                             .replace("{output_dir}", output_dir)
                             .replace("{campaign_id}", &manifest.campaign_id)
-                            .replace(
-                                "{participant_count}",
-                                &manifest.participants.len().to_string(),
-                            )
+                            .replace("{participant_count}", &participant_count)
                     })
                     .collect()
             };
@@ -156,7 +149,6 @@ fn container_plan(
         "--label".into(),
         label.clone(),
     ];
-    let mut relay_command = container.relay_command.clone();
     if container.enable_retained_relay_control {
         relay_args.extend([
             "--user".into(),
@@ -164,18 +156,20 @@ fn container_plan(
             "--mount".into(),
             "type=bind,src={relay_control_root},dst=/campaign-relay-control".into(),
         ]);
-        relay_command.extend(["--control-root".into(), "/campaign-relay-control".into()]);
+    }
+    relay_args.push(container.relay_image.clone());
+    relay_args.extend_from_slice(&container.relay_command);
+    if container.enable_retained_relay_control {
+        relay_args.extend(["--control-root".into(), "/campaign-relay-control".into()]);
     }
     if container.enable_blossom_sidecar {
-        relay_command.extend([
+        relay_args.extend([
             "--blossom-bind".into(),
             format!("0.0.0.0:{ISOLATED_BLOSSOM_PORT}"),
             "--blossom-advertise-url".into(),
             format!("http://{NODE_BLOSSOM_PROXY_LISTEN}"),
         ]);
     }
-    relay_args.push(container.relay_image.clone());
-    relay_args.extend(relay_command);
     let setup = vec![
         PlannedCommandV1::exact(
             "create_isolated_network",
@@ -184,7 +178,7 @@ fn container_plan(
                 "network".into(),
                 "create".into(),
                 "--label".into(),
-                label.clone(),
+                label,
                 network.clone(),
             ],
         ),
@@ -193,23 +187,19 @@ fn container_plan(
 
     let mut faults = BTreeMap::<String, Vec<PlannedFaultV1>>::new();
     for (manifest_index, fault) in manifest.faults.iter().enumerate() {
+        let (commands, rollbacks) = container_fault_commands(
+            runtime,
+            &relay,
+            &container.default_participant_image,
+            &fault.action,
+        );
         faults
             .entry(fault.at_barrier.clone())
             .or_default()
             .push(PlannedFaultV1 {
                 manifest_index,
-                commands: container_fault_commands(
-                    runtime,
-                    &relay,
-                    &container.default_participant_image,
-                    &fault.action,
-                ),
-                rollbacks: container_fault_rollback_commands(
-                    runtime,
-                    &relay,
-                    &container.default_participant_image,
-                    &fault.action,
-                ),
+                commands,
+                rollbacks,
             });
     }
     let cleanup = vec![
@@ -266,7 +256,22 @@ pub fn container_node_launch(
             .container_image
             .as_ref()
             .unwrap_or(&container.default_participant_image);
-        let mut node_args = container.node_command.clone();
+        let mut node_args = vec![
+            "run".into(),
+            "--rm".into(),
+            "--interactive".into(),
+            "--init".into(),
+            "--name".into(),
+            "{run_token}-{participant}".into(),
+            "--network".into(),
+            network.clone(),
+            "--user".into(),
+            participant_user.clone(),
+            "--mount".into(),
+            "type=bind,src={host_run_root},dst={child_run_root}".into(),
+            image.clone(),
+        ];
+        node_args.extend_from_slice(&container.node_command);
         node_args.extend([
             "--allow-cleartext-isolated-relay".into(),
             "--relay-proxy-listen".into(),
@@ -283,26 +288,7 @@ pub fn container_node_launch(
         if participant.ciphersuite_mode == ParticipantCiphersuiteModeV1::ClassicalOnly {
             node_args.push("--classical-only".into());
         }
-        let args = [
-            vec![
-                "run".into(),
-                "--rm".into(),
-                "--interactive".into(),
-                "--init".into(),
-                "--name".into(),
-                "{run_token}-{participant}".into(),
-                "--network".into(),
-                network.clone(),
-                "--user".into(),
-                participant_user.clone(),
-                "--mount".into(),
-                "type=bind,src={host_run_root},dst={child_run_root}".into(),
-                image.clone(),
-            ],
-            node_args,
-        ]
-        .concat();
-        args_by_participant.insert(participant.id.clone(), args);
+        args_by_participant.insert(participant.id.clone(), node_args);
     }
     Ok(ProcessNodeLaunchV1 {
         program: PathBuf::from(runtime),
@@ -323,35 +309,24 @@ fn container_fault_commands(
     relay: &str,
     fault_injector_image: &str,
     fault: &DistributedFaultV1,
-) -> Vec<PlannedCommandV1> {
-    match fault {
-        DistributedFaultV1::NetworkPartition { participant, peer } => {
-            let container = participant_container(participant);
+) -> (Vec<PlannedCommandV1>, Vec<PlannedCommandV1>) {
+    let commands = match fault {
+        DistributedFaultV1::NetworkPartition { participant, peer }
+        | DistributedFaultV1::NetworkHeal { participant, peer } => {
+            let partitioning = matches!(fault, DistributedFaultV1::NetworkPartition { .. });
             let peer_id = peer_container(peer, relay);
-            let peer_ip_arg = match peer {
-                FaultPeerV1::Relay => "{relay_ip}".into(),
-                FaultPeerV1::Participant(_) => peer_id.clone(),
+            let peer_ip = match peer {
+                FaultPeerV1::Relay => "{relay_ip}",
+                FaultPeerV1::Participant(_) => &peer_id,
             };
-            network_partition_commands(
+            return partition_and_heal(
                 runtime,
                 fault_injector_image,
-                container,
                 participant,
-                peer_id,
-                peer_ip_arg,
-            )
-        }
-        DistributedFaultV1::NetworkHeal { participant, peer } => {
-            let container = participant_container(participant);
-            let peer = peer_container(peer, relay);
-            network_heal_commands(
-                runtime,
-                fault_injector_image,
-                container,
-                participant,
-                peer,
-                false,
-            )
+                &peer_id,
+                peer_ip,
+                partitioning,
+            );
         }
         DistributedFaultV1::NetworkShape {
             participant,
@@ -362,7 +337,7 @@ fn container_fault_commands(
         } => vec![network_exec(
             runtime,
             fault_injector_image,
-            participant_container(participant),
+            &participant_container(participant),
             "shape_network",
             vec![
                 "tc".into(),
@@ -380,12 +355,13 @@ fn container_fault_commands(
                 "rate".into(),
                 format!("{bandwidth_kbit}kbit"),
             ],
+            vec![0],
         )],
         DistributedFaultV1::NetworkReset { participant } => {
-            vec![network_exec_accepting(
+            vec![network_exec(
                 runtime,
                 fault_injector_image,
-                participant_container(participant),
+                &participant_container(participant),
                 "reset_network_shape",
                 vec![
                     "tc".into(),
@@ -407,11 +383,12 @@ fn container_fault_commands(
         // stdio handles are replaced with the new container process. The
         // runner lowers this manifest fault into CrashProcess + RestartProcess.
         DistributedFaultV1::CrashParticipantHost { .. } => Vec::new(),
-        DistributedFaultV1::FillDisk { participant, bytes } => vec![exec(
-            runtime,
-            participant_container(participant),
+        DistributedFaultV1::FillDisk { participant, bytes } => vec![PlannedCommandV1::exact(
             "fill_participant_disk",
+            runtime,
             vec![
+                "exec".into(),
+                participant_container(participant),
                 "fallocate".into(),
                 "-l".into(),
                 bytes.to_string(),
@@ -467,302 +444,88 @@ fn container_fault_commands(
             )]
         }
         DistributedFaultV1::SlowBlockDevice { .. } => Vec::new(),
-    }
+    };
+    (commands, Vec::new())
 }
 
-fn container_fault_rollback_commands(
-    runtime: &str,
-    relay: &str,
-    fault_injector_image: &str,
-    fault: &DistributedFaultV1,
-) -> Vec<PlannedCommandV1> {
-    match fault {
-        DistributedFaultV1::NetworkPartition { participant, peer } => network_heal_commands(
-            runtime,
-            fault_injector_image,
-            participant_container(participant),
-            participant,
-            peer_container(peer, relay),
-            true,
-        ),
-        DistributedFaultV1::NetworkHeal { participant, peer } => {
-            let peer_id = peer_container(peer, relay);
-            let peer_ip_arg = match peer {
-                FaultPeerV1::Relay => "{relay_ip}".into(),
-                FaultPeerV1::Participant(_) => peer_id.clone(),
-            };
-            network_partition_commands(
-                runtime,
-                fault_injector_image,
-                participant_container(participant),
-                participant,
-                peer_id,
-                peer_ip_arg,
-            )
-        }
-        _ => Vec::new(),
-    }
-}
-
-fn network_partition_commands(
+fn partition_and_heal(
     runtime: &str,
     image: &str,
-    container: String,
     participant: &str,
-    peer: String,
-    peer_ip_arg: String,
-) -> Vec<PlannedCommandV1> {
-    let chain = partition_chain(participant, &peer);
-    let inbound_rule = vec![
-        "-s".into(),
-        peer_ip_arg.clone(),
-        "-j".into(),
-        "REJECT".into(),
-    ];
-    let outbound_rule = vec!["-d".into(), peer_ip_arg, "-j".into(), "REJECT".into()];
-    vec![
-        network_exec_accepting(
-            runtime,
-            image,
-            container.clone(),
-            "create_network_partition_chain",
-            vec!["iptables".into(), "-N".into(), chain.clone()],
-            vec![0, 1],
-        ),
-        network_exec(
-            runtime,
-            image,
-            container.clone(),
-            "reset_network_partition_chain",
-            vec!["iptables".into(), "-F".into(), chain.clone()],
-        ),
-        network_exec(
-            runtime,
-            image,
-            container.clone(),
-            "partition_network_inbound",
-            [
-                vec!["iptables".into(), "-A".into(), chain.clone()],
-                inbound_rule.clone(),
-            ]
-            .concat(),
-        ),
-        network_exec(
-            runtime,
-            image,
-            container.clone(),
-            "partition_network_outbound",
-            [
-                vec!["iptables".into(), "-A".into(), chain.clone()],
-                outbound_rule.clone(),
-            ]
-            .concat(),
-        ),
-        network_exec_accepting(
-            runtime,
-            image,
-            container.clone(),
+    peer: &str,
+    peer_ip: &str,
+    partitioning: bool,
+) -> (Vec<PlannedCommandV1>, Vec<PlannedCommandV1>) {
+    let container = participant_container(participant);
+    let chain = partition_chain(participant, peer);
+    let iptables = |purpose: &str, args: &[&str], codes: &[i32]| {
+        let argv = std::iter::once("iptables")
+            .chain(args.iter().copied())
+            .map(String::from)
+            .collect();
+        network_exec(runtime, image, &container, purpose, argv, codes.to_vec())
+    };
+    let chain_op = |purpose, op: &str, codes: &[i32]| iptables(purpose, &[op, &chain], codes);
+    let rule = |purpose, op: &str, direction: &str| {
+        iptables(
+            purpose,
+            &[op, &chain, direction, peer_ip, "-j", "REJECT"],
+            &[0],
+        )
+    };
+    let jump = |purpose, op: &str, target: &str, codes: &[i32]| {
+        iptables(purpose, &[op, target, "-j", &chain], codes)
+    };
+
+    let partition = vec![
+        chain_op("create_network_partition_chain", "-N", &[0, 1]),
+        chain_op("reset_network_partition_chain", "-F", &[0]),
+        rule("partition_network_inbound", "-A", "-s"),
+        rule("partition_network_outbound", "-A", "-d"),
+        jump(
             "remove_stale_inbound_partition_jump",
-            vec![
-                "iptables".into(),
-                "-D".into(),
-                "INPUT".into(),
-                "-j".into(),
-                chain.clone(),
-            ],
-            vec![0, 1],
+            "-D",
+            "INPUT",
+            &[0, 1],
         ),
-        network_exec_accepting(
-            runtime,
-            image,
-            container.clone(),
+        jump(
             "remove_stale_outbound_partition_jump",
-            vec![
-                "iptables".into(),
-                "-D".into(),
-                "OUTPUT".into(),
-                "-j".into(),
-                chain.clone(),
-            ],
-            vec![0, 1],
+            "-D",
+            "OUTPUT",
+            &[0, 1],
         ),
-        network_exec(
-            runtime,
-            image,
-            container.clone(),
-            "activate_inbound_partition",
-            vec![
-                "iptables".into(),
-                "-I".into(),
-                "INPUT".into(),
-                "-j".into(),
-                chain.clone(),
-            ],
-        ),
-        network_exec(
-            runtime,
-            image,
-            container.clone(),
-            "activate_outbound_partition",
-            vec![
-                "iptables".into(),
-                "-I".into(),
-                "OUTPUT".into(),
-                "-j".into(),
-                chain.clone(),
-            ],
-        ),
-        network_exec(
-            runtime,
-            image,
-            container.clone(),
-            "verify_network_partition_inbound_rule",
-            [
-                vec!["iptables".into(), "-C".into(), chain.clone()],
-                inbound_rule,
-            ]
-            .concat(),
-        ),
-        network_exec(
-            runtime,
-            image,
-            container.clone(),
-            "verify_network_partition_outbound_rule",
-            [
-                vec!["iptables".into(), "-C".into(), chain.clone()],
-                outbound_rule,
-            ]
-            .concat(),
-        ),
-        network_exec(
-            runtime,
-            image,
-            container.clone(),
-            "verify_inbound_partition_active",
-            vec![
-                "iptables".into(),
-                "-C".into(),
-                "INPUT".into(),
-                "-j".into(),
-                chain.clone(),
-            ],
-        ),
-        network_exec(
-            runtime,
-            image,
-            container,
-            "verify_outbound_partition_active",
-            vec![
-                "iptables".into(),
-                "-C".into(),
-                "OUTPUT".into(),
-                "-j".into(),
-                chain,
-            ],
-        ),
-    ]
-}
-
-fn network_heal_commands(
-    runtime: &str,
-    image: &str,
-    container: String,
-    participant: &str,
-    peer: String,
-    allow_absence: bool,
-) -> Vec<PlannedCommandV1> {
-    let chain = partition_chain(participant, &peer);
-    let mutation_success_codes = if allow_absence { vec![0, 1] } else { vec![0] };
-    vec![
-        network_exec_accepting(
-            runtime,
-            image,
-            container.clone(),
+        jump("activate_inbound_partition", "-I", "INPUT", &[0]),
+        jump("activate_outbound_partition", "-I", "OUTPUT", &[0]),
+        rule("verify_network_partition_inbound_rule", "-C", "-s"),
+        rule("verify_network_partition_outbound_rule", "-C", "-d"),
+        jump("verify_inbound_partition_active", "-C", "INPUT", &[0]),
+        jump("verify_outbound_partition_active", "-C", "OUTPUT", &[0]),
+    ];
+    let mutation_codes: &[i32] = if partitioning { &[0, 1] } else { &[0] };
+    let heal = vec![
+        jump(
             "heal_inbound_network_partition",
-            vec![
-                "iptables".into(),
-                "-D".into(),
-                "INPUT".into(),
-                "-j".into(),
-                chain.clone(),
-            ],
-            mutation_success_codes.clone(),
+            "-D",
+            "INPUT",
+            mutation_codes,
         ),
-        network_exec_accepting(
-            runtime,
-            image,
-            container.clone(),
+        jump(
             "heal_outbound_network_partition",
-            vec![
-                "iptables".into(),
-                "-D".into(),
-                "OUTPUT".into(),
-                "-j".into(),
-                chain.clone(),
-            ],
-            mutation_success_codes.clone(),
+            "-D",
+            "OUTPUT",
+            mutation_codes,
         ),
-        network_exec_accepting(
-            runtime,
-            image,
-            container.clone(),
-            "verify_inbound_partition_healed",
-            vec![
-                "iptables".into(),
-                "-C".into(),
-                "INPUT".into(),
-                "-j".into(),
-                chain.clone(),
-            ],
-            vec![1],
-        ),
-        network_exec_accepting(
-            runtime,
-            image,
-            container.clone(),
-            "verify_outbound_partition_healed",
-            vec![
-                "iptables".into(),
-                "-C".into(),
-                "OUTPUT".into(),
-                "-j".into(),
-                chain.clone(),
-            ],
-            vec![1],
-        ),
-        network_exec_accepting(
-            runtime,
-            image,
-            container.clone(),
-            "flush_network_partition_chain",
-            vec!["iptables".into(), "-F".into(), chain.clone()],
-            mutation_success_codes.clone(),
-        ),
-        network_exec_accepting(
-            runtime,
-            image,
-            container.clone(),
-            "remove_network_partition_chain",
-            vec!["iptables".into(), "-X".into(), chain.clone()],
-            mutation_success_codes,
-        ),
-        network_exec_accepting(
-            runtime,
-            image,
-            container,
-            "verify_network_partition_chain_removed",
-            vec!["iptables".into(), "-L".into(), chain],
-            vec![1],
-        ),
-    ]
-}
-
-fn exec(runtime: &str, container: String, purpose: &str, command: Vec<String>) -> PlannedCommandV1 {
-    PlannedCommandV1::exact(
-        purpose,
-        runtime,
-        [vec!["exec".into(), container], command].concat(),
-    )
+        jump("verify_inbound_partition_healed", "-C", "INPUT", &[1]),
+        jump("verify_outbound_partition_healed", "-C", "OUTPUT", &[1]),
+        chain_op("flush_network_partition_chain", "-F", mutation_codes),
+        chain_op("remove_network_partition_chain", "-X", mutation_codes),
+        chain_op("verify_network_partition_chain_removed", "-L", &[1]),
+    ];
+    if partitioning {
+        (partition, heal)
+    } else {
+        (heal, partition)
+    }
 }
 
 /// Run a network mutation from a short-lived, capability-scoped container
@@ -771,31 +534,26 @@ fn exec(runtime: &str, container: String, purpose: &str, command: Vec<String>) -
 fn network_exec(
     runtime: &str,
     image: &str,
-    participant_container: String,
-    purpose: impl Into<String>,
+    participant_container: &str,
+    purpose: &str,
     command: Vec<String>,
+    success_exit_codes: Vec<i32>,
 ) -> PlannedCommandV1 {
-    PlannedCommandV1::exact(
-        purpose,
-        runtime,
-        [
-            vec![
-                "run".into(),
-                "--rm".into(),
-                "--network".into(),
-                format!("container:{participant_container}"),
-                "--user".into(),
-                "0:0".into(),
-                "--cap-drop".into(),
-                "ALL".into(),
-                "--cap-add".into(),
-                "NET_ADMIN".into(),
-                image.into(),
-            ],
-            command,
-        ]
-        .concat(),
-    )
+    let mut args = vec![
+        "run".into(),
+        "--rm".into(),
+        "--network".into(),
+        format!("container:{participant_container}"),
+        "--user".into(),
+        "0:0".into(),
+        "--cap-drop".into(),
+        "ALL".into(),
+        "--cap-add".into(),
+        "NET_ADMIN".into(),
+        image.into(),
+    ];
+    args.extend(command);
+    PlannedCommandV1::accepting(purpose, runtime, args, success_exit_codes)
 }
 
 #[cfg(unix)]
@@ -814,19 +572,6 @@ fn participant_container_user() -> Result<String, RunnerError> {
 #[cfg(not(unix))]
 fn participant_container_user() -> Result<String, RunnerError> {
     Ok("65532:65532".into())
-}
-
-fn network_exec_accepting(
-    runtime: &str,
-    image: &str,
-    participant_container: String,
-    purpose: impl Into<String>,
-    command: Vec<String>,
-    success_exit_codes: Vec<i32>,
-) -> PlannedCommandV1 {
-    let mut planned = network_exec(runtime, image, participant_container, purpose, command);
-    planned.success_exit_codes = success_exit_codes;
-    planned
 }
 
 fn participant_container(participant: &str) -> String {

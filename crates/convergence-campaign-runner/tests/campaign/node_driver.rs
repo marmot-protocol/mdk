@@ -108,35 +108,40 @@ impl NodeClient {
         }
     }
 
-    pub async fn configure_peers(&mut self, peers: BTreeMap<String, String>) {
-        match self
-            .send(NodeCommandV1::ConfigurePeers {
-                accounts_by_participant: peers,
-            })
-            .await
-        {
+    async fn expect_ack(&mut self, command: NodeCommandV1, operation: &str) {
+        let retryable = matches!(
+            command,
+            NodeCommandV1::CatchUp { .. } | NodeCommandV1::RunDueMaintenance { .. }
+        );
+        match self.send(command).await {
             NodeResponseBodyV1::Ack { .. } => {}
+            NodeResponseBodyV1::Error(error) if retryable && error.retryable => {}
             other => panic!(
-                "unexpected configure_peers response for {}: {other:?}",
+                "unexpected {operation} response for {}: {other:?}",
                 self.participant
             ),
         }
     }
 
+    pub async fn configure_peers(&mut self, peers: BTreeMap<String, String>) {
+        self.expect_ack(
+            NodeCommandV1::ConfigurePeers {
+                accounts_by_participant: peers,
+            },
+            "configure_peers",
+        )
+        .await;
+    }
+
     pub async fn select_group(&mut self, group: &str, group_id_hex: &str) {
-        match self
-            .send(NodeCommandV1::SelectGroup {
+        self.expect_ack(
+            NodeCommandV1::SelectGroup {
                 group: group.to_owned(),
                 group_id_hex: group_id_hex.to_owned(),
-            })
-            .await
-        {
-            NodeResponseBodyV1::Ack { .. } => {}
-            other => panic!(
-                "unexpected select_group response for {}: {other:?}",
-                self.participant
-            ),
-        }
+            },
+            "select_group",
+        )
+        .await;
     }
 
     pub async fn create_group(
@@ -169,52 +174,35 @@ impl NodeClient {
     }
 
     pub async fn send_application(&mut self, action_id: &str, payload: &str) {
-        match self
-            .send(NodeCommandV1::SendApplication {
+        self.expect_ack(
+            NodeCommandV1::SendApplication {
                 action_id: action_id.to_owned(),
                 payload: payload.to_owned(),
-            })
-            .await
-        {
-            NodeResponseBodyV1::Ack { .. } => {}
-            other => panic!(
-                "unexpected send_application response for {}: {other:?}",
-                self.participant
-            ),
-        }
+            },
+            "send_application",
+        )
+        .await;
     }
 
     pub async fn catch_up_allowing_retryable(&mut self, action_id: &str) {
-        match self
-            .send(NodeCommandV1::CatchUp {
+        self.expect_ack(
+            NodeCommandV1::CatchUp {
                 action_id: action_id.to_owned(),
                 full_history: false,
-            })
-            .await
-        {
-            NodeResponseBodyV1::Ack { .. } => {}
-            NodeResponseBodyV1::Error(error) if error.retryable => {}
-            other => panic!(
-                "unexpected catch_up response for {}: {other:?}",
-                self.participant
-            ),
-        }
+            },
+            "catch_up",
+        )
+        .await;
     }
 
     pub async fn run_due_maintenance_allowing_retryable(&mut self, action_id: &str) {
-        match self
-            .send(NodeCommandV1::RunDueMaintenance {
+        self.expect_ack(
+            NodeCommandV1::RunDueMaintenance {
                 action_id: action_id.to_owned(),
-            })
-            .await
-        {
-            NodeResponseBodyV1::Ack { .. } => {}
-            NodeResponseBodyV1::Error(error) if error.retryable => {}
-            other => panic!(
-                "unexpected run_due_maintenance response for {}: {other:?}",
-                self.participant
-            ),
-        }
+            },
+            "run_due_maintenance",
+        )
+        .await;
     }
 
     pub async fn observe(&mut self, action_id: &str) -> NodeObservationV1 {
@@ -244,6 +232,34 @@ impl NodeClient {
     }
 }
 
+pub fn terminal_pair(
+    observations: &[NodeObservationV1],
+) -> (&NodeObservationV1, &NodeObservationV1) {
+    let terminal = &observations[observations.len().saturating_sub(2)..];
+    assert_eq!(terminal.len(), 2);
+    let find = |name| {
+        terminal
+            .iter()
+            .rev()
+            .find(|obs| obs.participant == name)
+            .unwrap()
+    };
+    (find("alice"), find("bob"))
+}
+
+fn visible(obs: &NodeObservationV1, message: &str) -> bool {
+    obs.application
+        .visible_plaintexts
+        .iter()
+        .any(|text| text == message)
+}
+
+fn both_visible(a: &NodeObservationV1, b: &NodeObservationV1, messages: &[&str]) -> bool {
+    messages
+        .iter()
+        .all(|text| visible(a, text) && visible(b, text))
+}
+
 pub fn assert_converged_pair(
     alice: &NodeObservationV1,
     bob: &NodeObservationV1,
@@ -270,10 +286,7 @@ pub fn assert_converged_pair(
         );
         for message in expected_messages {
             assert!(
-                obs.application
-                    .visible_plaintexts
-                    .iter()
-                    .any(|text| text == message),
+                visible(obs, message),
                 "{} missing message {message:?}; visible={:?}",
                 obs.participant,
                 obs.application.visible_plaintexts
@@ -343,6 +356,35 @@ pub async fn wait_for_pair(
     }
 }
 
+pub async fn wait_for_classical_join(
+    alice: &mut NodeClient,
+    bob: &mut NodeClient,
+    step: &str,
+    message: &str,
+) {
+    let (a, b) = wait_for_pair(alice, bob, step, false, |a, b| {
+        a.protocol.state_commitment_sha256 == b.protocol.state_commitment_sha256
+            && visible(b, message)
+    })
+    .await;
+    assert_converged_pair(&a, &b, CLASSICAL_CIPHERSUITE_ID, &[message]);
+}
+
+pub async fn wait_for_messages(
+    alice: &mut NodeClient,
+    bob: &mut NodeClient,
+    step: &str,
+    messages: &[&str],
+) -> NodeObservationV1 {
+    let (a, b) = wait_for_pair(alice, bob, step, false, |a, b| {
+        a.protocol.state_commitment_sha256 == b.protocol.state_commitment_sha256
+            && both_visible(a, b, messages)
+    })
+    .await;
+    assert_converged_pair(&a, &b, CLASSICAL_CIPHERSUITE_ID, messages);
+    a
+}
+
 /// Shared rolling-upgrade ReInit driver for both local process and OCI
 /// container tests: starts Alice (PQ-default) and Bob (classical-only),
 /// verifies classical convergence, upgrades Bob against his persisted data
@@ -397,49 +439,22 @@ pub async fn run_rolling_upgrade_reinit_journey(
         .await;
     bob.select_group("main", &group_id_hex).await;
     alice.send_application("pre-alice", &pre_alice).await;
-    let (a_join, b_join) = wait_for_pair(
+    wait_for_classical_join(
         &mut alice,
         &mut bob,
         &format!("{prefix}-initial-join"),
-        false,
-        |a, b| {
-            a.protocol.state_commitment_sha256 == b.protocol.state_commitment_sha256
-                && b.application
-                    .visible_plaintexts
-                    .iter()
-                    .any(|t| t == &pre_alice)
-        },
+        &pre_alice,
     )
     .await;
-    assert_converged_pair(&a_join, &b_join, CLASSICAL_CIPHERSUITE_ID, &[&pre_alice]);
 
     bob.send_application("pre-bob", &pre_bob).await;
-    let (a_pre, b_pre) = wait_for_pair(
+    let a_pre = wait_for_messages(
         &mut alice,
         &mut bob,
         &format!("{prefix}-pre-both"),
-        false,
-        |a, b| {
-            a.protocol.state_commitment_sha256 == b.protocol.state_commitment_sha256
-                && [&pre_alice, &pre_bob].into_iter().all(|expected| {
-                    a.application
-                        .visible_plaintexts
-                        .iter()
-                        .any(|t| t == expected)
-                        && b.application
-                            .visible_plaintexts
-                            .iter()
-                            .any(|t| t == expected)
-                })
-        },
+        &[&pre_alice, &pre_bob],
     )
     .await;
-    assert_converged_pair(
-        &a_pre,
-        &b_pre,
-        CLASSICAL_CIPHERSUITE_ID,
-        &[&pre_alice, &pre_bob],
-    );
     let classical_epoch = a_pre.protocol.epoch;
 
     // Phase 2: rolling upgrade Bob from classical-only to PQ-default against
@@ -501,34 +516,16 @@ pub async fn run_rolling_upgrade_reinit_journey(
     // participants share one single 0x0020 successor group with full continuity.
     alice.send_application("post-alice", &post_alice).await;
     bob.send_application("post-bob", &post_bob).await;
+    let messages: &[&str] = &[&pre_alice, &pre_bob, &post_alice, &post_bob];
     let (a_final, b_final) = wait_for_pair(
         &mut alice,
         &mut bob,
         &format!("{prefix}-post-reinit-continuity"),
         false,
-        |a, b| {
-            has_reinit_pq_successor(a, b, expected_pq)
-                && [&pre_alice, &pre_bob, &post_alice, &post_bob]
-                    .into_iter()
-                    .all(|expected| {
-                        a.application
-                            .visible_plaintexts
-                            .iter()
-                            .any(|t| t == expected)
-                            && b.application
-                                .visible_plaintexts
-                                .iter()
-                                .any(|t| t == expected)
-                    })
-        },
+        |a, b| has_reinit_pq_successor(a, b, expected_pq) && both_visible(a, b, messages),
     )
     .await;
-    assert_converged_pair(
-        &a_final,
-        &b_final,
-        expected_pq,
-        &[&pre_alice, &pre_bob, &post_alice, &post_bob],
-    );
+    assert_converged_pair(&a_final, &b_final, expected_pq, messages);
     for obs in [&a_final, &b_final] {
         assert!(
             obs.protocol

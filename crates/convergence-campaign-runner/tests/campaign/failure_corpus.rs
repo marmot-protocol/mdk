@@ -9,13 +9,22 @@ use cgka_conformance_simulator::{
 };
 use convergence_campaign_runner::{
     CampaignAdapterV1, ContainerBackendV1, DistributedBackendV1, DistributedCampaignManifestV1,
-    DistributedParticipantV1, FailureClassificationV1, FailureCorpusObservationV1, FailureCorpusV1,
-    OciRuntimeV1, RunnerError, ScenarioArtifactV1, VirtualMachineBackendV1,
-    build_adapter_reduction_candidate, observation_from_capsule, observation_from_node_capsule,
-    promote_capsule_into_corpus, read_failure_corpus, record_distributed_failure,
-    update_failure_corpus, write_failure_corpus,
+    FailureClassificationV1, FailureCorpusObservationV1, FailureCorpusV1, OciRuntimeV1,
+    RunnerError, ScenarioArtifactV1, VirtualMachineBackendV1, build_adapter_reduction_candidate,
+    observation_from_capsule, observation_from_node_capsule, promote_capsule_into_corpus,
+    read_failure_corpus, record_distributed_failure, update_failure_corpus, write_failure_corpus,
 };
 use sha2::Digest;
+
+fn scenario(name: &str, clients: &[&str]) -> ScenarioSpec {
+    ScenarioSpec {
+        name: name.into(),
+        spec_version: "2".into(),
+        clients: clients.iter().map(|&id| id.into()).collect(),
+        topology: ScenarioTopologyV2::default(),
+        steps: Vec::new(),
+    }
+}
 
 fn observation(fingerprint: &str, adapter: CampaignAdapterV1) -> FailureCorpusObservationV1 {
     FailureCorpusObservationV1 {
@@ -81,13 +90,7 @@ fn recurrence_classification_and_diagnosis_are_durable() {
 
 #[test]
 fn non_layer_specific_failures_move_to_the_next_smaller_adapter() {
-    let scenario = ScenarioSpec {
-        name: "reduction/v1".into(),
-        spec_version: "2".into(),
-        clients: vec!["alice".into(), "bob".into()],
-        topology: ScenarioTopologyV2::default(),
-        steps: Vec::new(),
-    };
+    let scenario = scenario("reduction/v1", &["alice", "bob"]);
     let identity = FailureIdentityV1 {
         classification: TerminalOutcomeClassification::OracleViolation,
         failing_action_type: "observe_exact".into(),
@@ -117,13 +120,7 @@ fn non_layer_specific_failures_move_to_the_next_smaller_adapter() {
 #[test]
 fn environmental_reclassification_clears_cross_adapter_reduction() {
     let fingerprint = "e".repeat(64);
-    let scenario = ScenarioSpec {
-        name: "reclassified-environment/v1".into(),
-        spec_version: "2".into(),
-        clients: Vec::new(),
-        topology: ScenarioTopologyV2::default(),
-        steps: Vec::new(),
-    };
+    let scenario = scenario("reclassified-environment/v1", &[]);
     let mut corpus = FailureCorpusV1::default();
     corpus
         .record(FailureCorpusObservationV1 {
@@ -157,13 +154,7 @@ fn environmental_reclassification_clears_cross_adapter_reduction() {
 #[test]
 fn distributed_product_failures_are_saved_with_a_process_reduction_candidate() {
     let root = tempfile::tempdir().unwrap();
-    let scenario = ScenarioSpec {
-        name: "distributed-failure/v1".into(),
-        spec_version: "2".into(),
-        clients: vec!["alice".into(), "bob".into()],
-        topology: ScenarioTopologyV2::default(),
-        steps: Vec::new(),
-    };
+    let scenario = scenario("distributed-failure/v1", &["alice", "bob"]);
     let scenario_path = root.path().join("scenario.json");
     let bytes = serde_json::to_vec(&scenario).unwrap();
     fs_private::write_private(&scenario_path, &bytes).unwrap();
@@ -175,15 +166,7 @@ fn distributed_product_failures_are_saved_with_a_process_reduction_candidate() {
             sha256: hex::encode(sha2::Sha256::digest(&bytes)),
             canonical_ir_sha256: None,
         },
-        participants: ["alice", "bob"]
-            .into_iter()
-            .map(|id| DistributedParticipantV1 {
-                id: id.into(),
-                build_id: "revision-a".into(),
-                container_image: None,
-                ciphersuite_mode: Default::default(),
-            })
-            .collect(),
+        participants: crate::participants(&scenario, "revision-a"),
         backend: DistributedBackendV1::Container(ContainerBackendV1 {
             runtime: OciRuntimeV1::Docker,
             namespace: "failure-test".into(),
@@ -214,7 +197,7 @@ fn distributed_product_failures_are_saved_with_a_process_reduction_candidate() {
             cleanup_timeout_seconds: 10,
             capabilities: BTreeSet::new(),
         }),
-        ..manifest.clone()
+        ..manifest
     };
     record_distributed_failure(&vm_manifest, &primary_error, &scenario).unwrap();
     record_distributed_failure(
@@ -315,13 +298,7 @@ async fn successful_promotion_records_validated_capsule_and_vector_digests() {
     let corpus_path = root.path().join("failure-corpus.v1.json");
     let capsule_path = root.path().join("failure-capsule.v1.json");
     let vector_path = root.path().join("regression-vector.v1.json");
-    let scenario = ScenarioSpec {
-        name: "promotion-provenance/v1".into(),
-        spec_version: "2".into(),
-        clients: Vec::new(),
-        topology: ScenarioTopologyV2::default(),
-        steps: Vec::new(),
-    };
+    let scenario = scenario("promotion-provenance/v1", &[]);
     let mut report = run_scenario_report(&scenario, None).await.unwrap();
     report
         .expected_outcomes
@@ -343,38 +320,21 @@ async fn successful_promotion_records_validated_capsule_and_vector_digests() {
     .unwrap();
     write_failure_capsule(&capsule_path, &capsule).unwrap();
     let fingerprint = capsule.failure.digest.clone();
-    update_failure_corpus(&corpus_path, |corpus| {
-        corpus.record(observation(&fingerprint, CampaignAdapterV1::Engine))
-    })
-    .unwrap();
     let unrelated_fingerprint = "f".repeat(64);
-    update_failure_corpus(&corpus_path, |corpus| {
-        corpus.record(observation(
-            &unrelated_fingerprint,
-            CampaignAdapterV1::Engine,
-        ))
-    })
-    .unwrap();
-
-    let alias_error = promote_capsule_into_corpus(
-        &corpus_path,
-        &fingerprint,
-        &capsule_path,
-        &corpus_path,
-        "test",
-    )
-    .unwrap_err();
+    for id in [&fingerprint, &unrelated_fingerprint] {
+        update_failure_corpus(&corpus_path, |corpus| {
+            corpus.record(observation(id, CampaignAdapterV1::Engine))
+        })
+        .unwrap();
+    }
+    let promote = |id: &str, path: &std::path::Path| {
+        promote_capsule_into_corpus(&corpus_path, id, &capsule_path, path, "test")
+    };
+    let alias_error = promote(&fingerprint, &corpus_path).unwrap_err();
     assert_eq!(alias_error.code, "promotion_output_alias");
     assert!(read_failure_corpus(&corpus_path).is_ok());
 
-    let mismatch_error = promote_capsule_into_corpus(
-        &corpus_path,
-        &unrelated_fingerprint,
-        &capsule_path,
-        &vector_path,
-        "test",
-    )
-    .unwrap_err();
+    let mismatch_error = promote(&unrelated_fingerprint, &vector_path).unwrap_err();
     assert_eq!(
         mismatch_error.code,
         "promotion_capsule_fingerprint_mismatch"
@@ -383,25 +343,11 @@ async fn successful_promotion_records_validated_capsule_and_vector_digests() {
 
     let occupied_path = root.path().join("occupied-vector.v1.json");
     fs_private::write_private(&occupied_path, b"existing evidence").unwrap();
-    let occupied_error = promote_capsule_into_corpus(
-        &corpus_path,
-        &fingerprint,
-        &capsule_path,
-        &occupied_path,
-        "test",
-    )
-    .unwrap_err();
+    let occupied_error = promote(&fingerprint, &occupied_path).unwrap_err();
     assert_eq!(occupied_error.code, "promoted_vector_exists");
     assert_eq!(std::fs::read(&occupied_path).unwrap(), b"existing evidence");
 
-    let promoted = promote_capsule_into_corpus(
-        &corpus_path,
-        &fingerprint,
-        &capsule_path,
-        &vector_path,
-        "test",
-    )
-    .unwrap();
+    let promoted = promote(&fingerprint, &vector_path).unwrap();
 
     assert_eq!(
         promoted.sha256,
@@ -417,14 +363,7 @@ async fn successful_promotion_records_validated_capsule_and_vector_digests() {
             .contains(&promoted)
     );
 
-    let reused_path_error = promote_capsule_into_corpus(
-        &corpus_path,
-        &fingerprint,
-        &capsule_path,
-        &vector_path,
-        "test",
-    )
-    .unwrap_err();
+    let reused_path_error = promote(&fingerprint, &vector_path).unwrap_err();
     assert_eq!(reused_path_error.code, "promoted_vector_path_recorded");
     assert_eq!(
         read_failure_corpus(&corpus_path).unwrap().entries[&fingerprint]
@@ -444,41 +383,23 @@ fn node_capsule_fingerprints_are_unambiguous_for_delimiter_fields() {
     };
     let first = NodeFailureCapsuleV1::from_error("a:b", "c", &error);
     let second = NodeFailureCapsuleV1::from_error("a", "b:c", &error);
-    let scenario = ScenarioSpec {
-        name: "node-fingerprint/v1".into(),
-        spec_version: "2".into(),
-        clients: Vec::new(),
-        topology: ScenarioTopologyV2::default(),
-        steps: Vec::new(),
+    let observe = |capsule, path: &str| {
+        observation_from_node_capsule(
+            capsule,
+            path.into(),
+            scenario("node-fingerprint/v1", &[]),
+            &"a".repeat(64),
+            BTreeMap::new(),
+        )
     };
-
-    let first = observation_from_node_capsule(
-        &first,
-        "first.json".into(),
-        scenario.clone(),
-        &"a".repeat(64),
-        BTreeMap::new(),
-    );
-    let second = observation_from_node_capsule(
-        &second,
-        "second.json".into(),
-        scenario,
-        &"a".repeat(64),
-        BTreeMap::new(),
-    );
-
+    let first = observe(&first, "first.json");
+    let second = observe(&second, "second.json");
     assert_ne!(first.fingerprint, second.fingerprint);
 }
 
 #[tokio::test]
 async fn environment_capsules_do_not_emit_cross_adapter_reduction_candidates() {
-    let scenario = ScenarioSpec {
-        name: "environment-capsule/v1".into(),
-        spec_version: "2".into(),
-        clients: Vec::new(),
-        topology: ScenarioTopologyV2::default(),
-        steps: Vec::new(),
-    };
+    let scenario = scenario("environment-capsule/v1", &[]);
     let mut report = run_scenario_report(&scenario, None).await.unwrap();
     report.step_log.push(ScenarioStepLogEntry {
         step_index: 0,
