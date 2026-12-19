@@ -1,11 +1,13 @@
 //! Public app API bridge; the scenario coordinator never opens child storage.
 use super::process_io::{ProcessClient, WireError};
+use crate::node_protocol::{DeviceLinkSnapshotV1, LinkedDeviceV1, UnrecognizedSignInV1};
 use cgka_traits::engine::GroupEvent;
 use cgka_traits::{GroupId, MessageId};
 use marmot_app::{
     AppCreateGroupOptions, AppError, AppGroupMemberRecord, AppGroupMlsState, AppGroupRecord,
-    AppMessageQuery, AppPerformanceSnapshot, AppStatus, GroupRecoveryStatus, MarmotApp,
-    MarmotAppRuntime, MemberResolutionPolicy,
+    AppMessageQuery, AppPerformanceSnapshot, AppStatus, DeviceLinkChoices, DeviceSecurityStatus,
+    GroupRecoveryStatus, MarmotApp, MarmotAppRuntime, MemberResolutionPolicy, PeerPqKeyAlert,
+    PushPlatform,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -89,9 +91,24 @@ pub(super) struct Init {
     /// Further endpoints of the same relay process.
     #[serde(default)]
     pub extra_relay_urls: Vec<String>,
+    #[serde(default)]
+    pub blossom_endpoints: Vec<String>,
+    #[serde(default)]
+    pub relay_max_event_bytes: Option<u64>,
     pub settlement_ms: Option<u64>,
     pub immediate_maintenance: bool,
+    /// Post-quantum suite configured, with the automatic `ReInit` upgrade on
+    /// for (direct messages, multi-member groups).
+    #[serde(default)]
+    pub post_quantum: Option<(bool, bool)>,
+    /// `0x0001` alone while no post-quantum suite is configured.
+    #[serde(default)]
+    pub classical: bool,
     pub create_identity: bool,
+    /// Optional Nostr secret key (`nsec1...` or hex) to sign this device into
+    /// a shared multi-device account on first launch.
+    #[serde(default)]
+    pub import_nsec: Option<String>,
 }
 /// Every record in the forensic audit files, one JSON value per line.
 fn read_audit_records(files: &[marmot_app::AuditLogFile]) -> Result<Vec<Value>, AppError> {
@@ -536,6 +553,298 @@ impl ParticipantRuntime {
                 .map_err(WireError::app),
         }
     }
+    pub async fn accept_group_invite(
+        &self,
+        account: &str,
+        group: &GroupId,
+    ) -> Result<(), AppError> {
+        match self {
+            Self::Local(r) => r.accept_group_invite(account, group).await.map(|_| ()),
+            Self::Remote(p) => p
+                .call_async("accept_group_invite", json!([account, group]))
+                .await
+                .map_err(WireError::app),
+        }
+    }
+    pub async fn decline_group_invite(
+        &self,
+        account: &str,
+        group: &GroupId,
+    ) -> Result<(), AppError> {
+        match self {
+            Self::Local(r) => r.decline_group_invite(account, group).await.map(|_| ()),
+            Self::Remote(p) => p
+                .call_async("decline_group_invite", json!([account, group]))
+                .await
+                .map_err(WireError::app),
+        }
+    }
+    pub async fn start_device_link(&self, account: &str) -> Result<DeviceLinkSnapshotV1, AppError> {
+        match self {
+            Self::Local(r) => r
+                .start_device_link(account)
+                .await
+                .map(|snap| DeviceLinkSnapshotV1::from(&snap)),
+            Self::Remote(p) => p
+                .call_async("start_device_link", json!([account]))
+                .await
+                .map_err(WireError::app),
+        }
+    }
+    pub async fn device_link_snapshot(
+        &self,
+        account: &str,
+    ) -> Result<DeviceLinkSnapshotV1, AppError> {
+        match self {
+            Self::Local(r) => r
+                .device_link_snapshot(account)
+                .await
+                .map(|snap| DeviceLinkSnapshotV1::from(&snap)),
+            Self::Remote(p) => p
+                .call_async("device_link_snapshot", json!([account]))
+                .await
+                .map_err(WireError::app),
+        }
+    }
+    pub async fn link_device(
+        &self,
+        account: &str,
+        prompt_id: &str,
+        label: &str,
+        add_to_all_chats: bool,
+        bring_history: bool,
+    ) -> Result<DeviceLinkSnapshotV1, AppError> {
+        match self {
+            Self::Local(r) => r
+                .link_device(
+                    account,
+                    prompt_id,
+                    DeviceLinkChoices {
+                        label: label.to_owned(),
+                        add_to_all_chats,
+                        bring_history,
+                    },
+                )
+                .await
+                .map(|snap| DeviceLinkSnapshotV1::from(&snap)),
+            Self::Remote(p) => p
+                .call_async(
+                    "link_device",
+                    json!([account, prompt_id, label, add_to_all_chats, bring_history]),
+                )
+                .await
+                .map_err(WireError::app),
+        }
+    }
+    pub async fn confirm_device_link_match(
+        &self,
+        account: &str,
+    ) -> Result<DeviceLinkSnapshotV1, AppError> {
+        match self {
+            Self::Local(r) => r
+                .confirm_device_link_match(account)
+                .await
+                .map(|snap| DeviceLinkSnapshotV1::from(&snap)),
+            Self::Remote(p) => p
+                .call_async("confirm_device_link_match", json!([account]))
+                .await
+                .map_err(WireError::app),
+        }
+    }
+    pub async fn linked_devices(&self, account: &str) -> Result<Vec<LinkedDeviceV1>, AppError> {
+        match self {
+            Self::Local(r) => r
+                .linked_devices(account)
+                .await
+                .map(|devices| devices.iter().map(LinkedDeviceV1::from).collect()),
+            Self::Remote(p) => p
+                .call_async("linked_devices", json!([account]))
+                .await
+                .map_err(WireError::app),
+        }
+    }
+    pub async fn remove_linked_device(
+        &self,
+        account: &str,
+        slot_id_hex: &str,
+    ) -> Result<(), AppError> {
+        match self {
+            Self::Local(r) => {
+                r.remove_linked_device(account, slot_id_hex.to_owned())
+                    .await
+            }
+            Self::Remote(p) => p
+                .call_async("remove_linked_device", json!([account, slot_id_hex]))
+                .await
+                .map_err(WireError::app),
+        }
+    }
+    pub async fn device_security_status(
+        &self,
+        account: &str,
+    ) -> Result<DeviceSecurityStatus, AppError> {
+        match self {
+            Self::Local(r) => r.device_security_status(account).await,
+            Self::Remote(p) => p
+                .call_async("device_security_status", json!([account]))
+                .await
+                .map_err(WireError::app),
+        }
+    }
+    pub async fn check_sign_ins(
+        &self,
+        account: &str,
+    ) -> Result<Vec<UnrecognizedSignInV1>, AppError> {
+        match self {
+            Self::Local(r) => r
+                .check_sign_ins(account)
+                .await
+                .map(|items| items.iter().map(UnrecognizedSignInV1::from).collect()),
+            Self::Remote(p) => p
+                .call_async("check_sign_ins", json!([account]))
+                .await
+                .map_err(WireError::app),
+        }
+    }
+    pub async fn unrecognized_sign_ins(
+        &self,
+        account: &str,
+    ) -> Result<Vec<UnrecognizedSignInV1>, AppError> {
+        match self {
+            Self::Local(r) => r
+                .unrecognized_sign_ins(account)
+                .await
+                .map(|items| items.iter().map(UnrecognizedSignInV1::from).collect()),
+            Self::Remote(p) => p
+                .call_async("unrecognized_sign_ins", json!([account]))
+                .await
+                .map_err(WireError::app),
+        }
+    }
+    pub async fn peer_pq_key_alerts(&self, account: &str) -> Result<Vec<PeerPqKeyAlert>, AppError> {
+        match self {
+            Self::Local(r) => r.peer_pq_key_alerts(account).await,
+            Self::Remote(p) => p
+                .call_async("peer_pq_key_alerts", json!([account]))
+                .await
+                .map_err(WireError::app),
+        }
+    }
+    pub async fn confirm_peer_pq_key(
+        &self,
+        account: &str,
+        peer_account_id_hex: &str,
+        observed_pq_key_hash_hex: Option<&str>,
+    ) -> Result<(), AppError> {
+        match self {
+            Self::Local(r) => {
+                r.confirm_peer_pq_key(account, peer_account_id_hex, observed_pq_key_hash_hex)
+                    .await
+            }
+            Self::Remote(p) => p
+                .call_async(
+                    "confirm_peer_pq_key",
+                    json!([account, peer_account_id_hex, observed_pq_key_hash_hex]),
+                )
+                .await
+                .map_err(WireError::app),
+        }
+    }
+    pub async fn dismiss_peer_pq_key_alert(
+        &self,
+        account: &str,
+        peer_account_id_hex: &str,
+        observed_pq_key_hash_hex: Option<&str>,
+    ) -> Result<(), AppError> {
+        match self {
+            Self::Local(r) => {
+                r.dismiss_peer_pq_key_alert(account, peer_account_id_hex, observed_pq_key_hash_hex)
+                    .await
+            }
+            Self::Remote(p) => p
+                .call_async(
+                    "dismiss_peer_pq_key_alert",
+                    json!([account, peer_account_id_hex, observed_pq_key_hash_hex]),
+                )
+                .await
+                .map_err(WireError::app),
+        }
+    }
+    pub async fn set_native_push_enabled(
+        &self,
+        account: &str,
+        enabled: bool,
+    ) -> Result<(), AppError> {
+        match self {
+            Self::Local(r) => r
+                .set_native_push_enabled(account, enabled)
+                .await
+                .map(|_| ()),
+            Self::Remote(p) => p
+                .call_async("set_native_push_enabled", json!([account, enabled]))
+                .await
+                .map_err(WireError::app),
+        }
+    }
+    pub async fn upsert_push_registration(
+        &self,
+        account: &str,
+        platform: PushPlatform,
+        raw_token: &str,
+        server_pubkey_hex: &str,
+        relay_hint: Option<String>,
+    ) -> Result<(), AppError> {
+        match self {
+            Self::Local(r) => r
+                .upsert_push_registration(
+                    account,
+                    platform,
+                    raw_token,
+                    server_pubkey_hex,
+                    relay_hint,
+                )
+                .await
+                .map(|_| ()),
+            Self::Remote(p) => {
+                let platform_label = match platform {
+                    PushPlatform::Apns => "apns",
+                    PushPlatform::Fcm => "fcm",
+                };
+                p.call_async(
+                    "upsert_push_registration",
+                    json!([
+                        account,
+                        platform_label,
+                        raw_token,
+                        server_pubkey_hex,
+                        relay_hint
+                    ]),
+                )
+                .await
+                .map_err(WireError::app)
+            }
+        }
+    }
+    pub async fn set_push_server_kem_public_key(
+        &self,
+        account: &str,
+        server_pubkey_hex: &str,
+        server_kem_pk: &[u8],
+    ) -> Result<(), AppError> {
+        match self {
+            Self::Local(r) => r
+                .set_push_server_kem_public_key(account, server_pubkey_hex, server_kem_pk)
+                .await
+                .map(|_| ()),
+            Self::Remote(p) => p
+                .call_async(
+                    "set_push_server_kem_public_key",
+                    json!([account, server_pubkey_hex, hex::encode(server_kem_pk)]),
+                )
+                .await
+                .map_err(WireError::app),
+        }
+    }
     pub fn timeline_message(
         &self,
         account: &str,
@@ -556,6 +865,18 @@ impl ParticipantApp {
             Self::Local(a) => a.group(account, group),
             Self::Remote(p) => p
                 .call("group", json!([account, group]))
+                .map_err(WireError::app),
+        }
+    }
+    pub fn chat_list(
+        &self,
+        account: &str,
+        include_archived: bool,
+    ) -> Result<Vec<marmot_app::ChatListRow>, AppError> {
+        match self {
+            Self::Local(a) => a.chat_list(account, include_archived),
+            Self::Remote(p) => p
+                .call("chat_list", json!([account, include_archived]))
                 .map_err(WireError::app),
         }
     }
@@ -623,29 +944,58 @@ impl ParticipantServer {
         let relay_urls = std::iter::once(init.relay_url.clone())
             .chain(init.extra_relay_urls.iter().cloned())
             .collect::<Vec<_>>();
+        let suites = match (init.post_quantum, init.classical) {
+            (Some((direct_messages, multi_member_groups)), _) => {
+                super::ClientSuites::PostQuantum(marmot_app::ReInitAutoUpgradeTiers {
+                    direct_messages,
+                    multi_member_groups,
+                })
+            }
+            (None, true) => super::ClientSuites::Classical,
+            (None, false) => super::ClientSuites::Shipped,
+        };
         let app = super::app_for_root(
             &init.root,
             &relay_urls,
+            init.relay_max_event_bytes
+                .unwrap_or(super::HARNESS_RELAY_MAX_EVENT_BYTES),
+            &init.blossom_endpoints,
             init.settlement_ms,
             init.immediate_maintenance
                 .then(marmot_app::MaintenanceTiming::immediate),
+            suites,
         );
         let runtime = MarmotAppRuntime::new(app.clone());
         let setup: Result<String, WireError> = async {
             runtime.start().await?;
             let account = if init.create_identity {
                 let endpoints = super::relay_endpoints(&relay_urls);
-                runtime
-                    .create_identity(marmot_app::AccountSetupRequest {
-                        default_relays: endpoints.clone(),
-                        bootstrap_relays: endpoints,
-                        publish_missing_relay_lists: true,
-                        publish_initial_key_package: true,
-                        ..Default::default()
-                    })
-                    .await?
-                    .account
-                    .account_id_hex
+                if let Some(nsec) = init.import_nsec.clone() {
+                    runtime
+                        .create_or_import_account(marmot_app::AccountSetupRequest {
+                            import_nsec: Some(nsec.into()),
+                            default_relays: endpoints.clone(),
+                            bootstrap_relays: endpoints,
+                            publish_missing_relay_lists: true,
+                            publish_initial_key_package: true,
+                            ..Default::default()
+                        })
+                        .await?
+                        .account
+                        .account_id_hex
+                } else {
+                    runtime
+                        .create_identity(marmot_app::AccountSetupRequest {
+                            default_relays: endpoints.clone(),
+                            bootstrap_relays: endpoints,
+                            publish_missing_relay_lists: true,
+                            publish_initial_key_package: true,
+                            ..Default::default()
+                        })
+                        .await?
+                        .account
+                        .account_id_hex
+                }
             } else {
                 let accounts = runtime.accounts().managed_accounts()?;
                 if accounts.len() != 1 {
@@ -840,6 +1190,10 @@ impl ParticipantServer {
                 let (account,): (String,) = args(arguments)?;
                 value(self.app.status(&account)?)
             }
+            "chat_list" => {
+                let (account, include_archived): (String, bool) = args(arguments)?;
+                value(self.app.chat_list(&account, include_archived)?)
+            }
             "messages" => {
                 let (account, group_id_hex, kinds, limit): (
                     String,
@@ -864,6 +1218,139 @@ impl ParticipantServer {
             "accept_group_invite_retrying_busy" => {
                 let (account, group): (String, GroupId) = args(arguments)?;
                 super::accept_group_invite_retrying_busy(r, &account, &group).await?;
+                value(())
+            }
+            "accept_group_invite" => {
+                let (account, group): (String, GroupId) = args(arguments)?;
+                r.accept_group_invite(&account, &group).await?;
+                value(())
+            }
+            "decline_group_invite" => {
+                let (account, group): (String, GroupId) = args(arguments)?;
+                r.decline_group_invite(&account, &group).await?;
+                value(())
+            }
+            "start_device_link" => {
+                let (account,): (String,) = args(arguments)?;
+                let snap = r.start_device_link(&account).await?;
+                value(DeviceLinkSnapshotV1::from(&snap))
+            }
+            "device_link_snapshot" => {
+                let (account,): (String,) = args(arguments)?;
+                let snap = r.device_link_snapshot(&account).await?;
+                value(DeviceLinkSnapshotV1::from(&snap))
+            }
+            "link_device" => {
+                let (account, prompt_id, label, add_to_all_chats, bring_history): (
+                    String,
+                    String,
+                    String,
+                    bool,
+                    bool,
+                ) = args(arguments)?;
+                let snap = r
+                    .link_device(
+                        &account,
+                        &prompt_id,
+                        DeviceLinkChoices {
+                            label,
+                            add_to_all_chats,
+                            bring_history,
+                        },
+                    )
+                    .await?;
+                value(DeviceLinkSnapshotV1::from(&snap))
+            }
+            "confirm_device_link_match" => {
+                let (account,): (String,) = args(arguments)?;
+                let snap = r.confirm_device_link_match(&account).await?;
+                value(DeviceLinkSnapshotV1::from(&snap))
+            }
+            "linked_devices" => {
+                let (account,): (String,) = args(arguments)?;
+                let devices = r.linked_devices(&account).await?;
+                value(devices.iter().map(LinkedDeviceV1::from).collect::<Vec<_>>())
+            }
+            "remove_linked_device" => {
+                let (account, slot_id_hex): (String, String) = args(arguments)?;
+                r.remove_linked_device(&account, slot_id_hex).await?;
+                value(())
+            }
+            "device_security_status" => {
+                let (account,): (String,) = args(arguments)?;
+                value(r.device_security_status(&account).await?)
+            }
+            "check_sign_ins" => {
+                let (account,): (String,) = args(arguments)?;
+                let items = r.check_sign_ins(&account).await?;
+                value(
+                    items
+                        .iter()
+                        .map(UnrecognizedSignInV1::from)
+                        .collect::<Vec<_>>(),
+                )
+            }
+            "unrecognized_sign_ins" => {
+                let (account,): (String,) = args(arguments)?;
+                let items = r.unrecognized_sign_ins(&account).await?;
+                value(
+                    items
+                        .iter()
+                        .map(UnrecognizedSignInV1::from)
+                        .collect::<Vec<_>>(),
+                )
+            }
+            "peer_pq_key_alerts" => {
+                let (account,): (String,) = args(arguments)?;
+                value(r.peer_pq_key_alerts(&account).await?)
+            }
+            "confirm_peer_pq_key" => {
+                let (account, peer, observed): (String, String, Option<String>) = args(arguments)?;
+                r.confirm_peer_pq_key(&account, &peer, observed.as_deref())
+                    .await?;
+                value(())
+            }
+            "dismiss_peer_pq_key_alert" => {
+                let (account, peer, observed): (String, String, Option<String>) = args(arguments)?;
+                r.dismiss_peer_pq_key_alert(&account, &peer, observed.as_deref())
+                    .await?;
+                value(())
+            }
+            "set_native_push_enabled" => {
+                let (account, enabled): (String, bool) = args(arguments)?;
+                r.set_native_push_enabled(&account, enabled).await?;
+                value(())
+            }
+            "upsert_push_registration" => {
+                let (account, platform_label, raw_token, server_pubkey_hex, relay_hint): (
+                    String,
+                    String,
+                    String,
+                    String,
+                    Option<String>,
+                ) = args(arguments)?;
+                let platform = match platform_label.as_str() {
+                    "apns" => PushPlatform::Apns,
+                    "fcm" => PushPlatform::Fcm,
+                    _ => return Err(WireError::environment("app_process_invalid_arguments")),
+                };
+                r.upsert_push_registration(
+                    &account,
+                    platform,
+                    &raw_token,
+                    &server_pubkey_hex,
+                    relay_hint,
+                )
+                .await?;
+                value(())
+            }
+            "set_push_server_kem_public_key" => {
+                let (account, server_pubkey_hex, server_kem_pk_hex): (String, String, String) =
+                    args(arguments)?;
+                let server_kem_pk = hex::decode(server_kem_pk_hex)
+                    .map_err(|_| WireError::environment("app_process_invalid_arguments"))?;
+                r.set_push_server_kem_public_key(&account, &server_pubkey_hex, &server_kem_pk)
+                    .await?;
                 value(())
             }
             "events" => {

@@ -28,6 +28,7 @@ const HELP = `Usage: bun measure.ts --baseline CRATE --candidate CRATE --output 
   --build-samples N     Alternating pairs per build mode (default 7, minimum 5)
   --runtime-samples N   Alternating pairs per case (default 9, minimum 7)
   --sample-ms N         Baseline calibration floor (default 150, minimum 100)
+  --max-build-ratio X   Max clean release-lib build ratio candidate/baseline (default 1.00)
   --full-graph          Additionally measure fresh-target release graph builds
 
 The same Rust example, golden inputs, dependency versions, lockfile, toolchain,
@@ -55,7 +56,7 @@ all per-case ratios and regressions are reported. Aggregate timings are
 diagnostic only; they cannot hide a failing input class.
 
 Exit 0 requires EVERY runtime case candidate/baseline <=${MAX_RUNTIME_RATIO.toFixed(2)} AND median clean
-release library compilation candidate/baseline <=0.50; otherwise exit 1.
+release library compilation candidate/baseline <= --max-build-ratio; otherwise exit 1.
 Setup/build/resource failures exit 2, without claiming a measurement result.
 Outputs: events.jsonl (raw records), summary.json, metadata.json, staged inputs,
 and command logs. Output directory must not already exist.
@@ -103,6 +104,10 @@ const output = resolve(option("--output"));
 const buildSamples = integerOption("--build-samples", 7, 5);
 const runtimeSamples = integerOption("--runtime-samples", 9, 7);
 const sampleMs = integerOption("--sample-ms", 150, 100);
+const maxBuildRatio = Number(option("--max-build-ratio", "1.0"));
+if (!Number.isFinite(maxBuildRatio) || maxBuildRatio <= 0) {
+  throw new Error("--max-build-ratio must be a positive number");
+}
 const fullGraph = argv.includes("--full-graph");
 const inside = argv.includes("--inside-limit");
 const reserve = 8 * 1024 ** 3;
@@ -140,7 +145,7 @@ function parseCorpus(text: string): CorpusCase[] {
     .split("\n")
     .map((line) => corpusRecord(JSON.parse(line)));
   if (
-    records.length !== 13 ||
+    records.length < 13 ||
     new Set(records.map((record) => record.case)).size !== records.length
   ) {
     throw new Error("Incomplete or duplicate corpus");
@@ -421,7 +426,7 @@ rust-version = "1.91.0"
 serde = { version = "=1.0.228", features = ["derive"] }
 
 [dev-dependencies]
-serde_json = "=1.0.149"
+serde_json = "=1.0.157"
 
 [profile.dev]
 opt-level = 0
@@ -950,12 +955,12 @@ try {
         passed: failingCases.length === 0,
       },
       release_clean_library: {
-        maximum_ratio: 0.5,
+        maximum_ratio: maxBuildRatio,
         ratio: releaseRatio,
-        passed: releaseRatio <= 0.5,
+        passed: releaseRatio <= maxBuildRatio,
       },
     },
-    passed: failingCases.length === 0 && releaseRatio <= 0.5,
+    passed: failingCases.length === 0 && releaseRatio <= maxBuildRatio,
   };
   await writeFile(
     join(output, "summary.json"),

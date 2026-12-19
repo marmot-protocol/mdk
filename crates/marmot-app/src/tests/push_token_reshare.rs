@@ -2,7 +2,8 @@
 //! after a device's last token share cannot read that share, so every device
 //! with a registration shares again once it merges the add.
 
-use super::canonical_membership::{app_at, deliver_new, published_key_package};
+use super::canonical_membership::{deliver_new, published_key_package};
+use super::pq_welcome::LocalBlossomServer;
 use super::*;
 use base64::Engine as _;
 use cgka_traits::engine::SendIntent;
@@ -10,6 +11,23 @@ use std::collections::BTreeSet;
 use std::str::FromStr as _;
 
 const RELAY: &str = "wss://relay.example";
+
+/// Classical pin: these suites cover push v1 (`kind 446` token gossip),
+/// which runs in classical groups only. A `0x0020` group is push-v2-only
+/// (#4236), so on the shipped post-quantum default these devices would
+/// found groups push v1 never reaches.
+fn push_v1_config() -> MarmotAppConfig {
+    MarmotAppConfig::white_noise()
+        .with_dev_settlement_quiescence_ms(0)
+        .with_dev_scheduled_convergence_delay_ms(0)
+        .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID])
+}
+
+/// A classical device app on `relay`; see [`push_v1_config`].
+pub(super) fn app_at(dir: &tempfile::TempDir, relay: Arc<ScriptedPushRelayClient>) -> MarmotApp {
+    MarmotApp::with_relay_and_config(dir.path(), RELAY, push_v1_config())
+        .with_test_relay_client(relay)
+}
 
 /// One device of a test account, with its own read position on the shared relay.
 pub(super) struct Device {
@@ -33,6 +51,9 @@ impl Device {
         cursor: usize,
     ) -> Self {
         let mut client = app.client(label).await.unwrap();
+        // Zero inviter snapshot jitter in the shared non-timing push fixture;
+        // dedicated snapshot jitter tests restore PushAnnounceTiming::default().
+        client.push_announce_timing.snapshot_jitter_max = std::time::Duration::ZERO;
         client.publish_key_package().await.unwrap();
         client.sync().await.unwrap();
         Self {
@@ -58,6 +79,11 @@ impl Device {
 
     pub(super) async fn join(&mut self, relay: &ScriptedPushRelayClient, group: &GroupId) {
         self.receive(relay).await;
+        // A Welcome too large to go inline names its ratchet tree on Blossom.
+        self.client
+            .drive_ratchet_tree_fetches_for_test()
+            .await
+            .unwrap();
         self.client.accept_group_invite(group).unwrap();
     }
 
@@ -164,7 +190,9 @@ fn trigger_tokens(
             BASE64_STANDARD
                 .decode(gift.rumor.content)
                 .unwrap()
-                .chunks_exact(notifications::PUSH_ENCRYPTED_TOKEN_LEN)
+                .as_chunks::<{ notifications::PUSH_ENCRYPTED_TOKEN_LEN }>()
+                .0
+                .iter()
                 // Anything that does not decrypt to a token is padding.
                 .filter_map(|blob| {
                     notifications::decrypt_push_token_for_test(blob, &server_secret).ok()
@@ -196,6 +224,7 @@ pub(super) struct Fixture {
     pub(super) bob: Device,
     pub(super) carol: Device,
     pub(super) dave: Device,
+    _blossom: Option<LocalBlossomServer>,
 }
 
 impl Fixture {
@@ -210,13 +239,35 @@ impl Fixture {
             MarmotApp::with_relay_and_config(
                 dir.path(),
                 RELAY,
-                MarmotAppConfig::white_noise()
-                    .with_dev_settlement_quiescence_ms(ms)
-                    .with_dev_scheduled_convergence_delay_ms(0),
+                push_v1_config().with_dev_settlement_quiescence_ms(ms),
             )
             .with_test_relay_client(relay)
         })
         .await
+    }
+
+    /// The fixture whose devices put a ratchet tree too large for an inline
+    /// Welcome on a loopback Blossom server, as White Noise's media servers
+    /// hold it, and fetch it before joining.
+    pub(super) async fn with_blossom() -> Self {
+        let blossom = LocalBlossomServer::start().await;
+        let deployment = MarmotDeployment {
+            new_group_media_endpoints: vec![blossom.base_url()],
+            ..MarmotDeployment::white_noise()
+        };
+        let mut fx = Self::with_app(|dir, relay| {
+            MarmotApp::with_relay_and_config(
+                dir.path(),
+                RELAY,
+                push_v1_config()
+                    .with_deployment(deployment)
+                    .with_allow_loopback_blob_endpoints(true),
+            )
+            .with_test_relay_client(relay)
+        })
+        .await;
+        fx._blossom = Some(blossom);
+        fx
     }
 
     async fn with_app(
@@ -259,6 +310,7 @@ impl Fixture {
             bob,
             carol,
             dave,
+            _blossom: None,
         }
     }
 
@@ -549,9 +601,15 @@ async fn sibling_devices_reshare_their_own_records() {
         .unwrap()
         .secret_key()
         .to_secret_hex();
-    AccountHome::open(sibling_dir.path())
+    let sibling_home = AccountHome::open(sibling_dir.path());
+    sibling_home
         .import_account(&fx.bob.label, &bob_secret)
         .unwrap();
+    crate::tests::share_account_pq_key(
+        &fx.bob.client.app.account_home(),
+        &sibling_home,
+        &fx.bob.label,
+    );
     let sibling_app = app_at(&sibling_dir, relay.clone());
     let tablet_cursor = relay.published_events.lock().unwrap().len();
     let mut tablet = Device::open(
@@ -615,7 +673,21 @@ async fn sibling_devices_reshare_their_own_records() {
         .collect::<BTreeSet<_>>();
     let record = |device: &Device| {
         let (member, leaf) = device.leaf(&group);
-        (member, leaf, device.registration().token_fingerprint)
+        let stored = device
+            .client
+            .app
+            .stored_push_registration(&device.label)
+            .unwrap()
+            .unwrap();
+        let expected_fp = notifications::push_token_fingerprint(
+            group.as_slice(),
+            &member,
+            stored.registration.platform,
+            &stored.token_bytes,
+        )
+        .unwrap();
+        assert_ne!(expected_fp, stored.registration.token_fingerprint);
+        (member, leaf, expected_fp)
     };
     assert_eq!(
         carol_records,

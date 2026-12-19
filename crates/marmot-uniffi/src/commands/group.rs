@@ -11,16 +11,18 @@ use cgka_traits::GroupId;
 
 use crate::Marmot;
 use crate::conversions::{
-    AccountDevicesReadinessFfi, AppBlobEndpointFfi, AppGroupMemberIdsFfi, AppGroupMemberRecordFfi,
-    AppGroupMlsStateFfi, AppGroupRecordFfi, AppInvitePlanFfi, AppQuarantinedGroupFfi,
-    DetailedGroupCreationResultFfi, DisbandRequestFfi, GroupAppComponentFfi,
-    GroupCommitDeliveryFfi, GroupConversationSnapshotFfi, GroupCreationResultFfi, GroupDetailsFfi,
+    AccountDevicesReadinessFfi, AppBlobEndpointFfi, AppExpiredInvitationFfi, AppGroupMemberIdsFfi,
+    AppGroupMemberRecordFfi, AppGroupMlsStateFfi, AppGroupRecordFfi, AppInvitePlanFfi,
+    AppQuarantinedGroupFfi, DetailedGroupCreationResultFfi, DisbandRequestFfi,
+    ExternalTreeInviteAcceptOutcomeFfi, GroupAppComponentFfi, GroupCommitDeliveryFfi,
+    GroupConversationSnapshotFfi, GroupCreationResultFfi, GroupDetailsFfi,
     GroupInviteDeclineResultFfi, GroupInviteResultFfi, GroupMaintenanceStatusFfi,
     GroupManagementStateFfi, GroupMemberActionStateFfi, GroupMutationResultFfi, GroupRosterFfi,
     InviteMembersResultFfi, InviteMembersWithPlanResultFfi, KeyPackageMaintenanceStatusFfi,
-    MaintenanceRunSummaryFfi, MemberRefFfi, PeriodicMaintenancePolicyFfi, SendSummaryFfi,
-    group_conversation_snapshot_ffi, group_details_from_conversation_snapshot_ffi,
-    group_id_from_hex, group_management_state_ffi, group_roster_ffi, normalize_member_ref_ffi,
+    MaintenanceRunSummaryFfi, MemberRefFfi, PendingExternalTreeInviteFfi,
+    PeriodicMaintenancePolicyFfi, SendSummaryFfi, group_conversation_snapshot_ffi,
+    group_details_from_conversation_snapshot_ffi, group_id_from_hex, group_management_state_ffi,
+    group_roster_ffi, normalize_member_ref_ffi,
 };
 use crate::errors::MarmotKitError;
 
@@ -984,6 +986,35 @@ impl Marmot {
             .map(Into::into))
     }
 
+    /// List durable unresolved expired-invitation observations for `group_id_hex`,
+    /// or across all groups of the account when `group_id_hex` is `None`.
+    pub async fn expired_invitations(
+        &self,
+        account_ref: String,
+        group_id_hex: Option<String>,
+    ) -> Result<Vec<AppExpiredInvitationFfi>, MarmotKitError> {
+        let group_id = group_id_hex.as_deref().map(group_id_from_hex).transpose()?;
+        Ok(self
+            .runtime
+            .expired_invitations(&account_ref, group_id.as_ref())
+            .await?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    /// Dismiss one durable expired-invitation observation locally by `custody_id`.
+    pub async fn dismiss_expired_invitation(
+        &self,
+        account_ref: String,
+        custody_id: String,
+    ) -> Result<(), MarmotKitError> {
+        Ok(self
+            .runtime
+            .dismiss_expired_invitation(&account_ref, &custody_id)
+            .await?)
+    }
+
     pub async fn remove_members(
         &self,
         account_ref: String,
@@ -1029,6 +1060,25 @@ impl Marmot {
     ) -> Result<(), MarmotKitError> {
         let group_id = group_id_from_hex(&group_id_hex)?;
         Ok(self.runtime.cancel_leave(&account_ref, &group_id).await?)
+    }
+
+    /// Dismiss the "successor group not received" notice of a reinitialized
+    /// group, on this device. Offer it while the group's
+    /// `AppGroupRecordFfi::successor_status` is `NotReceived`; afterwards it
+    /// reads `Dismissed`. The successor can no longer be joined here, and an
+    /// ordinary invitation can bring the account back. Pass the
+    /// reinitialized group's own id. A group that was not reinitialized is
+    /// refused; nothing is published.
+    pub async fn dismiss_reinit_successor_notice(
+        &self,
+        account_ref: String,
+        group_id_hex: String,
+    ) -> Result<(), MarmotKitError> {
+        let group_id = group_id_from_hex(&group_id_hex)?;
+        Ok(self
+            .runtime
+            .dismiss_reinit_successor_notice(&account_ref, &group_id)
+            .await?)
     }
 
     /// Reset a group on this account-device, without sending an
@@ -1344,6 +1394,52 @@ impl Marmot {
         Ok(self
             .runtime
             .decline_group_rejoin(&account_ref, &welcome_id)
+            .await?)
+    }
+
+    /// List incoming invites whose external ratchet tree is hosted only outside
+    /// the deployment's media servers and therefore await explicit user consent
+    /// before any external host is contacted. Refresh on
+    /// `PendingExternalTreeInvitesChanged`.
+    pub async fn pending_external_tree_invites(
+        &self,
+        account_ref: String,
+    ) -> Result<Vec<PendingExternalTreeInviteFfi>, MarmotKitError> {
+        Ok(self
+            .runtime
+            .pending_external_tree_invites(&account_ref)
+            .await?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    /// Consent to fetch the external ratchet tree for `delivery_id_hex` from
+    /// its external host(s) and complete the MLS join. Call only after showing
+    /// the invite's `external_hosts` and warning that group metadata cannot be
+    /// MLS-authenticated until the fetch succeeds.
+    pub async fn accept_external_tree_invite(
+        &self,
+        account_ref: String,
+        delivery_id_hex: String,
+    ) -> Result<ExternalTreeInviteAcceptOutcomeFfi, MarmotKitError> {
+        Ok(self
+            .runtime
+            .accept_external_tree_invite(&account_ref, &delivery_id_hex)
+            .await?
+            .into())
+    }
+
+    /// Decline a consent-pending external ratchet-tree invite without
+    /// contacting any external host or consuming any KeyPackage.
+    pub async fn decline_external_tree_invite(
+        &self,
+        account_ref: String,
+        delivery_id_hex: String,
+    ) -> Result<bool, MarmotKitError> {
+        Ok(self
+            .runtime
+            .decline_external_tree_invite(&account_ref, &delivery_id_hex)
             .await?)
     }
 
@@ -1832,7 +1928,7 @@ fn rejoin_token_bytes(value: &str) -> Result<Vec<u8>, MarmotKitError> {
 mod tests {
     use cgka_traits::TransportEndpoint;
     use marmot_app::{AccountSetupRequest, MarmotApp};
-    use nostr_relay_builder::MockRelay;
+    use nostr_sdk::local_relay::MockRelay;
 
     use super::*;
 
@@ -1875,7 +1971,10 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn app_component_and_key_package_status_ffi_roundtrip() {
-        let relay = MockRelay::run().await.unwrap();
+        let relay = nostr_sdk::local_relay::LocalRelay::builder()
+            .max_event_size(2 * 1024 * 1024)
+            .build();
+        relay.run().await.unwrap();
         let url = relay.url().await.to_string();
         let root = tempfile::tempdir().unwrap();
         let app = MarmotApp::with_relay_and_config(
@@ -2567,7 +2666,10 @@ mod tests {
         };
         use crate::{EventSizeClassFfi, OversizedArtifactFfi};
 
-        let open_relay = MockRelay::run().await.expect("start open mock relay");
+        let open_relay = nostr_sdk::local_relay::LocalRelay::builder()
+            .max_event_size(2 * 1024 * 1024)
+            .build();
+        open_relay.run().await.expect("start open relay");
         let tiny_relay = MockRelay::run().await.expect("start tiny mock relay");
         let open_url = open_relay.url().await.to_string();
         let tiny_url = tiny_relay.url().await.to_string();
@@ -2613,7 +2715,7 @@ mod tests {
             relay_event_limits: vec![
                 marmot_app::RelayEventLimit {
                     relay: open_url.clone(),
-                    max_event_bytes: 65_536,
+                    max_event_bytes: 262_144,
                 },
                 marmot_app::RelayEventLimit {
                     relay: tiny_url.clone(),
@@ -2670,6 +2772,8 @@ mod tests {
             )
             .await
             .expect_err("legacy invite_members must refuse mixed-limit invite atomically");
+        // The inline Welcome does not fit Tiny's inbox, so the invite tries
+        // a referenced tree; that smaller Welcome does not fit either.
         assert!(matches!(
             legacy_err,
             MarmotKitError::EventTooLarge {

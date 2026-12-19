@@ -701,3 +701,40 @@ fn an_update_keeps_attachments_it_does_not_name_and_removes_only_named_ones() {
         "a whole-list save still drops the rest"
     );
 }
+
+#[test]
+fn saving_with_stale_predecessor_revision_after_reinit_carry_over_returns_conflict() {
+    use cgka_traits::group::GroupReInitLineageEdge;
+    use cgka_traits::storage::GroupStorage;
+    use cgka_traits::transport::Timestamp;
+    use cgka_traits::types::{EpochId, GroupId};
+
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    let g1 = "11".repeat(16);
+    let g2 = "22".repeat(16);
+    store
+        .lock()
+        .unwrap()
+        .execute_batch(&format!(
+            "INSERT INTO account_groups(group_id_hex, endpoint, updated_at) VALUES ('{g1}', '', 10), ('{g2}', '', 20);
+             INSERT INTO chat_list_rows(group_id_hex, updated_at) VALUES ('{g1}', 10), ('{g2}', 20);"
+        ))
+        .unwrap();
+    let stale_g1_rev = app.selected_message_draft(&g1).unwrap().revision;
+    store
+        .record_group_reinit_lineage(&GroupReInitLineageEdge {
+            predecessor_group_id: GroupId::new(hex::decode(&g1).unwrap()),
+            successor_group_id: GroupId::new(hex::decode(&g2).unwrap()),
+            old_group_epoch: EpochId(1),
+            new_ciphersuite: 0x0021,
+            authenticated_at: Timestamp(30),
+        })
+        .unwrap();
+    store.stitch_all_pending_reinit_continuity(40).unwrap();
+
+    assert!(matches!(
+        app.save_message_draft_if_revision(&stale_g1_rev, "stale", None, &[]),
+        Err(MessageDraftRevisionError::Conflict)
+    ));
+}

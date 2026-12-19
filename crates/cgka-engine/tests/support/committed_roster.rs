@@ -1,8 +1,10 @@
 //! Checks a group's committed roster (mdk#3273 B) against the engine's
 //! merged membership at the public boundary.
 
-// Shared by every engine test binary; only some check rosters.
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "shared by every engine test binary; only some check rosters"
+)]
 
 use cgka_engine::Engine;
 use cgka_traits::storage::{CommittedMembers, CommittedRoster, StorageProvider};

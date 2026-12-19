@@ -81,9 +81,15 @@ pub(crate) fn inline_mention_pubkey_hexes(content: &str) -> Vec<String> {
         return Vec::new();
     }
     let mut hexes = Vec::new();
-    for block in &marmot_markdown::parse(content).blocks {
-        collect_block_mention_hexes(block, &mut hexes);
-    }
+    marmot_markdown::for_each_inline_nostr_entity(content, |hrp, bech32| {
+        if matches!(
+            hrp,
+            marmot_markdown::NostrHrp::Npub | marmot_markdown::NostrHrp::Nprofile
+        ) && let Some(hex) = mention_pubkey_hex(bech32)
+        {
+            hexes.push(hex);
+        }
+    });
     hexes
 }
 
@@ -98,6 +104,7 @@ fn markdown_mention_scan_input(content: &str) -> &str {
     &content[..end]
 }
 
+#[cfg(test)]
 fn collect_block_mention_hexes(block: &marmot_markdown::Block, out: &mut Vec<String>) {
     use marmot_markdown::Block;
     match block {
@@ -138,6 +145,7 @@ fn collect_block_mention_hexes(block: &marmot_markdown::Block, out: &mut Vec<Str
     }
 }
 
+#[cfg(test)]
 fn collect_inline_mention_hexes(inlines: &[marmot_markdown::Inline], out: &mut Vec<String>) {
     use marmot_markdown::Inline;
     for inline in inlines {
@@ -293,12 +301,15 @@ pub(crate) enum AppMessageIntent {
         data: Option<Value>,
     },
     PushTokenUpdate {
+        version: crate::notifications::PushGossipVersion,
         content: String,
     },
     PushTokenList {
+        version: crate::notifications::PushGossipVersion,
         content: String,
     },
     PushTokenRemoval {
+        version: crate::notifications::PushGossipVersion,
         content: String,
     },
     /// An event with an arbitrary non-reserved kind. Tags and content pass
@@ -685,19 +696,19 @@ pub(crate) fn build_inner_event_with_media_reply(
                 Value::Object(content).to_string(),
             ))
         }
-        AppMessageIntent::PushTokenUpdate { content } => Ok(event(
+        AppMessageIntent::PushTokenUpdate { version, content } => Ok(event(
             MARMOT_APP_EVENT_KIND_PUSH_TOKEN_UPDATE,
-            vec![vec!["v".to_owned(), crate::PUSH_VERSION.to_owned()]],
+            vec![vec!["v".to_owned(), version.as_str().to_owned()]],
             content.clone(),
         )),
-        AppMessageIntent::PushTokenList { content } => Ok(event(
+        AppMessageIntent::PushTokenList { version, content } => Ok(event(
             MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST,
-            vec![vec!["v".to_owned(), crate::PUSH_VERSION.to_owned()]],
+            vec![vec!["v".to_owned(), version.as_str().to_owned()]],
             content.clone(),
         )),
-        AppMessageIntent::PushTokenRemoval { content } => Ok(event(
+        AppMessageIntent::PushTokenRemoval { version, content } => Ok(event(
             MARMOT_APP_EVENT_KIND_PUSH_TOKEN_REMOVAL,
-            vec![vec!["v".to_owned(), crate::PUSH_VERSION.to_owned()]],
+            vec![vec!["v".to_owned(), version.as_str().to_owned()]],
             content.clone(),
         )),
         AppMessageIntent::Custom {
@@ -749,12 +760,24 @@ const RESERVED_APP_EVENT_KINDS: &[u64] = &[
 ];
 
 /// True when `kind` is one MDK owns (chat, reactions, edits, group system,
-/// push token, device group). Custom sends must use any other kind. Agent
-/// items (1201) and answers and controls (1202) are not reserved: a program
-/// sends them through the custom-event path, which checks their shape.
+/// push token, device group, `ReInit` request and offer). Custom sends must
+/// use any other kind. Agent items (1201) and answers and controls (1202) are
+/// not reserved: a program sends them through the custom-event path, which
+/// checks their shape.
 pub fn is_reserved_app_event_kind(kind: u64) -> bool {
     RESERVED_APP_EVENT_KINDS.contains(&kind)
         || crate::client::device_group::is_device_group_kind(kind)
+        || is_reinit_kind(kind)
+}
+
+/// The in-group `ReInit` KeyPackage request and offer (kinds 462 and 463):
+/// protocol traffic the session runtime answers, never a message.
+pub(crate) fn is_reinit_kind(kind: u64) -> bool {
+    matches!(
+        kind,
+        marmot_session::KIND_REINIT_KEY_PACKAGE_REQUEST
+            | marmot_session::KIND_REINIT_KEY_PACKAGE_OFFER
+    )
 }
 
 /// Append caller tags after the tags an event structure owns. `owned` names

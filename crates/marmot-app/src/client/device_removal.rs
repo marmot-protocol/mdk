@@ -350,9 +350,7 @@ impl AppClient {
                 }
             }
         }
-        let mut candidate_suites: BTreeSet<u16> = cgka_traits::KNOWN_SECONDARY_CIPHERSUITE_IDS
-            .iter()
-            .copied()
+        let mut candidate_suites: BTreeSet<u16> = marmot_session::known_secondary_ciphersuite_ids()
             .chain(self.runtime.secondary_ciphersuite_ids())
             .collect();
         for (slot_hex, suites) in &self.observed_account_slot_ciphersuites {

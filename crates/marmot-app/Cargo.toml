@@ -30,7 +30,7 @@ media-benchmarks = []
 # client; the lower-stack error table that host crates check their
 # classifiers against; and the diagnostics test fixtures and hooks. Hosts
 # reach accounts through `MarmotAppRuntime`. Enable only as a dev-dependency.
-test-support = ["marmot-observability/test-support", "transport-nostr/test-support"]
+test-support = ["marmot-observability/test-support", "nostr-sdk/local-relay", "transport-nostr/test-support"]
 
 [dependencies]
 async-trait.workspace = true
@@ -40,19 +40,21 @@ marmot-session.workspace = true
 cgka-traits.workspace = true
 chacha20poly1305.workspace = true
 bytes.workspace = true
+crc32fast.workspace = true
 fs-private.workspace = true
 futures.workspace = true
 hex.workspace = true
 hkdf.workspace = true
-image.workspace = true
-jsonschema.workspace = true
+hpke-rs.workspace = true
+hpke-rs-crypto.workspace = true
+hpke-rs-rust-crypto.workspace = true
 marmot-account.workspace = true
 marmot-forensics.workspace = true
 marmot-markdown.workspace = true
 marmot-observability.workspace = true
 marmot-pairing.workspace = true
 nostr-directory.workspace = true
-nostr = { workspace = true, features = ["nip04"] }
+nostr.workspace = true
 nostr-sdk.workspace = true
 openssl.workspace = true
 psl.workspace = true
@@ -65,7 +67,6 @@ serde_json.workspace = true
 sha2.workspace = true
 media-store.workspace = true
 sonar-stickers.workspace = true
-nostr044 = { package = "nostr", version = "0.44", default-features = false, features = ["std"] }
 storage-sqlite.workspace = true
 thiserror.workspace = true
 tempfile.workspace = true
@@ -80,6 +81,7 @@ url.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+jsonschema.workspace = true
 # Production code names no engine item; tests reach into the engine directly.
 cgka-engine.workspace = true
 transport-nostr = { workspace = true, features = ["test-support"] }
@@ -87,22 +89,20 @@ transport-nostr-adapter = { workspace = true, features = ["test-support"] }
 marmot-session = { workspace = true, features = ["test-support"] }
 criterion.workspace = true
 fs4.workspace = true
-media-store = { workspace = true, features = ["catalog-conformance", "test-support"] }
+media-store = { workspace = true, features = ["test-support"] }
 nostr-directory = { workspace = true, features = ["test-support"] }
+nostr-sdk = { workspace = true, features = ["local-relay"] }
 storage-sqlite = { workspace = true, features = ["test-support"] }
 tokio-tungstenite.workspace = true
-keyring-core.workspace = true
 marmot-forensics.workspace = true
 # Unit tests compile `cfg(any(test, feature = ...))` code for `test-support`
 # and `app-performance-telemetry`; this enables the matching observability side.
 marmot-observability = { workspace = true, features = ["test-support", "app-performance-telemetry"] }
-nostr-relay-builder.workspace = true
+nostr-memory.workspace = true
 openmls.workspace = true
 openmls_basic_credential.workspace = true
 openmls_rust_crypto.workspace = true
-opentelemetry-proto.workspace = true
 parking_lot = "0.12"
-prost.workspace = true
 tls_codec.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
@@ -117,3 +117,6 @@ required-features = ["media-benchmarks"]
 name = "android_media_download"
 harness = false
 required-features = ["media-benchmarks"]
+
+[lints]
+workspace = true

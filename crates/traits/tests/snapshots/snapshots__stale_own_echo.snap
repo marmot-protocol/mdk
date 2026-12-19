@@ -1,9 +1,0 @@
----
-source: crates/traits/tests/snapshots.rs
-expression: "IngestOutcome::Stale { reason: StaleReason::OwnEcho }"
----
-{
-  "Stale": {
-    "reason": "OwnEcho"
-  }
-}

@@ -7,7 +7,7 @@ tags: [marmot, architecture, runtime, daemon, memory]
 
 # Long-lived runtime state — bounds and reclamation
 
-The `wn-agent` and `wnd` daemons and the app runtime are long-lived processes. Every long-lived
+The `wnd` daemon and the app runtime are long-lived processes. Every long-lived
 collection, handle set, counter, and temp artifact they hold must have a defined lifecycle: creation, accounting,
 eviction/expiry, and reclamation, with an enforced bound. Unbounded growth is a contract violation, not a latent leak.
 Tracking issue: marmot-protocol/mdk#381.
@@ -38,7 +38,7 @@ These bounds belong to convergence ledger policy A21, separate from A18's histor
 | --- | --- | --- |
 | `cgka_group_rejoin` journal | Runtime admits 64 recipient jobs/account, one/group; storage admits 256 coordinator jobs/account and 16/group. Each job retains at most one bounded control and its exact authored carrier. | Lost eligibility removes the recipient job. Each budget permits 32 reservations and remote evidence may refill once: at most 64 before native/admin evidence or explicit retry. Expiry and reopen preserve cost and the spent remote permission; exhaustion parks after the current request expires. Retry clears remote epoch claims but preserves a live grant's authorization. Coordinator rows survive both request expiry and their 600-second per-member Commit cooldown; owned publications survive until resolved. Group deletion cascades rows. Capacity refusal never evicts active authorization. |
 | Reserved runtime turn | One control or at most 16 compatible grants; an engine recovery Commit admits at most 32 grants | Advancement takes the turn; preparation clears it. Cancellation loses the memory permit but retains durable backoff and episode cost. Runtime drop releases the vector. |
-| Control admission | 128 KiB JSON body, 1 KiB MLS group id, 16 KiB KeyPackage and 512 KiB authenticated recovery carrier | Recovery classification and carrier checks follow one authenticated unwrap; ordinary Welcome size acceptance is unchanged. Oversized controls are refused before durable admission. These are not total wire/RSS limits and grant no replacement authority. |
+| Control admission | 128 KiB JSON body, 1 KiB MLS group id, 32 KiB KeyPackage and 512 KiB authenticated recovery carrier | Recovery classification and carrier checks follow one authenticated unwrap; ordinary Welcome size acceptance is unchanged. Oversized controls are refused before durable admission. These are not total wire/RSS limits and grant no replacement authority. |
 ### `marmot-app` audit export admission (`src/audit_export_lifecycle.rs`)
 
 | Structure | Bound | Reclamation |
@@ -107,6 +107,15 @@ only telemetry, a closed operation and timing metadata, never a client or storag
 | `account_compromise_warning_items` | One row per rejected sign-in this device gathered and per KeyPackage it found in its own slot that it did not make, at most 4,096 (`COMPROMISE_WARNING_ITEM_CAP`). Sign-ins each take a user's answer, so only someone publishing into this device's slot many times over nears the cap. | An unseen rejected sign-in goes once neither this device nor the roster holds it. A seen found KeyPackage goes 7,261,200 seconds after it was found, by when it has expired; an unseen one stays until dismissed. Past the cap the oldest rows go, seen ones first, so the warning stays open while any row is unseen; a dropped seen row that comes back warns again, telling the user no more than a new KeyPackage in the slot would. |
 | `account_compromise_warning_baseline` | One row: the device group whose first roster this device gathered. | Replaced when the device trusts another device group. |
 
+### `storage-sqlite` peer key pins (`src/app/peer_pq_keys.rs`)
+
+| Structure | Bound | Reclamation |
+| --- | --- | --- |
+| `peer_pq_key_pins` | One row per peer account and pinned post-quantum key: the keys the account's first observation showed (one per device not yet holding the account's key) plus each the user confirmed, so bounded by the accounts this device shares groups or invites with times their keys. | A key is added when the user confirms it; a superseded key (a leaf moved off it to another pinned key) is deleted once no held scanned leaf carries it, keeping at least one key; all go when the user confirms an account having none. Kept across group wipes, as a pin's purpose is to outlast them. |
+| `group_leaf_pq_keys` | One row per leaf slot another account's leaf filled in each live group this device scanned: the slot's baseline leaf, kept while the slot is empty or holds a new leaf that raised an alert. | Updated at each scan of the group, at most one row per slot; deleted with a group wipe or when the group's copy here ends. |
+| `group_pq_key_scans` | One row per group this device scanned. | Deleted with a group wipe or when the group's copy here ends. |
+| `peer_pq_key_alerts` | At most 1,024 rows (`PEER_PQ_KEY_ALERT_CAP`): one per peer account, key seen and group (or KeyPackage). | A group's alerts go when a scan finds the leaf gone or agreeing, when the group's copy here ends, and with a group wipe; an account's KeyPackage alerts go when a later selection of its KeyPackages conflicts no more; an account's alerts for a key go when the user confirms it. Past the cap the oldest go, dismissed ones first. |
+
 ### `storage-sqlite` durable moderation (`src/timeline/reports.rs`, `src/timeline.rs`)
 
 These are input-relative durable bounds, not fixed account-wide row or byte caps. Moderation evidence must remain
@@ -125,15 +134,6 @@ Explicit secure erasure intentionally retains these minimal moderation identifie
 it does not promise to erase every trace of a moderation decision. Message bodies, report/review explanations and media remain subject to
 secure erasure. The moderation replay fence applies only to targets with this retained evidence. Ordinary message
 re-delivery and expiry continue through the existing ingress deduplication and retention lifecycle.
-
-### `agent-connector` / `wn-agent` (`src/lib.rs` and modules)
-
-| Structure | Bound | Reclamation |
-| --- | --- | --- |
-| Control-socket connections | `max_connections` semaphore (default `MAX_CONTROL_CONNECTIONS` = 64, `--max-connections`) | Over-cap connections are closed at accept time (mdk#390); each served connection holds one permit for its whole session, released on disconnect. A zero cap is rejected as unsafe config. |
-| `DeliveredInboundCursor` (per `SubscribeInbound` session) | 4096 ids (`DELIVERED_INBOUND_CURSOR_CAPACITY`) | FIFO eviction of oldest ids; dropped with the session. |
-| `SendIdempotencyStore` | 1024 entries, persisted | FIFO eviction on insert. |
-| Decrypted-media temp dirs (`$TMPDIR/marmot-media/<hash>/`) | TTL 1 h (`MEDIA_TEMP_MAX_AGE`) | Swept every 60 s, keyed on the newest mtime within the per-blob dir so an in-place re-download refreshes liveness (mdk#374); un-inspectable dirs are skipped, never swept blind. |
 
 ### Presented chat-list subscriptions (`marmot-app/src/runtime/presented_chat_list.rs`)
 
@@ -162,11 +162,14 @@ re-delivery and expiry continue through the existing ingress deduplication and r
 | Structure | Bound | Reclamation |
 | --- | --- | --- |
 | `AppClient.device_link_changed` | One flag | Set at open and when a pairing drive changes linking as hosts read it; cleared at the same seams, which announce `DeviceLinkChanged`; dropped with the client, whose replacement opens with it set. |
+| `AppClient.device_link_activity_changed` | One flag | Set at open and when a pairing drive changes the incoming activity hosts read; cleared before the drive waits on its outbox or at the device-group seams, which announce `DeviceLinkActivityChanged`; dropped with the client, whose replacement opens with it set. |
 | `AppClient.linked_devices_changed` | One flag | Set at open and by a hidden device-group event or a change of device-group trust; cleared at the next account-level or applied-summary publication seam, which announces `LinkedDevicesChanged`; dropped with the client, whose replacement opens with it set. |
 | `AppClient.pending_recovery_words` | One entry: 16 bytes of zeroized entropy and two word positions | Set by `begin_recovery_words`, replacing any earlier one; cleared once the words are confirmed or cancelled; dropped (and zeroized) with the client, whose replacement opens without it. |
 | `AppClient.key_package_refresh_overdue` and `key_package_refresh_overdue_changed` | One `Option<bool>` and one flag | The answer is replaced after each maintenance pass; a change sets the flag, which the next account-level or applied-summary publication seam clears by announcing `KeyPackageRefreshOverdueChanged`. Both are dropped with the client, whose replacement opens with the flag set. |
 | `AppClient.unrecognized_sign_ins_changed` | One flag | Set at open, by a sign-in check or answer that changed what hosts see, and with every roster change that sets `linked_devices_changed`; cleared at the same seams, which announce `UnrecognizedSignInsChanged`; dropped with the client, whose replacement opens with it set. |
 | `AppClient.compromise_warning_changed` and `compromise_warning_gather_due` | Two flags | Both set at open; the gather flag also by every roster change and This wasn't me answer, and cleared by the gather the next host read or publication seam runs (a failed gather keeps it); the changed flag is set by a gather or dismissal that changed what hosts see and cleared at the same seams as `unrecognized_sign_ins_changed`, which announce `CompromiseWarningChanged`. Both are dropped with the client, whose replacement opens with them set. |
+| `AppClient.ended_pq_key_groups_swept` | One flag | Set by the client's first maintenance pass that forgets the scanned groups whose copy here ended (cleared again if that sweep fails, so the next pass retries); dropped with the client. |
+| `AppClient.peer_pq_key_alerts_changed` | One flag | Set by a scan, KeyPackage check, confirmation or dismissal that changed what hosts see; cleared at the same seams as `compromise_warning_changed`, which announce `PeerPqKeyAlertsChanged`; dropped with the client, whose replacement opens with it clear. |
 | `HistoryRecoveryState.history_notice_baseline` | One entry (16-byte obligation id, revision, optional group id) per parked recovery obligation; input-relative to the parked demand keys, not to history | Replaced wholesale from one indexed read at each publication seam; dropped with the client. Losing it costs at most one extra `HistoryNoticesChanged`. |
 | `HistoryRecoveryState.settled_recovery_copies` | One entry (install epoch and the relays its routes carried) per group with a current coverage route (mdk#2660 row 11) | Replaced when a recovery runner debt turn settles the group's copy; each settle drops the entries of groups with no current route, and forgetting a group drops its entry; dropped with the client. The durable copy is authoritative, so a missing entry costs one read of it, never a second notice or retirement. |
 | `AppClient.encrypted_media_not_required_epochs` | One `u64` per live projected group (mdk#1380) | Pruned to the live group set at the start of every warm pass; stale entries are evicted when the group epoch advances and an authoritative re-check finds the component required; the whole map is dropped with the client. Entries are only ever inserted after a successful authoritative negative, so map loss or eviction costs at most one `MlsGroup::load` re-check, never a wrong skip. |
@@ -197,6 +200,7 @@ only in memory, so every structure here is dropped with the client, ending any l
 | `DevicePairing.quiet_since` | One `Instant` per pending link in `device_links` | Removed when its link is decided, when its device group stops being quiet or its roster lists the link, and when the link is no longer pending. |
 | `DevicePairing.removed_after_join` | One flag | Set when this device is removed from a device group it joined before its first commit there landed; cleared by the next start, and dropped with the client. |
 | `DevicePairing.last_view` | One `DeviceLinkSnapshot` of the link and prompts above | Replaced at the end of a drive whose view differs, which raises `DeviceLinkChanged`. |
+| `DevicePairing.activity` | One `DeviceLinkAttempt` per prompt above | Replaced before a drive's outbox flush and at its end when it differs, which raises `DeviceLinkActivityChanged`. |
 
 ### `storage-sqlite` attachment acquisition (`src/attachment_acquisition.rs`)
 

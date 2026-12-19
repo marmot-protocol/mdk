@@ -237,16 +237,28 @@ impl Marmot {
     /// client's host-safety rules (nothing was dialed), and
     /// `MediaDownloadFailed` for transport, timeout, integrity, and decryption
     /// failures after a locator was selected.
+    ///
+    /// `message_id_hex` is the message that carries `reference`. While this
+    /// account blocks its sender MDK fetches nothing and fails with
+    /// `HeldForBlockedAccount`, checking the block list right before the fetch
+    /// starts (mdk#4230); a message no hop of the chat stores is
+    /// `MediaUnfetchable`.
     pub async fn download_media(
         &self,
         account_ref: String,
         group_id_hex: String,
+        message_id_hex: String,
         reference: MediaAttachmentReferenceFfi,
     ) -> Result<MediaDownloadResultFfi, MarmotKitError> {
         let group_id = group_id_from_hex(&group_id_hex)?;
         let download = self
             .runtime
-            .download_media(&account_ref, &group_id, reference.into())
+            .download_media(
+                &account_ref,
+                &group_id,
+                Some(&message_id_hex),
+                reference.into(),
+            )
             .await
             .map_err(media_reference_error)?;
         Ok(download.into())

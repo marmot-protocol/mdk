@@ -101,6 +101,7 @@ pub(crate) fn seal_and_bind(
         .iter()
         .map(|welcome| SealedWelcome {
             local_id: welcome.local_id.clone(),
+            rewrap_material: None,
             message: TransportMessage {
                 id: MessageId::new(
                     Sha256::new()
@@ -134,6 +135,8 @@ pub(crate) fn join_raw(engine: &mut Engine<SqliteAccountStorage>, welcome: Trans
             bytes: welcome.payload.clone(),
             key_package_event_id: None,
             ratchet_tree_reference: None,
+            key_package_ref: None,
+            pq_welcome: None,
         },
         origin: welcome.clone(),
     };

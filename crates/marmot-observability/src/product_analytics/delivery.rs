@@ -1,5 +1,6 @@
 use super::*;
 use crate::collector_host_safety;
+use time::format_description::well_known::Rfc2822;
 impl ProductAnalytics {
     #[cfg(test)]
     pub(super) async fn send_pending(&self) {
@@ -164,9 +165,9 @@ impl Drop for DetachedBatch {
 }
 fn retry_after(value: &str, now: u64) -> Option<u64> {
     value.parse().ok().or_else(|| {
-        chrono::DateTime::parse_from_rfc2822(value)
+        OffsetDateTime::parse(value, &Rfc2822)
             .ok()
-            .map(|date| (date.timestamp().max(0) as u64).saturating_sub(now))
+            .map(|date| (date.unix_timestamp().max(0) as u64).saturating_sub(now))
     })
 }
 
@@ -183,6 +184,7 @@ mod tests {
             ("301", Some(301)),
             ("18446744073709551615", Some(u64::MAX)),
             ("Thu, 01 Jan 1970 00:30:05 +0000", Some(5)),
+            ("Thu, 01 Jan 1970 00:30:05 GMT", Some(5)),
             ("Thu, 01 Jan 1970 00:29:59 +0000", Some(0)),
             ("Wed, 31 Dec 1969 23:59:59 +0000", Some(0)),
             ("18446744073709551616", None),

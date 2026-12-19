@@ -528,7 +528,10 @@ impl SqliteAppStorage {
     /// routes these charges lost on, each with the earliest `created_at` it
     /// could have lost there. `None`, or an empty list, means some charge
     /// named no route, and the generation un-covers every route from then on.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each input is a distinct column of the loss record it writes"
+    )]
     pub fn record_account_recovery_loss_routed(
         &self,
         label: &str,
@@ -976,7 +979,10 @@ mod tests {
             .recovery_loss_snapshot("alice", RecoveryLossCause::Queue)
             .unwrap();
         assert_eq!(before.rows, 512);
-        assert_eq!(std::mem::size_of_val(&before), 40);
+        const {
+            assert!(!std::mem::needs_drop::<RecoveryLossSnapshot>());
+            assert!(std::mem::size_of::<RecoveryLossSnapshot>() == 40);
+        }
         assert!(
             app.recovery_loss_snapshot("alice", RecoveryLossCause::Queue)
                 .unwrap()

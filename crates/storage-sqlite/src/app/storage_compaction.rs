@@ -225,6 +225,25 @@ impl SqliteAppStorage {
         self.truncate_wal_locked(&conn)
     }
 
+    /// Like [`Self::truncate_wal`], but skips the checkpoint when the database
+    /// is in-memory or its `-wal` sidecar is absent or at or below the default
+    /// `journal_size_limit` (4 MiB). Used by housekeeping so a WAL that spiked
+    /// past the cap during a burst still shrinks if the account goes idle with
+    /// no follow-up commit to trigger SQLite's reset truncation (mdk#4414).
+    ///
+    /// Returns `Ok(true)` when the WAL was truncated or already within the cap,
+    /// and `Ok(false)` when a reader on another connection blocked it (leaving
+    /// [`Self::wal_truncate_pending`] set for the next retry).
+    pub fn truncate_wal_if_oversized(&self) -> StorageResult<bool> {
+        let conn = self.lock()?;
+        let limit = u64::try_from(crate::base::connection::DEFAULT_WAL_JOURNAL_SIZE_LIMIT_BYTES)
+            .unwrap_or(0);
+        if wal_sidecar_bytes(&conn)? <= limit {
+            return Ok(true);
+        }
+        self.truncate_wal_locked(&conn)
+    }
+
     /// Whether a compaction's or reclaim's WAL truncate was blocked by a
     /// reader and is still owed; [`Self::truncate_wal`] settles it.
     pub fn wal_truncate_pending(&self) -> bool {
@@ -264,6 +283,40 @@ impl SqliteAppStorage {
         let _conn = self.lock().expect("account connection");
         let _ = held.send(());
         let _ = release.recv();
+    }
+
+    /// Holds both the primary RW connection and any WAL read-only companion
+    /// connection, signaling `held` and waiting for `release`, or for at most
+    /// a minute so a test that never releases cannot hang its run. Test
+    /// support only.
+    pub fn hold_all_connections_for_test(
+        &self,
+        held: &std::sync::mpsc::Sender<()>,
+        release: &std::sync::mpsc::Receiver<()>,
+    ) {
+        let _conn = self.lock().expect("account connection");
+        let _ro = self
+            .connection
+            .lock_read_only_companion_for_test()
+            .map(|guard| guard.expect("read-only connection"));
+        let _ = held.send(());
+        let _ = release.recv_timeout(std::time::Duration::from_secs(60));
+    }
+}
+
+/// Size of the `-wal` sidecar in bytes, using `symlink_metadata` (`lstat`) so
+/// no file descriptor is opened and SQLite's POSIX locks stay undisturbed.
+fn wal_sidecar_bytes(conn: &Connection) -> StorageResult<u64> {
+    let Some(path) = conn.path().filter(|path| !path.is_empty()) else {
+        return Ok(0);
+    };
+    let mut wal = std::ffi::OsString::from(path);
+    wal.push("-wal");
+    match std::fs::symlink_metadata(&wal) {
+        Ok(meta) if meta.is_file() => Ok(meta.len()),
+        Ok(_) => Ok(0),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(err) => Err(StorageError::Backend(err.to_string())),
     }
 }
 

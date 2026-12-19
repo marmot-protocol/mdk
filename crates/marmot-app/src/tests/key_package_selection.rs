@@ -935,6 +935,7 @@ async fn every_device_is_resolved_from_a_single_author_read() {
 async fn failed_single_author_refetch_preserves_only_usable_current_batch_packages() {
     for batch_case in ["valid", "absent", "malformed", "incompatible"] {
         let (_dir, app, accounts, fetcher) = member_resolution_fixture(2, false).await;
+        member_resolution_republish_in_suite(&app, &accounts, &fetcher, founding_suite());
         app.account_home().create_account("inviter").unwrap();
         let mut inviter = client_on_app_relay_plane(&app, "inviter").await;
         let group = inviter
@@ -977,16 +978,15 @@ async fn failed_single_author_refetch_preserves_only_usable_current_batch_packag
             .id
             .clone();
         if batch_case == "incompatible" {
-            let package = fresh_key_package_with_components(
+            let package = fresh_key_package_with_components_in_suite(
                 &app,
                 account,
-                false,
                 app.supported_app_component_ids()
                     .into_iter()
                     .filter(|id| *id != GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID)
                     .collect(),
-            )
-            .await;
+                founding_suite(),
+            );
             let replacement = candidate(account, package, "limited", None, unix_now_seconds());
             let mut events = fetcher.events.lock().unwrap();
             events.retain(|event| {
@@ -1222,6 +1222,30 @@ async fn direct_start_retries_after_incomplete_outbox_discovery() {
         assert_eq!(client.runtime.live_group_ids().unwrap(), vec![created]);
     }
     app.close_storage().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn incomplete_relay_lists_cannot_confirm_key_package_absence() {
+    use nostr_directory::error::DirectoryError;
+
+    for relay in ["wss://directory.example", "wss://shared.example"] {
+        let (_dir, app, accounts, fetcher) = member_resolution_fixture(1, false).await;
+        let member = accounts[0].account_id_hex.as_str();
+        fetcher
+            .events
+            .lock()
+            .unwrap()
+            .retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE);
+        *fetcher.incomplete_query_kind.lock().unwrap() = Some(KIND_NIP65_RELAY_LIST);
+        *fetcher.incomplete_endpoint.lock().unwrap() = Some(relay.into());
+
+        let result = app.directory().resolve_member_key_packages(&[member]).await;
+        assert!(
+            matches!(&result, Err(DirectoryError::DirectoryLookupIncomplete(account)) if account == member),
+            "a list on {relay} could advertise another KeyPackage relay: {result:?}"
+        );
+        app.close_storage().unwrap();
+    }
 }
 
 /// An incompatibility needs complete discovery, complete KeyPackage reads and
@@ -3044,6 +3068,70 @@ async fn a_full_route_list_naming_one_relay_twice_is_still_read() {
     app.close_storage().unwrap();
 }
 
+/// A newer relay list only a discovery indexer serves replaces the routes the
+/// recipient's own relays confirmed. Nothing confirmed that list, so the
+/// incompatible package its relay serves decides nothing (mdk#4201).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relay_list_only_an_indexer_serves_decides_no_incompatibility() {
+    let (_dir, mut app, bob, fetcher) = direct_start_outbox_fixture().await;
+    app.inner_mut().config.deployment.discovery_indexer_relays =
+        vec!["wss://indexer.example".into()];
+    let requirements = retention_requirements(&app).await;
+    {
+        let mut by_endpoint = fetcher.events_by_endpoint.lock().unwrap();
+        for relay in ["wss://directory.example", "wss://shared.example"] {
+            by_endpoint
+                .get_mut(relay)
+                .unwrap()
+                .retain(|event| event.kind != KIND_MARMOT_INBOX_RELAY_LIST);
+        }
+        let known = &by_endpoint["wss://directory.example"];
+        let limited = known
+            .iter()
+            .filter(|event| event.kind == KIND_MARMOT_KEY_PACKAGE)
+            .cloned()
+            .collect::<Vec<_>>();
+        let listed_at = known
+            .iter()
+            .find(|event| event.kind == KIND_NIP65_RELAY_LIST)
+            .unwrap()
+            .created_at;
+        let newer = NostrTransportEvent::new_unsigned_at(
+            bob.account_id_hex.clone(),
+            KIND_NIP65_RELAY_LIST,
+            vec![vec![
+                "r".into(),
+                "wss://elsewhere.example".into(),
+                "write".into(),
+            ]],
+            String::new(),
+            listed_at + 1,
+        );
+        by_endpoint.insert("wss://indexer.example".into(), vec![newer]);
+        by_endpoint.insert("wss://elsewhere.example".into(), limited);
+    }
+
+    let result = app
+        .directory()
+        .resolve_compatible_member_key_packages(
+            vec![bob.account_id_hex.clone()],
+            &requirements,
+            nostr_directory::MemberResolutionPurpose::Commit,
+            nostr_directory::MemberResolutionPolicy::Atomic,
+        )
+        .await;
+    assert!(
+        matches!(result, Err(DirectoryError::DirectoryLookupIncomplete(_))),
+        "{:?}",
+        result.err()
+    );
+    assert!(relay_lists_were_read_from(
+        &fetcher,
+        "wss://indexer.example"
+    ));
+    app.close_storage().unwrap();
+}
+
 /// Serves `relay`'s events at its spelling with a root slash too, and has
 /// `source` serve a list for `bob`, one second newer, naming only that
 /// spelling.
@@ -3759,17 +3847,19 @@ async fn incompatible_slot_is_skipped_for_create_and_invite() {
     let (_dir, app, accounts, fetcher) = member_resolution_fixture(1, false).await;
     let bob = &accounts[0];
     app.account_home().create_account("alice").unwrap();
-    let good = fresh_key_package_for_account(&app, bob, false).await;
-    let limited = fresh_key_package_with_components(
+    // Bob publishes in the suite Alice's chats found at, as on the shipped
+    // default.
+    let suite = founding_suite();
+    let good = fresh_key_package_for_account_in_suite(&app, bob, suite);
+    let limited = fresh_key_package_with_components_in_suite(
         &app,
         bob,
-        false,
         app.supported_app_component_ids()
             .into_iter()
             .filter(|id| *id != GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID)
             .collect(),
-    )
-    .await;
+        suite,
+    );
     let white = candidate(
         bob,
         limited,

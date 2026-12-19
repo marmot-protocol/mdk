@@ -70,20 +70,60 @@ pub(crate) struct DeferredPeelSweep<'a> {
 
 /// Secret-bearing, single-group cache held in the group's deferred-peel state
 /// and never persisted. Each entry derives from one retained anchor, so it
-/// outlives a bounded slice or a replay; the state drops it whenever canonical
-/// context changes (see `DeferredPeelGroupState::past_peel_contexts`).
-/// Inactive snapshots are cached as None; failures are not cached and can be
-/// retried normally.
+/// outlives a bounded slice or a replay. A canonical change or a storage write
+/// demotes the entries (see `DeferredPeelGroupState::past_peel_contexts`); a
+/// demoted entry is reused only once its anchor's stored bytes still match
+/// the fingerprint it was derived from. Inactive snapshots are cached as None;
+/// failures are not cached and can be retried normally.
 #[derive(Default)]
 pub(super) struct PastPeelContextCache {
     contexts: Mutex<PastPeelContexts>,
 }
 
-/// Contexts by anchor snapshot name; `None` marks an anchor found inactive.
+/// Contexts by anchor snapshot name.
 #[derive(Default)]
 struct PastPeelContexts {
+    /// The storage generation at which every `by_snapshot` entry is known
+    /// valid without reading storage.
     generation: Option<u64>,
-    by_snapshot: HashMap<String, Option<Arc<PastPeelContext>>>,
+    by_snapshot: HashMap<String, PastPeelEntry>,
+    /// Entries derived before the generation last moved. Each is reusable
+    /// only after its anchor's fingerprint is read again and still matches.
+    demoted: HashMap<String, PastPeelEntry>,
+}
+
+/// One anchor's derived context (`None` marks an anchor found inactive) and
+/// the fingerprint of the anchor bytes it came from, when storage has one.
+#[derive(Clone)]
+struct PastPeelEntry {
+    fingerprint: Option<[u8; 32]>,
+    context: Option<Arc<PastPeelContext>>,
+}
+
+impl PastPeelContexts {
+    fn clear(&mut self) {
+        self.by_snapshot.clear();
+        self.demoted.clear();
+        self.generation = None;
+    }
+
+    /// Keep entries that a fingerprint can still revalidate; drop the rest.
+    fn demote(&mut self) {
+        for (name, entry) in self.by_snapshot.drain() {
+            if entry.fingerprint.is_some() {
+                self.demoted.insert(name, entry);
+            }
+        }
+    }
+
+    fn synchronize(&mut self, generation: Option<u64>) {
+        if generation.is_none() {
+            self.clear();
+        } else if self.generation != generation {
+            self.demote();
+            self.generation = generation;
+        }
+    }
 }
 
 type PastPeelReplayState = (u64, Option<[u8; 32]>);
@@ -103,8 +143,7 @@ impl Drop for PastPeelContextUpdate<'_> {
                 .contexts
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            contexts.by_snapshot.clear();
-            contexts.generation = None;
+            contexts.clear();
         }
     }
 }
@@ -116,11 +155,24 @@ struct PastPeelContext {
 
 impl PastPeelContextCache {
     fn synchronize_generation(&self, generation: Option<u64>) -> Result<(), EngineError> {
+        self.contexts()?.synchronize(generation);
+        Ok(())
+    }
+
+    /// Require a fingerprint check before any current entry is reused. A
+    /// canonical change calls this; the anchors themselves may be unchanged.
+    pub(super) fn demote(&self) -> Result<(), EngineError> {
+        self.contexts()?.demote();
+        Ok(())
+    }
+
+    /// Drop entries for anchors no longer retained, so exporter material
+    /// never outlives the snapshot it came from.
+    fn retain_snapshots(&self, retained: &[(EpochId, String)]) -> Result<(), EngineError> {
         let mut contexts = self.contexts()?;
-        if generation.is_none() || contexts.generation != generation {
-            contexts.by_snapshot.clear();
-            contexts.generation = generation;
-        }
+        let keep = |name: &String| retained.iter().any(|(_, retained)| retained == name);
+        contexts.by_snapshot.retain(|name, _| keep(name));
+        contexts.demoted.retain(|name, _| keep(name));
         Ok(())
     }
 
@@ -131,11 +183,44 @@ impl PastPeelContextCache {
         generation: Option<u64>,
     ) -> Result<Option<Option<Arc<PastPeelContext>>>, EngineError> {
         let mut contexts = self.contexts()?;
+        contexts.synchronize(generation);
+        Ok(contexts
+            .by_snapshot
+            .get(snapshot_name)
+            .map(|entry| entry.context.clone()))
+    }
+
+    /// The fingerprint a demoted entry for `snapshot_name` was derived from.
+    fn demoted_fingerprint(&self, snapshot_name: &str) -> Result<Option<[u8; 32]>, EngineError> {
+        Ok(self
+            .contexts()?
+            .demoted
+            .get(snapshot_name)
+            .and_then(|entry| entry.fingerprint))
+    }
+
+    /// Reinstate a demoted entry whose anchor was just read, unchanged
+    /// (`fingerprint`), at exactly `generation`.
+    fn promote(
+        &self,
+        snapshot_name: &str,
+        fingerprint: [u8; 32],
+        generation: Option<u64>,
+    ) -> Result<Option<Option<Arc<PastPeelContext>>>, EngineError> {
+        let mut contexts = self.contexts()?;
+        contexts.synchronize(generation);
         if generation.is_none() || contexts.generation != generation {
-            contexts.by_snapshot.clear();
-            contexts.generation = generation;
+            return Ok(None);
         }
-        Ok(contexts.by_snapshot.get(snapshot_name).cloned())
+        let Some(entry) = contexts.demoted.remove(snapshot_name) else {
+            return Ok(None);
+        };
+        if entry.fingerprint != Some(fingerprint) {
+            return Ok(None);
+        }
+        let context = entry.context.clone();
+        contexts.by_snapshot.insert(snapshot_name.to_owned(), entry);
+        Ok(Some(context))
     }
 
     fn begin_update(
@@ -152,17 +237,23 @@ impl PastPeelContextCache {
     fn insert(
         &self,
         snapshot_name: &str,
+        fingerprint: Option<[u8; 32]>,
         context: Option<Arc<PastPeelContext>>,
         generation: Option<u64>,
     ) -> Result<(), EngineError> {
         let mut contexts = self.contexts()?;
         contexts.generation = generation;
         if generation.is_some() {
-            contexts
-                .by_snapshot
-                .insert(snapshot_name.to_owned(), context);
+            contexts.demoted.remove(snapshot_name);
+            contexts.by_snapshot.insert(
+                snapshot_name.to_owned(),
+                PastPeelEntry {
+                    fingerprint,
+                    context,
+                },
+            );
         } else {
-            contexts.by_snapshot.clear();
+            contexts.clear();
         }
         Ok(())
     }
@@ -199,7 +290,9 @@ impl PastPeelContextCache {
                 return Ok(());
             }
         }
-        contexts.by_snapshot.clear();
+        // Unproven: nothing stays valid unchecked, but a demoted entry can
+        // still prove itself by fingerprint.
+        contexts.demote();
         contexts.generation = None;
         Ok(())
     }
@@ -299,6 +392,7 @@ enum DirectMessageContent {
     },
     UnattributableApplication,
     InvalidApplicationPayload,
+    RejectedApplication(InputRejectionCategory),
     Proposal(Box<QueuedProposal>),
     RejectedProposal(ProposalRejectionCategory),
     ExternalJoinProposal,
@@ -583,13 +677,48 @@ impl<S: StorageProvider> Engine<S> {
                     category: InputRejectionCategory::WrongRecipient,
                 })
             }
-            Err(EngineError::WelcomeNotAddressedToThisDevice) => {
+            Err(EngineError::WelcomeAuthorBlocked) => {
+                if let Some(checker) = &self.welcome_author_block_checker {
+                    checker.record_blocked_welcome_dismissed(&msg.id)?;
+                }
+                self.storage.put_ingress_dedup_marker(&msg.id)?;
+                Ok(IngestOutcome::Ignored {
+                    category: InputRejectionCategory::WrongRecipient,
+                })
+            }
+            Err(
+                EngineError::WelcomeNotAddressedToThisDevice
+                | EngineError::Peeler(PeelerError::NotAddressedToThisDevice),
+            ) => {
                 // Another device's delivery, not a failed join. Only this
                 // wrapper is remembered: this device's own delivery can
                 // carry the same Welcome content and must still open.
                 self.storage.put_ingress_dedup_marker(&msg.id)?;
                 Ok(IngestOutcome::Ignored {
                     category: InputRejectionCategory::NotAddressedToThisDevice,
+                })
+            }
+            Err(EngineError::ReInitDeferred) => {
+                // Deferred without writing an ingress dedup marker so settlement or
+                // re-evaluation on the predecessor group can join cleanly.
+                let group_id = self
+                    .storage
+                    .list_welcomes()?
+                    .into_iter()
+                    .find(|w| w.message_id == msg.id)
+                    .and_then(|w| w.reinit_deferred.map(|d| d.old_group_id))
+                    .unwrap_or_else(|| GroupId::new(vec![]));
+                Ok(IngestOutcome::Buffered {
+                    group_id,
+                    epoch: EpochId(0),
+                })
+            }
+            Err(EngineError::ReInitDeferredCapacity { group_id }) => {
+                // Non-terminal capacity refusal: never write an ingress dedup marker so
+                // same-id redelivery can retry once deferred capacity frees up.
+                Ok(IngestOutcome::ResourceRefused {
+                    group_id,
+                    resource: cgka_traits::ingest::InboundResourceLimit::TransportDeferredCapacity,
                 })
             }
             Err(error) if group_lifecycle::terminal_welcome_error(&error) => {
@@ -608,7 +737,11 @@ impl<S: StorageProvider> Engine<S> {
                         InputRejectionCategory::UnsupportedRequiredFeature
                     }
                     EngineError::NotGroupAdmin { .. }
-                    | EngineError::UnexpectedDeviceGroupWelcome => {
+                    | EngineError::UnexpectedDeviceGroupWelcome
+                    | EngineError::ReInitPredecessorMismatch
+                    | EngineError::ReInitLeafMismatch
+                    | EngineError::ReInitAuthorizationFailed(_)
+                    | EngineError::Peeler(PeelerError::LegacyWelcomeRejected) => {
                         InputRejectionCategory::AuthorizationFailed
                     }
                     _ => InputRejectionCategory::InvalidEncoding,
@@ -666,7 +799,9 @@ impl<S: StorageProvider> Engine<S> {
         // Authenticated terminal evidence is permanent. Drop late traffic
         // before the missing-OpenMLS fallback can retain it as retryable
         // unknown-group input.
-        if self.storage.disband_tombstone(&group_id)?.is_some() {
+        if self.storage.disband_tombstone(&group_id)?.is_some()
+            || self.has_reinit_tombstone(&group_id)?
+        {
             self.storage.put_ingress_dedup_marker(&msg.id)?;
             return reported(IngestOutcome::Ignored {
                 category: InputRejectionCategory::UnknownGroup,
@@ -813,7 +948,7 @@ impl<S: StorageProvider> Engine<S> {
         // store the transport message for deterministic replay once the
         // group returns to Stable.
         let current_epoch = EpochId(mls_group.epoch().as_u64());
-        if !mls_group.is_active() {
+        if !mls_group.is_active() && !self.reinit_candidate_pending(&group_id)? {
             // The persisted OpenMLS group state is `Inactive`: retained
             // canonical state records our own removal. This is
             // authenticated evidence (a merged commit removed our leaf),
@@ -888,15 +1023,22 @@ impl<S: StorageProvider> Engine<S> {
 
         // Peel only after the group and its ingest gate have been checked.
         let provider = EngineOpenMlsProvider::<S>::new(&self.crypto, self.storage.mls_storage());
-        let ctx = group_lifecycle::build_group_context_snapshot(&mls_group, &provider)?;
         let raw_msg_id = msg.id.clone();
         let msg_id_hex = hex::encode(raw_msg_id.as_slice());
-        let (prepared, peel_result) = match self.peeler.prepare_group_message(msg) {
-            Ok(prepared) => {
-                let result = self.peeler.peel_group_message(&prepared, &ctx);
-                (Some(prepared), result)
+        let (prepared, peel_result) = if !mls_group.is_active() {
+            match self.peeler.prepare_group_message(msg) {
+                Ok(prepared) => (Some(prepared), Err(PeelerError::DecryptFailed)),
+                Err(error) => (None, Err(error)),
             }
-            Err(error) => (None, Err(error)),
+        } else {
+            let ctx = group_lifecycle::build_group_context_snapshot(&mls_group, &provider)?;
+            match self.peeler.prepare_group_message(msg) {
+                Ok(prepared) => {
+                    let result = self.peeler.peel_group_message(&prepared, &ctx);
+                    (Some(prepared), result)
+                }
+                Err(error) => (None, Err(error)),
+            }
         };
         // Plain decrypt misses are expected for future epochs, pre-join
         // messages, and retained-snapshot fallback. The terminal state
@@ -1543,7 +1685,7 @@ impl<S: StorageProvider> Engine<S> {
         // writes leave the ratchet and wrapper retryable (mdk#2872). Processing
         // rejections leave the closure as values so the error branches below
         // still transition their retained input.
-        let processed = match self.storage.with_transaction(|_storage| {
+        let processed = match self.storage.with_transaction(|storage| {
             // A commit row's epoch is the epoch it forks from, and the
             // `commit_should_enter_convergence` decision above left only
             // past-epoch commits on this path. See the commit-row rule in
@@ -1567,6 +1709,7 @@ impl<S: StorageProvider> Engine<S> {
                 Err(error) => return Ok(Err(error)),
             };
             self.prepare_direct_message_content(
+                storage,
                 &mls_group,
                 processed,
                 DirectApplicationContext {
@@ -1653,6 +1796,19 @@ impl<S: StorageProvider> Engine<S> {
                 });
             }
             Err(ProcessMessageError::GroupStateError(MlsGroupStateError::UseAfterEviction)) => {
+                if self.reinit_candidate_pending(&group_id)? {
+                    self.update_stored_message_state_reported_at(
+                        &msg.id,
+                        MessageState::Retryable,
+                        current_epoch,
+                    )?;
+                    self.schedule_pending_convergence_group(&group_id);
+                    self.return_unmodified_mls_group(&group_id, mls_group);
+                    return reported(IngestOutcome::Buffered {
+                        group_id,
+                        epoch: msg_epoch,
+                    });
+                }
                 // OpenMLS states authoritatively that our own leaf was
                 // removed (the group state records eviction). Surface the
                 // removal instead of silently dropping the message: this
@@ -1800,6 +1956,14 @@ impl<S: StorageProvider> Engine<S> {
                     category: InputRejectionCategory::InvalidEncoding,
                 })
             }
+            DirectMessageContent::RejectedApplication(category) => {
+                self.update_stored_message_state(&msg.id, MessageState::Failed)?;
+                self.mark_raw_transport_message_failed_if_awaiting_retry(
+                    &raw_msg_id,
+                    crate::audit_helpers::input_rejection_category_tag(category),
+                )?;
+                reported(IngestOutcome::Ignored { category })
+            }
             DirectMessageContent::Proposal(queued) => {
                 if let Err(rejection) =
                     crate::app_components::authorize_standalone_proposal(&mls_group, &queued)
@@ -1913,18 +2077,33 @@ impl<S: StorageProvider> Engine<S> {
     /// errors roll back receive progress and drop the taken group.
     fn prepare_direct_message_content(
         &self,
+        storage: &S,
         mls_group: &MlsGroup,
         processed: ProcessedMessage,
         context: DirectApplicationContext<'_>,
     ) -> Result<DirectMessageContent, EngineError> {
+        let carries_forbidden_safe_aad =
+            crate::app_components::forbidden_safe_aad_component(&processed).is_some();
         let sender_id = member_id_of_processed_message(&processed, mls_group);
         let sender_leaf_index = match processed.sender() {
             Sender::Member(leaf) => Some(leaf.u32()),
             _ => None,
         };
         let bytes = match processed.into_content() {
-            ProcessedMessageContent::ApplicationMessage(bytes) => bytes,
+            ProcessedMessageContent::ApplicationMessage(bytes) => {
+                if carries_forbidden_safe_aad {
+                    return Ok(DirectMessageContent::RejectedApplication(
+                        InputRejectionCategory::InvalidEncoding,
+                    ));
+                }
+                bytes
+            }
             ProcessedMessageContent::ProposalMessage(queued) => {
+                if carries_forbidden_safe_aad {
+                    return Ok(DirectMessageContent::RejectedProposal(
+                        ProposalRejectionCategory::InvalidEncoding,
+                    ));
+                }
                 // This required profile read belongs to the receive transaction:
                 // a storage failure must leave the ratchet and wrapper retryable.
                 // Policy rejection stays a value for ordinary terminalization.
@@ -1971,6 +2150,52 @@ impl<S: StorageProvider> Engine<S> {
             current_epoch,
             recovered_source_retention,
         } = context;
+        if app_event.kind == crate::reinit::KIND_REINIT_KEY_PACKAGE_REQUEST {
+            let Some(leaf_index) = sender_leaf_index else {
+                return Ok(DirectMessageContent::UnattributableApplication);
+            };
+            if let Err(err) = crate::reinit::validate_inbound_reinit_request_event(
+                mls_group, leaf_index, &sender, &app_event,
+            ) {
+                return Ok(DirectMessageContent::RejectedApplication(match err {
+                    EngineError::ReInitAuthorizationFailed(_) => {
+                        InputRejectionCategory::AuthorizationFailed
+                    }
+                    _ => InputRejectionCategory::InvalidEncoding,
+                }));
+            }
+        } else if app_event.kind == crate::reinit::KIND_REINIT_KEY_PACKAGE_OFFER {
+            let Some(leaf_index) = sender_leaf_index else {
+                return Ok(DirectMessageContent::UnattributableApplication);
+            };
+            let mut group = self.live_group_record_in(storage, group_id)?;
+            match crate::reinit::record_valid_reinit_offer_in_group(
+                &self.crypto,
+                mls_group,
+                &mut group,
+                leaf_index,
+                &sender,
+                &app_event,
+                self.wall_clock.now().0,
+            ) {
+                Ok(()) => {
+                    storage.put_group_keeping_roster(&group)?;
+                }
+                Err(EngineError::Storage(err)) => return Err(EngineError::Storage(err)),
+                Err(
+                    EngineError::ReInitAuthorizationFailed(_) | EngineError::ReInitLeafMismatch,
+                ) => {
+                    return Ok(DirectMessageContent::RejectedApplication(
+                        InputRejectionCategory::AuthorizationFailed,
+                    ));
+                }
+                Err(_) => {
+                    return Ok(DirectMessageContent::RejectedApplication(
+                        InputRejectionCategory::InvalidEncoding,
+                    ));
+                }
+            }
+        }
         let needs_authority = cgka_traits::reporting::requires_source_authority(app_event.kind);
         let historical_source = if needs_authority && msg_epoch != current_epoch {
             if let Some(snapshot) = crate::app_payload::retained_source_snapshot(
@@ -2058,6 +2283,22 @@ impl<S: StorageProvider> Engine<S> {
         self.storage
             .update_message_state(&msg.id, MessageState::Processed)?;
         self.storage.put_pending_application_event(&event)?;
+        if let GroupEvent::MessageReceived {
+            sender,
+            sender_leaf_index: Some(leaf),
+            epoch,
+            ..
+        } = &event
+        {
+            crate::ratchet_tree_custody::record_canonical_leaf_application_completion(
+                self.storage.as_ref(),
+                group_id,
+                *leaf,
+                sender,
+                *epoch,
+                self.wall_clock.now().0,
+            )?;
+        }
         Ok(DirectMessageContent::Application {
             event: Box::new(event),
             previous,
@@ -2538,6 +2779,7 @@ impl<S: StorageProvider> Engine<S> {
                     &cgka_traits::storage::CommittedMembers::of_members(&group.members),
                 )?;
             }
+            crate::reinit::delete_local_reinit_offers_for_group(storage, group_id)?;
             super::prepare_local_group_termination(storage, group_id)
         })?;
         if account_departed {
@@ -2689,8 +2931,10 @@ impl<S: StorageProvider> Engine<S> {
         })
     }
 
-    // Routing resolves a quarantined group too, so its input reaches the retaining gate (see clippy.toml).
-    #[allow(clippy::disallowed_methods)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "routing resolves a quarantined group too, so its input reaches the retaining gate"
+    )]
     fn group_id_for_transport_group_id(
         &self,
         transport_group_id: &[u8],
@@ -2698,7 +2942,9 @@ impl<S: StorageProvider> Engine<S> {
         let direct = GroupId::new(transport_group_id.to_vec());
         match self.storage.get_group(&direct) {
             Ok(group) => {
-                if self.storage.disband_tombstone(&group.id)?.is_none() {
+                if self.storage.disband_tombstone(&group.id)?.is_none()
+                    && group.reinitialized.is_none()
+                {
                     return Ok(group.id);
                 }
             }
@@ -2746,10 +2992,10 @@ impl<S: StorageProvider> Engine<S> {
     /// MLS load failure keeps the id pending because full hydration owns that
     /// failure — every backfill-pending group is also in `unhydrated_groups`,
     /// so `ensure_hydrated` will either index its route or quarantine it.
-    // Routing resolves a quarantined group too, so its input reaches the retaining gate; the probe reads
-    // only a route-pending group's OpenMLS route, and such a group is unhydrated, so no rewind of it has
-    // failed (see clippy.toml).
-    #[allow(clippy::disallowed_methods)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "routing must resolve quarantined groups; the probe reads only an unhydrated route-pending group"
+    )]
     fn resolve_or_backfill_group_id_for_transport(
         &mut self,
         transport_group_id: &[u8],
@@ -2924,6 +3170,7 @@ impl<S: StorageProvider> Engine<S> {
         let snapshots = self.available_past_peel_snapshots(group_id)?;
         if let Some(cache) = cache {
             cache.synchronize_generation(self.storage.past_peel_context_generation())?;
+            cache.retain_snapshots(&snapshots)?;
         }
         let mut attempt_count = 0_u64;
         let mut derived_contexts = 0_u64;
@@ -2933,9 +3180,7 @@ impl<S: StorageProvider> Engine<S> {
             }
             attempt_count = attempt_count.saturating_add(1);
             let cached = match cache {
-                Some(cache) => {
-                    cache.get(&snapshot_name, self.storage.past_peel_context_generation())?
-                }
+                Some(cache) => self.cached_past_peel_context(cache, group_id, &snapshot_name)?,
                 None => None,
             };
             let context = match cached {
@@ -2972,6 +3217,34 @@ impl<S: StorageProvider> Engine<S> {
             recovery: None,
             derived_contexts,
         })
+    }
+
+    /// A cached context for `snapshot_name`: valid at the current generation,
+    /// or demoted and proven unchanged by re-reading its anchor's fingerprint
+    /// with no write in between. One indexed read instead of a rewind.
+    fn cached_past_peel_context(
+        &self,
+        cache: &PastPeelContextCache,
+        group_id: &GroupId,
+        snapshot_name: &str,
+    ) -> Result<Option<Option<Arc<PastPeelContext>>>, EngineError> {
+        if let Some(hit) = cache.get(snapshot_name, self.storage.past_peel_context_generation())? {
+            return Ok(Some(hit));
+        }
+        let Some(fingerprint) = cache.demoted_fingerprint(snapshot_name)? else {
+            return Ok(None);
+        };
+        let before = self.storage.past_peel_context_generation();
+        let current = self
+            .storage
+            .group_snapshot_fingerprint(group_id, snapshot_name)?;
+        if before.is_none() || before != self.storage.past_peel_context_generation() {
+            return Ok(None);
+        }
+        if current != Some(fingerprint) {
+            return Ok(None);
+        }
+        cache.promote(snapshot_name, fingerprint, before)
     }
 
     fn derive_past_peel_context(
@@ -3012,6 +3285,47 @@ impl<S: StorageProvider> Engine<S> {
             guard.commit()?;
             return Ok(context?.map(own_context));
         }
+        if self.storage.supports_readonly_overlay() {
+            // Hold the exclusive transaction boundary required by
+            // `past_peel_context_generation` so foreign writers cannot replace
+            // the snapshot between reading its fingerprint/bytes and stamping
+            // the cache, while reading into an isolated ephemeral in-memory
+            // OpenMLS store so zero SQLite rows, WAL frames, or fsyncs occur.
+            let (context, mut update) = self.storage.with_transaction(|storage| {
+                let update = cache
+                    .map(|cache| cache.begin_update(storage.past_peel_context_generation()))
+                    .transpose()?;
+                let fingerprint = if update.is_some() {
+                    storage.group_snapshot_fingerprint(group_id, snapshot_name)?
+                } else {
+                    None
+                };
+                let image = storage
+                    .load_group_state_snapshot_readonly(group_id, snapshot_name)?
+                    .ok_or_else(|| {
+                        EngineError::Backend(
+                            "backing store missing read-only snapshot loader".into(),
+                        )
+                    })?;
+                crate::test_crash_hooks::pause_if_requested("past-peel-after-rewind");
+                let context = self
+                    .context_from_mls_storage(&image.openmls, group_id)?
+                    .map(own_context);
+                if let Some(update) = &update {
+                    update.cache.insert(
+                        snapshot_name,
+                        fingerprint,
+                        context.clone(),
+                        storage.past_peel_context_generation(),
+                    )?;
+                }
+                Ok::<_, EngineError>((context, update))
+            })?;
+            if let Some(update) = &mut update {
+                update.committed = true;
+            }
+            return Ok(context);
+        }
         let (context, mut update) = self.storage.with_transaction(|storage| {
             // Recheck under the writer lock: a foreign replacement before this
             // transaction invalidates existing entries, even if our own restore
@@ -3019,6 +3333,13 @@ impl<S: StorageProvider> Engine<S> {
             let update = cache
                 .map(|cache| cache.begin_update(storage.past_peel_context_generation()))
                 .transpose()?;
+            // Read under the same writer lock as the restore, so the
+            // fingerprint names exactly the bytes the context comes from.
+            let fingerprint = if update.is_some() {
+                storage.group_snapshot_fingerprint(group_id, snapshot_name)?
+            } else {
+                None
+            };
             let context = SnapshotRollbackGuard::contained(
                 storage,
                 &self.rewinds,
@@ -3037,6 +3358,7 @@ impl<S: StorageProvider> Engine<S> {
                 // other writer can run before this exact generation is stamped.
                 update.cache.insert(
                     snapshot_name,
+                    fingerprint,
                     context.clone(),
                     storage.past_peel_context_generation(),
                 )?;
@@ -3175,6 +3497,32 @@ impl<S: StorageProvider> Engine<S> {
     /// not surfaced as an ingest failure.
     /// The exporter context and retention policy of `group_id`'s live
     /// OpenMLS state, which a past-peel window has rewound onto an anchor.
+    fn context_from_mls_storage(
+        &self,
+        mls: &S::Mls,
+        group_id: &GroupId,
+    ) -> Result<
+        Option<(
+            cgka_traits::group_context::GroupContextSnapshot,
+            Option<u64>,
+        )>,
+        EngineError,
+    > {
+        let provider = EngineOpenMlsProvider::<S>::new(&self.crypto, mls);
+        let mls_group = self
+            .load_mls_group_in(mls, group_id)?
+            .ok_or_else(|| EngineError::UnknownGroup(group_id.clone()))?;
+        if !mls_group.is_active() {
+            return Ok(None);
+        }
+        let message_retention_seconds =
+            crate::app_components::message_retention_seconds_of_group(&mls_group)?;
+        Ok(Some((
+            group_lifecycle::build_group_context_snapshot(&mls_group, &provider)?,
+            message_retention_seconds,
+        )))
+    }
+
     fn context_from_rewound_group(
         &self,
         group_id: &GroupId,
@@ -3185,17 +3533,7 @@ impl<S: StorageProvider> Engine<S> {
         )>,
         EngineError,
     > {
-        let provider = EngineOpenMlsProvider::<S>::new(&self.crypto, self.storage.mls_storage());
-        let mls_group = self.load_mls_group(group_id)?;
-        if !mls_group.is_active() {
-            return Ok(None);
-        }
-        let message_retention_seconds =
-            crate::app_components::message_retention_seconds_of_group(&mls_group)?;
-        Ok(Some((
-            group_lifecycle::build_group_context_snapshot(&mls_group, &provider)?,
-            message_retention_seconds,
-        )))
+        self.context_from_mls_storage(self.storage.mls_storage(), group_id)
     }
 }
 
@@ -3610,6 +3948,8 @@ mod tests {
                     bytes: b"welcome-bytes".to_vec(),
                     key_package_event_id: None,
                     ratchet_tree_reference: None,
+                    key_package_ref: None,
+                    pq_welcome: None,
                 },
                 origin: TransportMessage {
                     id: delivery_id.clone(),

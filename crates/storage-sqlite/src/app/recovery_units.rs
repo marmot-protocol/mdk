@@ -2024,7 +2024,10 @@ impl SqliteAppStorage {
     /// As [`Self::settle_recovery_unit_saturated`], additionally applying an
     /// explicit [`RecoveryRoutePacingUpdate`] to `account_recovery_route_pacing`
     /// in the same transaction (`Inbox` routes are exempt).
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the unit outcome and its route pacing settle in one transaction"
+    )]
     pub fn settle_recovery_unit_with_pacing(
         &self,
         route: &TransportReconciliationRoute,

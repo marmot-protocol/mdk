@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use marmot_session::MaintenanceTiming;
+use marmot_session::{MaintenanceTiming, ReInitAutoUpgradeTiers};
 
 use crate::deployment::{MarmotDeployment, OpenRankingProvider};
 use marmot_observability::{
@@ -239,8 +239,30 @@ pub struct MarmotAppConfig {
     pub directory_search_fallback_seeds: Vec<String>,
     /// MLS ciphersuite ids configured for KeyPackage publication and leaf
     /// capability advertisement (`0x0001` primary plus any derived secondary
-    /// suites). Empty defaults the session runtime to `[0x0001]`.
+    /// suites). Defaults to every suite this build operates: `0x0001` and the
+    /// post-quantum `0x0020` (#3973). `[0x0001]` keeps a device classical-only;
+    /// empty means the same.
     pub supported_ciphersuites: Vec<u16>,
+    /// Which groups this device upgrades with an automatic `ReInit` to the
+    /// strongest suite in `supported_ciphersuites`, in the groups it
+    /// administers (mdk#3976). Those suites are the post-quantum rollout gate
+    /// (#3973): a device configured only for `0x0001` upgrades nothing, and
+    /// advertises no `0x8010`, whatever this says. Both tiers are on by
+    /// default: a multi-member group's Phase 2 Welcome carries the ratchet
+    /// tree by reference through Blossom when inline would pass 64 KiB or a
+    /// relay's limit, as a founding create's does (mdk#4191), and an
+    /// automatic upgrade commits Phase 1 only once its Phase 2 can reach
+    /// every member that way or inline (mdk#4199).
+    pub reinit_auto_upgrade_tiers: ReInitAutoUpgradeTiers,
+    /// Policy governing legacy `kind 444` Welcome rumors on receive.
+    /// Defaults to [`cgka_traits::peeler::WelcomeReceivePolicy::Transitional`]
+    /// (accept both `kind 442` and `kind 444`).
+    pub welcome_receive_policy: cgka_traits::peeler::WelcomeReceivePolicy,
+    /// Post-quantum / v2 push policy: fail closed against `marmot-push-v1`
+    /// fallback and reject inbound `marmot-push-v1` gossip in all groups.
+    /// Groups requiring `0x8011` or using a PQ ciphersuite already enforce
+    /// this policy unconditionally.
+    pub require_push_v2_only: bool,
 }
 
 /// Compiled or app-level default collector URLs for product analytics and
@@ -291,9 +313,23 @@ impl Default for MarmotAppConfig {
             dev_fail_pending_session_event_drain: false,
             dev_fail_published_app_message_acknowledgement: false,
             directory_search_fallback_seeds: Vec::new(),
-            supported_ciphersuites: Vec::new(),
+            supported_ciphersuites: operated_ciphersuites(),
+            reinit_auto_upgrade_tiers: ReInitAutoUpgradeTiers::all(),
+            welcome_receive_policy: cgka_traits::peeler::WelcomeReceivePolicy::Transitional,
+            require_push_v2_only: false,
         }
     }
+}
+
+/// Every ciphersuite this build operates, `0x0001` first: the default
+/// [`MarmotAppConfig::supported_ciphersuites`].
+fn operated_ciphersuites() -> Vec<u16> {
+    std::iter::once(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+        .chain(
+            marmot_session::known_secondary_ciphersuite_ids()
+                .filter(|&id| marmot_session::is_post_quantum_ciphersuite_id(id)),
+        )
+        .collect()
 }
 
 impl MarmotAppConfig {
@@ -326,6 +362,22 @@ impl MarmotAppConfig {
     /// Configure supported MLS ciphersuite ids (16-bit IANA values).
     pub fn with_supported_ciphersuites(mut self, suites: impl IntoIterator<Item = u16>) -> Self {
         self.supported_ciphersuites = suites.into_iter().collect();
+        self
+    }
+
+    /// Choose which groups this device upgrades with an automatic `ReInit`;
+    /// see [`Self::reinit_auto_upgrade_tiers`].
+    pub fn with_reinit_auto_upgrade_tiers(mut self, tiers: ReInitAutoUpgradeTiers) -> Self {
+        self.reinit_auto_upgrade_tiers = tiers;
+        self
+    }
+
+    /// Configure the policy for receiving legacy classical `kind 444` Welcomes.
+    pub fn with_welcome_receive_policy(
+        mut self,
+        policy: cgka_traits::peeler::WelcomeReceivePolicy,
+    ) -> Self {
+        self.welcome_receive_policy = policy;
         self
     }
 
@@ -390,7 +442,7 @@ impl MarmotAppConfig {
 
     /// Reject every non-loopback relay endpoint across transport activation,
     /// directory discovery, group sync, publish, and NIP-11 lookups. Used by
-    /// dev/debug connector modes so only local loopback (or no) relays can be
+    /// dev/debug and test modes so only local loopback (or no) relays can be
     /// contacted.
     pub fn with_loopback_only_relay_endpoints(mut self, loopback_only: bool) -> Self {
         self.loopback_only_relay_endpoints = loopback_only;
@@ -526,6 +578,13 @@ impl MarmotAppConfig {
     /// test-policy builds. Normal builds ignore this field.
     pub fn with_dev_fail_published_app_message_acknowledgement(mut self) -> Self {
         self.dev_fail_published_app_message_acknowledgement = true;
+        self
+    }
+
+    /// Reject `marmot-push-v1` fallback and inbound `marmot-push-v1` gossip
+    /// across every group opened under this configuration.
+    pub fn with_require_push_v2_only(mut self, enabled: bool) -> Self {
+        self.require_push_v2_only = enabled;
         self
     }
 }

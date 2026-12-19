@@ -37,7 +37,7 @@ impl HistoryImportSource {
 /// that supplied the bytes, not verified writer or historical authorship.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupHistorySource {
-    pub recovery_public_key: [u8; 32],
+    pub recovery_public_key: Vec<u8>,
     pub backup_id: [u8; 16],
     pub head_sha256: [u8; 32],
     pub written_at: u64,
@@ -85,8 +85,11 @@ pub(super) fn history_import_provenance_from_row(
             slot.try_into().map_err(|_| invalid())?,
         ))),
         (None, Some(key), Some(id), Some(head), Some(at)) => {
+            if !(1..=8192).contains(&key.len()) {
+                return Err(invalid());
+            }
             Ok(Some(HistoryImportProvenance::Backup(BackupHistorySource {
-                recovery_public_key: key.try_into().map_err(|_| invalid())?,
+                recovery_public_key: key,
                 backup_id: id.try_into().map_err(|_| invalid())?,
                 head_sha256: head.try_into().map_err(|_| invalid())?,
                 written_at: at.try_into().map_err(|_| invalid())?,
@@ -420,6 +423,7 @@ impl SqliteAppStorage {
                         CASE WHEN event.kind IN (1985, 4891) AND event.authority_state = 2
                              THEN event.moderation_grant END,
                         event.invalidated != 0
+                        OR event.content_scrubbed != 0
                         OR ifnull(event.retention_expires_at <= ?5, 0)
                         OR event.kind = 1210
                         OR (event.direction = 'sent' AND event.source_message_id_hex IS NULL)
@@ -1020,7 +1024,7 @@ mod tests {
         let s = SqliteAccountStorage::in_memory().unwrap().app_storage();
         let event = chat(1, 1, 11, "restored");
         let source = HistoryImportProvenance::Backup(BackupHistorySource {
-            recovery_public_key: [2; 32],
+            recovery_public_key: vec![2; 1223],
             backup_id: [3; 16],
             head_sha256: [4; 32],
             written_at: 50,

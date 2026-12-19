@@ -75,6 +75,10 @@ pub(crate) struct Cli {
 pub(crate) enum DevicesCommand {
     #[command(about = "List devices from this account's trusted device group")]
     List,
+    #[command(
+        about = "Show the device group's ciphersuite and required components, this device's KeyPackage slots, and each device's account quantum-safe key"
+    )]
+    Status,
     #[command(about = "Compare the seven emoji and link a device")]
     Link {
         #[command(subcommand)]

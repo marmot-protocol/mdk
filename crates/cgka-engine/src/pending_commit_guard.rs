@@ -73,8 +73,10 @@ pub(crate) fn cleanup_staged_commit_and_proposals<S: StorageProvider>(
     let mls_gid = openmls::group::GroupId::from_slice(group_id.as_slice());
     storage.with_transaction(|tx_storage| {
         let mls_storage = tx_storage.mls_storage();
-        // Clears the commit an aborted send staged on a live group (see clippy.toml).
-        #[allow(clippy::disallowed_methods)]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "clears the commit an aborted send staged on a live group"
+        )]
         let loaded = MlsGroup::load(mls_storage, &mls_gid)
             .map_err(|e| StorageError::Backend(format!("load group for cleanup: {e:?}")))?;
         let Some(mut mls_group) = loaded else {
@@ -216,7 +218,10 @@ impl<S: StorageProvider> Drop for PendingCommitCleanupGuard<S> {
 }
 
 #[cfg(test)]
-#[allow(clippy::disallowed_methods)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tests load OpenMLS state directly to set up and inspect pending commits"
+)]
 mod tests {
     use super::*;
     use crate::provider::{EngineOpenMlsProvider, new_crypto};

@@ -78,11 +78,30 @@ async fn key_packages_and_leaves_advertise_account_devices() {
     bob.sync().await.unwrap();
     bob.accept_group_invite(&group).unwrap();
 
-    for client in [&alice, &bob] {
-        assert_eq!(client.members(&group).unwrap().len(), 2);
-        assert!(own_leaf_advertises_everything(client, &group));
-        assert!(requires_account_devices(client, &group));
-    }
+    assert_eq!(alice.members(&group).unwrap().len(), 2);
+    assert!(own_leaf_advertises_everything(&alice, &group));
+    assert!(requires_account_devices(&alice, &group));
+
+    // Bob joined via Welcome: KeyPackages never carry `0x8013` extension data,
+    // so Bob initially misses only `LEAF_INSTANCE_COMPONENT_ID` until his post-join
+    // `SelfUpdate` installs `LeafNode[0x8013]` (`marmot-push-v2`).
+    assert_eq!(bob.members(&group).unwrap().len(), 2);
+    assert!(requires_account_devices(&bob, &group));
+    let bob_missing_before = bob
+        .runtime
+        .session()
+        .own_leaf_missing_app_components(&group)
+        .unwrap();
+    assert!(!bob_missing_before.contains(ACCOUNT_DEVICES_COMPONENT_ID));
+    assert!(bob_missing_before.contains(cgka_traits::app_components::LEAF_INSTANCE_COMPONENT_ID));
+    assert_eq!(bob_missing_before.ids.len(), 1);
+    bob.runtime
+        .send(cgka_traits::engine::SendIntent::SelfUpdate {
+            group_id: group.clone(),
+        })
+        .await
+        .unwrap();
+    assert!(own_leaf_advertises_everything(&bob, &group));
 }
 
 /// Devices on a build from before account-devices: one founds a group with
@@ -228,7 +247,10 @@ async fn only_an_admin_learns_which_accounts_hold_activation_back() {
     let app = app_at(&dir, relay.clone());
     remember_test_member_inbox(&app, &bob.account_id_hex, "wss://relay.example");
     let mut bob_client = app.client("bob").await.unwrap();
-    let bob_key_package = published_key_package(&mut bob_client, &relay).await;
+    // The old build's device is classical, so the group is: Bob's current
+    // device is invited by its `0x0001` KeyPackage.
+    let bob_key_package =
+        super::canonical_membership::published_primary_key_package(&mut bob_client, &relay).await;
     let old_build = app
         .supported_app_component_ids()
         .into_iter()

@@ -5,9 +5,15 @@
 //! metadata. Cases are finite and use the ordinary Scenario IR executor.
 
 use crate::{
-    GeneratedScenarioCase, GeneratedSubjectKind, GeneratedWorkloadProfileV1, QuiescencePolicy,
-    ScenarioMessageSelectorV2, ScenarioOutboundSelection, ScenarioSpec, ScenarioStep,
-    ScenarioTransportClass, SubjectOutboundOutcome, TraceExpectation,
+    GeneratedScenarioCase, GeneratedSubjectKind, GeneratedWorkloadProfileV1,
+    POST_QUANTUM_CIPHERSUITE, QuiescencePolicy, ScenarioMessageSelectorV2,
+    ScenarioOutboundSelection, ScenarioSpec, ScenarioStep, ScenarioTransportClass,
+    SubjectOutboundOutcome, TraceExpectation,
+};
+use cgka_engine::DEFAULT_CIPHERSUITE;
+use cgka_traits::app_components::{
+    ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID, GROUP_REINIT_COMPONENT_ID,
+    NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
 };
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
@@ -17,6 +23,8 @@ use std::collections::BTreeSet;
 pub const LARGE_GROUP_PRESSURE_FAMILY: &str = "large-group-pressure/v1";
 pub const LARGE_GROUP_PRESSURE_GENERATOR_VERSION: &str = "1";
 pub const LARGE_GROUP_PRESSURE_PROFILE_VERSION: &str = "1";
+pub const PQ_LARGE_GROUP_PRESSURE_FAMILY: &str = "pq-large-group-pressure/v1";
+pub const PQ_LARGE_GROUP_PRESSURE_GENERATOR_VERSION: &str = "1";
 
 const ARM_COUNT: u64 = 6;
 const MAX_PROBE_CLIENTS: usize = 6;
@@ -196,7 +204,37 @@ pub fn generate_large_group_pressure_family(seed: u64, cases: usize) -> Vec<Gene
 }
 
 pub fn generate_large_group_pressure_case(seed: u64, case_index: u64) -> GeneratedScenarioCase {
-    let mut rng = StdRng::seed_from_u64(seed ^ 0x4c41_5247_4547_5250 ^ case_index.rotate_left(31));
+    generate_large_group_pressure_case_inner(seed, case_index, false)
+}
+
+/// Generate a replay-stable prefix of native post-quantum (`0x0020` + `0x8011`
+/// + `0x8014`) large-group pressure cases.
+pub fn generate_pq_large_group_pressure_family(
+    seed: u64,
+    cases: usize,
+) -> Vec<GeneratedScenarioCase> {
+    (0..cases)
+        .map(|case_index| generate_pq_large_group_pressure_case(seed, case_index as u64))
+        .collect()
+}
+
+/// Generate one replay-stable native post-quantum (`0x0020` + `0x8011` +
+/// `0x8014`) large-group pressure case.
+pub fn generate_pq_large_group_pressure_case(seed: u64, case_index: u64) -> GeneratedScenarioCase {
+    generate_large_group_pressure_case_inner(seed, case_index, true)
+}
+
+fn generate_large_group_pressure_case_inner(
+    seed: u64,
+    case_index: u64,
+    pq: bool,
+) -> GeneratedScenarioCase {
+    let seed_salt = if pq {
+        0x5051_4C47_5052_5331
+    } else {
+        0x4c41_5247_4547_5250
+    };
+    let mut rng = StdRng::seed_from_u64(seed ^ seed_salt ^ case_index.rotate_left(31));
     let arm = WorkloadArm::from_index(case_index);
     let size_slot = usize::try_from(case_index / ARM_COUNT).expect("case index fits usize")
         % SIZE_PROFILES.len();
@@ -207,7 +245,14 @@ pub fn generate_large_group_pressure_case(seed: u64, case_index: u64) -> Generat
     let clients = large_clients(size.members);
     let initial_admins = choose_admins(&clients, requested_admin_count, &mut rng);
 
-    let mut built = build_case(arm, case_index, clients, initial_admins.clone(), &mut rng);
+    let mut built = build_case(
+        arm,
+        case_index,
+        clients,
+        initial_admins.clone(),
+        pq,
+        &mut rng,
+    );
     add_terminal_oracle(&mut built);
 
     let application_message_count = built.authored_applications.len();
@@ -232,8 +277,18 @@ pub fn generate_large_group_pressure_case(seed: u64, case_index: u64) -> Generat
     );
 
     GeneratedScenarioCase {
-        family_name: LARGE_GROUP_PRESSURE_FAMILY.into(),
-        generator_version: LARGE_GROUP_PRESSURE_GENERATOR_VERSION.into(),
+        family_name: if pq {
+            PQ_LARGE_GROUP_PRESSURE_FAMILY
+        } else {
+            LARGE_GROUP_PRESSURE_FAMILY
+        }
+        .into(),
+        generator_version: if pq {
+            PQ_LARGE_GROUP_PRESSURE_GENERATOR_VERSION
+        } else {
+            LARGE_GROUP_PRESSURE_GENERATOR_VERSION
+        }
+        .into(),
         seed,
         case_index,
         workload_profile: Some(GeneratedWorkloadProfileV1 {
@@ -263,6 +318,7 @@ fn build_case(
     case_index: u64,
     clients: Vec<String>,
     initial_admins: Vec<String>,
+    pq: bool,
     rng: &mut StdRng,
 ) -> BuiltCase {
     let mut expected = Vec::new();
@@ -273,10 +329,11 @@ fn build_case(
             case_index,
             &clients,
             &initial_admins,
+            pq,
             &mut expected,
             &mut retained_joiners,
         ),
-        _ => bulk_setup(case_index, &clients, &initial_admins, &mut expected),
+        _ => bulk_setup(case_index, &clients, &initial_admins, pq, &mut expected),
     };
     steps.push(ScenarioStep::ClearEvents {
         clients: clients.clone(),
@@ -553,6 +610,11 @@ fn build_case(
     steps.push(ScenarioStep::ObserveAdminPolicy {
         clients: clients.clone(),
     });
+    if pq {
+        steps.push(ScenarioStep::ObserveGroupCiphersuite {
+            clients: clients.clone(),
+        });
+    }
     let probe_clients = choose_probe_clients(
         &clients,
         &final_admins,
@@ -593,6 +655,19 @@ fn build_case(
             name: final_profile_name.clone(),
             description: String::new(),
         });
+        if pq {
+            expected.push(TraceExpectation::GroupCiphersuite {
+                client: client.clone(),
+                ciphersuite: u16::from(POST_QUANTUM_CIPHERSUITE),
+                is_post_quantum: Some(true),
+                required_app_components: vec![ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID],
+                leaf_advertised_app_components: vec![
+                    GROUP_REINIT_COMPONENT_ID,
+                    ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
+                    NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
+                ],
+            });
+        }
     }
     for client in &probe_clients {
         let payloads = authored_applications
@@ -615,12 +690,14 @@ fn build_case(
     }
     reindex_pending_expectations(&steps, &mut expected);
 
+    let family_prefix = if pq {
+        PQ_LARGE_GROUP_PRESSURE_FAMILY
+    } else {
+        LARGE_GROUP_PRESSURE_FAMILY
+    };
     BuiltCase {
         scenario: ScenarioSpec {
-            name: format!(
-                "{LARGE_GROUP_PRESSURE_FAMILY}/case-{case_index}/{}",
-                arm.name()
-            ),
+            name: format!("{family_prefix}/case-{case_index}/{}", arm.name()),
             spec_version: "3".into(),
             topology: Default::default(),
             clients,
@@ -634,21 +711,52 @@ fn build_case(
     }
 }
 
+fn push_pq_capability_steps(steps: &mut Vec<ScenarioStep>, clients: &[String]) {
+    let supported = vec![
+        u16::from(DEFAULT_CIPHERSUITE),
+        u16::from(POST_QUANTUM_CIPHERSUITE),
+    ];
+    for client in clients {
+        steps.push(ScenarioStep::ConfigureClientCapabilities {
+            client: client.clone(),
+            ciphersuite: Some(u16::from(POST_QUANTUM_CIPHERSUITE)),
+            supported_ciphersuites: Some(supported.clone()),
+            reinit_supported: Some(true),
+            welcome_wrap_key_supported: Some(true),
+            account_identity_proof_v3_supported: Some(true),
+        });
+    }
+}
+
 fn bulk_setup(
     case_index: u64,
     clients: &[String],
     initial_admins: &[String],
+    pq: bool,
     expected: &mut Vec<TraceExpectation>,
 ) -> Vec<ScenarioStep> {
-    let mut steps = vec![ScenarioStep::CreateGroup {
+    let mut steps = Vec::new();
+    if pq {
+        push_pq_capability_steps(&mut steps, clients);
+    }
+    steps.push(ScenarioStep::CreateGroup {
         creator: "alice".into(),
         name: format!("large-group-{case_index}"),
         invitees: clients[1..].to_vec(),
         required_features: vec![],
         initial_admins: Some(initial_admins.to_vec()),
         pending: "create".into(),
-    }];
-    push_confirmed(&mut steps, expected, "alice", "create");
+    });
+    if pq {
+        steps.push(ScenarioStep::AcknowledgeOutbound {
+            client: "alice".into(),
+            publication: None,
+            selection: ScenarioOutboundSelection::Welcome,
+            outcome: SubjectOutboundOutcome::Accepted,
+        });
+    } else {
+        push_confirmed(&mut steps, expected, "alice", "create");
+    }
     steps.push(ScenarioStep::DeliverAll);
     steps.push(ScenarioStep::Tick {
         clients: clients[1..].to_vec(),
@@ -660,6 +768,7 @@ fn incremental_setup(
     case_index: u64,
     clients: &[String],
     final_admins: &[String],
+    pq: bool,
     expected: &mut Vec<TraceExpectation>,
     retained_joiners: &mut BTreeSet<String>,
 ) -> Vec<ScenarioStep> {
@@ -670,15 +779,28 @@ fn incremental_setup(
         .filter(|admin| founding.contains(admin))
         .cloned()
         .collect::<Vec<_>>();
-    let mut steps = vec![ScenarioStep::CreateGroup {
+    let mut steps = Vec::new();
+    if pq {
+        push_pq_capability_steps(&mut steps, clients);
+    }
+    steps.push(ScenarioStep::CreateGroup {
         creator: "alice".into(),
         name: format!("large-group-{case_index}"),
         invitees: founding[1..].to_vec(),
         required_features: vec![],
         initial_admins: Some(founding_admins),
         pending: "create".into(),
-    }];
-    push_confirmed(&mut steps, expected, "alice", "create");
+    });
+    if pq {
+        steps.push(ScenarioStep::AcknowledgeOutbound {
+            client: "alice".into(),
+            publication: None,
+            selection: ScenarioOutboundSelection::Welcome,
+            outcome: SubjectOutboundOutcome::Accepted,
+        });
+    } else {
+        push_confirmed(&mut steps, expected, "alice", "create");
+    }
     steps.push(ScenarioStep::DeliverAll);
     steps.push(ScenarioStep::Tick {
         clients: founding[1..].to_vec(),
@@ -753,7 +875,10 @@ fn admin_policy_commit(
     settle(steps, settle_clients);
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the scenario builders and each wave parameter are separate inputs"
+)]
 fn competing_profile_wave(
     steps: &mut Vec<ScenarioStep>,
     expected: &mut Vec<TraceExpectation>,
@@ -798,7 +923,6 @@ fn competing_profile_wave(
     settle(steps, clients);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn send_application_batch(
     steps: &mut Vec<ScenarioStep>,
     clients: &[String],

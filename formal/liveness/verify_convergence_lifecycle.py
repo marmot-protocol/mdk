@@ -16,7 +16,7 @@ parser = argparse.ArgumentParser(
 )
 parser.add_argument("--out", type=Path, required=True)
 parser.add_argument("--jar", type=Path)
-parser.add_argument("--timeout-seconds", type=int, default=300)
+parser.add_argument("--timeout-seconds", type=int, default=600)
 args = parser.parse_args()
 if args.timeout_seconds <= 0:
     parser.error("timeout must be positive")
@@ -34,10 +34,12 @@ version = subprocess.run(["java", "-version"], capture_output=True, text=True, c
 (output / "tool-version.txt").write_text(version.stdout + version.stderr)
 
 fair_cfg = (worktree / "formal/liveness/ConvergenceLifecycle.fair.cfg").read_text()
+reinit_losing_cfg = (worktree / "formal/liveness/ConvergenceLifecycle.reinit-losing.cfg").read_text()
 unfair_cfg = (worktree / "formal/liveness/ConvergenceLifecycle.unfair.cfg").read_text()
 
 cases = [
     ("positive", model, fair_cfg, "Model checking completed. No error has been found.", False),
+    ("positive-reinit-losing", model, reinit_losing_cfg, "Model checking completed. No error has been found.", False),
     ("unfair", model, unfair_cfg, "Temporal properties were violated.", True),
 ]
 
@@ -47,6 +49,15 @@ CONSTANTS_BLOCK = (
     "    MaxPassFailures = 2\n"
     "    MaxSliceYields = 1\n"
     "    MaxOwnCommitReissues = 2\n"
+    "SPECIFICATION Spec\n"
+)
+
+REINIT_LOSING_CONSTANTS_BLOCK = (
+    "CONSTANTS\n"
+    "    FairRun = FALSE\n"
+    "    MaxPassFailures = 2\n"
+    "    MaxSliceYields = 1\n"
+    "    MaxOwnCommitReissues = 0\n"
     "SPECIFICATION Spec\n"
 )
 
@@ -83,24 +94,25 @@ safety_mutations = [
         [
             (
                 "FreezePass ==\n"
-                "    /\\ ~crashed /\\ resourceAvailable /\\ ~removed\n"
+                "    /\\ ~crashed /\\ resourceAvailable /\\ ~removed /\\ ~Reinitialized\n"
                 "    /\\ historySynced /\\ phase = \"collecting\" /\\ (~inputOpen \\/ cutoffDue)",
                 "FreezePass ==\n"
-                "    /\\ ~crashed /\\ resourceAvailable /\\ ~removed\n"
+                "    /\\ ~crashed /\\ resourceAvailable /\\ ~removed /\\ ~Reinitialized\n"
                 "    /\\ phase = \"collecting\" /\\ (~inputOpen \\/ cutoffDue)",
             ),
             (
                 "SettlePass ==\n"
-                "    /\\ ~crashed /\\ resourceAvailable /\\ ~removed\n"
+                "    /\\ ~crashed /\\ resourceAvailable /\\ ~removed /\\ ~Reinitialized\n"
                 "    /\\ phase = \"frozen\" /\\ ~passParked\n"
                 "    /\\ frozenRevision = revision /\\ stagedRevision = frozenRevision /\\ historySynced",
                 "SettlePass ==\n"
-                "    /\\ ~crashed /\\ resourceAvailable /\\ ~removed\n"
+                "    /\\ ~crashed /\\ resourceAvailable /\\ ~removed /\\ ~Reinitialized\n"
                 "    /\\ phase = \"frozen\" /\\ ~passParked\n"
                 "    /\\ frozenRevision = revision /\\ stagedRevision = frozenRevision",
             ),
         ],
         "SettledHistoriesEqual",
+        CONSTANTS_BLOCK,
     ),
     (
         "park-before-budget",
@@ -143,7 +155,7 @@ safety_mutations = [
         [
             (
                 "SettlePass ==\n"
-                "    /\\ ~crashed /\\ resourceAvailable /\\ ~removed\n"
+                "    /\\ ~crashed /\\ resourceAvailable /\\ ~removed /\\ ~Reinitialized\n"
                 "    /\\ phase = \"frozen\" /\\ ~passParked\n"
                 "    /\\ frozenRevision = revision /\\ stagedRevision = frozenRevision /\\ historySynced\n"
                 "    /\\ phase' = \"settled\"\n"
@@ -152,7 +164,7 @@ safety_mutations = [
                 "    /\\ joiner' = IF joiner = \"pending_losing\" THEN \"stranded\" ELSE joiner\n"
                 "    /\\ selfRemoveWakeArmed' = IF leavePending THEN TRUE ELSE selfRemoveWakeArmed",
                 "SettlePass ==\n"
-                "    /\\ ~crashed /\\ resourceAvailable /\\ ~removed\n"
+                "    /\\ ~crashed /\\ resourceAvailable /\\ ~removed /\\ ~Reinitialized\n"
                 "    /\\ phase = \"frozen\" /\\ ~passParked\n"
                 "    /\\ frozenRevision = revision /\\ stagedRevision = frozenRevision /\\ historySynced\n"
                 "    /\\ phase' = \"settled\"\n"
@@ -163,22 +175,78 @@ safety_mutations = [
             )
         ],
         "SelfRemoveWakePreserved",
+        CONSTANTS_BLOCK,
     ),
     (
         "allow-direct-removal-while-frozen",
         [
             (
                 "RealizeDirectRemoval ==\n"
-                "    /\\ ~crashed /\\ resourceAvailable /\\ ~removed /\\ ~removalOccurred /\\ phase = \"collecting\"",
+                "    /\\ ~crashed /\\ resourceAvailable /\\ ~removed /\\ ~Reinitialized /\\ ~removalOccurred /\\ phase = \"collecting\"",
                 "RealizeDirectRemoval ==\n"
-                "    /\\ ~crashed /\\ resourceAvailable /\\ ~removed /\\ ~removalOccurred /\\ phase \\in {\"collecting\", \"frozen\"}",
+                "    /\\ ~crashed /\\ resourceAvailable /\\ ~removed /\\ ~Reinitialized /\\ ~removalOccurred /\\ phase \\in {\"collecting\", \"frozen\"}",
             )
         ],
         "NoFrozenPassWhileRemoved",
+        CONSTANTS_BLOCK,
+    ),
+    (
+        "allow-reinit-reissue",
+        [
+            (
+                "    /\\ IF reissueAttempts < MaxOwnCommitReissues",
+                "    /\\ IF reissueAttempts <= MaxOwnCommitReissues",
+            )
+        ],
+        "OwnCommitReissueBounded",
+        REINIT_LOSING_CONSTANTS_BLOCK,
+    ),
+    (
+        "keep-frozen-pass-on-reinit",
+        [
+            (
+                "SettleReInitPass ==\n"
+                "    /\\ ~crashed /\\ resourceAvailable /\\ ~removed /\\ ~Reinitialized\n"
+                "    /\\ phase = \"frozen\" /\\ ~passParked\n"
+                "    /\\ frozenRevision = revision /\\ stagedRevision = frozenRevision /\\ historySynced\n"
+                "    /\\ adminPending /\\ ~adminApplied\n"
+                "    /\\ phase' = \"settled\"\n"
+                "    /\\ reinitPhase' = \"tombstone\"",
+                "SettleReInitPass ==\n"
+                "    /\\ ~crashed /\\ resourceAvailable /\\ ~removed /\\ ~Reinitialized\n"
+                "    /\\ phase = \"frozen\" /\\ ~passParked\n"
+                "    /\\ frozenRevision = revision /\\ stagedRevision = frozenRevision /\\ historySynced\n"
+                "    /\\ adminPending /\\ ~adminApplied\n"
+                "    /\\ phase' = phase\n"
+                "    /\\ reinitPhase' = \"tombstone\"",
+            )
+        ],
+        "NoFrozenPassWhileReinitialized",
+        CONSTANTS_BLOCK,
+    ),
+    (
+        "phase2-before-reinit-terminal",
+        [
+            (
+                "CompleteReInitPhase2 ==\n"
+                "    /\\ ~crashed /\\ resourceAvailable /\\ ~removed\n"
+                "    /\\ phase = \"settled\" /\\ reinitPhase = \"tombstone\"",
+                "CompleteReInitPhase2 ==\n"
+                "    /\\ ~crashed /\\ resourceAvailable /\\ ~removed\n"
+                "    /\\ phase = \"collecting\" /\\ reinitPhase = \"none\"",
+            )
+        ],
+        "ReInitContinuityRequiresTerminalPredecessor",
+        CONSTANTS_BLOCK,
     ),
 ]
-for name, replacements, prop in safety_mutations:
-    config = f"{CONSTANTS_BLOCK}INVARIANT {prop}\n"
+for entry in safety_mutations:
+    if len(entry) == 3:
+        name, replacements, prop = entry
+        constants_block = CONSTANTS_BLOCK
+    else:
+        name, replacements, prop, constants_block = entry
+    config = f"{constants_block}INVARIANT {prop}\n"
     cases.append(
         (
             "mutant-" + name,
@@ -200,6 +268,16 @@ liveness_mutations = [
         ],
         "PendingLeaveEventuallyDrives",
     ),
+    (
+        "drop-reinit-stitch-fairness",
+        [
+            (
+                "    /\\ SF_vars(DriveSelfRemoveWake)\n    /\\ WF_vars(StitchReInitContinuity)",
+                "    /\\ SF_vars(DriveSelfRemoveWake)",
+            )
+        ],
+        "ReInitSuccessorEventuallyStitches",
+    ),
 ]
 for name, replacements, prop in liveness_mutations:
     config = f"{FAIR_CONSTANTS_BLOCK}PROPERTY {prop}\n"
@@ -213,21 +291,24 @@ for name, replacements, prop in liveness_mutations:
         )
     )
 
-for name, prop in [
-    ("fair-settlement", "NoFairSettlement"),
-    ("parked-pass", "NoParkedPass"),
-    ("removal", "NoRemoval"),
-    ("admin-abandoned", "NoAdminAbandoned"),
-    ("backward-clock", "NoBackwardClock"),
-    ("slice-yield", "NoSliceYield"),
-    ("superseded-removal", "NoSupersededRemoval"),
-    ("self-remove-wake", "NoSelfRemoveWake"),
+for name, prop, constants_block in [
+    ("fair-settlement", "NoFairSettlement", CONSTANTS_BLOCK),
+    ("parked-pass", "NoParkedPass", CONSTANTS_BLOCK),
+    ("removal", "NoRemoval", CONSTANTS_BLOCK),
+    ("admin-abandoned", "NoAdminAbandoned", CONSTANTS_BLOCK),
+    ("reinit-losing-abandoned", "NoReInitImmediateAbandonment", REINIT_LOSING_CONSTANTS_BLOCK),
+    ("backward-clock", "NoBackwardClock", CONSTANTS_BLOCK),
+    ("slice-yield", "NoSliceYield", CONSTANTS_BLOCK),
+    ("superseded-removal", "NoSupersededRemoval", CONSTANTS_BLOCK),
+    ("self-remove-wake", "NoSelfRemoveWake", CONSTANTS_BLOCK),
+    ("reinit-phase2-stitched", "NoReInitStitched", CONSTANTS_BLOCK),
+    ("reinit-crash-before-stitch", "NoReInitCrashBeforeStitch", CONSTANTS_BLOCK),
 ]:
     cases.append(
         (
             "witness-" + name,
             model,
-            f"{CONSTANTS_BLOCK}INVARIANT {prop}\n",
+            f"{constants_block}INVARIANT {prop}\n",
             f"Invariant {prop} is violated.",
             True,
         )
@@ -243,12 +324,15 @@ for name, source, config, expected, negative in cases:
         "java",
         "-XX:+UseParallelGC",
         "-Xmx2g",
+        f"-Djava.io.tmpdir={case}",
         "-Dtlc2.tool.fp.FPSet.impl=tlc2.tool.fp.MemFPSet",
         "-jar",
         str(jar),
         "-workers",
         "1",
         "-deadlock",
+        "-lncheck",
+        "final",
         "-metadir",
         str(case / "states"),
         "-config",
@@ -256,7 +340,16 @@ for name, source, config, expected, negative in cases:
         "ConvergenceLifecycle.tla",
     ]
     started = time.monotonic()
-    expected_exit = (13 if name in {"unfair", "mutant-drop-self-remove-fairness"} else 12) if negative else 0
+    expected_exit = (
+        13
+        if name
+        in {
+            "unfair",
+            "mutant-drop-self-remove-fairness",
+            "mutant-drop-reinit-stitch-fairness",
+        }
+        else 12
+    ) if negative else 0
     result = dict(
         case=name,
         command=command,

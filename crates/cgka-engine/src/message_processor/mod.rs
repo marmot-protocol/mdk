@@ -10,8 +10,10 @@
 
 mod application_replay;
 #[cfg(test)]
-// Tests read stored records directly (see clippy.toml).
-#[allow(clippy::disallowed_methods)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tests read stored records directly to assert what the engine persisted"
+)]
 #[path = "tests/application_replay.rs"]
 mod application_replay_tests;
 mod ingest;
@@ -57,6 +59,33 @@ pub(crate) use store::normalized_deferred_peel_lifecycle;
 pub(crate) use store::transition_staged_invite_welcomes;
 pub(crate) use store::welcome_local_id;
 
+pub(crate) enum SendQueuePolicy {
+    AllowQueueing,
+    RejectIfUnsettledOrStateChanged {
+        expected_epoch: u64,
+        expected_confirmation_tag: openmls::messages::ConfirmationTag,
+    },
+}
+
+enum OutboundAdmission {
+    RecordDisband(GroupId),
+    RecordAdminLeave(GroupId),
+    ExistingLeaveRequest {
+        group_id: GroupId,
+        request: LeaveRequest,
+    },
+    ExistingQueuedLeave {
+        group_id: GroupId,
+        intent_id: MessageId,
+    },
+    Prepare(SendIntent),
+    Retain {
+        group_id: GroupId,
+        intent: SendIntent,
+        reason: OutboundQueueReason,
+    },
+}
+
 use crate::convergence_input::{ClassifiedConvergenceInput, ConvergenceInputContext};
 use crate::engine::{Engine, ScheduledSelfRemoveAutoCommit};
 use crate::engine_metrics::DeferredPeelCapacityResource;
@@ -73,8 +102,8 @@ use cgka_traits::message::{
     DeferredMessageMetadata, MessageRecord, MessageState, StoredMessagePayload,
 };
 use cgka_traits::storage::{
-    DeferredPeelGeneration, LeaveBlockReason, OpenMlsContentFilter, QueuedOutboundIntent,
-    StorageError, StorageProvider,
+    DeferredPeelGeneration, LeaveBlockReason, LeaveRequest, OpenMlsContentFilter,
+    QueuedOutboundIntent, StorageError, StorageProvider,
 };
 use cgka_traits::transport::{TransportEnvelope, TransportMessage};
 use cgka_traits::types::{EpochId, GroupId, MemberId, MessageId};
@@ -95,8 +124,10 @@ pub(crate) struct LocalGroupTermination {
 
 /// Persist the entire terminal transition inside the caller's transaction.
 /// No engine events, caches, or capacity counters change before commit.
-// Runs inside a termination its caller reached through a gated read: eviction, the pass's membership effects, or a live group's queue discard (see clippy.toml).
-#[allow(clippy::disallowed_methods)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "runs inside a termination its caller reached through a gated read"
+)]
 pub(crate) fn prepare_local_group_termination<S: StorageProvider>(
     storage: &S,
     group_id: &GroupId,
@@ -125,8 +156,8 @@ pub(crate) fn prepare_local_group_termination<S: StorageProvider>(
 }
 
 pub(crate) const MAX_CONVERGENCE_REPROCESSING_PASSES: usize = 16;
-pub(crate) const SELF_REMOVE_AUTO_COMMIT_JITTER_MIN_MS: u64 = 10;
-pub(crate) const SELF_REMOVE_AUTO_COMMIT_JITTER_SPAN_MS: u64 = 40;
+pub(crate) const SELF_REMOVE_AUTO_COMMIT_JITTER_MIN_MS: u64 = 250;
+pub(crate) const SELF_REMOVE_AUTO_COMMIT_JITTER_SPAN_MS: u64 = 1_750;
 
 // Retained commits supply fork context even when their state cannot gate sends.
 const GATE_CLASSIFIER_STATES: [MessageState; 5] = [
@@ -367,12 +398,16 @@ pub(crate) struct DeferredPeelGroupState {
     candidate_cache: Option<DeferredPeelCandidateCacheEntry>,
     /// Retained-anchor contexts shared by live ingest, sweeps and confirmation
     /// replay. Unlike candidate contexts these survive an unchanged sweep or
-    /// commit-graph turnover. Canonical changes explicitly drop them; reuse
-    /// additionally requires the storage write generation, covering same-name
-    /// anchor replacement and pruning without reading anchor blobs. Untracked
+    /// commit-graph turnover. Reuse without a storage read requires the
+    /// unchanged storage write generation. A canonical change or a moved
+    /// generation only demotes entries: each is reused again once its anchor's
+    /// stored bytes still match the fingerprint it was derived from, so a new
+    /// epoch derives only its new anchor rather than every retained one.
+    /// Same-name anchor replacement changes that fingerprint. Untracked
     /// storage never reuses entries. Successful temporary rewinds update only
     /// a matching generation after restoring live state, before peeling.
-    /// Entries cannot outgrow retained anchors, and are never persisted.
+    /// A released anchor's entry is dropped at the group's next lookup and is
+    /// never reused after the release; entries are never persisted.
     past_peel_contexts: Option<Arc<crate::message_processor::ingest::PastPeelContextCache>>,
     /// Per-row verdicts backing `stored_convergence_commit_edges`: the
     /// stored payload's hash, plus the commit's `(source_epoch, digest)` or
@@ -715,12 +750,9 @@ pub(crate) enum LeaveRedrive {
     SteppedDown,
 }
 
-/// Where an admin's leave reaches `do_request_admin_leave`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AdminLeaveEntry {
-    /// A send, which queues behind an intent queued earlier.
+/// Whether recording an admin's leave must replace a queued intent.
+enum AdminLeaveEntry {
     Send,
-    /// The drain preparing that queued leave.
     Prepare,
 }
 
@@ -1018,31 +1050,181 @@ impl<S: StorageProvider> Engine<S> {
         Ok(outcome)
     }
 
-    pub(crate) fn do_send(&mut self, intent: SendIntent) -> Result<SendResult, EngineError> {
+    /// Refuse `0x8011` activation unless `group_id` is hydrated, live, `Stable`,
+    /// settled with respect to convergence inputs, and free of earlier queued
+    /// outbound work so activation reads settled state and uses normal send ordering.
+    ///
+    /// Because rejected calls do not retain a queued intent or enter `adminPending`,
+    /// convergence settlement progresses normally and callers retry once settled;
+    /// accepted calls immediately hand off to `SendIntent::UpdateAppComponents`
+    /// under `formal/liveness/ConvergenceLifecycle.tla`.
+    pub(crate) fn preflight_settled_outbound_for_activation(
+        &mut self,
+        group_id: &GroupId,
+    ) -> Result<(), EngineError> {
+        let probe = SendIntent::UpdateAppComponents {
+            group_id: group_id.clone(),
+            updates: Vec::new(),
+        };
+        let group_id = self.validate_send_acceptance(&probe)?;
+        self.resume_unfinished_staging_cleanup(&group_id)?;
+        if let Some(state) = self.epoch_manager.state(&group_id)
+            && !state.is_stable()
+        {
+            return Err(EngineError::InvalidTransition(
+                cgka_traits::engine_state::InvalidTransition {
+                    from: state.name(),
+                    to: "EnableAccountIdentityProofV3",
+                    reason: "account identity proof v3 activation requires Stable",
+                },
+            ));
+        }
+        if self.outbound_queue_reason(&group_id, &probe)?.is_some() {
+            return Err(EngineError::InvalidTransition(
+                cgka_traits::engine_state::InvalidTransition {
+                    from: "Unsettled",
+                    to: "EnableAccountIdentityProofV3",
+                    reason: "account identity proof v3 activation requires settled convergence with no earlier queued outbound work",
+                },
+            ));
+        }
+        // Settling inbound convergence inputs above can leave the group terminal,
+        // evicted, or non-Stable before `enable_account_identity_proof_v3` reads state.
+        let group_id = self.validate_send_acceptance(&probe)?;
+        if let Some(state) = self.epoch_manager.state(&group_id)
+            && !state.is_stable()
+        {
+            return Err(EngineError::InvalidTransition(
+                cgka_traits::engine_state::InvalidTransition {
+                    from: state.name(),
+                    to: "EnableAccountIdentityProofV3",
+                    reason: "account identity proof v3 activation requires Stable after convergence settlement",
+                },
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn do_send_with_ratchet_tree_mode_and_queue_policy(
+        &mut self,
+        intent: SendIntent,
+        ratchet_tree_mode: cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode,
+        queue_policy: SendQueuePolicy,
+    ) -> Result<SendResult, EngineError> {
+        match self.admit_outbound_send(intent, ratchet_tree_mode, queue_policy)? {
+            OutboundAdmission::RecordDisband(group_id) => self.do_request_disband(group_id),
+            OutboundAdmission::RecordAdminLeave(group_id) => {
+                self.record_admin_leave_request(group_id, AdminLeaveEntry::Send)
+            }
+            OutboundAdmission::ExistingLeaveRequest { group_id, request } => {
+                self.schedule_pending_convergence_group(&group_id);
+                Ok(SendResult::LeaveRequested { request })
+            }
+            OutboundAdmission::ExistingQueuedLeave {
+                group_id,
+                intent_id,
+            } => Ok(SendResult::Queued {
+                group_id,
+                intent_id,
+            }),
+            OutboundAdmission::Retain {
+                group_id,
+                intent,
+                reason,
+            } => self.retain_outbound_intent(group_id, intent, reason),
+            OutboundAdmission::Prepare(intent) => {
+                let prepare_started = self.monotonic.elapsed();
+                let result = self.do_send_ready_with_ratchet_tree_mode(intent, ratchet_tree_mode);
+                self.engine_metrics
+                    .note_outbound_wire_prepare_ms(self.elapsed_ms_since(prepare_started));
+                result
+            }
+        }
+    }
+
+    /// Decide the next writer action in gate order. A refusal returns its
+    /// typed error; preparation still checks the selected MLS state.
+    fn admit_outbound_send(
+        &mut self,
+        intent: SendIntent,
+        ratchet_tree_mode: cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode,
+        queue_policy: SendQueuePolicy,
+    ) -> Result<OutboundAdmission, EngineError> {
         let group_id = self.validate_send_acceptance(&intent)?;
         self.resume_unfinished_staging_cleanup(&group_id)?;
-        // Disband is an intent-persistence operation, not a Commit-preparation
-        // operation. It remains acceptable while another staged Commit owns
-        // the group and while Unrecoverable is paused.
-        if matches!(&intent, SendIntent::Disband { .. }) {
-            return self.do_request_disband(group_id);
+        // Disband can be recorded while a publish owns the group or the
+        // ordinary send path is halted.
+        if matches!(intent, SendIntent::Disband { .. }) {
+            return Ok(OutboundAdmission::RecordDisband(group_id));
         }
-        // So is an admin's leave: the request is recorded before anything is
-        // published, in any epoch state, and the leave re-drive stages its
-        // step-down and SelfRemove. Behind an intent queued earlier it queues
-        // instead. Anyone else sends an ordinary Leave.
-        let intent = match intent {
-            SendIntent::StepDownAndLeave { group_id } => {
-                if let Some(requested) =
-                    self.do_request_admin_leave(&group_id, AdminLeaveEntry::Send)?
-                {
-                    return Ok(requested);
+
+        let mut intent = match intent {
+            SendIntent::StepDownAndLeave {
+                group_id: leave_group,
+            } => {
+                if let Some(request) = self.load_leave_request_state(&group_id)? {
+                    return Ok(OutboundAdmission::ExistingLeaveRequest { group_id, request });
                 }
-                SendIntent::Leave { group_id }
+                // A queued leave answers a repeat even if the admin list changed.
+                if let Some(record) = self
+                    .storage
+                    .list_queued_outbound_intents(&group_id)?
+                    .into_iter()
+                    .find(|record| matches!(record.intent, SendIntent::StepDownAndLeave { .. }))
+                {
+                    return Ok(OutboundAdmission::ExistingQueuedLeave {
+                        group_id,
+                        intent_id: record.id,
+                    });
+                }
+                let authority = self.capture_group_authority_facts(&group_id)?;
+                if authority.is_admin {
+                    if authority.admin_count < 2 {
+                        return Err(EngineError::AdminDepletion { group_id });
+                    }
+                    // A recorded leave would gate the drain and strand
+                    // intents that still precede it.
+                    if self.has_queued_intent_awaiting_preparation(&group_id)? {
+                        return Ok(OutboundAdmission::Retain {
+                            group_id,
+                            intent: SendIntent::StepDownAndLeave {
+                                group_id: leave_group,
+                            },
+                            reason: OutboundQueueReason::EarlierIntentQueued,
+                        });
+                    }
+                    return Ok(OutboundAdmission::RecordAdminLeave(group_id));
+                }
+                SendIntent::Leave {
+                    group_id: leave_group,
+                }
             }
             intent => intent,
         };
         if let Some(reason) = self.outbound_queue_reason(&group_id, &intent)? {
+            if matches!(
+                queue_policy,
+                SendQueuePolicy::RejectIfUnsettledOrStateChanged { .. }
+            ) {
+                return Err(EngineError::InvalidTransition(
+                    cgka_traits::engine_state::InvalidTransition {
+                        from: "Unsettled",
+                        to: "EnableAccountIdentityProofV3",
+                        reason: "account identity proof v3 activation requires settled convergence without queueing",
+                    },
+                ));
+            }
+            if ratchet_tree_mode
+                == cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode::ExternalReference
+            {
+                return Err(EngineError::InvalidTransition(
+                    cgka_traits::engine_state::InvalidTransition {
+                        from: "Unsettled",
+                        to: crate::audit_helpers::send_intent_kind_str(&intent),
+                        reason: "external ratchet tree commit requires Stable without queueing",
+                    },
+                ));
+            }
             if matches!(&intent, SendIntent::RecoverMembers { .. }) {
                 return Err(EngineError::GroupRecoveryUnsettled { group_id });
             }
@@ -1090,29 +1272,16 @@ impl<S: StorageProvider> Engine<S> {
             // retries with the copy as it then stands. One that forwards
             // nothing for this copy queues as exactly that, so a repair before
             // the drain cannot revive a confirmation its generation dropped.
-            let intent = match intent {
-                SendIntent::AddOwnAccountDevices {
-                    group_id: chat,
-                    siblings,
-                    forwarded,
-                } => {
-                    let generation = self
-                        .storage
-                        .invitation_admission(&chat)?
-                        .map(|admission| admission.generation);
-                    if !crate::own_account_devices::sent_forwarded(&forwarded, generation)
-                        .is_empty()
-                    {
-                        return Err(EngineError::SiblingAddUnsettled { group_id });
-                    }
-                    SendIntent::AddOwnAccountDevices {
-                        group_id: chat,
-                        siblings,
-                        forwarded: Default::default(),
-                    }
+            if let SendIntent::AddOwnAccountDevices { forwarded, .. } = &mut intent {
+                let generation = self
+                    .storage
+                    .invitation_admission(&group_id)?
+                    .map(|admission| admission.generation);
+                if !crate::own_account_devices::sent_forwarded(forwarded, generation).is_empty() {
+                    return Err(EngineError::SiblingAddUnsettled { group_id });
                 }
-                intent => intent,
-            };
+                *forwarded = Default::default();
+            }
             // An activation the current state already refuses is answered now,
             // not accepted and then refused at drain.
             if matches!(&intent, SendIntent::EnableAccountDevices { .. }) {
@@ -1122,16 +1291,34 @@ impl<S: StorageProvider> Engine<S> {
             self.check_queued_key_packages(&intent)?;
             // And a same-account Add's siblings; see `check_queued_sibling_add`.
             self.check_queued_sibling_add(&intent)?;
-            let queued = self.queue_outbound_intent(group_id, intent, 0)?;
-            reason.trace();
-            return Ok(queued);
+            return Ok(OutboundAdmission::Retain {
+                group_id,
+                intent,
+                reason,
+            });
         }
 
-        let prepare_started = self.monotonic.elapsed();
-        let result = self.do_send_ready(intent);
-        self.engine_metrics
-            .note_outbound_wire_prepare_ms(self.elapsed_ms_since(prepare_started));
-        result
+        if let SendQueuePolicy::RejectIfUnsettledOrStateChanged {
+            expected_epoch,
+            expected_confirmation_tag,
+        } = queue_policy
+        {
+            let matches_snapshot = self.with_mls_group(&group_id, |current| {
+                Ok(current.epoch().as_u64() == expected_epoch
+                    && current.confirmation_tag() == &expected_confirmation_tag)
+            })?;
+            if !matches_snapshot {
+                return Err(EngineError::InvalidTransition(
+                    cgka_traits::engine_state::InvalidTransition {
+                        from: "Unsettled",
+                        to: "EnableAccountIdentityProofV3",
+                        reason: "group state changed before account identity proof v3 activation staged",
+                    },
+                ));
+            }
+        }
+
+        Ok(OutboundAdmission::Prepare(intent))
     }
 
     pub(crate) fn do_queue_app_message(
@@ -1169,8 +1356,17 @@ impl<S: StorageProvider> Engine<S> {
                 },
             ));
         }
+        self.retain_outbound_intent(group_id, intent, OutboundQueueReason::ExplicitQueueRequest)
+    }
+
+    fn retain_outbound_intent(
+        &mut self,
+        group_id: GroupId,
+        intent: SendIntent,
+        reason: OutboundQueueReason,
+    ) -> Result<SendResult, EngineError> {
         let queued = self.queue_outbound_intent(group_id, intent, 0)?;
-        OutboundQueueReason::ExplicitQueueRequest.trace();
+        reason.trace();
         Ok(queued)
     }
 
@@ -1184,15 +1380,26 @@ impl<S: StorageProvider> Engine<S> {
         // stage, queue, or publish anything — a confirm would set_stable and
         // silently un-quarantine it out of band (mdk#364).
         self.ensure_group_live(&group_id)?;
-        if self.storage.disband_tombstone(&group_id)?.is_some() {
+        if self.storage.disband_tombstone(&group_id)?.is_some()
+            || self.has_reinit_tombstone(&group_id)?
+        {
             if matches!(intent, SendIntent::RecoverMembers { .. }) {
                 return Err(EngineError::NotAMember { group_id });
             }
+            let from = if self.storage.disband_tombstone(&group_id)?.is_some() {
+                "Disbanded"
+            } else {
+                "Reinitialized"
+            };
             return Err(EngineError::InvalidTransition(
                 cgka_traits::engine_state::InvalidTransition {
-                    from: "Disbanded",
+                    from,
                     to: crate::audit_helpers::send_intent_kind_str(intent),
-                    reason: "Disbanded is terminal",
+                    reason: if from == "Disbanded" {
+                        "Disbanded is terminal"
+                    } else {
+                        "Reinitialized is terminal"
+                    },
                 },
             ));
         }
@@ -1293,6 +1500,18 @@ impl<S: StorageProvider> Engine<S> {
                     from: "Disbanding",
                     to: crate::audit_helpers::send_intent_kind_str(intent),
                     reason: "disband requested or awaiting convergence",
+                },
+            ));
+        }
+        if self.reinitializing_in_progress(&group_id)? {
+            if matches!(intent, SendIntent::RecoverMembers { .. }) {
+                return Err(EngineError::GroupRecoveryUnsettled { group_id });
+            }
+            return Err(EngineError::InvalidTransition(
+                cgka_traits::engine_state::InvalidTransition {
+                    from: "Reinitializing",
+                    to: crate::audit_helpers::send_intent_kind_str(intent),
+                    reason: "reinit staged or awaiting convergence",
                 },
             ));
         }
@@ -1451,14 +1670,13 @@ impl<S: StorageProvider> Engine<S> {
             let result = match prepared {
                 Ok(result) => result,
                 Err(error) => {
-                    // A refusal by the settled state retires the intent, as a
-                    // direct send's refusal leaves nothing behind; anything
-                    // else keeps it queued (mdk#2694, `queued_intent_refusal`).
-                    let refused = self.queued_preparation_failure(group_id, &error)
-                        == QueuedPreparationFailure::Refused;
-                    if refused {
-                        self.retire_refused_queued_intent(&record, &error)?;
-                    }
+                    let held = match self.queued_preparation_failure(group_id, &error) {
+                        QueuedPreparationFailure::RetireRefused => {
+                            self.retire_refused_queued_intent(&record, &error)?;
+                            None
+                        }
+                        QueuedPreparationFailure::Hold => Some(error),
+                    };
                     if reservation.is_available() {
                         // The protocol grants one preparation attempt, not an
                         // indefinite reservation. Consume the slot and let
@@ -1466,13 +1684,12 @@ impl<S: StorageProvider> Engine<S> {
                         reservation.consume_attempt(self, group_id, false)?;
                         break;
                     }
-                    if refused {
-                        continue;
+                    if let Some(error) = held {
+                        return Err(error);
                     }
-                    return Err(error);
+                    continue;
                 }
             };
-            let pauses_for_pending_publish = matches!(result, SendResult::GroupEvolution { .. });
             // The queued path bypasses the public send entry point. Record
             // preparation only once a real transport artifact exists, using
             // the same logical identity retained in the queued payload.
@@ -1495,43 +1712,31 @@ impl<S: StorageProvider> Engine<S> {
                     crate::audit_helpers::send_outcome_event("app_message".into(), &result),
                 );
             }
-            match &result {
+            // A prepared artifact is in flight. Publication settlement still
+            // owns its durable row.
+            let in_flight_evolution = match &result {
                 SendResult::ApplicationMessage { msg, .. } | SendResult::Proposal { msg } => {
                     self.queued_intent_by_message
-                        .insert(msg.id.clone(), (record.group_id.clone(), record.id.clone()));
+                        .insert(msg.id.clone(), (record.group_id, record.id));
+                    false
                 }
                 SendResult::GroupEvolution { pending, .. } => {
                     self.queued_intent_by_pending
-                        .insert(*pending, (record.group_id.clone(), record.id.clone()));
+                        .insert(*pending, (record.group_id, record.id));
+                    true
                 }
-                // The settled state already holds the change, and with nothing
-                // to publish no confirmation will retire the record. Kept, it
-                // would wait forever and hold every later send behind it. If
-                // the delete fails, the record stays for the next drain to
-                // retire: failing this one would drop what it has prepared.
                 SendResult::NoChange { .. } => {
-                    if self
-                        .storage
-                        .delete_queued_outbound_intent(&record.id)
-                        .is_err()
-                    {
-                        tracing::warn!(
-                            target: "cgka_engine::message_processor",
-                            method = "converge_and_drain_with_deadline",
-                            error_kind = "queued_no_change_retirement",
-                            "could not retire a queued intent that drained to no change"
-                        );
-                        self.schedule_pending_convergence_group(group_id);
-                    }
+                    self.retire_unchanged_queued_intent(group_id, &record.id);
+                    false
                 }
-                // Recording an admin's leave request retired its queued row in
-                // the same transaction (`do_request_admin_leave`).
-                SendResult::LeaveRequested { .. } => {}
-                SendResult::GroupCreated { .. }
+                // Recording an admin's leave already retired its queued row
+                // in the request transaction.
+                SendResult::LeaveRequested { .. }
+                | SendResult::GroupCreated { .. }
                 | SendResult::FoundingGroupCreated { .. }
                 | SendResult::DisbandRequested { .. }
-                | SendResult::Queued { .. } => {}
-            }
+                | SendResult::Queued { .. } => false,
+            };
             drained.push(result);
             if reservation.is_available() {
                 reservation.consume_attempt(self, group_id, true)?;
@@ -1539,7 +1744,7 @@ impl<S: StorageProvider> Engine<S> {
                     break;
                 }
             }
-            if pauses_for_pending_publish {
+            if in_flight_evolution {
                 break;
             }
         }
@@ -1554,6 +1759,24 @@ impl<S: StorageProvider> Engine<S> {
             }
         }
         Ok(drained)
+    }
+
+    fn retire_unchanged_queued_intent(&mut self, group_id: &GroupId, intent_id: &MessageId) {
+        // Nothing was published. A failed delete leaves the row for the
+        // next drain; returning the error would hide other prepared output.
+        if self
+            .storage
+            .delete_queued_outbound_intent(intent_id)
+            .is_err()
+        {
+            tracing::warn!(
+                target: "cgka_engine::message_processor",
+                method = "converge_and_drain_with_deadline",
+                error_kind = "queued_no_change_retirement",
+                "could not retire a queued intent that drained to no change"
+            );
+            self.schedule_pending_convergence_group(group_id);
+        }
     }
 
     fn prepare_convergence_input_advance(
@@ -1732,6 +1955,42 @@ impl<S: StorageProvider> Engine<S> {
         Ok(self
             .has_queued_intent_awaiting_preparation(group_id)?
             .then_some(OutboundQueueReason::EarlierIntentQueued))
+    }
+
+    /// Advance bounded foreground convergence before staging a standalone
+    /// `ReInit` Commit. Returns `Ok(true)` once convergence is settled and no
+    /// unresolved convergence inputs remain; `Ok(false)` while a pass or
+    /// unresolved input still awaits resolution.
+    pub(crate) fn preflight_convergence_for_staging(
+        &mut self,
+        group_id: &GroupId,
+    ) -> Result<bool, EngineError> {
+        let now_ms = self.convergence_now_ms();
+        let mut budget = ForegroundPeelBudget::new(
+            self.foreground_deferred_peel_budget_ms,
+            self.foreground_deferred_peel_rows,
+        );
+        match self.advance_convergence_inputs_with_execution(
+            group_id,
+            now_ms,
+            DeferredPeelExecution::Foreground(&mut budget),
+        )? {
+            AdvanceConvergenceStatus::Settled => {
+                if self.has_pending_convergence_inputs(group_id)? {
+                    return Ok(false);
+                }
+            }
+            AdvanceConvergenceStatus::Pending
+            | AdvanceConvergenceStatus::ForegroundBudgetExhausted => {
+                return Ok(false);
+            }
+        }
+        if let Some(state) = self.epoch_manager.state(group_id)
+            && !matches!(state, EpochState::Stable { .. })
+        {
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     /// Whether an intent queued for `group_id` still waits for the drain to
@@ -2251,7 +2510,7 @@ impl<S: StorageProvider> Engine<S> {
         {
             return Ok(true);
         }
-        self.disband_candidate_pending(group_id)
+        Ok(self.disband_candidate_pending(group_id)? || self.reinit_candidate_pending(group_id)?)
     }
 
     /// The convergence horizon is bounded on BOTH sides (mdk#736). The past
@@ -3974,7 +4233,10 @@ impl<S: StorageProvider> Engine<S> {
     // which the gated read refuses (see clippy.toml). After a failed rewind
     // restore it is the anchor's record: a halted group never enters a rewind
     // window, and a window that halts the group writes the marker.
-    #[allow(clippy::disallowed_methods)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "counts a quarantined group's charged bytes, which the gated read refuses"
+    )]
     fn charged_deferred_peel_bytes(&self, group_id: &GroupId) -> usize {
         if !self.deferred_peel_account.counted {
             return 0;
@@ -4183,7 +4445,12 @@ impl<S: StorageProvider> Engine<S> {
     /// group, fingerprint, generation, and branch identities never leave
     /// engine memory.
     pub(crate) fn invalidate_deferred_peel_candidate_cache(&mut self, group_id: &GroupId) {
-        if let Some(state) = self.deferred_peel.get_mut(group_id) {
+        if let Some(state) = self.deferred_peel.get_mut(group_id)
+            && !state
+                .past_peel_contexts
+                .as_ref()
+                .is_some_and(|contexts| contexts.demote().is_ok())
+        {
             state.past_peel_contexts = None;
         }
         self.clear_peel_candidates(group_id);

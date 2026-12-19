@@ -39,7 +39,7 @@ impl AccountCatchUpFailure {
         }
     }
 
-    pub(crate) const fn classification(&self) -> SyncFailureClassification {
+    pub const fn classification(&self) -> SyncFailureClassification {
         self.classification
     }
 }
@@ -166,6 +166,13 @@ pub enum AppError {
     /// bindings reject stale invite actions without string parsing.
     #[error("group invite is not pending")]
     GroupInviteNotPending,
+    /// A peer account in the invited group, or a KeyPackage selected to
+    /// invite one, shows a post-quantum key outside those this device pinned
+    /// for it, or none while pinned (mdk#4157). The user confirms the
+    /// key from the peer key alerts before trying again; an invite stays
+    /// pending.
+    #[error("a peer's quantum-safe key changed and is not yet confirmed")]
+    PeerPqKeyUnconfirmed,
     /// Canonical MLS creation completed, but the host-facing derived row could
     /// not be committed. The group id lets detailed callers refresh instead of
     /// retrying creation and producing a duplicate group.
@@ -302,6 +309,15 @@ pub enum AppError {
     IdentityKeyMismatch,
     #[error("external signer unavailable for account")]
     ExternalSignerUnavailable(String),
+    /// The account's registered signer did not answer a Blossom upload or
+    /// delete authorization in time: its NIP-46 request timed out, a host
+    /// signer took longer than the Blossom signing limit or reported its own
+    /// timeout, or the host still owes callbacks MDK stopped waiting for. Only
+    /// Blossom authorization returns it. The signer is still registered, so a
+    /// host asks the user to check it and retries later instead of registering
+    /// it again (mdk#4141).
+    #[error("external signer did not answer for account")]
+    ExternalSignerUnanswered(String),
     #[error("external signer public key does not match account")]
     ExternalSignerMismatch,
     #[error("external signer request was rejected or cancelled by the user")]
@@ -365,11 +381,22 @@ pub enum AppError {
     /// timeouts, ciphertext/plaintext hash mismatches, and AEAD failures.
     #[error("encrypted media download failed: {0}")]
     MediaDownloadFailed(String),
+    /// MDK refused a fetch made for an account this account blocked
+    /// (mdk#4230): media a blocked sender sent, or a blocked account's
+    /// profile picture. Fetching it would show a server that account chose
+    /// that this device is online. Nothing was dialed; unblocking the account
+    /// allows the fetch again.
+    #[error("fetch held for a blocked account")]
+    HeldForBlockedAccount,
     #[error("blob store request failed: {0}")]
     BlobStore(String),
+    /// Uploading a ratchet tree blob failed across all candidate Blossom endpoints
+    /// before welcome publication could proceed.
+    #[error("ratchet tree blob upload failed")]
+    RatchetTreeBlobUploadFailed,
     /// A Blossom upload exhausted its bounded transfer/response budget before
     /// the caller had a valid media descriptor. No message publication can
-    /// begin until this operation succeeds, so connector callers may retry.
+    /// begin until this operation succeeds, so callers may retry.
     #[error("media upload timed out")]
     MediaUploadTimedOut,
     /// Pre-dial rejection for untrusted profile/media fetch URLs (SSRF boundary).
@@ -678,6 +705,49 @@ impl AppError {
         )
     }
 
+    /// Whether a Blossom attempt failed because the account's signer refused
+    /// or never answered: the next server would ask the same signer again, so
+    /// an ordered server fallback stops here.
+    pub(crate) fn stops_server_fallback(&self) -> bool {
+        matches!(
+            self,
+            Self::ExternalSignerRejected
+                | Self::ExternalSignerUnavailable(_)
+                | Self::ExternalSignerUnanswered(_)
+        )
+    }
+
+    /// Whether a live-receive ingest or receipt-check failure is transient and
+    /// safe to isolate via durable delivery spill / deferred projection retry
+    /// rather than tearing down `AppClient` (mdk#4018).
+    ///
+    /// Transport-fatal (`TransportClosed`, `AccountNotActive`), lifecycle
+    /// (`RuntimeStopping`), closed/corrupt/full storage, and unrecoverable
+    /// backend/session failures return `false` so the worker falls back to
+    /// teardown and reconnect recovery.
+    pub(crate) fn is_transient_live_receive_error(&self) -> bool {
+        if self.is_account_not_active() {
+            return false;
+        }
+        match self {
+            Self::Storage(error) => error.is_transient(),
+            Self::Sqlite(error) => matches!(
+                error.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+            ),
+            Self::Io(error) => matches!(
+                error.kind(),
+                std::io::ErrorKind::Interrupted
+                    | std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::TimedOut
+            ),
+            Self::Session(_) | Self::Account(_) | Self::IncompatibleKeyPackage(_) => self
+                .as_engine_error()
+                .is_some_and(cgka_traits::error::EngineError::is_transient),
+            _ => false,
+        }
+    }
+
     /// The same observed size cause through the lower stack's actual wrappers.
     /// For legacy Welcomes it does not rule out earlier exposure.
     /// Direct transport publications have no MLS semantic attribution.
@@ -737,6 +807,7 @@ impl AppError {
             Self::ExperimentalDeviceGroupsRequired => "experimental_device_groups_required",
             Self::UnknownGroup(_) => "unknown_group",
             Self::GroupInviteNotPending => "group_invite_not_pending",
+            Self::PeerPqKeyUnconfirmed => "peer_pq_key_unconfirmed",
             Self::CreatedGroupProjectionUnavailable(_) => "created_group_projection_unavailable",
             Self::CreatedGroupMemberReportUnavailable(_) => {
                 "created_group_member_report_unavailable"
@@ -777,6 +848,7 @@ impl AppError {
             Self::UnexpectedPrivateKey => "unexpected_private_key",
             Self::IdentityKeyMismatch => "identity_key_mismatch",
             Self::ExternalSignerUnavailable(_) => "external_signer_unavailable",
+            Self::ExternalSignerUnanswered(_) => "external_signer_unanswered",
             Self::ExternalSignerMismatch => "external_signer_mismatch",
             Self::ExternalSignerRejected => "external_signer_rejected",
             Self::Nip46(_) => "nip46",
@@ -793,7 +865,9 @@ impl AppError {
             Self::MediaAttachmentRejected(_) => "media_attachment_rejected",
             Self::MediaUnfetchable(_) => "media_unfetchable",
             Self::MediaDownloadFailed(_) => "media_download_failed",
+            Self::HeldForBlockedAccount => "held_for_blocked_account",
             Self::BlobStore(_) => "blob_store",
+            Self::RatchetTreeBlobUploadFailed => "ratchet_tree_blob_upload_failed",
             Self::MediaUploadTimedOut => "media_upload_timed_out",
             Self::UnsafeMediaFetch(_) => "unsafe_media_fetch",
             Self::InvalidSticker(_) => "invalid_sticker",
@@ -884,7 +958,9 @@ impl AppError {
                 | FullHistoryRepairIncompleteReason::NoRelayEose => SyncErrorClass::Timeout,
                 _ => SyncErrorClass::Unknown,
             },
-            Self::AccountWorkerResponseTimedOut => SyncErrorClass::Timeout,
+            Self::AccountWorkerResponseTimedOut | Self::ExternalSignerUnanswered(_) => {
+                SyncErrorClass::Timeout
+            }
             Self::TransportClosed => SyncErrorClass::TransportClosed,
             Self::RuntimeStopping | Self::ExternalSignerRejected => SyncErrorClass::Cancelled,
             Self::Json(_)
@@ -937,7 +1013,9 @@ fn engine_error_class(error: &cgka_traits::error::EngineError) -> SyncErrorClass
     use cgka_traits::error::{EngineError, PeelerError};
 
     match error {
-        EngineError::Storage(error) => storage_error_class(error),
+        EngineError::Storage(error) | EngineError::Peeler(PeelerError::Storage(error)) => {
+            storage_error_class(error)
+        }
         EngineError::MissingWelcomeKeyPackage
         | EngineError::Peeler(
             PeelerError::DecryptFailed
@@ -1013,7 +1091,10 @@ fn engine_error_kind(error: &cgka_traits::error::EngineError) -> &'static str {
     match error {
         // Reuse the storage kinds. Other transient engine failures, such as
         // unsettled recovery, retain their own privacy-safe kind.
-        cgka_traits::error::EngineError::Storage(error) => storage_error_kind(error),
+        cgka_traits::error::EngineError::Storage(error)
+        | cgka_traits::error::EngineError::Peeler(cgka_traits::error::PeelerError::Storage(
+            error,
+        )) => storage_error_kind(error),
         // Engine names come from the engine so an app tracing field and an
         // engine forensic audit row say the same word for the same failure.
         error => error.privacy_safe_kind(),
@@ -1405,6 +1486,99 @@ mod directory_error_tests {
                 "directory kind for {expected:?}"
             );
             assert_eq!(format!("{converted:?}"), format!("{expected:?}"));
+        }
+    }
+
+    #[test]
+    fn live_receive_error_classification_isolates_only_transient_faults() {
+        use cgka_traits::error::EngineError;
+        use cgka_traits::storage::StorageError;
+        use cgka_traits::transport_adapter::TransportAdapterError;
+        use marmot_session::AccountError;
+
+        let sqlite = |code: std::ffi::c_int| {
+            AppError::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(code),
+                None,
+            ))
+        };
+
+        let transient = [
+            AppError::Storage(StorageError::Busy("locked".into())),
+            sqlite(rusqlite::ffi::SQLITE_BUSY),
+            sqlite(rusqlite::ffi::SQLITE_LOCKED),
+            AppError::Io(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "interrupted",
+            )),
+            AppError::Io(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "would block",
+            )),
+            AppError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out",
+            )),
+            AppError::Session(marmot_session::SessionError::from(EngineError::Storage(
+                StorageError::Busy("engine busy".into()),
+            ))),
+            AppError::Account(AccountError::Engine(EngineError::Storage(
+                StorageError::Busy("account engine busy".into()),
+            ))),
+            AppError::Session(marmot_session::SessionError::from(
+                EngineError::GroupRecoveryUnsettled {
+                    group_id: cgka_traits::GroupId::new(vec![1; 16]),
+                },
+            )),
+        ];
+        for error in transient {
+            assert!(
+                error.is_transient_live_receive_error(),
+                "expected transient live-receive error: {error:?}"
+            );
+        }
+
+        let fatal = [
+            AppError::TransportClosed,
+            AppError::Transport(TransportAdapterError::Closed),
+            AppError::Transport(TransportAdapterError::AccountNotActive(
+                cgka_traits::MemberId::new(vec![0xAA; 32]),
+            )),
+            AppError::Account(AccountError::Transport(
+                TransportAdapterError::AccountNotActive(cgka_traits::MemberId::new(vec![0xAA; 32])),
+            )),
+            AppError::RuntimeStopping,
+            AppError::AccountSessionBusy,
+            AppError::ExternalSignerRejected,
+            AppError::Storage(StorageError::Closed("closed".into())),
+            AppError::Storage(StorageError::Corruption("corrupt".into())),
+            AppError::Storage(StorageError::Capacity("disk full".into())),
+            AppError::Storage(StorageError::Backend("unusable".into())),
+            AppError::Storage(StorageError::UnsupportedSchemaVersion {
+                found: 999,
+                latest_supported: 200,
+            }),
+            sqlite(rusqlite::ffi::SQLITE_CORRUPT),
+            sqlite(rusqlite::ffi::SQLITE_FULL),
+            AppError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "denied",
+            )),
+            AppError::Session(marmot_session::SessionError::from(EngineError::Storage(
+                StorageError::Closed("closed".into()),
+            ))),
+            AppError::Session(marmot_session::SessionError::from(EngineError::Storage(
+                StorageError::Corruption("corrupt".into()),
+            ))),
+            AppError::Session(marmot_session::SessionError::from(EngineError::Storage(
+                StorageError::Backend("backend".into()),
+            ))),
+        ];
+        for error in fatal {
+            assert!(
+                !error.is_transient_live_receive_error(),
+                "expected fatal/non-transient live-receive error: {error:?}"
+            );
         }
     }
 }

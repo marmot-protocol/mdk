@@ -54,6 +54,28 @@ pub(super) fn rollback_group_state(
     restore::rollback_group_state(store, group_id, name)
 }
 
+pub(crate) fn load_group_state_readonly(
+    store: &SqliteAccountStorage,
+    group_id: &GroupId,
+    name: &str,
+) -> StorageResult<
+    cgka_traits::storage::GroupStateImage<crate::protocol::openmls_storage::SqliteOpenMlsStorage>,
+> {
+    restore::load_group_state_readonly(store, group_id, name)
+}
+
+pub(crate) fn load_group_state_checkpoint_readonly(
+    store: &SqliteAccountStorage,
+    group_id: &GroupId,
+    checkpoint_id: &str,
+) -> StorageResult<
+    cgka_traits::storage::GroupCheckpointImage<
+        crate::protocol::openmls_storage::SqliteOpenMlsStorage,
+    >,
+> {
+    checkpoints::load_group_state_checkpoint_readonly(store, group_id, checkpoint_id)
+}
+
 pub(super) fn release(
     store: &SqliteAccountStorage,
     group_id: &GroupId,
@@ -412,14 +434,14 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert!(blob.starts_with(b"MDKS\0\x02"));
+        assert!(blob.starts_with(b"MDKS\0\x03"));
         assert!(
             blob.len() < 20_000,
             "raw message bytes must not expand back into a JSON number array: {}",
             blob.len()
         );
 
-        blob[4..6].copy_from_slice(&3_u16.to_be_bytes());
+        blob[4..6].copy_from_slice(&4_u16.to_be_bytes());
         store
             .lock()
             .unwrap()
@@ -435,7 +457,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("unsupported group snapshot version 3")
+                .contains("unsupported group snapshot version 4")
         );
         assert_eq!(store.get_group(&group.id).unwrap(), group);
         assert_eq!(store.get_message(&message.id).unwrap(), message);
@@ -759,7 +781,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert!(checkpoint_blob.starts_with(b"MDKS\0\x02"));
+        assert!(checkpoint_blob.starts_with(b"MDKS\0\x03"));
         // Exact retry is idempotent.
         store
             .create_group_state_checkpoint(&g1.id, &checkpoint)
@@ -1144,5 +1166,87 @@ mod tests {
             Err(StorageError::Serialization(message))
                 if message == "conformance replay snapshot group id mismatch"
         ));
+    }
+
+    #[test]
+    fn create_group_state_snapshot_skips_disk_write_when_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snapshot-dedup.sqlite3");
+        let key = crate::SqlCipherKey::new("snapshot-dedup-key").unwrap();
+        let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+        let group = sample_group(gid(1), 2, 1);
+        store.put_group(&group).unwrap();
+        let mls_id = openmls::group::GroupId::from_slice(group.id.as_slice());
+        store
+            .mls_storage()
+            .write_group_state(&mls_id, &TestGroupState(vec![1, 2, 3]))
+            .unwrap();
+
+        let observer = rusqlite::Connection::open(&path).unwrap();
+        crate::open_hardened_sqlcipher(&observer, &key, crate::SqlCipherHardening::live_cache())
+            .unwrap();
+        observer
+            .execute_batch(
+                "CREATE TABLE _snap_writes (op TEXT NOT NULL, name TEXT NOT NULL);
+                 CREATE TRIGGER _snap_ins AFTER INSERT ON cgka_group_snapshots
+                 BEGIN INSERT INTO _snap_writes(op, name) VALUES ('INSERT', NEW.name); END;
+                 CREATE TRIGGER _snap_upd AFTER UPDATE ON cgka_group_snapshots
+                 BEGIN INSERT INTO _snap_writes(op, name) VALUES ('UPDATE', NEW.name); END;",
+            )
+            .unwrap();
+        let drain_writes = || -> Vec<(String, String)> {
+            let mut stmt = observer
+                .prepare("SELECT op, name FROM _snap_writes")
+                .unwrap();
+            let rows = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            observer.execute("DELETE FROM _snap_writes", []).unwrap();
+            rows
+        };
+        let data_version = || -> i64 {
+            observer
+                .query_row("PRAGMA data_version", [], |row| row.get(0))
+                .unwrap()
+        };
+
+        // 1. First capture writes the row once.
+        store
+            .create_group_state_snapshot(&group.id, "openmls-retained-anchor-2")
+            .unwrap();
+        assert_eq!(
+            drain_writes(),
+            vec![("INSERT".into(), "openmls-retained-anchor-2".into())]
+        );
+
+        // 2. Identical state skips INSERT OR REPLACE completely (0 SQLite commits).
+        let ver_before = data_version();
+        store
+            .create_group_state_snapshot(&group.id, "openmls-retained-anchor-2")
+            .unwrap();
+        assert_eq!(
+            data_version(),
+            ver_before,
+            "byte-identical snapshot must not commit a write transaction"
+        );
+        assert!(
+            drain_writes().is_empty(),
+            "byte-identical snapshot must not fire INSERT/UPDATE on cgka_group_snapshots"
+        );
+
+        // 3. Any OpenMLS state change causes the snapshot to refresh.
+        store
+            .mls_storage()
+            .write_group_state(&mls_id, &TestGroupState(vec![1, 2, 4]))
+            .unwrap();
+        store
+            .create_group_state_snapshot(&group.id, "openmls-retained-anchor-2")
+            .unwrap();
+        assert_eq!(
+            drain_writes(),
+            vec![("INSERT".into(), "openmls-retained-anchor-2".into())]
+        );
     }
 }

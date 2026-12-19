@@ -227,7 +227,10 @@ impl PrivateMediaFile {
         Ok(file)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "only tests inspect the staged file path")
+    )]
     pub(crate) fn path(&self) -> &Path {
         self.file.path()
     }
@@ -407,7 +410,10 @@ fn read_tag(input: &mut dyn Read) -> Result<[u8; 16], AppError> {
 /// Authenticate and hash the complete `len`-byte ciphertext read from
 /// `input`, writing the plaintext to `output` (a discard sink when only
 /// verifying). Reads once, front to back; never retains a whole array.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each input is a distinct piece of the encrypted file layout or its sink"
+)]
 pub(crate) fn decrypt_file_to_writer(
     input: &mut dyn Read,
     len: u64,
@@ -543,11 +549,16 @@ impl Read for DecryptingReader<'_> {
 /// authenticate the ciphertext without writing plaintext anywhere. The caller
 /// retains source/attempt permission and publishes the body into the media
 /// store, decrypting it again as it writes.
-#[allow(clippy::too_many_arguments)] // Shared media policy, protected sink and operation controls.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared media policy, protected sink and operation controls"
+)]
 pub(crate) async fn download_file(
     reference: super::MediaAttachmentReference,
     media_key: super::MediaKey<'_>,
+    trusted_endpoints: &[crate::AppBlobEndpoint],
     endpoints: &[crate::AppBlobEndpoint],
+    allow_untrusted_locators: bool,
     allowed_kinds: &[String],
     transport: &super::BlossomHttpTransport,
     directory: PathBuf,
@@ -580,27 +591,17 @@ pub(crate) async fn download_file(
         &reference.file_name,
     )?);
     let aad = super::crypto::media_aad(version, &plaintext_hash, &media_type, &reference.file_name);
-    let mut urls = reference
-        .locators
-        .iter()
-        .filter(|locator| {
-            locator.kind == "blossom-v1"
-                && super::locator_kind_allowed(&locator.kind, allowed_kinds)
-        })
-        .map(|locator| locator.value.clone())
-        .collect::<Vec<_>>();
-    if super::locator_kind_allowed("blossom-v1", allowed_kinds) {
-        for endpoint in endpoints
-            .iter()
-            .filter(|endpoint| endpoint.locator_kind == "blossom-v1")
-        {
-            let url =
-                super::blossom::blossom_blob_url(&endpoint.base_url, &reference.ciphertext_sha256);
-            if !urls.contains(&url) {
-                urls.push(url);
-            }
-        }
+    if !super::locator_kind_allowed("blossom-v1", allowed_kinds) {
+        return Err(super::AttachmentDownloadFailure::Stop(
+            AppError::MediaUnfetchable("no usable file media locator".into()),
+        ));
     }
+    let urls = super::encrypted_media_fetch_candidates_with_policy(
+        &reference,
+        trusted_endpoints,
+        endpoints,
+        allow_untrusted_locators,
+    );
     if urls.is_empty() {
         return Err(super::AttachmentDownloadFailure::Stop(
             AppError::MediaUnfetchable("no usable file media locator".into()),
@@ -633,7 +634,13 @@ pub(crate) async fn download_file(
             break;
         }
         let candidate_transport = transport.clone().with_file_download_timeout(remaining);
-        let encrypted = match super::blossom::fetch_blossom_file_with_transport(
+        let redirect_origins = (!allow_untrusted_locators).then(|| {
+            trusted_endpoints
+                .iter()
+                .map(|endpoint| endpoint.base_url.clone())
+                .collect::<Vec<_>>()
+        });
+        let encrypted = match super::blossom::fetch_blossom_file_with_transport_and_origins(
             url,
             &candidate_transport,
             &directory,
@@ -641,6 +648,7 @@ pub(crate) async fn download_file(
             max_bytes,
             control.clone(),
             observation.clone(),
+            redirect_origins.as_deref(),
         )
         .await
         {
@@ -710,6 +718,23 @@ pub(crate) async fn download_file(
         super::AttachmentDownloadFailure::Retry(error)
     } else if let Some(size) = size_failure {
         super::AttachmentDownloadFailure::SizeLimit(error, size)
+    } else if !allow_untrusted_locators {
+        let mut all_urls = super::encrypted_media_fetch_candidates_with_policy(
+            &reference,
+            trusted_endpoints,
+            endpoints,
+            true,
+        );
+        all_urls.retain(|candidate| {
+            url::Url::parse(candidate).is_ok_and(|url| {
+                super::validate_blossom_fetch_url(&url, transport.allow_loopback_http).is_ok()
+            })
+        });
+        if all_urls.len() > urls.len() {
+            super::AttachmentDownloadFailure::UntrustedHost(error)
+        } else {
+            super::AttachmentDownloadFailure::Stop(error)
+        }
     } else {
         super::AttachmentDownloadFailure::Stop(error)
     })

@@ -120,9 +120,11 @@ fn host_reads(
         Waits UnrecognizedSignIns {}
         Waits RemovedDeviceLeftoverChats {}
         Waits CompromiseWarning {}
+        Waits PeerPqKeyAlerts {}
         Waits KeyPackageRefreshOverdue {}
         Waits BackupSettings {}
         Waits ChatsClosedToLinkedDevices {}
+        Waits DeviceSecurityStatus {}
         Waits BackupHistoryAvailability { group_id: group_id() }
         Waits BuildMediaImetaTag {
             group_id: group_id(),

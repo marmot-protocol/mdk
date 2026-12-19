@@ -52,6 +52,7 @@ fn refused_by_safety_rule(endpoint: TransportEndpoint) -> TransportEndpointFailu
         kind: TransportEndpointFailureKind::NotExposed,
         rejection_category: None,
         size_class: None,
+        required_pow_difficulty: None,
     }
 }
 
@@ -1222,6 +1223,7 @@ mod tests {
                         kind: TransportEndpointFailureKind::NotExposed,
                         rejection_category: None,
                         size_class: None,
+                        required_pow_difficulty: None,
                     })
                     .collect::<Vec<_>>(),
                 "{target:?}"

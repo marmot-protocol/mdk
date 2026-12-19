@@ -406,27 +406,18 @@ fn summary_code_span_protects_delimiter_only_interior_lines() {
 
 #[test]
 fn summary_code_span_can_span_three_lines_and_crlf() {
-    let doc = parse("<details>\n<summary>`one\n</summary>\ntwo`</summary>\nbody\n</details>");
-    let Block::Details { summary, .. } = &doc.blocks[0] else {
-        panic!("expected Details, got {doc:?}");
-    };
-    assert!(
-        summary
-            .iter()
-            .any(|inline| matches!(inline, Inline::Code(_)))
-    );
-
     let crlf = parse(
         "<details>\r\n<summary>`one\r\n</summary>\r\ntwo`</summary>\r\nbody\r\n</details>\r\n",
     );
-    let Block::Details { summary, .. } = &crlf.blocks[0] else {
+    let Block::Details { summary, body, .. } = &crlf.blocks[0] else {
         panic!("expected CRLF Details, got {crlf:?}");
     };
-    assert!(
-        summary
-            .iter()
-            .any(|inline| matches!(inline, Inline::Code(_)))
+    assert_eq!(
+        summary,
+        &[code("one </summary> two")],
+        "three-line CRLF code span must protect the earlier closer and normalize newlines: {summary:?}"
     );
+    assert_eq!(body, &vec![paragraph("body")]);
 }
 
 #[test]

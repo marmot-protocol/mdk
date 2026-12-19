@@ -24,7 +24,7 @@ Shared-store migration 2 creates the sole consent receipt. The frozen v1 schema 
 unchanged. Existing enabled telemetry settings require acceptance of the expanded
 scope; `previously_enabled` supports a one-time explanation. Intervals, directory
 records, and audit settings survive. Consent belongs to the app root, not the
-machine; White Noise and `wn-agent` can ask separately.
+machine; separate host roots can ask independently.
 
 The legacy telemetry setter cannot grant consent. Its enable path requires an
 existing combined grant; its disable path revokes both pipelines. Endpoint,
@@ -76,18 +76,14 @@ The CLI hosts accept explicit `MARMOT_PRODUCT_ANALYTICS_EVENTS_ENDPOINT`,
 loopback override is `MARMOT_PRODUCT_ANALYTICS_ALLOW_LOOPBACK=1`; it permits only
 an exact loopback destination. Environment configuration never grants consent. Invalid optional analytics settings produce a fixed, redacted warning and leave host startup and diagnostic authorization intact.
 
-Use `wn [--json] usage-diagnostics show|enable|disable` or
-`wn-agent usage-diagnostics show|enable|disable [--home PATH] [--json]` for local
-controls. Active `wnd` owns its changes. `wn-agent` exposes a separate owner-only
-local management socket; its agent-control credentials and remote messages cannot
-accept this permission. Standalone `wn` collectors are silent. Frozen-cursor
-notification runtimes are always silent. The local controls report the
-saved permission separately from current exporter readiness. A standalone process
-can inspect a saved grant without loading the daemon's destination or registry;
-this does not authorize that process to export. Rust local administration uses
-`stored_usage_diagnostics_settings()`; normal export authorization still uses the
-effective settings and generation gate. Management connections have a separate
-four-client limit and cannot block regular agent-control admission.
+Use `wn [--json] usage-diagnostics show|enable|disable` for local CLI controls.
+Active `wnd` owns its changes. Standalone `wn` collectors are silent.
+Frozen-cursor notification runtimes are always silent. The local controls report
+the saved permission separately from current exporter readiness. A standalone
+process can inspect a saved grant without loading the daemon's destination or
+registry; this does not authorize that process to export. Rust local
+administration uses `stored_usage_diagnostics_settings()`; normal export
+authorization still uses the effective settings and generation gate.
 
 Report foreground/background/account-context boundaries through
 `set_product_analytics_activity`. Foreground sessions expire after 30 minutes of
@@ -143,6 +139,36 @@ activity. Product duration upper bounds are inclusive: 10/25/50/100/250/500 ms;
 1/2/5/10/30 seconds; 1/5/15/60 minutes; overflow. Built-in operations feed product
 and OTLP separately from the same durations. Custom host events feed product only.
 Product sends neither raw durations nor sums.
+
+### Audit expiry health
+
+`mdk_maintenance_health` reports one observation per completed age sweep of
+closed audit segments. A segment becomes eligible when its modification time
+passes the configured age cutoff. One completed unit is one segment actually
+unlinked. Live writers, size-budget evictions, and files held while an account
+opens do not contribute to due age. Network availability cannot hold this
+local cleanup. The `audit_expiry` attempt durations in `mdk_maintenance_summary`
+cover the local retirement call, without the wait for the blocking pool.
+
+The worker keeps one oldest remaining segment across sweeps. It marks age
+unknown after reopen, a policy change, a gap over two awake hours, a clock
+reversal, or a wall clock that advances over five seconds less than the
+monotonic clock. Sleep and forward wall clock jumps add no stall time. When the deadline predates reliable timing,
+the age is a lower bound from the first continuous observation. A segment is
+stalled after two awake hours as the oldest across completed sweeps,
+even if younger segments were retired. `stalled_with_failure` also records a
+failed retirement in that sweep. These thresholds are reporting policy, not
+incident rates.
+
+`completed_bucket` counts retirements in the sweep, `due_count_bucket` counts
+eligible segments left behind, and `count_bucket` counts observations with
+that combination. An `advancing` observation can still have due work. `due`
+with a zero completion bucket means eligible work remains and the sweep
+retired no segments. The work may have just become due. `empty`
+clears the signal once nothing is due or waiting; `deferred` covers future
+deadlines and the local opening hold. An absent observation is not evidence
+of no progress. Collection may be disabled, revoked, or between sweeps.
+No segment identity or path leaves the worker.
 
 OTLP lifetime counters stay local. Each export collection period subtracts a
 counter/histogram baseline, retains cumulative temporality with the period's
@@ -270,9 +296,9 @@ platform jar, AndroidX annotations and kotlinx-coroutines. These are native/JVM
 record checks, not device consent-screen tests. C uses `just c-header`,
 `just c-parity-gate`, allocation-audit tests and `just c-smoke`.
 
-The published `wn-agent` build enables both optional exporters; configuration and
-consent still default off. Source builds of `wn`/`wnd` can enable both with
-`cargo build -p wn-cli --bins --features otlp-export,product-analytics-export`.
+Source builds of `wn`/`wnd` can enable both optional exporters with
+`cargo build -p wn-cli --bins --features otlp-export,product-analytics-export`;
+configuration and consent still default off.
 
 Connectivity coverage uses the latest bounded minute sample of app-wide relay
 health and emits one availability cell per sealed window. Quarantined groups are
@@ -297,7 +323,3 @@ A cumulative OTLP series first supplied after collection starts establishes its
 own baseline at first observation. Its initial exported count and histogram are
 zero; gauges remain current values. Temporarily absent series retain their
 baselines and previous values so later source resets are still detected.
-
-If the agent management socket is unavailable while a connector owns the root,
-local controls return an error instead of writing consent behind the active
-runtime. Stop the connector before using offline controls in this degraded case.

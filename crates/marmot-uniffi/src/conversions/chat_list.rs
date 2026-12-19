@@ -350,7 +350,10 @@ impl From<ChatNotificationSettings> for ChatNotificationSettingsFfi {
     }
 }
 
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "UniFFI enums cross the FFI by value; boxing changes the binding shape"
+)]
 #[derive(Clone, Debug, uniffi::Enum)]
 pub enum ChatListSubscriptionUpdateFfi {
     Row {

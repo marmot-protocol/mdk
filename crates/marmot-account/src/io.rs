@@ -452,16 +452,7 @@ fn create_temp_file(parent: &Path, path: &Path) -> AccountHomeResult<(File, Path
         temp_name.push(format!(".tmp.{}.{}", std::process::id(), attempt));
         let temp_path = parent.join(temp_name);
 
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-
-        match options.open(&temp_path) {
+        match fs_private::create_new_private(&temp_path) {
             Ok(file) => return Ok((file, temp_path)),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(err.into()),
@@ -606,6 +597,21 @@ pub(crate) fn validate_existing_account_label(label: &str) -> AccountHomeResult<
 /// Windows-forbidden filename characters.
 pub(crate) fn validate_account_label(label: &str) -> AccountHomeResult<()> {
     validate_existing_account_label(label)?;
+    // The local-file secret store keeps synthetic credentials under these
+    // names in `accounts/`; an account with one of them would share, and on
+    // removal delete, every account's credentials of that kind. Compare
+    // without case: macOS and Windows volumes usually ignore it.
+    let reserved = [
+        crate::home::EXTERNAL_DATABASE_CREDENTIAL_PREFIX,
+        crate::home::NIP46_CREDENTIAL_PREFIX,
+        crate::home::ACCOUNT_PQ_IDENTITY_CREDENTIAL_PREFIX,
+    ];
+    if reserved
+        .iter()
+        .any(|prefix| prefix.trim_end_matches('/').eq_ignore_ascii_case(label))
+    {
+        return Err(AccountHomeError::InvalidAccountLabel(label.to_owned()));
+    }
     #[cfg(not(windows))]
     if is_non_portable_account_label(label) {
         return Err(AccountHomeError::InvalidAccountLabel(label.to_owned()));
@@ -614,6 +620,10 @@ pub(crate) fn validate_account_label(label: &str) -> AccountHomeResult<()> {
 }
 
 #[cfg(all(test, unix))]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
 mod tests {
     use super::*;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -935,7 +945,7 @@ mod windows_tests {
     fn failed_replace_restores_target() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("secret.json");
-        fs::write(&path, b"old-key").unwrap();
+        fs_private::write_private(&path, b"old-key").unwrap();
         let reader = File::open(&path).unwrap();
 
         let error = replace_file(&root.path().join("missing.tmp"), &path).unwrap_err();

@@ -31,7 +31,6 @@ use rand::rngs::OsRng;
 use storage_sqlite::{
     PreparedGroupImageUploadRecord, PreparedGroupImageUploadState, PreparedGroupImageUploadStatus,
 };
-use transport_nostr_peeler::MarmotNostrSigner;
 use zeroize::Zeroizing;
 
 use crate::groups::{
@@ -41,9 +40,8 @@ use crate::groups::{
 use crate::ids::{admin_pubkey_from_account_id_hex, admin_pubkey_from_member_id};
 use crate::media::{
     BlossomHttpTransport, EncryptedMediaVersion, MediaOperationPolicy,
-    download_encrypted_media_with_transport, fetch_group_image_with_transport,
-    is_loopback_http_endpoint, prepare_group_image_upload, upload_encrypted_media,
-    upload_group_image, upload_prepared_group_image,
+    fetch_group_image_with_transport, is_loopback_http_endpoint, prepare_group_image_upload,
+    upload_encrypted_media, upload_group_image, upload_prepared_group_image,
 };
 use crate::messages::{
     AppMessageIntent, build_inner_event, build_inner_event_with_media_reply, encode_inner_event,
@@ -89,6 +87,7 @@ pub(crate) mod device_inactivity;
 pub(crate) mod device_pairing;
 mod device_removal;
 mod device_renames;
+pub(crate) mod device_security;
 mod history_delivery;
 pub(crate) mod history_imports;
 pub(crate) use backup_writer::BackupPassOutcome;
@@ -96,21 +95,31 @@ pub(crate) use history_delivery::{HistoryFetchOutcome, HistoryUploadOutcome};
 pub(crate) mod history_recovery;
 mod invitation_decisions;
 use invitation_decisions::AccountLeaveReason;
+pub(crate) mod account_pq_seed;
 pub(crate) mod invite_plans;
 mod invite_recovery;
 mod link_chat_progress;
 pub(crate) mod linked_device_chats;
+pub(crate) mod peer_pq_keys;
 mod private_key_packages;
 mod projection;
 pub(crate) mod push;
+pub(crate) mod push_v2_readiness;
+pub(crate) mod ratchet_tree_custody;
+pub(crate) use ratchet_tree_custody::RatchetTreeCustodyOutcome;
 pub(crate) mod ratchet_tree_receive;
 pub(crate) use ratchet_tree_receive::{
-    ConfirmRejoinStep, DeferredRatchetTreeWelcomeResult, PreparedConfirmRejoinFetch,
-    PreparedConfirmRejoinFinish, RatchetTreeFetchOutcome,
+    AcceptExternalTreeInviteStep, ConfirmRejoinStep, DeferredRatchetTreeWelcomeResult,
+    PreparedAcceptExternalTreeInviteFetch, PreparedAcceptExternalTreeInviteFinish,
+    PreparedConfirmRejoinFetch, PreparedConfirmRejoinFinish, RatchetTreeFetchOutcome,
+};
+pub use ratchet_tree_receive::{
+    ExternalTreeInviteAcceptOutcome, ExternalTreeInviteHost, PendingExternalTreeInvite,
 };
 pub(crate) mod read_state;
 mod receipts;
 pub(crate) mod recovery;
+mod reinit_phase2;
 pub(crate) mod relay_checks;
 mod retention;
 pub(crate) mod sibling_chat_gaps;
@@ -135,7 +144,7 @@ pub(crate) use push::{TestPushOverride, TestPushOverrideGuard};
 pub(crate) use sync::epoch_stall_now_ms;
 pub(crate) use sync::{
     CommittedSyncProgress, ConvergenceScheduleState, DrainCompletion, DrainYieldSignal,
-    EpochBackfillRunOutcome, RetainedSendWake, SyncMode,
+    EpochBackfillRunOutcome, LiveDeliveryOutcome, RetainedSendWake,
 };
 
 #[cfg(test)]
@@ -268,12 +277,50 @@ pub(crate) struct UnpublishedWelcomeDelivery {
     kind: UnpublishedWelcomeKind,
 }
 
+struct PendingFoundingInvitePlan {
+    legacy_accounts: Vec<String>,
+    deferred_admins: Vec<cgka_traits::MemberId>,
+    legacy_kps: HashMap<String, Vec<cgka_traits::engine::KeyPackage>>,
+}
+
+struct FoundingCreateSpec {
+    request: cgka_traits::engine::CreateGroupRequest,
+    ciphersuite: u16,
+    optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
+    preview_siblings: Vec<(
+        cgka_traits::engine::SiblingKeyPackage,
+        storage_sqlite::ReceivedPrivateKeyPackage,
+    )>,
+}
+
+enum FoundingCreateTreeMode {
+    Inline,
+    Reference {
+        endpoints: Vec<String>,
+        inline_fits_relays: bool,
+    },
+}
+
+/// Cancels a transfer's control when an upload is dropped before it finished
+/// (worker teardown), so its blocking passes over a staged body stop early.
+/// Disarmed once the upload returns, whether it succeeded or failed.
+struct CancelTransferOnDrop(Option<Arc<crate::MediaFileTransferControl>>);
+
+impl Drop for CancelTransferOnDrop {
+    fn drop(&mut self) {
+        if let Some(control) = self.0.take() {
+            control.cancel();
+        }
+    }
+}
+
 pub(crate) struct EncryptedMediaUploadHttp {
+    app: MarmotApp,
+    account_label: String,
     request: crate::media::file_transfer::MediaUploadPayload,
     source_epoch: u64,
     source_epoch_identity: String,
     media_secret: SecretBytes,
-    nostr_signer: Arc<dyn MarmotNostrSigner>,
     version: EncryptedMediaVersion,
     default_endpoints: Vec<AppBlobEndpoint>,
     allowed_locator_kinds: Vec<String>,
@@ -300,9 +347,29 @@ impl EncryptedMediaUploadHttp {
     /// to their descriptors. A body the disk cannot hold refuses the send
     /// with the storage-full error; any failure releases what was staged.
     /// The returned guard still owns the uploads: the finish phase hands them
-    /// on, or dropping it unfinished releases them.
-    pub(crate) async fn run(
+    /// on, or dropping it unfinished releases them. The host's transfer
+    /// control is armed to cancel when the future is created, so a run
+    /// dropped before its first poll, as when the worker stops first, still
+    /// cancels the transfer.
+    pub(crate) fn run(
         self,
+    ) -> impl std::future::Future<
+        Output = Result<(MediaUploadResult, crate::media::outgoing::OutgoingUploads), AppError>,
+    > + Send
+    + 'static {
+        let control = match &self.request {
+            crate::media::file_transfer::MediaUploadPayload::Files(_, control) => {
+                Some(control.clone())
+            }
+            crate::media::file_transfer::MediaUploadPayload::Bytes(_) => None,
+        };
+        self.run_armed(CancelTransferOnDrop(control))
+    }
+
+    /// [`Self::run`] once its cancel guard is armed.
+    async fn run_armed(
+        self,
+        mut cancel_on_drop: CancelTransferOnDrop,
     ) -> Result<(MediaUploadResult, crate::media::outgoing::OutgoingUploads), AppError> {
         let tasks = self.tasks.clone();
         let cancel = tasks.token();
@@ -311,60 +378,55 @@ impl EncryptedMediaUploadHttp {
             self.media.clone(),
             tasks.clone(),
         );
+        let app = self.app.clone();
+        let account_label = self.account_label.clone();
         let storage = self.storage.clone();
         let media = self.media.clone();
         let account_dir = self.account_dir.clone();
         let fallback_policy = self.fallback_policy.clone();
         let group = self.retention_group.clone();
         let source_epoch = self.source_epoch;
-        let control = match &self.request {
-            crate::media::file_transfer::MediaUploadPayload::Files(_, control) => {
-                Some(control.clone())
-            }
-            crate::media::file_transfer::MediaUploadPayload::Bytes(_) => None,
-        };
-        struct CancelOnDrop(Option<Arc<crate::MediaFileTransferControl>>);
-        impl Drop for CancelOnDrop {
-            fn drop(&mut self) {
-                if let Some(control) = self.0.take() {
-                    control.cancel();
+        let control = cancel_on_drop.0.clone();
+        let staging_cancel = cancel.clone();
+        let outcome = async move {
+            let staging = tasks
+                .spawn_blocking(move || {
+                    if staging_cancel.is_cancelled() {
+                        return Err(AppError::TransportClosed);
+                    }
+                    crate::media::outgoing::SendStaging::open_with_handles(
+                        app,
+                        account_label,
+                        storage,
+                        media,
+                        account_dir,
+                        &fallback_policy,
+                        &group,
+                        source_epoch,
+                    )
+                })
+                .await
+                .map_err(|_| AppError::BlockingTask("media staging failed".into()));
+            let result = match staging {
+                Ok(Ok(staging)) => self.upload(Arc::new(staging), &mut uploads).await,
+                Ok(Err(error)) | Err(error) => Err(error),
+            };
+            match result.and_then(|result| {
+                control.as_ref().map_or(Ok(()), |control| control.check())?;
+                Ok(result)
+            }) {
+                Ok(result) => Ok((result, uploads)),
+                Err(error) => {
+                    uploads.release().await;
+                    Err(error)
                 }
             }
         }
-        let mut cancel_on_drop = CancelOnDrop(control.clone());
-        let staging_cancel = cancel.clone();
-        let staging = tasks
-            .spawn_blocking(move || {
-                if staging_cancel.is_cancelled() {
-                    return Err(AppError::TransportClosed);
-                }
-                crate::media::outgoing::SendStaging::open_with_handles(
-                    storage,
-                    media,
-                    account_dir,
-                    &fallback_policy,
-                    &group,
-                    source_epoch,
-                )
-            })
-            .await
-            .map_err(|_| AppError::BlockingTask("media staging failed".into()))?;
-        let result = match staging {
-            Ok(staging) => self.upload(Arc::new(staging), &mut uploads).await,
-            Err(error) => Err(error),
-        };
-        let result = match result.and_then(|result| {
-            control.as_ref().map_or(Ok(()), |control| control.check())?;
-            Ok(result)
-        }) {
-            Ok(result) => result,
-            Err(error) => {
-                uploads.release().await;
-                return Err(error);
-            }
-        };
+        .await;
+        // Finished either way: only a drop mid-upload stops the host's
+        // transfer, so a failed upload never reads as a requested cancellation.
         cancel_on_drop.0 = None;
-        Ok((result, uploads))
+        outcome
     }
 
     async fn upload(
@@ -395,36 +457,38 @@ impl EncryptedMediaUploadHttp {
                 // closure BEFORE TaskTracker drops its token (mdk#3801).
                 let (result_tx, result_rx) = tokio::sync::oneshot::channel();
                 let mut staged = uploads.handoff();
-                tasks.spawn_blocking(move || {
-                    if stage_cancel.is_cancelled() {
-                        staged.release_blocking();
-                        let _ = result_tx.send((staged, Err(AppError::TransportClosed)));
-                        return;
-                    }
-                    let sources = match sources {
-                        crate::media::file_transfer::FileUploadSources::Host(request) => {
-                            stage_file_sources(
-                                &stage,
-                                staged.tokens_mut(),
-                                request.attachments,
-                                version,
-                                stage_control,
-                            )
+                let _ = tasks
+                    .spawn_blocking(move || {
+                        if stage_cancel.is_cancelled() {
+                            staged.release_blocking();
+                            let _ = result_tx.send((staged, Err(AppError::TransportClosed)));
+                            return;
                         }
-                        crate::media::file_transfer::FileUploadSources::Draft(request) => {
-                            crate::media::outgoing::stage_draft_sources(
-                                &stage,
-                                staged.tokens_mut(),
-                                request,
-                                version,
-                                &stage_control,
-                            )
+                        let sources = match sources {
+                            crate::media::file_transfer::FileUploadSources::Host(request) => {
+                                stage_file_sources(
+                                    &stage,
+                                    staged.tokens_mut(),
+                                    request.attachments,
+                                    version,
+                                    stage_control,
+                                )
+                            }
+                            crate::media::file_transfer::FileUploadSources::Draft(request) => {
+                                crate::media::outgoing::stage_draft_sources(
+                                    &stage,
+                                    staged.tokens_mut(),
+                                    request,
+                                    version,
+                                    &stage_control,
+                                )
+                            }
+                        };
+                        if let Err((mut rejected, _)) = result_tx.send((staged, sources)) {
+                            rejected.release_blocking();
                         }
-                    };
-                    if let Err((mut rejected, _)) = result_tx.send((staged, sources)) {
-                        rejected.release_blocking();
-                    }
-                });
+                    })
+                    .await;
                 let (staged, sources) = result_rx
                     .await
                     .map_err(|_| AppError::BlockingTask("media staging failed".into()))?;
@@ -435,43 +499,59 @@ impl EncryptedMediaUploadHttp {
                     &servers,
                     self.source_epoch,
                     self.media_secret.as_ref(),
-                    self.nostr_signer.as_ref(),
                     policy,
                     &self.transport,
                     control,
+                    crate::media::UploadRules::File,
                     &tasks,
                 )
                 .await?
             }
-            crate::media::file_transfer::MediaUploadPayload::Bytes(request) => {
+            crate::media::file_transfer::MediaUploadPayload::Bytes(mut request) => {
                 crate::media::validate_media_upload_batch(&request.attachments)?;
                 let (stage, stage_cancel) = (staging.clone(), cancel.clone());
                 let (result_tx, result_rx) = tokio::sync::oneshot::channel();
                 let mut reserved = uploads.handoff();
-                tasks.spawn_blocking(move || {
-                    if stage_cancel.is_cancelled() {
-                        reserved.release_blocking();
-                        let _ = result_tx.send((request, reserved, Err(AppError::TransportClosed)));
-                        return;
-                    }
-                    let staged = request.attachments.iter().try_for_each(|attachment| {
-                        let len = attachment.plaintext.len() as u64;
-                        stage
-                            .stage(reserved.tokens_mut(), len, |media, target| {
-                                crate::media::outgoing::stage_body(
-                                    media,
-                                    target,
-                                    &mut std::io::Cursor::new(&attachment.plaintext),
-                                    len,
-                                    &|| stage_cancel.is_cancelled(),
-                                )
+                let _ = tasks
+                    .spawn_blocking(move || {
+                        if stage_cancel.is_cancelled() {
+                            reserved.release_blocking();
+                            let _ =
+                                result_tx.send((request, reserved, Err(AppError::TransportClosed)));
+                            return;
+                        }
+                        let staged = (|| -> Result<(), AppError> {
+                            for attachment in &mut request.attachments {
+                                if stage_cancel.is_cancelled() {
+                                    return Err(AppError::TransportClosed);
+                                }
+                                crate::media::sanitize_attachment_plaintext_in_place(
+                                    &mut attachment.plaintext,
+                                )?;
+                            }
+                            crate::media::validate_media_upload_batch(&request.attachments)?;
+                            request.attachments.iter().try_for_each(|attachment| {
+                                let len = attachment.plaintext.len() as u64;
+                                stage
+                                    .stage(reserved.tokens_mut(), len, |media, target| {
+                                        crate::media::outgoing::stage_body(
+                                            media,
+                                            target,
+                                            &mut std::io::Cursor::new(&attachment.plaintext),
+                                            len,
+                                            &|| stage_cancel.is_cancelled(),
+                                        )
+                                    })
+                                    .map(|_| ())
                             })
-                            .map(|_| ())
-                    });
-                    if let Err((_, mut rejected, _)) = result_tx.send((request, reserved, staged)) {
-                        rejected.release_blocking();
-                    }
-                });
+                        })();
+                        if let Err((_, mut rejected, _)) =
+                            result_tx.send((request, reserved, staged))
+                        {
+                            rejected.release_blocking();
+                        }
+                    })
+                    .await;
                 let (request, reserved, staged) = result_rx
                     .await
                     .map_err(|_| AppError::BlockingTask("media staging failed".into()))?;
@@ -481,7 +561,6 @@ impl EncryptedMediaUploadHttp {
                     request,
                     self.source_epoch,
                     self.media_secret.as_ref(),
-                    self.nostr_signer.as_ref(),
                     policy,
                     &self.transport,
                 )
@@ -535,12 +614,12 @@ fn stage_file_sources(
     let mut sources = Vec::with_capacity(attachments.len());
     for (attachment, descriptor) in attachments.into_iter().zip(descriptors) {
         control.check()?;
-        let source = crate::media::outgoing::HostSource::open(
+        let mut source = crate::media::outgoing::HostSource::open(
             std::path::Path::new(&attachment.source_path),
             attachment.expected_size,
             control.clone(),
         )?;
-        let len = source.len();
+        let (plan, len) = source.plan_sanitization()?;
         total = total
             .checked_add(len + MEDIA_AEAD_TAG_BYTES)
             .filter(|total| *total <= MAX_FILE_MEDIA_CIPHERTEXT_BYTES)
@@ -548,7 +627,7 @@ fn stage_file_sources(
                 AppError::InvalidEncryptedMedia("file attachments exceed transfer bound".into())
             })?;
         let (file, digest) = staging.stage(tokens, len, |media, target| {
-            crate::media::outgoing::stage_host_source(media, target, source)
+            crate::media::outgoing::stage_host_source_with_plan(media, target, source, plan)
         })?;
         sources.push(descriptor.staged(file, len, digest));
     }
@@ -565,6 +644,198 @@ pub(crate) struct EncryptedMediaUploadFinish {
     /// File-backed uploads only: a cancellation observed before message
     /// admission prevents publication. Admission itself is not interruptible.
     control: Option<Arc<crate::MediaFileTransferControl>>,
+    /// The request's own Blossom server, which a re-upload uses again.
+    server: Option<String>,
+    /// Re-uploads after an epoch change so far (mdk#2158).
+    reuploads: u8,
+    /// The server rules of the payload the host handed over, which a
+    /// re-upload keeps so a server that took the first upload takes it too.
+    rules: crate::media::UploadRules,
+}
+
+/// How many times an upload whose group moved to a new epoch while it was on
+/// the network is encrypted and uploaded again before the stale epoch is
+/// reported. Each is a full transfer, so a group that keeps committing faster
+/// than an upload completes still gets an answer.
+pub(crate) const MAX_EPOCH_REUPLOADS: u8 = 2;
+
+/// Completed uploads encrypted again at a newer epoch (mdk#2158): the same
+/// staged bodies with that epoch's media secret and fresh nonces, uploaded
+/// again and rebound. Runs off the account worker.
+pub(crate) struct StagedReupload {
+    /// The group the bodies are encrypted for again: a `ReInit` successor
+    /// when one replaced the upload's group (mdk#4194).
+    group_id_hex: String,
+    source_epoch: u64,
+    source_epoch_identity: String,
+    media_secret: SecretBytes,
+    version: EncryptedMediaVersion,
+    default_endpoints: Vec<AppBlobEndpoint>,
+    allowed_locator_kinds: Vec<String>,
+    allow_loopback_http: bool,
+    server: Option<String>,
+    transport: BlossomHttpTransport,
+    storage: storage_sqlite::SqliteAccountStorage,
+    media: crate::AccountMediaStore,
+    control: Option<Arc<crate::MediaFileTransferControl>>,
+    /// The first upload's server rules, so a server that took it takes this.
+    rules: crate::media::UploadRules,
+}
+
+impl StagedReupload {
+    /// Upload `previous`'s staged bodies again and rebind `uploads` to the new
+    /// descriptors. Any failure releases the uploads, and a host cancellation
+    /// that lands before the end fails the re-upload. As in
+    /// [`EncryptedMediaUploadHttp::run`], the transfer control is armed to
+    /// cancel when the future is created.
+    pub(crate) fn run(
+        self,
+        previous: MediaUploadResult,
+        uploads: crate::media::outgoing::OutgoingUploads,
+        tasks: crate::runtime::account_worker::WorkerTaskScope,
+    ) -> impl std::future::Future<
+        Output = Result<(MediaUploadResult, crate::media::outgoing::OutgoingUploads), AppError>,
+    > + Send
+    + 'static {
+        let control = self
+            .control
+            .clone()
+            .unwrap_or_else(|| Arc::new(crate::MediaFileTransferControl::default()));
+        let cancel_on_drop = CancelTransferOnDrop(Some(control.clone()));
+        self.run_armed(previous, uploads, tasks, control, cancel_on_drop)
+    }
+
+    /// [`Self::run`] once its cancel guard is armed.
+    async fn run_armed(
+        self,
+        previous: MediaUploadResult,
+        uploads: crate::media::outgoing::OutgoingUploads,
+        tasks: crate::runtime::account_worker::WorkerTaskScope,
+        control: Arc<crate::MediaFileTransferControl>,
+        mut cancel_on_drop: CancelTransferOnDrop,
+    ) -> Result<(MediaUploadResult, crate::media::outgoing::OutgoingUploads), AppError> {
+        let result = self
+            .upload(previous, uploads.tokens().to_vec(), control.clone(), &tasks)
+            .await
+            .and_then(|result| {
+                control.check()?;
+                Ok(result)
+            });
+        // Finished either way: only a drop mid-upload stops the transfer, so a
+        // failed re-upload never reads as the host's requested cancellation.
+        cancel_on_drop.0 = None;
+        match result {
+            Ok(result) => Ok((result, uploads)),
+            Err(error) => {
+                uploads.release().await;
+                Err(error)
+            }
+        }
+    }
+
+    async fn upload(
+        self,
+        previous: MediaUploadResult,
+        tokens: Vec<Vec<u8>>,
+        control: Arc<crate::MediaFileTransferControl>,
+        tasks: &crate::runtime::account_worker::WorkerTaskScope,
+    ) -> Result<MediaUploadResult, AppError> {
+        use crate::media::file_transfer::MEDIA_AEAD_TAG_BYTES;
+        if tokens.len() != previous.attachments.len() {
+            return Err(AppError::InvalidEncryptedMedia(
+                "staged uploads do not match their descriptors".into(),
+            ));
+        }
+        let policy = MediaOperationPolicy {
+            version: self.version,
+            default_endpoints: &self.default_endpoints,
+            allowed_locator_kinds: &self.allowed_locator_kinds,
+            allow_loopback_http: self.allow_loopback_http,
+        };
+        let servers = crate::media::upload_servers(self.server.clone(), policy)?;
+        let (storage, version, staged_tokens, read_cancel) = (
+            self.storage.clone(),
+            self.version,
+            tokens.clone(),
+            tasks.token(),
+        );
+        let sources = tasks
+            .spawn_blocking(move || {
+                if read_cancel.is_cancelled() {
+                    return Err(AppError::TransportClosed);
+                }
+                staged_tokens
+                    .iter()
+                    .zip(previous.attachments)
+                    .map(|(token, attachment)| {
+                        let reference = attachment.reference;
+                        let file = storage
+                            .app_storage()
+                            .attachment_upload_file(token)?
+                            .ok_or_else(|| {
+                                AppError::InvalidEncryptedMedia("staged upload body is gone".into())
+                            })?;
+                        let len = attachment
+                            .encrypted_size_bytes
+                            .checked_sub(MEDIA_AEAD_TAG_BYTES)
+                            .ok_or_else(|| {
+                                AppError::InvalidEncryptedMedia("invalid upload length".into())
+                            })?;
+                        let digest = crate::media::media_hash_from_reference(&reference)?;
+                        Ok(crate::media::outgoing::OutgoingDescriptor::new(
+                            reference.file_name,
+                            &reference.media_type,
+                            reference.dim,
+                            reference.thumbhash,
+                            version,
+                        )?
+                        .staged(file, len, digest))
+                    })
+                    .collect::<Result<Vec<_>, AppError>>()
+            })
+            .await
+            .map_err(|_| AppError::BlockingTask("media staging failed".into()))??;
+        let mut result = crate::media::outgoing::upload_staged(
+            &self.media,
+            sources,
+            &servers,
+            self.source_epoch,
+            self.media_secret.as_ref(),
+            policy,
+            &self.transport,
+            control,
+            self.rules,
+            tasks,
+        )
+        .await?;
+        for attachment in &mut result.attachments {
+            attachment.reference.source_epoch_identity = Some(self.source_epoch_identity.clone());
+        }
+        let (storage, group_id_hex, source_epoch, descriptors, rebind_cancel) = (
+            self.storage.clone(),
+            self.group_id_hex,
+            self.source_epoch,
+            result.clone(),
+            tasks.token(),
+        );
+        tasks
+            .spawn_blocking(move || {
+                if rebind_cancel.is_cancelled() {
+                    return Err(AppError::TransportClosed);
+                }
+                let slots = crate::media::outgoing::upload_slots(&descriptors)?;
+                storage.app_storage().rebind_attachment_uploads(
+                    &tokens,
+                    &group_id_hex,
+                    source_epoch,
+                    &slots,
+                )?;
+                Ok::<_, AppError>(())
+            })
+            .await
+            .map_err(|_| AppError::BlockingTask("media rebind failed".into()))??;
+        Ok(result)
+    }
 }
 
 /// Preserve the primary upload/admission failure when orphan cleanup also fails.
@@ -611,7 +882,9 @@ impl MediaDownloadKey {
 pub(crate) struct EncryptedMediaDownloadHttp {
     reference: MediaAttachmentReference,
     key: MediaDownloadKey,
+    trusted_blob_endpoints: Vec<AppBlobEndpoint>,
     default_blob_endpoints: Vec<AppBlobEndpoint>,
+    allow_untrusted_locators: bool,
     allowed_locator_kinds: Vec<String>,
     transport: BlossomHttpTransport,
 }
@@ -637,7 +910,9 @@ impl EncryptedMediaDownloadHttp {
     ) -> Result<AcquiredMediaBody, crate::media::AttachmentDownloadFailure> {
         let reference = self.reference.clone();
         let key = self.key.clone();
+        let trusted_endpoints = self.trusted_blob_endpoints.clone();
         let endpoints = self.default_blob_endpoints.clone();
+        let allow_untrusted = self.allow_untrusted_locators;
         let kinds = self.allowed_locator_kinds.clone();
         let transport = self.transport.clone();
         let directory = resume.directory.join("media-staging");
@@ -657,7 +932,9 @@ impl EncryptedMediaDownloadHttp {
                 let file = crate::media::file_transfer::download_file(
                     reference,
                     key.as_key(),
+                    &trusted_endpoints,
                     &endpoints,
+                    allow_untrusted,
                     &kinds,
                     &transport,
                     directory,
@@ -680,10 +957,12 @@ impl EncryptedMediaDownloadHttp {
     ) -> Result<MediaDownloadResult, crate::media::AttachmentDownloadFailure> {
         let resume = Arc::new(resume);
         let transport = self.transport.with_resume(resume.clone());
-        let result = crate::media::download_encrypted_media_classified(
+        let result = crate::media::download_encrypted_media_classified_with_policy(
             self.reference,
             self.key.as_key(),
+            &self.trusted_blob_endpoints,
             &self.default_blob_endpoints,
+            self.allow_untrusted_locators,
             &self.allowed_locator_kinds,
             &transport,
             None,
@@ -704,15 +983,18 @@ impl EncryptedMediaDownloadHttp {
         self,
         telemetry: Option<PerformanceRecorder>,
     ) -> Result<MediaDownloadResult, AppError> {
-        download_encrypted_media_with_transport(
+        crate::media::download_encrypted_media_classified_with_policy(
             self.reference,
             self.key.as_key(),
+            &self.trusted_blob_endpoints,
             &self.default_blob_endpoints,
+            self.allow_untrusted_locators,
             &self.allowed_locator_kinds,
             &self.transport,
             telemetry.as_ref(),
         )
         .await
+        .map_err(crate::media::AttachmentDownloadFailure::into_error)
     }
 }
 
@@ -965,6 +1247,10 @@ pub struct AppClient {
     /// work for a retry. Each maintenance run takes it before its passes
     /// (mdk#3265).
     pub(crate) device_group_work_changed: bool,
+    /// Open-time automatic KeyPackage preparation was deferred because
+    /// maintenance was paused; re-run `finish_client_open_network_maintenance`
+    /// once maintenance resumes.
+    pub(crate) open_network_maintenance_deferred: bool,
     /// This device's user changed small state (a read position, pin, mute
     /// or archive) since the last maintenance run, which records and sends
     /// it once the account is linked.
@@ -1045,6 +1331,9 @@ pub struct AppClient {
     /// When this device next checks its account's KeyPackages for new
     /// sign-ins (mdk#2628 3.2).
     pub(crate) sign_in_schedule: sign_ins::SignInSchedule,
+    /// Sampled jitter `(group_id_hex, sent_at, jitter_secs)` added past the
+    /// 1-hour floor for the current device heartbeat cycle.
+    pub(crate) device_heartbeat_jitter: std::sync::Mutex<Option<(String, u64, u64)>>,
     /// The unrecognized sign-ins may have changed since hosts last heard: a
     /// check that found something new, an answer, a roster change, or an
     /// open. The same seams as `linked_devices_changed` drain it into one
@@ -1055,6 +1344,19 @@ pub struct AppClient {
     /// The same seams drain it into one `CompromiseWarningChanged`
     /// (mdk#2628 3.7a).
     pub(crate) compromise_warning_changed: bool,
+    /// The peer post-quantum key alerts may have changed since hosts last
+    /// heard: a scan or KeyPackage check that raised or dropped one, a
+    /// confirmation or a dismissal. The same seams drain it into one
+    /// `PeerPqKeyAlertsChanged` (mdk#4157).
+    pub(crate) peer_pq_key_alerts_changed: bool,
+    /// Consent-pending external ratchet-tree invites may have changed since
+    /// hosts last heard: a Welcome arrived with external-only locators, was
+    /// promoted, accepted, declined, or expired. Drained into one
+    /// `PendingExternalTreeInvitesChanged` (mdk#4312).
+    pub(crate) pending_external_tree_invites_changed: bool,
+    /// Whether this client forgot the post-quantum keys of the scanned
+    /// groups that ended before it opened (marmot#562).
+    pub(crate) ended_pq_key_groups_swept: bool,
     /// The roster changed, or this device rejected a sign-in, since the
     /// warning last gathered; set at open. The next seam or host read
     /// gathers.
@@ -1063,7 +1365,25 @@ pub struct AppClient {
     /// client just opened, ending any link in progress. The same seams drain
     /// it into one `DeviceLinkChanged`.
     pub(crate) device_link_changed: bool,
+    /// The incoming link activity hosts read with `device_link_activity`
+    /// changed, or the client just opened. Drained into one
+    /// `DeviceLinkActivityChanged`, before a pairing drive waits on its
+    /// outbox when that drive can publish early.
+    pub(crate) device_link_activity_changed: bool,
     pub(crate) link_chat_progress: Box<link_chat_progress::LinkChatProgressState>,
+    /// Earliest Unix second this device may attempt its next linked-device
+    /// chat Add while more chats remain owed, spreading onboarding Adds over
+    /// time instead of bursting them on one pass.
+    pub(crate) link_chat_add_due_at: Option<u64>,
+    /// Per-`(chat, target_slot)` retry floor (Unix seconds) after a failed
+    /// onboarding Add so one persistently failing chat never monopolizes the
+    /// one-Add-per-pass budget or starves later chats and gap filling.
+    pub(crate) link_chat_add_failed_until:
+        HashMap<(GroupId, cgka_traits::app_components::DeviceSlotId), u64>,
+    /// Kind `478` repeats owed to devices this device linked, and a hold on
+    /// its private KeyPackages while it waits for its linker's seed
+    /// (mdk#4174).
+    pub(crate) account_pq_seed: Box<account_pq_seed::AccountPqSeedState>,
     /// The client just opened, so the device-group seams announce
     /// `ChatHistoryImportsChanged` once whatever the answer (mdk#2628 4.2d).
     pub(crate) chat_history_imports_changed: bool,
@@ -1085,6 +1405,19 @@ pub struct AppClient {
     /// path. The runtime account worker drains this after each command and
     /// broadcasts `ProjectionUpdated` so live timeline subscriptions refresh.
     pub(crate) pending_projection_updates: Vec<crate::AppProjectionUpdate>,
+    /// Unflushed projection updates from `stitch_reinit_continuity_and_sync`,
+    /// retained across errors so a partial post-stitch failure never loses
+    /// predecessor removal or successor refresh updates on retry.
+    pub(crate) pending_stitch_projection_updates: Vec<crate::AppProjectionUpdate>,
+    /// Predecessor/intermediate hops whose push retirement remains to be run
+    /// after `stitch_all_pending_reinit_continuity` committed in SQLite.
+    pub(crate) pending_stitch_retire_hops: Vec<String>,
+    /// Head hops whose push share / chat-list refresh remains to be run after
+    /// `stitch_all_pending_reinit_continuity` committed in SQLite.
+    pub(crate) pending_stitch_head_syncs: Vec<String>,
+    /// Bumped whenever `stitch_reinit_continuity_and_sync` stitches a continuity
+    /// edge (or wipes a chain) so `ReadStatePublisher` republishes legacy head mappings.
+    pub(crate) reinit_lineage_revision: u64,
     /// Sync summary for group events the engine applied as a side effect of an
     /// outbound send: a send that lands while inbound convergence input is
     /// retained folds those commits before publishing, so its effects can carry
@@ -1095,6 +1428,18 @@ pub struct AppClient {
     pub(crate) pending_applied_sync_summary: crate::SyncSummary,
     /// Committed batches retained until every app projection write succeeds.
     pub(super) pending_applied_effects: std::collections::VecDeque<sync::PendingAppliedEffects>,
+    /// Groups awaiting a deferred settled deleted `app_events` scrub once no
+    /// retained batch holds unprojected events for them (SC-083).
+    pub(super) pending_settled_scrub_groups: Vec<GroupId>,
+    /// Groups awaiting a post-commit plaintext retention prune (which toggles
+    /// `PRAGMA secure_delete = ON` and checkpoints the WAL outside any
+    /// enclosing SQLite transaction). Failed prunes remain queued for retry.
+    pub(super) pending_retention_prune_groups: Vec<GroupId>,
+    /// Set when `save_state` runs inside an enclosing `with_app_storage_tx`
+    /// with dirty group updates so `stitch_reinit_continuity_after_commit()`
+    /// runs after the outer SQLite transaction releases its lock (preserving
+    /// `prune_commit` → SQLite lock order).
+    pub(super) pending_reinit_stitch_after_commit: bool,
     /// Consecutive failures of the head retained batch. The worker stops
     /// reading deliveries while any batch is retained, so this is how long
     /// the account's receives have been held.
@@ -1102,8 +1447,10 @@ pub struct AppClient {
     /// Publication wake ownership through source finalization and durable fanout cleanup.
     pub(super) pending_resumed_message_notifications:
         HashMap<(GroupId, String), sync::PendingMessageNotification>,
-    /// Hydrated groups whose canonical push cleanup needs a bounded retry.
+    /// Hydrated groups whose full canonical push cleanup needs a bounded retry.
     pub(super) pending_push_leaf_reconciliations: std::collections::HashSet<GroupId>,
+    /// Hydrated groups whose `marmot-push-v2` canonical push cleanup needs a bounded retry.
+    pub(super) pending_push_v2_leaf_reconciliations: std::collections::HashSet<GroupId>,
     /// Set when an observed member add queued a push-token share, so the
     /// account worker arms its push retry timer.
     pub(super) push_registration_share_queued: bool,
@@ -1127,6 +1474,13 @@ pub struct AppClient {
     /// Announces and requests this device has yet to decide or answer with a
     /// repair reply, and when it last replied to each announcer's leaf.
     pub(super) push_repairs: Box<push::PushRepairs>,
+    /// Sampled random draw per `(group_id, joining_since_ms)` for push
+    /// join-window jitter, ensuring small and large groups alike spread
+    /// post-join kind:447 announces past the base window.
+    pub(super) push_join_window_jitter: std::sync::Mutex<HashMap<(GroupId, i64), u64>>,
+    /// Sampled jittered send deadline (Unix ms) per `(group_id_hex, after_epoch)`
+    /// for owed inviter push snapshots once their adding Commit merges.
+    pub(super) push_snapshot_due_at_ms: std::sync::Mutex<HashMap<(String, u64), i64>>,
     /// App-visible outputs ingested during a sync whose account-projection
     /// checkpoint failed. A retained client keeps the matching projected state
     /// and outbox acknowledgements, then returns this summary after its next
@@ -1297,6 +1651,12 @@ pub struct AppClient {
     /// retry re-armed the pass and before any attempt could park it again.
     #[cfg(test)]
     pub(crate) fail_next_convergence_retry_advance: bool,
+    /// One-shot failure of pre-commit `FoundingCreate` invite plan persistence.
+    #[cfg(test)]
+    pub(crate) fail_next_founding_invite_plan_persist: bool,
+    /// One-shot failure of pre-commit external founding sibling stock claim.
+    #[cfg(test)]
+    pub(crate) fail_next_founding_sibling_claim: bool,
     /// One-shot pre-batch failure hook triggered when `outcome.confirmed_batches`
     /// equals the target count, for testing pre-batch error handling inside
     /// durable batched invite plans.
@@ -1325,6 +1685,20 @@ pub struct AppClient {
     /// last looked (`marmot-protocol/mdk#3516` PR 3).
     pub(crate) ratchet_tree_fetch_changed: std::sync::atomic::AtomicBool,
     pub(crate) ratchet_tree_receive: Box<ratchet_tree_receive::RatchetTreeReceiveState>,
+    /// An outbound ratchet-tree custody blob or deadline changed (`#3516` PR 5).
+    pub(crate) ratchet_tree_custody_changed: std::sync::atomic::AtomicBool,
+    pub(crate) ratchet_tree_custody_in_flight: HashSet<[u8; 32]>,
+    /// Failed locators (plus the unix timestamp recorded) from the most recent
+    /// `VerifyAndRepair` attempt on a blob during its bounded quick-retry
+    /// burst, so quick retries only re-probe failing servers while stale
+    /// entries after a long suspend fall back to full verification (`mdk#4432`).
+    pub(crate) ratchet_tree_repair_failed_locators: HashMap<
+        [u8; 32],
+        (
+            u64,
+            Vec<cgka_traits::ratchet_tree_reference::RatchetTreeLocator>,
+        ),
+    >,
     /// Whether the backup pass last found backups configured, and what
     /// decided it then. History dispatch counts backup deadlines only while
     /// they may be (mdk#2923).
@@ -1627,6 +2001,26 @@ pub(crate) fn validate_app_component(component_id: u16, data: &[u8]) -> Result<(
     Ok(())
 }
 
+pub(crate) fn unique_key_package_recipients(
+    key_packages: &[KeyPackage],
+) -> Result<(Vec<String>, Vec<cgka_traits::MemberId>), AppError> {
+    let mut account_hexes = Vec::with_capacity(key_packages.len());
+    let mut member_ids = Vec::with_capacity(key_packages.len());
+    let mut seen = HashSet::new();
+    for kp in key_packages {
+        let meta = marmot_session::key_package_metadata(kp)
+            .map_err(|error| AppError::InvalidKeyPackageEvent(error.to_string()))?;
+        let acct = meta.credential_identity_hex.to_ascii_lowercase();
+        if seen.insert(acct.clone())
+            && let Ok(bytes) = hex::decode(&acct)
+        {
+            account_hexes.push(acct);
+            member_ids.push(cgka_traits::MemberId::new(bytes));
+        }
+    }
+    Ok((account_hexes, member_ids))
+}
+
 impl AppClient {
     /// Persist the exact first KeyPackage and signed publication artifact
     /// without activating transport or contacting a relay.
@@ -1674,6 +2068,163 @@ impl AppClient {
     }
 
     async fn publish_key_package_from_lifecycle(&mut self) -> Result<KeyPackage, AppError> {
+        let primary = self.publish_primary_key_package_from_lifecycle().await?;
+        // Like the primary, a secondary KeyPackage already out is sent again,
+        // to the current relays: after a relay change an inviter reading only
+        // those finds every suite (#3973).
+        let _ = self.publish_secondary_key_packages(true, false).await;
+        Ok(primary)
+    }
+
+    /// Publish a usable KeyPackage in each configured secondary suite (the
+    /// post-quantum `0x0020`, #3973) that has none once the primary is out.
+    /// Maintenance publishes them in a pass after the primary; a caller that
+    /// publishes on purpose, or links this device, wants them out now. A suite
+    /// that cannot go out yet, for example while its announcement is pending,
+    /// is left to maintenance.
+    pub(crate) async fn publish_missing_secondary_key_packages(&mut self) {
+        let _ = self.publish_secondary_key_packages(false, false).await;
+    }
+
+    /// Open-time variant of [`Self::publish_missing_secondary_key_packages`]:
+    /// while maintenance is paused, retries only already-prepared secondary
+    /// replacements and defers fresh preparation until resume, returning
+    /// whether any secondary suite was deferred.
+    pub(crate) async fn publish_missing_secondary_key_packages_for_open(&mut self) -> bool {
+        self.publish_secondary_key_packages(false, true).await
+    }
+
+    /// [`Self::publish_missing_secondary_key_packages`], and with
+    /// `republish_published` also send each secondary KeyPackage already out
+    /// again, unchanged, to the current publication targets. When
+    /// `defer_unprepared_when_paused` is true, fresh secondary preparation
+    /// waits for resume while already-prepared publication retries still run.
+    async fn publish_secondary_key_packages(
+        &mut self,
+        republish_published: bool,
+        defer_unprepared_when_paused: bool,
+    ) -> bool {
+        use cgka_traits::storage::MaintenanceStorage as _;
+        let mut deferred = false;
+        // A pending replacement is resumed as the primary's is, by a fresh
+        // publish, which sends its exact bytes.
+        let published = |lifecycle: &cgka_traits::KeyPackageLifecycleState| {
+            lifecycle.pending_replacement.is_none()
+                && lifecycle.authored_event_id.is_some()
+                && lifecycle.current_key_package_ref.is_some()
+                && lifecycle.current_key_package_ref != lifecycle.last_consumed_key_package_ref
+        };
+        for suite in self.runtime.supported_ciphersuite_ids() {
+            if suite == cgka_traits::DEFAULT_CIPHERSUITE_ID {
+                continue;
+            }
+            // `None` while the primary is not out; otherwise whether this
+            // suite's KeyPackage is.
+            let state = self
+                .app
+                .account_storage(&self.state.label)
+                .and_then(|storage| {
+                    if !storage
+                        .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)?
+                        .is_some_and(|primary| primary.authored_event_id.is_some())
+                    {
+                        return Ok(None);
+                    }
+                    Ok(Some(
+                        storage
+                            .key_package_lifecycle(suite)?
+                            .is_some_and(|lifecycle| published(&lifecycle)),
+                    ))
+                });
+            let result = match state {
+                Ok(Some(false)) => {
+                    // Open-time automatic maintenance retries only an
+                    // already-prepared, non-obsolete replacement while paused
+                    // and defers fresh preparation until resume. Explicit
+                    // callers such as device linking pass
+                    // `defer_unprepared_when_paused = false`.
+                    if defer_unprepared_when_paused && self.runtime.maintenance_is_paused() {
+                        match self.runtime.publish_prepared_key_package_for(suite).await {
+                            Ok(Some(_)) => Ok(()),
+                            Ok(None) => {
+                                deferred = true;
+                                continue;
+                            }
+                            Err(error) => {
+                                deferred = true;
+                                Err(AppError::from(error))
+                            }
+                        }
+                    } else {
+                        self.runtime
+                            .publish_fresh_key_package_for(suite)
+                            .await
+                            .map(drop)
+                            .map_err(AppError::from)
+                    }
+                }
+                Ok(Some(true)) if republish_published => self
+                    .runtime
+                    .republish_key_package_for(suite)
+                    .await
+                    .map(drop)
+                    .map_err(AppError::from),
+                Ok(_) => continue,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result {
+                tracing::debug!(
+                    target: "marmot_app::client",
+                    method = "publish_missing_secondary_key_packages",
+                    ciphersuite = suite,
+                    error_kind = error.privacy_safe_kind(),
+                    "secondary key package publication left to maintenance"
+                );
+            }
+        }
+        deferred
+    }
+
+    /// Replace the KeyPackage of each secondary suite that has one out with a
+    /// fresh one. A suite with none waits for
+    /// [`Self::publish_missing_secondary_key_packages`], and a failure is left
+    /// to maintenance, which replaces what it must.
+    async fn rotate_published_secondary_key_packages(&mut self) {
+        use cgka_traits::storage::MaintenanceStorage as _;
+        for suite in self.runtime.supported_ciphersuite_ids() {
+            if suite == cgka_traits::DEFAULT_CIPHERSUITE_ID {
+                continue;
+            }
+            let published = self
+                .app
+                .account_storage(&self.state.label)
+                .and_then(|storage| Ok(storage.key_package_lifecycle(suite)?))
+                .map(|lifecycle| {
+                    lifecycle.is_some_and(|lifecycle| lifecycle.authored_event_id.is_some())
+                });
+            let result = match published {
+                Ok(true) => self
+                    .runtime
+                    .publish_fresh_key_package_for(suite)
+                    .await
+                    .map(drop)
+                    .map_err(AppError::from),
+                Ok(false) => continue,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result {
+                tracing::debug!(
+                    target: "marmot_app::client",
+                    method = "rotate_published_secondary_key_packages",
+                    ciphersuite = suite,
+                    error_kind = error.privacy_safe_kind(),
+                    "secondary key package rotation left to maintenance"
+                );
+            }
+        }
+    }
+
+    async fn publish_primary_key_package_from_lifecycle(&mut self) -> Result<KeyPackage, AppError> {
         let lifecycle = self.runtime.key_package_maintenance_status()?;
         if lifecycle.as_ref().is_some_and(|lifecycle| {
             lifecycle.pending_replacement.is_some() || lifecycle.current_key_package.is_none()
@@ -1693,6 +2244,7 @@ impl AppClient {
         &self,
         group_id: &GroupId,
     ) -> Result<cgka_traits::GroupMaintenanceStatus, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         Ok(self.runtime.maintenance_status(group_id)?)
     }
@@ -1716,6 +2268,7 @@ impl AppClient {
     }
 
     pub fn schedule_manual_self_update(&mut self, group_id: &GroupId) -> Result<String, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         Ok(hex::encode(
             self.runtime
@@ -1848,6 +2401,7 @@ impl AppClient {
         self.invitation_decisions_changed = false;
         let app_passes =
             self.maintenance_step(crate::RuntimePerformanceOperation::WorkerMaintenanceAppPasses);
+        self.forget_ended_pq_key_groups();
         boxed(|| self.drive_sign_ins()).await;
         boxed(|| self.drive_small_state()).await;
         boxed(|| self.drive_invitation_decisions()).await;
@@ -1855,6 +2409,7 @@ impl AppClient {
         boxed(|| self.drive_device_removals()).await;
         boxed(|| self.device_rename_upkeep()).await;
         boxed(|| self.drive_history_deliveries()).await;
+        boxed(|| self.drive_relay_list_replication()).await;
         let prepared = self.epoch_gap_held_groups().and_then(|held| {
             // Safety net for direct AppClient callers and any missed worker
             // relay-config signals; no-op when endpoints are unchanged.
@@ -1880,6 +2435,9 @@ impl AppClient {
         };
         boxed(|| self.join_stashed_sibling_welcomes()).await;
         boxed(|| self.send_owed_sibling_welcomes(&held)).await;
+        // Before chat adds, so a linked device takes the account's key ahead
+        // of its first Add.
+        boxed(|| self.account_pq_seed_upkeep(&held)).await;
         let mut private_stock = private_key_packages::PrivateKeyPackageSelection::default();
         let sibling_add_attempts =
             boxed(|| self.add_linked_devices_to_chats(&held, &mut private_stock)).await;
@@ -1900,6 +2458,8 @@ impl AppClient {
         finish_maintenance_step(app_passes, marmot_observability::Outcome::Success);
         let session =
             self.maintenance_step(crate::RuntimePerformanceOperation::WorkerMaintenanceSession);
+        let pq_hold = self.post_quantum_push_hold();
+        self.runtime.set_post_quantum_upgrade_hold(pq_hold);
         let effects = boxed(|| self.runtime.run_due_maintenance_holding(&held)).await;
         finish_maintenance_step(
             session,
@@ -2031,7 +2591,10 @@ impl AppClient {
         if key_package_before.is_none() || key_package_after != key_package_before {
             self.key_package_lifecycle_changed = true;
         }
-        let effects = effects?;
+        let mut effects = effects?;
+        // After session maintenance, so a `ReInit` it settled completes its
+        // Phase 2 in the same pass.
+        boxed(|| self.complete_owed_reinit_phase2(&mut effects)).await;
         boxed(|| self.finish_maintenance_effects(&effects)).await
     }
 
@@ -2119,7 +2682,11 @@ impl AppClient {
                     // SQLCipher lifecycle state is authoritative. On first rollout the
                     // publisher imports only the legacy JSON `d` slot, then performs the
                     // recorded upgrade replacement under that same slot.
-                    self.publish_fresh_key_package_announced().await
+                    let primary = self.publish_fresh_key_package_announced().await?;
+                    // Inviters consume the strongest suite's KeyPackage, so a
+                    // rotation replaces each secondary one already out too.
+                    self.rotate_published_secondary_key_packages().await;
+                    Ok(primary)
                 }),
                 marmot_observability::success_or_failure,
             )
@@ -2239,10 +2806,8 @@ impl AppClient {
         server: Option<String>,
         allow_loopback_http: bool,
     ) -> Result<PreparedGroupImageUploadStart, AppError> {
-        let record = self
-            .app
-            .account_storage(&self.state.label)?
-            .app_storage()
+        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let record = storage
             .prepared_group_image_upload(upload_id)?
             .ok_or_else(|| {
                 AppError::InvalidEncryptedMedia("prepared group image upload was not found".into())
@@ -2255,16 +2820,66 @@ impl AppClient {
                 prepared_group_image_status(&record.status()),
             ));
         }
-        let mut input = AppGroupImageInput::from_component_bytes(&record.component_data)
-            .ok_or_else(|| {
+        let input =
+            AppGroupImageInput::from_component_bytes(&record.component_data).ok_or_else(|| {
                 AppError::InvalidEncryptedMedia("prepared group image component is invalid".into())
             })?;
-        let encrypted_blob = record.encrypted_blob.ok_or_else(|| {
+        let mut encrypted_blob = record.encrypted_blob.ok_or_else(|| {
             AppError::InvalidEncryptedMedia("prepared group image ciphertext is missing".into())
         })?;
-        let upload_secret = Zeroizing::new(record.upload_secret.ok_or_else(|| {
+        let mut upload_secret = Zeroizing::new(record.upload_secret.ok_or_else(|| {
             AppError::InvalidEncryptedMedia("prepared group image upload key is missing".into())
         })?);
+        let mut image_hash_hex = input.image_hash_hex.clone();
+        // Pre-upgrade staged rows may hold ciphertext produced before outbound
+        // image metadata stripping existed. Decrypt and verify before uploading:
+        // already-clean rows take the zero-write fast path, while unstripped
+        // rows are re-encrypted with fresh key material and atomically replaced.
+        let (plaintext, media_type) =
+            crate::media::decrypt_group_image_blob(&encrypted_blob, &input)?;
+        match crate::media::image_sanitize::sanitize_image_bytes(&plaintext)
+            .map_err(|err| AppError::InvalidEncryptedMedia(err.message().into()))?
+        {
+            std::borrow::Cow::Borrowed(_) => {}
+            std::borrow::Cow::Owned(cleaned) => {
+                let prepared = prepare_group_image_upload(&cleaned, &media_type)?;
+                let new_hash_hex = prepared.input.image_hash_hex.clone();
+                let component = AppGroupImageComponent::new(prepared.input);
+                let component_data = hex::decode(&component.data_hex)?;
+                let replaced = storage.replace_pending_prepared_group_image_payload(
+                    upload_id,
+                    &component_data,
+                    &prepared.encrypted_blob,
+                    &prepared.upload_secret,
+                    unix_now_seconds(),
+                )?;
+                if !replaced {
+                    let current =
+                        storage
+                            .prepared_group_image_upload(upload_id)?
+                            .ok_or_else(|| {
+                                AppError::InvalidEncryptedMedia(
+                                    "prepared group image upload was not found".into(),
+                                )
+                            })?;
+                    if matches!(
+                        current.state,
+                        PreparedGroupImageUploadState::Uploaded
+                            | PreparedGroupImageUploadState::Consumed
+                    ) {
+                        return Ok(PreparedGroupImageUploadStart::Complete(
+                            prepared_group_image_status(&current.status()),
+                        ));
+                    }
+                    return Err(AppError::InvalidEncryptedMedia(
+                        "prepared group image upload changed during sanitization".into(),
+                    ));
+                }
+                image_hash_hex = new_hash_hex;
+                encrypted_blob = prepared.encrypted_blob;
+                upload_secret = prepared.upload_secret;
+            }
+        }
         let server = self
             .app
             .deployment()
@@ -2272,7 +2887,7 @@ impl AppClient {
         Ok(PreparedGroupImageUploadStart::Http(
             PreparedGroupImageUploadHttp {
                 encrypted_blob,
-                image_hash_hex: std::mem::take(&mut input.image_hash_hex),
+                image_hash_hex,
                 upload_secret,
                 server,
                 allow_loopback_http,
@@ -2351,6 +2966,7 @@ impl AppClient {
                 .ok_or_else(|| AppError::UnknownGroup(group_id_hex))?;
             if group.removed
                 || group.disbanded.is_some()
+                || group.reinitialized.is_some()
                 || group
                     .required_capabilities
                     .app_components
@@ -2408,7 +3024,11 @@ impl AppClient {
         for row in &candidates {
             if row.conversation_kind != crate::ChatConversationKind::Direct
                 || row.self_membership != crate::SelfMembership::Member
-                || row.lifecycle_state == cgka_traits::GroupLifecycleState::Disbanded
+                || matches!(
+                    row.lifecycle_state,
+                    cgka_traits::GroupLifecycleState::Disbanded
+                        | cgka_traits::GroupLifecycleState::Reinitialized
+                )
                 || row.disbanding
                 || row.leave_requested_at_ms.is_some()
             {
@@ -2446,7 +3066,13 @@ impl AppClient {
     /// Any Welcome that misses its acknowledgement policy is reported through
     /// `WelcomeDeliveryPending` and remains listed by
     /// [`Self::pending_welcome_deliveries`] for explicit re-delivery.
-    #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "only tests and the test-support feature drive this direct client call"
+        )
+    )]
     pub async fn create_group(
         &mut self,
         name: &str,
@@ -2456,7 +3082,13 @@ impl AppClient {
             .await
     }
 
-    #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "only tests and the test-support feature drive this direct client call"
+        )
+    )]
     pub async fn create_group_with_initial_image(
         &mut self,
         name: &str,
@@ -2474,7 +3106,13 @@ impl AppClient {
         .await
     }
 
-    #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "only tests and the test-support feature drive this direct client call"
+        )
+    )]
     pub async fn create_group_with_options(
         &mut self,
         name: &str,
@@ -2487,6 +3125,10 @@ impl AppClient {
         // The chat stands either way: an undelivered Welcome stays owed.
         if created.operation.is_some() {
             let _ = self.drive_unpublished_welcome_delivery(None).await;
+            self.note_ratchet_tree_custody_changed();
+            if self.take_invite_plan_wake_due() {
+                let _ = self.advance_durable_invite_plans().await;
+            }
         }
         Ok(crate::GroupMemberResult {
             operation: created.operation.map(|created| created.group_id),
@@ -2614,7 +3256,7 @@ impl AppClient {
         }
     }
 
-    async fn create_group_with_options_and_optional_telemetry(
+    pub(crate) async fn create_group_with_options_and_optional_telemetry(
         &mut self,
         name: &str,
         member_refs: &[&str],
@@ -2709,21 +3351,23 @@ impl AppClient {
         {
             return Err(AppError::GroupCreateAdminNotMember);
         }
+        let candidate_ciphersuites = self.founding_candidate_ciphersuites(&nostr_routing.relays);
         let requirements = self
             .runtime
-            .create_key_package_requirements(&request)
+            .create_key_package_requirements_for_ciphersuite(&request, candidate_ciphersuites[0])
             .map_err(marmot_session::SessionError::from)?;
         let key_package_started_at = PerformanceTimer::start();
         let resolution = self.lane_step(crate::RuntimePerformanceOperation::KeyPackageResolution);
         let key_packages = self
             .app
             .directory()
-            .resolve_compatible_member_key_packages(
+            .resolve_founding_member_key_packages(
                 member_refs
                     .iter()
                     .map(|member_ref| (*member_ref).to_owned())
                     .collect(),
                 &requirements,
+                &candidate_ciphersuites,
                 nostr_directory::MemberResolutionPurpose::Commit,
                 member_resolution,
             )
@@ -2736,8 +3380,14 @@ impl AppClient {
             key_package_elapsed,
             key_packages.is_ok(),
         );
-        let resolved = key_packages?;
+        let mut resolved = key_packages?;
+        let selected_ciphersuite = resolved.ciphersuite;
         self.record_key_package_read_coverage(resolved.stats.key_package_reads);
+        if self.check_selected_pq_keys(&mut resolved.key_packages, &mut resolved.member_outcomes)?
+            && member_resolution == nostr_directory::MemberResolutionPolicy::Atomic
+        {
+            return Err(AppError::PeerPqKeyUnconfirmed);
+        }
         if resolved.stats.unique_members > 0 {
             record_app_performance(
                 telemetry,
@@ -2911,20 +3561,38 @@ impl AppClient {
                     &serde_json::to_string(&(PREPARED_MEMBER_REPORT_VERSION, &member_outcomes))?,
                 )?;
         }
-        let siblings = self.founding_sibling_key_packages(
+        let preview_siblings = self.preview_founding_sibling_key_packages(
             &request,
+            Some(selected_ciphersuite),
             &optional_app_components,
             &constructable,
             &nostr_routing.relays,
         );
-        let has_founding_siblings = !siblings.is_empty();
+        let mut founding_members =
+            Vec::with_capacity(request.members.len() + preview_siblings.len());
+        for member in &request.members {
+            founding_members.push(
+                marmot_session::key_package_metadata(member)
+                    .map_err(|error| AppError::InvalidKeyPackageEvent(error.to_string()))?,
+            );
+        }
+        for (sibling, _) in &preview_siblings {
+            founding_members.push(
+                marmot_session::private_key_package_metadata(&sibling.key_package)
+                    .map_err(|error| AppError::InvalidKeyPackageEvent(error.to_string()))?,
+            );
+        }
+        self.apply_push_v2_readiness(&mut request, selected_ciphersuite, &founding_members)?;
         let mls_started_at = PerformanceTimer::start();
-        let prepared = self
-            .runtime
-            .prepare_create_group_with_siblings_and_audit_context(
-                request,
-                optional_app_components,
-                siblings,
+        let created = self
+            .execute_founding_create_with_mode(
+                FoundingCreateSpec {
+                    request,
+                    ciphersuite: selected_ciphersuite,
+                    optional_app_components,
+                    preview_siblings,
+                },
+                creator_id,
                 audit_context.clone(),
             )
             .await;
@@ -2932,9 +3600,9 @@ impl AppClient {
             telemetry,
             AppPerformanceOperation::GroupCreateMlsPreparePersist,
             mls_started_at.elapsed(),
-            prepared.is_ok(),
+            created.is_ok(),
         );
-        let prepared = prepared?;
+        let (prepared, has_founding_siblings, has_deferred_founding_plan) = created?;
         let group_id = prepared.group_id;
         // Bind the idempotency key at the first post-canonical instruction.
         // Projection and Welcome bookkeeping below are repairable and must not
@@ -3040,6 +3708,10 @@ impl AppClient {
                 "canonical group creation needs local projection reconciliation"
             );
         }
+        if has_deferred_founding_plan {
+            self.invite_plan_wake_due = true;
+        }
+        self.note_ratchet_tree_custody_changed();
         // Creation is canonical and its Welcomes are durable. Drive initial
         // sibling delivery now, as for a later Add; any optional device-group
         // read or delivery failure leaves it owed for maintenance.
@@ -3055,6 +3727,468 @@ impl AppClient {
             }),
             member_outcomes,
         })
+    }
+
+    async fn measure_founding_inline_needs_reference(
+        &self,
+        request: &cgka_traits::engine::CreateGroupRequest,
+        selected_ciphersuite: u16,
+        optional_app_components: &[cgka_traits::app_components::AppComponentData],
+        siblings: &[cgka_traits::engine::SiblingKeyPackage],
+    ) -> Result<(bool, bool), AppError> {
+        let measurement = self.runtime.measure_founding_inline_welcomes(
+            request.clone(),
+            Some(selected_ciphersuite),
+            optional_app_components.to_vec(),
+            siblings.to_vec(),
+        )?;
+        let (_, recipients) = unique_key_package_recipients(&request.members)?;
+        self.runtime
+            .warm_size_check_limits_for_group_and_recipients(None, &recipients)
+            .await;
+        let max_sealed_len = measurement
+            .welcomes
+            .iter()
+            .map(|welcome| self.runtime.sealed_welcome_len(welcome))
+            .max()
+            .unwrap_or(0);
+        let relay_oversized = self
+            .runtime
+            .welcome_oversized_for_relays(&recipients, &measurement.welcomes)
+            .await
+            .is_some();
+        let exceeds = max_sealed_len > self.inline_welcome_threshold_for(&recipients);
+        Ok((exceeds, !relay_oversized))
+    }
+
+    fn persist_pre_commit_founding_invite_plan(
+        &mut self,
+        group_id: &GroupId,
+        pending_plan: &PendingFoundingInvitePlan,
+    ) -> Result<storage_sqlite::StoredInvitePlan, AppError> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next_founding_invite_plan_persist) {
+            return Err(AppError::Storage(cgka_traits::StorageError::Backend(
+                "injected founding invite plan persistence failure".into(),
+            )));
+        }
+        let legacy_outcomes: Vec<crate::MemberResolutionOutcome> = pending_plan
+            .legacy_accounts
+            .iter()
+            .map(|acct| crate::MemberResolutionOutcome {
+                account_id_hex: acct.clone(),
+                status: crate::MemberResolutionStatus::Selected,
+                selected_device_count: u32::try_from(
+                    pending_plan.legacy_kps.get(acct).map_or(0, Vec::len),
+                )
+                .unwrap_or(u32::MAX),
+            })
+            .collect();
+        let batches = vec![storage_sqlite::StoredInvitePlanBatch {
+            members: pending_plan.legacy_accounts.clone(),
+            tree_mode: storage_sqlite::StoredInviteTreeMode::Inline,
+        }];
+        self.persist_invite_plan(
+            group_id,
+            storage_sqlite::StoredInvitePlanSource::FoundingCreate,
+            &pending_plan.deferred_admins,
+            &legacy_outcomes,
+            batches,
+        )
+    }
+
+    fn delete_pre_commit_founding_invite_plan(&self, plan_id: &str) {
+        if let Err(error) = self
+            .app
+            .account_storage(&self.state.label)
+            .and_then(|storage| {
+                storage
+                    .app_storage()
+                    .delete_invite_plan(plan_id)
+                    .map_err(AppError::from)
+            })
+        {
+            tracing::warn!(
+                target: "marmot_app::client",
+                method = "delete_pre_commit_founding_invite_plan",
+                error_kind = error.privacy_safe_kind(),
+                "failed to roll back pre-commit FoundingCreate invite plan"
+            );
+        }
+    }
+
+    async fn execute_founding_inline_create_commit(
+        &mut self,
+        spec: FoundingCreateSpec,
+        deferred_founding_plan: Option<&PendingFoundingInvitePlan>,
+        audit_context: AuditEventContext,
+    ) -> Result<(marmot_session::CreateGroupEffects, bool), AppError> {
+        let (chosen_group_id, pre_persisted_plan_id) = match deferred_founding_plan {
+            Some(plan) => {
+                let mut group_bytes = [0u8; 16];
+                OsRng.fill_bytes(&mut group_bytes);
+                let group_id = GroupId::new(group_bytes.to_vec());
+                let saved = self.persist_pre_commit_founding_invite_plan(&group_id, plan)?;
+                (Some(group_id), Some(saved.plan_id))
+            }
+            None => (None, None),
+        };
+        let siblings = self.consume_founding_sibling_key_packages(spec.preview_siblings);
+        let has_siblings = !siblings.is_empty();
+        match self
+            .runtime
+            .prepare_create_group_with_optional_group_id_and_ciphersuite_and_siblings_and_audit_context(
+                spec.request,
+                Some(spec.ciphersuite),
+                spec.optional_app_components,
+                siblings,
+                chosen_group_id,
+                audit_context,
+            )
+            .await
+        {
+            Ok(effects) => Ok((effects, has_siblings)),
+            Err(error) => {
+                if let Some(plan_id) = pre_persisted_plan_id.as_deref() {
+                    self.delete_pre_commit_founding_invite_plan(plan_id);
+                }
+                Err(error.into())
+            }
+        }
+    }
+
+    async fn execute_founding_create_commit(
+        &mut self,
+        spec: FoundingCreateSpec,
+        tree_mode: FoundingCreateTreeMode,
+        deferred_founding_plan: Option<&PendingFoundingInvitePlan>,
+        audit_context: AuditEventContext,
+    ) -> Result<(marmot_session::CreateGroupEffects, bool), AppError> {
+        let (endpoints, inline_fits_relays) = match tree_mode {
+            FoundingCreateTreeMode::Inline => {
+                return self
+                    .execute_founding_inline_create_commit(
+                        spec,
+                        deferred_founding_plan,
+                        audit_context,
+                    )
+                    .await;
+            }
+            FoundingCreateTreeMode::Reference {
+                endpoints,
+                inline_fits_relays,
+            } => (endpoints, inline_fits_relays),
+        };
+
+        let preview_sibling_kps: Vec<cgka_traits::engine::SiblingKeyPackage> = spec
+            .preview_siblings
+            .iter()
+            .map(|(kp, _)| kp.clone())
+            .collect();
+        let (_, recipients) = unique_key_package_recipients(&spec.request.members)?;
+        let prepared = self.runtime.prepare_founding_create_reference(
+            spec.request.clone(),
+            Some(spec.ciphersuite),
+            spec.optional_app_components.clone(),
+            preview_sibling_kps,
+        )?;
+        let blob_sha256 = *prepared.blob_sha256();
+        let blob = self
+            .runtime
+            .outbound_ratchet_tree_blob(&blob_sha256)?
+            .ok_or_else(|| {
+                AppError::from(marmot_session::SessionError::from(EngineError::Backend(
+                    "prepared founding external create missing outbound ratchet_tree blob".into(),
+                )))
+            })?;
+        let candidate_locators =
+            ratchet_tree_custody::canonical_blossom_locators(&endpoints, &blob_sha256);
+        if !candidate_locators.is_empty() {
+            let probe_until = self
+                .runtime
+                .wall_clock_now()
+                .0
+                .saturating_add(self.runtime.ratchet_tree_custody_policy().retention_secs);
+            let probe_ref = cgka_traits::ratchet_tree_reference::RatchetTreeReference {
+                version: cgka_traits::ratchet_tree_reference::RATCHET_TREE_REFERENCE_VERSION,
+                blob_sha256: blob.blob_sha256,
+                blob_size: blob.blob_size,
+                available_until: probe_until,
+                locators: candidate_locators,
+            };
+            let probed_welcomes: Vec<cgka_traits::OutboundWelcome> = prepared
+                .welcomes()
+                .iter()
+                .cloned()
+                .map(|mut welcome| {
+                    welcome
+                        .metadata
+                        .get_or_insert_with(|| cgka_traits::WelcomeMetadata {
+                            key_package_event_id: cgka_traits::MessageId::new(Vec::new()),
+                            key_package_ref: None,
+                            relays: Vec::new(),
+                            ratchet_tree_reference: None,
+                            pq_wrap: None,
+                        })
+                        .ratchet_tree_reference = Some(probe_ref.clone());
+                    welcome
+                })
+                .collect();
+            if let Some(size_class) = self
+                .runtime
+                .welcome_oversized_for_relays(&recipients, &probed_welcomes)
+                .await
+            {
+                let _ = self
+                    .runtime
+                    .abort_prepared_founding_create(prepared, "welcome_oversized_before_upload");
+                self.note_ratchet_tree_custody_changed();
+                return Err(AppError::EventTooLarge {
+                    artifact: cgka_traits::OversizedArtifact::Welcome,
+                    size_class,
+                });
+            }
+        }
+        match self
+            .upload_ratchet_tree_blob_to_endpoints(&endpoints, &blob)
+            .await
+        {
+            Ok(locators) => {
+                if let Err(err) = self
+                    .runtime
+                    .attach_staged_ratchet_tree_locators(&blob_sha256, &locators)
+                {
+                    let _ = self
+                        .runtime
+                        .abort_prepared_founding_create(prepared, "locator_attach_failed");
+                    self.note_ratchet_tree_custody_changed();
+                    return Err(err.into());
+                }
+                let pre_persisted_plan_id = match deferred_founding_plan {
+                    Some(plan) => match self
+                        .persist_pre_commit_founding_invite_plan(prepared.group_id(), plan)
+                    {
+                        Ok(saved) => Some(saved.plan_id),
+                        Err(err) => {
+                            let _ = self.runtime.abort_prepared_founding_create(
+                                prepared,
+                                "founding_invite_plan_persist_failed",
+                            );
+                            self.note_ratchet_tree_custody_changed();
+                            return Err(err);
+                        }
+                    },
+                    None => None,
+                };
+                if let Err(err) =
+                    self.claim_founding_sibling_key_packages_strict(&spec.preview_siblings)
+                {
+                    if let Some(plan_id) = pre_persisted_plan_id.as_deref() {
+                        self.delete_pre_commit_founding_invite_plan(plan_id);
+                    }
+                    let _ = self
+                        .runtime
+                        .abort_prepared_founding_create(prepared, "sibling_stock_claim_failed");
+                    self.note_ratchet_tree_custody_changed();
+                    return Err(err);
+                }
+                let has_siblings = !spec.preview_siblings.is_empty();
+                let committed = self
+                    .runtime
+                    .commit_prepared_founding_create_with_audit_context(
+                        prepared,
+                        &recipients,
+                        audit_context,
+                    )
+                    .await;
+                let effects = match committed {
+                    Ok(effects) => effects,
+                    Err(error) => {
+                        if let Some(plan_id) = pre_persisted_plan_id.as_deref() {
+                            self.delete_pre_commit_founding_invite_plan(plan_id);
+                        }
+                        self.note_ratchet_tree_custody_changed();
+                        return Err(error.into());
+                    }
+                };
+                self.note_ratchet_tree_custody_changed();
+                Ok((effects, has_siblings))
+            }
+            Err(_) => {
+                let _ = self
+                    .runtime
+                    .abort_prepared_founding_create(prepared, "upload_failed");
+                self.note_ratchet_tree_custody_changed();
+                if inline_fits_relays {
+                    self.execute_founding_inline_create_commit(
+                        spec,
+                        deferred_founding_plan,
+                        audit_context,
+                    )
+                    .await
+                    .map_err(|error| {
+                        if matches!(error, AppError::EventTooLarge { .. }) {
+                            AppError::RatchetTreeBlobUploadFailed
+                        } else {
+                            error
+                        }
+                    })
+                } else {
+                    Err(AppError::RatchetTreeBlobUploadFailed)
+                }
+            }
+        }
+    }
+
+    async fn execute_founding_create_with_mode(
+        &mut self,
+        spec: FoundingCreateSpec,
+        creator_id: cgka_traits::MemberId,
+        audit_context: AuditEventContext,
+    ) -> Result<(marmot_session::CreateGroupEffects, bool, bool), AppError> {
+        let preview_sibling_kps: Vec<cgka_traits::engine::SiblingKeyPackage> = spec
+            .preview_siblings
+            .iter()
+            .map(|(kp, _)| kp.clone())
+            .collect();
+        let all_siblings_capable = preview_sibling_kps.iter().all(|s| {
+            self.runtime
+                .private_key_package_supports_ratchet_tree_reference(&s.key_package)
+                .unwrap_or(false)
+        });
+        let (full_exceeds, full_fits_relays) = self
+            .measure_founding_inline_needs_reference(
+                &spec.request,
+                spec.ciphersuite,
+                &spec.optional_app_components,
+                &preview_sibling_kps,
+            )
+            .await?;
+
+        let kps_by_account = self.group_key_packages_by_account(&spec.request.members)?;
+        let mut capable_accounts = HashSet::new();
+        for (acct, kps) in &kps_by_account {
+            if self.account_supports_ratchet_tree_reference(kps)? {
+                capable_accounts.insert(acct.clone());
+            }
+        }
+        let mut capable_members = Vec::with_capacity(spec.request.members.len());
+        let mut legacy_members = Vec::new();
+        let mut legacy_accounts = Vec::new();
+        let mut seen_legacy = HashSet::new();
+        for kp in &spec.request.members {
+            let meta = marmot_session::key_package_metadata(kp)
+                .map_err(|error| AppError::InvalidKeyPackageEvent(error.to_string()))?;
+            let acct = meta.credential_identity_hex.to_ascii_lowercase();
+            if capable_accounts.contains(&acct) {
+                capable_members.push(kp.clone());
+            } else {
+                if seen_legacy.insert(acct.clone()) {
+                    legacy_accounts.push(acct);
+                }
+                legacy_members.push(kp.clone());
+            }
+        }
+
+        let upload_endpoints = self.ratchet_tree_upload_endpoints(None);
+        if upload_endpoints.is_empty()
+            || (!full_exceeds && full_fits_relays)
+            || capable_members.is_empty()
+            || (!legacy_members.is_empty() && full_fits_relays)
+        {
+            let (effects, has_siblings) = self
+                .execute_founding_create_commit(
+                    spec,
+                    FoundingCreateTreeMode::Inline,
+                    None,
+                    audit_context,
+                )
+                .await?;
+            return Ok((effects, has_siblings, false));
+        }
+
+        if legacy_members.is_empty() {
+            let tree_mode = if (full_exceeds || !full_fits_relays) && all_siblings_capable {
+                FoundingCreateTreeMode::Reference {
+                    endpoints: upload_endpoints,
+                    inline_fits_relays: full_fits_relays,
+                }
+            } else {
+                FoundingCreateTreeMode::Inline
+            };
+            let (effects, has_siblings) = self
+                .execute_founding_create_commit(spec, tree_mode, None, audit_context)
+                .await?;
+            return Ok((effects, has_siblings, false));
+        }
+
+        // Decision 9 Option A: refuse incompatible legacy invitees against the
+        // founded group's capabilities BEFORE creating any group or consuming stock.
+        self.runtime.validate_legacy_invitees_for_founded_group(
+            &spec.request,
+            Some(spec.ciphersuite),
+            &spec.optional_app_components,
+            &capable_members,
+            &legacy_members,
+        )?;
+
+        let mut founding_admins = Vec::with_capacity(spec.request.initial_admins.len());
+        let mut deferred_admins = Vec::new();
+        for admin in &spec.request.initial_admins {
+            let admin_hex = hex::encode(admin.as_slice());
+            if *admin == creator_id || capable_accounts.contains(&admin_hex) {
+                founding_admins.push(admin.clone());
+            } else {
+                deferred_admins.push(admin.clone());
+            }
+        }
+
+        let mut founding_request = spec.request;
+        founding_request.members = capable_members;
+        founding_request.initial_admins = founding_admins;
+
+        let (smaller_exceeds, smaller_fits_relays) = self
+            .measure_founding_inline_needs_reference(
+                &founding_request,
+                spec.ciphersuite,
+                &spec.optional_app_components,
+                &preview_sibling_kps,
+            )
+            .await?;
+
+        let mut legacy_kps = HashMap::new();
+        for acct in &legacy_accounts {
+            if let Some(kps) = kps_by_account.get(acct) {
+                legacy_kps.insert(acct.clone(), kps.clone());
+            }
+        }
+        let pending_plan = PendingFoundingInvitePlan {
+            legacy_accounts,
+            deferred_admins,
+            legacy_kps,
+        };
+
+        let tree_mode = if (smaller_exceeds || !smaller_fits_relays) && all_siblings_capable {
+            FoundingCreateTreeMode::Reference {
+                endpoints: upload_endpoints,
+                inline_fits_relays: smaller_fits_relays,
+            }
+        } else {
+            FoundingCreateTreeMode::Inline
+        };
+        let (effects, has_siblings) = self
+            .execute_founding_create_commit(
+                FoundingCreateSpec {
+                    request: founding_request,
+                    ..spec
+                },
+                tree_mode,
+                Some(&pending_plan),
+                audit_context,
+            )
+            .await?;
+
+        Ok((effects, has_siblings, true))
     }
 
     pub fn members(&self, group_id: &GroupId) -> Result<Vec<AppGroupMemberRecord>, AppError> {
@@ -3109,6 +4243,7 @@ impl AppClient {
         group_ids
             .iter()
             .map(|group_id| {
+                let group_id = &self.resolve_group_id(group_id)?;
                 let group_record = self
                     .state_group_record(group_id)
                     .ok_or_else(|| AppError::UnknownGroup(hex::encode(group_id.as_slice())))?;
@@ -3133,6 +4268,7 @@ impl AppClient {
         group_id: &GroupId,
         profiles: &HashMap<String, String>,
     ) -> Result<Vec<AppGroupMemberRecord>, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         self.members_with_profiles_unchecked(group_id, profiles)
     }
@@ -3160,6 +4296,7 @@ impl AppClient {
     }
 
     pub fn group_mls_state(&self, group_id: &GroupId) -> Result<AppGroupMlsState, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         self.group_mls_state_unchecked(group_id)
     }
@@ -3174,6 +4311,7 @@ impl AppClient {
         &self,
         group_id: &GroupId,
     ) -> Result<crate::groups::AppGroupRosterSession, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         let group_id_hex = hex::encode(group_id.as_slice());
         let mut group_record = self
             .state
@@ -3189,11 +4327,30 @@ impl AppClient {
         {
             group_record.self_membership = membership;
         }
+        let wait = self.reinit_successor_wait(group_id, &self.runtime.group_record(group_id)?)?;
+        group_record.stamp_reinit_successor_wait(wait.as_ref(), crate::unix_now_seconds());
         let mls_state = self.group_mls_state_unchecked(group_id)?;
         Ok(crate::groups::AppGroupRosterSession {
             group_record,
             members,
             mls_state,
+        })
+    }
+
+    /// `group`'s wait for its `ReInit` successor, as
+    /// `SqliteAppStorage::reinit_successor_wait` reads it: its tombstone
+    /// while no successor is recorded.
+    pub(crate) fn reinit_successor_wait(
+        &self,
+        group_id: &GroupId,
+        group: &cgka_traits::group::Group,
+    ) -> Result<Option<storage_sqlite::StoredReInitSuccessorWait>, AppError> {
+        let Some(tombstone) = group.reinitialized.clone() else {
+            return Ok(None);
+        };
+        Ok(match self.runtime.reinit_successor(group_id)? {
+            Some(_) => None,
+            None => Some(tombstone.without_secrets().into()),
         })
     }
 
@@ -3208,6 +4365,8 @@ impl AppClient {
             .unwrap_or_else(|| {
                 if group.disbanded.is_some() {
                     crate::AppGroupLifecycleState::Disbanded
+                } else if group.reinitialized.is_some() {
+                    crate::AppGroupLifecycleState::Reinitialized
                 } else if group.unrecoverable {
                     crate::AppGroupLifecycleState::Unrecoverable
                 } else {
@@ -3218,8 +4377,8 @@ impl AppClient {
             .required_capabilities
             .app_components
             .contains(cgka_traits::app_components::GROUP_LIFECYCLE_COMPONENT_ID)
-            && group.disbanded.is_none();
-        let blockers: Vec<_> = if disbanding_enabled || group.disbanded.is_some() {
+            && !group.is_terminal();
+        let blockers: Vec<_> = if disbanding_enabled || group.is_terminal() {
             Vec::new()
         } else {
             self.runtime
@@ -3237,12 +4396,30 @@ impl AppClient {
             .into_iter()
             .map(|(account, ())| hex::encode(account.as_slice()))
             .collect();
+        let ciphersuite = if group.disbanded.is_some() {
+            0
+        } else if let Some(tombstone) = group.reinitialized.as_ref() {
+            tombstone.old_ciphersuite
+        } else if group.removed {
+            self.runtime.group_ciphersuite_id(group_id).unwrap_or(0)
+        } else {
+            self.runtime.group_ciphersuite_id(group_id)?
+        };
+        let encryption_status = if group.is_terminal() {
+            crate::AppGroupEncryptionStatus::Unavailable
+        } else {
+            crate::AppGroupEncryptionStatus::from_live_ciphersuite(ciphersuite)
+        };
+        let leaf_count = u32::try_from(group.members.len()).unwrap_or(u32::MAX);
         Ok(AppGroupMlsState {
             group_id_hex: hex::encode(group_id.as_slice()),
             protocol_profile: group.protocol_profile.into(),
             lifecycle_state,
             epoch: group.epoch.0,
+            ciphersuite,
+            encryption_status,
             member_count: crate::groups::member_account_count(&group.members),
+            leaf_count,
             unrecoverable: group.unrecoverable,
             convergence_parked: self.runtime.convergence_pass_parked(group_id)?,
             required_app_components: group
@@ -3319,6 +4496,7 @@ impl AppClient {
         group_id: &GroupId,
         component_id: cgka_traits::AppComponentId,
     ) -> Result<SecretBytes, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         Ok(self.runtime.safe_export_secret(group_id, component_id)?)
     }
@@ -3329,6 +4507,7 @@ impl AppClient {
         label: &str,
         length: usize,
     ) -> Result<SecretBytes, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         Ok(self.runtime.exporter_secret(group_id, label, length)?)
     }
@@ -3345,7 +4524,13 @@ impl AppClient {
     /// `group_id`—refuse atomically rather than partially completing. Call
     /// [`Self::invite_members_with_plan`] for durable multi-batch execution,
     /// per-invitee failure reporting, and plan queueing.
-    #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "only tests and the test-support feature drive this direct client call"
+        )
+    )]
     pub async fn invite_members(
         &mut self,
         group_id: &GroupId,
@@ -3372,7 +4557,13 @@ impl AppClient {
     /// invite plan row (`plan: None`). Larger, size-constrained, mixed-limit,
     /// or queued invites persist a durable multi-batch plan (`plan: Some(...)`)
     /// queryable via [`Self::invite_plans`] and [`Self::invite_plan`].
-    #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "only tests and the test-support feature drive this direct client call"
+        )
+    )]
     pub async fn invite_members_with_plan(
         &mut self,
         group_id: &GroupId,
@@ -3460,6 +4651,7 @@ impl AppClient {
         allow_durable_plan: bool,
         telemetry: Option<&PerformanceRecorder>,
     ) -> Result<crate::AppInviteMembersOutcome, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         let has_active_plan = self.has_active_invite_plan_for_group(group_id)?;
         if allow_durable_plan && has_active_plan {
@@ -3549,11 +4741,16 @@ impl AppClient {
             key_packages.is_ok(),
         );
         let nostr_directory::ResolvedMemberKeyPackages {
-            key_packages,
-            member_outcomes,
+            mut key_packages,
+            mut member_outcomes,
             stats,
         } = key_packages?;
         self.record_key_package_read_coverage(stats.key_package_reads);
+        if self.check_selected_pq_keys(&mut key_packages, &mut member_outcomes)?
+            && member_resolution == nostr_directory::MemberResolutionPolicy::Atomic
+        {
+            return Err(AppError::PeerPqKeyUnconfirmed);
+        }
         if !member_refs.is_empty() && key_packages.is_empty() {
             return Ok(crate::AppInviteMembersOutcome {
                 result: crate::GroupMemberResult {
@@ -3612,105 +4809,129 @@ impl AppClient {
         );
         self.tolerate_pre_send_sync_failure("invite_members", pre_send_sync)?;
 
-        let result = if allow_durable_plan
-            && let Some((batches, initial_kps)) = self
-                .maybe_plan_durable_inline_invite(
-                    group_id,
-                    &initial_admins,
-                    &key_packages,
-                    &member_outcomes,
-                    has_active_plan,
-                )
-                .await?
-        {
-            self.start_and_run_durable_invite_plan(
+        let result = match if allow_durable_plan {
+            self.maybe_plan_durable_invite(
                 group_id,
-                initial_admins,
-                member_outcomes,
+                &initial_admins,
+                &key_packages,
+                &member_outcomes,
+                has_active_plan,
+            )
+            .await?
+        } else {
+            let all_capable = self.account_supports_ratchet_tree_reference(&key_packages)?;
+            let exceeds = if all_capable {
+                self.inline_invite_needs_reference_mode(group_id, &key_packages, &initial_admins)
+                    .await?
+                    .0
+            } else {
+                false
+            };
+            let mode = if all_capable && exceeds {
+                cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode::ExternalReference
+            } else {
+                cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode::Inline
+            };
+            invite_plans::InviteExecutionPlan::SingleCommit(mode)
+        } {
+            invite_plans::InviteExecutionPlan::DurablePlan {
                 batches,
                 initial_kps,
-                has_active_plan,
-                telemetry,
-            )
-            .await
-        } else {
-            // Preserve key packages across the fast path only when durable
-            // planning is enabled and multiple accounts are selected so an
-            // unexpected runtime EventTooLarge can bisect cleanly.
-            let selected_count = member_outcomes
-                .iter()
-                .filter(|outcome| outcome.status == crate::MemberResolutionStatus::Selected)
-                .count();
-            let fallback_inputs = (allow_durable_plan && selected_count > 1)
-                .then(|| (key_packages.clone(), initial_admins.clone()));
-
-            match self
-                .stage_and_publish_invite_commit(
+            } => {
+                self.start_and_run_durable_invite_plan(
                     group_id,
-                    key_packages,
                     initial_admins,
-                    &audit_context,
+                    member_outcomes,
+                    batches,
+                    initial_kps,
+                    has_active_plan,
                     telemetry,
-                    |_| Ok(()),
                 )
-                .await?
-            {
-                invite_plans::StagedInviteCommitOutcome::Queued(summary) => {
-                    Ok(crate::AppInviteMembersOutcome {
-                        result: crate::GroupMemberResult {
-                            operation: Some(summary),
-                            member_outcomes,
-                        },
-                        plan: None,
-                    })
-                }
-                invite_plans::StagedInviteCommitOutcome::Refused(error) => {
-                    self.finish_or_bisect_fast_path_refusal(
+                .await
+            }
+            invite_plans::InviteExecutionPlan::SingleCommit(ratchet_tree_mode) => {
+                // Preserve key packages across the fast path only when durable
+                // planning is enabled and multiple accounts are selected so an
+                // unexpected runtime EventTooLarge can bisect cleanly.
+                let selected_count = member_outcomes
+                    .iter()
+                    .filter(|outcome| outcome.status == crate::MemberResolutionStatus::Selected)
+                    .count();
+                let fallback_inputs = (allow_durable_plan && selected_count > 1)
+                    .then(|| (key_packages.clone(), initial_admins.clone()));
+
+                match self
+                    .stage_and_publish_invite_commit_with_mode(
                         group_id,
-                        error,
-                        fallback_inputs,
-                        member_outcomes,
-                        has_active_plan,
-                        telemetry,
-                    )
-                    .await
-                }
-                invite_plans::StagedInviteCommitOutcome::PublishFailed {
-                    commit_id_hex,
-                    error,
-                } => {
-                    if self.invite_plan_commit_is_still_pending(group_id, &commit_id_hex)? {
-                        return Err(error);
-                    }
-                    self.finish_or_bisect_fast_path_refusal(
-                        group_id,
-                        error,
-                        fallback_inputs,
-                        member_outcomes,
-                        has_active_plan,
-                        telemetry,
-                    )
-                    .await
-                }
-                invite_plans::StagedInviteCommitOutcome::HeldUnresolved { effects, summary }
-                | invite_plans::StagedInviteCommitOutcome::Published {
-                    effects, summary, ..
-                } => {
-                    self.finish_confirmed_invite_local_side_effects(
-                        group_id,
+                        key_packages,
+                        initial_admins,
+                        ratchet_tree_mode,
                         &audit_context,
-                        &effects,
                         telemetry,
-                    );
-                    self.emit_group_invite_notification_with_telemetry(group_id, telemetry)
-                        .await;
-                    Ok(crate::AppInviteMembersOutcome {
-                        result: crate::GroupMemberResult {
-                            operation: Some(summary),
+                        |_| Ok(()),
+                    )
+                    .await?
+                {
+                    invite_plans::StagedInviteCommitOutcome::Queued(summary) => {
+                        Ok(crate::AppInviteMembersOutcome {
+                            result: crate::GroupMemberResult {
+                                operation: Some(summary),
+                                member_outcomes,
+                            },
+                            plan: None,
+                        })
+                    }
+                    invite_plans::StagedInviteCommitOutcome::Refused(error) => {
+                        self.finish_or_bisect_fast_path_refusal(
+                            group_id,
+                            error,
+                            fallback_inputs,
                             member_outcomes,
-                        },
-                        plan: None,
-                    })
+                            has_active_plan,
+                            telemetry,
+                        )
+                        .await
+                    }
+                    invite_plans::StagedInviteCommitOutcome::PublishFailed {
+                        commit_id_hex,
+                        error,
+                    } => {
+                        if self.invite_plan_commit_is_still_pending(group_id, &commit_id_hex)? {
+                            return Err(error);
+                        }
+                        self.finish_or_bisect_fast_path_refusal(
+                            group_id,
+                            error,
+                            fallback_inputs,
+                            member_outcomes,
+                            has_active_plan,
+                            telemetry,
+                        )
+                        .await
+                    }
+                    invite_plans::StagedInviteCommitOutcome::HeldUnresolved {
+                        effects,
+                        summary,
+                    }
+                    | invite_plans::StagedInviteCommitOutcome::Published {
+                        effects, summary, ..
+                    } => {
+                        self.finish_confirmed_invite_local_side_effects(
+                            group_id,
+                            &audit_context,
+                            &effects,
+                            telemetry,
+                        );
+                        self.emit_group_invite_notification_with_telemetry(group_id, telemetry)
+                            .await;
+                        Ok(crate::AppInviteMembersOutcome {
+                            result: crate::GroupMemberResult {
+                                operation: Some(summary),
+                                member_outcomes,
+                            },
+                            plan: None,
+                        })
+                    }
                 }
             }
         }?;
@@ -3740,6 +4961,7 @@ impl AppClient {
         observed
             .run_async(
                 boxed(move || async move {
+                    let group_id = &self.resolve_group_id(group_id)?;
                     self.ensure_group(group_id)?;
                     self.ensure_group_commit_admitted(group_id)?;
                     let mut members = Vec::with_capacity(member_refs.len());
@@ -3807,6 +5029,7 @@ impl AppClient {
         &mut self,
         group_id: &GroupId,
     ) -> Result<sign_out::SignOutLeave, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         if self
             .runtime
@@ -3848,10 +5071,24 @@ impl AppClient {
     /// (`reconcile_canonical_self_membership`), so if this write fails the
     /// next account open finishes it.
     pub fn cancel_leave(&mut self, group_id: &GroupId) -> Result<(), AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         self.runtime.cancel_leave(group_id)?;
         self.pending_convergence_groups.insert(group_id.clone());
         self.reconcile_canonical_self_membership(group_id)?;
+        Ok(())
+    }
+
+    /// Dismiss the "successor group not received" notice of a reinitialized
+    /// group (`features/group-reinit.md`): the engine erases its resumption
+    /// secret and unused `ReInit` offers now, so the successor can no longer
+    /// be joined and an ordinary invitation can bring the account back. Takes
+    /// the reinitialized group's own id, never resolved to a successor: a
+    /// group whose successor joined has nothing to dismiss. The engine
+    /// refuses a group that was not reinitialized.
+    pub fn dismiss_reinit_successor_notice(&mut self, group_id: &GroupId) -> Result<(), AppError> {
+        self.ensure_group(group_id)?;
+        self.runtime.dismiss_reinit_predecessor(group_id)?;
         Ok(())
     }
 
@@ -3868,6 +5105,7 @@ impl AppClient {
         observed
             .run_async(
                 boxed(move || async move {
+                    let group_id = &self.resolve_group_id(group_id)?;
                     let audit_context = Self::local_human_action_context(
                         "leave_group",
                         vec!["membership"],
@@ -3887,6 +5125,7 @@ impl AppClient {
         &mut self,
         group_id: &GroupId,
     ) -> Result<SendSummary, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         self.ensure_group_commit_admitted(group_id)?;
         let audit_context = Self::local_human_action_context(
@@ -3930,6 +5169,7 @@ impl AppClient {
         &self,
         group_id: &GroupId,
     ) -> Result<crate::AppAccountDevicesReadiness, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         let activation = self
             .runtime
@@ -3972,6 +5212,7 @@ impl AppClient {
         &mut self,
         group_id: &GroupId,
     ) -> Result<SendSummary, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         self.ensure_group_commit_admitted(group_id)?;
         let audit_context = Self::local_human_action_context(
@@ -4019,6 +5260,7 @@ impl AppClient {
         observed
             .run_async(
                 boxed(move || async move {
+                    let group_id = &self.resolve_group_id(group_id)?;
                     self.ensure_group(group_id)?;
                     self.ensure_group_change_admitted(group_id)?;
                     let audit_context = Self::local_human_action_context(
@@ -4069,50 +5311,90 @@ impl AppClient {
     }
 
     pub fn acknowledge_disband_failure(&mut self, group_id: &GroupId) -> Result<bool, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         Ok(self.runtime.acknowledge_disband_failure(group_id)?)
     }
 
     /// Forget a group on this account-device without publishing a leave.
     /// Old Welcomes stay rejected; a valid invitation created strictly after
-    /// this reset can join the same MLS group id with fresh state.
+    /// this reset can join the same MLS group id with fresh state. Passing any
+    /// group id in a stitched `ReInit` lineage chain resolves to the head and
+    /// forgets the entire chain locally.
     pub async fn forget_group_local(&mut self, group_id: &GroupId) -> Result<bool, AppError> {
-        let changed = self.runtime.forget_group_local(group_id)?;
-        let group_hex = hex::encode(group_id.as_slice());
+        let slot = Arc::clone(&self.app.inner.forget_slots)
+            .acquire_owned()
+            .await
+            .expect("forget slots are never closed");
+        let selection = self.runtime.pause_welcome_starts_for_forget().await;
+        let (changed, chain_ids, chain_hex) = crate::runtime::run_blocking_in_place(|| {
+            let head = self
+                .app
+                .resolve_reinit_lineage_head_group_id_rw(&self.state.label, group_id)?;
+            let chain_ordered = self.resolve_group_chain_hex(&head)?;
+            let mut chain_ids = Vec::with_capacity(chain_ordered.len());
+            chain_ids.push(head);
+            for hop_hex in chain_ordered.iter().rev() {
+                if let Ok(bytes) = hex::decode(hop_hex) {
+                    let hop = GroupId::new(bytes);
+                    if !chain_ids.contains(&hop) {
+                        chain_ids.push(hop);
+                    }
+                }
+            }
+            let chain_hex = chain_ordered.into_iter().collect::<HashSet<_>>();
+            let changed = self
+                .runtime
+                .forget_group_chain_local(&chain_ids[0], &chain_ids[1..])?;
+            Ok::<_, AppError>((changed, chain_ids, chain_hex))
+        })?;
+        drop(selection);
+        drop(slot);
         self.state
             .groups
-            .retain(|group| group.group_id_hex != group_hex);
-        self.routing.replace_group_routes(group_id, Vec::new());
-        self.pending_group_projection_updates.remove(&group_hex);
-        self.pending_local_group_deletion_frontier_clears
-            .remove(&group_hex);
-        self.history_recovery
-            .forget_recovery_status_update(group_id);
-        self.announced_convergence_parks.remove(group_id);
-        self.pending_convergence_park_notices.remove(group_id);
-        self.pending_projection_updates
-            .retain(|update| update.group_id_hex != group_hex);
-        self.pending_welcome_delivery_events
-            .retain(|event| event.group_id_hex != group_hex);
-        self.pending_superseded_change_events
-            .retain(|event| &event.group_id != group_id);
-        if self
-            .unpublished_welcome_delivery
-            .as_ref()
-            .is_some_and(|work| &work.group_id == group_id)
-        {
-            self.unpublished_welcome_delivery = None;
+            .retain(|group| !chain_hex.contains(&group.group_id_hex));
+        for hop in &chain_ids {
+            self.routing.replace_group_routes(hop, Vec::new());
+            self.history_recovery.forget_recovery_status_update(hop);
+            self.announced_convergence_parks.remove(hop);
+            self.pending_convergence_park_notices.remove(hop);
+            self.pending_superseded_change_events
+                .retain(|event| &event.group_id != hop);
+            if self
+                .unpublished_welcome_delivery
+                .as_ref()
+                .is_some_and(|work| &work.group_id == hop)
+            {
+                self.unpublished_welcome_delivery = None;
+            }
+            self.history_recovery.forget_epoch_gap(hop);
+            self.pending_convergence_groups.remove(hop);
+            self.forget_pending_effect_projections(hop);
+            self.pending_push_leaf_reconciliations.remove(hop);
+            self.pending_push_v2_leaf_reconciliations.remove(hop);
+            self.pending_member_add_push_shares.remove(hop);
+            self.pending_own_add_push_snapshots.remove(hop);
+            self.accepted_push_announces.remove(hop);
+            self.history_recovery.forget_settled_recovery_copy(hop);
+            self.push_repairs.forget_group(hop);
+            self.link_chat_add_failed_until
+                .retain(|(group, _), _| group != hop);
+            self.push_join_window_jitter
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|(group, _), _| group != hop);
         }
-        self.history_recovery.forget_epoch_gap(group_id);
-        self.encrypted_media_not_required_epochs.remove(&group_hex);
-        self.pending_convergence_groups.remove(group_id);
-        self.forget_pending_effect_projections(group_id);
-        self.pending_push_leaf_reconciliations.remove(group_id);
-        self.pending_member_add_push_shares.remove(group_id);
-        self.pending_own_add_push_snapshots.remove(group_id);
-        self.accepted_push_announces.remove(group_id);
-        self.history_recovery.forget_settled_recovery_copy(group_id);
-        self.push_repairs.forget_group(group_id);
+        for group_hex in &chain_hex {
+            self.push_snapshot_due_at_ms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|(group, _), _| group != group_hex);
+            self.clear_pending_group_projection(group_hex);
+            self.encrypted_media_not_required_epochs.remove(group_hex);
+        }
+        self.clear_pending_chain_projections(&chain_hex, changed);
+        self.pending_welcome_delivery_events
+            .retain(|event| !chain_hex.contains(&event.group_id_hex));
         self.app
             .inner
             .presentation_signals
@@ -4123,11 +5405,15 @@ impl AppClient {
             tracing::warn!(target: "marmot_app::client", method = "forget_group_local",
                 "forgotten group subscription cleanup remains pending");
         }
+        if changed {
+            self.key_package_lifecycle_changed = true;
+        }
         Ok(changed)
     }
 
     pub(crate) fn is_group_forgotten(&self, group_id: &GroupId) -> Result<bool, AppError> {
         use cgka_traits::storage::GroupStorage;
+        let group_id = &self.resolve_group_id(group_id)?;
         Ok(self
             .app
             .account_storage(&self.state.label)?
@@ -4151,6 +5437,7 @@ impl AppClient {
         observed
             .run_async(
                 boxed(move || async move {
+                    let group_id = &self.resolve_group_id(group_id)?;
                     if self.runtime.disbanding_in_progress(group_id)? {
                         return Err(AppError::GroupDisbanding(hex::encode(group_id.as_slice())));
                     }
@@ -4160,16 +5447,20 @@ impl AppClient {
                     self.drain_existing_push_registration_removals_for_group(group_id)
                         .await?;
                     let group_id_hex = hex::encode(group_id.as_slice());
+                    let chain_hex = self
+                        .resolve_group_chain_hex(group_id)?
+                        .into_iter()
+                        .collect::<HashSet<_>>();
                     let original_groups = self.state.groups.clone();
                     let original_routing = self.routing.snapshot();
                     let was_live = original_groups
                         .iter()
-                        .any(|group| group.group_id_hex == group_id_hex);
+                        .any(|group| chain_hex.contains(&group.group_id_hex));
 
                     if was_live {
                         self.state
                             .groups
-                            .retain(|group| group.group_id_hex != group_id_hex);
+                            .retain(|group| !chain_hex.contains(&group.group_id_hex));
                         if let Err(error) = self.refresh_routing() {
                             self.restore_local_group_after_failed_delete(
                                 original_groups,
@@ -4209,12 +5500,16 @@ impl AppClient {
                     };
                     // A committed deletion supersedes every previously admitted projection
                     // for this group, including a cached decision to cross an older frontier.
-                    self.forget_pending_effect_projections(group_id);
-                    self.pending_group_projection_updates.remove(&group_id_hex);
-                    self.pending_local_group_deletion_frontier_clears
-                        .remove(&group_id_hex);
-                    self.pending_projection_updates
-                        .retain(|update| update.group_id_hex != group_id_hex);
+                    for hop in chain_hex
+                        .iter()
+                        .filter_map(|hop| hex::decode(hop).ok().map(GroupId::new))
+                    {
+                        self.forget_pending_effect_projections(&hop);
+                    }
+                    for hop_hex in &chain_hex {
+                        self.clear_pending_group_projection(hop_hex);
+                    }
+                    self.clear_pending_chain_projections(&chain_hex, result);
                     if was_live {
                         // The wipe has committed. Route restoration is a best-effort
                         // post-success step: a transient adapter failure must not report
@@ -4246,6 +5541,30 @@ impl AppClient {
                 marmot_observability::success_or_failure,
             )
             .await
+    }
+
+    fn clear_pending_group_projection(&mut self, group_hex: &str) {
+        self.pending_group_projection_updates.remove(group_hex);
+        self.pending_local_group_deletion_frontier_clears
+            .remove(group_hex);
+    }
+
+    fn clear_pending_chain_projections(&mut self, chain_hex: &HashSet<String>, changed: bool) {
+        self.pending_projection_updates
+            .retain(|update| !chain_hex.contains(&update.group_id_hex));
+        self.pending_stitch_projection_updates
+            .retain(|update| !chain_hex.contains(&update.group_id_hex));
+        self.pending_stitch_retire_hops
+            .retain(|hop| !chain_hex.contains(hop));
+        self.pending_stitch_head_syncs
+            .retain(|hop| !chain_hex.contains(hop));
+        if changed {
+            self.reinit_lineage_revision = self.reinit_lineage_revision.wrapping_add(1);
+            self.app
+                .inner
+                .reinit_lineage_generation
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
     }
 
     async fn restore_local_group_after_failed_delete(
@@ -4575,10 +5894,11 @@ impl AppClient {
     }
 
     pub fn accept_group_invite(&mut self, group_id: &GroupId) -> Result<AppGroupRecord, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         let group_id_hex = hex::encode(group_id.as_slice());
         let authoritative = self
             .app
-            .group(&self.state.label, &group_id_hex)?
+            .exact_group(&self.state.label, &group_id_hex)?
             .ok_or_else(|| AppError::UnknownGroup(group_id_hex.clone()))?;
         if let Some(sender) = &authoritative.welcomer_account_id_hex
             && self
@@ -4594,6 +5914,7 @@ impl AppClient {
         {
             return Err(AppError::GroupInviteNotPending);
         }
+        self.refuse_invite_with_pq_key_conflicts(group_id)?;
 
         self.record_local_invitation_decision(group_id, false)?;
 
@@ -4634,6 +5955,19 @@ impl AppClient {
         observed
             .run_async(
                 boxed(move || async move {
+                    let requested = group_id;
+                    let group_id = &self.resolve_group_id(group_id)?;
+                    // Declining leaves the group. A stale id that now resolves to a
+                    // stitched successor may decline it only while that successor is
+                    // itself a pending invitation; never leave an accepted chat.
+                    if group_id != requested
+                        && !self
+                            .app
+                            .exact_group(&self.state.label, &hex::encode(group_id.as_slice()))?
+                            .is_some_and(|group| group.pending_confirmation)
+                    {
+                        return Err(AppError::GroupInviteNotPending);
+                    }
                     let audit_context = Self::local_human_action_context(
                         "decline_group_invite",
                         vec!["membership"],
@@ -4668,6 +6002,7 @@ impl AppClient {
         observed
             .run_async(
                 boxed(move || async move {
+                    let group_id = &self.resolve_group_id(group_id)?;
                     self.ensure_group(group_id)?;
                     let member_id = self.app.member_id(member_ref)?;
                     let mut admins = self.runtime.admin_pubkeys(group_id)?;
@@ -4700,6 +6035,7 @@ impl AppClient {
         observed
             .run_async(
                 boxed(move || async move {
+                    let group_id = &self.resolve_group_id(group_id)?;
                     self.ensure_group(group_id)?;
                     let member_id = self.app.member_id(member_ref)?;
                     let target = admin_pubkey_from_member_id(&member_id)?;
@@ -4729,6 +6065,7 @@ impl AppClient {
         observed
             .run_async(
                 boxed(move || async move {
+                    let group_id = &self.resolve_group_id(group_id)?;
                     self.ensure_group(group_id)?;
                     let account = self.app.account_home().account(&self.state.label)?;
                     let local = admin_pubkey_from_account_id_hex(&account.account_id_hex)?;
@@ -4765,18 +6102,26 @@ impl AppClient {
 
         self.sync_runtime_groups_for_send("update_admin_policy", Some(group_id))
             .await?;
-        self.send_admin_policy_component(group_id, component, audit_context, wake_targets)
-            .await
+        let wake_snapshot = self.snapshot_group_push_tokens_for_members(group_id, wake_targets);
+        let effects = self
+            .send_app_component_update(group_id, component, audit_context)
+            .await?;
+        self.refresh_and_save_group(group_id)?;
+        self.publish_targeted_group_state_wake_best_effort(
+            group_id,
+            wake_snapshot,
+            &effects.events,
+        )
+        .await;
+        Ok(send_summary_from_effects(&effects))
     }
 
-    async fn send_admin_policy_component(
+    async fn send_app_component_update(
         &mut self,
         group_id: &GroupId,
-        component: cgka_traits::app_components::AppComponentData,
+        component: AppComponentData,
         audit_context: AuditEventContext,
-        wake_targets: &[String],
-    ) -> Result<SendSummary, AppError> {
-        let wake_snapshot = self.snapshot_group_push_tokens_for_members(group_id, wake_targets);
+    ) -> Result<marmot_session::AccountDeviceEffects, AppError> {
         let effects = self
             .runtime
             .send_host_change_with_audit_context(
@@ -4791,15 +6136,12 @@ impl AppClient {
             .await?;
         self.record_human_action_succeeded(group_id, &audit_context, &effects);
         self.remember_published_reports(&effects);
+        Ok(effects)
+    }
+
+    fn refresh_and_save_group(&mut self, group_id: &GroupId) -> Result<(), AppError> {
         self.refresh_group(group_id);
-        self.save_state_with_pending_local_group_deletion_frontier_clears()?;
-        self.publish_targeted_group_state_wake_best_effort(
-            group_id,
-            wake_snapshot,
-            &effects.events,
-        )
-        .await;
-        Ok(send_summary_from_effects(&effects))
+        self.save_state_with_pending_local_group_deletion_frontier_clears()
     }
 
     /// Read opaque application-owned group state. Absent and empty differ.
@@ -4809,6 +6151,7 @@ impl AppClient {
         component_id: u16,
     ) -> Result<Option<Vec<u8>>, AppError> {
         validate_app_component(component_id, &[])?;
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         Ok(self.runtime.app_component(group_id, component_id)?)
     }
@@ -4821,6 +6164,7 @@ impl AppClient {
         data: Vec<u8>,
     ) -> Result<SendSummary, AppError> {
         validate_app_component(component_id, &data)?;
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         self.ensure_group_commit_admitted(group_id)?;
         self.sync_runtime_groups_for_send("update_app_component", Some(group_id))
@@ -4848,22 +6192,11 @@ impl AppClient {
             vec![component_id],
             None,
         );
+        let component = AppComponentData { component_id, data };
         let effects = self
-            .runtime
-            .send_host_change_with_audit_context(
-                SendIntent::UpdateAppComponents {
-                    group_id: group_id.clone(),
-                    updates: vec![AppComponentData { component_id, data }],
-                },
-                audit_context.clone(),
-            )
+            .send_app_component_update(group_id, component, audit_context)
             .await?;
-        self.observe_recovery_evidence_then_fail_if_publish_failed(&effects)
-            .await?;
-        self.record_human_action_succeeded(group_id, &audit_context, &effects);
-        self.remember_published_reports(&effects);
-        self.refresh_group(group_id);
-        self.save_state_with_pending_local_group_deletion_frontier_clears()?;
+        self.refresh_and_save_group(group_id)?;
         Ok(send_summary_from_effects(&effects))
     }
 
@@ -4880,6 +6213,7 @@ impl AppClient {
         observed
             .run_async(
                 boxed(move || async move {
+                    let group_id = &self.resolve_group_id(group_id)?;
                     self.ensure_group(group_id)?;
                     self.ensure_group_commit_admitted(group_id)?;
                     let component =
@@ -4895,19 +6229,8 @@ impl AppClient {
                     self.sync_runtime_groups_for_send("update_message_retention", Some(group_id))
                         .await?;
                     let effects = self
-                        .runtime
-                        .send_host_change_with_audit_context(
-                            SendIntent::UpdateAppComponents {
-                                group_id: group_id.clone(),
-                                updates: vec![component],
-                            },
-                            audit_context.clone(),
-                        )
+                        .send_app_component_update(group_id, component, audit_context)
                         .await?;
-                    self.observe_recovery_evidence_then_fail_if_publish_failed(&effects)
-                        .await?;
-                    self.record_human_action_succeeded(group_id, &audit_context, &effects);
-                    self.remember_published_reports(&effects);
                     self.refresh_group(group_id);
                     self.prune_plaintext_retention_for_group(group_id)?;
                     self.save_state_with_pending_local_group_deletion_frontier_clears()?;
@@ -4923,6 +6246,7 @@ impl AppClient {
         group_id: &GroupId,
         endpoints: Vec<AppBlobEndpoint>,
     ) -> Result<SendSummary, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         self.ensure_group_commit_admitted(group_id)?;
         let endpoint_count = endpoints.len() as u64;
@@ -4972,21 +6296,9 @@ impl AppClient {
         self.sync_runtime_groups_for_send("replace_encrypted_media_blob_endpoints", Some(group_id))
             .await?;
         let effects = self
-            .runtime
-            .send_host_change_with_audit_context(
-                SendIntent::UpdateAppComponents {
-                    group_id: group_id.clone(),
-                    updates: vec![component],
-                },
-                audit_context.clone(),
-            )
+            .send_app_component_update(group_id, component, audit_context)
             .await?;
-        self.observe_recovery_evidence_then_fail_if_publish_failed(&effects)
-            .await?;
-        self.record_human_action_succeeded(group_id, &audit_context, &effects);
-        self.remember_published_reports(&effects);
-        self.refresh_group(group_id);
-        self.save_state_with_pending_local_group_deletion_frontier_clears()?;
+        self.refresh_and_save_group(group_id)?;
         Ok(send_summary_from_effects(&effects))
     }
 
@@ -5000,6 +6312,7 @@ impl AppClient {
         dim: Option<String>,
         thumbhash: Option<String>,
     ) -> Result<SendSummary, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         self.ensure_group_commit_admitted(group_id)?;
         let component = match url {
@@ -5018,25 +6331,19 @@ impl AppClient {
         self.sync_runtime_groups_for_send("update_group_avatar_url", Some(group_id))
             .await?;
         let effects = self
-            .runtime
-            .send_host_change_with_audit_context(
-                SendIntent::UpdateAppComponents {
-                    group_id: group_id.clone(),
-                    updates: vec![component],
-                },
-                audit_context.clone(),
-            )
+            .send_app_component_update(group_id, component, audit_context)
             .await?;
-        self.observe_recovery_evidence_then_fail_if_publish_failed(&effects)
-            .await?;
-        self.record_human_action_succeeded(group_id, &audit_context, &effects);
-        self.remember_published_reports(&effects);
-        self.refresh_group(group_id);
-        self.save_state_with_pending_local_group_deletion_frontier_clears()?;
+        self.refresh_and_save_group(group_id)?;
         Ok(send_summary_from_effects(&effects))
     }
 
-    #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "only tests and the test-support feature drive this direct client call"
+        )
+    )]
     pub async fn send(
         &mut self,
         group_id: &GroupId,
@@ -5121,6 +6428,19 @@ impl AppClient {
         let group = GroupId::new(hex::decode(&submission.group_id_hex).map_err(|_| {
             AppError::InvalidAppMessagePayload("invalid local submission group".into())
         })?);
+        let group_hex = hex::encode(group.as_slice());
+        if self
+            .app
+            .resolve_reinit_lineage_head_hex(&self.state.label, &group_hex)?
+            != group_hex
+            || self
+                .state
+                .groups
+                .get_hex(&group_hex)
+                .is_some_and(|group| group.reinitialized)
+        {
+            return Err(AppError::UnknownGroup(submission.group_id_hex.clone()));
+        }
         let (request, edit_of_client_token) =
             crate::local_submissions::LocalMessageRequest::decode_retained(
                 submission.request_json.as_deref().ok_or_else(|| {
@@ -5158,6 +6478,8 @@ impl AppClient {
         let only_to_members = request.only_to_members()?;
         let (event, payload) = crate::local_submissions::retained_event(submission)?;
         if !request.attachments.is_empty() {
+            self.ensure_chat_hydrated(&group)?;
+            self.ensure_group_application_messages_allowed(&group)?;
             self.sync_runtime_groups_for_send("publish_local_submission", Some(&group))
                 .await?;
             self.validate_draft_media_references(&group, &request.attachments)?;
@@ -5259,11 +6581,8 @@ impl AppClient {
         observed
             .run_async(
                 boxed(move || async move {
-            self.ensure_group(group_id)?;
-            // Under lazy per-group hydration (`CursorPersistence::Frozen`),
-            // promote only the targeted group before reading its terminal or
-            // moderation state.
-            let _ = self.runtime.ensure_group_hydrated(group_id)?;
+            let group_id = &self.resolve_group_id(group_id)?;
+            self.ensure_chat_hydrated(group_id)?;
             self.ensure_group_application_messages_allowed(group_id)?;
             // A retained sticker was authorized before its event was admitted.
             if prepared.is_none()
@@ -5487,7 +6806,7 @@ impl AppClient {
                         None => i64::from(option_ids.is_empty()),
                     };
                 }
-                let event = match draft.as_ref().and_then(|(_, reply)| reply.as_deref()) {
+                let mut event = match draft.as_ref().and_then(|(_, reply)| reply.as_deref()) {
                     Some(reply) => build_inner_event_with_media_reply(
                         &intent,
                         &sender,
@@ -5496,6 +6815,24 @@ impl AppClient {
                     )?,
                     None => build_inner_event(&intent, &sender, created_at)?,
                 };
+                // Reaction inner event ids are NIP-01 hashes over
+                // (sender, created_at, kind, tags, emoji). Re-adding an emoji
+                // within the same wall-clock second after a kind-5 retraction
+                // would mint the exact deleted id, which stays tombstoned on
+                // every device. Advance `created_at` past any already-recorded
+                // reaction id in this group so re-reacting always mints a fresh id.
+                if matches!(intent, AppMessageIntent::Reaction { .. }) {
+                    let storage = self.app.account_storage(&self.state.label)?.app_storage();
+                    let mut bumped_at = created_at;
+                    while storage.app_message(&group_id_hex, &event.id)?.is_some() {
+                        bumped_at = bumped_at.checked_add(1).ok_or_else(|| {
+                            AppError::InvalidAppMessagePayload(
+                                "reaction timestamp overflow".into(),
+                            )
+                        })?;
+                        event = build_inner_event(&intent, &sender, bumped_at)?;
+                    }
+                }
                 let payload = encode_inner_event(&event)?;
                 (event, payload)
             };
@@ -5667,8 +7004,8 @@ impl AppClient {
                 )
             });
             if should_project_locally {
-                let projection = (|| {
-                    let update = self.record_local_app_event_projection(
+                let projection = self.with_app_storage_tx(|this| {
+                    let update = this.record_local_app_event_projection(
                         group_id,
                         &sender,
                         &event,
@@ -5676,17 +7013,51 @@ impl AppClient {
                         source_state,
                         published.is_some(),
                     )?;
-                    on_local_projection(update);
-                    self.prune_plaintext_retention_for_group(group_id)
-                })();
-                if let Err(error) = projection {
-                    self.pending_convergence_groups.insert(group_id.clone());
-                    tracing::warn!(
-                        target: "marmot_app::messages",
-                        method = "send_app_event_with_local_projection",
-                        error_kind = error.privacy_safe_kind(),
-                        "accepted application-message projection deferred",
-                    );
+                    // Coalesce any pending account-state checkpoint and
+                    // push-announce bookkeeping with the local send projection
+                    // before retiring the engine fanout below.
+                    this.save_state_with_pending_local_group_deletion_frontier_clears()?;
+                    this.note_push_announce_after_send(group_id);
+                    Ok(update)
+                });
+                match projection {
+                    Ok(update) => {
+                        on_local_projection(update);
+                        // Secure deletion toggles `PRAGMA secure_delete = ON`
+                        // and checkpoints the WAL, so it must run outside any
+                        // enclosing SQLite transaction.
+                        let cleanup = (|| {
+                            if published.is_some()
+                                && matches!(
+                                    event.kind,
+                                    cgka_traits::app_event::MARMOT_APP_EVENT_KIND_DELETE
+                                        | cgka_traits::app_event::MARMOT_APP_EVENT_KIND_REMOVE
+                                )
+                            {
+                                self.scrub_deleted_app_events_by_control(group_id, &event.id)?;
+                            }
+                            self.prune_plaintext_retention_for_group(group_id)
+                        })();
+                        if let Err(error) = cleanup {
+                            self.pending_convergence_groups.insert(group_id.clone());
+                            tracing::warn!(
+                                target: "marmot_app::messages",
+                                method = "send_app_event_with_local_projection",
+                                error_kind = error.privacy_safe_kind(),
+                                "accepted application-message projection deferred",
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        self.pending_convergence_groups.insert(group_id.clone());
+                        tracing::warn!(
+                            target: "marmot_app::messages",
+                            method = "send_app_event_with_local_projection",
+                            error_kind = error.privacy_safe_kind(),
+                            "accepted application-message projection deferred",
+                        );
+                        self.note_push_announce_after_send(group_id);
+                    }
                 }
             }
             // Finalization skips an already-completed local projection, repairs
@@ -5706,9 +7077,6 @@ impl AppClient {
                 )
                 .await;
                 self.remember_message_notification_sent(group_id, &app_event_id);
-            }
-            if should_project_locally {
-                self.note_push_announce_after_send(group_id);
             }
             #[cfg(test)]
             if !should_project_locally {
@@ -5763,37 +7131,56 @@ impl AppClient {
         group_id: &GroupId,
         app_event_id: &str,
     ) -> Result<(), AppError> {
-        let mut retained = effects.clone();
-        retained
-            .failed_app_messages
-            .retain(|failed| failed.group_id != *group_id || failed.app_event_id != app_event_id);
-        self.retain_applied_effects(&retained);
-        // Every attempted application fanout lands in exactly one of the
-        // published, unresolved, or failed lists. A send in none of them was
-        // never fanned out: unsettled convergence or an in-flight publication
-        // made the engine queue it durably, and the queued-outbound drain
-        // publishes it later. An unrelated failure in the same batch is not
-        // evidence about that intent, so it must not retract the row.
-        let current_send_failed = effects
+        let is_current_send = |message_group: &GroupId, message_event: &str| {
+            message_group == group_id && message_event == app_event_id
+        };
+        let current_send_failure = effects
             .failed_app_messages
             .iter()
-            .any(|failed| failed.group_id == *group_id && failed.app_event_id == app_event_id);
-        let current_send_is_retained =
-            effects.published_app_messages.iter().any(|published| {
-                published.group_id == *group_id && published.app_event_id == app_event_id
-            }) || effects.unresolved_app_messages.iter().any(|unresolved| {
-                unresolved.group_id == *group_id && unresolved.app_event_id == app_event_id
-            }) || (!current_send_failed
-                && effects
-                    .queued
-                    .iter()
-                    .any(|queued| queued.group_id == *group_id));
-        if current_send_is_retained {
+            .find(|failed| is_current_send(&failed.group_id, &failed.app_event_id));
+        if current_send_failure.is_some() {
+            let mut retained = effects.clone();
+            retained
+                .failed_app_messages
+                .retain(|failed| !is_current_send(&failed.group_id, &failed.app_event_id));
+            self.retain_applied_effects(&retained);
+        } else {
+            self.retain_applied_effects(effects);
+        }
+
+        if effects
+            .published_app_messages
+            .iter()
+            .any(|published| is_current_send(&published.group_id, &published.app_event_id))
+            || effects
+                .unresolved_app_messages
+                .iter()
+                .any(|unresolved| is_current_send(&unresolved.group_id, &unresolved.app_event_id))
+        {
             return Ok(());
         }
-        let publish_err = match fail_if_publish_failed(effects) {
-            Ok(()) => return Ok(()),
-            Err(publish_err) => publish_err,
+        let publish_err = if let Some(failed) = current_send_failure {
+            // A folded commit's confirmation says nothing about this fanout.
+            // Classify the failure using this message's transport id alone.
+            effects
+                .failures
+                .iter()
+                .find(|failure| failure.message_id == failed.message_id)
+                .map_or_else(
+                    || AppError::Publish(failed.reason.clone()),
+                    |failure| publish_failure_error(std::slice::from_ref(failure)),
+                )
+        } else if effects
+            .queued
+            .iter()
+            .any(|queued| queued.group_id == *group_id)
+        {
+            return Ok(());
+        } else {
+            match fail_if_publish_failed(effects) {
+                Ok(()) => return Ok(()),
+                Err(publish_err) => publish_err,
+            }
         };
         // This send failed, but the aggregate batch can still contain a
         // successfully published sibling. Finalize and broadcast that sibling
@@ -5881,7 +7268,13 @@ impl AppClient {
         }
     }
 
-    #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "only tests and the test-support feature drive this direct client call"
+        )
+    )]
     pub async fn react_to_message(
         &mut self,
         group_id: &GroupId,
@@ -5911,6 +7304,8 @@ impl AppClient {
     where
         F: FnMut(crate::AppProjectionUpdate),
     {
+        let group_id = &self.resolve_group_id(group_id)?;
+        self.ensure_chat_hydrated(group_id)?;
         self.ensure_group_application_messages_allowed(group_id)?;
         crate::messages::validate_reaction_content(emoji)?;
         if !attachments.is_empty() {
@@ -5972,7 +7367,13 @@ impl AppClient {
         Ok(summary)
     }
 
-    #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "only tests and the test-support feature drive this direct client call"
+        )
+    )]
     pub async fn report_message(
         &mut self,
         group_id: &GroupId,
@@ -5993,7 +7394,13 @@ impl AppClient {
             .await?;
         Ok(summary)
     }
-    #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "only tests and the test-support feature drive this direct client call"
+        )
+    )]
     pub async fn dismiss_reports(
         &mut self,
         group_id: &GroupId,
@@ -6016,7 +7423,13 @@ impl AppClient {
     /// own chat. Otherwise delete one's own target with kind 5. A non-admin
     /// targeting another account's known message receives an error before send.
     /// Older clients may retain content removed by kind 4891.
-    #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "only tests and the test-support feature drive this direct client call"
+        )
+    )]
     pub async fn delete_message(
         &mut self,
         group_id: &GroupId,
@@ -6049,12 +7462,11 @@ impl AppClient {
             media_ciphertext_sha256: Vec::new(),
             erasure_pending: false,
         };
-        let group_id_hex = hex::encode(group_id.as_slice());
-        let failed = self
-            .app
-            .account_storage(&self.state.label)?
-            .app_storage()
-            .timeline_message(&group_id_hex, message_id_hex)?
+        let head = self.resolve_group_id(group_id)?;
+        let head_hex = hex::encode(head.as_slice());
+        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let failed = storage
+            .timeline_message(&head_hex, message_id_hex)?
             .is_some_and(|row| {
                 row.direction == "sent"
                     && row.source_message_id_hex.is_none()
@@ -6067,16 +7479,20 @@ impl AppClient {
         // A failed verdict is not always final: an intent the engine still
         // queues, or a fanout it still retries, can publish the message later
         // (`revive_published_local_send`). The engine cannot cancel one, so
-        // discard waits until the group's sends settle.
-        if self.runtime.has_queued_outbound_intents(group_id)?
-            || self.runtime.has_pending_outbound_fanouts(group_id)?
+        // discard waits until the sends of the `ReInit` hop it was made in settle.
+        let origin = match storage.message_origin_group_id_hex(&head_hex, message_id_hex)? {
+            Some(origin) if origin != head_hex => GroupId::new(hex::decode(origin)?),
+            _ => head.clone(),
+        };
+        if self.runtime.has_queued_outbound_intents(&origin)?
+            || self.runtime.has_pending_outbound_fanouts(&origin)?
         {
             return Ok(unchanged(crate::DiscardFailedSendOutcome::StillSending));
         }
         Ok(
             match self
                 .app
-                .discard_failed_send(&self.state.label, &group_id_hex, message_id_hex)?
+                .discard_failed_send(&self.state.label, &head_hex, message_id_hex)?
             {
                 Some((pruned, update)) => {
                     on_projection(update);
@@ -6094,7 +7510,13 @@ impl AppClient {
     /// Submit exactly the selected composer revision. Media references must be
     /// prepared in selected attachment order. Durable outbox acceptance clears
     /// only that revision; a later delivery error does not restore the composer.
-    #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "only tests and the test-support feature drive this direct client call"
+        )
+    )]
     pub async fn send_message_draft(
         &mut self,
         group: &GroupId,
@@ -6114,6 +7536,8 @@ impl AppClient {
     where
         F: FnMut(crate::AppProjectionUpdate),
     {
+        let group = &self.resolve_group_id(group)?;
+        self.ensure_chat_hydrated(group)?;
         self.ensure_group_application_messages_allowed(group)?;
         let selected = self
             .app
@@ -6253,7 +7677,13 @@ impl AppClient {
         Ok(pin)
     }
 
-    #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "only tests and the test-support feature drive this direct client call"
+        )
+    )]
     pub async fn send_media_attachments(
         &mut self,
         group_id: &GroupId,
@@ -6273,6 +7703,7 @@ impl AppClient {
         caption: Option<String>,
         message_tags: Vec<Vec<String>>,
     ) -> Result<SendSummary, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group_application_messages_allowed(group_id)?;
         self.sync_runtime_groups_for_send("send_tagged_media", Some(group_id))
             .await?;
@@ -6300,6 +7731,7 @@ impl AppClient {
         group_id: &GroupId,
         reference: &MediaAttachmentReference,
     ) -> Result<Vec<String>, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group_application_messages_allowed(group_id)?;
         self.sync_runtime_groups_for_send("build_media_imeta_tag", Some(group_id))
             .await?;
@@ -6313,7 +7745,13 @@ impl AppClient {
 
     /// Stage every body in the media store, upload, then send. A body the
     /// disk cannot hold fails with the storage-full error before any upload.
-    #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "only tests and the test-support feature drive this direct client call"
+        )
+    )]
     pub async fn upload_media(
         &mut self,
         group_id: &GroupId,
@@ -6336,7 +7774,13 @@ impl AppClient {
     /// Cheap exclusive-client setup for an encrypted-media upload. The returned
     /// HTTP job must run without holding `&mut AppClient` so the account worker
     /// can keep polling inbound delivery.
-    #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "only tests and the test-support feature drive this direct client call"
+        )
+    )]
     pub(crate) async fn prepare_encrypted_media_upload(
         &mut self,
         group_id: &GroupId,
@@ -6354,9 +7798,79 @@ impl AppClient {
         group_id: &GroupId,
         request: crate::media::file_transfer::MediaUploadPayload,
     ) -> Result<(EncryptedMediaUploadHttp, EncryptedMediaUploadFinish), AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
+        self.ensure_chat_hydrated(group_id)?;
         self.ensure_group_application_messages_allowed(group_id)?;
         self.sync_runtime_groups_for_send("prepare_encrypted_media_upload_payload", Some(group_id))
             .await?;
+        let server = request.server().clone();
+        let (policy, default_endpoints) =
+            self.media_upload_endpoints(group_id, server.is_some())?;
+        let allow_loopback = self.app.allow_loopback_blob_endpoints();
+        let (source_epoch, media_secret) = self.encrypted_media_secret(group_id)?;
+        // No await or engine mutation separates these reads on the worker.
+        // Both methods include a pending commit's epoch, if one exists.
+        let source_pin = self.runtime.epoch_pin(group_id)?;
+        crate::messages::validate_message_tags(request.tags())?;
+        let message_tags = request.tags().to_vec();
+        let should_send = request.send();
+        let caption = request.caption().clone();
+        request.validate()?;
+        let (control, rules) = match &request {
+            crate::media::file_transfer::MediaUploadPayload::Files(_, control) => {
+                (Some(control.clone()), crate::media::UploadRules::File)
+            }
+            crate::media::file_transfer::MediaUploadPayload::Bytes(_) => {
+                (None, crate::media::UploadRules::Bytes)
+            }
+        };
+        let storage = self.app.account_storage(&self.state.label)?;
+        let media = self.app.account_media_store(&self.state.label, &storage)?;
+        let account_dir = self.app.account_dir(&self.state.label);
+        let fallback_policy =
+            crate::runtime::attachment_controls::default_policy(&self.app.inner.config);
+        Ok((
+            EncryptedMediaUploadHttp {
+                app: self.app.clone(),
+                account_label: self.state.label.clone(),
+                request,
+                source_epoch,
+                source_epoch_identity: hex::encode(source_pin.identity),
+                media_secret: media_secret.clone(),
+                version: policy.version,
+                default_endpoints,
+                allowed_locator_kinds: policy.allowed_locator_kinds,
+                allow_loopback_http: allow_loopback,
+                transport: self.blossom_http_transport.clone(),
+                storage,
+                media,
+                account_dir,
+                fallback_policy,
+                tasks: crate::runtime::account_worker::WorkerTaskScope::new(),
+                retention_group: group_id.clone(),
+            },
+            EncryptedMediaUploadFinish {
+                group_id: group_id.clone(),
+                source_epoch,
+                media_secret,
+                should_send,
+                caption,
+                message_tags,
+                control,
+                server,
+                reuploads: 0,
+                rules,
+            },
+        ))
+    }
+
+    /// The group's media policy and the default Blossom endpoints an upload
+    /// tries, in policy order; none when the request names its own server.
+    fn media_upload_endpoints(
+        &self,
+        group_id: &GroupId,
+        has_explicit_server: bool,
+    ) -> Result<(crate::groups::AppEncryptedMediaPolicy, Vec<AppBlobEndpoint>), AppError> {
         let policy = self.encrypted_media_policy_for_group(group_id)?;
         // `upload_encrypted_media` always performs Blossom upload semantics and
         // emits a `blossom-v1` locator, so every default upload candidate MUST be
@@ -6379,77 +7893,121 @@ impl AppClient {
                 "group policy has no usable Blossom endpoint for upload".into(),
             ));
         }
-        let has_explicit_server = request.server().is_some();
-        let default_endpoints = if has_explicit_server {
-            Vec::new()
-        } else {
-            let endpoints = policy
-                .default_blob_endpoints
-                .iter()
-                .filter(|endpoint| {
-                    endpoint.locator_kind == BLOSSOM_LOCATOR_KIND_V1
-                        && (allow_loopback || !is_loopback_http_endpoint(&endpoint.base_url))
-                })
-                .cloned()
-                .collect::<Vec<_>>();
-            if endpoints.is_empty() {
-                return Err(AppError::InvalidEncryptedMedia(
-                    "group policy has no usable Blossom endpoint for upload".into(),
-                ));
-            }
-            endpoints
+        if has_explicit_server {
+            return Ok((policy, Vec::new()));
+        }
+        let endpoints = policy
+            .default_blob_endpoints
+            .iter()
+            .filter(|endpoint| {
+                endpoint.locator_kind == BLOSSOM_LOCATOR_KIND_V1
+                    && (allow_loopback || !is_loopback_http_endpoint(&endpoint.base_url))
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        if endpoints.is_empty() {
+            return Err(AppError::InvalidEncryptedMedia(
+                "group policy has no usable Blossom endpoint for upload".into(),
+            ));
+        }
+        Ok((policy, endpoints))
+    }
+
+    /// When the group moved to another epoch or branch while a completed
+    /// upload was on the network, its references would be refused as stale
+    /// (mdk#2158). Prepare encrypting the staged bodies again at the current
+    /// epoch, and point `finish` at it, up to [`MAX_EPOCH_REUPLOADS`] times.
+    /// When a `ReInit` replaced the group meanwhile, the current epoch is the
+    /// successor's, the chat's lineage head, and `finish` moves there with
+    /// the staging (mdk#4194).
+    /// `None` when the references are still current. Once the bound is spent
+    /// the upload fails as stale, so no caller gets references it cannot send.
+    /// Once the caller stopped waiting (`caller_waiting` false), an
+    /// upload-only result has no one to receive it and is not uploaded again,
+    /// while an upload that sends still is: dropping the wait is not a
+    /// cancellation, so the message goes out either way.
+    pub(crate) fn prepare_reupload_after_epoch_change(
+        &mut self,
+        finish: &mut EncryptedMediaUploadFinish,
+        result: &MediaUploadResult,
+        caller_waiting: bool,
+    ) -> Result<Option<StagedReupload>, AppError> {
+        if !caller_waiting && !finish.should_send {
+            return Ok(None);
+        }
+        let group_id = self.resolve_group_id(&finish.group_id)?;
+        let Some(uploaded) = result
+            .attachments
+            .first()
+            .and_then(|attachment| attachment.reference.upload_epoch_pin())
+        else {
+            return Ok(None);
         };
-        let (source_epoch, media_secret) = self.encrypted_media_secret(group_id)?;
-        // No await or engine mutation separates these reads on the worker.
-        // Both methods include a pending commit's epoch, if one exists.
-        let source_pin = self.runtime.epoch_pin(group_id)?;
-        let account = self.app.account_home().account(&self.state.label)?;
-        let signer = self.app.account_signer_for_summary(&account)?;
-        crate::messages::validate_message_tags(request.tags())?;
-        let message_tags = request.tags().to_vec();
-        let should_send = request.send();
-        let caption = request.caption().clone();
-        request.validate()?;
-        let control = match &request {
-            crate::media::file_transfer::MediaUploadPayload::Files(_, control) => {
-                Some(control.clone())
-            }
-            crate::media::file_transfer::MediaUploadPayload::Bytes(_) => None,
-        };
+        // A group that ended, is disbanding, or that this device cannot read
+        // as live (quarantined) has no epoch to upload at, and once a disband
+        // settles no MLS state to read one from: leave the result as it is,
+        // so a send reports the group's state, as it does for an upload no
+        // commit overtook. A group only seeded at open is hydrated first, as
+        // the worker hydrates a group before it acts on it.
+        let _ = self.runtime.ensure_group_hydrated(&group_id);
+        let live = self
+            .runtime
+            .group_record(&group_id)
+            .is_ok_and(|group| !group.is_terminal());
+        if !live || self.runtime.disbanding_in_progress(&group_id)? {
+            return Ok(None);
+        }
+        let current = self.runtime.epoch_pin(&group_id)?;
+        if current == uploaded {
+            return Ok(None);
+        }
+        // A host's cancellation wins over a spent bound, as it does at
+        // admission (`finish_encrypted_media_upload`).
+        if let Some(control) = &finish.control {
+            control.check()?;
+        }
+        if finish.reuploads >= MAX_EPOCH_REUPLOADS {
+            return Err(AppError::MediaReferenceStaleEpoch {
+                source_epoch: uploaded.epoch.0,
+                current_epoch: current.epoch.0,
+            });
+        }
+        // Spend no transfer on a group that no longer takes messages.
+        self.ensure_group_application_messages_allowed(&group_id)?;
+        let (policy, default_endpoints) =
+            self.media_upload_endpoints(&group_id, finish.server.is_some())?;
+        let (source_epoch, media_secret) = self.encrypted_media_secret(&group_id)?;
+        // As in prepare: no await or engine mutation separates these reads.
+        let source_pin = self.runtime.epoch_pin(&group_id)?;
         let storage = self.app.account_storage(&self.state.label)?;
         let media = self.app.account_media_store(&self.state.label, &storage)?;
-        let account_dir = self.app.account_dir(&self.state.label);
-        let fallback_policy =
-            crate::runtime::attachment_controls::default_policy(&self.app.inner.config);
-        Ok((
-            EncryptedMediaUploadHttp {
-                request,
-                source_epoch,
-                source_epoch_identity: hex::encode(source_pin.identity),
-                media_secret: media_secret.clone(),
-                nostr_signer: signer.as_nostr_signer(),
-                version: policy.version,
-                default_endpoints,
-                allowed_locator_kinds: policy.allowed_locator_kinds,
-                allow_loopback_http: allow_loopback,
-                transport: self.blossom_http_transport.clone(),
-                storage,
-                media,
-                account_dir,
-                fallback_policy,
-                tasks: crate::runtime::account_worker::WorkerTaskScope::new(),
-                retention_group: group_id.clone(),
-            },
-            EncryptedMediaUploadFinish {
-                group_id: group_id.clone(),
-                source_epoch,
-                media_secret,
-                should_send,
-                caption,
-                message_tags,
-                control,
-            },
-        ))
+        finish.group_id = group_id.clone();
+        finish.source_epoch = source_epoch;
+        finish.media_secret = media_secret.clone();
+        finish.reuploads += 1;
+        tracing::info!(
+            target: "marmot_app::media",
+            method = "reupload_after_epoch_change",
+            attempt = finish.reuploads,
+            attachments = result.attachments.len(),
+            "upload overtaken by an epoch change; uploading again"
+        );
+        Ok(Some(StagedReupload {
+            group_id_hex: hex::encode(group_id.as_slice()),
+            source_epoch,
+            source_epoch_identity: hex::encode(source_pin.identity),
+            media_secret,
+            version: policy.version,
+            default_endpoints,
+            allowed_locator_kinds: policy.allowed_locator_kinds,
+            allow_loopback_http: self.app.allow_loopback_blob_endpoints(),
+            server: finish.server.clone(),
+            transport: self.blossom_http_transport.clone(),
+            storage,
+            media,
+            control: finish.control.clone(),
+            rules: finish.rules,
+        }))
     }
 
     /// Complete a successful upload. `uploads` keeps owning the staged
@@ -6529,7 +8087,13 @@ impl AppClient {
         Ok((result, None))
     }
 
-    #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "only tests and the test-support feature drive this direct client call"
+        )
+    )]
     pub async fn download_media(
         &mut self,
         group_id: &GroupId,
@@ -6541,6 +8105,45 @@ impl AppClient {
             .await
     }
 
+    /// Refuse a one-shot media fetch with [`AppError::HeldForBlockedAccount`]
+    /// while this account blocks the author of the message carrying
+    /// `reference` (mdk#4230): `message_id_hex` when the caller names it,
+    /// which must be a stored message whose tags carry the reference, or
+    /// otherwise any message of the chat whose attachment history names the
+    /// reference's ciphertext. Fails closed as `MediaUnfetchable` when no such
+    /// carrier is stored, since then its author cannot be checked. Reads the
+    /// block list now: callers check right before the fetch starts.
+    pub(crate) fn ensure_media_author_not_blocked(
+        &self,
+        group_id: &GroupId,
+        message_id_hex: Option<&str>,
+        reference: &MediaAttachmentReference,
+    ) -> Result<(), AppError> {
+        let storage = self.app.account_storage(&self.state.label)?;
+        let app = storage.app_storage();
+        let group_id_hex = hex::encode(group_id.as_slice());
+        let blocked = match message_id_hex {
+            Some(message) => app.message_carrier_author_blocked(
+                &group_id_hex,
+                message,
+                reference.source_epoch,
+                &reference.ciphertext_sha256,
+            )?,
+            None => app.attachment_ciphertext_author_blocked(
+                &group_id_hex,
+                reference.source_epoch,
+                &reference.ciphertext_sha256,
+            )?,
+        };
+        match blocked {
+            Some(false) => Ok(()),
+            Some(true) => Err(AppError::HeldForBlockedAccount),
+            None => Err(AppError::MediaUnfetchable(
+                "the attachment's message is not stored in this chat".into(),
+            )),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn prepare_background_attachment_download(
         &self,
@@ -6549,7 +8152,7 @@ impl AppClient {
         max_bytes: u64,
     ) -> Result<Option<EncryptedMediaDownloadHttp>, AppError> {
         self.prepare_background_attachment_download_for_message(
-            group_id, None, reference, max_bytes,
+            group_id, None, reference, max_bytes, true,
         )
     }
 
@@ -6560,13 +8163,47 @@ impl AppClient {
     /// Without a cached secret, only the key a sibling sent with this very
     /// message (`message_id_hex`, when this device imported it) opens it; a
     /// message this device received waits for its secret.
+    fn resolve_message_origin_group_id(
+        &self,
+        head_group_id: &GroupId,
+        message_id_hex: Option<&str>,
+    ) -> Result<GroupId, AppError> {
+        let Some(message_id_hex) = message_id_hex else {
+            return Ok(head_group_id.clone());
+        };
+        let head_hex = hex::encode(head_group_id.as_slice());
+        if let Some(origin_hex) = self
+            .app
+            .account_storage(&self.state.label)?
+            .app_storage()
+            .message_origin_group_id_hex(&head_hex, message_id_hex)?
+        {
+            return Ok(GroupId::new(hex::decode(&origin_hex)?));
+        }
+        Ok(head_group_id.clone())
+    }
+
+    fn deployment_trusted_blob_endpoints(&self) -> Vec<AppBlobEndpoint> {
+        self.app
+            .deployment()
+            .new_group_media_endpoints
+            .iter()
+            .map(|base_url| AppBlobEndpoint {
+                locator_kind: BLOSSOM_LOCATOR_KIND_V1.to_owned(),
+                base_url: base_url.clone(),
+            })
+            .collect()
+    }
+
     pub(crate) fn prepare_background_attachment_download_for_message(
         &self,
         group_id: &GroupId,
         message_id_hex: Option<&str>,
         reference: MediaAttachmentReference,
         max_bytes: u64,
+        allow_untrusted_locators: bool,
     ) -> Result<Option<EncryptedMediaDownloadHttp>, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         let policy = self
             .state
@@ -6578,14 +8215,15 @@ impl AppClient {
             .endpoint_policy()?;
         let version = EncryptedMediaVersion::parse(&reference.version)?;
         let storage = self.app.account_storage(&self.state.label)?;
+        let origin_group_id = self.resolve_message_origin_group_id(group_id, message_id_hex)?;
         let secret = if storage
             .app_storage()
             .encrypted_media_epoch_secret_may_be_served(
-                &hex::encode(group_id.as_slice()),
+                &hex::encode(origin_group_id.as_slice()),
                 reference.source_epoch,
             )? {
             self.cached_encrypted_media_epoch_secret(
-                group_id,
+                &origin_group_id,
                 version.component_id(),
                 reference.source_epoch,
             )?
@@ -6595,7 +8233,7 @@ impl AppClient {
         let key = match secret {
             Some(secret) => MediaDownloadKey::EpochSecret(SecretBytes::new(secret)),
             None => match message_id_hex
-                .map(|message| self.imported_media_file_key(group_id, message, &reference))
+                .map(|message| self.imported_media_file_key(&origin_group_id, message, &reference))
                 .transpose()?
                 .flatten()
             {
@@ -6606,7 +8244,9 @@ impl AppClient {
         Ok(Some(EncryptedMediaDownloadHttp {
             reference,
             key,
+            trusted_blob_endpoints: self.deployment_trusted_blob_endpoints(),
             default_blob_endpoints: policy.default_blob_endpoints,
+            allow_untrusted_locators,
             allowed_locator_kinds: policy.allowed_locator_kinds,
             transport: self
                 .blossom_http_transport
@@ -6629,17 +8269,20 @@ impl AppClient {
         message_id_hex: &str,
         reference: &MediaAttachmentReference,
     ) -> Result<(), AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
+        let origin_group_id =
+            self.resolve_message_origin_group_id(group_id, Some(message_id_hex))?;
         let component_id = EncryptedMediaVersion::parse(&reference.version)?.component_id();
         match self.encrypted_media_secret_if_available(
-            group_id,
+            &origin_group_id,
             reference.source_epoch,
             component_id,
         )? {
             EpochMediaSecret::Available(_) => Ok(()),
             EpochMediaSecret::Unavailable(_)
                 if self
-                    .imported_media_file_key(group_id, message_id_hex, reference)?
+                    .imported_media_file_key(&origin_group_id, message_id_hex, reference)?
                     .is_some() =>
             {
                 Ok(())
@@ -6672,13 +8315,31 @@ impl AppClient {
         group_id: &GroupId,
         reference: MediaAttachmentReference,
     ) -> Result<EncryptedMediaDownloadHttp, AppError> {
-        self.ensure_group(group_id)?;
+        let group_id = &self.resolve_group_id(group_id)?;
+        self.ensure_chat_hydrated(group_id)?;
         let policy = self.encrypted_media_policy_for_group(group_id)?;
         // The current group policy governs fetch endpoints, but the retained
         // attachment's own version governs KDF/AAD and which versioned cache
         // row contains its source-epoch exporter. Adopted V1 -> V2 migration
         // deliberately leaves historical V1 references as V1.
         let reference_version = EncryptedMediaVersion::parse(&reference.version)?;
+        // Secrets are keyed by the ReInit hop the message was sent in, and
+        // epochs restart at each ReInit, so the hop comes from the chat's
+        // attachment history; the head when no earlier hop names this file.
+        let ciphertext_sha256 = reference.ciphertext_sha256.to_ascii_lowercase();
+        let key_group_id = match self
+            .app
+            .account_storage(&self.state.label)?
+            .app_storage()
+            .attachment_ciphertext_hop(
+                &hex::encode(group_id.as_slice()),
+                reference.source_epoch,
+                &ciphertext_sha256,
+            )? {
+            Some(hop) => GroupId::new(hex::decode(hop)?),
+            None => group_id.clone(),
+        };
+        let group_id = &key_group_id;
         // The host names no message, so an imported message's file opens with
         // the chat's one imported key for its ciphertext (mdk#2628 4.2a), and
         // only when the epoch's secret is unavailable here.
@@ -6694,7 +8355,7 @@ impl AppClient {
                 .app_storage()
                 .imported_media_file_key_for_ciphertext(
                     &hex::encode(group_id.as_slice()),
-                    &reference.ciphertext_sha256.to_ascii_lowercase(),
+                    &ciphertext_sha256,
                 )? {
                 Some(key) => MediaDownloadKey::File(key),
                 None => return Err(error),
@@ -6703,7 +8364,9 @@ impl AppClient {
         Ok(EncryptedMediaDownloadHttp {
             reference,
             key,
+            trusted_blob_endpoints: self.deployment_trusted_blob_endpoints(),
             default_blob_endpoints: policy.default_blob_endpoints,
+            allow_untrusted_locators: true,
             allowed_locator_kinds: policy.allowed_locator_kinds,
             transport: self.blossom_http_transport.clone(),
         })
@@ -6727,6 +8390,7 @@ impl AppClient {
         observed
             .run_async(
                 boxed(move || async move {
+                    let group_id = &self.resolve_group_id(group_id)?;
                     self.ensure_group_application_messages_allowed(group_id)?;
                     self.ensure_group_commit_admitted(group_id)?;
                     let audit_context = Self::local_human_action_context(
@@ -6755,26 +8419,15 @@ impl AppClient {
                     };
                     let component = AppGroupImageComponent::new(input);
                     let data = hex::decode(&component.data_hex)?;
+                    let update = AppComponentData {
+                        component_id: GROUP_BLOSSOM_IMAGE_COMPONENT_ID,
+                        data,
+                    };
                     let effects = self
-                        .runtime
-                        .send_host_change_with_audit_context(
-                            SendIntent::UpdateAppComponents {
-                                group_id: group_id.clone(),
-                                updates: vec![AppComponentData {
-                                    component_id: GROUP_BLOSSOM_IMAGE_COMPONENT_ID,
-                                    data,
-                                }],
-                            },
-                            audit_context.clone(),
-                        )
+                        .send_app_component_update(group_id, update, audit_context)
                         .await?;
-                    self.observe_recovery_evidence_then_fail_if_publish_failed(&effects)
-                        .await?;
-                    self.record_human_action_succeeded(group_id, &audit_context, &effects);
-                    self.remember_published_reports(&effects);
                     let summary = send_summary_from_effects(&effects);
-                    self.refresh_group(group_id);
-                    self.save_state_with_pending_local_group_deletion_frontier_clears()?;
+                    self.refresh_and_save_group(group_id)?;
                     Ok(summary)
                 }),
                 marmot_observability::success_or_failure,
@@ -6786,6 +8439,7 @@ impl AppClient {
         &mut self,
         group_id: &GroupId,
     ) -> Result<GroupImageDownloadHttp, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         self.sync_runtime_groups_for_send("prepare_group_image_download", Some(group_id))
             .await?;
@@ -6801,7 +8455,13 @@ impl AppClient {
     /// and `content` pass through verbatim; kinds MDK owns (chat, reaction,
     /// edit, delete, agent, group system, push token, device group) are
     /// rejected so an app cannot forge protocol events.
-    #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "only tests and the test-support feature drive this direct client call"
+        )
+    )]
     pub async fn send_custom_event(
         &mut self,
         group_id: &GroupId,
@@ -6834,6 +8494,7 @@ impl AppClient {
         observed
             .run_async(
                 boxed(move || async move {
+                    let group_id = &self.resolve_group_id(group_id)?;
                     self.ensure_group(group_id)?;
 
                     // Unlike a send, a convergence retry needs live subscriptions, and its
@@ -6903,6 +8564,7 @@ impl AppClient {
                         ));
                     }
                     validate_group_profile(name.unwrap_or(""), description.unwrap_or(""))?;
+                    let group_id = &self.resolve_group_id(group_id)?;
                     self.ensure_group(group_id)?;
                     self.ensure_group_commit_admitted(group_id)?;
                     let mut fields = Vec::new();
@@ -6932,26 +8594,95 @@ impl AppClient {
                             audit_context.clone(),
                         )
                         .await?;
-                    self.observe_recovery_evidence_then_fail_if_publish_failed(&effects)
-                        .await?;
-                    self.record_human_action_succeeded(group_id, &audit_context, &effects);
-                    self.remember_published_reports(&effects);
-                    let group_metadata = self.runtime.group_record(group_id).ok();
-                    let projection =
-                        self.event_group_projection(group_id, group_metadata.as_ref())?;
-                    add_group(
-                        &mut self.state,
-                        group_id,
-                        &projection,
-                        GroupConfirmationProjection::Preserve,
-                    );
-                    self.mark_group_projection_dirty(group_id);
-                    self.save_state_with_pending_local_group_deletion_frontier_clears()?;
+                    self.observe_recovery_evidence_then_fail_if_publish_failed_and_finish_sync(
+                        &effects,
+                        |this| {
+                            this.record_human_action_succeeded(group_id, &audit_context, &effects);
+                            this.remember_published_reports(&effects);
+                            let group_metadata = this.runtime.group_record(group_id).ok();
+                            let projection =
+                                this.event_group_projection(group_id, group_metadata.as_ref())?;
+                            add_group(
+                                &mut this.state,
+                                group_id,
+                                &projection,
+                                GroupConfirmationProjection::Preserve,
+                            );
+                            this.mark_group_projection_dirty(group_id);
+                            Ok(())
+                        },
+                    )
+                    .await?;
                     Ok(send_summary_from_effects(&effects))
                 }),
                 marmot_observability::success_or_failure,
             )
             .await
+    }
+
+    fn ensure_chat_hydrated(&mut self, group_id: &GroupId) -> Result<(), AppError> {
+        self.ensure_group(group_id)?;
+        if !self.runtime.ensure_group_hydrated(group_id)?
+            || group_is_quarantined(&self.runtime, group_id)
+        {
+            return Err(AppError::UnknownGroup(hex::encode(group_id.as_slice())));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn resolve_group_id(&self, group_id: &GroupId) -> Result<GroupId, AppError> {
+        if self.engine_storage.is_closed()
+            || self
+                .app
+                .inner
+                .storage_closed
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(group_id.clone());
+        }
+        let requested_hex = hex::encode(group_id.as_slice());
+        let chain = self
+            .app
+            .account_storage(&self.state.label)?
+            .app_storage()
+            .reinit_lineage_chain_hex_rw(&requested_hex)?;
+        for hop_hex in chain.into_iter().rev() {
+            if self.state.groups.get_hex(&hop_hex).is_some()
+                && let Ok(bytes) = hex::decode(&hop_hex)
+            {
+                return Ok(GroupId::new(bytes));
+            }
+        }
+        Ok(group_id.clone())
+    }
+
+    fn resolve_group_chain_hex(&self, group_id: &GroupId) -> Result<Vec<String>, AppError> {
+        let mut chain = Vec::new();
+        let mut seen = HashSet::new();
+        let mut push_hex = |hex_id: String| {
+            if seen.insert(hex_id.clone()) {
+                chain.push(hex_id);
+            }
+        };
+        let head = self.resolve_group_id(group_id)?;
+        let head_hex = hex::encode(head.as_slice());
+        if !self
+            .app
+            .inner
+            .storage_closed
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            for hop_hex in self
+                .app
+                .account_storage(&self.state.label)?
+                .app_storage()
+                .reinit_lineage_chain_hex_rw(&head_hex)?
+            {
+                push_hex(hop_hex);
+            }
+        }
+        push_hex(hex::encode(group_id.as_slice()));
+        Ok(chain)
     }
 
     fn ensure_group(&self, group_id: &GroupId) -> Result<(), AppError> {
@@ -6969,6 +8700,7 @@ impl AppClient {
     /// consumes the acknowledgement whether or not it commits. Returns `false`, recording
     /// nothing, when the group is not catching up.
     pub fn acknowledge_group_catching_up(&mut self, group_id: &GroupId) -> Result<bool, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         let epoch = self.runtime.group_record(group_id)?.epoch;
         let now_ms = recovery::wall_now_ms()?;
@@ -7155,6 +8887,7 @@ impl AppClient {
         &mut self,
         group_id: &GroupId,
     ) -> Result<bool, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         let (undelivered, _) = self.runtime.undelivered_commits_in(group_id, None)?;
         if undelivered.is_empty() {
@@ -7180,6 +8913,7 @@ impl AppClient {
         &self,
         group_id: &GroupId,
     ) -> Result<Vec<crate::GroupChangeNotDelivered>, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         Ok(self
             .runtime
@@ -7198,6 +8932,7 @@ impl AppClient {
         commit_id_hex: &str,
     ) -> Result<bool, AppError> {
         let commit_id = cgka_traits::MessageId::new(hex::decode(commit_id_hex)?);
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         Ok(self
             .runtime
@@ -7212,6 +8947,7 @@ impl AppClient {
         &self,
         group_id: &GroupId,
     ) -> Result<Option<crate::GroupPendingCommit>, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         Ok(self
             .runtime
@@ -7229,6 +8965,7 @@ impl AppClient {
         &self,
         group_id: &GroupId,
     ) -> Result<Option<crate::GroupCommitDelivery>, AppError> {
+        let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
         Ok(self.group_commit_delivery_until(group_id, None)?.0)
     }
@@ -7387,6 +9124,7 @@ impl AppClient {
             crate::ProductUnit::Action,
         );
         let work = || -> Result<AppGroupRecord, AppError> {
+            let group_id = &self.resolve_group_id(group_id)?;
             let group_id_hex = hex::encode(group_id.as_slice());
             let group = self
                 .state
@@ -7799,6 +9537,19 @@ impl AppClient {
         Ok(Some(component))
     }
 
+    /// A projected chat keeps its current and prior routes from disk while it
+    /// is seeded, unless the durable engine record says this device departed.
+    /// Read the marker without loading MLS or draining any recovered work.
+    fn prune_seeded_terminal_routes(&self, routing: &AppTransportRouting) -> Result<(), AppError> {
+        use cgka_traits::storage::GroupStorage as _;
+        for group_id in self.runtime.unhydrated_group_ids() {
+            if self.engine_storage.get_group(&group_id)?.is_terminal() {
+                routing.replace_group_routes(&group_id, Vec::new());
+            }
+        }
+        Ok(())
+    }
+
     /// Reconcile every group's current and still-live prior transport
     /// subscriptions, returning whether any installed route changed.
     pub(crate) fn refresh_group_routes(&mut self) -> Result<GroupRouteRefresh, AppError> {
@@ -7819,17 +9570,18 @@ impl AppClient {
                 continue;
             };
             let group_id = GroupId::new(group_id_bytes);
-            if group_is_terminal(&self.runtime, &group_id) {
+            let Ok(record) = self.runtime.group_record(&group_id) else {
+                continue;
+            };
+            if record.is_terminal() || !group.has_expired_prior_nostr_routes(record.epoch.0) {
                 continue;
             }
             if !self
                 .runtime
                 .has_pending_convergence_inputs(&group_id)
                 .unwrap_or(true)
-                && let Ok(group_record) = self.runtime.group_record(&group_id)
-                && group.has_expired_prior_nostr_routes(group_record.epoch.0)
             {
-                to_prune.push((group_id, group_record.epoch.0));
+                to_prune.push((group_id, record.epoch.0));
             }
         }
         for (group_id, epoch) in to_prune {
@@ -7852,7 +9604,19 @@ impl AppClient {
                 continue;
             };
             let group_id = GroupId::new(group_id_bytes);
-            if group_is_terminal(&self.runtime, &group_id) {
+            let terminal = match self.runtime.group_record(&group_id) {
+                Ok(record) => record.is_terminal(),
+                Err(error)
+                    if matches!(
+                        error.as_engine_error(),
+                        Some(EngineError::GroupNotHydrated(_))
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => false,
+            };
+            if terminal {
                 if self.routing.replace_group_routes(&group_id, Vec::new()) {
                     refresh.routing_changed = true;
                 }
@@ -7883,8 +9647,8 @@ impl AppClient {
     /// which would re-subscribe the removed group.
     pub(crate) fn refresh_routing(&mut self) -> Result<(), AppError> {
         let routing = self.app.routing_for(&self.state)?;
-        self.preserve_local_deleted_group_routes(&routing)?;
-        self.preserve_device_group_routes(&routing)?;
+        self.restore_hidden_group_routes(&routing)?;
+        self.prune_seeded_terminal_routes(&routing)?;
         let mut snapshot = routing.snapshot();
         snapshot
             .group_routes
@@ -8247,9 +10011,10 @@ impl AppClient {
         &self,
         group_id: Option<&GroupId>,
     ) -> Result<Vec<crate::InviteDelivery>, AppError> {
+        let resolved = group_id.map(|id| self.resolve_group_id(id)).transpose()?;
         let deliveries = self
             .runtime
-            .welcome_delivery_outcomes(group_id, None)?
+            .welcome_delivery_outcomes(resolved.as_ref(), None)?
             .into_iter()
             .filter(|invite| {
                 invite

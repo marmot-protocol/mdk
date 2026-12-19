@@ -5,11 +5,12 @@ use std::collections::{HashMap, HashSet};
 use marmot_app::{
     AppAccountDevicesActivation, AppBlobEndpoint, AppDisbandFailureReason, AppDisbandRequest,
     AppGroupAdminPolicyComponent, AppGroupConversationSnapshot, AppGroupEncryptedMediaComponent,
-    AppGroupHydrationQuarantineReason, AppGroupLifecycleState, AppGroupMemberIds,
-    AppGroupMemberRecord, AppGroupMlsState, AppGroupNostrRoutingComponent,
+    AppGroupEncryptionStatus, AppGroupHydrationQuarantineReason, AppGroupLifecycleState,
+    AppGroupMemberIds, AppGroupMemberRecord, AppGroupMlsState, AppGroupNostrRoutingComponent,
     AppGroupProfileComponent, AppGroupRecord, AppGroupRoster, AppProtocolProfile,
-    AppQuarantinedGroup, CreatedGroup, GroupInviteDeclineResult, account_id_hex_from_ref,
-    npub_for_account_id,
+    AppQuarantinedGroup, AppReInitSuccessorStatus, CreatedGroup, ExternalTreeInviteAcceptOutcome,
+    ExternalTreeInviteHost, GroupInviteDeclineResult, PendingExternalTreeInvite,
+    account_id_hex_from_ref, npub_for_account_id,
 };
 
 use super::account::SendSummaryFfi;
@@ -146,6 +147,10 @@ pub enum InviteDeliveryProblemFfi {
     /// lookup of their inbox relay list failed (no relay answered in full or
     /// in time). MDK looks it up again at its next retry.
     InboxLookupFailed,
+    /// Every relay tried refused the Welcome because it did not meet the
+    /// relay's NIP-13 proof-of-work requirement (even after MDK's bounded PoW
+    /// retry).
+    ProofOfWorkRequired,
 }
 
 /// Why an invite is no longer owed.
@@ -224,6 +229,7 @@ impl From<marmot_app::WelcomeDeliveryProblem> for InviteDeliveryProblemFfi {
             Problem::TooLarge => Self::TooLarge,
             Problem::KeyPackageRetired => Self::KeyPackageRetired,
             Problem::InboxLookupFailed => Self::InboxLookupFailed,
+            Problem::ProofOfWorkRequired => Self::ProofOfWorkRequired,
         }
     }
 }
@@ -517,12 +523,14 @@ pub struct GroupInviteResultFfi {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum AppInvitePlanSourceFfi {
     Invite,
+    FoundingCreate,
 }
 
 impl From<marmot_app::AppInvitePlanSource> for AppInvitePlanSourceFfi {
     fn from(value: marmot_app::AppInvitePlanSource) -> Self {
         match value {
             marmot_app::AppInvitePlanSource::Invite => Self::Invite,
+            marmot_app::AppInvitePlanSource::FoundingCreate => Self::FoundingCreate,
             _ => Self::Invite,
         }
     }
@@ -531,12 +539,14 @@ impl From<marmot_app::AppInvitePlanSource> for AppInvitePlanSourceFfi {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum AppInviteTreeModeFfi {
     Inline,
+    Reference,
 }
 
 impl From<marmot_app::AppInviteTreeMode> for AppInviteTreeModeFfi {
     fn from(value: marmot_app::AppInviteTreeMode) -> Self {
         match value {
             marmot_app::AppInviteTreeMode::Inline => Self::Inline,
+            marmot_app::AppInviteTreeMode::Reference => Self::Reference,
             _ => Self::Inline,
         }
     }
@@ -650,6 +660,8 @@ pub enum AppInvitePlanMemberFailureFfi {
     GroupTerminal,
     GroupUnavailable,
     NoUsableRelay,
+    MissingRequiredCapabilities,
+    BlobUploadFailed,
     StageFailed,
 }
 
@@ -674,6 +686,8 @@ impl From<marmot_app::AppInvitePlanMemberFailure> for AppInvitePlanMemberFailure
             Failure::GroupTerminal => Self::GroupTerminal,
             Failure::GroupUnavailable => Self::GroupUnavailable,
             Failure::NoUsableRelay => Self::NoUsableRelay,
+            Failure::MissingRequiredCapabilities => Self::MissingRequiredCapabilities,
+            Failure::BlobUploadFailed => Self::BlobUploadFailed,
             Failure::StageFailed => Self::StageFailed,
             _ => Self::StageFailed,
         }
@@ -790,6 +804,39 @@ impl From<marmot_app::AppInviteMembersOutcome> for InviteMembersWithPlanResultFf
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct AppExpiredInvitationFfi {
+    pub custody_id: String,
+    pub group_id_hex: String,
+    pub invitee_account_id_hex: String,
+    pub key_package_event_id_hex: String,
+    pub commit_id_hex: Option<String>,
+    pub target_epoch: u64,
+    pub leaf_index: u32,
+    pub is_own_device: bool,
+    pub released_at: u64,
+    pub available_until: u64,
+    pub observed_at: u64,
+}
+
+impl From<marmot_app::AppExpiredInvitation> for AppExpiredInvitationFfi {
+    fn from(value: marmot_app::AppExpiredInvitation) -> Self {
+        Self {
+            custody_id: value.custody_id,
+            group_id_hex: value.group_id_hex,
+            invitee_account_id_hex: value.invitee_account_id_hex,
+            key_package_event_id_hex: value.key_package_event_id_hex,
+            commit_id_hex: value.commit_id_hex,
+            target_epoch: value.target_epoch,
+            leaf_index: value.leaf_index,
+            is_own_device: value.is_own_device,
+            released_at: value.released_at,
+            available_until: value.available_until,
+            observed_at: value.observed_at,
+        }
+    }
+}
+
 /// Canonical create result carrying the exact durable chat-list projection.
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct CreatedGroupFfi {
@@ -863,8 +910,50 @@ pub struct AppGroupRecordFfi {
     pub disband_request: Option<DisbandRequestFfi>,
     /// Hide the composer permanently for this group id when terminal.
     pub disbanded: bool,
+    /// Hide the composer permanently when this group has been upgraded via ReInit.
+    pub reinitialized: bool,
+    /// For a reinitialized group whose successor has not joined on this
+    /// device: the successor's group id, which this chat moves to when it
+    /// joins. `None` otherwise. Once it joins, this id leaves group lists and
+    /// every command given it, `group` included, answers for the successor,
+    /// so a record read by this id then carries the successor's
+    /// `group_id_hex`: move host-local state keyed by this id to that one.
+    pub successor_group_id_hex: Option<String>,
+    /// Where that successor stands, whenever `successor_group_id_hex` is set.
+    /// Show the "successor group not received" notice while it is
+    /// `NotReceived`, with `dismiss_reinit_successor_notice`.
+    pub successor_status: Option<ReInitSuccessorStatusFfi>,
     pub welcomer_account_id_hex: Option<String>,
     pub via_welcome_message_id_hex: Option<String>,
+}
+
+/// Where a reinitialized group's successor stands on this device, while it
+/// has not joined (`features/group-reinit.md`). MDK computes it when the
+/// record is read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum ReInitSuccessorStatusFfi {
+    /// The successor may still arrive. The chat stays read-only meanwhile.
+    Awaiting,
+    /// The successor did not arrive: a day passed since the group was
+    /// reinitialized, or it can no longer arrive. Show the "successor group
+    /// not received" notice and offer `dismiss_reinit_successor_notice`.
+    /// A record read earlier can turn into this without an update, so read
+    /// it again when the chat opens.
+    NotReceived,
+    /// The user dismissed the notice. The chat stays read-only history; the
+    /// successor can no longer be joined, and an ordinary invitation can
+    /// bring the account back. `delete_group_local` removes the chat.
+    Dismissed,
+}
+
+impl From<AppReInitSuccessorStatus> for ReInitSuccessorStatusFfi {
+    fn from(value: AppReInitSuccessorStatus) -> Self {
+        match value {
+            AppReInitSuccessorStatus::Awaiting => Self::Awaiting,
+            AppReInitSuccessorStatus::NotReceived => Self::NotReceived,
+            AppReInitSuccessorStatus::Dismissed => Self::Dismissed,
+        }
+    }
 }
 
 fn profile_ffi_fields(profile: AppGroupProfileComponent) -> (bool, String, String) {
@@ -909,6 +998,9 @@ impl From<AppGroupRecord> for AppGroupRecordFfi {
             disbanding: value.disbanding,
             disband_request: value.disband_request.map(Into::into),
             disbanded: value.disbanded,
+            reinitialized: value.reinitialized,
+            successor_group_id_hex: value.successor_group_id_hex,
+            successor_status: value.successor_status.map(Into::into),
             welcomer_account_id_hex: value.welcomer_account_id_hex,
             via_welcome_message_id_hex: value.via_welcome_message_id_hex,
         }
@@ -1267,6 +1359,81 @@ impl From<GroupInviteDeclineResult> for GroupInviteDeclineResultFfi {
     }
 }
 
+/// Display-safe host an external ratchet-tree invite would contact if accepted.
+/// Show `unicode` beside `ascii` when they differ.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct ExternalTreeInviteHostFfi {
+    pub ascii: String,
+    pub unicode: String,
+}
+
+impl From<ExternalTreeInviteHost> for ExternalTreeInviteHostFfi {
+    fn from(value: ExternalTreeInviteHost) -> Self {
+        Self {
+            ascii: value.ascii,
+            unicode: value.unicode,
+        }
+    }
+}
+
+/// Incoming invite whose external ratchet tree is hosted only outside the
+/// deployment's media servers and awaits explicit user consent before any
+/// external host is contacted.
+///
+/// The `unverified_*` fields cannot be MLS-authenticated until the ratchet tree
+/// is fetched and verified.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct PendingExternalTreeInviteFfi {
+    pub delivery_id_hex: String,
+    pub transport_sender_hex: Option<String>,
+    pub unverified_group_id_hex: Option<String>,
+    pub unverified_group_name: Option<String>,
+    pub unverified_group_description: Option<String>,
+    pub external_hosts: Vec<ExternalTreeInviteHostFfi>,
+    pub blob_size: u32,
+    pub received_at: u64,
+    pub available_until: u64,
+}
+
+impl From<PendingExternalTreeInvite> for PendingExternalTreeInviteFfi {
+    fn from(value: PendingExternalTreeInvite) -> Self {
+        Self {
+            delivery_id_hex: value.delivery_id_hex,
+            transport_sender_hex: value.transport_sender_hex,
+            unverified_group_id_hex: value.unverified_group_id_hex,
+            unverified_group_name: value.unverified_group_name,
+            unverified_group_description: value.unverified_group_description,
+            external_hosts: value.external_hosts.into_iter().map(Into::into).collect(),
+            blob_size: value.blob_size,
+            received_at: value.received_at,
+            available_until: value.available_until,
+        }
+    }
+}
+
+/// Outcome of consenting to fetch an external ratchet-tree invite and
+/// completing the MLS Welcome ingest.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum ExternalTreeInviteAcceptOutcomeFfi {
+    Joined { group_id_hex: String },
+    RejoinOfferCreated { group_id_hex: String },
+    AlreadyProcessed,
+}
+
+impl From<ExternalTreeInviteAcceptOutcome> for ExternalTreeInviteAcceptOutcomeFfi {
+    fn from(value: ExternalTreeInviteAcceptOutcome) -> Self {
+        match value {
+            ExternalTreeInviteAcceptOutcome::Joined { group_id_hex } => {
+                Self::Joined { group_id_hex }
+            }
+            ExternalTreeInviteAcceptOutcome::RejoinOfferCreated { group_id_hex } => {
+                Self::RejoinOfferCreated { group_id_hex }
+            }
+            ExternalTreeInviteAcceptOutcome::AlreadyProcessed => Self::AlreadyProcessed,
+        }
+    }
+}
+
 pub(crate) fn normalize_member_ref_ffi(member_ref: &str) -> Result<MemberRefFfi, MarmotKitError> {
     let canonical = canonical_member_ref_input(member_ref);
     let account_id_hex =
@@ -1427,6 +1594,7 @@ pub(crate) fn group_management_state_ffi(
             GroupLifecycleStateFfi::Recovering => AppGroupLifecycleState::Recovering,
             GroupLifecycleStateFfi::Unrecoverable => AppGroupLifecycleState::Unrecoverable,
             GroupLifecycleStateFfi::Disbanded => AppGroupLifecycleState::Disbanded,
+            GroupLifecycleStateFfi::Reinitialized => AppGroupLifecycleState::Reinitialized,
         },
         unrecoverable: details.group.unrecoverable || details.mls_state.unrecoverable,
         disbanding: details.mls_state.disbanding,
@@ -1487,6 +1655,29 @@ pub(crate) fn group_conversation_snapshot_ffi(
     }
 }
 
+/// Derived encryption classification for a group's active MLS ciphersuite.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, uniffi::Enum)]
+pub enum GroupEncryptionStatusFfi {
+    /// Terminal record (removed, disbanded, or reinitialized) or no live,
+    /// recognized MLS ciphersuite is present.
+    #[default]
+    Unavailable,
+    /// Active group operating on a classical MLS ciphersuite.
+    Classical,
+    /// Active group operating on a post-quantum MLS ciphersuite.
+    PostQuantum,
+}
+
+impl From<AppGroupEncryptionStatus> for GroupEncryptionStatusFfi {
+    fn from(value: AppGroupEncryptionStatus) -> Self {
+        match value {
+            AppGroupEncryptionStatus::Unavailable => Self::Unavailable,
+            AppGroupEncryptionStatus::Classical => Self::Classical,
+            AppGroupEncryptionStatus::PostQuantum => Self::PostQuantum,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum GroupLifecycleStateFfi {
     Stable,
@@ -1495,6 +1686,7 @@ pub enum GroupLifecycleStateFfi {
     Recovering,
     Unrecoverable,
     Disbanded,
+    Reinitialized,
 }
 
 impl From<AppGroupLifecycleState> for GroupLifecycleStateFfi {
@@ -1506,6 +1698,7 @@ impl From<AppGroupLifecycleState> for GroupLifecycleStateFfi {
             AppGroupLifecycleState::Recovering => Self::Recovering,
             AppGroupLifecycleState::Unrecoverable => Self::Unrecoverable,
             AppGroupLifecycleState::Disbanded => Self::Disbanded,
+            AppGroupLifecycleState::Reinitialized => Self::Reinitialized,
         }
     }
 }
@@ -1586,6 +1779,10 @@ pub struct AppGroupMlsStateFfi {
     /// queued meanwhile.
     #[uniffi(default = false)]
     pub convergence_parked: bool,
+    /// Derived encryption classification for the group's active MLS
+    /// ciphersuite. `Unavailable` for terminal records (removed, disbanded, or
+    /// reinitialized) or when no live, recognized MLS ciphersuite is present.
+    pub encryption_status: GroupEncryptionStatusFfi,
 }
 
 impl From<AppGroupMlsState> for AppGroupMlsStateFfi {
@@ -1605,6 +1802,7 @@ impl From<AppGroupMlsState> for AppGroupMlsStateFfi {
             disbanding_blockers: value.disbanding_blockers,
             disband_request: value.disband_request.map(Into::into),
             convergence_parked: value.convergence_parked,
+            encryption_status: value.encryption_status.into(),
         }
     }
 }
@@ -1797,6 +1995,10 @@ mod group_state_tests {
                 AppGroupLifecycleState::Disbanded,
                 GroupLifecycleStateFfi::Disbanded,
             ),
+            (
+                AppGroupLifecycleState::Reinitialized,
+                GroupLifecycleStateFfi::Reinitialized,
+            ),
         ] {
             assert_eq!(GroupLifecycleStateFfi::from(native), expected);
         }
@@ -1808,6 +2010,22 @@ mod group_state_tests {
             AppProtocolProfileFfi::from(AppProtocolProfile::Legacy),
             AppProtocolProfileFfi::Legacy
         ));
+        for (native, expected) in [
+            (
+                AppGroupEncryptionStatus::Unavailable,
+                GroupEncryptionStatusFfi::Unavailable,
+            ),
+            (
+                AppGroupEncryptionStatus::Classical,
+                GroupEncryptionStatusFfi::Classical,
+            ),
+            (
+                AppGroupEncryptionStatus::PostQuantum,
+                GroupEncryptionStatusFfi::PostQuantum,
+            ),
+        ] {
+            assert_eq!(GroupEncryptionStatusFfi::from(native), expected);
+        }
     }
 
     #[test]
@@ -1831,7 +2049,7 @@ mod group_state_tests {
         use cgka_traits::TransportEndpoint;
         use marmot_app::{AccountSetupRequest, AppCreateGroupOptions, MarmotApp, MarmotAppConfig};
 
-        let relay = nostr_relay_builder::MockRelay::run().await.unwrap();
+        let relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
         let endpoint = TransportEndpoint(relay.url().await.to_string());
         let root = tempfile::tempdir().unwrap();
         let app = MarmotApp::with_relay_and_config(
@@ -1933,6 +2151,10 @@ mod group_state_tests {
         assert_eq!(
             details.mls_state.lifecycle_state,
             GroupLifecycleStateFfi::Stable
+        );
+        assert_eq!(
+            details.mls_state.encryption_status,
+            GroupEncryptionStatusFfi::PostQuantum
         );
         assert!(group_management_state_ffi(self_id, &details, false).can_disband);
 

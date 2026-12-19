@@ -101,6 +101,7 @@ mod tests {
             group_id: gid(1),
             welcome_bytes: vec![1, 2, 3],
             rejoin: None,
+            reinit_deferred: None,
         };
         store.put_welcome(&welcome).unwrap();
         assert_eq!(store.list_welcomes().unwrap(), vec![welcome.clone()]);
@@ -144,6 +145,7 @@ mod tests {
             group_id: gid(1),
             welcome_bytes: vec![1, 2, 3],
             rejoin: None,
+            reinit_deferred: None,
         };
         store.put_welcome(&welcome).unwrap();
         store
@@ -169,6 +171,7 @@ mod tests {
             group_id: gid(1),
             welcome_bytes: vec![1, 2, 3],
             rejoin: None,
+            reinit_deferred: None,
         };
         store.put_welcome(&welcome).unwrap();
 
@@ -197,6 +200,7 @@ mod tests {
             group_id: gid(1),
             welcome_bytes: vec![1, 2, 3],
             rejoin: None,
+            reinit_deferred: None,
         };
         store.put_welcome(&welcome).unwrap();
 

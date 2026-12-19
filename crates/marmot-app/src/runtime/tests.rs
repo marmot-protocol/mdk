@@ -578,6 +578,84 @@ mod live_notifications {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn device_link_activity_reads_only_the_selected_workers_published_view() {
+    let root = tempfile::tempdir().unwrap();
+    let app = MarmotApp::with_relays(root.path(), vec![]);
+    let keys = nostr::prelude::Keys::generate();
+    let account = app
+        .account_home()
+        .add_external_signer_account(&keys.public_key().to_hex())
+        .unwrap();
+    app.account_home().create_account("other").unwrap();
+    let runtime = app.runtime();
+    let manager = runtime.accounts();
+    let (commands, mut received) = crate::runtime::test_worker_channel(1);
+    let (sender, read_state) = crate::client::read_state::read_state_channel();
+    let (shutdown, stopped) = oneshot::channel();
+    manager.workers.lock().await.insert(
+        account.account_id_hex.clone(),
+        ManagedAccountWorker {
+            ready: true,
+            handle: tokio::spawn(async move {
+                let _ = stopped.await;
+            }),
+            commands,
+            media_admission: Arc::new(Semaphore::new(MEDIA_COMMAND_QUEUE_LIMIT)),
+            shutdown,
+            unit: Default::default(),
+            read_state,
+            relay_checks: tokio::sync::watch::channel(Default::default()).1,
+            tasks: Default::default(),
+        },
+    );
+
+    // The external account has no signer registered, and its worker does
+    // not answer commands. Reads complete without either of them.
+    let attempt = crate::DeviceLinkAttempt {
+        attempt_id: "known-attempt".to_owned(),
+        received_at: 42,
+        state: crate::DeviceLinkAttemptState::Pending,
+    };
+    timeout(Duration::from_secs(5), async {
+        let transaction = manager.worker_transactions.lock().await;
+        assert_eq!(
+            runtime.device_link_activity(&account.label).await.unwrap(),
+            None
+        );
+        sender.publish_for_test(|account| {
+            account.device_link_activity = Some(vec![attempt.clone()]);
+        });
+        assert_eq!(runtime.device_link_activity("other").await.unwrap(), None);
+        assert_eq!(
+            runtime.device_link_activity(&account.label).await.unwrap(),
+            Some(vec![attempt])
+        );
+        sender.publish_for_test(|account| {
+            account.device_link_activity = Some(Vec::new());
+        });
+        assert_eq!(
+            runtime.device_link_activity(&account.label).await.unwrap(),
+            Some(Vec::new())
+        );
+        drop(sender);
+        assert_eq!(
+            runtime.device_link_activity(&account.label).await.unwrap(),
+            None
+        );
+        drop(transaction);
+    })
+    .await
+    .expect("reading activity must not wait for a worker or reconciliation");
+    assert!(matches!(
+        received.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    assert_eq!(manager.workers.lock().await.len(), 1);
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn worker_lookup_skips_reconcile() {
     let root = tempfile::tempdir().unwrap();
     let app = MarmotApp::with_relays(root.path(), vec![]);
@@ -1363,6 +1441,19 @@ async fn an_unlinked_wipe_that_keeps_its_secret_still_lets_a_new_link_publish() 
         fn load_secret(&self, account: &AccountSummary) -> AccountHomeResult<nostr::prelude::Keys> {
             self.0.load_secret(account)
         }
+        fn write_raw_secret(
+            &self,
+            account: &AccountSummary,
+            secret: &[u8; 32],
+        ) -> AccountHomeResult<()> {
+            self.0.write_raw_secret(account, secret)
+        }
+        fn load_raw_secret(
+            &self,
+            account: &AccountSummary,
+        ) -> AccountHomeResult<zeroize::Zeroizing<[u8; 32]>> {
+            self.0.load_raw_secret(account)
+        }
         fn remove_secret(&self, _account: &AccountSummary) -> AccountHomeResult<()> {
             Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into())
         }
@@ -1766,6 +1857,7 @@ fn timeline_test_record(message_id_hex: &str, timeline_at: u64) -> TimelineMessa
         reactions: Default::default(),
         agent_item: None,
         timeline_order_seq: 0,
+        lineage_hop_index: 0,
         agent_item_first_event_missing: false,
     }
 }
@@ -1949,6 +2041,8 @@ fn timeline_window(
         page,
         window_limit,
         generation: 0,
+        revision: Default::default(),
+        pruned_upper_bound: None,
     }
 }
 
@@ -1957,8 +2051,21 @@ fn timeline_window_handle(
     page: TimelinePage,
     window_limit: usize,
 ) -> TimelineWindowHandle {
+    let label = "alice".to_owned();
+    let storage = storage_sqlite::SqliteAccountStorage::in_memory_for_test().unwrap();
     TimelineWindowHandle {
         inner: Arc::new(StdMutex::new(timeline_window(store, page, window_limit))),
+        source: Arc::new(super::subscriptions::TimelineWindowSource {
+            storages: Arc::new(StdMutex::new(HashMap::from([(
+                label.clone(),
+                storage.clone(),
+            )]))),
+            label,
+            storage,
+            policy: Arc::default(),
+            hydrate_preview: Arc::new(|_| {}),
+            turn: tokio::sync::RwLock::new(()),
+        }),
     }
 }
 
@@ -1968,14 +2075,796 @@ fn timeline_subscription_with(
     window_limit: usize,
     updates: mpsc::Receiver<TimelineSubscriptionSignal>,
     stopping: watch::Receiver<bool>,
-) -> RuntimeTimelineMessagesSubscription {
-    RuntimeTimelineMessagesSubscription {
-        policy_window_size: window.messages.len().max(1),
-        policy_storage: storage_sqlite::SqliteAccountStorage::in_memory_for_test().unwrap(),
-        window: timeline_window_handle(store, window, window_limit),
+) -> (
+    watch::Sender<HashMap<Vec<u8>, u64>>,
+    RuntimeTimelineMessagesSubscription,
+) {
+    let (block_policy, block_changes) = watch::channel(HashMap::new());
+    let policy_window_size = window.messages.len().max(1);
+    let window = timeline_window_handle(store, window, window_limit);
+    let policy_store_epoch = window
+        .source
+        .storage
+        .app_storage()
+        .chat_presentation_version()
+        .unwrap()
+        .store_epoch;
+    let revision_changes = window.source.policy.subscribe();
+    let subscription = RuntimeTimelineMessagesSubscription {
+        policy_window_size,
+        window,
         updates,
         stopping,
+        block_changes,
+        policy_store_epoch,
+        read_policy_revision: 0,
+        read_revision: Default::default(),
+        pending_read: None,
+        priority_refresh: None,
+        revision_changes,
+        published_revision: Default::default(),
+        deferred_signal: None,
+        closed: false,
+    };
+    (block_policy, subscription)
+}
+
+#[test]
+fn timeline_subscription_receive_timeout() {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum AfterTimeout {
+        Deliver,
+        Paginate,
+        PaginatePolicy,
+        Shutdown,
+        RemoveAccount,
+        BlockSender,
+        BlockUnrelatedUser,
+        OtherAccountBlock,
+        OtherAccountRefresh,
     }
+
+    // Paused Tokio time and one blocking thread make the deadline deterministic.
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let projection = || {
+                TimelineSubscriptionSignal::Projection(Box::new(RuntimeProjectionUpdate {
+                    account_id_hex: "alice".into(),
+                    account_label: "alice".into(),
+                    update: projection_for(vec![timeline_test_record("new", 2)]),
+                }))
+            };
+            for (signal, after_timeout) in [
+                (projection(), AfterTimeout::Deliver),
+                (TimelineSubscriptionSignal::Refresh, AfterTimeout::Deliver),
+                (
+                    TimelineSubscriptionSignal::PolicyRefresh,
+                    AfterTimeout::Deliver,
+                ),
+                (TimelineSubscriptionSignal::Refresh, AfterTimeout::Paginate),
+                (
+                    TimelineSubscriptionSignal::PolicyRefresh,
+                    AfterTimeout::PaginatePolicy,
+                ),
+                (projection(), AfterTimeout::Shutdown),
+                (projection(), AfterTimeout::RemoveAccount),
+                (projection(), AfterTimeout::BlockSender),
+                (projection(), AfterTimeout::BlockUnrelatedUser),
+                (projection(), AfterTimeout::OtherAccountBlock),
+                (
+                    TimelineSubscriptionSignal::Refresh,
+                    AfterTimeout::OtherAccountRefresh,
+                ),
+            ] {
+                let lifecycle = RuntimeLifecycle::new();
+                let visible = [("old", 1), ("new", 2)];
+                let other_account = after_timeout == AfterTimeout::OtherAccountBlock;
+                let paginate = matches!(
+                    after_timeout,
+                    AfterTimeout::Paginate | AfterTimeout::PaginatePolicy
+                );
+                let mut pages = Vec::new();
+                if other_account {
+                    pages.push(timeline_test_page(&[("earlier", 0)], false, true));
+                }
+                let first_refresh = if after_timeout == AfterTimeout::Paginate {
+                    &[("new", 2)][..]
+                } else {
+                    &visible
+                };
+                pages.push(timeline_test_page(first_refresh, false, false));
+                if paginate {
+                    pages.push(timeline_test_page(&[("earlier", 0)], false, true));
+                    let retry_page = if after_timeout == AfterTimeout::PaginatePolicy {
+                        &[("earlier", 0), ("old", 1), ("new", 2)][..]
+                    } else {
+                        &visible
+                    };
+                    pages.push(timeline_test_page(retry_page, false, false));
+                }
+                let store = ScriptedTimelineStore::new(pages);
+                let (tx, updates) = mpsc::channel(2);
+                tx.send(signal).await.unwrap();
+                if after_timeout == AfterTimeout::Paginate {
+                    tx.send(projection()).await.unwrap();
+                }
+                let open_sender = (after_timeout == AfterTimeout::RemoveAccount).then_some(tx);
+                let (block_policy, mut subscription) = timeline_subscription_with(
+                    &store,
+                    timeline_test_page(
+                        &[("old", 1)],
+                        other_account || paginate || after_timeout == AfterTimeout::RemoveAccount,
+                        false,
+                    ),
+                    TIMELINE_WINDOW_LIMIT,
+                    updates,
+                    lifecycle.subscribe_shutdown(),
+                );
+                if after_timeout == AfterTimeout::PaginatePolicy {
+                    subscription.policy_window_size = 3;
+                }
+                // Occupy the only blocking thread so recv() dequeues the
+                // signal but cannot finish its storage read before timeout.
+                let (release, blocked) = tokio::sync::oneshot::channel::<()>();
+                let blocker = tokio::task::spawn_blocking(move || blocked.blocking_recv());
+                for _ in 0..2 {
+                    let deadline = Duration::from_millis(100);
+                    let mut receive = std::pin::pin!(timeout(deadline, subscription.recv()));
+                    assert!(futures::poll!(&mut receive).is_pending());
+                    tokio::time::advance(deadline * 2).await;
+                    assert!(receive.await.is_err());
+                }
+                assert_eq!(timeline_ids(&subscription.take_snapshot()), ["old"]);
+                if after_timeout == AfterTimeout::Shutdown {
+                    lifecycle.begin_shutdown();
+                    let mut receive = std::pin::pin!(subscription.recv());
+                    assert!(matches!(
+                        futures::poll!(&mut receive),
+                        std::task::Poll::Ready(None)
+                    ));
+                }
+
+                release.send(()).unwrap();
+                blocker.await.unwrap().unwrap();
+                match after_timeout {
+                    AfterTimeout::Deliver => {
+                        subscription.recv().await.expect("update lost at timeout");
+                        assert_eq!(timeline_ids(&subscription.take_snapshot()), ["old", "new"]);
+                    }
+                    AfterTimeout::Paginate | AfterTimeout::PaginatePolicy => {
+                        let paginated = subscription.paginate_backwards(1).await.unwrap();
+                        assert_eq!(timeline_ids(&paginated), ["earlier", "old"]);
+                        let unchanged = subscription.paginate_backwards(0).await.unwrap();
+                        assert_eq!(timeline_ids(&unchanged), ["earlier", "old"]);
+                        let handle = subscription.window_handle();
+                        let (release, blocked) = tokio::sync::oneshot::channel::<()>();
+                        let blocker = tokio::task::spawn_blocking(move || blocked.blocking_recv());
+                        {
+                            let deadline = Duration::from_millis(100);
+                            let mut receive = Box::pin(timeout(deadline, subscription.recv()));
+                            assert!(futures::poll!(&mut receive).is_pending());
+                            let mut paginate = std::pin::pin!(handle.paginate_backwards(0));
+                            assert!(futures::poll!(&mut paginate).is_pending());
+                            tokio::time::advance(deadline * 2).await;
+                            assert!(receive.await.is_err());
+                            // Cancelling the receive releases its turn even
+                            // while the retained read is still blocked.
+                            let std::task::Poll::Ready(Ok(page)) = futures::poll!(&mut paginate)
+                            else {
+                                panic!("timed-out refresh held pagination's turn");
+                            };
+                            assert_eq!(timeline_ids(&page), ["earlier", "old"]);
+                        }
+                        let page = {
+                            let mut receive = std::pin::pin!(subscription.recv());
+                            assert!(futures::poll!(&mut receive).is_pending());
+                            let mut paginate = std::pin::pin!(handle.paginate_backwards(1));
+                            assert!(futures::poll!(&mut paginate).is_pending());
+                            release.send(()).unwrap();
+                            blocker.await.unwrap().unwrap();
+                            let Some(RuntimeTimelineMessageUpdate::Page { page }) = receive.await
+                            else {
+                                panic!("refresh lost at pagination");
+                            };
+                            assert_eq!(timeline_ids(&paginate.await.unwrap()), timeline_ids(&page));
+                            page
+                        };
+                        let (ids, limit): (&[&str], _) =
+                            if after_timeout == AfterTimeout::PaginatePolicy {
+                                (&["earlier", "old", "new"], 3)
+                            } else {
+                                (&["old", "new"], 2)
+                            };
+                        assert_eq!(timeline_ids(&page).as_slice(), ids);
+                        assert_eq!(store.recorded_queries()[2].pagination.limit, Some(limit));
+                        if after_timeout == AfterTimeout::Paginate {
+                            assert!(matches!(
+                                subscription.recv().await,
+                                Some(RuntimeTimelineMessageUpdate::Projection(_))
+                            ));
+                        }
+                    }
+                    AfterTimeout::BlockSender | AfterTimeout::BlockUnrelatedUser => {
+                        // The only blocking thread finishes the pending read
+                        // before it can run this queued task.
+                        tokio::task::spawn_blocking(|| {}).await.unwrap();
+                        let storage = subscription.window.source.storage.app_storage();
+                        storage
+                            .record_app_event(&storage_sqlite::StoredAppEvent {
+                                group_id_hex: "group-1".into(),
+                                message_id_hex: "new".into(),
+                                source_message_id_hex: None,
+                                source_epoch: None,
+                                direction: "received".into(),
+                                sender: "sender-1".into(),
+                                plaintext: "new".into(),
+                                kind: 9,
+                                tags: Vec::new(),
+                                recorded_at: 2,
+                                received_at: 2,
+                                origin_commit_id: None,
+                                moderation_grant: false,
+                            })
+                            .unwrap();
+                        let blocked = if after_timeout == AfterTimeout::BlockSender {
+                            "sender-1"
+                        } else {
+                            "sender-2"
+                        };
+                        let commit = subscription
+                            .window
+                            .source
+                            .policy
+                            .block_commit
+                            .clone()
+                            .lock_owned()
+                            .await;
+                        assert!(
+                            storage
+                                .adopt_block_list(
+                                    &storage_sqlite::StoredBlockList {
+                                        event_id: "block".into(),
+                                        event_created_at: 3,
+                                        ..Default::default()
+                                    },
+                                    &[(blocked.into(), false)],
+                                    3,
+                                    "alice",
+                                    &MarmotApp::chat_list_mention_classifier("alice"),
+                                )
+                                .unwrap()
+                        );
+                        {
+                            let deadline = Duration::from_millis(100);
+                            let mut receive =
+                                std::pin::pin!(timeout(deadline, subscription.recv()));
+                            assert!(futures::poll!(&mut receive).is_pending());
+                            tokio::time::advance(deadline * 2).await;
+                            assert!(receive.await.is_err());
+                        }
+                        block_policy.send_modify(|revisions| {
+                            revisions.insert(subscription.policy_store_epoch.clone(), 1);
+                        });
+                        drop(commit);
+                        assert!(matches!(
+                            subscription.recv().await,
+                            Some(RuntimeTimelineMessageUpdate::Projection(_))
+                        ));
+                        let expected: &[&str] = if after_timeout == AfterTimeout::BlockSender {
+                            &["old"]
+                        } else {
+                            &["old", "new"]
+                        };
+                        assert_eq!(
+                            timeline_ids(&subscription.take_snapshot()).as_slice(),
+                            expected
+                        );
+                    }
+                    AfterTimeout::Shutdown => {
+                        assert_eq!(timeline_ids(&subscription.take_snapshot()), ["old"]);
+                    }
+                    AfterTimeout::RemoveAccount => {
+                        tokio::task::spawn_blocking(|| {}).await.unwrap();
+                        let window = subscription.window_handle();
+                        let (release, blocked) = tokio::sync::oneshot::channel::<()>();
+                        let blocker = tokio::task::spawn_blocking(move || blocked.blocking_recv());
+                        let mut paginate = std::pin::pin!(window.paginate_backwards(1));
+                        assert!(futures::poll!(&mut paginate).is_pending());
+                        window.source.storages.lock().unwrap().insert(
+                            "alice".into(),
+                            storage_sqlite::SqliteAccountStorage::in_memory_for_test().unwrap(),
+                        );
+                        release.send(()).unwrap();
+                        blocker.await.unwrap().unwrap();
+                        assert!(matches!(
+                            paginate.await,
+                            Err(AppError::Storage(
+                                cgka_traits::storage::StorageError::Closed(_)
+                            ))
+                        ));
+                        assert!(matches!(
+                            window.paginate_forwards(0).await,
+                            Err(AppError::Storage(
+                                cgka_traits::storage::StorageError::Closed(_)
+                            ))
+                        ));
+                        assert!(subscription.recv().await.is_none());
+                        assert_eq!(timeline_ids(&subscription.take_snapshot()), ["old"]);
+                    }
+                    AfterTimeout::OtherAccountBlock => {
+                        block_policy.send_modify(|revisions| {
+                            revisions.insert(vec![0; 16], 1);
+                        });
+                        subscription.paginate_backwards(1).await.unwrap();
+                        assert!(matches!(
+                            subscription.recv().await,
+                            Some(RuntimeTimelineMessageUpdate::Projection(_))
+                        ));
+                        assert_eq!(
+                            timeline_ids(&subscription.take_snapshot()),
+                            ["earlier", "old", "new"]
+                        );
+                    }
+                    AfterTimeout::OtherAccountRefresh => {
+                        block_policy.send_modify(|revisions| {
+                            revisions.insert(vec![0; 16], 1);
+                        });
+                        assert!(matches!(
+                            subscription.recv().await,
+                            Some(RuntimeTimelineMessageUpdate::Page { .. })
+                        ));
+                        assert_eq!(store.recorded_queries().len(), 1);
+                        assert_eq!(timeline_ids(&subscription.take_snapshot()), ["old", "new"]);
+                    }
+                }
+                assert!(subscription.recv().await.is_none());
+                if let Some(sender) = open_sender {
+                    assert!(sender.is_closed());
+                }
+            }
+        });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn timeline_subscription_does_not_deliver_a_retained_pruned_row() {
+    let root = tempfile::tempdir().unwrap();
+    let app = MarmotApp::with_relays(root.path(), vec![]);
+    let account = app.account_home().create_account("alice").unwrap();
+    let mut state = app.load_state("alice").unwrap();
+    for (group, route) in [("aa", 0xaa), ("bb", 0xbb)] {
+        state.groups.push(AppGroupRecord::new(
+            group.into(),
+            crate::groups::AppGroupNostrRoutingComponent::new(cgka_traits::NostrRoutingV1 {
+                nostr_group_id: [route; 32],
+                relays: vec!["wss://relay.example".into()],
+            })
+            .unwrap(),
+            "Timeline".into(),
+            String::new(),
+            crate::AppGroupImageInput::default(),
+            crate::groups::AppGroupAdminPolicyComponent::new(Vec::new()),
+            crate::groups::AppGroupMessageRetentionComponent::disabled(),
+        ));
+    }
+    app.save_state(&state).unwrap();
+    let runtime = app.runtime();
+    let query = TimelineMessageQuery {
+        group_id_hex: Some("aa".into()),
+        pagination: storage_sqlite::TimelinePagination {
+            limit: Some(2),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let record_in = |group: &str, id: &str, at, retention| {
+        app.record_account_app_event_at(
+            "alice",
+            &AppMessageProjection {
+                authority: None,
+                message_id_hex: id.to_owned(),
+                source_message_id_hex: None,
+                direction: "received".into(),
+                group_id_hex: group.to_owned(),
+                sender: account.account_id_hex.clone(),
+                plaintext: id.to_owned(),
+                kind: cgka_traits::MARMOT_APP_EVENT_KIND_CHAT,
+                tags: if id == "new" {
+                    vec![vec!["imeta".into(), "m image/png".into()]]
+                } else {
+                    Vec::new()
+                },
+                source_epoch: Some(7),
+                retention,
+                recorded_at: Some(at),
+                origin_commit_id: None,
+                moderation_grant: false,
+            },
+            at,
+        )
+        .unwrap()
+    };
+    let record = |id, at, retention| record_in("aa", id, at, retention);
+    for group in ["aa", "bb"] {
+        record_in(group, "duplicate", 5, None);
+    }
+    let duplicates = runtime
+        .subscribe_timeline_messages(
+            "alice",
+            TimelineMessageQuery {
+                since: Some(5),
+                until: Some(6),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    record("first", 7, None);
+    record("older", 8, None);
+    record("kept", 9, None);
+    let mut subscription = runtime
+        .subscribe_timeline_messages("alice", query.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        timeline_ids(&subscription.take_snapshot()),
+        ["older", "kept"]
+    );
+    let filtered = runtime
+        .subscribe_timeline_messages(
+            "alice",
+            TimelineMessageQuery {
+                sender: Some(account.account_id_hex.clone()),
+                ..query.clone()
+            },
+        )
+        .await
+        .unwrap();
+    let mut expired = record(
+        "expired",
+        15,
+        Some(crate::AppMessageRetentionDecision::new(15, 5)),
+    );
+    let mut paginated = runtime
+        .subscribe_timeline_messages("alice", query)
+        .await
+        .unwrap();
+    assert_eq!(
+        timeline_ids(&paginated.take_snapshot()),
+        ["kept", "expired"]
+    );
+    let mut parked = runtime
+        .subscribe_timeline_messages("alice", TimelineMessageQuery::default())
+        .await
+        .unwrap();
+    let mut idle_receive = std::pin::pin!(parked.recv());
+    assert!(futures::poll!(&mut idle_receive).is_pending());
+    assert_eq!(
+        app.secure_prune_expired_account_app_events("alice", "aa", 19)
+            .unwrap()
+            .pruned_messages,
+        0
+    );
+    assert!(futures::poll!(&mut idle_receive).is_pending());
+    let mut detached = runtime
+        .subscribe_timeline_messages(
+            "alice",
+            TimelineMessageQuery {
+                cursor_group_id: Some("aa".into()),
+                pagination: storage_sqlite::TimelinePagination {
+                    before: Some(15),
+                    before_message_id: Some("expired".into()),
+                    before_inclusive: true,
+                    limit: Some(2),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(detached.take_snapshot().has_more_after);
+    assert_eq!(timeline_ids(&detached.take_snapshot()), ["kept", "expired"]);
+    let signal = |update| {
+        TimelineSubscriptionSignal::Projection(Box::new(RuntimeProjectionUpdate {
+            account_id_hex: account.account_id_hex.clone(),
+            account_label: account.label.clone(),
+            update,
+        }))
+    };
+    let (late_tx, late_rx) = mpsc::channel(1);
+    detached.updates = late_rx;
+    late_tx
+        .send(signal(record("late", 12, None)))
+        .await
+        .unwrap();
+    let new = record("new", 16, None);
+    expired.timeline_messages.extend(new.timeline_messages);
+    expired.timeline_changes.extend(new.timeline_changes);
+    let (tx, updates) = mpsc::channel(1);
+    subscription.updates = updates;
+    tx.send(signal(expired)).await.unwrap();
+    drop(tx);
+
+    let commit = subscription
+        .window
+        .source
+        .policy
+        .block_commit
+        .clone()
+        .lock_owned()
+        .await;
+    let mut receive = Box::pin(subscription.recv());
+    assert!(futures::poll!(&mut receive).is_pending());
+    drop(receive);
+    let pruned = app
+        .secure_prune_expired_account_app_events("alice", "aa", 20)
+        .unwrap();
+    assert_eq!(pruned.pruned_messages, 1);
+    drop(commit);
+    let Some(RuntimeTimelineMessageUpdate::Page { page }) = idle_receive.await else {
+        panic!("a committed prune must wake a parked receiver");
+    };
+    assert!(!timeline_ids(&page).contains(&"expired".into()));
+
+    let window = paginated.window_handle();
+    let real_query = window.inner.lock().unwrap().query.clone();
+    let (started, query_started) = tokio::sync::oneshot::channel();
+    let (release, query_release) = tokio::sync::oneshot::channel::<()>();
+    let barrier = StdMutex::new(Some((started, query_release)));
+    window.inner.lock().unwrap().query = Arc::new(move |query| {
+        if let Some((started, release)) = barrier.lock().unwrap().take() {
+            started.send(()).unwrap();
+            release.blocking_recv().unwrap();
+        }
+        real_query(query)
+    });
+    let page_task = tokio::spawn(async move { window.paginate_backwards(1).await });
+    query_started.await.unwrap();
+    page_task.abort();
+    assert!(page_task.await.unwrap_err().is_cancelled());
+    release.send(()).unwrap();
+    let Some(RuntimeTimelineMessageUpdate::Page { page }) = paginated.recv().await else {
+        panic!("cancelled pagination must not consume the host's repair");
+    };
+    assert_eq!(timeline_ids(&page), ["kept"]);
+
+    let Some(RuntimeTimelineMessageUpdate::Page { page }) = detached.recv().await else {
+        panic!("repair must remove the pruned cursor without re-anchoring");
+    };
+    assert_eq!(timeline_ids(&page), ["kept"]);
+    assert!(page.has_more_after);
+    assert_eq!(
+        timeline_ids(&detached.paginate_backwards(1).await.unwrap()),
+        ["older", "kept"]
+    );
+    assert!(matches!(
+        detached.recv().await,
+        Some(RuntimeTimelineMessageUpdate::Projection(_))
+    ));
+    assert_eq!(
+        timeline_ids(&detached.take_snapshot()),
+        ["older", "kept", "late"]
+    );
+    late_tx
+        .send(TimelineSubscriptionSignal::PolicyRefresh)
+        .await
+        .unwrap();
+    let Some(RuntimeTimelineMessageUpdate::Page { page }) = detached.recv().await else {
+        panic!("a policy refresh must preserve the detached viewport");
+    };
+    assert!(page.has_more_after);
+    assert_eq!(timeline_ids(&page), ["older", "kept", "late"]);
+    assert_eq!(
+        timeline_ids(&filtered.paginate_backwards(1).await.unwrap()),
+        ["first", "older", "kept"]
+    );
+    let mut groups: Vec<_> = duplicates
+        .paginate_backwards(1)
+        .await
+        .unwrap()
+        .messages
+        .into_iter()
+        .map(|row| row.group_id_hex)
+        .collect();
+    groups.sort_unstable();
+    assert_eq!(groups, ["aa", "bb"]);
+
+    let Some(RuntimeTimelineMessageUpdate::Page { page }) = subscription.recv().await else {
+        panic!("a retained delta must not reintroduce pruned data");
+    };
+    assert_eq!(timeline_ids(&page), ["older", "kept"]);
+    let Some(RuntimeTimelineMessageUpdate::Projection(delta)) = subscription.recv().await else {
+        panic!("the repair must preserve the queued delta");
+    };
+    assert_eq!(
+        delta
+            .update
+            .timeline_messages
+            .iter()
+            .map(|row| row.message_id_hex.as_str())
+            .collect::<Vec<_>>(),
+        ["new"]
+    );
+    let preview = delta.update.chat_list_row.unwrap().last_message.unwrap();
+    assert_eq!(preview.attachment_count, 1);
+    assert!(preview.attachment_kind.is_some());
+    assert_eq!(
+        timeline_ids(&subscription.take_snapshot()),
+        ["older", "kept", "new"]
+    );
+    assert_eq!(
+        timeline_ids(&paginated.paginate_backwards(1).await.unwrap()),
+        ["older", "kept"]
+    );
+
+    let loaded = subscription.take_snapshot().messages.pop().unwrap();
+    let (block_tx, block_updates) = mpsc::channel(1);
+    subscription.updates = block_updates;
+    block_tx
+        .send(signal(AppProjectionUpdate {
+            group_id_hex: "aa".into(),
+            ..projection_for(vec![loaded])
+        }))
+        .await
+        .unwrap();
+    let blocked = app
+        .account_storage("alice")
+        .unwrap()
+        .app_storage()
+        .adopt_block_list(
+            &storage_sqlite::StoredBlockList {
+                event_id: "block-after-prune".into(),
+                event_created_at: 21,
+                ..Default::default()
+            },
+            &[(account.account_id_hex.clone(), false)],
+            21,
+            &account.account_id_hex,
+            &|_, _| false,
+        )
+        .unwrap();
+    assert!(blocked);
+    let Some(RuntimeTimelineMessageUpdate::Page { page }) = subscription.recv().await else {
+        panic!("a newly blocked loaded row needs a replacement page before replay");
+    };
+    assert!(page.messages.is_empty());
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn timeline_subscription_closes_when_lineage_refresh_fails() {
+    let store = ScriptedTimelineStore::new_results(vec![Err(AppError::Storage(
+        cgka_traits::storage::StorageError::Busy("test read failure".into()),
+    ))]);
+    let lifecycle = RuntimeLifecycle::new();
+    let (tx, rx) = mpsc::channel(2);
+    let (_block_policy, mut subscription) = timeline_subscription_with(
+        &store,
+        timeline_test_page(&[("old", 1)], false, false),
+        TIMELINE_WINDOW_LIMIT,
+        rx,
+        lifecycle.subscribe_shutdown(),
+    );
+    subscription
+        .window
+        .inner
+        .lock()
+        .unwrap()
+        .base_query
+        .group_id_hex = Some("bb".into());
+    tx.send(TimelineSubscriptionSignal::Refresh).await.unwrap();
+    tx.send(TimelineSubscriptionSignal::Projection(Box::new(
+        RuntimeProjectionUpdate {
+            account_id_hex: "alice".into(),
+            account_label: "alice".into(),
+            update: AppProjectionUpdate {
+                group_id_hex: "bb".into(),
+                ..projection_for(vec![timeline_test_record("new", 2)])
+            },
+        },
+    )))
+    .await
+    .unwrap();
+    assert!(subscription.recv().await.is_none());
+    assert!(tx.is_closed());
+    assert!(subscription.recv().await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn timeline_subscription_rehydrates_queued_projections_after_lineage_remap() {
+    let store = ScriptedTimelineStore::new(vec![
+        timeline_test_page(&[("head-1", 20), ("head-2", 30)], true, false),
+        timeline_test_page(&[("older", 5)], false, true),
+    ]);
+    let lifecycle = RuntimeLifecycle::new();
+    let (tx, rx) = mpsc::channel(2);
+    let (_block_policy, mut subscription) = timeline_subscription_with(
+        &store,
+        timeline_test_page(&[("predecessor", 1)], false, false),
+        2,
+        rx,
+        lifecycle.subscribe_shutdown(),
+    );
+    subscription
+        .window
+        .inner
+        .lock()
+        .unwrap()
+        .base_query
+        .group_id_hex = Some("AA".into());
+    let storage = subscription.window.source.storage.app_storage();
+    storage
+        .record_app_event(&storage_sqlite::StoredAppEvent {
+            group_id_hex: "aa".into(),
+            message_id_hex: "fresh".into(),
+            source_message_id_hex: None,
+            source_epoch: None,
+            direction: "received".into(),
+            sender: "sender".into(),
+            plaintext: "durable text".into(),
+            kind: cgka_traits::MARMOT_APP_EVENT_KIND_CHAT,
+            tags: Vec::new(),
+            recorded_at: 15,
+            received_at: 15,
+            origin_commit_id: None,
+            moderation_grant: false,
+        })
+        .unwrap();
+    let mut queued = timeline_test_record("fresh", 15);
+    queued.group_id_hex = "aa".into();
+    queued.lineage_hop_index = 1;
+    queued.plaintext = "old contents".into();
+    tx.send(TimelineSubscriptionSignal::Projection(Box::new(
+        RuntimeProjectionUpdate {
+            account_id_hex: "alice".into(),
+            account_label: "alice".into(),
+            update: AppProjectionUpdate {
+                group_id_hex: "aa".into(),
+                ..projection_for(vec![queued])
+            },
+        },
+    )))
+    .await
+    .unwrap();
+    drop(tx);
+    let commit = subscription
+        .window
+        .source
+        .policy
+        .block_commit
+        .clone()
+        .lock_owned()
+        .await;
+    let mut receive = Box::pin(subscription.recv());
+    assert!(futures::poll!(&mut receive).is_pending());
+    drop(receive);
+    let policy = &subscription.window.source.policy;
+    policy.commit_timeline_change(|| {
+        policy
+            .revision
+            .send_modify(|revision| revision.lineage += 1)
+    });
+    drop(commit);
+    let Some(RuntimeTimelineMessageUpdate::Page { page }) = subscription.recv().await else {
+        panic!("a remapped lineage needs a fresh page");
+    };
+    assert_eq!(timeline_ids(&page), ["head-1", "head-2"]);
+    let page = subscription.paginate_backwards(1).await.unwrap();
+    assert!(page.has_more_after);
+    let Some(RuntimeTimelineMessageUpdate::Projection(delta)) = subscription.recv().await else {
+        panic!("a queued projection should use the current row without re-anchoring");
+    };
+    assert_eq!(delta.update.timeline_messages[0].plaintext, "durable text");
+    assert_eq!(delta.update.timeline_messages[0].lineage_hop_index, 0);
+    let page = subscription.take_snapshot();
+    assert!(page.has_more_after);
+    assert_eq!(timeline_ids(&page), ["fresh", "head-1"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1983,7 +2872,7 @@ async fn timeline_subscription_recv_ends_when_runtime_shutdown_begins() {
     let lifecycle = RuntimeLifecycle::new();
     let store = ScriptedTimelineStore::default();
     let (updates_tx, updates) = mpsc::channel(1);
-    let mut subscription = timeline_subscription_with(
+    let (_block_policy, mut subscription) = timeline_subscription_with(
         &store,
         empty_timeline_page(),
         TIMELINE_WINDOW_LIMIT,
@@ -2002,7 +2891,7 @@ fn timeline_subscription_take_snapshot_retains_window_for_pagination() {
     let lifecycle = RuntimeLifecycle::new();
     let store = ScriptedTimelineStore::default();
     let (_updates_tx, updates) = mpsc::channel(1);
-    let subscription = timeline_subscription_with(
+    let (_block_policy, subscription) = timeline_subscription_with(
         &store,
         timeline_test_page(&[("message-1", 1)], true, false),
         TIMELINE_WINDOW_LIMIT,
@@ -2588,7 +3477,7 @@ async fn paginate_does_not_block_on_a_parked_receiver() {
         true,
     )]);
     let (tx, updates) = mpsc::channel(1);
-    let mut subscription = timeline_subscription_with(
+    let (_block_policy, mut subscription) = timeline_subscription_with(
         &store,
         timeline_test_page(&[("c", 30), ("d", 40)], true, false),
         300,
@@ -2616,7 +3505,7 @@ async fn recv_projection_applies_to_window() {
     let lifecycle = RuntimeLifecycle::new();
     let store = ScriptedTimelineStore::default();
     let (tx, updates) = mpsc::channel(1);
-    let mut subscription = timeline_subscription_with(
+    let (_block_policy, mut subscription) = timeline_subscription_with(
         &store,
         timeline_test_page(&[("a", 10)], false, false),
         300,
@@ -2653,7 +3542,7 @@ async fn recv_refresh_rematerializes_anchored_head() {
         false,
     )]);
     let (tx, updates) = mpsc::channel(1);
-    let mut subscription = timeline_subscription_with(
+    let (_block_policy, mut subscription) = timeline_subscription_with(
         &store,
         timeline_test_page(&[("a", 10)], false, false),
         300,
@@ -2694,7 +3583,7 @@ async fn recv_refresh_detached_issues_inclusive_upper_cursor() {
         true,
     )]);
     let (tx, updates) = mpsc::channel(1);
-    let mut subscription = timeline_subscription_with(
+    let (_block_policy, mut subscription) = timeline_subscription_with(
         &store,
         timeline_test_page(&[("a", 10), ("b", 20)], true, true),
         300,
@@ -2782,7 +3671,7 @@ async fn refresh_install_is_dropped_when_window_paginated_during_query() {
 
     // recv() captures the refresh request (a generation snapshot) before
     // awaiting the store.
-    let (_query_fn, _query, _head_query, generation) = handle.refresh_request();
+    let (_query_fn, _query, _head_query, generation, _, _) = handle.refresh_request();
 
     // A concurrent pagination lands while the refresh query is "in flight".
     let paginated = handle.paginate_backwards(2).await.expect("paginate");
@@ -2792,8 +3681,9 @@ async fn refresh_install_is_dropped_when_window_paginated_during_query() {
     let installed = handle.install_refresh(
         timeline_test_page(&[("c", 30), ("d", 40)], true, false),
         generation,
+        Default::default(),
     );
-    assert_eq!(timeline_ids(&installed), vec!["a", "b", "c", "d"]);
+    assert!(installed.is_none());
     assert_eq!(timeline_ids(&handle.snapshot()), vec!["a", "b", "c", "d"]);
 }
 
@@ -4059,8 +4949,8 @@ async fn the_worker_samples_push_timing_only_while_owed() {
         .create_account("alice")
         .expect("create alice");
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
+    // Classical pin: push v1 timing; a `0x0020` group is push-v2-only (#4236).
+    let app = crate::tests::push_v1_app(dir.path()).with_test_relay_client(relay.clone());
     let group = {
         let mut client = app.client(&account.label).await.expect("client");
         client
@@ -4434,6 +5324,290 @@ async fn session_maintenance_rereads_its_due_time_after_changes_only() {
     runtime.shutdown().await;
 }
 
+/// Staging and binding an outgoing attachment upload wakes the account
+/// worker's attachment pass immediately so the pass arms its polling cadence
+/// instead of letting the watchdog report `WatchdogMissedWakeAttachmentPass`
+/// while the upload is in flight or awaiting promotion (mdk#2923, mdk#3265).
+#[tokio::test(flavor = "current_thread")]
+async fn staged_upload_wakes_attachment_pass_without_watchdog_missed_wake() {
+    use crate::client::upload_cleanup_tests::{EndpointReplies, UploadGate, gated_upload_endpoint};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let gate = Arc::new(UploadGate::default());
+    let (upload_url, _puts, server) =
+        gated_upload_endpoint(Some(gate.clone()), EndpointReplies::default()).await;
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        crate::MarmotAppConfig::default()
+            .with_deployment(crate::MarmotDeployment {
+                new_group_media_endpoints: vec![upload_url.clone()],
+                ..crate::MarmotDeployment::neutral()
+            })
+            .with_allow_loopback_blob_endpoints(true)
+            .with_device_groups(false),
+    )
+    .with_test_relay_client(relay);
+    app.account_home()
+        .create_account("alice")
+        .expect("create alice");
+    let mut client = app.client("alice").await.expect("open alice");
+    let group = client
+        .create_group("upload wake", &[])
+        .await
+        .expect("create group")
+        .operation
+        .expect("eligible fixture members");
+    drop(client);
+
+    let runtime = MarmotAppRuntime::new(app.clone());
+    runtime.accounts().reconcile().await.expect("alice starts");
+    let count = |operation| startup_stage_snapshot(&runtime, operation).completed;
+    let tick = async || {
+        let ticks = count(RuntimeOp::WorkerMaintenance);
+        advance_held_clock(Duration::from_secs(15)).await;
+        timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+            while count(RuntimeOp::WorkerMaintenance) == ticks {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("watchdog tick completed");
+    };
+    // Settle startup passes until two consecutive 15 s ticks run no attachment
+    // pass (so AttachmentPass is resting on its hourly floor).
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+        while count(RuntimeOp::WorkerMaintenance) == 0
+            || count(RuntimeOp::WorkerAttachmentPass) == 0
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("startup passes completed");
+    let mut quiet = 0;
+    for _ in 0..10 {
+        let before = count(RuntimeOp::WorkerAttachmentPass);
+        tick().await;
+        quiet = if count(RuntimeOp::WorkerAttachmentPass) == before {
+            quiet + 1
+        } else {
+            0
+        };
+        if quiet == 2 {
+            break;
+        }
+    }
+    assert_eq!(quiet, 2, "attachment pass settled onto its hourly floor");
+    assert_eq!(
+        count(RuntimeOp::WatchdogMissedWakeAttachmentPass),
+        0,
+        "no missed wake during startup settle"
+    );
+
+    let passes_before_upload = count(RuntimeOp::WorkerAttachmentPass);
+    let entered = gate.entered.notified();
+    let upload_runtime = runtime.clone();
+    let upload_group = group.clone();
+    let upload_task = tokio::spawn(async move {
+        upload_runtime
+            .upload_media(
+                "alice",
+                &upload_group,
+                crate::MediaUploadRequest {
+                    attachments: vec![crate::MediaUploadAttachmentRequest {
+                        file_name: "staged.bin".into(),
+                        media_type: "application/octet-stream".into(),
+                        plaintext: vec![7; 1024],
+                        dim: None,
+                        thumbhash: None,
+                    }],
+                    caption: None,
+                    send: false,
+                    blossom_server: Some(upload_url),
+                    message_tags: Vec::new(),
+                },
+            )
+            .await
+    });
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, entered)
+        .await
+        .expect("upload staged its row and reached the PUT gate");
+
+    // SendStaging::stage must have woken AttachmentPass immediately, before
+    // any watchdog tick fires.
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+        while count(RuntimeOp::WorkerAttachmentPass) == passes_before_upload {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("SendStaging::stage woke AttachmentPass without waiting for the watchdog");
+
+    // Advance across a watchdog tick while the upload row is still staged in
+    // flight: AttachmentPass must have armed its 15 s polling cadence and
+    // record zero missed wakes.
+    tick().await;
+    assert_eq!(
+        count(RuntimeOp::WatchdogMissedWakeAttachmentPass),
+        0,
+        "in-flight staged upload must not trigger WatchdogMissedWakeAttachmentPass"
+    );
+
+    // Release the upload so SendStaging::bind runs, then tick again while the
+    // bound send=false upload remains staged awaiting promotion or expiry.
+    gate.release.add_permits(1);
+    let uploaded = timeout(ACCOUNT_OPEN_TEST_DEADLINE, upload_task)
+        .await
+        .expect("upload finished")
+        .expect("upload task joined")
+        .expect("upload succeeded");
+    assert_eq!(uploaded.attachments.len(), 1);
+    tick().await;
+    assert_eq!(
+        count(RuntimeOp::WatchdogMissedWakeAttachmentPass),
+        0,
+        "bound staged upload must not trigger WatchdogMissedWakeAttachmentPass"
+    );
+
+    server.abort();
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+/// Admitting a live group frame through the native replay path marks session
+/// maintenance due-time dirty so the worker re-reads `maintenance_due()`
+/// without waiting for the 15 s watchdog tick (mdk#2923, mdk#3265).
+#[tokio::test(flavor = "current_thread")]
+async fn native_admission_rereads_session_maintenance_due_without_watchdog() {
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let alice_dir = tempfile::tempdir().expect("alice tempdir");
+    let bob_dir = tempfile::tempdir().expect("bob tempdir");
+    let config = crate::MarmotAppConfig::default().with_device_groups(false);
+    let alice_app =
+        MarmotApp::with_relay_and_config(alice_dir.path(), "wss://relay.example", config.clone())
+            .with_test_relay_client(relay.clone());
+    let bob_app = MarmotApp::with_relay_and_config(bob_dir.path(), "wss://relay.example", config)
+        .with_test_relay_client(relay.clone());
+    alice_app
+        .account_home()
+        .create_account("alice")
+        .expect("create alice");
+    let bob_account = bob_app
+        .account_home()
+        .create_account("bob")
+        .expect("create bob");
+    remember_test_member_inbox(
+        &alice_app,
+        &bob_account.account_id_hex,
+        "wss://relay.example",
+    );
+
+    let bob_runtime = MarmotAppRuntime::new(bob_app.clone());
+    let plane = bob_runtime.shared_services().relay_plane().clone();
+    let mut bob_client = bob_app
+        .client_with_relay_plane("bob", &plane, None)
+        .await
+        .expect("open bob");
+    bob_client.sync().await.expect("bob publishes key package");
+    let mut alice_client = alice_app
+        .client_with_relay_plane("alice", &plane, None)
+        .await
+        .expect("open alice");
+    let group = alice_client
+        .create_group("native due", &[bob_account.account_id_hex.as_str()])
+        .await
+        .expect("alice creates group")
+        .operation
+        .expect("eligible fixture members");
+    let joined = bob_client.sync().await.expect("bob joins group");
+    assert!(
+        joined.joined_groups.contains(&group),
+        "bob joined the shared group before starting runtime"
+    );
+    bob_client
+        .accept_group_invite(&group)
+        .expect("bob accepts group invite");
+    drop(bob_client);
+
+    bob_runtime
+        .accounts()
+        .reconcile()
+        .await
+        .expect("bob worker starts");
+    crate::worker_fences::worker_startup_finished(&bob_runtime, "bob")
+        .await
+        .expect("bob startup finished");
+    let count = |operation| startup_stage_snapshot(&bob_runtime, operation).completed;
+    let reads = || count(RuntimeOp::WorkerMaintenanceNextDue);
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+        while count(RuntimeOp::WorkerMaintenanceDue) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("bob startup session maintenance completed");
+    let mut settled = reads();
+    let mut quiet = false;
+    for _ in 0..6 {
+        advance_held_clock(Duration::from_secs(2)).await;
+        if reads() == settled {
+            quiet = true;
+            break;
+        }
+        settled = reads();
+    }
+    assert!(quiet, "bob WorkerMaintenanceNextDue settled before receive");
+
+    // Alice sends a live group message; Bob's worker admits it through the
+    // native replay ingress (`LiveDeliveryOutcome::Skipped` -> `admit_native_turn`).
+    let mut bob_events = bob_runtime.subscribe();
+    let watchdog_before = count(RuntimeOp::WatchdogMaintenanceNextDue);
+    alice_client
+        .send(&group, b"hello through native ingress")
+        .await
+        .expect("alice sends message");
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+        loop {
+            match bob_events.recv().await {
+                Ok(MarmotAppEvent::MessageReceived(_)) => {
+                    break;
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    panic!("bob runtime events closed before native message admission");
+                }
+            }
+        }
+    })
+    .await
+    .expect("bob admitted alice's message via native ingress");
+
+    // Advance just past the 1 s due-read spacing (well short of the 15 s
+    // watchdog tick): native admission must trigger `WorkerMaintenanceNextDue`
+    // without waiting for the watchdog.
+    advance_held_clock(Duration::from_secs(2)).await;
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+        while reads() == settled {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("native admission triggered WorkerMaintenanceNextDue");
+    assert_eq!(
+        count(RuntimeOp::WatchdogMaintenanceNextDue),
+        watchdog_before,
+        "re-read happened via native admission, not the 15 s watchdog"
+    );
+    assert_eq!(
+        count(RuntimeOp::WatchdogMissedWakeSessionMaintenance),
+        0,
+        "native admission must not miss a session-maintenance wake"
+    );
+
+    drop(alice_client);
+    bob_runtime.shutdown_and_close().await.unwrap();
+}
+
 /// Another account's activity runs none of this account's passes; its own
 /// does (mdk#2923).
 #[tokio::test(start_paused = true)]
@@ -4504,8 +5678,18 @@ async fn work_created_without_a_wake_is_counted_and_run_by_the_watchdog() {
     assert!(count(RuntimeOp::WorkerMaintenance) >= 2 && passes > 0);
     assert_eq!(count(RuntimeOp::WatchdogMissedWakeAvatarPass), 0);
 
-    app.account_storage("alice")
-        .expect("alice's storage")
+    let alice_storage = app.account_storage("alice").expect("alice's storage");
+    alice_storage
+        .app_storage()
+        .set_automatic_fetch_policy(
+            &storage_sqlite::AutomaticFetchPolicy {
+                host_policy: storage_sqlite::AutoFetchHostPolicy::AllowSenderLocators,
+                ..Default::default()
+            },
+            crate::unix_now_seconds(),
+        )
+        .expect("policy");
+    alice_storage
         .app_storage()
         .request_avatar_acquisition(
             "owner",
@@ -4623,8 +5807,13 @@ async fn idle_ticks_with_device_groups_and_no_backups_stop_history_dispatch() {
 /// three idle ticks, and the writer transactions those ticks took.
 struct IdleTicks {
     runtime: MarmotAppRuntime,
-    // Read only by the device-groups variant, which needs the feature.
-    #[cfg_attr(not(feature = "test-policy-overrides"), allow(dead_code))]
+    #[cfg_attr(
+        not(feature = "test-policy-overrides"),
+        expect(
+            dead_code,
+            reason = "only the device-groups variant reads it, and it needs the feature"
+        )
+    )]
     dispatched_at_startup: u64,
     app_writes: u64,
     session_writes: u64,
@@ -5414,8 +6603,113 @@ async fn stuck_worker_reap_does_not_block_a_healthy_account() {
     runtime.shutdown().await;
 }
 
+// Only the reaper deadline uses the paused clock. Setup and withdrawal use real time.
+#[tokio::test(flavor = "current_thread")]
+async fn interrupted_worker_reap_keeps_sign_out_durable() {
+    for cancel in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
+            .with_test_relay_client(relay.clone());
+        let alice = app.account_home().create_account("alice").unwrap();
+        let runtime = MarmotAppRuntime::new(app.clone());
+        runtime.reconcile_accounts().await.unwrap();
+        runtime.rotate_key_package("alice").await.unwrap();
+
+        let manager = runtime.accounts();
+        let tasks = manager.workers.lock().await[&alice.account_id_hex]
+            .tasks
+            .clone();
+        let (release, held) = oneshot::channel::<()>();
+        let task = tasks.spawn(held);
+        let stopping = tasks.token();
+        {
+            let mut sign_out = Box::pin(runtime.sign_out("alice", SignOutOptions::default()));
+            timeout(Duration::from_secs(5), async {
+                tokio::select! {
+                    () = stopping.cancelled() => {},
+                    result = &mut sign_out => panic!("sign-out returned before the held worker task drained: {result:?}"),
+                }
+            })
+            .await
+            .expect("sign-out reaches worker reaping");
+            assert!(
+                relay
+                    .published_events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|event| event.kind == 5),
+                "the relay accepted the KeyPackage deletion before teardown"
+            );
+            assert!(
+                app.account_home().account("alice").unwrap().signed_out,
+                "sign-out is durable while the worker is still reaping"
+            );
+
+            if !cancel {
+                tokio::time::pause();
+                tokio::time::advance(APP_RUNTIME_ACCOUNT_SHUTDOWN_WAIT.saturating_mul(2)).await;
+                let outcome = sign_out
+                    .await
+                    .expect("durable sign-out returns a cleanup report");
+                tokio::time::resume();
+                assert_eq!(outcome.key_packages_deleted, 1);
+                assert!(!outcome.local_cleanup.completed);
+                assert_eq!(
+                    outcome.local_cleanup.reason.as_deref(),
+                    Some("operation failed")
+                );
+            }
+        }
+
+        release.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        manager
+            .reconcile_for_account(&alice.account_id_hex)
+            .await
+            .unwrap();
+        assert!(app.account_home().account("alice").unwrap().signed_out);
+        assert!(
+            !manager
+                .workers
+                .lock()
+                .await
+                .contains_key(&alice.account_id_hex)
+        );
+        let signed_in = manager.sign_in_account("alice").await.unwrap();
+        assert!(signed_in.running && !signed_in.signed_out);
+        runtime.shutdown_and_close().await.unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn deactivation_waits_for_worker_abort_before_committing_sign_out() {
+async fn sign_out_returns_an_error_if_shutdown_preempts_the_intent_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = MarmotApp::with_relays(dir.path(), vec![]);
+    app.account_home().create_account("alice").unwrap();
+    let runtime = MarmotAppRuntime::new(app.clone());
+    let manager = runtime.accounts();
+
+    let transaction = manager.worker_transactions.lock().await;
+    let mut sign_out = Box::pin(runtime.sign_out(
+        "alice",
+        SignOutOptions {
+            delete_key_packages: false,
+        },
+    ));
+    assert!(futures::poll!(sign_out.as_mut()).is_pending());
+    let mut shutdown = Box::pin(manager.shutdown());
+    assert!(futures::poll!(shutdown.as_mut()).is_pending());
+    drop(transaction);
+
+    assert!(matches!(sign_out.await, Err(AppError::RuntimeStopping)));
+    assert!(!app.account_home().account("alice").unwrap().signed_out);
+    shutdown.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deactivation_completes_cleanup_after_worker_abort() {
     let dir = tempfile::tempdir().expect("tempdir");
     let app = MarmotApp::with_relays(dir.path(), vec![]);
     let alice = app
@@ -5720,6 +7014,7 @@ fn key_package_deletion_relay_failures_dedupe_privacy_safe_publish_endpoint_cate
                 TransportEndpointFailure {
                     pre_send: false,
                     size_class: None,
+                    required_pow_difficulty: None,
                     endpoint: TransportEndpoint("wss://relay-a.example".into()),
                     reason: hostile_reason.to_owned(),
                     kind: TransportEndpointFailureKind::TerminalRejected,
@@ -5728,6 +7023,7 @@ fn key_package_deletion_relay_failures_dedupe_privacy_safe_publish_endpoint_cate
                 TransportEndpointFailure {
                     pre_send: false,
                     size_class: None,
+                    required_pow_difficulty: None,
                     endpoint: TransportEndpoint("wss://relay-b.example".into()),
                     reason: hostile_reason.to_owned(),
                     kind: TransportEndpointFailureKind::TerminalRejected,
@@ -6336,6 +7632,131 @@ async fn chat_preview_retention_only_change_wakes_subscribers() {
     assert!(rx.try_recv().is_err());
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn setup_rollback_keeps_account_and_artifacts_after_publication_intent() {
+    let root = tempfile::tempdir().unwrap();
+    let app = MarmotApp::with_relays(root.path(), vec![]);
+    let runtime = app.runtime();
+    let accounts = runtime.accounts();
+    let home = app.account_home();
+    let keys = nostr::prelude::Keys::generate();
+    let imported = home
+        .import_nostr_account_idempotent(&keys.secret_key().to_secret_hex())
+        .unwrap();
+    let account = imported.account();
+    assert!(app.mark_key_package_cutover_replacement_pending(&account.label));
+
+    // The failing attempt observed local-only setup before another attempt
+    // recorded publication intent. Neither attempt needs to contact a relay.
+    assert_eq!(
+        home.account_setup_state(&account.label)
+            .unwrap()
+            .unwrap()
+            .phase,
+        AccountSetupPhase::LocalStateCreated
+    );
+    accounts
+        .mark_bootstrap_publication_started(&account.label)
+        .unwrap();
+    let failure =
+        accounts.rollback_import_after_setup_failure::<()>(account, AppError::MissingDefaultRelays);
+    runtime.shutdown().await;
+
+    assert!(matches!(failure, Err(AppError::MissingDefaultRelays)));
+    assert!(app.key_package_cutover_replacement_pending(&account.label));
+    let reopened = AccountHome::open(root.path());
+    assert_eq!(reopened.account(&account.label).unwrap(), *account);
+    assert_eq!(
+        reopened
+            .account_setup_state(&account.label)
+            .unwrap()
+            .unwrap()
+            .phase,
+        AccountSetupPhase::BootstrapPublicationStarted
+    );
+    assert_eq!(
+        reopened
+            .load_signing_keys(&account.label)
+            .unwrap()
+            .public_key(),
+        keys.public_key()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn setup_rollback_removes_unpublished_account_and_artifacts() {
+    let root = tempfile::tempdir().unwrap();
+    let app = MarmotApp::with_relays(root.path(), vec![]);
+    let runtime = app.runtime();
+    let account = app.account_home().create_nostr_account_for_setup().unwrap();
+    assert!(app.mark_key_package_cutover_replacement_pending(&account.label));
+
+    let failure = runtime
+        .accounts()
+        .rollback_import_after_setup_failure::<()>(&account, AppError::MissingDefaultRelays);
+    runtime.shutdown().await;
+
+    assert!(matches!(failure, Err(AppError::MissingDefaultRelays)));
+    assert!(!app.key_package_cutover_replacement_pending(&account.label));
+    assert!(matches!(
+        AccountHome::open(root.path()).account(&account.label),
+        Err(AccountHomeError::UnknownAccount(label)) if label == account.label
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn setup_rollback_waiting_for_readiness_does_not_block_external_storage_open() {
+    use std::sync::mpsc::channel;
+
+    let root = tempfile::tempdir().unwrap();
+    let app = MarmotApp::with_relays(root.path(), vec![]);
+    let runtime = app.runtime();
+    let accounts = runtime.accounts();
+    let home = app.account_home();
+    let account = home.create_nostr_account_for_setup().unwrap();
+    let external = home
+        .add_external_signer_account(&nostr::prelude::Keys::generate().public_key().to_hex())
+        .unwrap();
+
+    let (opened_while_ready_held, rollback) = std::thread::scope(|scope| {
+        let ready = app.inner.account_state_ready.lock().unwrap();
+        let (requested, wait_requested) = channel();
+        let rollback = scope.spawn(|| {
+            crate::ACCOUNT_CACHE_EVICTION_LOCK_REQUESTED.set(Some(requested));
+            accounts
+                .rollback_import_after_setup_failure::<()>(&account, AppError::MissingDefaultRelays)
+        });
+        wait_requested.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Simulate ensure_account_state's lock order by holding readiness
+        // while storage opens for a different label. Release readiness even
+        // if the open times out so both threads can be joined.
+        let (opened, wait_opened) = channel();
+        let opening = &app;
+        let storage = scope.spawn(move || {
+            let _ = opened.send(opening.account_storage(&external.label));
+        });
+        let result = wait_opened.recv_timeout(Duration::from_secs(5));
+        drop(ready);
+        storage.join().unwrap();
+        (result, rollback.join().unwrap())
+    });
+    runtime.shutdown().await;
+
+    assert!(
+        opened_while_ready_held
+            .expect("external storage open waited on rollback while rollback waited on readiness")
+            .unwrap()
+            .was_created_empty()
+            .unwrap()
+    );
+    assert!(matches!(rollback, Err(AppError::MissingDefaultRelays)));
+    assert!(matches!(
+        home.account(&account.label),
+        Err(AccountHomeError::UnknownAccount(label)) if label == account.label
+    ));
+}
+
 #[test]
 fn generated_setup_profile_adopts_a_selected_profile_only_before_local_readiness() {
     let account_id_hex = "11".repeat(32);
@@ -6546,33 +7967,28 @@ async fn create_catch_up_is_tracked_and_wired_for_prepared_initial_image() {
     let relay = Arc::new(ScriptedPushRelayClient::default());
     let app =
         MarmotApp::with_relay(dir.path(), "wss://relay.example").with_test_relay_client(relay);
+
+    // Stage and mark a prepared initial group image uploaded before starting
+    // the worker, so no background scoped publish can race the direct storage
+    // update against the read-state oracle (#4118).
+    let png = include_bytes!("../../tests/fixtures/images/1x1.png");
+    let staged = {
+        let client = app.client("alice").await.unwrap();
+        client
+            .stage_prepared_initial_group_image(png, "image/png")
+            .unwrap()
+    };
+    app.account_storage("alice")
+        .unwrap()
+        .app_storage()
+        .mark_prepared_group_image_upload_uploaded(&staged.upload_id, crate::unix_now_seconds())
+        .unwrap();
+
     let runtime = MarmotAppRuntime::new(app.clone());
     runtime.reconcile_accounts().await.unwrap();
     crate::worker_fences::worker_startup_finished(&runtime, "alice")
         .await
         .unwrap();
-
-    // Stage and mark a prepared initial group image uploaded.
-    let mut png = Vec::new();
-    image::ImageEncoder::write_image(
-        image::codecs::png::PngEncoder::new(&mut png),
-        &[0, 0, 0, 255],
-        1,
-        1,
-        image::ExtendedColorType::Rgba8,
-    )
-    .unwrap();
-    let staged = runtime
-        .stage_prepared_group_image("alice", png, "image/png".into())
-        .await
-        .unwrap();
-    {
-        let storage = app.account_storage("alice").unwrap();
-        storage
-            .app_storage()
-            .mark_prepared_group_image_upload_uploaded(&staged.upload_id, crate::unix_now_seconds())
-            .unwrap();
-    }
 
     let telemetry = runtime.shared_services().observer.performance().clone();
     let before = telemetry
@@ -6896,10 +8312,9 @@ async fn broadcast_traffic_does_not_starve_block_list_refresh_or_mute_expiry() {
     // timeline projections so `block_changes.changed()` and all 64 broadcast
     // events are simultaneously ready on `subscribe_timeline_messages`.
     let blocked_pubkey = nostr::prelude::Keys::generate().public_key().to_hex();
-    let adopted = app
-        .account_storage("alice")
-        .unwrap()
-        .app_storage()
+    let storage = app.account_storage("alice").unwrap().app_storage();
+    let store_epoch = storage.chat_presentation_version().unwrap().store_epoch;
+    let adopted = storage
         .adopt_block_list(
             &storage_sqlite::StoredBlockList {
                 event_id: "aa".repeat(32),
@@ -6914,7 +8329,8 @@ async fn broadcast_traffic_does_not_starve_block_list_refresh_or_mute_expiry() {
         )
         .unwrap();
     assert!(adopted, "block list update must be adopted");
-    app.inner.block_list_updates.send_modify(|revision| {
+    app.inner.block_list_updates.send_modify(|revisions| {
+        let revision = revisions.entry(store_epoch).or_default();
         *revision = revision.wrapping_add(1);
     });
     for i in 0..BURST {
@@ -7123,4 +8539,396 @@ async fn subscriptions_refuse_tearing_down_account_without_caching_storage() {
         .accounts
         .set_account_tearing_down(&alice.account_id_hex, false);
     runtime.shutdown_and_close().await.unwrap();
+}
+
+pub(crate) async fn trigger_worker_reconnect(runtime: &MarmotAppRuntime, account_id_hex: &str) {
+    let reopens_before = startup_stage_snapshot(runtime, RuntimeOp::WorkerReopen).completed;
+    let mut events = runtime.subscribe();
+    let commands = runtime
+        .accounts
+        .workers
+        .lock()
+        .await
+        .get(account_id_hex)
+        .expect("worker running")
+        .commands
+        .clone();
+    runtime
+        .shared_services()
+        .relay_plane()
+        .simulate_notification_consumer_exit_for_test();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match events.recv().await {
+                Ok(MarmotAppEvent::AccountError(error))
+                    if error.account_id_hex == account_id_hex
+                        && error.message.starts_with("runtime receive failed") =>
+                {
+                    break;
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    panic!("runtime events closed before receive failure");
+                }
+            }
+        }
+    })
+    .await
+    .expect("consumer exit triggers reconnect loop");
+
+    let (respond, _rx) = oneshot::channel();
+    let _ = commands.try_send(AccountWorkerCommand::ConnectivityRestored { respond });
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while startup_stage_snapshot(runtime, RuntimeOp::WorkerReopen).completed == reopens_before {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("worker reopen finished");
+
+    // Send a worker-channel command directly (bypassing published read-state
+    // snapshots) so we only return after the replacement client has completed
+    // hydration, transport preparation, and open-time network maintenance.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let (respond, rx) = crate::runtime::ReadReply::unobserved();
+            if commands
+                .send(AccountWorkerCommand::PeriodicMaintenancePolicy { respond })
+                .await
+                .is_err()
+            {
+                panic!("worker command channel closed during reconnect");
+            }
+            if matches!(rx.await, Ok(Ok(_))) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("reopened worker serving commands");
+}
+
+/// `pause_maintenance` survives account worker reconnects, and `resume_maintenance`
+/// restores unpaused maintenance across subsequent reconnects (`mdk#2923`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pause_maintenance_survives_worker_reconnect_and_resumes_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = marmot_account::AccountHome::open(dir.path());
+    let alice = home.create_account("alice").unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        crate::MarmotAppConfig::white_noise().with_device_groups(false),
+    )
+    .with_test_relay_client(relay);
+    let mut client = app.client("alice").await.unwrap();
+    let group = client
+        .create_group("pause reconnect", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    drop(client);
+
+    let runtime = MarmotAppRuntime::new(app.clone());
+    runtime.reconcile_accounts().await.unwrap();
+    runtime.pause_maintenance("alice").await.unwrap();
+    assert!(
+        runtime
+            .maintenance_status("alice", &group)
+            .await
+            .unwrap()
+            .paused,
+        "maintenance is paused before reconnect"
+    );
+
+    trigger_worker_reconnect(&runtime, &alice.account_id_hex).await;
+    assert!(
+        runtime
+            .maintenance_status("alice", &group)
+            .await
+            .unwrap()
+            .paused,
+        "pause_maintenance must survive worker reconnect"
+    );
+
+    // Queueing a manual self-update while paused must remain held in Paused
+    // state rather than executing on the reopened client.
+    runtime
+        .schedule_manual_self_update("alice", &group)
+        .await
+        .unwrap();
+    let after_schedule = runtime.maintenance_status("alice", &group).await.unwrap();
+    assert!(after_schedule.paused);
+    assert!(
+        !after_schedule.obligations.is_empty(),
+        "manual self-update obligation stays queued while paused after reconnect"
+    );
+
+    runtime.resume_maintenance("alice").await.unwrap();
+    assert!(
+        !runtime
+            .maintenance_status("alice", &group)
+            .await
+            .unwrap()
+            .paused,
+        "maintenance resumes cleanly"
+    );
+
+    // A later reconnect after resume keeps maintenance unpaused.
+    trigger_worker_reconnect(&runtime, &alice.account_id_hex).await;
+    assert!(
+        !runtime
+            .maintenance_status("alice", &group)
+            .await
+            .unwrap()
+            .paused,
+        "resumed state must stay unpaused across a later reconnect"
+    );
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+/// On a paused worker reconnect, `finish_client_open_network_maintenance`
+/// defers fresh automatic KeyPackage preparation (such as a generator upgrade)
+/// until `resume_maintenance`, while leaving already-prepared publication
+/// retries enabled (`mdk#2923`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paused_reconnect_defers_fresh_key_package_preparation_but_retries_prepared_publications() {
+    use cgka_traits::maintenance::KEY_PACKAGE_GENERATION_REVISION;
+    use cgka_traits::storage::MaintenanceStorage as _;
+
+    // Part A: fresh generator upgrade waits while paused and runs on resume.
+    let alice_dir = tempfile::tempdir().unwrap();
+    let alice = marmot_account::AccountHome::open(alice_dir.path())
+        .create_account("alice")
+        .unwrap();
+    let alice_relay = Arc::new(ScriptedPushRelayClient::default());
+    let alice_app = MarmotApp::with_relay_and_config(
+        alice_dir.path(),
+        "wss://relay.example",
+        crate::MarmotAppConfig::white_noise().with_device_groups(false),
+    )
+    .with_test_relay_client(alice_relay);
+    let mut alice_client = alice_app.client("alice").await.unwrap();
+    alice_client
+        .runtime
+        .publish_fresh_key_package()
+        .await
+        .unwrap();
+    drop(alice_client);
+
+    let alice_runtime = MarmotAppRuntime::new(alice_app.clone());
+    alice_runtime.reconcile_accounts().await.unwrap();
+    alice_runtime.pause_maintenance("alice").await.unwrap();
+
+    let alice_storage = alice_app.account_storage("alice").unwrap();
+    let mut lifecycle = alice_storage
+        .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+        .unwrap()
+        .expect("alice lifecycle");
+    let before_ref = lifecycle.current_key_package_ref.clone();
+    lifecycle.generation_revision = 0;
+    alice_storage
+        .put_key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID, &lifecycle)
+        .unwrap();
+
+    trigger_worker_reconnect(&alice_runtime, &alice.account_id_hex).await;
+    let during_pause = alice_storage
+        .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+        .unwrap()
+        .expect("alice lifecycle after paused reconnect");
+    assert_eq!(
+        during_pause.generation_revision, 0,
+        "paused reconnect must not run a fresh generator upgrade"
+    );
+    assert!(
+        during_pause.pending_replacement.is_none(),
+        "paused reconnect must not prepare new private KeyPackage material"
+    );
+    assert_eq!(during_pause.current_key_package_ref, before_ref);
+
+    alice_runtime.resume_maintenance("alice").await.unwrap();
+    // Verify the published runtime snapshot (not just raw storage) reflects the
+    // upgraded KeyPackage, proving deferred resume work opened a read-state unit.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let published = alice_runtime
+                .key_package_maintenance_status("alice")
+                .await
+                .unwrap();
+            if let Some(current) = published
+                && current.generation_revision == KEY_PACKAGE_GENERATION_REVISION
+                && current.current_key_package_ref != before_ref
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("deferred generator upgrade runs and publishes read state after resume_maintenance");
+    alice_runtime.shutdown_and_close().await.unwrap();
+
+    // Part B: an already-prepared pending_replacement still retries directly in
+    // `finish_client_open_network_maintenance` while paused (without ordinary
+    // worker maintenance running).
+    let bob_dir = tempfile::tempdir().unwrap();
+    marmot_account::AccountHome::open(bob_dir.path())
+        .create_account("bob")
+        .unwrap();
+    let bob_relay = Arc::new(ScriptedPushRelayClient::default());
+    let bob_app = MarmotApp::with_relay_and_config(
+        bob_dir.path(),
+        "wss://relay.example",
+        crate::MarmotAppConfig::white_noise().with_device_groups(false),
+    )
+    .with_test_relay_client(bob_relay.clone());
+    let mut bob_client = bob_app.client("bob").await.unwrap();
+    bob_client
+        .runtime
+        .publish_fresh_key_package()
+        .await
+        .unwrap();
+    bob_relay.fail_publishes_of_kind(crate::KIND_MARMOT_KEY_PACKAGE);
+    assert!(
+        bob_client
+            .runtime
+            .publish_fresh_key_package()
+            .await
+            .is_err(),
+        "relay failure stages a non-obsolete pending_replacement"
+    );
+    drop(bob_client);
+
+    let bob_storage = bob_app.account_storage("bob").unwrap();
+    let mut bob_lifecycle = bob_storage
+        .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+        .unwrap()
+        .expect("bob lifecycle");
+    let prepared_ref = bob_lifecycle
+        .pending_replacement
+        .as_ref()
+        .expect("pending_replacement staged before paused open")
+        .key_package_ref
+        .clone();
+    // Clear the prior current KeyPackage so strict-cutover open maintenance
+    // sees a non-current lifecycle and must enter the paused cutover retry
+    // instead of clearing the cutover marker up front.
+    bob_lifecycle.current_key_package = None;
+    bob_lifecycle.current_key_package_ref = None;
+    if let Some(pending) = bob_lifecycle.pending_replacement.as_mut() {
+        for target in &mut pending.targets {
+            target.last_attempt_at = None;
+        }
+    }
+    bob_storage
+        .put_key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID, &bob_lifecycle)
+        .unwrap();
+
+    bob_relay.allow_all_publish_kinds();
+    assert!(bob_app.mark_key_package_cutover_replacement_pending("bob"));
+
+    // Drive `finish_client_open_network_maintenance` directly on a paused
+    // client before any account worker is started so ordinary periodic
+    // maintenance cannot mask a missing paused cutover retry.
+    let bob_runtime = MarmotAppRuntime::new(bob_app.clone());
+    let mut paused_bob = open_runtime_local_test_client(&bob_app, &bob_runtime, "bob").await;
+    paused_bob.prepare_transport().await.unwrap();
+    paused_bob.pause_maintenance();
+    bob_app
+        .finish_client_open_network_maintenance(&mut paused_bob)
+        .await;
+
+    let current = bob_storage
+        .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+        .unwrap()
+        .expect("bob lifecycle after paused open maintenance");
+    assert!(
+        current.pending_replacement.is_none(),
+        "finish_client_open_network_maintenance must retry already-prepared replacement while paused"
+    );
+    assert_eq!(
+        current.current_key_package_ref.as_deref(),
+        Some(prepared_ref.as_slice()),
+        "paused retry must publish the exact already-prepared KeyPackage"
+    );
+    assert!(
+        !bob_app.key_package_cutover_replacement_pending("bob"),
+        "retrying the already-prepared replacement clears the pending cutover marker"
+    );
+    assert!(
+        paused_bob.runtime.maintenance_is_paused(),
+        "bob remains paused after retrying its already-prepared KeyPackage"
+    );
+    assert!(
+        !paused_bob.open_network_maintenance_deferred,
+        "completing the prepared cutover retry leaves no deferred open-time work"
+    );
+    drop(paused_bob);
+    bob_runtime.shutdown_and_close().await.unwrap();
+}
+
+/// Pausing maintenance defers open-time automatic secondary KeyPackage
+/// preparation (`publish_missing_secondary_key_packages_for_open`), but an
+/// explicit caller such as `DeviceLinkOp::Start`
+/// (`publish_missing_secondary_key_packages`) still publishes missing
+/// secondary KeyPackages while paused (`mdk#2923`, `mdk#4237`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paused_maintenance_defers_open_secondary_prep_but_allows_explicit_device_link_publish() {
+    use cgka_traits::storage::MaintenanceStorage as _;
+
+    const PQ_SUITE: u16 = 0x0020;
+    let dir = tempfile::tempdir().unwrap();
+    marmot_account::AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let pq_app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        crate::MarmotAppConfig::white_noise()
+            .with_device_groups(false)
+            .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE]),
+    )
+    .with_test_relay_client(relay);
+    let pq_runtime = MarmotAppRuntime::new(pq_app.clone());
+    let mut client = open_runtime_local_test_client(&pq_app, &pq_runtime, "alice").await;
+    client.prepare_transport().await.unwrap();
+    // Publish the primary KeyPackage (which advertises both 0x0001 and 0x0020)
+    // without publishing the secondary 0x0020 KeyPackage yet.
+    client.runtime.publish_fresh_key_package().await.unwrap();
+    let storage = pq_app.account_storage("alice").unwrap();
+    assert!(
+        storage.key_package_lifecycle(PQ_SUITE).unwrap().is_none(),
+        "secondary suite has no KeyPackage before open-time or explicit publish"
+    );
+
+    client.pause_maintenance();
+    assert!(
+        client
+            .publish_missing_secondary_key_packages_for_open()
+            .await,
+        "open-time pass must defer unprepared secondary KeyPackage while paused"
+    );
+    assert!(
+        storage.key_package_lifecycle(PQ_SUITE).unwrap().is_none(),
+        "open-time pass must not prepare secondary private material while paused"
+    );
+
+    // Explicit device-link path (`DeviceLinkOp::Start`) calls
+    // `publish_missing_secondary_key_packages` and must not be blocked by pause.
+    client.publish_missing_secondary_key_packages().await;
+    let published = storage
+        .key_package_lifecycle(PQ_SUITE)
+        .unwrap()
+        .expect("explicit publish created secondary KeyPackage lifecycle while paused");
+    assert!(
+        published.authored_event_id.is_some() && published.pending_replacement.is_none(),
+        "explicit publish must complete secondary KeyPackage publication even while paused"
+    );
+    drop(client);
+    pq_runtime.shutdown_and_close().await.unwrap();
 }

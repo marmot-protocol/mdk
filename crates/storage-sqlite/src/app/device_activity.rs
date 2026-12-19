@@ -113,33 +113,32 @@ impl SqliteAppStorage {
         now: u64,
     ) -> StorageResult<bool> {
         let now = u64_to_i64(now)?;
-        let mut conn = self.lock()?;
-        let tx = conn.transaction().storage()?;
-        let tracked: Vec<String> = {
-            let mut stmt = tx
-                .prepare_cached("SELECT slot_id_hex FROM device_activity")
+        self.with_write_tx(|tx| {
+            let tracked: Vec<String> = {
+                let mut stmt = tx
+                    .prepare_cached("SELECT slot_id_hex FROM device_activity")
+                    .storage()?;
+                stmt.query_map([], |row| row.get(0))
+                    .storage()?
+                    .collect::<Result<_, _>>()
+                    .storage()?
+            };
+            let mut changed = false;
+            for slot in tracked
+                .iter()
+                .filter(|slot| !siblings.iter().any(|(sibling, _)| sibling == *slot))
+            {
+                tx.execute_cached(
+                    "DELETE FROM device_activity WHERE slot_id_hex = ?1",
+                    params![slot],
+                )
                 .storage()?;
-            stmt.query_map([], |row| row.get(0))
-                .storage()?
-                .collect::<Result<_, _>>()
-                .storage()?
-        };
-        let mut changed = false;
-        for slot in tracked
-            .iter()
-            .filter(|slot| !siblings.iter().any(|(sibling, _)| sibling == *slot))
-        {
-            tx.execute_cached(
-                "DELETE FROM device_activity WHERE slot_id_hex = ?1",
-                params![slot],
-            )
-            .storage()?;
-            changed = true;
-        }
-        for (slot, linked_at) in siblings {
-            changed |= tx
-                .execute_cached(
-                    "INSERT INTO device_activity (slot_id_hex, linked_at, first_seen_at)
+                changed = true;
+            }
+            for (slot, linked_at) in siblings {
+                changed |= tx
+                    .execute_cached(
+                        "INSERT INTO device_activity (slot_id_hex, linked_at, first_seen_at)
                      VALUES (?1, ?2, ?3)
                      ON CONFLICT(slot_id_hex) DO UPDATE SET
                         linked_at = excluded.linked_at,
@@ -148,13 +147,13 @@ impl SqliteAppStorage {
                         clock_from = NULL,
                         marked_inactive = 0
                      WHERE linked_at != excluded.linked_at",
-                    params![slot, u64_to_i64(*linked_at)?, now],
-                )
-                .storage()?
-                != 0;
-        }
-        tx.commit().storage()?;
-        Ok(changed)
+                        params![slot, u64_to_i64(*linked_at)?, now],
+                    )
+                    .storage()?
+                    != 0;
+            }
+            Ok(changed)
+        })
     }
 
     /// Count a heartbeat dated `active_at` of the sibling whose entry is

@@ -11,7 +11,8 @@ case "$smoke_language" in
     ;;
   *) echo 'Usage: usage-diagnostics-smoke.sh swift|kotlin' >&2; exit 2 ;;
 esac
-cargo build -p marmot-uniffi --features cli,otlp-export,product-analytics-export --locked
+cargo build -p marmot-uniffi --features otlp-export,product-analytics-export --locked
+cargo build -p marmot-uniffi-bindgen --locked
 smoke_target="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/debug"
 case "$(uname -s)" in
   Darwin) smoke_library="$smoke_target/libmarmot_uniffi.dylib" ;;

@@ -7,7 +7,7 @@ enum RecoveryFixtureMode {
     Confirmed,
     Superseded,
     Terminal,
-    #[cfg_attr(not(feature = "test-policy-overrides"), allow(dead_code))]
+    #[cfg_attr(not(feature = "test-policy-overrides"), expect(dead_code, reason = "only policy-override tests queue a recovery grant"))]
     Queued,
 }
 
@@ -71,6 +71,7 @@ async fn seal_native_welcomes(welcomes: &[OutboundWelcome]) -> Vec<cgka_traits::
     for welcome in welcomes {
         sealed.push(cgka_traits::SealedWelcome {
             local_id: welcome.local_id.clone(),
+            rewrap_material: None,
             message: MockSealer.seal_welcome(welcome).await.unwrap(),
         });
     }

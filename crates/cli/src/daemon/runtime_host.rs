@@ -1,6 +1,7 @@
 //! App-runtime hosting glue: reconciliation, event bridge, and hosted command dispatch.
 
 use super::*;
+use crate::commands::relays::RelayListEdits;
 use crate::{ImportBunkerUri, ImportNsec};
 
 #[derive(Debug)]
@@ -64,6 +65,7 @@ impl AppRuntimeHost {
 #[derive(Default)]
 pub(crate) struct DaemonWorkers {
     pub(crate) runtime: AppRuntimeHost,
+    relay_list_edits: Arc<RelayListEdits>,
 }
 
 impl DaemonWorkers {
@@ -95,9 +97,22 @@ pub(crate) async fn reconcile_and_clone_runtime(
     events: DaemonEventHub,
     workers: &SharedDaemonWorkers,
 ) -> Option<marmot_app::MarmotAppRuntime> {
+    reconcile_runtime_workers(defaults, state, events, workers)
+        .await
+        .runtime
+        .runtime
+        .clone()
+}
+
+async fn reconcile_runtime_workers<'a>(
+    defaults: &DaemonDefaults,
+    state: Arc<Mutex<DaemonState>>,
+    events: DaemonEventHub,
+    workers: &'a SharedDaemonWorkers,
+) -> tokio::sync::MutexGuard<'a, DaemonWorkers> {
     let mut guard = workers.lock().await;
     reconcile_app_runtime(defaults, state, events, &mut guard.runtime).await;
-    guard.runtime.runtime.clone()
+    guard
 }
 
 pub(crate) async fn handle_app_runtime_nip46_request(
@@ -343,13 +358,20 @@ pub(crate) async fn handle_app_runtime_command_request(
     if !app_runtime_enabled(defaults) || !is_hosted_runtime_command(cli) {
         return None;
     }
-    let Some(runtime) = reconcile_and_clone_runtime(defaults, state, events, workers).await else {
+    let (runtime, relay_list_edits) = {
+        let guard = reconcile_runtime_workers(defaults, state, events, workers).await;
+        (
+            guard.runtime.runtime.clone(),
+            guard.relay_list_edits.clone(),
+        )
+    };
+    let Some(runtime) = runtime else {
         return Some(crate::command_output_result(
             cli.json,
             Err(crate::WnError::MissingRelay),
         ));
     };
-    dispatch_hosted_runtime_command(cli, defaults, &runtime).await
+    dispatch_hosted_runtime_command(cli, defaults, &runtime, &relay_list_edits).await
 }
 
 /// Dispatch a hosted runtime command against an already-resolved runtime handle. Performs the
@@ -359,6 +381,7 @@ async fn dispatch_hosted_runtime_command(
     cli: &Cli,
     defaults: &DaemonDefaults,
     runtime: &marmot_app::MarmotAppRuntime,
+    relay_list_edits: &RelayListEdits,
 ) -> Option<CliOutput> {
     let secret_store = match crate::resolve_secret_store(defaults.secret_store) {
         Ok(secret_store) => secret_store,
@@ -489,6 +512,7 @@ async fn dispatch_hosted_runtime_command(
                 command,
                 cli.account.clone(),
                 cli.relay.clone(),
+                Some(relay_list_edits),
             )
             .await
         }
@@ -927,10 +951,17 @@ pub(crate) fn handle_app_runtime_event(
         // The account's compromise warning may have changed; it is read from
         // the runtime.
         marmot_app::MarmotAppEvent::CompromiseWarningChanged { .. } => {}
+        // The account's peer key alerts may have changed; they are read from
+        // the runtime.
+        marmot_app::MarmotAppEvent::PeerPqKeyAlertsChanged { .. } => {}
+        // The account's consent-pending external ratchet-tree invites may have
+        // changed; they are read from the runtime.
+        marmot_app::MarmotAppEvent::PendingExternalTreeInvitesChanged { .. } => {}
 
         // Linking a new device may have changed; the CLI does not link
         // devices.
         marmot_app::MarmotAppEvent::DeviceLinkChanged { .. } => {}
+        marmot_app::MarmotAppEvent::DeviceLinkActivityChanged { .. } => {}
         // Chat history from another device may have changed; the CLI does
         // not link devices.
         marmot_app::MarmotAppEvent::ChatHistoryImportsChanged { .. } => {}

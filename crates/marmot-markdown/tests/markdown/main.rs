@@ -20,4 +20,5 @@ mod unit_inlines;
 mod unit_links;
 mod unit_nesting_depth;
 mod unit_nostr;
+mod unit_nostr_visitor;
 mod unit_tables;

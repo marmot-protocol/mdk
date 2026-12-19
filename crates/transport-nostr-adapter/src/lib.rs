@@ -78,6 +78,7 @@ mod finite_req;
 #[doc(hidden)]
 pub use finite_req::{
     AUTH_CHALLENGE_WAIT, AuthWatch, FiniteEnd, FiniteLimits, FiniteReply, FiniteRequests,
+    FiniteSharedBudget,
 };
 mod key_package;
 #[cfg(feature = "sdk")]
@@ -3797,7 +3798,7 @@ struct AccountReplayCoverage {
     /// what the adapter retains, and its scope tells group input from inbox.
     windows: HashMap<String, ReplayWindow>,
     /// Stored events each relay sent for each REQ before its EOSE.
-    stored: HashMap<String, HashMap<RelayIndex, StoredReplay>>,
+    stored: HashMap<String, HashMap<RelayIndex, StoredReply>>,
     maintenance: HashSet<String>,
     groups: HashMap<GroupId, GroupReplay>,
     /// Issued membership keeps certification and restart scans request-local.
@@ -3928,18 +3929,7 @@ struct ReplayEndpoint {
     /// Moves whenever a live count is installed or ends, so a fence arming
     /// knows whether the count that made it is still this endpoint's.
     count_id: u64,
-    /// The relay closed the REQ or its connection dropped in this serial: an
-    /// EOSE still in flight is not live, so it installs no count.
-    stopped: bool,
-    /// After this serial's EOSE the relay closed the REQ, and the SDK keeps
-    /// it to send again (AUTH, a rate limit): what the restored reply counts
-    /// before its own EOSE, which installs a fresh count.
-    recount: Option<StoredReplay>,
-    /// The SDK, not the adapter, sent the REQ this serial's next EOSE
-    /// answers: on a reconnect, or again after a kept `CLOSED`. When it did is
-    /// not reliably known, so that count streams only from its EOSE
-    /// ([`ReplayLiveCount::live_from`]).
-    sent_again: bool,
+    reply_source: ReplayReplySource,
     /// The connection the relay client reported open when the adapter issued
     /// the REQ or saw the connection that restarted it; none when it reported
     /// none. The REQ streams only while the client still reports this one
@@ -3951,13 +3941,19 @@ struct ReplayEndpoint {
     ended_count: Option<ReplayEndedCount>,
 }
 
+enum ReplayReplySource {
+    Issued,
+    Resent,
+    Recounting(ReplayTally),
+    Stopped,
+}
+
 impl ReplayEndpoint {
     /// The relay closed the REQ or the connection dropped: this serial's
     /// count stops streaming. A count whose boundary was admitted is kept as
     /// ended; nothing it counted carries into the next serial.
     fn end_live_count(&mut self) {
-        self.stopped = true;
-        self.recount = None;
+        self.reply_source = ReplayReplySource::Stopped;
         self.take_live_count();
     }
 
@@ -3968,24 +3964,41 @@ impl ReplayEndpoint {
     /// starts a recount.
     fn hold_live_count(&mut self, after_eose: bool) {
         self.take_live_count();
-        if !self.stopped {
-            self.sent_again = true;
-            if after_eose {
-                self.recount = Some(StoredReplay::default());
-            }
+        if !matches!(self.reply_source, ReplayReplySource::Stopped) {
+            self.reply_source = if after_eose {
+                ReplayReplySource::Recounting(ReplayTally::default())
+            } else {
+                ReplayReplySource::Resent
+            };
         }
+    }
+
+    fn recount_mut(&mut self) -> Option<&mut ReplayTally> {
+        match &mut self.reply_source {
+            ReplayReplySource::Recounting(tally) => Some(tally),
+            _ => None,
+        }
+    }
+
+    fn finish_recount(&mut self, reply: EoseReply) -> bool {
+        let ReplayReplySource::Recounting(tally) = self.reply_source else {
+            return false;
+        };
+        self.reply_source = ReplayReplySource::Resent;
+        self.install_live_count(self.eose_count(tally, reply));
+        true
     }
 
     /// What this serial's EOSE counted in `stored`, as a live count, with
     /// what the wire and the EOSE frame showed of the reply.
-    fn eose_count(&self, stored: StoredReplay, reply: EoseReply) -> ReplayLiveCount {
+    fn eose_count(&self, stored: ReplayTally, reply: EoseReply) -> ReplayLiveCount {
         ReplayLiveCount {
             sent_nothing: reply.sent_nothing && stored.events == 0,
             withheld: reply.auth || (reply.more && stored.events == 0),
             events: stored.events,
             oldest: stored.oldest,
             requested_at: self.requested_at,
-            live_from: if self.sent_again {
+            live_from: if !matches!(self.reply_source, ReplayReplySource::Issued) {
                 self.requested_at.max(unix_now_seconds())
             } else {
                 self.requested_at
@@ -4142,14 +4155,59 @@ impl ReplayWindow {
     }
 }
 
-/// How many stored events one relay sent for one REQ before EOSE, and the
-/// oldest `created_at` among them.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct StoredReplay {
+#[derive(Clone, Copy, Default)]
+struct ReplayTally {
     events: usize,
     oldest: Option<u64>,
-    /// Physical EOSE in this serial, or in the one receiver loss cut.
-    ended: bool,
+}
+
+impl ReplayTally {
+    fn record(&mut self, created_at: u64) {
+        self.events += 1;
+        self.oldest = Some(
+            self.oldest
+                .map_or(created_at, |oldest| oldest.min(created_at)),
+        );
+    }
+
+    fn original_window(self, reply: EoseReply) -> RelayReplay {
+        if self.events >= RELAY_REPLAY_PAGE_LIMIT || reply.more || reply.auth {
+            RelayReplay::Delegated
+        } else {
+            RelayReplay::Eose
+        }
+    }
+}
+
+/// Physical EOSE is independent of the original window's verdict.
+#[derive(Clone, Copy)]
+enum StoredReply {
+    Receiving(ReplayTally),
+    WireEnded(ReplayTally),
+}
+
+impl Default for StoredReply {
+    fn default() -> Self {
+        Self::Receiving(ReplayTally::default())
+    }
+}
+
+impl StoredReply {
+    fn tally(self) -> ReplayTally {
+        match self {
+            Self::Receiving(tally) | Self::WireEnded(tally) => tally,
+        }
+    }
+
+    fn wire_ended(&self) -> bool {
+        matches!(self, Self::WireEnded(_))
+    }
+
+    fn end_on_wire(&mut self) -> ReplayTally {
+        let tally = self.tally();
+        *self = Self::WireEnded(tally);
+        tally
+    }
 }
 
 /// One relay's answer to one REQ of an activation's replay.
@@ -4184,8 +4242,6 @@ impl RelayReplay {
 }
 
 impl AccountReplayCoverage {
-    // Drop prevents a struct-update expression with Self::default().
-    #[allow(clippy::field_reassign_with_default)]
     fn new(
         account: MemberId,
         losses: Arc<ReplayLosses>,
@@ -4296,7 +4352,7 @@ impl AccountReplayCoverage {
                             .stored
                             .get(owner.request.as_ref())
                             .and_then(|relays| relays.get(&owner.relay))
-                            .is_some_and(|stored| stored.events > 0);
+                            .is_some_and(|stored| stored.tally().events > 0);
                 }
                 ReplayAdmission::Complete => complete = true,
                 ReplayAdmission::Dormant | ReplayAdmission::Abandoned => {}
@@ -4556,9 +4612,7 @@ impl AccountReplayCoverage {
                             requested_at,
                             live_count: None,
                             count_id: 0,
-                            stopped: false,
-                            recount: None,
-                            sent_again: false,
+                            reply_source: ReplayReplySource::Issued,
                             connection: connections.get(relay).copied(),
                             ended_count: None,
                         },
@@ -4635,7 +4689,7 @@ impl AccountReplayCoverage {
                 .stored
                 .get(owner.request.as_ref())
                 .and_then(|relays| relays.get(&owner.relay))
-                .is_some_and(|stored| stored.events > 0);
+                .is_some_and(|stored| stored.tally().events > 0);
         let since = stream.since;
         let dormant = !force
             && !observed
@@ -4702,7 +4756,7 @@ impl AccountReplayCoverage {
                 .stored
                 .get(request)
                 .and_then(|relays| relays.get(&relay))
-                .is_some_and(|stored| stored.ended)
+                .is_some_and(StoredReply::wire_ended)
     }
 
     fn claim_buffered_copy(
@@ -5324,7 +5378,7 @@ impl AccountReplayCoverage {
                     .stored
                     .get(id)
                     .and_then(|relays| relays.get(&relay))
-                    .is_some_and(|stored| stored.events > 0);
+                    .is_some_and(|stored| stored.tally().events > 0);
             if observed || restart == ReplayStart::Gap {
                 self.abandon_stream(
                     &group_id,
@@ -5380,19 +5434,15 @@ impl AccountReplayCoverage {
                     .stored
                     .get(id)
                     .and_then(|relays| relays.get(&relay))
-                    .is_some_and(|stored| stored.ended));
-        self.stored.get_mut(id)?.insert(
-            relay,
-            StoredReplay {
-                ended,
-                ..StoredReplay::default()
-            },
-        );
+                    .is_some_and(StoredReply::wire_ended));
+        let mut stored = StoredReply::default();
+        if ended {
+            stored.end_on_wire();
+        }
+        self.stored.get_mut(id)?.insert(relay, stored);
         let endpoint = self.endpoint_deadlines.get_mut(id)?.get_mut(&relay)?;
         endpoint.drop_boundary();
-        endpoint.stopped = false;
-        endpoint.recount = None;
-        endpoint.sent_again = true;
+        endpoint.reply_source = ReplayReplySource::Resent;
         endpoint.deadline = (restart == ReplayStart::Connection).then_some(deadline);
         endpoint.serial = serial;
         *self.replay_mut(id, relay)? = match restart {
@@ -5454,27 +5504,27 @@ impl AccountReplayCoverage {
             .and_then(|relays| relays.get(&relay))
             == Some(&RelayReplay::Awaiting)
         {
-            self.stored
+            let StoredReply::Receiving(tally) = self
+                .stored
                 .entry(id.to_owned())
                 .or_default()
                 .entry(relay)
                 .or_default()
+            else {
+                return;
+            };
+            tally
         } else if let Some(recount) = self
             .endpoint_deadlines
             .get_mut(id)
             .and_then(|relays| relays.get_mut(&relay))
-            .and_then(|endpoint| endpoint.recount.as_mut())
+            .and_then(ReplayEndpoint::recount_mut)
         {
             recount
         } else {
             return;
         };
-        stored.events += 1;
-        stored.oldest = Some(
-            stored
-                .oldest
-                .map_or(created_at, |oldest| oldest.min(created_at)),
-        );
+        stored.record(created_at);
     }
 
     #[cfg(test)]
@@ -5492,18 +5542,13 @@ impl AccountReplayCoverage {
         {
             return;
         }
-        self.stored
+        let stored = self
+            .stored
             .entry(id.to_owned())
             .or_default()
             .entry(relay)
             .or_default()
-            .ended = true;
-        let stored = self
-            .stored
-            .get(id)
-            .and_then(|relays| relays.get(&relay))
-            .copied()
-            .unwrap_or_default();
+            .end_on_wire();
         let discarded = self.groups.values().any(|group| {
             group.streams.iter().any(|(owner, stream)| {
                 owner.request.as_ref() == id
@@ -5527,13 +5572,12 @@ impl AccountReplayCoverage {
         };
         if *replay != RelayReplay::Awaiting {
             // A REQ the SDK sent again after a kept `CLOSED` counts afresh.
-            if let Some(endpoint) = self
+            if self
                 .endpoint_deadlines
                 .get_mut(id)
                 .and_then(|relays| relays.get_mut(&relay))
-                && let Some(recount) = endpoint.recount.take()
+                .is_some_and(|endpoint| endpoint.finish_recount(reply))
             {
-                endpoint.install_live_count(endpoint.eose_count(recount, reply));
                 self.arm_fence(id, relay);
             }
             return;
@@ -5542,7 +5586,7 @@ impl AccountReplayCoverage {
             .endpoint_deadlines
             .get_mut(id)
             .and_then(|relays| relays.get_mut(&relay))
-            .filter(|endpoint| !endpoint.stopped)
+            .filter(|endpoint| !matches!(endpoint.reply_source, ReplayReplySource::Stopped))
         {
             endpoint.install_live_count(endpoint.eose_count(stored, reply));
             self.arm_fence(id, relay);
@@ -5550,12 +5594,7 @@ impl AccountReplayCoverage {
         let Some(replay) = self.replay_mut(id, relay) else {
             return;
         };
-        // A relay that said it held events back did not answer the query.
-        *replay = if stored.events >= RELAY_REPLAY_PAGE_LIMIT || reply.more || reply.auth {
-            RelayReplay::Delegated
-        } else {
-            RelayReplay::Eose
-        };
+        *replay = stored.original_window(reply);
         for group in self.groups.values_mut() {
             for (owner, stream) in &mut group.streams {
                 if owner.request.as_ref() != id
@@ -5621,8 +5660,7 @@ impl AccountReplayCoverage {
                 .get_mut(id)
                 .and_then(|relays| relays.get_mut(&relay))
         {
-            stored.events = 0;
-            stored.oldest = None;
+            *stored = StoredReply::default();
         }
         let Some(replay) = self.replay_mut(id, relay) else {
             return;
@@ -6659,7 +6697,7 @@ impl AdapterState {
                         relay.and_then(|relay| coverage.subscriptions.get(id)?.get(&relay));
                     let ended = relay
                         .and_then(|relay| coverage.stored.get(id)?.get(&relay))
-                        .is_some_and(|stored| stored.ended);
+                        .is_some_and(StoredReply::wire_ended);
                     Some((
                         matches!(window.scope, ReplayScope::Groups(_)),
                         replay.copied(),
@@ -8645,8 +8683,8 @@ mod batch_tests {
             .await
             .account_subscription_ids(&account);
         assert_eq!(first_ids.len(), 2);
-        for id in first_ids {
-            adapter.handle_relay_eose(relay.clone(), id).await;
+        for id in &first_ids {
+            adapter.handle_relay_eose(relay.clone(), id.clone()).await;
         }
         assert!(adapter.account_subscription_eose(&account).await.complete());
 
@@ -8704,6 +8742,24 @@ mod batch_tests {
             .await
             .account_subscription_ids(&account);
         assert_eq!(second_ids.len(), 2);
+        for id in first_ids {
+            adapter.handle_relay_eose(relay.clone(), id).await;
+        }
+        assert!(
+            !adapter.account_subscription_eose(&account).await.any(),
+            "the old REQs cannot complete either replacement REQ"
+        );
+        assert!(
+            !adapter
+                .observe_replay_boundary(
+                    Some(&account),
+                    &relay,
+                    [1, 2],
+                    ReplayRestart::Connection,
+                    Some(150),
+                )
+                .await
+        );
         {
             let state = adapter.state.read().await;
             let relay_idx = state.relay_index.existing_index_for(&relay).unwrap();

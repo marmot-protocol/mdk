@@ -374,7 +374,7 @@ async fn a_search_matches_a_stranger_cached_in_the_un_promoted_tier() {
 /// or its per-author subscriptions (mdk#418).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_profile_resolved_from_a_relay_is_cached_without_promoting_the_stranger() {
-    let relay = nostr_relay_builder::MockRelay::run().await.unwrap();
+    let relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
     let relay_url = relay.url().await.to_string();
     let endpoint = cgka_traits::TransportEndpoint(relay_url.clone());
     let stranger_dir = tempfile::tempdir().unwrap();
@@ -651,9 +651,9 @@ async fn seeding_the_searcher_does_not_duplicate_them_at_radius_one() {
 /// relay -- if the search finds them, tier 5 did the work.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_profile_only_on_its_authors_write_relay_is_still_found() {
-    let searcher_relay = nostr_relay_builder::MockRelay::run().await.unwrap();
+    let searcher_relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
     let searcher_relay_url = searcher_relay.url().await.to_string();
-    let author_relay = nostr_relay_builder::MockRelay::run().await.unwrap();
+    let author_relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
     let author_relay_url = author_relay.url().await.to_string();
 
     // The stranger writes to their own relay only, but publishes that fact
@@ -945,9 +945,9 @@ async fn a_promoted_row_without_a_profile_does_not_mask_the_cached_one() {
 /// profile: one person, one result, however many tiers it took to resolve.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_npub_match_resolved_by_the_outbox_tier_is_reported_once() {
-    let relay = nostr_relay_builder::MockRelay::run().await.unwrap();
+    let relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
     let relay_url = relay.url().await.to_string();
-    let author_relay = nostr_relay_builder::MockRelay::run().await.unwrap();
+    let author_relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
     let author_relay_url = author_relay.url().await.to_string();
 
     let author_endpoint = cgka_traits::TransportEndpoint(author_relay_url.clone());

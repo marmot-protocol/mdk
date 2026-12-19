@@ -766,12 +766,20 @@ impl Marmot {
 
     /// Fetch one untrusted kind:0 profile `picture` URL with MDK dial-safe
     /// HTTPS policy, address pinning, and bounded streaming.
+    /// `profile_account_id_hex` owns the profile the URL came from. While
+    /// `account_ref` blocks that account MDK dials nothing and fails with
+    /// `HeldForBlockedAccount` (mdk#4230).
     pub async fn download_profile_image(
         &self,
+        account_ref: String,
+        profile_account_id_hex: String,
         url: String,
         max_bytes: u64,
     ) -> Result<Vec<u8>, MarmotKitError> {
-        Ok(marmot_app::download_profile_image(url, max_bytes).await?)
+        Ok(self
+            .runtime
+            .download_profile_image(&account_ref, &profile_account_id_hex, url, max_bytes)
+            .await?)
     }
 }
 
@@ -825,7 +833,7 @@ mod tests {
 
     use marmot_account::AccountHome;
     use marmot_app::{AccountRelayListBootstrap, MarmotApp, npub_for_account_id};
-    use nostr_relay_builder::MockRelay;
+    use nostr_sdk::local_relay::MockRelay;
 
     use super::*;
 
@@ -928,30 +936,43 @@ mod tests {
             .await
             .expect("create identity");
 
+        // One current KeyPackage per suite the device operates, each in its
+        // own slot: `0x0001` and `0x0020` on the shipped default (#3973).
         let local = kit
             .local_account_key_packages(account.account.account_id_hex.clone())
             .expect("local inventory");
-        assert_eq!(local.len(), 1);
-        assert_eq!(
-            local[0].local_state,
-            conversions::AccountKeyPackageLocalStateFfi::Current
+        assert_eq!(local.len(), 2);
+        assert_ne!(
+            local[0].record.key_package_id,
+            local[1].record.key_package_id
         );
-        assert!(local[0].record.local);
-        assert!(!local[0].record.relay);
+        for entry in &local {
+            assert_eq!(
+                entry.local_state,
+                conversions::AccountKeyPackageLocalStateFfi::Current
+            );
+            assert!(entry.record.local);
+            assert!(!entry.record.relay);
+        }
 
         let refreshed = kit
             .refresh_account_key_packages(account.account.account_id_hex.clone(), vec![relay_url])
             .await
             .expect("explicit refresh");
-        let current = refreshed
-            .iter()
-            .find(|entry| entry.local_state == conversions::AccountKeyPackageLocalStateFfi::Current)
-            .expect("current row");
-        assert!(current.record.local);
-        assert_eq!(
-            current.record.key_package_ref_hex,
-            local[0].record.key_package_ref_hex
-        );
+        for entry in &local {
+            let current = refreshed
+                .iter()
+                .find(|refreshed| {
+                    refreshed.local_state == conversions::AccountKeyPackageLocalStateFfi::Current
+                        && refreshed.record.key_package_id == entry.record.key_package_id
+                })
+                .expect("current row in each slot");
+            assert!(current.record.local);
+            assert_eq!(
+                current.record.key_package_ref_hex,
+                entry.record.key_package_ref_hex
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

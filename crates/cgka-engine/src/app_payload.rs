@@ -157,75 +157,74 @@ pub(crate) fn historical_source<S: cgka_traits::StorageProvider>(
     snapshot: &str,
     wire: &[u8],
 ) -> Result<Option<HistoricalSource>, EngineError> {
-    use cgka_traits::storage::StorageError;
-    use openmls::prelude::{MlsGroup, ProcessedMessageContent};
-    use openmls_traits::OpenMlsProvider;
-
     let mut suffix = [0_u8; 16];
     entropy.fill_bytes(&mut suffix);
-    crate::snapshot_guard::SnapshotRollbackGuard::contained(
+    crate::snapshot_guard::contained_speculative!(
         storage,
         rewinds,
         &request.group_id,
         crate::snapshot_guard::RewindSite::ModerationSource,
         &hex::encode(suffix),
-        |storage| {
-            match storage.rollback_group_state_keeping_live_records(&request.group_id, snapshot) {
-                Ok(()) => {}
-                Err(StorageError::SnapshotMissing(_)) => return Ok(None),
-                Err(error) => return Err(error.into()),
-            }
-            let provider =
-                crate::provider::EngineOpenMlsProvider::<S>::new(crypto, storage.mls_storage());
-            // Loads the retained snapshot this contained window rewound to, on purpose (see clippy.toml).
-            #[allow(clippy::disallowed_methods)]
-            let group = MlsGroup::load(
-                provider.storage(),
-                &openmls::group::GroupId::from_slice(request.group_id.as_slice()),
-            )
-            .map_err(|_| EngineError::Backend("load moderation source state".into()))?;
-            let result = if let Some(mut group) =
-                group.filter(|g| g.epoch().as_u64() == request.epoch.0)
+        |storage| historical_source_on(storage, crypto, request, snapshot, wire)
+    )
+}
+
+fn historical_source_on<P: cgka_traits::StorageProvider>(
+    storage: &P,
+    crypto: &crate::provider::EngineCrypto,
+    request: &cgka_traits::app_event::PendingAppMessageAuthority,
+    snapshot: &str,
+    wire: &[u8],
+) -> Result<Option<HistoricalSource>, EngineError> {
+    use cgka_traits::storage::StorageError;
+    use openmls::prelude::ProcessedMessageContent;
+    use openmls_traits::OpenMlsProvider as _;
+
+    match storage.rollback_group_state_keeping_live_records(&request.group_id, snapshot) {
+        Ok(()) => {}
+        Err(StorageError::SnapshotMissing(_)) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    let provider = crate::provider::EngineOpenMlsProvider::<P>::new(crypto, storage.mls_storage());
+    let group = crate::openmls_projection::load_retained_snapshot_mls_group(
+        provider.storage(),
+        &request.group_id,
+    )
+    .map_err(|_| EngineError::Backend("load moderation source state".into()))?;
+    let result = if let Some(mut group) = group.filter(|g| g.epoch().as_u64() == request.epoch.0) {
+        let (_, protocol) = crate::openmls_projection::project_protocol_message(wire)
+            .map_err(|_| EngineError::Backend("decode moderation source message".into()))?;
+        match protocol.and_then(|protocol| group.process_message(&provider, protocol).ok()) {
+            Some(processed)
+                if crate::identity::member_id_of_processed_message(&processed, &group).as_ref()
+                    == Some(&request.sender) =>
             {
-                let (_, protocol) = crate::openmls_projection::project_protocol_message(wire)
-                    .map_err(|_| EngineError::Backend("decode moderation source message".into()))?;
-                match protocol.and_then(|protocol| group.process_message(&provider, protocol).ok())
-                {
-                    Some(processed)
-                        if crate::identity::member_id_of_processed_message(&processed, &group)
-                            .as_ref()
-                            == Some(&request.sender) =>
-                    {
-                        match processed.into_content() {
-                            ProcessedMessageContent::ApplicationMessage(bytes) => {
-                                let payload = bytes.into_bytes();
-                                if <[u8; 32]>::from(Sha256::digest(&payload))
-                                    == request.payload_digest
-                                {
-                                    Some(HistoricalSource {
-                                        authority: source_authority(&group, &request.sender)?,
-                                        retention_seconds:
-                                            crate::app_components::message_retention_seconds_of_group(
-                                                &group,
-                                            )?
-                                            .unwrap_or(0),
-                                        payload,
-                                    })
-                                } else {
-                                    None
-                                }
-                            }
-                            _ => None,
+                match processed.into_content() {
+                    ProcessedMessageContent::ApplicationMessage(bytes) => {
+                        let payload = bytes.into_bytes();
+                        if <[u8; 32]>::from(Sha256::digest(&payload)) == request.payload_digest {
+                            Some(HistoricalSource {
+                                authority: source_authority(&group, &request.sender)?,
+                                retention_seconds:
+                                    crate::app_components::message_retention_seconds_of_group(
+                                        &group,
+                                    )?
+                                    .unwrap_or(0),
+                                payload,
+                            })
+                        } else {
+                            None
                         }
                     }
                     _ => None,
                 }
-            } else {
-                None
-            };
-            Ok(result)
-        },
-    )
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    Ok(result)
 }
 
 impl<S: cgka_traits::StorageProvider> crate::engine::Engine<S> {
@@ -325,8 +324,10 @@ impl<S: cgka_traits::StorageProvider> crate::engine::Engine<S> {
 }
 
 #[cfg(test)]
-// Tests read stored records directly (see clippy.toml).
-#[allow(clippy::disallowed_methods)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tests read stored records directly to assert what the engine persisted"
+)]
 mod tests {
     use super::{decrypted_payload_ref, validate_app_payload_for_sender};
     use cgka_traits::{EngineError, MarmotAppEvent, MemberId};
@@ -358,7 +359,12 @@ mod tests {
             local_copy_install_epoch: EpochId(0),
             self_removed_sibling_slots: Default::default(),
             local_copy_welcome_created_at: None,
+            local_copy_welcome_created_at_is_lower_bound: false,
             device_roster_departures: Vec::new(),
+            leaf_incarnations: Default::default(),
+            reinit_offers: Vec::new(),
+            reinitialized: None,
+            reinit_origin: None,
         };
         storage.put_group(&group).unwrap();
         let request = cgka_traits::app_event::PendingAppMessageAuthority {

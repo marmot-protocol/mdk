@@ -199,17 +199,25 @@ pub(crate) fn replace_encrypted_media_secret_references_tx(
     // The app-event upsert intentionally freezes the first non-null source
     // epoch. Always bind references to that durable value, not to a conflicting
     // replay's in-memory event.
-    let source_epoch = tx
+    let (source_epoch, content_scrubbed) = tx
         .query_row_cached(
-            "SELECT source_epoch
+            "SELECT source_epoch, content_scrubbed != 0
              FROM app_events
              WHERE group_id_hex = ?1 AND message_id_hex = ?2",
             params![group_id_hex.as_ref(), &event.message_id_hex],
-            |row| row.get::<_, Option<i64>>(0),
+            |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, bool>(1)?)),
         )
-        .storage()?
-        .map(i64_to_u64)
-        .transpose()?;
+        .storage()?;
+    if content_scrubbed {
+        tx.execute_cached(
+            "DELETE FROM encrypted_media_epoch_secret_references
+             WHERE group_id_hex = ?1 AND message_id_hex = ?2",
+            params![group_id_hex.as_ref(), &event.message_id_hex],
+        )
+        .storage()?;
+        return Ok(());
+    }
+    let source_epoch = source_epoch.map(i64_to_u64).transpose()?;
     replace_encrypted_media_secret_references_for_parts_tx(
         tx,
         group_id_hex.as_ref(),

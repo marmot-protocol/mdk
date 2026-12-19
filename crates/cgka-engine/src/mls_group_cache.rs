@@ -150,14 +150,15 @@ impl<S: StorageProvider> Engine<S> {
     /// gates refuse those groups where they must (mdk#3280). `clippy.toml`
     /// bans `MlsGroup::load` in this crate, and each raw load allows the lint
     /// with the reason it may skip this check.
-    pub(crate) fn load_mls_group_in(
+    pub(crate) fn load_mls_group_in<
+        M: openmls_traits::storage::StorageProvider<{ openmls_traits::storage::CURRENT_VERSION }>,
+    >(
         &self,
-        mls: &S::Mls,
+        mls: &M,
         group_id: &GroupId,
     ) -> Result<Option<MlsGroup>, EngineError> {
         self.refuse_failed_rewind_restore(group_id)?;
-        // The gated load itself (see clippy.toml).
-        #[allow(clippy::disallowed_methods)]
+        #[expect(clippy::disallowed_methods, reason = "the gated load itself")]
         let group = MlsGroup::load(
             mls,
             &openmls::group::GroupId::from_slice(group_id.as_slice()),
@@ -256,8 +257,10 @@ impl<S: StorageProvider> Engine<S> {
 }
 
 #[cfg(test)]
-// Tests load OpenMLS state directly to write through it (see clippy.toml).
-#[allow(clippy::disallowed_methods)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tests load OpenMLS state directly to write through it"
+)]
 mod tests {
     use cgka_traits::engine::{CgkaEngine, CreateGroupRequest, SendResult};
     use cgka_traits::error::EngineError;

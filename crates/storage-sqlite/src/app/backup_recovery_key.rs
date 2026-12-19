@@ -71,14 +71,14 @@ mod tests {
     fn keys_outside_the_rosters_bounds_are_refused() {
         let account = SqliteAccountStorage::in_memory().unwrap();
         let store = account.app_storage();
-        for key in [vec![], vec![1; 256]] {
+        for key in [vec![], vec![1; 8193]] {
             assert!(matches!(
                 store.keep_recovery_key(&key),
                 Err(StorageError::Backend(message)) if message.contains("CHECK constraint failed")
             ));
         }
         assert_eq!(store.kept_recovery_key().unwrap(), None);
-        for key in [vec![1], vec![2; 255]] {
+        for key in [vec![1], vec![2; 32], vec![3; 1223], vec![4; 8192]] {
             store.keep_recovery_key(&key).unwrap();
             assert_eq!(store.kept_recovery_key().unwrap(), Some(key));
         }

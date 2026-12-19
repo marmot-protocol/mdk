@@ -19,7 +19,8 @@ per feature.
 - [Account relay health](#account-relay-health)
 - [NIP-46 accounts](#nip-46-accounts)
 - Feature notes: [runtime construction](#runtime-construction),
-  [device groups](#device-groups),
+  [device groups](#device-groups), [peer key alerts](#peer-key-alerts),
+  [external ratchet-tree invite consent](#external-ratchet-tree-invite-consent),
   [discarding a failed send](#discarding-a-failed-send), [local sends](#local-sends),
   [attachment handoff leases](#attachment-handoff-leases), [attachment storage](#attachment-storage),
   [custom reaction artwork](#custom-reaction-artwork), [sticker pack sharing](#sticker-pack-sharing),
@@ -32,10 +33,12 @@ per feature.
   [KeyPackage inventory](#keypackage-inventory), [invitation lookup outcomes](#invitation-lookup-outcomes), [selected chat-list presentation](#selected-chat-list-presentation),
   [chat screens and avatars](#chat-screens-and-avatars), [advanced timeline search](#advanced-timeline-search),
   [history may be incomplete notices](#history-may-be-incomplete-notices), [blocked leaves](#blocked-leaves),
+  [ReInit lifecycle and continuity](#reinit-lifecycle-and-continuity),
   [group reporting](#group-reporting),
   [turning on account devices](#turning-on-account-devices),
   [undelivered Welcomes](#undelivered-welcomes), [invite delivery](#invite-delivery),
   [backup recovery](#backup-recovery),
+  [push v2 server KEM configuration](#push-v2-server-kem-configuration),
   [audit v5 recording and delivery](#audit-v5-recording-and-delivery), [audit source metadata and legacy files](#audit-source-metadata-and-legacy-files)
 - [Smoke test and example](#smoke-test-and-example)
 - [Regenerating the header](#regenerating-the-header)
@@ -298,7 +301,8 @@ keychain service and relay event limits. Create one with `marmot_deployment_whit
 `marmot_deployment_free`; the client keeps its own copy. A NULL deployment returns `MARMOT_STATUS_NULL_POINTER`
 before anything opens. White Noise hosts pass `marmot_deployment_white_noise()`. The
 [shared contract](../marmot-uniffi/README.md#deployment) covers what neutral means, the keychain caveat and how
-`marmot_deployment_set_relay_event_limits` limits apply.
+`marmot_deployment_set_relay_event_limits` limits apply. C hosts keep the preset's push-server keys; there is no
+setter for them.
 
 For private integration fixtures, `marmot_client_new_with_options` accepts
 an explicit loopback relay policy and an optional host secret-store vtable.
@@ -419,7 +423,8 @@ acceptance), rather than relay completion. Free their results with
 its row and released by the row's existing deep-free.
 
 `marmot_submit_tagged_text`, `marmot_submit_tagged_reply`,
-`marmot_submit_thread_message`, and `marmot_submit_tagged_sticker` also return
+`marmot_submit_tagged_media`, `marmot_submit_thread_message`, and
+`marmot_submit_tagged_sticker` also return
 `MarmotLocalSendAcceptance`. Tag and attachment arrays and sticker reference
 strings are borrowed for the call.
 
@@ -464,6 +469,13 @@ accessibility label is optional. Timestamp payloads require no separate free;
 [shared Markdown contract](../marmot-markdown/README.md) for host
 rendering guidance and [Binary compatibility](#binary-compatibility) for adopting
 the new union tag.
+
+The `Link` and `Autolink` inline tags end with `verdict`, an owned, never-NULL `MarmotMarkdownLinkVerdict *` that
+decides what a tap does: `Inert`, `InApp { url }`, or `External { url, display_host, confirmation_reasons,
+confirmation_reasons_len }` (`display_host` is NULL only for a `mailto` link without recipients). Open the verdict's `url`, never `dest` or `url` on
+the inline, and confirm first when `confirmation_reasons_len` is not zero. The field grows those variants and the
+inline union stride, so rebuild against the matching header. The rules are in the shared
+[Link safety](../marmot-uniffi/README.md#link-safety) contract.
 
 `MarmotMarkdownBlock` includes a `Details` tag (bounded `<details>` / `<summary>` blocks) whose fields live behind
 `MarmotMarkdownDetails`. It was appended without changing existing discriminants or union stride; clients built
@@ -575,7 +587,9 @@ Avatar screen metadata is mirrored as `MarmotAvatarAsset`; resolved chat/convers
 avatar metadata pointer. Use `marmot_request_avatar_assets` for up to 16 visible
 opaque targets, `marmot_read_avatar_assets` for bounded local bytes (at most 16 references / 16 MiB), and
 `marmot_clear_avatar_cache` for explicit local removal. Free returned lists with their matching
-`marmot_avatar_asset_list_free` / `marmot_avatar_bytes_list_free` functions.
+`marmot_avatar_asset_list_free` / `marmot_avatar_bytes_list_free` functions. A held chat's avatars (a pending
+invitation, an ended membership, a blocked direct-chat peer) are fetched only once requested this way or once the hold
+ends.
 ## Advanced timeline search
 
 `marmot_timeline_messages` takes a borrowed `MarmotTimelineMessageQuery`. See the
@@ -711,6 +725,11 @@ is empty until this device trusts a device group. Re-read it on `MARMOT_EVENT_LI
 `marmot_rename_linked_device` blocks on the account worker and renames one device by its `slot_id_hex` with one roster
 commit; an empty label clears it.
 
+`marmot_device_security_status` blocks on the account worker, reads local state only, and writes an owned
+`MarmotDeviceSecurityStatus`; free it with `marmot_device_security_status_free`, which also frees its nullable
+`device_group`, the group's `required_app_components` and `devices` arrays, and the `key_package_slots` array. See the
+[shared guidance](../marmot-uniffi/README.md#linked-devices) for what each field means.
+
 `marmot_update_linked_device_settings` blocks on the account worker and patches any linked device's settings.
 Each `has_<setting>`/`<setting>` pair uses `uint8_t`: zero presence leaves the setting unchanged; nonzero presence
 supplies a value, with zero false and nonzero true. No structs or returned allocations are involved. Re-read the
@@ -723,8 +742,8 @@ See the [shared move guidance](../marmot-uniffi/README.md#moving-this-device-to-
 `marmot_reset_device_group_for_repair` is the explicit local reset action; free its returned snapshot with
 `marmot_device_link_snapshot_free`. Offer it when `MarmotDeviceLinkSnapshot.device_group_stalled` is set (rebuild
 against the matching header/library: the field is appended). Follow the [shared reset and admission limits](../marmot-uniffi/README.md#explicit-local-device-group-reset-before-fresh-pairing).
-The additive `MarmotUnrecognizedSignIn.previously_linked_here` is qualified local context; rebuild against the matching
-header/library. See [shared sign-in guidance](../marmot-uniffi/README.md#unrecognized-sign-ins).
+The additive `MarmotUnrecognizedSignIn.previously_linked_here` is qualified local context, and the appended
+`other_pq_key` flags a sign-in under another post-quantum key; rebuild against the matching header/library. See [shared sign-in guidance](../marmot-uniffi/README.md#unrecognized-sign-ins).
 
 `marmot_chat_history_imports` blocks on the account worker and writes an owned `MarmotChatHistoryImportList`; free it
 with `marmot_chat_history_import_list_free`. Each entry's tagged `state` is `Receiving` or `Imported`. Imported
@@ -776,6 +795,19 @@ does not know as a generic reason. `marmot_dismiss_compromise_warning` closes th
 it on `MARMOT_EVENT_COMPROMISE_WARNING_CHANGED`. See
 the [shared contract](../marmot-uniffi/README.md#compromise-warning).
 
+## Peer key alerts
+
+`marmot_peer_pq_key_alerts` blocks on the account worker, reads local state only, and writes the account's peer key
+alerts as an owned `MarmotPeerPqKeyAlertList`; free it with `marmot_peer_pq_key_alert_list_free`. `source` is a
+`MarmotPeerPqKeyAlertSource` discriminant carried as `uint32_t`. While a `MARMOT_PEER_PQ_KEY_ALERT_SOURCE_WELCOME` alert stands,
+`marmot_accept_group_invite` fails with `MARMOT_STATUS_PEER_PQ_KEY_UNCONFIRMED`. `marmot_confirm_peer_pq_key` accepts
+the key seen, adding it to the account's pinned keys; `marmot_dismiss_peer_pq_key_alert` hides the alert and keeps the
+pins. Re-read on `MARMOT_EVENT_PEER_PQ_KEY_ALERTS_CHANGED`. See the [shared contract](../marmot-uniffi/README.md#peer-key-alerts).
+
+## External ratchet-tree invite consent
+
+`marmot_pending_external_tree_invites` blocks on the account worker, performs no network I/O, and writes an owned `MarmotPendingExternalTreeInviteList`; free it with `marmot_pending_external_tree_invite_list_free`. Each entry carries `external_hosts` (`MarmotExternalTreeInviteHost` with `ascii` and `unicode` strings) and nullable unverified metadata strings (`unverified_group_id_hex`, `unverified_group_name`, `unverified_group_description`). `marmot_accept_external_tree_invite` performs the consent-approved Blossom fetch and returns an owned tagged union `MarmotExternalTreeInviteAcceptOutcome` (`JOINED`, `REJOIN_OFFER_CREATED`, or `ALREADY_PROCESSED`); free it with `marmot_external_tree_invite_accept_outcome_free`. `marmot_decline_external_tree_invite` declines without network I/O or KeyPackage consumption. Re-read on `MARMOT_EVENT_PENDING_EXTERNAL_TREE_INVITES_CHANGED`. See the [shared contract](../marmot-uniffi/README.md#external-ratchet-tree-invite-consent).
+
 ## Linking a new device
 
 Read `chat_progress` and `chat_progress_len` on the returned snapshot. For an entry with `on_new_device` set, show the
@@ -788,8 +820,9 @@ approver's chats that take no device of this account, which `total` leaves out; 
 `marmot_device_link_snapshot` each block on the account worker and write an owned `MarmotDeviceLinkSnapshot`; free it
 with `marmot_device_link_snapshot_free`. `new_device` is NULL unless this device asked to be linked. Both
 `MarmotNewDeviceLinkState` and each prompt's `MarmotDeviceLinkPromptState` are tagged unions: `Comparing` carries
-`code`/`code_len` emoji with screen-reader descriptions, `CannotLink` carries `missing`/`missing_len`, and
-`AddedElsewhere` carries both labels. `marmot_link_device` takes the label and two `uint8_t` setting flags. Re-read on
+`code`/`code_len` emoji with screen-reader descriptions, `CannotLink` carries `missing`/`missing_len`,
+`UpdateNewDevice`/`UpdateThisDevice` (and the end reason `UpdateOtherDevice`) name the device whose
+app must update for post-quantum linking, and `AddedElsewhere` carries both labels. `marmot_link_device` takes the label and two `uint8_t` setting flags. Re-read on
 `MARMOT_EVENT_DEVICE_LINK_CHANGED`. See the [shared contract](../marmot-uniffi/README.md#linking-a-new-device).
 
 ## History may be incomplete notices
@@ -929,6 +962,17 @@ embedded allocations released by the timeline record's deep-free; do not free th
 sibling-only `imported_from` field when supporting older rendering paths. The additional timeline field changes its
 layout, including records that embed it.
 
+## ReInit lifecycle and continuity
+
+`MarmotAppGroupRecord` includes `reinitialized: bool` and `MarmotGroupLifecycleState` includes `MARMOT_GROUP_LIFECYCLE_STATE_REINITIALIZED` (changing the C struct layout of `MarmotAppGroupRecord` and embedding types such as `MarmotGroupDetails` and `MarmotGroupInviteDeclineResult`). Hosts treat either flag as terminally unavailable alongside `disbanded`, hiding the composer and disabling group management actions while awaiting a successor join; once an authenticated successor stitches, callers passing a predecessor `group_id_hex` resolve transparently to the live head. Until its successor joins, a reinitialized group's `MarmotAppGroupRecord` also carries `successor_group_id_hex` and `successor_status` (`has_successor_status` set): show the "successor group not received" notice while it is `MARMOT_RE_INIT_SUCCESSOR_STATUS_NOT_RECEIVED`, and offer `marmot_dismiss_reinit_successor_notice`. See the [shared ReInit continuity contract](../marmot-uniffi/README.md#reinit-lineage-and-continuity).
+
+## Push v2 server KEM configuration
+
+See [push v2 server KEM configuration](../marmot-uniffi/README.md#push-v2-server-kem-configuration) for the trust model and validation rules. In C:
+
+- `marmot_push_server_kem_config` and `marmot_set_push_server_kem_public_key` write an owned `MarmotPushServerKemConfig`; free it (including its `server_kem_pk` byte buffer) with `marmot_push_server_kem_config_free`.
+- `marmot_upsert_push_registration_v2` takes an optional `(server_kem_pk, server_kem_pk_len)` buffer: pass `(NULL, 0)` when omitting an inline KEM key, or a valid pointer and byte count (non-`1,216` lengths fail closed, and `(NULL, >0)` returns `MARMOT_STATUS_NULL_POINTER`).
+
 ## Smoke test and example
 
 `examples/smoke.c` is a worked example covering lifecycle, Markdown
@@ -956,12 +1000,25 @@ host's swap encryption. Flags already in `LIBSQLITE3_FLAGS` are kept.
 
 ## Regenerating the header
 
+Cargo generates the Rust bindings under `OUT_DIR` before compiling `marmot-c`. Building from source needs
+Python 3.10 or later and the workspace Rust toolchain, including `rustfmt`. A clean build also compiles
+`marmot-uniffi` and the generator for the build machine, even when targeting another platform.
+Run `just c-generate` to print the generated source directory. Commit changes to the UniFFI interface,
+C policies and `abi.json`, not the generated Rust.
+For a wrapper migration, `just c-migration-check <base>` compares the ABI with a Git revision and runs
+the ownership tests. See [marmot-c-bindgen](../marmot-c-bindgen/README.md) for the supported types.
+The [native runtime](../marmot-ffi-runtime/README.md) manages allocations and subscription tasks.
+It is linked into the library. C consumers do not need another package.
+
+To produce the header from those bindings:
+
 ```sh
 just c-header
 ```
 
-The mirror surface is macro-generated, so header generation runs cbindgen
-with macro expansion (`RUSTC_BOOTSTRAP=1` on the stable toolchain).
+The generator writes Rust definitions for records, lists and enums. cbindgen
+expands the macros that select those definitions for each module
+(`RUSTC_BOOTSTRAP=1` on the stable toolchain).
 CI builds the header and tests it against the library. On pull requests that
 change C declarations, the CI bot links the diff against the tested base commit.
 The notice flags declaration changes; it does not judge ABI compatibility. See the

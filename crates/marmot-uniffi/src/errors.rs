@@ -152,6 +152,8 @@ pub enum MarmotKitError {
     /// Stable host-facing rejection for stale notification actions (mdk#1606).
     #[error("group invite is not pending")]
     GroupInviteNotPending,
+    #[error("a peer's quantum-safe key changed and is not yet confirmed")]
+    PeerPqKeyUnconfirmed,
     /// Canonical creation succeeded, but its derived chat row was not durable.
     /// Refresh account state; retrying creation would produce a duplicate.
     #[error("group was created but its local chat projection is unavailable: {group_id_hex}")]
@@ -235,6 +237,12 @@ pub enum MarmotKitError {
     /// bytes or the epoch secret do not match the reference).
     #[error("media download failed: {details}")]
     MediaDownloadFailed { details: String },
+    // Not a `///` doc: this enum's docs fill UniFFI's metadata buffer. MDK
+    // refused a fetch for an account this account blocked (mdk#4230): media
+    // from a blocked sender's message, or a blocked account's profile picture.
+    // Nothing was dialed; the fetch works again once the account is unblocked.
+    #[error("fetch held for a blocked account")]
+    HeldForBlockedAccount,
     #[error("invalid hex: {details}")]
     InvalidHex { details: String },
     #[error("invalid nostr identity: {details}")]
@@ -277,6 +285,13 @@ pub enum MarmotKitError {
     /// offer a retry: it fails the same way while those relays stay.
     #[error("no usable relay")]
     NoUsableRelay,
+    // Plain comments here (MarmotKitError UniFFI metadata nears 16 KiB limit):
+    // Uploading the encrypted external ratchet tree blob to configured Blossom
+    // media endpoints failed before publishing, and an inline Welcome did not
+    // fit relay limits. Nothing was sent or claimed; retry once media endpoints
+    // recover.
+    #[error("ratchet tree blob upload failed")]
+    RatchetTreeBlobUploadFailed,
     /// No current kind-3 event was found on the account's known outbox/default
     /// relays. Retrying after directory/relay recovery is safe; publishing from
     /// an assumed empty list is not.
@@ -450,6 +465,8 @@ pub enum MarmotKitError {
     /// reconnect Amber instead of surfacing a generic runtime failure.
     #[error("external signer unavailable for account {account}")]
     ExternalSignerUnavailable { account: String },
+    #[error("external signer did not answer for account {account}")]
+    ExternalSignerUnanswered { account: String },
     /// The external signer returned a different public key than the account it
     /// was registered for. Typed so clients can treat this as a hard account
     /// mismatch rather than a retryable runtime error.
@@ -712,6 +729,7 @@ impl From<&AppError> for MarmotKitError {
                 group_id_hex: group_id_hex.clone(),
             },
             AppError::GroupInviteNotPending => Self::GroupInviteNotPending,
+            AppError::PeerPqKeyUnconfirmed => Self::PeerPqKeyUnconfirmed,
             AppError::CreatedGroupProjectionUnavailable(group_id_hex) => {
                 Self::CreatedGroupProjectionUnavailable {
                     group_id_hex: group_id_hex.clone(),
@@ -786,6 +804,7 @@ impl From<&AppError> for MarmotKitError {
             AppError::MediaDownloadFailed(details) => Self::MediaDownloadFailed {
                 details: details.clone(),
             },
+            AppError::HeldForBlockedAccount => Self::HeldForBlockedAccount,
             AppError::UnsafeMediaFetch(details) => Self::InvalidMediaReference {
                 details: details.clone(),
             },
@@ -825,6 +844,7 @@ impl From<&AppError> for MarmotKitError {
                 size_class: (*size_class).into(),
             },
             AppError::NoUsableRelay => Self::NoUsableRelay,
+            AppError::RatchetTreeBlobUploadFailed => Self::RatchetTreeBlobUploadFailed,
             AppError::FollowListUnavailable => Self::FollowListUnavailable,
             AppError::FollowListTooLarge => Self::FollowListTooLarge,
             AppError::TransportClosed => Self::TransportClosed,
@@ -865,6 +885,9 @@ impl From<&AppError> for MarmotKitError {
                 }
             }
             AppError::ExternalSignerUnavailable(account) => Self::ExternalSignerUnavailable {
+                account: account.clone(),
+            },
+            AppError::ExternalSignerUnanswered(account) => Self::ExternalSignerUnanswered {
                 account: account.clone(),
             },
             AppError::ExternalSignerMismatch => Self::ExternalSignerMismatch,
@@ -990,19 +1013,30 @@ impl MarmotKitError {
             // app-distinguishable variant rather than flattening it into the
             // untyped `Runtime` bucket. `StorageError::is_transient()` is the
             // single source of truth for which storage errors are transient.
-            EngineError::Storage(storage_err) if storage_err.is_transient() => Self::StorageBusy {
-                details: storage_err.to_string(),
-            },
-            // Engine work racing a close for suspension: an orderly end state,
-            // reported as such rather than as a runtime fault.
-            EngineError::Storage(storage_err) if storage_err.is_closed() => Self::StorageClosed {
-                details: storage_err.to_string(),
-            },
-            EngineError::Storage(storage_err @ cgka_traits::StorageError::Capacity(_)) => {
-                Self::StorageFull {
+            EngineError::Storage(storage_err)
+            | EngineError::Peeler(cgka_traits::error::PeelerError::Storage(storage_err))
+                if storage_err.is_transient() =>
+            {
+                Self::StorageBusy {
                     details: storage_err.to_string(),
                 }
             }
+            // Engine work racing a close for suspension: an orderly end state,
+            // reported as such rather than as a runtime fault.
+            EngineError::Storage(storage_err)
+            | EngineError::Peeler(cgka_traits::error::PeelerError::Storage(storage_err))
+                if storage_err.is_closed() =>
+            {
+                Self::StorageClosed {
+                    details: storage_err.to_string(),
+                }
+            }
+            EngineError::Storage(storage_err @ cgka_traits::StorageError::Capacity(_))
+            | EngineError::Peeler(cgka_traits::error::PeelerError::Storage(
+                storage_err @ cgka_traits::StorageError::Capacity(_),
+            )) => Self::StorageFull {
+                details: storage_err.to_string(),
+            },
             other => Self::Runtime {
                 details: other.to_string(),
             },
@@ -1109,7 +1143,7 @@ mod tests {
     #[test]
     fn account_and_runtime_refusals_keep_distinct_host_actions() {
         type Expected = fn(&MarmotKitError) -> bool;
-        let cases: [(AppError, Expected); 9] = [
+        let cases: [(AppError, Expected); 10] = [
             (
                 AppError::AccountHome(AccountHomeError::AccountUnlinked("alice".into())),
                 |e| matches!(e, MarmotKitError::AccountUnlinked { account_ref } if account_ref == "alice"),
@@ -1119,6 +1153,12 @@ mod tests {
                     "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798".into(),
                 ),
                 |e| matches!(e, MarmotKitError::ExternalSignerUnavailable { account } if account == "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"),
+            ),
+            (
+                AppError::ExternalSignerUnanswered(
+                    "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798".into(),
+                ),
+                |e| matches!(e, MarmotKitError::ExternalSignerUnanswered { account } if account == "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"),
             ),
             (AppError::ExternalSignerMismatch, |e| {
                 matches!(e, MarmotKitError::ExternalSignerMismatch)
@@ -1189,11 +1229,14 @@ mod tests {
     #[test]
     fn media_and_publication_refusals_keep_distinct_host_choices() {
         type Expected = fn(&MarmotKitError) -> bool;
-        let cases: [(AppError, Expected); 3] = [
+        let cases: [(AppError, Expected); 4] = [
             (
                 AppError::MediaUnfetchable("no usable file media locator".into()),
                 |e| matches!(e, MarmotKitError::MediaUnfetchable { .. }),
             ),
+            (AppError::HeldForBlockedAccount, |e| {
+                matches!(e, MarmotKitError::HeldForBlockedAccount)
+            }),
             (
                 AppError::MediaDownloadFailed("media ciphertext hash mismatch".into()),
                 |e| matches!(e, MarmotKitError::MediaDownloadFailed { .. }),

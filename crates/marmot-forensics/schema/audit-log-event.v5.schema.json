@@ -1702,9 +1702,6 @@
               "rumor_event_ref": {
                 "$ref": "#/$defs/NostrEventRef"
               },
-              "key_package_event_ref": {
-                "$ref": "#/$defs/NostrEventRef"
-              },
               "reason": {
                 "type": "null"
               }
@@ -2997,6 +2994,9 @@
         },
         "convergence_max_rewind_commits": {
           "$ref": "#/$defs/Operational_u64"
+        },
+        "ciphersuite": {
+          "$ref": "#/$defs/Operational_u16"
         }
       }
     },

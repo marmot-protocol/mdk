@@ -299,7 +299,10 @@ async fn download_profile_image_bounds_raw_redirect_before_normalization() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[allow(clippy::disallowed_methods)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test builds a raw reqwest client against a local server"
+)]
 async fn profile_image_shared_reader_bounds_content_length_to_caller_max() {
     let caller_max = 5_u64;
     let over_body = spawn_http_response(http_ok_response(&[0_u8; 8]));

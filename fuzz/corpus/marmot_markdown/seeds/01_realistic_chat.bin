@@ -1,0 +1,18 @@
+Hey! Quick recap from today's call:
+
+1. **Ship** the _release notes_ by Friday
+2. Review [the draft](https://docs.example/drafts/42) and leave comments
+3. Ping me if `cargo test` still fails on `main`
+
+> I think we should also ~~delay~~ move the demo to <t:1700000000:F>.
+
+```rust
+fn main() {
+    println!("hello, world");
+}
+```
+
+- [x] book the room
+- [ ] send invites
+
+Thanks 🙏 see you at www.meet.example/room?id=7.

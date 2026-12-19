@@ -6,6 +6,11 @@ license.workspace = true
 publish.workspace = true
 description = "Container-first and VM-delegating distributed convergence campaign runner."
 
+[features]
+# Forward immediate-maintenance timing overrides for rolling-upgrade ReInit
+# verification. Production builds omit this feature and keep production delays.
+test-policy-overrides = ["cgka-conformance-simulator/test-policy-overrides"]
+
 # The binaries' unit tests run in the library's test binary (see lib.rs), so
 # none links a test binary of its own.
 [[bin]]
@@ -28,9 +33,12 @@ cgka-conformance-simulator.workspace = true
 async-trait.workspace = true
 clap.workspace = true
 fs-private.workspace = true
+futures.workspace = true
 hex.workspace = true
 libc.workspace = true
-nostr-relay-builder.workspace = true
+nostr-database.workspace = true
+nostr-memory.workspace = true
+nostr-sdk = { workspace = true, features = ["local-relay"] }
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -43,3 +51,6 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 workspace-hack.workspace = true
+
+[lints]
+workspace = true

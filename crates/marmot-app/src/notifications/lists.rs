@@ -10,9 +10,10 @@ use serde::Serialize;
 
 use super::{
     GroupPushTokenRecord, PUSH_MAX_GOSSIP_ENTRIES, PUSH_MAX_HAVE_ENTRIES, PUSH_VERSION,
-    PushPlatform, PushTokenAnnouncePayload, PushTokenGossipEntry, PushTokenGossipPayload,
-    PushTokenRemovalEntry, PushTokenRemovalPayload, StoredGroupPushToken, StoredPushTokenTombstone,
-    push_have_element,
+    PushGossipVersion, PushPlatform, PushTokenAnnouncePayload, PushTokenGossipEntry,
+    PushTokenGossipPayload, PushTokenRemovalEntry, PushTokenRemovalPayload, StoredGroupPushToken,
+    StoredGroupPushTokenV2, StoredPushTokenTombstone, StoredPushTokenTombstoneV2,
+    push_have_element, push_v2,
 };
 use crate::AppError;
 use crate::messages::{AppMessageIntent, build_inner_event, encode_inner_event};
@@ -71,6 +72,9 @@ pub(crate) fn push_gossip_lists(
     }
     let lister = Lister {
         sender_hex,
+        // Push v1 runs only in classical groups: post-quantum groups are
+        // push-v2-only.
+        ciphersuite: cgka_traits::DEFAULT_CIPHERSUITE_ID,
         group_id_len,
     };
     lists.token_lists = lister.split(
@@ -79,7 +83,10 @@ pub(crate) fn push_gossip_lists(
             v: PUSH_VERSION.to_owned(),
             tokens,
         },
-        |content| AppMessageIntent::PushTokenList { content },
+        |content| AppMessageIntent::PushTokenList {
+            version: PushGossipVersion::V1,
+            content,
+        },
         &mut lists.oversized_entries,
     )?;
     lists.removal_lists = lister.split(
@@ -88,7 +95,61 @@ pub(crate) fn push_gossip_lists(
             v: PUSH_VERSION.to_owned(),
             removals,
         },
-        |content| AppMessageIntent::PushTokenRemoval { content },
+        |content| AppMessageIntent::PushTokenRemoval {
+            version: PushGossipVersion::V1,
+            content,
+        },
+        &mut lists.oversized_entries,
+    )?;
+    Ok(lists)
+}
+
+/// Pack `marmot-push-v2` eligible active records and tombstones into kind 448
+/// token lists and kind 449 removal lists obeying both the 32-entry limit and
+/// the carrying group message size budget.
+pub(crate) fn push_gossip_lists_v2(
+    tokens: &[StoredGroupPushTokenV2],
+    tombstones: &[StoredPushTokenTombstoneV2],
+    sender_hex: &str,
+    ciphersuite: u16,
+    group_id_len: usize,
+) -> Result<PushGossipLists, AppError> {
+    let mut lists = PushGossipLists::default();
+    let records: Vec<push_v2::PushTokenGossipEntryV2> = tokens
+        .iter()
+        .map(|stored| stored.record.to_entry())
+        .collect();
+    let removals: Vec<push_v2::PushTokenRemovalEntryV2> = tombstones
+        .iter()
+        .map(|tombstone| tombstone.removal.to_entry())
+        .collect();
+    let lister = Lister {
+        sender_hex,
+        ciphersuite,
+        group_id_len,
+    };
+    lists.token_lists = lister.split(
+        records,
+        |tokens| push_v2::PushTokenGossipPayloadV2 {
+            v: push_v2::PUSH_VERSION_V2.to_owned(),
+            tokens,
+        },
+        |content| AppMessageIntent::PushTokenList {
+            version: PushGossipVersion::V2,
+            content,
+        },
+        &mut lists.oversized_entries,
+    )?;
+    lists.removal_lists = lister.split(
+        removals,
+        |removals| push_v2::PushTokenRemovalPayloadV2 {
+            v: push_v2::PUSH_VERSION_V2.to_owned(),
+            removals,
+        },
+        |content| AppMessageIntent::PushTokenRemoval {
+            version: PushGossipVersion::V2,
+            content,
+        },
         &mut lists.oversized_entries,
     )?;
     Ok(lists)
@@ -175,18 +236,124 @@ pub(crate) fn push_announce(
 
     let lister = Lister {
         sender_hex,
+        // Push v1 runs only in classical groups: post-quantum groups are
+        // push-v2-only.
+        ciphersuite: cgka_traits::DEFAULT_CIPHERSUITE_ID,
         group_id_len,
     };
-    let intent = |content| AppMessageIntent::PushTokenUpdate { content };
+    let intent = |content| AppMessageIntent::PushTokenUpdate {
+        version: PushGossipVersion::V1,
+        content,
+    };
     let payload = |have| PushTokenAnnouncePayload {
         v: PUSH_VERSION.to_owned(),
         tokens: own.iter().map(PushTokenGossipEntry::from_record).collect(),
         have,
     };
+    build_announce_payload(&lister, elements, unknown_digests, &intent, &payload)
+}
+
+/// Build a `marmot-push-v2` kind 447 announce carrying this device's own
+/// current v2 records and a bounded `have` list of held v2 records/tombstones
+/// matching the live canonical ratchet tree.
+pub(crate) fn push_announce_v2(
+    own: &[StoredGroupPushTokenV2],
+    held: &[StoredGroupPushTokenV2],
+    tombstones: &[StoredPushTokenTombstoneV2],
+    sender_hex: &str,
+    ciphersuite: u16,
+    group_id_len: usize,
+) -> Result<PushAnnounce, AppError> {
+    let own = &own[..own.len().min(PUSH_MAX_GOSSIP_ENTRIES)];
+    let replaced = |member_id_hex: &str,
+                    leaf_index: u32,
+                    leaf_instance_id_hex: &str,
+                    leaf_sig_key_hash_hex: &str,
+                    platform: PushPlatform,
+                    server_pubkey_hex: &str| {
+        own.iter().any(|stored| {
+            let record = &stored.record;
+            record.member_id_hex == member_id_hex
+                && record.leaf_index == leaf_index
+                && record.leaf_instance_id_hex == leaf_instance_id_hex
+                && stored.leaf_sig_key_hash_hex == leaf_sig_key_hash_hex
+                && record.platform == platform
+                && record.server_pubkey_hex == server_pubkey_hex
+        })
+    };
+    let mut elements = Vec::with_capacity(own.len() + held.len() + tombstones.len());
+    let mut seen = HashSet::new();
+    let mut unknown_digests = 0_usize;
+    let mut push_digest_hex = |digest_hex: &str| match hex::decode(digest_hex)
+        .ok()
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+    {
+        Some(digest) => {
+            let element = push_v2::push_v2_have_element(&digest);
+            if seen.insert(element.clone()) {
+                elements.push(element);
+            }
+        }
+        None => unknown_digests += 1,
+    };
+    for stored in own {
+        push_digest_hex(&stored.record_digest);
+    }
+    for stored in held {
+        let record = &stored.record;
+        if !replaced(
+            &record.member_id_hex,
+            record.leaf_index,
+            &record.leaf_instance_id_hex,
+            &stored.leaf_sig_key_hash_hex,
+            record.platform,
+            &record.server_pubkey_hex,
+        ) {
+            push_digest_hex(&stored.record_digest);
+        }
+    }
+    for tombstone in tombstones {
+        let removal = &tombstone.removal;
+        if !replaced(
+            &removal.member_id_hex,
+            removal.leaf_index,
+            &removal.leaf_instance_id_hex,
+            &tombstone.leaf_sig_key_hash_hex,
+            removal.platform,
+            &removal.server_pubkey_hex,
+        ) {
+            push_digest_hex(&tombstone.record_digest);
+        }
+    }
+
+    let lister = Lister {
+        sender_hex,
+        ciphersuite,
+        group_id_len,
+    };
+    let intent = |content| AppMessageIntent::PushTokenUpdate {
+        version: PushGossipVersion::V2,
+        content,
+    };
+    let payload = |have| push_v2::PushTokenAnnouncePayloadV2 {
+        v: push_v2::PUSH_VERSION_V2.to_owned(),
+        tokens: own.iter().map(|stored| stored.record.to_entry()).collect(),
+        have,
+    };
+    build_announce_payload(&lister, elements, unknown_digests, &intent, &payload)
+}
+
+fn build_announce_payload<P: Serialize>(
+    lister: &Lister<'_>,
+    mut elements: Vec<String>,
+    unknown_digests: usize,
+    intent: &impl Fn(String) -> AppMessageIntent,
+    payload: &impl Fn(Vec<String>) -> P,
+) -> Result<PushAnnounce, AppError> {
     let max_inner = lister.max_inner_len();
     // As in `Lister::split`, each element adds its escaped length and a
     // separating comma.
-    let mut len = lister.inner_len(&intent, String::new())?
+    let mut len = lister.inner_len(intent, String::new())?
         + escaped_len(&serde_json::to_string(&payload(Vec::new()))?)?;
     let mut listed = 0;
     for element in &elements {
@@ -200,7 +367,7 @@ pub(crate) fn push_announce(
     let unlisted = elements.len() - listed;
     elements.truncate(listed);
     let content = serde_json::to_string(&payload(elements))?;
-    if lister.inner_len(&intent, content.clone())? > max_inner {
+    if lister.inner_len(intent, content.clone())? > max_inner {
         return Err(AppError::InvalidPushGossip(
             "push announce exceeds the group message size".into(),
         ));
@@ -215,6 +382,9 @@ pub(crate) fn push_announce(
 
 struct Lister<'a> {
     sender_hex: &'a str,
+    /// The group's ciphersuite, which sets the signature each carrying
+    /// group message holds.
+    ciphersuite: u16,
     group_id_len: usize,
 }
 
@@ -294,7 +464,11 @@ impl Lister<'_> {
     fn max_inner_len(&self) -> usize {
         let fits = |inner_len| {
             transport_nostr_peeler::group_event_json_len_bound(
-                marmot_session::application_message_len(self.group_id_len, inner_len),
+                marmot_session::application_message_len(
+                    self.ciphersuite,
+                    self.group_id_len,
+                    inner_len,
+                ),
             ) <= PUSH_GOSSIP_EVENT_MAX_BYTES
         };
         // Both lengths grow with the inner length, and base64 makes the
@@ -314,8 +488,13 @@ fn escaped_len(text: &str) -> Result<usize, AppError> {
 }
 
 #[cfg(test)]
-pub(crate) fn published_len_bound(group_id_len: usize, inner_len: usize) -> usize {
+pub(crate) fn published_len_bound(
+    ciphersuite: u16,
+    group_id_len: usize,
+    inner_len: usize,
+) -> usize {
     transport_nostr_peeler::group_event_json_len_bound(marmot_session::application_message_len(
+        ciphersuite,
         group_id_len,
         inner_len,
     ))

@@ -39,14 +39,13 @@ pub(crate) fn check_own_leaf(
     ciphersuite: Ciphersuite,
 ) -> Result<(), EngineError> {
     if let Some(leaf) = mls_group.own_leaf_node() {
-        let leaf_profile =
-            crate::account_identity_proof::validate_leaf_account_identity_proof(leaf, ciphersuite)?;
-        let group_profile = crate::account_identity_proof::protocol_profile_of_group(mls_group)?;
-        if leaf_profile != group_profile {
-            return Err(EngineError::InvalidAccountIdentityProof(
-                "own leaf proof profile does not match group profile".into(),
-            ));
-        }
+        crate::account_identity_proof::validate_leaf_satisfies_group_state_account_proofs(
+            mls_group,
+            leaf,
+            ciphersuite,
+            crate::account_identity_proof::ProofScope::Local,
+            "own leaf",
+        )?;
         let bc = BasicCredential::try_from(leaf.credential().clone())
             .map_err(|e| EngineError::Backend(format!("credential: {e:?}")))?;
         if &MemberId::new(bc.identity().to_vec()) != self_id {
@@ -77,8 +76,10 @@ pub(crate) fn check_own_leaf_of_group(mls_group: &MlsGroup) -> Result<(), Engine
 /// Check that every validated invitee KeyPackage carries a proof of the
 /// persisted group's profile. Called from create_group / invite paths after
 /// the capability check passes.
-// Reads only the protocol profile, fixed at create or join, for callers that already hold the group (see clippy.toml).
-#[allow(clippy::disallowed_methods)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "reads only the protocol profile, fixed at create or join, for callers already holding the group"
+)]
 pub(crate) fn check_key_package_profiles<S: StorageProvider>(
     storage: &S,
     group_id: &GroupId,
@@ -109,20 +110,30 @@ pub(crate) fn check_key_packages_carry_profile(
 
 /// Check that every leaf a staged commit adds carries a proof of the
 /// persisted group's profile, before `merge_staged_commit` consumes it.
-// Reads only the protocol profile, fixed at create or join, for callers that already hold the group (see clippy.toml).
-#[allow(clippy::disallowed_methods)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "reads only the protocol profile, fixed at create or join, for callers already holding the group"
+)]
 pub(crate) fn check_added_leaf_profiles<S: StorageProvider>(
     storage: &S,
     group_id: &GroupId,
     staged: &StagedCommit,
 ) -> Result<(), EngineError> {
     let group_profile = storage.get_group(group_id)?.protocol_profile;
+    // Inbound replay runs this too, so it is a shared-validity check.
+    let (_, resulting_proofs) =
+        crate::account_identity_proof::required_account_proofs_of_group_extensions(
+            staged.group_context().extensions(),
+        )?;
     for add in staged.add_proposals() {
         let kp = add.add_proposal().key_package();
-        let leaf_profile = crate::account_identity_proof::validate_leaf_account_identity_proof(
-            kp.leaf_node(),
-            kp.ciphersuite(),
-        )?;
+        let (leaf_profile, _) =
+            crate::account_identity_proof::validate_leaf_account_identity_proof_in_scope(
+                kp.leaf_node(),
+                kp.ciphersuite(),
+                crate::account_identity_proof::ProofScope::Shared,
+                resulting_proofs,
+            )?;
         if leaf_profile != group_profile {
             return Err(EngineError::InvalidAccountIdentityProof(
                 "added leaf proof profile does not match group profile".into(),
@@ -301,6 +312,7 @@ impl<S: StorageProvider> Engine<S> {
                     cgka_traits::app_components::ACCOUNT_DEVICES_COMPONENT_ID,
                 )
                 || cap == cgka_traits::ratchet_tree_reference::RATCHET_TREE_REFERENCE_CAPABILITY
+                || cap == cgka_traits::push_notifications::PUSH_NOTIFICATIONS_V2_CAPABILITY
             {
                 continue;
             }

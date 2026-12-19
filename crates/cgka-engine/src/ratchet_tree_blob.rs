@@ -75,29 +75,8 @@ pub enum RatchetTreeBlobError {
 /// `chunk` at least `L`, where `chunk` is `32` if `next_power_of_two(L) <= 256`
 /// and `next_power_of_two(L) / 8` otherwise.
 pub fn padded_len(unpadded_len: usize) -> Result<usize, EngineError> {
-    if unpadded_len == 0 {
-        return Err(EngineError::Serialize(
-            "ratchet tree plaintext length must be at least 1".into(),
-        ));
-    }
-    let len = u64::try_from(unpadded_len)
-        .map_err(|_| EngineError::Serialize("ratchet tree length overflow".into()))?;
-    if len <= BLOB_MIN_PADDING_BYTES as u64 {
-        return Ok(BLOB_MIN_PADDING_BYTES);
-    }
-    let next_power = len
-        .checked_next_power_of_two()
-        .ok_or_else(|| EngineError::Serialize("ratchet tree padding overflow".into()))?;
-    let chunk = if next_power <= 256 {
-        32
-    } else {
-        next_power / 8
-    };
-    let padded = chunk
-        .checked_mul(((len - 1) / chunk) + 1)
-        .ok_or_else(|| EngineError::Serialize("ratchet tree padding overflow".into()))?;
-    usize::try_from(padded)
-        .map_err(|_| EngineError::Serialize("ratchet tree padded length exceeds usize".into()))
+    cgka_traits::ratchet_tree_reference::marmot_padded_len(unpadded_len)
+        .map_err(|msg| EngineError::Serialize(msg.to_owned()))
 }
 
 /// Encrypt TLS-serialized `optional<Node> ratchet_tree<V>` bytes under `key`

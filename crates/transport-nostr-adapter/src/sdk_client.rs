@@ -32,7 +32,8 @@ use tokio::sync::{Mutex, RwLock, Semaphore, broadcast, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{timeout, timeout_at};
 use transport_nostr_peeler::{
-    KIND_MARMOT_GROUP_MESSAGE, MarmotNostrSigner, NostrTransportEvent, SdkSigner,
+    KIND_MARMOT_GROUP_MESSAGE, KIND_NIP59_GIFT_WRAP, MarmotNostrSigner, NostrTransportEvent,
+    SdkSigner,
 };
 
 #[cfg(test)]
@@ -1682,6 +1683,7 @@ fn publish_connect_failure(
     TransportEndpointFailure {
         pre_send: true,
         size_class: None,
+        required_pow_difficulty: None,
         endpoint,
         reason: if timed_out {
             "connect relay timed out"
@@ -3303,6 +3305,7 @@ impl NostrSdkRelayClient {
         let local_failure = |reason: &str| TransportEndpointFailure {
             pre_send: false,
             size_class: None,
+            required_pow_difficulty: None,
             endpoint: transport_endpoint.clone(),
             reason: reason.to_owned(),
             kind: TransportEndpointFailureKind::PossiblyExposed,
@@ -3397,6 +3400,7 @@ impl NostrSdkRelayClient {
         let mut last_failure = TransportEndpointFailure {
             pre_send: false,
             size_class: None,
+            required_pow_difficulty: None,
             endpoint: transport_endpoint.clone(),
             reason: "send event failed".to_owned(),
             kind: TransportEndpointFailureKind::PossiblyExposed,
@@ -3440,10 +3444,11 @@ impl NostrSdkRelayClient {
                     earlier_retryable_answer |=
                         failure.kind == TransportEndpointFailureKind::RetryableUnavailable;
                     // An anonymous connection cannot satisfy NIP-42 by waiting
-                    // and resending. Return its explicit rejection so the
-                    // account owner can perform its authenticated fallback.
-                    // Opaque clients and all configured authenticators retain
-                    // retries because their authentication may be in flight.
+                    // and resending. Return its explicit rejection immediately
+                    // instead of retrying or authenticating with the account
+                    // key. Opaque clients and all configured authenticators
+                    // retain retries because their authentication may be in
+                    // flight.
                     if failure.rejection_category
                         == Some(TransportEndpointRejectionCategory::AuthRequired)
                         && matches!(
@@ -4027,6 +4032,7 @@ impl NostrSdkRelayClient {
                     return Err(TransportEndpointFailure {
                         pre_send: true,
                         size_class: None,
+                        required_pow_difficulty: None,
                         endpoint: transport_endpoint,
                         reason: "configure publish relay failed".to_owned(),
                         kind: TransportEndpointFailureKind::RetryableUnavailable,
@@ -4047,6 +4053,7 @@ impl NostrSdkRelayClient {
             Err(_) => Err(TransportEndpointFailure {
                 pre_send: true,
                 size_class: None,
+                required_pow_difficulty: None,
                 endpoint: transport_endpoint,
                 reason: "add publish relay failed".to_owned(),
                 kind: TransportEndpointFailureKind::RetryableUnavailable,
@@ -4637,6 +4644,7 @@ impl NostrRelayClient for NostrSdkRelayClient {
         let unreachable = || TransportEndpointFailure {
             pre_send: true,
             size_class: None,
+            required_pow_difficulty: None,
             endpoint: endpoint.clone(),
             reason: "connect relay failed".to_owned(),
             kind: TransportEndpointFailureKind::RetryableUnavailable,
@@ -4853,12 +4861,19 @@ async fn event_for_publish_with_signer(
             .map_err(|e| TransportAdapterError::Publish(format!("invalid signed event: {e}")));
     }
 
-    // An unsigned kind-445 must never fall through to the account signer:
-    // group messages require a fresh per-event ephemeral key.
+    // An unsigned kind-445 or kind-1059 must never fall through to the account
+    // signer: both envelopes require a fresh per-event ephemeral key.
     if event.kind == KIND_MARMOT_GROUP_MESSAGE {
         return Err(TransportAdapterError::Publish(
             "refusing to sign unsigned kind-445 group event with the account identity: \
              kind-445 events must arrive pre-signed by the peeler's per-event ephemeral key"
+                .to_owned(),
+        ));
+    }
+    if event.kind == KIND_NIP59_GIFT_WRAP {
+        return Err(TransportAdapterError::Publish(
+            "refusing to sign unsigned kind-1059 gift-wrap event with the account identity: \
+             kind-1059 events must arrive pre-signed by a fresh per-event ephemeral key"
                 .to_owned(),
         ));
     }
@@ -4994,6 +5009,7 @@ fn append_missing_publish_failures(
         failed.push(TransportEndpointFailure {
             pre_send: false,
             size_class: None,
+            required_pow_difficulty: None,
             endpoint: endpoint.clone(),
             reason: "publish acknowledgement unknown".into(),
             kind: TransportEndpointFailureKind::PossiblyExposed,
@@ -5290,6 +5306,58 @@ pub fn sdk_subscription_refusal(reason: &str, authenticator: Option<bool>) -> Su
     }
 }
 
+/// Extract the required NIP-13 proof-of-work difficulty from a relay's
+/// `pow:` NIP-20 refusal message when stated unambiguously. Returns `None`
+/// when the relay omits a difficulty number or the number is ambiguous, so
+/// callers fall back to a bounded difficulty ladder.
+fn parse_pow_required_difficulty(relay_message: &str) -> Option<u8> {
+    let body = relay_message
+        .split_once(':')
+        .map(|(_, rest)| rest.trim())
+        .unwrap_or("");
+    if body.is_empty() {
+        return None;
+    }
+    let lower = body.to_ascii_lowercase();
+    for marker in [
+        "less than",
+        "at least",
+        "below",
+        "minimum",
+        "min ",
+        "needs",
+        "need",
+        "requires",
+        "require",
+        "expected",
+        "want",
+        "<",
+    ] {
+        if let Some((_, after)) = lower.split_once(marker)
+            && let Some(value) = difficulty_numbers(after).next()
+        {
+            return Some(value);
+        }
+    }
+    for marker in ["required", "needed"] {
+        if let Some((before, _)) = lower.split_once(marker)
+            && let Some(value) = difficulty_numbers(before).last()
+        {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn difficulty_numbers(text: &str) -> impl Iterator<Item = u8> + '_ {
+    text.split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|token| !token.is_empty() && token.bytes().all(|b| b.is_ascii_digit()))
+        .filter_map(|token| {
+            let value = token.parse::<u16>().ok()?;
+            (1..=256).contains(&value).then_some(value.min(255) as u8)
+        })
+}
+
 fn relay_rejection_endpoint_failure(
     endpoint: TransportEndpoint,
     relay_message: &str,
@@ -5331,9 +5399,15 @@ fn relay_rejection_endpoint_failure(
         } else {
             format!("relay rejected event ({})", category.as_str())
         };
+        let required_pow_difficulty = if category == TransportEndpointRejectionCategory::Pow {
+            parse_pow_required_difficulty(relay_message)
+        } else {
+            None
+        };
         return TransportEndpointFailure {
             pre_send: false,
             size_class: None,
+            required_pow_difficulty,
             endpoint,
             reason,
             kind,
@@ -5349,6 +5423,7 @@ fn relay_rejection_endpoint_failure(
     TransportEndpointFailure {
         pre_send: false,
         size_class: None,
+        required_pow_difficulty: None,
         endpoint,
         reason: "publish acknowledgement unknown".to_owned(),
         kind: TransportEndpointFailureKind::PossiblyExposed,
@@ -5357,8 +5432,10 @@ fn relay_rejection_endpoint_failure(
 }
 
 #[cfg(test)]
-// Test fixtures dial local relays directly.
-#[allow(clippy::disallowed_methods)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures dial local relays directly"
+)]
 mod tests {
     use super::*;
     use crate::{NostrKeyPackagePublication, SubscriptionAttempt};
@@ -5371,7 +5448,7 @@ mod tests {
         BestRelaySelection, GossipAllowedRelays, GossipListKind, GossipPublicKeyStatus,
         OutdatedPublicKey,
     };
-    use nostr_relay_builder::MockRelay;
+    use nostr_sdk::local_relay::MockRelay;
     use nostr_sdk::prelude::{
         DatabaseEventStatus, EventBuilder, FinalizeEvent, Keys, Kind, NostrDatabase, Tag,
     };
@@ -9445,7 +9522,7 @@ mod tests {
                     .stored
                     .values()
                     .flat_map(|relays| relays.values())
-                    .map(|stored| stored.events)
+                    .map(|stored| stored.tally().events)
                     .sum::<usize>(),
                 3
             );
@@ -9475,8 +9552,9 @@ mod tests {
                     .stored
                     .values()
                     .flat_map(|relays| relays.values())
-                    .filter(|stored| stored.events > 0)
-                    .all(|stored| stored.oldest == Some(event.created_at.as_secs()))
+                    .map(|stored| stored.tally())
+                    .filter(|tally| tally.events > 0)
+                    .all(|tally| tally.oldest == Some(event.created_at.as_secs()))
             );
         }
         for notification in deferred {
@@ -9564,7 +9642,8 @@ mod tests {
                     .stored
                     .values()
                     .flat_map(|relays| relays.values())
-                    .all(|stored| stored.events == 0 && stored.oldest.is_none())
+                    .map(|stored| stored.tally())
+                    .all(|tally| tally.events == 0 && tally.oldest.is_none())
             );
         }
         sdk.client().shutdown().await;
@@ -9869,6 +9948,7 @@ mod tests {
             kind: TransportEndpointFailureKind::TerminalRejected,
             rejection_category: Some(TransportEndpointRejectionCategory::TooLarge),
             size_class: Some(EventSizeClass::Under64Kib),
+            required_pow_difficulty: None,
         };
         let classify = |accepted, failed, timed_out| {
             let error = NostrSdkRelayClient::finish_publish_outcome(
@@ -9940,6 +10020,7 @@ mod tests {
         let failed = vec![TransportEndpointFailure {
             pre_send: false,
             size_class: None,
+            required_pow_difficulty: None,
             endpoint: TransportEndpoint("wss://bad.example".into()),
             reason: "relay rejected event (auth-required)".to_owned(),
             kind: TransportEndpointFailureKind::TerminalRejected,
@@ -10006,6 +10087,7 @@ mod tests {
             vec![TransportEndpointFailure {
                 pre_send: false,
                 size_class: None,
+                required_pow_difficulty: None,
                 endpoint: endpoint.clone(),
                 reason: "connect relay failed".to_owned(),
                 kind: TransportEndpointFailureKind::RetryableUnavailable,
@@ -10539,11 +10621,34 @@ mod tests {
         assert!(matches!(err, TransportAdapterError::Publish(_)));
         assert!(err.to_string().contains("kind-445"));
         assert!(
-            sign_transport_event_for_publish(Arc::new(keys), &dto)
+            sign_transport_event_for_publish(Arc::new(keys.clone()), &dto)
                 .await
                 .expect_err("shared signing path must reject unsigned kind-445")
                 .to_string()
                 .contains("kind-445")
+        );
+
+        let gift_wrap = NostrTransportEvent {
+            id: "33".repeat(32),
+            pubkey: "44".repeat(32),
+            created_at: 1_700_000_010,
+            kind: KIND_NIP59_GIFT_WRAP,
+            tags: vec![vec!["p".into(), "55".repeat(32)]],
+            content: "outer encrypted gift wrap".into(),
+            sig: None,
+        };
+        let err = sdk
+            .event_for_publish(&gift_wrap)
+            .await
+            .expect_err("unsigned kind-1059 must be rejected");
+        assert!(matches!(err, TransportAdapterError::Publish(_)));
+        assert!(err.to_string().contains("kind-1059"));
+        assert!(
+            sign_transport_event_for_publish(Arc::new(keys), &gift_wrap)
+                .await
+                .expect_err("shared signing path must reject unsigned kind-1059")
+                .to_string()
+                .contains("kind-1059")
         );
     }
 
@@ -11524,6 +11629,36 @@ mod tests {
             cache.upgrade().is_none(),
             "the sleeping timer must not own the SDK client"
         );
+    }
+
+    #[test]
+    fn parse_pow_required_difficulty_handles_common_relay_formats() {
+        for (message, expected) in [
+            ("pow: difficulty 0 is less than 16", Some(16)),
+            ("pow: difficulty 12 is less than 20", Some(20)),
+            ("pow: difficulty 0 < 18", Some(18)),
+            ("pow: minimum difficulty is 16", Some(16)),
+            ("pow: min 20 bits", Some(20)),
+            ("pow: at least 16 bits required", Some(16)),
+            ("pow: difficulty 16 required", Some(16)),
+            ("pow: 20 bits needed", Some(20)),
+            ("pow: difficulty 8 insufficient", None),
+            ("pow: difficulty 30", None),
+            ("pow: insufficient proof of work", None),
+            ("pow: difficulty 0", None),
+            ("pow: ", None),
+        ] {
+            let failure = relay_rejection_endpoint_failure(
+                TransportEndpoint("wss://relay.example".into()),
+                message,
+            );
+            assert_eq!(
+                failure.rejection_category,
+                Some(TransportEndpointRejectionCategory::Pow),
+                "{message}"
+            );
+            assert_eq!(failure.required_pow_difficulty, expected, "{message}");
+        }
     }
 
     #[tokio::test]
@@ -12945,16 +13080,22 @@ mod tests {
     #[derive(Debug)]
     struct RejectAllWrites;
 
-    impl nostr_relay_builder::prelude::WritePolicy for RejectAllWrites {
+    impl nostr_sdk::local_relay::WritePolicy for RejectAllWrites {
         fn admit_event<'a>(
             &'a self,
-            _event: &'a nostr_relay_builder::prelude::Event,
+            _event: &'a nostr::prelude::Event,
             _addr: &'a std::net::SocketAddr,
-        ) -> nostr_relay_builder::prelude::BoxedFuture<'a, nostr_relay_builder::prelude::PolicyResult>
-        {
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = nostr_sdk::local_relay::WritePolicyResult>
+                    + Send
+                    + 'a,
+            >,
+        > {
             Box::pin(async move {
-                nostr_relay_builder::prelude::PolicyResult::Reject(
-                    "injected write rejection".into(),
+                nostr_sdk::local_relay::WritePolicyResult::reject(
+                    nostr::prelude::MachineReadablePrefix::Blocked,
+                    "injected write rejection",
                 )
             })
         }
@@ -12963,12 +13104,12 @@ mod tests {
     #[tokio::test]
     async fn publish_event_nip42_write_relay_authenticates_kind5_key_package_deletion() {
         use crate::KIND_MARMOT_KEY_PACKAGE;
-        use nostr_relay_builder::builder::{RelayBuilderNip42, RelayBuilderNip42Mode};
-        use nostr_relay_builder::{LocalRelay, RelayBuilder};
+        use nostr_sdk::local_relay::LocalRelay;
+        use nostr_sdk::local_relay::LocalRelayBuilderNip42;
 
-        let relay = LocalRelay::new(RelayBuilder::default().nip42(RelayBuilderNip42 {
-            mode: RelayBuilderNip42Mode::Write,
-        }));
+        let relay = LocalRelay::builder()
+            .nip42(LocalRelayBuilderNip42::write())
+            .build();
         relay.run().await.unwrap();
         let endpoint = TransportEndpoint(relay.url().await.to_string());
         let keys = Keys::generate();
@@ -13077,12 +13218,12 @@ mod tests {
     /// signer absence must never classify this client as anonymous.
     #[tokio::test]
     async fn owned_authenticator_publishes_without_adapter_signer() {
-        use nostr_relay_builder::builder::{RelayBuilderNip42, RelayBuilderNip42Mode};
-        use nostr_relay_builder::{LocalRelay, RelayBuilder};
+        use nostr_sdk::local_relay::LocalRelay;
+        use nostr_sdk::local_relay::LocalRelayBuilderNip42;
 
-        let relay = LocalRelay::new(RelayBuilder::default().nip42(RelayBuilderNip42 {
-            mode: RelayBuilderNip42Mode::Write,
-        }));
+        let relay = LocalRelay::builder()
+            .nip42(LocalRelayBuilderNip42::write())
+            .build();
         relay.run().await.unwrap();
         let endpoint = TransportEndpoint(relay.url().await.to_string());
         let keys = Keys::generate();
@@ -13142,11 +13283,11 @@ mod tests {
     #[tokio::test]
     async fn publish_event_reports_per_relay_rejection_categories_with_collapsed_display() {
         use crate::KIND_MARMOT_KEY_PACKAGE;
-        use nostr_relay_builder::{LocalRelay, RelayBuilder};
+        use nostr_sdk::local_relay::LocalRelay;
 
-        let relay_a = LocalRelay::new(RelayBuilder::default().write_policy(RejectAllWrites));
+        let relay_a = LocalRelay::builder().write_policy(RejectAllWrites).build();
         relay_a.run().await.unwrap();
-        let relay_b = LocalRelay::new(RelayBuilder::default().write_policy(RejectAllWrites));
+        let relay_b = LocalRelay::builder().write_policy(RejectAllWrites).build();
         relay_b.run().await.unwrap();
         let endpoint_a = TransportEndpoint(relay_a.url().await.to_string());
         let endpoint_b = TransportEndpoint(relay_b.url().await.to_string());
@@ -13431,24 +13572,18 @@ mod tests {
     async fn relay_on(
         addr: std::net::SocketAddr,
         events: &[Event],
-    ) -> nostr_relay_builder::LocalRelay {
-        use nostr_relay_builder::prelude::{MemoryDatabase, MemoryDatabaseOptions, NostrDatabase};
-        let database = MemoryDatabase::with_opts(MemoryDatabaseOptions {
-            events: true,
-            max_events: Some(16),
-        });
+    ) -> nostr_sdk::local_relay::LocalRelay {
+        use nostr_memory::MemoryDatabase;
+        use nostr_sdk::prelude::NostrDatabase;
+        let database = MemoryDatabase::bounded(std::num::NonZeroUsize::new(16).unwrap());
         for event in events {
-            database
-                .save_event(&serde_json::from_str(event.as_json().as_str()).unwrap())
-                .await
-                .unwrap();
+            database.save_event(event).await.unwrap();
         }
-        let relay = nostr_relay_builder::LocalRelay::new(
-            nostr_relay_builder::RelayBuilder::default()
-                .addr(addr.ip())
-                .port(addr.port())
-                .database(database),
-        );
+        let relay = nostr_sdk::local_relay::LocalRelay::builder()
+            .addr(addr.ip())
+            .port(addr.port())
+            .database(database)
+            .build();
         relay.run().await.unwrap();
         relay
     }

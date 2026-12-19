@@ -302,6 +302,7 @@ async fn a_key_package_write_rebuilds_the_account_answers_of_a_scoped_build() {
         client.read_state_reused_key_packages(),
         "a scoped build keeps a list no write moved"
     );
+    // One KeyPackage per suite this device publishes in.
     assert_eq!(
         state
             .borrow()
@@ -310,7 +311,7 @@ async fn a_key_package_write_rebuilds_the_account_answers_of_a_scoped_build() {
             .as_ref()
             .unwrap()
             .len(),
-        1
+        client.runtime.supported_ciphersuite_ids().len()
     );
 
     app.account_storage("alice")
@@ -679,15 +680,18 @@ async fn a_status_read_the_version_cannot_answer_asks_the_worker() {
         .unwrap();
     let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
         .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-    let runtime = crate::MarmotAppRuntime::new(app.clone());
-    runtime.reconcile_accounts().await.unwrap();
-    crate::worker_fences::worker_startup_finished(&runtime, "alice")
-        .await
-        .unwrap();
-    let stage = || runtime.stage_prepared_group_image("alice", one_pixel_png(), "image/png".into());
-    let healthy = stage().await.unwrap();
-    let broken = stage().await.unwrap();
-    // Each corruption, then a publish after it.
+    let (healthy, broken) = {
+        let client = app.client("alice").await.unwrap();
+        let healthy = client
+            .stage_prepared_initial_group_image(&one_pixel_png(), "image/png")
+            .unwrap();
+        let broken = client
+            .stage_prepared_initial_group_image(&one_pixel_png(), "image/png")
+            .unwrap();
+        (healthy, broken)
+    };
+    // Mutate the store only while no worker is live, so a background scoped
+    // publish cannot observe the raw test write before a full publish (#4118).
     let corrupt = |set: &str| {
         app.account_storage("alice")
             .unwrap()
@@ -697,11 +701,19 @@ async fn a_status_read_the_version_cannot_answer_asks_the_worker() {
                 broken.upload_id
             ))
             .unwrap();
-        crate::worker_fences::worker_round_trip(&runtime, "alice")
     };
-    let telemetry = runtime.shared_services().app_performance_telemetry();
-    let queued = || {
-        telemetry
+    let start_runtime = || async {
+        let runtime = crate::MarmotAppRuntime::new(app.clone());
+        runtime.reconcile_accounts().await.unwrap();
+        crate::worker_fences::worker_startup_finished(&runtime, "alice")
+            .await
+            .unwrap();
+        runtime
+    };
+    let queued = |runtime: &crate::MarmotAppRuntime| {
+        runtime
+            .shared_services()
+            .app_performance_telemetry()
             .snapshot()
             .runtime_operations
             .into_iter()
@@ -709,10 +721,10 @@ async fn a_status_read_the_version_cannot_answer_asks_the_worker() {
             .unwrap()
             .started
     };
-    let status = |upload_id: &str| runtime.prepared_group_image_status("alice", upload_id.into());
 
-    corrupt("component_data = 'x'").await.unwrap();
-    let before = queued();
+    corrupt("component_data = 'x'");
+    let runtime = start_runtime().await;
+    let before = queued(&runtime);
     let mut listed: Vec<_> = runtime
         .prepared_group_images("alice")
         .await
@@ -727,30 +739,60 @@ async fn a_status_read_the_version_cannot_answer_asks_the_worker() {
     ];
     expected.sort_by(|ours, theirs| ours.0.cmp(&theirs.0));
     assert_eq!(listed, expected, "the list does not decode the component");
-    assert_eq!(status(&healthy.upload_id).await.unwrap().state, Staged);
     assert_eq!(
-        queued(),
+        runtime
+            .prepared_group_image_status("alice", healthy.upload_id.clone())
+            .await
+            .unwrap()
+            .state,
+        Staged
+    );
+    assert_eq!(
+        queued(&runtime),
         before,
         "the list and a readable record answer from A"
     );
     assert!(matches!(
-        status(&broken.upload_id).await,
+        runtime
+            .prepared_group_image_status("alice", broken.upload_id.clone())
+            .await,
         Err(AppError::Storage(cgka_traits::StorageError::Backend(message)))
             if message.contains("component_data")
     ));
-    assert_eq!(queued(), before + 1, "an unreadable record asks the worker");
+    assert_eq!(
+        queued(&runtime),
+        before + 1,
+        "an unreadable record asks the worker"
+    );
+    runtime.shutdown().await;
 
-    corrupt("recorded_at = -1").await.unwrap();
-    let before = queued();
+    corrupt("recorded_at = -1");
+    let runtime = start_runtime().await;
+    let before = queued(&runtime);
     assert!(matches!(
         runtime.prepared_group_images("alice").await,
         Err(AppError::Storage(cgka_traits::StorageError::Serialization(
             _
         )))
     ));
-    assert_eq!(queued(), before, "the list's failure answers from A");
-    assert_eq!(status(&healthy.upload_id).await.unwrap().state, Staged);
-    assert_eq!(queued(), before + 1, "the status read asks the worker");
+    assert_eq!(
+        queued(&runtime),
+        before,
+        "the list's failure answers from A"
+    );
+    assert_eq!(
+        runtime
+            .prepared_group_image_status("alice", healthy.upload_id.clone())
+            .await
+            .unwrap()
+            .state,
+        Staged
+    );
+    assert_eq!(
+        queued(&runtime),
+        before + 1,
+        "the status read asks the worker"
+    );
     runtime.shutdown_and_close().await.unwrap();
 }
 
@@ -789,10 +831,21 @@ async fn the_owned_key_package_list_is_reused_until_a_key_package_input_is_writt
         .durably_owned_key_packages
         .clone()
         .unwrap();
-    assert_eq!(owned.len(), 1);
-    let not_after = cgka_engine::key_package::key_package_metadata(&owned[0])
-        .unwrap()
-        .not_after;
+    // One KeyPackage per suite this device publishes in; the state holds
+    // until the first of them expires.
+    assert_eq!(
+        owned.len(),
+        client.runtime.supported_ciphersuite_ids().len()
+    );
+    let not_after = owned
+        .iter()
+        .map(|key_package| {
+            cgka_engine::key_package::key_package_metadata(key_package)
+                .unwrap()
+                .not_after
+        })
+        .min()
+        .unwrap();
     assert_eq!(state.borrow().valid_until, Some(Timestamp(not_after)));
 
     client.publish_read_state();
@@ -827,6 +880,7 @@ async fn the_owned_key_package_list_is_reused_until_a_key_package_input_is_writt
             hand_off_queued: true,
             counted: true,
             request_id: None,
+            kind: Default::default(),
         })
         .unwrap();
     client.publish_read_state();
@@ -1117,6 +1171,31 @@ fn check_reused_list(
     }
 }
 
+/// Copies any `0x8014` welcome wrap key extension from `template` into a
+/// fresh `AppDataDictionary` extension list (excluding `LastResort` so callers
+/// control last-resort marking).
+pub(super) fn key_package_extensions_with_wrap_key(
+    template: &openmls::prelude::KeyPackage,
+) -> openmls::prelude::Extensions<openmls::prelude::KeyPackage> {
+    use openmls::prelude::{AppDataDictionary, AppDataDictionaryExtension, Extension, Extensions};
+    if let Some(raw) = template.extensions().app_data_dictionary().and_then(|d| {
+        d.dictionary()
+            .get(&cgka_traits::app_components::NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID)
+    }) {
+        let mut dict = AppDataDictionary::new();
+        dict.insert(
+            cgka_traits::app_components::NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
+            raw.to_vec(),
+        );
+        Extensions::single(Extension::AppDataDictionary(
+            AppDataDictionaryExtension::new(dict),
+        ))
+        .unwrap()
+    } else {
+        Extensions::empty()
+    }
+}
+
 /// Stores a copy of alice's `template`, signed with her own key, that is
 /// valid for an hour from `not_before`.
 fn store_own_bundle_valid_from(app: &MarmotApp, template: &KeyPackage, not_before: u64) {
@@ -1153,6 +1232,7 @@ fn store_own_bundle_valid_from(app: &MarmotApp, template: &KeyPackage, not_befor
     MlsKeyPackage::builder()
         .leaf_node_capabilities(leaf.capabilities().clone())
         .leaf_node_extensions(leaf.extensions().clone())
+        .key_package_extensions(key_package_extensions_with_wrap_key(&template))
         .key_package_lifetime(Lifetime::init(not_before, not_before + 3_600))
         .mark_as_last_resort()
         .build(
@@ -1278,6 +1358,7 @@ async fn a_clock_moved_back_rebuilds_the_time_dependent_entry() {
                     transport_group_id: vec![0x42; 32],
                 },
             },
+            pow_message: None,
             target: cgka_traits::TransportPublishTarget::Group {
                 group_id: group.clone(),
                 transport_group_id: vec![0x42; 32],
@@ -1789,16 +1870,16 @@ async fn a_group_stored_before_rosters_is_trusted_after_its_backfill_and_one_pub
     );
 }
 
-/// A group A trusts that a failed rewind restore quarantines in the middle of
-/// the session (mdk#3272) is no longer trusted at the same publisher's next
-/// publish, while its committed roster and revision stay what they were
-/// (mdk#3273 PR 6). Carol applies alice's commit, then receives bob's rival
-/// from the same epoch, so her pass rewinds onto the retained anchor to probe
-/// it; every restore of that window's guard snapshot fails.
+/// On SQLite, a rival branch probe runs inside a rolled-back savepoint, so an
+/// anchor-rewind failure rolls back cleanly without writing a guard snapshot
+/// or quarantining the group. When open-time recovery hits an unrecoverable
+/// legacy guard snapshot (`RewindRestoreFailed`, mdk#3272), read-state
+/// withholds trust while the committed roster and its revision stay unchanged
+/// (mdk#3273 PR 6).
 #[cfg(feature = "test-policy-overrides")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_rewind_restore_withdraws_trust_in_an_unchanged_roster() {
-    use cgka_traits::storage::CommittedRosterStorage;
+    use cgka_traits::storage::{CommittedRosterStorage, MessageStorage};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let dir = tempfile::tempdir().unwrap();
@@ -1887,15 +1968,20 @@ async fn a_failed_rewind_restore_withdraws_trust_in_an_unchanged_roster() {
     carol
         .engine_storage
         .fail_snapshot_restores_for_test(Some(Arc::new(move |_, name, in_transaction| {
-            if !in_transaction && name.starts_with("openmls-retained-probe-") {
+            assert!(
+                !name.starts_with("openmls-retained-probe-"),
+                "SQLite savepoint probe must not restore a disk-backed guard snapshot: {name}"
+            );
+            if in_transaction && name.starts_with("openmls-retained-anchor-") {
                 counted.fetch_add(1, Ordering::SeqCst);
                 return Err(cgka_traits::StorageError::Busy(
-                    "injected restore fault".into(),
+                    "injected anchor rewind fault".into(),
                 ));
             }
             Ok(())
         })));
-    // The restore fails inside the rival's delivery, which reports it.
+    // On SQLite, a failed anchor rewind inside the savepoint rolls back
+    // atomically without writing guard snapshots or quarantining the group.
     let carol_id = MemberId::new(hex::decode(&accounts[2].account_id_hex).unwrap());
     let rival: Vec<_> = relay.published_events.lock().unwrap()[carol_cursor..]
         .iter()
@@ -1926,18 +2012,54 @@ async fn a_failed_rewind_restore_withdraws_trust_in_an_unchanged_roster() {
         let _ = carol.runtime.advance_convergence(&group).await;
     }
     carol.engine_storage.fail_snapshot_restores_for_test(None);
-    assert!(hits.load(Ordering::SeqCst) > 0, "no guard restore ran");
+    assert!(
+        hits.load(Ordering::SeqCst) > 0,
+        "anchor rewind must have run"
+    );
+    assert!(
+        carol.runtime.quarantined_groups().is_empty(),
+        "atomic savepoint rollback must not quarantine the group"
+    );
+    carol.publish_read_state();
+    assert!(state.borrow().groups[&group].serves_reads);
+    assert_eq!(
+        state.borrow().trusted_rosters(),
+        vec![(group.clone(), roster.revision)]
+    );
+    drop(carol);
+
+    // An ambiguous pair of legacy stranded guard snapshots from an earlier
+    // build triggers `RewindRestoreFailed` at open, withholding trust from
+    // read-state while keeping the committed roster and its revision intact.
+    storage
+        .create_group_state_snapshot(&group, "openmls-retained-probe-legacy-a")
+        .unwrap();
+    storage
+        .create_group_state_snapshot(&group, "openmls-retained-probe-legacy-b")
+        .unwrap();
+    let mut carol = app.client("carol").await.unwrap();
     assert!(
         carol
             .runtime
             .quarantined_groups()
             .iter()
-            .any(|(quarantined, _)| *quarantined == group),
-        "the failed restore quarantines the group"
+            .any(|(quarantined, reason)| {
+                *quarantined == group
+                    && *reason
+                        == cgka_traits::engine::GroupHydrationQuarantineReason::RewindRestoreFailed
+            }),
+        "ambiguous legacy guard snapshots must quarantine the group for RewindRestoreFailed"
     );
-
+    carol.start_read_state(read_state_channel().0, UploadsInFlight::default());
+    let state = carol.subscribe_read_state().unwrap();
     carol.publish_read_state();
-    assert!(!state.borrow().groups[&group].serves_reads);
+    assert!(
+        state
+            .borrow()
+            .groups
+            .get(&group)
+            .is_none_or(|g| !g.serves_reads)
+    );
     assert!(state.borrow().trusted_rosters().is_empty());
     assert!(trusted_members(&state, &second).is_empty());
     assert_eq!(storage.committed_roster(&group).unwrap(), Some(roster));
@@ -1978,6 +2100,7 @@ async fn an_offer_hidden_by_a_failed_load_is_read_again() {
                 welcomer: client.runtime.session().self_id(),
                 local_state_token: vec![],
             }),
+            reinit_deferred: None,
         })
         .unwrap();
     client.start_read_state(read_state_channel().0, UploadsInFlight::default());
@@ -2104,6 +2227,7 @@ async fn a_live_reinvite_bounds_its_entry_and_an_expired_one_fails_as_an_exact_c
         let bundle = MlsKeyPackage::builder()
             .leaf_node_capabilities(leaf.capabilities().clone())
             .leaf_node_extensions(leaf.extensions().clone())
+            .key_package_extensions(key_package_extensions_with_wrap_key(&parsed))
             .key_package_lifetime(lifetime)
             .build(
                 suite,

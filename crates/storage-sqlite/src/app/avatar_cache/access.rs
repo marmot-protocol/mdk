@@ -129,21 +129,19 @@ impl SqliteAppStorage {
     ) -> StorageResult<Option<AvatarAssetPresentation>> {
         target_presentation(&*self.lock()?, group, member, selected, now)
     }
-    /// Read one conversation's header/identity metadata under one account lock.
+    /// Read one conversation's header/identity metadata under one read-only snapshot.
     pub fn avatar_target_presentations(
         &self,
         group: &str,
         selections: &[(Option<&str>, &SelectedAvatar)],
         now: u64,
     ) -> StorageResult<Vec<Option<AvatarAssetPresentation>>> {
-        let mut conn = self.lock()?;
-        let tx = conn.transaction().storage()?;
-        let result = selections
-            .iter()
-            .map(|(member, selected)| target_presentation(&tx, group, *member, selected, now))
-            .collect::<StorageResult<Vec<_>>>()?;
-        tx.commit().storage()?;
-        Ok(result)
+        self.connection.with_deferred_read_only(|conn| {
+            selections
+                .iter()
+                .map(|(member, selected)| target_presentation(conn, group, *member, selected, now))
+                .collect()
+        })
     }
     /// Resolve only within this account and the same retained chat incarnation.
     pub fn resolve_avatar_target(
@@ -213,7 +211,12 @@ pub(crate) fn target_presentation(
     conn.prepare_cached(
         "SELECT m.store_epoch, r.presentation_row_epoch, a.token,
                 coalesce(a.content_revision, 0), coalesce(length(a.bytes), a.byte_len, 0),
-                a.refresh_at, q.state
+                a.refresh_at, q.state,
+                CASE WHEN ?2 IS NOT NULL THEN EXISTS(SELECT 1 FROM user_blocks WHERE public_key = ?2)
+                ELSE EXISTS(SELECT 1 FROM chat_presentation_dependencies d
+                    JOIN user_blocks b ON b.public_key = d.member_id_hex
+                    WHERE d.group_id_hex = r.group_id_hex AND (d.roles & 2) != 0) END,
+                coalesce(q.policy_held, 0)
          FROM chat_list_rows r CROSS JOIN chat_presentation_meta m
          LEFT JOIN avatar_assets a ON a.owner_key =
              CASE WHEN ?2 IS NULL THEN 'chat:' || lower(hex(r.presentation_row_epoch))
@@ -229,6 +232,10 @@ pub(crate) fn target_presentation(
         let token: Option<Vec<u8>> = r.get(2)?;
         let status = status_columns(r, 3, now)?;
         let acquisition: Option<i64> = r.get(6)?;
+        // A blocked account's avatar is never fetched (mdk#4230), whatever
+        // work a request queued for it.
+        let held: bool = r.get(7)?;
+        let policy_held: bool = r.get(8)?;
         Ok(AvatarAssetPresentation {
             target: AvatarAssetTarget {
                 epoch: epoch.clone(),
@@ -241,13 +248,19 @@ pub(crate) fn target_presentation(
                 token,
             }),
             status,
-            acquisition: acquisition.map(|state| match state {
-                0 => AvatarAcquisitionState::Idle,
-                1 => AvatarAcquisitionState::Queued,
-                2 => AvatarAcquisitionState::Fetching,
-                3 => AvatarAcquisitionState::RetryScheduled,
-                _ => AvatarAcquisitionState::Blocked,
-            }),
+            acquisition: if held {
+                Some(AvatarAcquisitionState::HeldForBlockedAccount)
+            } else if policy_held {
+                Some(AvatarAcquisitionState::HeldForPolicy)
+            } else {
+                acquisition.map(|state| match state {
+                    0 => AvatarAcquisitionState::Idle,
+                    1 => AvatarAcquisitionState::Queued,
+                    2 => AvatarAcquisitionState::Fetching,
+                    3 => AvatarAcquisitionState::RetryScheduled,
+                    _ => AvatarAcquisitionState::Blocked,
+                })
+            },
         })
     })
     .optional()

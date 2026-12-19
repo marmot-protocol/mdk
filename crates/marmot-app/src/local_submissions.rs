@@ -338,7 +338,6 @@ impl MarmotApp {
     }
 
     // Explicit event time makes collision tests independent of wall-clock edges.
-    #[allow(clippy::too_many_arguments)]
     #[cfg(test)]
     pub(crate) fn admit_local_message_at(
         &self,
@@ -360,7 +359,10 @@ impl MarmotApp {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test entry that passes every admission input, including the edit and clock"
+    )]
     #[cfg(test)]
     pub(crate) fn admit_local_message_with_edit_at(
         &self,
@@ -383,7 +385,10 @@ impl MarmotApp {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each admission input is a separate column of the outbox row"
+    )]
     pub(crate) fn admit_local_message_with_draft_policy_at(
         &self,
         account_ref: &str,
@@ -420,9 +425,6 @@ impl MarmotApp {
         }
         if let Some(policy) = &draft {
             let revision = policy.revision();
-            if revision.group_id_hex() != group_hex {
-                return Err(AppError::MessageDraftRevisionConflict);
-            }
             if matches!(policy, LocalDraftAdmission::ConsumeIfCurrent(_)) {
                 request_hash.update(b"consume-unchanged-draft-v1");
             }
@@ -458,6 +460,14 @@ impl MarmotApp {
                     None,
                     false,
                 ));
+            }
+            // Only after the replay: a retry resolved to a `ReInit` successor
+            // carries the revision taken on the predecessor it was accepted on.
+            if draft
+                .as_ref()
+                .is_some_and(|policy| policy.revision().group_id_hex() != group_hex)
+            {
+                return Err(AppError::MessageDraftRevisionConflict);
             }
             let stored_group = storage.get_group(group)?;
             if stored_group.is_terminal() {
@@ -501,17 +511,24 @@ impl MarmotApp {
                                 .map_err(|error| {
                                     crate::drafts::revision_error(error, &group_hex)
                                 })?;
-                            if selected.content.trim() != request.content.trim()
-                                || selected.reply_to_message_id_hex != request.reply_to
-                                || !draft_media_describes_refs(&selected, &request.attachments)
-                                || plaintext_hashes.len() != request.attachments.len()
-                                || !plaintext_hashes.iter().zip(&request.attachments).all(
+                            let hashes_match = selected.content.trim() == request.content.trim()
+                                && selected.reply_to_message_id_hex == request.reply_to
+                                && draft_media_describes_refs(&selected, &request.attachments)
+                                && plaintext_hashes.len() == request.attachments.len()
+                                && (plaintext_hashes.iter().zip(&request.attachments).all(
                                     |(hash, reference)| {
                                         hex::decode(&reference.plaintext_sha256)
                                             .is_ok_and(|submitted| submitted.as_slice() == hash)
                                     },
-                                )
-                            {
+                                ) || self.pre_upgrade_draft_attachments_match_sanitized(
+                                    &account.label,
+                                    storage,
+                                    revision,
+                                    &selected,
+                                    &plaintext_hashes,
+                                    &request.attachments,
+                                )?);
+                            if !hashes_match {
                                 return Err(AppError::InvalidMessageDraft(
                                     "captured media must describe the draft selected for consumption".into(),
                                 ));
@@ -683,5 +700,95 @@ impl MarmotApp {
             self.notify_draft_changed(&account.label, &group_hex);
         }
         Ok((result.0, result.1))
+    }
+
+    /// Fallback for pre-upgrade drafts saved before outbound image metadata
+    /// stripping existed: a draft attachment uploaded through
+    /// `upload_message_draft_attachments` carries its sanitized digest, which
+    /// still represents that exact draft attachment.
+    fn pre_upgrade_draft_attachments_match_sanitized(
+        &self,
+        account_label: &str,
+        storage: &storage_sqlite::SqliteAccountStorage,
+        revision: &MessageDraftRevision,
+        selected: &storage_sqlite::SelectedMessageDraftContent,
+        stored_hashes: &[[u8; 32]],
+        references: &[MediaAttachmentReference],
+    ) -> Result<bool, AppError> {
+        let attachment_ids = selected
+            .media_attachments
+            .iter()
+            .map(|attachment| attachment.id.clone())
+            .collect::<Vec<_>>();
+        let sources = storage
+            .app_storage()
+            .message_draft_upload_sources_if_revision(revision, &attachment_ids)
+            .map_err(|error| crate::drafts::revision_error(error, revision.group_id_hex()))?;
+        if sources.len() != references.len() || stored_hashes.len() != references.len() {
+            return Ok(false);
+        }
+        let mut media_store = None;
+        for ((source, stored_hash), reference) in
+            sources.into_iter().zip(stored_hashes).zip(references)
+        {
+            let Ok(submitted) = hex::decode(&reference.plaintext_sha256) else {
+                return Ok(false);
+            };
+            if submitted.as_slice() == stored_hash {
+                continue;
+            }
+            let sanitized_digest = match source.body {
+                storage_sqlite::MessageDraftUploadBody::Inline(bytes) => {
+                    match crate::media::image_sanitize::sanitize_attachment_bytes(&bytes) {
+                        Ok(std::borrow::Cow::Owned(sanitized)) => {
+                            <[u8; 32]>::from(Sha256::digest(&sanitized))
+                        }
+                        Ok(std::borrow::Cow::Borrowed(_)) | Err(_) => return Ok(false),
+                    }
+                }
+                storage_sqlite::MessageDraftUploadBody::File { id, digest } => {
+                    let media = match &media_store {
+                        Some(media) => media,
+                        None => {
+                            media_store.insert(self.account_media_store(account_label, storage)?)
+                        }
+                    };
+                    let Ok(Some(mut reader)) = media.open_staged_reader(&id) else {
+                        return Ok(false);
+                    };
+                    let expected_len = source.attachment.plaintext_size;
+                    if reader.plaintext_bytes() != expected_len || digest != *stored_hash {
+                        return Ok(false);
+                    }
+                    let mut src = crate::media::image_sanitize::MediaReaderSource::new(&mut reader);
+                    let Ok(plan @ crate::media::image_sanitize::SanitizePlan::Rewritten { .. }) =
+                        crate::media::image_sanitize::plan_sanitization(&mut src, &|| false)
+                    else {
+                        return Ok(false);
+                    };
+                    let Ok(Some(raw_digest)) = crate::media::outgoing::media_reader_raw_sha256(
+                        &mut reader,
+                        expected_len,
+                        || Ok(()),
+                    ) else {
+                        return Ok(false);
+                    };
+                    if raw_digest != digest {
+                        return Ok(false);
+                    }
+                    let mut src = crate::media::image_sanitize::MediaReaderSource::new(&mut reader);
+                    let Ok(clean_digest) =
+                        crate::media::image_sanitize::sanitized_sha256(&mut src, plan, &|| false)
+                    else {
+                        return Ok(false);
+                    };
+                    clean_digest
+                }
+            };
+            if submitted.as_slice() != sanitized_digest {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }

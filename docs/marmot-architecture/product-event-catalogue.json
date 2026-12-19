@@ -1353,7 +1353,8 @@
           "pending",
           "catch_up",
           "ambiguous",
-          "failed"
+          "failed",
+          "audit_expiry"
         ],
         "outcome": [
           "success",
@@ -1428,6 +1429,23 @@
         ]
       },
       "purpose": "Understand opted-in maintenance activity and reliability without content or identity",
+      "mode": "aggregate"
+    },
+    {
+      "name": "mdk_maintenance_health",
+      "owner": "Audit retention worker",
+      "trigger": "completed age sweep",
+      "units": [],
+      "properties": {
+        "operation": ["audit_expiry"],
+        "outcome": ["empty", "deferred", "unknown", "due", "advancing", "stalled", "stalled_with_failure", "failure"],
+        "due_age_bucket": ["none", "unknown", "le_15m", "le_60m", "le_2h", "gt_2h"],
+        "due_count_bucket": ["0", "1", "2", "3_5", "6_10", "11_20", "21_50", "51_100", "101_250", "251_1000", "1001_plus"],
+        "completed_bucket": ["0", "1", "2", "3_5", "6_10", "11_20", "21_50", "51_100", "101_250", "251_1000", "1001_plus"],
+        "count_bucket": ["1", "2", "3_5", "6_10", "11_20", "21_50", "51_100", "101_250", "251_1000", "1001_plus"],
+        "partial": ["true", "false"]
+      },
+      "purpose": "Distinguish an aging oldest eligible item from ongoing maintenance progress",
       "mode": "aggregate"
     },
     {

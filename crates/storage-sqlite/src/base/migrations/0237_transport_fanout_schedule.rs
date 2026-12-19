@@ -55,6 +55,7 @@ mod tests {
                     recipient: recipient.clone(),
                 },
             },
+            pow_message: None,
             target: TransportPublishTarget::Inbox {
                 recipient,
                 endpoints: vec![TransportEndpoint("wss://inbox.example".into())],

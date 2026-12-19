@@ -1,4 +1,5 @@
 type RelayPoolNotification = nostr_sdk::prelude::ClientNotification;
+use cgka_traits::TransportEndpointRejectionCategory;
 use nostr_sdk::prelude::{EventBuilder, FinalizeEvent, Keys};
 fn test_notification_stream(
     receiver: broadcast::Receiver<RelayPoolNotification>,
@@ -3499,6 +3500,19 @@ async fn replacement_after_retirement_shares_an_in_flight_spill_write() {
             replacement.delivery_loss_blocks_cursor(),
             "{outcome:?}: the replacement is fenced by the retired writer's batch"
         );
+        let bob = MemberId::new(vec![0xB2; 32]);
+        let other = relay_plane.account_adapter_with_recovery_marker(
+            bob.clone(),
+            Arc::new(RecordingRelayClient::default()),
+            None,
+            None,
+        );
+        let unrelated =
+            cursor_floor_delivery(&bob, 1, OPENED_CURSOR, TransportDeliveryPlane::Group);
+        relay_plane.route_account_delivery_for_test(unrelated.clone());
+        assert_eq!(take_queued(&other).message.id, unrelated.message.id);
+        assert!(!other.delivery_loss_blocks_cursor());
+
         release.store(true, Ordering::SeqCst);
         let woke = timeout(
             Duration::from_secs(5),
@@ -4871,17 +4885,22 @@ async fn a_new_queue_generation_drops_the_pins_of_the_last() {
         None,
         Some(store),
     );
-    // The new route fetches the same event again, and another delivery with
-    // the same key arrives behind it.
     route(1, key_at);
-    route(2, key_at);
+    route(2, key_at + 1);
     let again = take_queued(&replacement);
     assert_eq!(again.message.id, failed.message.id);
+    let candidate = Some(OPENED_CURSOR + 4_000);
+    first.release_account_delivery(&failed.message.id);
+    assert_eq!(
+        replacement.seal_transport_cursor(candidate, |_| true),
+        Some(key_at + CURSOR_LOOKBACK),
+        "the old queue's release cannot clear the new pin for the same ID"
+    );
     replacement.release_account_delivery(&again.message.id);
     assert_eq!(
-        replacement.seal_transport_cursor(Some(OPENED_CURSOR + 4_000), |_| true),
-        Some(key_at + CURSOR_LOOKBACK),
-        "the other delivery, still queued, caps the commit"
+        replacement.seal_transport_cursor(candidate, |_| true),
+        Some(key_at + 1 + CURSOR_LOOKBACK),
+        "the next delivery, still queued, caps the commit"
     );
 }
 
@@ -5519,7 +5538,7 @@ async fn directory_plane_with_active_subscription(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn directory_sync_keeps_filter_for_subscription_created_before_later_error() {
-    let relay = nostr_relay_builder::MockRelay::run().await.unwrap();
+    let relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
     let relay_url = relay.url().await.to_string();
     let relay_plane = MarmotRelayPlane::full_history_with_loopback(true);
     let author = "11".repeat(32);
@@ -5622,8 +5641,8 @@ async fn directory_sync_keeps_filter_for_subscription_created_before_later_error
 async fn directory_endpoint_change_retries_a_batch_left_pending_by_partial_failure() {
     use nostr::prelude::{EventBuilder, Keys};
 
-    let old_relay = nostr_relay_builder::MockRelay::run().await.unwrap();
-    let new_relay = nostr_relay_builder::MockRelay::run().await.unwrap();
+    let old_relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
+    let new_relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
     let old_url = old_relay.url().await.to_string();
     let new_url = new_relay.url().await.to_string();
     let alice = Keys::generate();
@@ -6903,422 +6922,66 @@ async fn cancelled_reopen_retirement_cannot_remove_a_replacement_context() {
 #[derive(Debug, Clone)]
 struct PublicAckGate(Arc<tokio::sync::Semaphore>);
 
-impl nostr_relay_builder::prelude::WritePolicy for PublicAckGate {
+use nostr_sdk::local_relay::WritePolicyResult;
+impl nostr_sdk::local_relay::WritePolicy for PublicAckGate {
     fn admit_event<'a>(
         &'a self,
-        _: &'a nostr_relay_builder::prelude::Event,
+        _: &'a nostr::prelude::Event,
         _: &'a std::net::SocketAddr,
-    ) -> nostr_relay_builder::prelude::BoxedFuture<'a, nostr_relay_builder::prelude::PolicyResult>
-    {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = WritePolicyResult> + Send + 'a>> {
         Box::pin(async move {
             timeout(Duration::from_secs(5), self.0.acquire())
                 .await
                 .expect("test must release public acknowledgement")
                 .unwrap()
                 .forget();
-            nostr_relay_builder::prelude::PolicyResult::Accept
+            WritePolicyResult::Accept
         })
     }
 }
 
-#[derive(Clone, Copy)]
-enum PublishCompletion {
-    Return,
-    Hold,
-    FailureReceipt,
-}
-
-struct ObservedPublishClient {
-    inner: NostrSdkRelayClient,
-    account_id: MemberId,
-    attempts: Mutex<Vec<TransportEndpoint>>,
-    events: Mutex<Vec<NostrTransportEvent>>,
-    completed: AtomicUsize,
-    cancelled: AtomicUsize,
-    completion: PublishCompletion,
-}
-
-impl ObservedPublishClient {
-    async fn new(completion: PublishCompletion) -> Self {
-        let keys = Keys::generate();
-        let account_id = MemberId::new(keys.public_key().to_bytes().to_vec());
-        let inner = NostrSdkRelayClient::multi_account();
-        inner
-            .register_account(account_id.clone(), Arc::new(keys))
-            .await
-            .unwrap();
-        Self {
-            inner,
-            account_id,
-            attempts: Mutex::new(Vec::new()),
-            events: Mutex::new(Vec::new()),
-            completed: AtomicUsize::new(0),
-            cancelled: AtomicUsize::new(0),
-            completion,
-        }
-    }
-}
-
-/// Observe cancellation after the relay accepted but before its ACK was returned.
-struct HeldPublishGuard<'a>(&'a AtomicUsize);
-
-impl Drop for HeldPublishGuard<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
-#[async_trait]
-impl NostrRelayClient for ObservedPublishClient {
-    async fn subscribe(
-        &self,
-        subscription: NostrSubscription,
-    ) -> Result<(), TransportAdapterError> {
-        self.inner.subscribe(subscription).await
-    }
-
-    async fn unsubscribe(
-        &self,
-        subscription: NostrSubscription,
-    ) -> Result<(), TransportAdapterError> {
-        self.inner.unsubscribe(subscription).await
-    }
-
-    async fn unsubscribe_account(
-        &self,
-        account: &MemberId,
-        replacements: &[NostrSubscription],
-    ) -> Result<(), TransportAdapterError> {
-        self.inner.unsubscribe_account(account, replacements).await
-    }
-
-    async fn publish_event(
-        &self,
-        endpoints: &[TransportEndpoint],
-        event: &NostrTransportEvent,
-        required_acks: usize,
-    ) -> Result<NostrPublishOutcome, TransportAdapterError> {
-        self.inner
-            .publish_event(endpoints, event, required_acks)
-            .await
-    }
-
-    async fn publish_event_for_account(
-        &self,
-        account_id: &MemberId,
-        endpoints: &[TransportEndpoint],
-        event: &NostrTransportEvent,
-        required_acks: usize,
-    ) -> Result<NostrPublishOutcome, TransportAdapterError> {
-        assert_eq!(account_id, &self.account_id);
-        self.attempts.lock().await.extend_from_slice(endpoints);
-        self.events.lock().await.push(event.clone());
-        let result = self
-            .inner
-            .publish_event_for_account(account_id, endpoints, event, required_acks)
-            .await;
-        if result.is_ok() {
-            self.completed.fetch_add(1, Ordering::SeqCst);
-            if matches!(self.completion, PublishCompletion::Hold) {
-                // The real relay accepted, but the caller never observes its
-                // ACK. Cancellation must not preserve the initial rejection.
-                let _guard = HeldPublishGuard(&self.cancelled);
-                std::future::pending::<()>().await;
-            }
-        }
-        match result {
-            Err(TransportAdapterError::PublishEndpoints(failure))
-                if matches!(self.completion, PublishCompletion::FailureReceipt) =>
-            {
-                // Supplied publishers may return a receipt below quorum. Keep
-                // the real SDK failures intact while exercising that shape.
-                Ok(NostrPublishOutcome {
-                    message_id: failure.message_id,
-                    accepted: Vec::new(),
-                    failed: failure.endpoint_failures,
-                })
-            }
-            result => result,
-        }
-    }
-}
-
-/// Script wire replies across the anonymous and account-bound SDK sockets.
-async fn publish_auth_reply_sequence(
-    reasons: Vec<&'static str>,
-) -> (
-    TransportEndpoint,
-    Arc<Mutex<Vec<String>>>,
-    tokio::task::JoinHandle<()>,
-) {
-    use futures::{SinkExt, StreamExt};
-    use tokio::net::TcpListener;
-
-    assert!(!reasons.is_empty());
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = TransportEndpoint(format!("ws://{}", listener.local_addr().unwrap()));
-    let attempts = Arc::new(Mutex::new(Vec::new()));
-    let observed = attempts.clone();
-    let server = tokio::spawn(async move {
-        let mut sockets = tokio::task::JoinSet::new();
-        while let Ok((stream, _)) = listener.accept().await {
-            let observed = observed.clone();
-            let reasons = reasons.clone();
-            sockets.spawn(async move {
-                let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
-                    return;
-                };
-                while let Some(Ok(message)) = socket.next().await {
-                    let Ok(text) = message.into_text() else {
-                        continue;
-                    };
-                    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-                        continue;
-                    };
-                    if value[0] != "EVENT" {
-                        continue;
-                    }
-                    let id = value[1]["id"].as_str().unwrap().to_owned();
-                    let index = {
-                        let mut observed = observed.lock().await;
-                        let index = observed.len();
-                        observed.push(id.clone());
-                        index
-                    };
-                    let reason = reasons[index.min(reasons.len() - 1)];
-                    let reply = serde_json::json!(["OK", id, reason.is_empty(), reason]);
-                    if socket.send(reply.to_string().into()).await.is_err() {
-                        return;
-                    }
-                }
-            });
-        }
-    });
-    (endpoint, attempts, server)
-}
-
-/// Authentication fallback must not replace an earlier uncertain send with
-/// definite rejection; a real later ACK still succeeds. The anonymous
-/// attempt's `auth-required:` answer is itself such a send: the relay received
-/// the event, so the authenticated refusal cannot prove it unseen (mdk#2332).
-/// A retryable answer to the authenticated retry stays retryable, without
-/// pre-send proof, so the owner retries it as promptly as any such answer;
-/// after an earlier unknown outcome it reads as unknown, as before.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn publish_auth_preserves_uncertainty() {
-    use TransportEndpointFailureKind::{PossiblyExposed, RetryableUnavailable};
-    for (earlier_uncertainty, completion, last_reply, category, kind) in [
-        (
-            true,
-            PublishCompletion::Return,
-            "invalid: bad event",
-            Some(TransportEndpointRejectionCategory::Invalid),
-            PossiblyExposed,
-        ),
-        (
-            true,
-            PublishCompletion::FailureReceipt,
-            "invalid: event too large: 999999999",
-            Some(TransportEndpointRejectionCategory::TooLarge),
-            PossiblyExposed,
-        ),
-        (true, PublishCompletion::Return, "", None, PossiblyExposed),
-        (
-            false,
-            PublishCompletion::Return,
-            "invalid: event too large: 999999999",
-            Some(TransportEndpointRejectionCategory::TooLarge),
-            PossiblyExposed,
-        ),
-        (
-            false,
-            PublishCompletion::Return,
-            "rate-limited: slow down",
-            Some(TransportEndpointRejectionCategory::RateLimited),
-            RetryableUnavailable,
-        ),
-        (
-            true,
-            PublishCompletion::Return,
-            "rate-limited: slow down",
-            Some(TransportEndpointRejectionCategory::RateLimited),
-            PossiblyExposed,
-        ),
-    ] {
-        let mut replies = Vec::new();
-        if earlier_uncertainty {
-            replies.push("error: publication unavailable");
-        }
-        replies.extend(["auth-required: authenticate", last_reply]);
-        let expected_attempts = replies.len();
-        let (endpoint, attempts, server) = publish_auth_reply_sequence(replies).await;
-        let plane = MarmotRelayPlane::runtime_default_with_loopback(Duration::from_secs(30), true);
-        let fallback = Arc::new(ObservedPublishClient::new(completion).await);
-        let adapter = plane.account_adapter(fallback.account_id.clone(), fallback.clone());
-        let signed = EventBuilder::new(Kind::TextNote, "publication certainty")
-            .finalize(&Keys::generate())
-            .unwrap();
-        let event = NostrTransportEvent::from_nostr_event(&signed).unwrap();
-        let result = timeout(
-            Duration::from_secs(10),
-            adapter.publish_signed_event(
-                fallback.as_ref(),
-                std::slice::from_ref(&endpoint),
-                &event,
-                1,
-            ),
-        )
-        .await
-        .expect("the wire sequence completes within the ordinary deadline");
-        let observed = attempts.lock().await.clone();
-        // The SDK client itself resends after `rate-limited:`.
-        let resent_by_the_client = last_reply.starts_with("rate-limited:");
-        assert!(
-            observed.len() == expected_attempts
-                || (resent_by_the_client && observed.len() > expected_attempts),
-            "{} attempts for {last_reply}",
-            observed.len()
-        );
-        assert!(
-            observed.iter().all(|id| *id == signed.id.to_hex()),
-            "anonymous attempts and authenticated fallback send the same actual event"
-        );
-        assert_eq!(*fallback.attempts.lock().await, vec![endpoint.clone()]);
-        assert_eq!(*fallback.events.lock().await, vec![event]);
-        if let Some(category) = category {
-            let Err(TransportAdapterError::PublishEndpoints(failure)) = result else {
-                panic!("the relay never acknowledged the publication")
-            };
-            assert_eq!(failure.endpoint_failures.len(), 1);
-            let failure_endpoint = &failure.endpoint_failures[0];
-            assert_eq!(failure_endpoint.endpoint, endpoint);
-            assert_eq!(failure_endpoint.rejection_category, Some(category));
-            assert_eq!(
-                failure_endpoint.kind, kind,
-                "authentication fallback cannot erase earlier publication uncertainty \
-                 (earlier uncertainty: {earlier_uncertainty}, {last_reply})"
-            );
-            assert!(!failure_endpoint.pre_send);
-            assert_eq!(failure_endpoint.size_class, None);
-            assert_eq!(failure.event_size_class, None);
-        } else {
-            let outcome = result.expect("a real fallback acknowledgement remains successful");
-            assert_eq!(outcome.accepted.len(), 1);
-            assert_eq!(outcome.accepted[0].endpoint, endpoint);
-            assert!(outcome.failed.is_empty());
-        }
-        fallback.inner.shutdown_accounts().await;
-        fallback.inner.client().shutdown().await;
-        plane.shutdown().await;
-        server.abort();
-        let _ = server.await;
-    }
-}
-
-/// A relay that answered the anonymous attempt `auth-required:` holds the
-/// event, so a connection the authenticated retry never made proves nothing
-/// about it: that failure loses its pre-send proof and stays retryable
-/// (mdk#2332).
-#[test]
-fn an_answered_anonymous_attempt_keeps_a_retry_connect_failure_exposed() {
-    use TransportEndpointFailureKind::RetryableUnavailable;
-    let failure = |category, pre_send| TransportEndpointFailure {
-        pre_send,
-        size_class: None,
-        endpoint: TransportEndpoint("wss://relay.example".into()),
-        reason: "test failure".into(),
-        kind: RetryableUnavailable,
-        rejection_category: category,
-    };
-    let answered = failure(
-        Some(TransportEndpointRejectionCategory::AuthRequired),
-        false,
-    );
-    let earlier = EarlierAttempt::of(std::iter::once(&answered));
-    assert_eq!(earlier, EarlierAttempt::Answered);
-
-    let retry = earlier.carry_into(failure(None, true));
-    assert_eq!(retry.kind, RetryableUnavailable);
-    assert!(!retry.proves_nothing_sent());
-}
-
-/// Public and authenticated receipts must satisfy one required quorum.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn publish_auth_receipts() {
-    use nostr_relay_builder::builder::{RelayBuilderNip42, RelayBuilderNip42Mode};
-    use nostr_relay_builder::{LocalRelay, RelayBuilder};
-
-    let public = LocalRelay::new(RelayBuilder::default());
-    let auth = LocalRelay::new(RelayBuilder::default().nip42(RelayBuilderNip42 {
-        mode: RelayBuilderNip42Mode::Write,
-    }));
-    public.run().await.unwrap();
-    auth.run().await.unwrap();
-    let endpoints = vec![
-        TransportEndpoint(public.url().await.to_string()),
-        TransportEndpoint(auth.url().await.to_string()),
-    ];
-    let plane = MarmotRelayPlane::runtime_default_with_loopback(Duration::from_secs(30), true);
-    let fallback = Arc::new(ObservedPublishClient::new(PublishCompletion::Return).await);
-    let adapter = plane.account_adapter(fallback.account_id.clone(), fallback.clone());
-    let signed = EventBuilder::new(Kind::TextNote, "mixed quorum")
-        .finalize(&Keys::generate())
-        .unwrap();
-    let event = NostrTransportEvent::from_nostr_event(&signed).unwrap();
-    let outcome = timeout(
-        Duration::from_secs(10),
-        adapter.publish_signed_event(fallback.as_ref(), &endpoints, &event, 2),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(
-        outcome.message_id,
-        Some(MessageId::new(signed.id.to_bytes().to_vec()))
-    );
-    assert_eq!(
-        outcome
-            .accepted
-            .iter()
-            .map(|receipt| receipt.endpoint.clone())
-            .collect::<HashSet<_>>(),
-        endpoints.iter().cloned().collect()
-    );
-    assert!(outcome.failed.is_empty());
-    assert_eq!(*fallback.attempts.lock().await, vec![endpoints[1].clone()]);
-    assert_eq!(*fallback.events.lock().await, vec![event]);
-    fallback.inner.shutdown_accounts().await;
-    fallback.inner.client().shutdown().await;
-    plane.shutdown().await;
-}
-
-/// Below-quorum authentication retries share the original publication deadline.
+/// Below-quorum pending endpoints share one publication deadline.
 // Pauses the clock, which needs the current-thread runtime.
 #[tokio::test(flavor = "current_thread")]
-async fn publish_auth_deadline() {
-    use nostr_relay_builder::builder::{RelayBuilderNip42, RelayBuilderNip42Mode};
-    use nostr_relay_builder::{LocalRelay, RelayBuilder};
+async fn publish_signed_event_shares_one_deadline_across_pending_relays() {
+    use nostr_sdk::local_relay::LocalRelay;
+    use nostr_sdk::local_relay::WritePolicy;
 
-    let gate = PublicAckGate(Arc::new(tokio::sync::Semaphore::new(0)));
-    let public = LocalRelay::new(RelayBuilder::default().write_policy(gate.clone()));
-    let first = LocalRelay::new(RelayBuilder::default().nip42(RelayBuilderNip42 {
-        mode: RelayBuilderNip42Mode::Write,
-    }));
-    let second = LocalRelay::new(RelayBuilder::default().nip42(RelayBuilderNip42 {
-        mode: RelayBuilderNip42Mode::Write,
-    }));
+    #[derive(Debug, Clone)]
+    struct HoldUntilReleased(Arc<tokio::sync::Semaphore>);
+
+    impl WritePolicy for HoldUntilReleased {
+        fn admit_event<'a>(
+            &'a self,
+            _: &'a nostr::prelude::Event,
+            _: &'a std::net::SocketAddr,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = WritePolicyResult> + Send + 'a>>
+        {
+            Box::pin(async move {
+                if let Ok(permit) = self.0.acquire().await {
+                    permit.forget();
+                }
+                WritePolicyResult::Accept
+            })
+        }
+    }
+
+    let gate = HoldUntilReleased(Arc::new(tokio::sync::Semaphore::new(0)));
+    let held_first = LocalRelay::builder().write_policy(gate.clone()).build();
+    let held_second = LocalRelay::builder().write_policy(gate.clone()).build();
+    let public = LocalRelay::builder().build();
     public.run().await.unwrap();
-    first.run().await.unwrap();
-    second.run().await.unwrap();
+    held_first.run().await.unwrap();
+    held_second.run().await.unwrap();
     let public_url = public.url().await;
     let endpoints = vec![
         TransportEndpoint(public_url.to_string()),
-        TransportEndpoint(first.url().await.to_string()),
-        TransportEndpoint(second.url().await.to_string()),
+        TransportEndpoint(held_first.url().await.to_string()),
+        TransportEndpoint(held_second.url().await.to_string()),
     ];
     let plane = MarmotRelayPlane::runtime_default_with_loopback(Duration::from_secs(30), true);
-    let fallback = Arc::new(ObservedPublishClient::new(PublishCompletion::Hold).await);
-    let adapter = plane.account_adapter(fallback.account_id.clone(), fallback.clone());
+    let account_id = MemberId::new(Keys::generate().public_key().to_bytes().to_vec());
+    let adapter = plane.account_adapter(account_id, Arc::new(RecordingRelayClient::default()));
     let mut notifications = adapter
         .anonymous_publish_client
         .as_ref()
@@ -7329,22 +6992,10 @@ async fn publish_auth_deadline() {
         .finalize(&Keys::generate())
         .unwrap();
     let event = NostrTransportEvent::from_nostr_event(&signed).unwrap();
-    let publisher = fallback.clone();
     let targets = endpoints.clone();
     let started = tokio::time::Instant::now();
-    let publication = tokio::spawn(async move {
-        adapter
-            .publish_signed_event(publisher.as_ref(), &targets, &event, 2)
-            .await
-    });
-    timeout(Duration::from_secs(10), async {
-        while fallback.completed.load(Ordering::SeqCst) != 2 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("both authenticated publications must run concurrently");
-    gate.0.add_permits(1);
+    let publication =
+        tokio::spawn(async move { adapter.publish_signed_event(&targets, &event, 2).await });
     timeout(Duration::from_secs(5), async {
         loop {
             if let RelayPoolNotification::Message {
@@ -7361,7 +7012,7 @@ async fn publish_auth_deadline() {
     .expect("the public relay must acknowledge before the deadline");
     assert!(
         !publication.is_finished(),
-        "a public receipt below quorum must not cancel authenticated attempts"
+        "a public receipt below quorum must wait for remaining relays until the deadline"
     );
     tokio::time::pause();
     tokio::time::advance(
@@ -7371,7 +7022,7 @@ async fn publish_auth_deadline() {
     tokio::task::yield_now().await;
     assert!(
         publication.is_finished(),
-        "auth must not start a fresh publication budget"
+        "pending relays must share one publication deadline"
     );
     let error = publication.await.unwrap().unwrap_err();
     tokio::time::resume();
@@ -7380,7 +7031,6 @@ async fn publish_auth_deadline() {
         Some(&MessageId::new(signed.id.to_bytes().to_vec()))
     );
     assert!(error.to_string().contains("accepted 1 of required 2"));
-    assert_eq!(fallback.cancelled.load(Ordering::SeqCst), 2);
     let failures = error.publish_endpoint_failures();
     assert_eq!(failures.len(), 2);
     for endpoint in endpoints.into_iter().skip(1) {
@@ -7391,106 +7041,7 @@ async fn publish_auth_deadline() {
         assert_eq!(failure.kind, TransportEndpointFailureKind::PossiblyExposed);
         assert_eq!(failure.rejection_category, None);
     }
-    fallback.inner.shutdown_accounts().await;
-    fallback.inner.client().shutdown().await;
-    plane.shutdown().await;
-}
-
-/// Quorum cancellation must preserve the same conservative exposure evidence as timeout.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn publish_auth_quorum_does_not_wait_for_unobserved_fallback() {
-    use nostr_relay_builder::builder::{RelayBuilderNip42, RelayBuilderNip42Mode};
-    use nostr_relay_builder::{LocalRelay, RelayBuilder};
-
-    let gate = PublicAckGate(Arc::new(tokio::sync::Semaphore::new(0)));
-    let public = LocalRelay::new(RelayBuilder::default().write_policy(gate.clone()));
-    let first = LocalRelay::new(RelayBuilder::default().nip42(RelayBuilderNip42 {
-        mode: RelayBuilderNip42Mode::Write,
-    }));
-    let second = LocalRelay::new(RelayBuilder::default().nip42(RelayBuilderNip42 {
-        mode: RelayBuilderNip42Mode::Write,
-    }));
-    public.run().await.unwrap();
-    first.run().await.unwrap();
-    second.run().await.unwrap();
-    let public_url = public.url().await;
-    let endpoints = vec![
-        TransportEndpoint(public_url.to_string()),
-        TransportEndpoint(first.url().await.to_string()),
-        TransportEndpoint(second.url().await.to_string()),
-    ];
-    let plane = MarmotRelayPlane::runtime_default_with_loopback(Duration::from_secs(30), true);
-    let fallback = Arc::new(ObservedPublishClient::new(PublishCompletion::Hold).await);
-    let adapter = plane.account_adapter(fallback.account_id.clone(), fallback.clone());
-    // The pool shuts down when its last handle drops. Met quorum ends the
-    // publication task, and with it the adapter, possibly before the public
-    // relay's OK reaches this stream; keep a handle as adapter clones do.
-    let anonymous = adapter.anonymous_publish_client.clone().unwrap();
-    let mut notifications = anonymous.client().notifications();
-    let signed = EventBuilder::new(Kind::TextNote, "quorum cancels held authentication")
-        .finalize(&Keys::generate())
-        .unwrap();
-    let event = NostrTransportEvent::from_nostr_event(&signed).unwrap();
-    let expected_event = event.clone();
-    let publisher = fallback.clone();
-    let targets = endpoints.clone();
-
-    let publication = tokio::spawn(async move {
-        adapter
-            .publish_signed_event(publisher.as_ref(), &targets, &event, 1)
-            .await
-    });
-    timeout(Duration::from_secs(10), async {
-        while fallback.completed.load(Ordering::SeqCst) != 2 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("both authenticated publications must run concurrently");
-    gate.0.add_permits(1);
-    timeout(Duration::from_secs(5), async {
-        loop {
-            if let RelayPoolNotification::Message {
-                relay_url, message, ..
-            } = notifications.next().await.unwrap()
-                && matches!(*message, RelayMessage::Ok { status: true, .. })
-                && relay_url.as_str() == public_url.as_str()
-            {
-                break;
-            }
-        }
-    })
-    .await
-    .expect("the public relay must acknowledge before the deadline");
-    let outcome = timeout(Duration::from_secs(1), publication)
-        .await
-        .expect("met quorum must not wait for an unobserved authenticated ACK")
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        outcome.message_id,
-        Some(MessageId::new(signed.id.to_bytes().to_vec()))
-    );
-    assert_eq!(outcome.accepted.len(), 1);
-    assert_eq!(outcome.accepted[0].endpoint, endpoints[0]);
-    assert_eq!(fallback.cancelled.load(Ordering::SeqCst), 2);
-    assert_eq!(
-        *fallback.events.lock().await,
-        vec![expected_event.clone(), expected_event]
-    );
-    let failures = &outcome.failed;
-    assert_eq!(failures.len(), 2);
-    for endpoint in endpoints.into_iter().skip(1) {
-        let failure = failures
-            .iter()
-            .find(|failure| failure.endpoint == endpoint)
-            .unwrap();
-        assert_eq!(failure.kind, TransportEndpointFailureKind::PossiblyExposed);
-        assert_eq!(failure.rejection_category, None);
-    }
-    anonymous.client().shutdown().await;
-    fallback.inner.shutdown_accounts().await;
-    fallback.inner.client().shutdown().await;
+    gate.0.add_permits(2);
     plane.shutdown().await;
 }
 
@@ -7499,11 +7050,11 @@ async fn publish_auth_quorum_does_not_wait_for_unobserved_fallback() {
 /// durable fanout keeps it owed instead of silently dropping it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn publish_quorum_reports_cancelled_public_relay_as_unknown() {
-    use nostr_relay_builder::{LocalRelay, RelayBuilder};
+    use nostr_sdk::local_relay::LocalRelay;
 
     let gate = PublicAckGate(Arc::new(tokio::sync::Semaphore::new(0)));
-    let held = LocalRelay::new(RelayBuilder::default().write_policy(gate.clone()));
-    let open = LocalRelay::new(RelayBuilder::default());
+    let held = LocalRelay::builder().write_policy(gate.clone()).build();
+    let open = LocalRelay::builder().build();
     held.run().await.unwrap();
     open.run().await.unwrap();
     let endpoints = vec![
@@ -7511,8 +7062,8 @@ async fn publish_quorum_reports_cancelled_public_relay_as_unknown() {
         TransportEndpoint(open.url().await.to_string()),
     ];
     let plane = MarmotRelayPlane::runtime_default_with_loopback(Duration::from_secs(30), true);
-    let fallback = Arc::new(ObservedPublishClient::new(PublishCompletion::Return).await);
-    let adapter = plane.account_adapter(fallback.account_id.clone(), fallback.clone());
+    let account_id = MemberId::new(Keys::generate().public_key().to_bytes().to_vec());
+    let adapter = plane.account_adapter(account_id, Arc::new(RecordingRelayClient::default()));
     let signed = EventBuilder::new(Kind::TextNote, "quorum before a held relay")
         .finalize(&Keys::generate())
         .unwrap();
@@ -7520,7 +7071,7 @@ async fn publish_quorum_reports_cancelled_public_relay_as_unknown() {
 
     let outcome = timeout(
         Duration::from_secs(4),
-        adapter.publish_signed_event(fallback.as_ref(), &endpoints, &event, 1),
+        adapter.publish_signed_event(&endpoints, &event, 1),
     )
     .await
     .expect("met quorum must not wait for the held relay")
@@ -7535,21 +7086,22 @@ async fn publish_quorum_reports_cancelled_public_relay_as_unknown() {
         outcome.failed[0].kind,
         TransportEndpointFailureKind::PossiblyExposed
     );
-    fallback.inner.shutdown_accounts().await;
-    fallback.inner.client().shutdown().await;
     plane.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[allow(clippy::disallowed_methods)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the fallback client is a bare SDK client against a local relay, outside the proxy policy"
+)]
 async fn publish_allows_independent_account_registration() {
-    use nostr_relay_builder::{LocalRelay, RelayBuilder};
+    use nostr_sdk::local_relay::LocalRelay;
     use nostr_sdk::prelude::{EventBuilder, Keys};
     use tokio::sync::Semaphore;
     use tokio::time::sleep;
 
     let gate = PublicAckGate(Arc::new(Semaphore::new(0)));
-    let relay = LocalRelay::new(RelayBuilder::default().write_policy(gate.clone()));
+    let relay = LocalRelay::builder().write_policy(gate.clone()).build();
     relay.run().await.unwrap();
     let endpoints = vec![TransportEndpoint(relay.url().await.to_string())];
     let plane = MarmotRelayPlane::runtime_default_with_loopback(Duration::from_secs(30), true);
@@ -7582,7 +7134,7 @@ async fn publish_allows_independent_account_registration() {
         .finalize(&Keys::generate())
         .unwrap();
     let event = NostrTransportEvent::from_nostr_event(&signed).unwrap();
-    let publication = adapter.publish_signed_event(&fallback, &endpoints, &event, 1);
+    let publication = adapter.publish_signed_event(&endpoints, &event, 1);
     tokio::pin!(publication);
     assert!(futures::poll!(&mut publication).is_pending());
 
@@ -7635,7 +7187,7 @@ async fn publish_allows_independent_account_registration() {
     gate.0.add_permits(1);
     let outcome = timeout(
         Duration::from_secs(5),
-        adapter.publish_signed_event(&fallback, &endpoints, &event, 1),
+        adapter.publish_signed_event(&endpoints, &event, 1),
     )
     .await
     .unwrap()
@@ -8099,6 +7651,7 @@ impl NostrRelayClient for SizeRefusingClient {
                 size_class: Some(cgka_traits::EventSizeClass::of_bytes(event_json_bytes(
                     event,
                 ))),
+                required_pow_difficulty: None,
             })
             .collect::<Vec<_>>();
         let accepted = accepting
@@ -8223,6 +7776,7 @@ fn unreachable_relay(endpoint: &TransportEndpoint) -> TransportEndpointFailure {
         kind: TransportEndpointFailureKind::RetryableUnavailable,
         rejection_category: None,
         size_class: None,
+        required_pow_difficulty: None,
         pre_send: true,
     }
 }
@@ -8268,9 +7822,9 @@ fn floor_adapter(
     (adapter, request)
 }
 
-/// mdk#2332: a commit over 64 KiB is refused unsent at a relay whose limit is
-/// unknown, before and at its publication alike. Other events over 64 KiB (an
-/// application message and a Welcome), commits up to 64 KiB, and commits to a
+/// mdk#2332: a commit over the floor is refused unsent at a relay whose limit
+/// is unknown, before and at its publication alike. Other events over the
+/// floor (an application message and a Welcome), commits up to it, and commits to a
 /// relay whose known limit fits are sent as before. Refusals name each relay
 /// as the request spelled it.
 #[tokio::test]
@@ -8280,8 +7834,8 @@ async fn a_commit_over_the_floor_is_refused_unsent_where_the_limit_is_unknown() 
     let client = Arc::new(SizeRefusingClient::default());
     let (adapter, request) = floor_adapter(client.clone(), vec![(roomy.clone(), usize::MAX)]);
     let transport_group_id = vec![0xD4; 32];
-    let over = group_event_of_bytes(&transport_group_id, 64 * 1024 + 1);
-    let at_floor = group_event_of_bytes(&transport_group_id, 64 * 1024);
+    let over = group_event_of_bytes(&transport_group_id, COMMIT_SIZE_FLOOR_BYTES + 1);
+    let at_floor = group_event_of_bytes(&transport_group_id, COMMIT_SIZE_FLOOR_BYTES);
     let over_bytes = event_json_bytes(&over);
 
     let Err(TransportAdapterError::PublishEndpoints(failure)) = adapter
@@ -8388,7 +7942,7 @@ async fn a_commit_over_the_floor_waits_for_a_relay_it_cannot_reach() {
         ..SizeRefusingClient::default()
     });
     let (adapter, request) = floor_adapter(client.clone(), Vec::new());
-    let over = group_event_of_bytes(&[0xD4; 32], 70_000);
+    let over = group_event_of_bytes(&[0xD4; 32], COMMIT_SIZE_FLOOR_BYTES + 1);
 
     let Err(TransportAdapterError::PublishEndpoints(failure)) = adapter
         .publish_commit(request(&over, vec![offline.clone()]))
@@ -8973,14 +8527,21 @@ async fn publish_clients_shut_down_on_eviction_replacement_deactivation_and_plan
     tokio::task::yield_now().await;
     assert!(!dave_pub.client().is_shutdown());
 
-    // Anonymous publish clients stay alive while an adapter clone is held
-    // (including across receive-plane `shutdown()`), shut down once the last
-    // adapter clone drops, and shut down immediately on account deactivation.
+    // Anonymous group and inbox publish clients stay alive while an adapter
+    // clone is held (including across receive-plane `shutdown()`), shut down
+    // once the last adapter clone drops, and shut down immediately on account
+    // deactivation.
     let adapter_a1 = plane.account_adapter(alice_id.clone(), alice_cached_dyn.clone());
     let anon_a1 = adapter_a1
         .anonymous_publish_client
         .as_ref()
         .expect("SDK plane creates anonymous publish client")
+        .inner()
+        .clone();
+    let anon_inbox_a1 = adapter_a1
+        .anonymous_inbox_publish_client
+        .as_ref()
+        .expect("SDK plane creates anonymous inbox publish client")
         .inner()
         .clone();
     let adapter_a2 = plane.account_adapter(alice_id.clone(), alice_cached_dyn.clone());
@@ -8990,20 +8551,26 @@ async fn publish_clients_shut_down_on_eviction_replacement_deactivation_and_plan
         .expect("replacement adapter creates fresh anonymous publish client")
         .inner()
         .clone();
+    let anon_inbox_a2 = adapter_a2
+        .anonymous_inbox_publish_client
+        .as_ref()
+        .expect("replacement adapter creates fresh anonymous inbox publish client")
+        .inner()
+        .clone();
     tokio::task::yield_now().await;
     assert!(
-        !anon_a1.client().is_shutdown(),
-        "replacing an adapter must not shut down an anonymous client still held by an earlier clone"
+        !anon_a1.client().is_shutdown() && !anon_inbox_a1.client().is_shutdown(),
+        "replacing an adapter must not shut down anonymous clients still held by an earlier clone"
     );
     drop(adapter_a1);
     timeout(Duration::from_secs(5), async {
-        while !anon_a1.client().is_shutdown() {
+        while !anon_a1.client().is_shutdown() || !anon_inbox_a1.client().is_shutdown() {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("dropped replaced anonymous publish client must shut down");
-    assert!(!anon_a2.client().is_shutdown());
+    .expect("dropped replaced anonymous publish clients must shut down");
+    assert!(!anon_a2.client().is_shutdown() && !anon_inbox_a2.client().is_shutdown());
 
     let adapter_a3 = plane.account_adapter(alice_id.clone(), alice_cached_dyn.clone());
     let anon_a3 = adapter_a3
@@ -9012,12 +8579,24 @@ async fn publish_clients_shut_down_on_eviction_replacement_deactivation_and_plan
         .expect("second replacement adapter creates fresh anonymous publish client")
         .inner()
         .clone();
+    let anon_inbox_a3 = adapter_a3
+        .anonymous_inbox_publish_client
+        .as_ref()
+        .expect("second replacement adapter creates fresh anonymous inbox publish client")
+        .inner()
+        .clone();
 
     let adapter_b = plane.account_adapter(bob_id.clone(), bob_pub_dyn);
     let anon_b = adapter_b
         .anonymous_publish_client
         .as_ref()
         .expect("Bob adapter creates anonymous publish client")
+        .inner()
+        .clone();
+    let anon_inbox_b = adapter_b
+        .anonymous_inbox_publish_client
+        .as_ref()
+        .expect("Bob adapter creates anonymous inbox publish client")
         .inner()
         .clone();
 
@@ -9034,12 +8613,12 @@ async fn publish_clients_shut_down_on_eviction_replacement_deactivation_and_plan
         "deactivating an account must shut down its retired signer-bound publish clients even while held"
     );
     assert!(
-        anon_a2.client().is_shutdown(),
+        anon_a2.client().is_shutdown() && anon_inbox_a2.client().is_shutdown(),
         "deactivating an account must shut down retained earlier anonymous publish clients"
     );
     assert!(
-        anon_a3.client().is_shutdown(),
-        "deactivating an account must shut down its current anonymous publish client"
+        anon_a3.client().is_shutdown() && anon_inbox_a3.client().is_shutdown(),
+        "deactivating an account must shut down its current anonymous publish clients"
     );
     assert!(
         !bob_pub.client().is_shutdown(),
@@ -9049,7 +8628,7 @@ async fn publish_clients_shut_down_on_eviction_replacement_deactivation_and_plan
         !dave_pub.client().is_shutdown(),
         "deactivating Alice must not shut down Dave's retired publish client"
     );
-    assert!(!anon_b.client().is_shutdown());
+    assert!(!anon_b.client().is_shutdown() && !anon_inbox_b.client().is_shutdown());
     drop(alice_replacement_dyn);
     drop(alice_cached_dyn);
     drop(adapter_a2);
@@ -9069,17 +8648,17 @@ async fn publish_clients_shut_down_on_eviction_replacement_deactivation_and_plan
         "plane shutdown must shut down cached publish clients whose last Arc lived in the map"
     );
     assert!(
-        !anon_b.client().is_shutdown(),
-        "plane shutdown must leave a held adapter's anonymous publish client live"
+        !anon_b.client().is_shutdown() && !anon_inbox_b.client().is_shutdown(),
+        "plane shutdown must leave a held adapter's anonymous publish clients live"
     );
     drop(adapter_b);
     timeout(Duration::from_secs(5), async {
-        while !anon_b.client().is_shutdown() {
+        while !anon_b.client().is_shutdown() || !anon_inbox_b.client().is_shutdown() {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("dropping the last adapter clone after plane shutdown must shut down its anonymous publish client");
+    .expect("dropping the last adapter clone after plane shutdown must shut down its anonymous publish clients");
     drop(dave_pub_dyn);
 }
 
@@ -9299,4 +8878,395 @@ async fn shutdown_preserves_below_cursor_spill_deliveries_when_store_exceeds_dea
     );
 
     let _ = spill_release_tx.send(());
+}
+
+/// Real WebSocket relay that challenges every connection with NIP-42 `AUTH`,
+/// rejects every `EVENT` with `auth-required:`, and records every `EVENT` and
+/// `AUTH` frame it ever receives across all connections.
+struct AuthChallengingWriteRelay {
+    endpoint: TransportEndpoint,
+    received_events: Arc<Mutex<Vec<(u64, String)>>>,
+    received_auth_pubkeys: Arc<Mutex<Vec<String>>>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl AuthChallengingWriteRelay {
+    async fn start() -> Self {
+        use futures::{SinkExt, StreamExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = TransportEndpoint(format!("ws://{}", listener.local_addr().unwrap()));
+        let received_events = Arc::new(Mutex::new(Vec::new()));
+        let received_auth_pubkeys = Arc::new(Mutex::new(Vec::new()));
+        let events_sink = received_events.clone();
+        let auth_sink = received_auth_pubkeys.clone();
+        let server = tokio::spawn(async move {
+            let mut sockets = tokio::task::JoinSet::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                let events_sink = events_sink.clone();
+                let auth_sink = auth_sink.clone();
+                sockets.spawn(async move {
+                    let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    let mut authenticated = false;
+                    let challenge = serde_json::json!(["AUTH", "write-auth-challenge-4428"]);
+                    if socket.send(challenge.to_string().into()).await.is_err() {
+                        return;
+                    }
+                    while let Some(Ok(message)) = socket.next().await {
+                        let Ok(text) = message.into_text() else {
+                            continue;
+                        };
+                        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+                            continue;
+                        };
+                        match value[0].as_str() {
+                            Some("AUTH") => {
+                                let id = value[1]["id"].as_str().unwrap_or_default().to_owned();
+                                let pubkey =
+                                    value[1]["pubkey"].as_str().unwrap_or_default().to_owned();
+                                let kind = value[1]["kind"].as_u64().unwrap_or_default();
+                                if kind == 22242 {
+                                    authenticated = true;
+                                }
+                                auth_sink.lock().await.push(pubkey);
+                                let ok = serde_json::json!(["OK", id, true, ""]);
+                                if socket.send(ok.to_string().into()).await.is_err() {
+                                    return;
+                                }
+                            }
+                            Some("EVENT") => {
+                                let id = value[1]["id"].as_str().unwrap_or_default().to_owned();
+                                let kind = value[1]["kind"].as_u64().unwrap_or_default();
+                                events_sink.lock().await.push((kind, id.clone()));
+                                let ok = if authenticated {
+                                    serde_json::json!(["OK", id, true, ""])
+                                } else {
+                                    serde_json::json!([
+                                        "OK",
+                                        id,
+                                        false,
+                                        "auth-required: write authentication required"
+                                    ])
+                                };
+                                if socket.send(ok.to_string().into()).await.is_err() {
+                                    return;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+        Self {
+            endpoint,
+            received_events,
+            received_auth_pubkeys,
+            server,
+        }
+    }
+
+    fn stop(self) {
+        self.server.abort();
+    }
+}
+
+/// Regression for #4428: ephemeral-key-signed `kind:445` group events and
+/// `kind:1059` inbox events (Welcomes / group recovery) must never answer a
+/// relay's NIP-42 `AUTH` challenge or fall back to the signer-bound account
+/// publisher when a relay returns `OK false "auth-required: ..."`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ephemeral_group_and_inbox_publishes_never_send_nip42_auth() {
+    use nostr_sdk::local_relay::LocalRelay;
+    use nostr_sdk::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Tag};
+
+    let auth_relay = AuthChallengingWriteRelay::start().await;
+    let public_relay = LocalRelay::builder().build();
+    public_relay.run().await.unwrap();
+    let public_endpoint = TransportEndpoint(public_relay.url().await.to_string());
+
+    let plane = MarmotRelayPlane::runtime_default_with_loopback(Duration::from_secs(30), true);
+    let account_keys = Arc::new(Keys::generate());
+    let account_hex = account_keys.public_key().to_hex();
+    let account_id = MemberId::new(account_keys.public_key().to_bytes().to_vec());
+    plane
+        .set_transport_signer(&account_id, account_keys.clone())
+        .await
+        .unwrap();
+    let account_publisher = plane.account_publish_client(&account_hex, account_keys.clone());
+    let adapter = plane.account_adapter(account_id.clone(), account_publisher);
+
+    // 1. Ephemeral kind:445 group publish to an auth-required relay alone must
+    // fail with typed AuthRequired and send zero kind:22242 AUTH events.
+    let transport_group_id = vec![0xD4; 32];
+    let group_signed = EventBuilder::new(Kind::MlsGroupMessage, "ephemeral group payload")
+        .tags([Tag::custom("h", [hex::encode(&transport_group_id)])])
+        .finalize(&Keys::generate())
+        .unwrap();
+    let group_message = NostrTransportEvent::from_nostr_event(&group_signed)
+        .unwrap()
+        .to_transport_message()
+        .unwrap();
+    let group_err = timeout(
+        Duration::from_secs(10),
+        adapter.publish(TransportPublishRequest {
+            account_id: account_id.clone(),
+            message: group_message.clone(),
+            target: TransportPublishTarget::Group {
+                group_id: GroupId::new(vec![0xC3; 32]),
+                transport_group_id: transport_group_id.clone(),
+                endpoints: vec![auth_relay.endpoint.clone()],
+            },
+            required_acks: 1,
+        }),
+    )
+    .await
+    .expect("group publish must finish within deadline")
+    .expect_err("auth-required group publish must not silently authenticate");
+    let group_failures = group_err.publish_endpoint_failures();
+    assert_eq!(group_failures.len(), 1, "{group_failures:?}");
+    assert_eq!(group_failures[0].endpoint, auth_relay.endpoint);
+    assert_eq!(
+        group_failures[0].rejection_category,
+        Some(TransportEndpointRejectionCategory::AuthRequired)
+    );
+    assert_eq!(
+        group_failures[0].kind,
+        TransportEndpointFailureKind::RetryableUnavailable
+    );
+    assert!(!group_failures[0].pre_send);
+
+    // 2. Mixed [public, auth-required] group fanout: required_acks=1 succeeds
+    // via public without authenticating; required_acks=2 fails with AuthRequired.
+    let mixed_endpoints = vec![public_endpoint.clone(), auth_relay.endpoint.clone()];
+    let mixed_ok = timeout(
+        Duration::from_secs(10),
+        adapter.publish(TransportPublishRequest {
+            account_id: account_id.clone(),
+            message: group_message.clone(),
+            target: TransportPublishTarget::Group {
+                group_id: GroupId::new(vec![0xC3; 32]),
+                transport_group_id: transport_group_id.clone(),
+                endpoints: mixed_endpoints.clone(),
+            },
+            required_acks: 1,
+        }),
+    )
+    .await
+    .expect("mixed group publish must finish")
+    .expect("public relay satisfies required_acks=1");
+    assert_eq!(mixed_ok.accepted.len(), 1);
+    assert_eq!(mixed_ok.accepted[0].endpoint, public_endpoint);
+
+    let mixed_err = timeout(
+        Duration::from_secs(10),
+        adapter.publish(TransportPublishRequest {
+            account_id: account_id.clone(),
+            message: group_message,
+            target: TransportPublishTarget::Group {
+                group_id: GroupId::new(vec![0xC3; 32]),
+                transport_group_id,
+                endpoints: mixed_endpoints,
+            },
+            required_acks: 2,
+        }),
+    )
+    .await
+    .expect("mixed quorum=2 group publish must finish")
+    .expect_err("auth-required relay must not satisfy quorum via NIP-42 fallback");
+    assert!(mixed_err.publish_endpoint_failures().iter().any(|failure| {
+        failure.endpoint == auth_relay.endpoint
+            && failure.rejection_category == Some(TransportEndpointRejectionCategory::AuthRequired)
+    }));
+
+    // 3. Ephemeral kind:1059 inbox publish (Welcomes / group recovery) to an
+    // auth-required relay must fail with typed AuthRequired and send zero
+    // kind:22242 AUTH events.
+    let recipient_keys = Keys::generate();
+    let recipient_id = MemberId::new(recipient_keys.public_key().to_bytes().to_vec());
+    let inbox_signed = EventBuilder::new(Kind::GiftWrap, "sealed welcome or recovery")
+        .tags([Tag::public_key(recipient_keys.public_key())])
+        .finalize(&Keys::generate())
+        .unwrap();
+    let inbox_message = NostrTransportEvent::from_nostr_event(&inbox_signed)
+        .unwrap()
+        .to_transport_message()
+        .unwrap();
+    let inbox_err = timeout(
+        Duration::from_secs(10),
+        adapter.publish(TransportPublishRequest {
+            account_id,
+            message: inbox_message,
+            target: TransportPublishTarget::Inbox {
+                recipient: recipient_id,
+                endpoints: vec![auth_relay.endpoint.clone()],
+            },
+            required_acks: 1,
+        }),
+    )
+    .await
+    .expect("inbox publish must finish within deadline")
+    .expect_err("auth-required inbox publish must not silently authenticate");
+    let inbox_failures = inbox_err.publish_endpoint_failures();
+    assert_eq!(inbox_failures.len(), 1, "{inbox_failures:?}");
+    assert_eq!(inbox_failures[0].endpoint, auth_relay.endpoint);
+    assert_eq!(
+        inbox_failures[0].rejection_category,
+        Some(TransportEndpointRejectionCategory::AuthRequired)
+    );
+    assert_eq!(
+        inbox_failures[0].kind,
+        TransportEndpointFailureKind::RetryableUnavailable
+    );
+    assert!(!inbox_failures[0].pre_send);
+
+    let received_events = auth_relay.received_events.lock().await.clone();
+    assert!(
+        received_events.iter().any(|(kind, _)| *kind == 445),
+        "relay must have observed kind:445 publish attempt: {received_events:?}"
+    );
+    assert!(
+        received_events.iter().any(|(kind, _)| *kind == 1059),
+        "relay must have observed kind:1059 publish attempt: {received_events:?}"
+    );
+    let received_auth = auth_relay.received_auth_pubkeys.lock().await.clone();
+    assert!(
+        received_auth.is_empty(),
+        "ephemeral group/inbox publishes must never send NIP-42 AUTH (saw pubkeys: {received_auth:?}, account={account_hex})"
+    );
+
+    plane.shutdown().await;
+    auth_relay.stop();
+}
+
+/// Regression for #4428: outbound kind:1059 inbox publishes run on an
+/// independent unauthenticated pool so a blocked inbox write cannot stall a
+/// concurrent kind:445 group publish even on the same relay URL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocked_inbox_publish_does_not_stall_group_publish() {
+    use nostr_sdk::local_relay::LocalRelay;
+    use nostr_sdk::local_relay::WritePolicy;
+    use nostr_sdk::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Tag};
+    use std::net::SocketAddr;
+
+    #[derive(Clone, Debug)]
+    struct BlockGiftWrapPolicy {
+        inbox_entered: Arc<Notify>,
+        release_inbox: Arc<tokio::sync::Semaphore>,
+        inbox_addrs: Arc<Mutex<Vec<SocketAddr>>>,
+        group_addrs: Arc<Mutex<Vec<SocketAddr>>>,
+    }
+
+    impl WritePolicy for BlockGiftWrapPolicy {
+        fn admit_event<'a>(
+            &'a self,
+            event: &'a nostr::prelude::Event,
+            addr: &'a SocketAddr,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = WritePolicyResult> + Send + 'a>>
+        {
+            Box::pin(async move {
+                if event.kind == nostr::prelude::Kind::GiftWrap {
+                    self.inbox_addrs.lock().await.push(*addr);
+                    self.inbox_entered.notify_one();
+                    let _ = timeout(Duration::from_secs(5), self.release_inbox.acquire()).await;
+                } else if event.kind == nostr::prelude::Kind::MlsGroupMessage {
+                    self.group_addrs.lock().await.push(*addr);
+                }
+                WritePolicyResult::Accept
+            })
+        }
+    }
+
+    let policy = BlockGiftWrapPolicy {
+        inbox_entered: Arc::new(Notify::new()),
+        release_inbox: Arc::new(tokio::sync::Semaphore::new(0)),
+        inbox_addrs: Arc::new(Mutex::new(Vec::new())),
+        group_addrs: Arc::new(Mutex::new(Vec::new())),
+    };
+    let relay = LocalRelay::builder().write_policy(policy.clone()).build();
+    relay.run().await.unwrap();
+    let endpoint = TransportEndpoint(relay.url().await.to_string());
+
+    let plane = MarmotRelayPlane::runtime_default_with_loopback(Duration::from_secs(30), true);
+    let account_keys = Arc::new(Keys::generate());
+    let account_hex = account_keys.public_key().to_hex();
+    let account_id = MemberId::new(account_keys.public_key().to_bytes().to_vec());
+    let account_publisher = plane.account_publish_client(&account_hex, account_keys);
+    let adapter = plane.account_adapter(account_id.clone(), account_publisher);
+
+    let recipient_keys = Keys::generate();
+    let recipient_id = MemberId::new(recipient_keys.public_key().to_bytes().to_vec());
+    let inbox_signed = EventBuilder::new(Kind::GiftWrap, "blocked welcome")
+        .tags([Tag::public_key(recipient_keys.public_key())])
+        .finalize(&Keys::generate())
+        .unwrap();
+    let inbox_request = TransportPublishRequest {
+        account_id: account_id.clone(),
+        message: NostrTransportEvent::from_nostr_event(&inbox_signed)
+            .unwrap()
+            .to_transport_message()
+            .unwrap(),
+        target: TransportPublishTarget::Inbox {
+            recipient: recipient_id,
+            endpoints: vec![endpoint.clone()],
+        },
+        required_acks: 1,
+    };
+
+    let inbox_entered = policy.inbox_entered.notified();
+    tokio::pin!(inbox_entered);
+    inbox_entered.as_mut().enable();
+    let inbox_adapter = adapter.clone();
+    let inbox_task = tokio::spawn(async move { inbox_adapter.publish(inbox_request).await });
+    timeout(Duration::from_secs(5), inbox_entered)
+        .await
+        .expect("inbox publish must reach the relay");
+
+    let transport_group_id = vec![0xD4; 32];
+    let group_signed = EventBuilder::new(Kind::MlsGroupMessage, "concurrent group message")
+        .tags([Tag::custom("h", [hex::encode(&transport_group_id)])])
+        .finalize(&Keys::generate())
+        .unwrap();
+    let group_report = timeout(
+        Duration::from_secs(5),
+        adapter.publish(TransportPublishRequest {
+            account_id,
+            message: NostrTransportEvent::from_nostr_event(&group_signed)
+                .unwrap()
+                .to_transport_message()
+                .unwrap(),
+            target: TransportPublishTarget::Group {
+                group_id: GroupId::new(vec![0xC3; 32]),
+                transport_group_id,
+                endpoints: vec![endpoint],
+            },
+            required_acks: 1,
+        }),
+    )
+    .await
+    .expect("group publish must not stall behind a blocked inbox write")
+    .expect("group publish must succeed");
+    assert!(group_report.met_required_acks());
+
+    policy.release_inbox.add_permits(1);
+    let inbox_report = timeout(Duration::from_secs(5), inbox_task)
+        .await
+        .expect("inbox publish must finish after release")
+        .unwrap()
+        .expect("inbox publish must succeed");
+    assert!(inbox_report.met_required_acks());
+
+    let inbox_addrs = policy.inbox_addrs.lock().await.clone();
+    let group_addrs = policy.group_addrs.lock().await.clone();
+    assert_eq!(inbox_addrs.len(), 1);
+    assert_eq!(group_addrs.len(), 1);
+    assert_ne!(
+        inbox_addrs[0], group_addrs[0],
+        "inbox and group anonymous publish pools must keep isolated sockets"
+    );
+
+    plane.shutdown().await;
 }

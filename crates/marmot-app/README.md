@@ -71,10 +71,11 @@ yield a scheduled secondary retry that is already waiting on a relay. Direct com
 only after required acknowledgements and MLS confirmation are complete. Unfinished attempts remain conservatively
 recorded as possibly exposed and retry their exact saved bytes after backoff. The
 worker finishes its current local effects before servicing the new send; required publication and confirmation work
-is not cancelled. After a yielded pass, one durable submission receives service ahead of overdue secondary retry
-passes once the finite backlog of deferred and buffered worker commands has drained. Earlier blocked commands keep
-their ordering, and a temporarily unavailable submission keeps its existing retry deadline. This does not prioritize
-durable sends over an indefinitely replenished command stream.
+is not cancelled. After a yielded pass or a catch-up slice, one durable submission receives service ahead of overdue secondary retry
+passes once the worker commands queued before it have run: commands that arrive later wait behind it, so a steady
+stream of reads cannot hold it back. Earlier blocked commands keep their ordering and do not delay it, and a
+temporarily unavailable submission keeps its existing retry deadline. Further submissions after that turn take the
+ordinary drain, which still waits for an empty command queue.
 
 For new durable admissions in the current runtime, `send_queue` and `outbound_message_queue_wait` measure the interval
 from the committed admission to its first worker execution. Execution and publication remain separate measurements.
@@ -197,7 +198,13 @@ version.
 
 **New accounts.** Bootstrap publishes the required NIP-65 kind `10002` and inbox kind `10050` relay-list events, a
 kind `0` profile, and an initial last-resort Marmot kind `30443` KeyPackage from a default relay set. Account setup
-requires acknowledgements from its operational relays.
+requires acknowledgements from its operational relays. Generated setup also reads both relay lists back and stays
+`Publishing`, retrying without an attempt limit, until a relay its current NIP-65 list advertises serves both: an
+acknowledgement alone is not availability. Each relay on the route or in the NIP-65 list that has not been seen serving
+a list keeps owing it, across restarts: setup and then account maintenance resend the signed event to a relay whose read
+finished without it, read back once on each start and then at most hourly, and stop once every relay serves it. A newer
+list the account signs becomes the one owed. A setup already past its bootstrap publication when the app upgraded has
+no recorded lists, and finishes on its acknowledgements as before (mdk#4202).
 
 Interactive sign-in keeps a notice before initial KeyPackage publication: signing
 in alone does not restore existing chats or messages. The historical `SingleDevice`
@@ -430,7 +437,7 @@ Storage failures propagate instead of being classified as unavailable recipients
 requested roster, but only selected accounts receive their requested role.
 `AppCreateGroupOptions::member_resolution` defaults to `Partial`; `Atomic` rejects the entire roster on its first
 recipient failure. `invite_members_with_initial_admins` takes the same policy explicitly. `start_direct_conversation`
-and stable agent-control v2 creation/invitation use atomic resolution, preserving their existing failure behavior.
+uses atomic resolution, preserving its existing failure behavior.
 Simulator app/process membership actions also use atomic resolution before mutating their tracked groups.
 
 - Cached packages are useful for discovery, but cannot authorize an invitation or substitute for a failed relay lookup.
@@ -619,6 +626,16 @@ those endpoints in order. Encrypted group images use the deployment's `group_ima
 neutral default sets neither: new groups then carry no encrypted-media component and stay text-only, and setting or
 fetching a group image is refused. Nothing falls back to White Noise's servers.
 
+These endpoints are also the only hosts an invitation's ratchet tree is fetched from automatically. When a Welcome carries its tree by
+reference, the recipient would otherwise fetch the tree before the user accepts the invite, so MDK fetches it automatically only from
+the recipient's own deployment servers: an invite whose usable tree locators lie only on other hosts is persisted without contacting
+those hosts (and with the KeyPackage untouched) and surfaced via `pending_external_tree_invites`, where the host app can prompt for
+explicit consent before calling `accept_external_tree_invite` or `decline_external_tree_invite`. Re-add and rejoin Welcomes follow the
+same automatic rule, since the group a Welcome names is only its sender's claim until the tree arrives; a `ReInit` successor of a group
+the user accepted may auto-fetch only from the deployment's servers plus that predecessor group's already-authenticated
+`encrypted-media.v2` `default_blob_endpoints` (unknown third-party locators are held for explicit consent), while explicit
+`confirm_group_rejoin` stays unrestricted. Removing a server from this list moves invites into groups that still upload there onto the explicit consent path.
+
 The endpoint list is embedded in the signed `marmot.group.encrypted-media.v1` component. Changing application defaults
 does not rewrite existing group state. An active group admin can migrate an existing group with
 `replace_encrypted_media_blob_endpoints` through the app runtime or UniFFI API.
@@ -778,6 +795,13 @@ its KeyPackage slot (`slot_id_hex`, the handle device actions take), label, clie
 says to re-read. It also fires once each time the account's worker opens or reconnects, so it may fire with no visible
 change.
 
+`MarmotAppRuntime::device_security_status(account_ref)` returns a `DeviceSecurityStatus` for a device-group security
+screen: the trusted device group's ciphersuite, required app components and the account post-quantum key each roster
+device's leaf carries (`DeviceGroupSecurity`), this device's own account key, and one `KeyPackageSlotStatus` per
+configured ciphersuite, primary first, saying whether it is published and which account key it carries. Keys are
+SHA-256 hashes, as `PeerPqKeyAlert` shows them; the read returns no secret and changes nothing. Re-read it on
+`LinkedDevicesChanged`.
+
 Each device writes its own `client` and `platform`: `MarmotAppConfig::key_package_client_name` and
 `MarmotAppConfig::device_platform` (a short name such as `iOS`), trimmed, and empty when blank or over 64 bytes. It
 writes them with its next KeyPackage announcement in the device group.
@@ -895,8 +919,8 @@ is renamed too, and once each time the account's worker opens or reconnects. Eve
 
 ### Recovery words
 
-An account's backups are sealed to a recovery key that 12 recovery words derive, separate from the nsec (mdk#2628).
-`MarmotAppRuntime::begin_recovery_words(account_ref)` makes new words as `RecoveryWords`: show the 12 `words` once,
+An account's backups are sealed to a Recovery Key v2 derived from 24 BIP-39 English words (`MLKEM768-X25519` / `HKDF-SHA384` / `ChaCha20Poly1305`, stored as tagged `0x02 || ...` `recovery_public_key`), separate from the nsec (mdk#2628, mdk#3975, marmot#545). Existing unreplaced 32-byte v1 roster keys continue writing `"v": 1` backups until replaced with new 24-word v2 words.
+`MarmotAppRuntime::begin_recovery_words(account_ref)` makes new words as `RecoveryWords`: show the 24 `words` once,
 then ask for the words at `confirm_positions` (1-based) and pass them, in order, to `confirm_recovery_words`. MDK holds
 the words in memory only and forgets them once their change went out or after `cancel_recovery_words`; a restart
 starts over with new words. Confirming keeps only the key's public half: in the device group's roster, or on this
@@ -933,7 +957,7 @@ The runtime-wide fact report remains local, and the due-pass wait returns `NotSt
 
 ### Manual backup history restore
 
-The Rust runtime accepts words for one on-demand operation with
+The Rust runtime accepts words (either 24-word v2 or legacy 12-word v1) for one on-demand operation with
 `begin_backup_restore(account_ref, BackupRestoreWords::new(words))`. Move the owned input into MDK and clear any
 copies the caller retains; the Rust input guard has redacted Debug output and zeroizes its owned phrase. This is
 best-effort erasure of owned buffers, not a guarantee about upstream parser/hash scratch or compiler/register copies. Restore
@@ -948,7 +972,8 @@ A known current chat is loaded on demand without loading unrelated chats; an unr
 and leaves a Partial result. An
 unknown chat gets only private availability metadata in the encrypted account database, without a transcript, MLS
 group, routing, membership or KeyPackage. After a real later join, the restore watch wakes and
-`backup_history_availability(account_ref, group_id)` can say that history may be available and identify the public key
+`backup_history_availability(account_ref, group_id)` can say that history may be available and identify the variable-length
+`recovery_public_key: Vec<u8>` (1,223-byte `tagged_pk` for v2, 32-byte raw X25519 for legacy v1)
 of the words needed. No automatic join, re-add, history-absence proof or full account disaster recovery is performed.
 Archived read positions, pins, mutes, archive choices and invitation decisions are not applied.
 
@@ -1003,6 +1028,13 @@ are here.
 currently trusted, settled roster; false means no affirmative context, and the flag neither authenticates the current
 publication nor proves permanent loss.
 
+`UnrecognizedSignIn::other_pq_key` (mdk#4241) means the sign-in's KeyPackage carries another post-quantum key than the
+account's, or none: contacts who pinned the account's key will see a security warning, hold its invites and leave it
+out of theirs. Offer "Another device is using your account. Link it, or your contacts will see a security warning."
+Linking it from this device hands it the account's key and ends the sign-in; there is no separate answer. It is set
+only while this device holds the account's key in a post-quantum device group, so it stays off with a classical device
+group, without one, and on a linked device that has not taken the account's key yet.
+
 ## Compromise warning
 
 `MarmotAppRuntime::compromise_warning(account_ref)` lists the account's open compromise warning on this device as
@@ -1017,6 +1049,31 @@ branch selection drops and restores stays seen. `CompromiseWarningReason` gains 
 host does not know as a generic one. `MarmotAppEvent::CompromiseWarningChanged` says to re-read, and also fires once
 each time the account's worker opens. All of it is empty and silent unless the host turns device
 groups on.
+
+## Peer key alerts
+
+Each device pins every peer account to the post-quantum (`ML-DSA-44`, `0x8011`) keys it verifies for it on first
+contact, from the KeyPackages it selects to invite the account or the leaves of a group it joins (mdk#4157): every key
+that one observation shows, since an account whose devices have not yet converged on one key shows a key per device
+(marmot#562). A peer seen later with another key, or with none while pinned, may be someone holding that peer's signing
+key, a contact who lost their key and made a new one, or another of the contact's devices that does not hold its
+account's key yet: nothing a contact sees tells these apart.
+`MarmotAppRuntime::peer_pq_key_alerts(account_ref)` lists those sightings as `PeerPqKeyAlert`s, the earliest first:
+
+- `KeyPackage`: a KeyPackage chosen to invite the account. It is not used; an account left with none reports
+  `MemberResolutionStatus::InvalidKeyPackage`, and an atomic invite fails with `AppError::PeerPqKeyUnconfirmed`.
+- `Welcome`: a leaf of a group this device was invited to. `accept_group_invite` fails with
+  `AppError::PeerPqKeyUnconfirmed`, and the invite stays pending.
+- `Commit`: a leaf another member added or replaced in a group this device is in. The change applies; the alert stays
+  until the leaf goes or the user answers. A leaf that never carried `0x8011` does not raise one.
+
+`confirm_peer_pq_key` accepts the key seen and adds it to the account's pinned keys (`None` forgets them all), dropping
+the account's alerts for it; `dismiss_peer_pq_key_alert` hides them and keeps the pins. A pinned key that a leaf moves
+off to another pinned key, as a device taking its account's key does, is unpinned once no leaf carries it. A group that
+ended here (left, removed, disbanded or replaced by a ReInit) drops its alerts, and a later selection of an account's
+KeyPackages with no conflict drops that account's KeyPackage alerts. `pinned_pq_key_hash_hex` is the key most recently
+pinned. Key hashes are SHA-256 in lowercase hex. `MarmotAppEvent::PeerPqKeyAlertsChanged` says to re-read. This
+account's own devices are not pinned.
 
 ## Linking a new device
 
@@ -1049,6 +1106,14 @@ link (`new_device`) and the prompts for sign-ins this device can link (`prompts`
 - `device_link_snapshot` returns current linking and move progress. `MarmotAppEvent::DeviceLinkChanged` says to re-read. It
   also fires once each time the account's worker opens or reconnects. Unconfirmed comparisons end because their
   secrets are memory-only; admitted move bookkeeping resumes from storage.
+- For incoming-link notices, `device_link_activity` returns the worker's last published requests without starting a worker,
+  advancing pairing or waiting for signer approval. Refresh on `MarmotAppEvent::DeviceLinkActivityChanged`, which can
+  fire before `DeviceLinkChanged`. `None` means the view is unavailable (including during reconnect); `Some` with an empty
+  list means no observed incoming requests. Each `DeviceLinkAttempt` has a local attempt ID, receipt time and display state.
+  `Linking` and `Linked` come only from links this device approved. An attempt for a device another device added to the
+  roster (`AddedElsewhere`) is omitted unless this device has attempt-level evidence about it (it already ended, was
+  superseded as `CancelledElsewhere`, or arrived for a slot already listed in the roster such as a move request); a
+  `Pending` entry can therefore disappear once another device adds the new device.
 
 Starting that same linking flow while this device already trusts a device group moves only this device. The snapshot's
 `moves` distinguishes WaitingForWelcome, Joining and Made: the old trust remains until the destination's first selected
@@ -1170,8 +1235,9 @@ authorization, durable recovery, retention, and client compatibility.
 
 `MarmotAppRuntime::submit_moderation_report` privately reports an account to the deployment's moderation team. It
 sends a kind-1984 NIP-56 rumor, sealed by the account key and gift-wrapped per NIP-59 to the configured reports key.
-The rumor carries the reported key, its report type, a `chat.whitenoise.report` origin label (`report` or `block`) and
-the optional explanation. It never carries conversation identifiers. This channel is additive: `report_message` and
+The rumor carries the reported key, its report type, a `chat.whitenoise.report` label (`report`) and
+the optional explanation, with a NIP-59-randomized `created_at` timestamp. It never carries conversation identifiers or
+whether the reporter also blocked the account. This channel is additive: `report_message` and
 the rest of group moderation are unchanged.
 
 The destination is `MarmotAppConfig::moderation_report_config` or `MarmotApp::set_moderation_report_config`. An

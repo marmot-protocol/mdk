@@ -968,7 +968,10 @@ impl LocalAuditDelivery {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each input is a distinct file identity field of the adopted record"
+    )]
     fn adopt(
         &mut self,
         scan: &mut Scan,
@@ -1719,6 +1722,10 @@ fn checked_bodies(bytes: &[u8]) -> io::Result<Vec<Vec<u8>>> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
 mod tests {
     use super::*;
     use crate::audit::{

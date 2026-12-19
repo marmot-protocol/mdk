@@ -19,7 +19,6 @@ crate-type = ["lib", "cdylib"]
 app-performance-telemetry = ["marmot-app/app-performance-telemetry"]
 product-analytics-export = ["marmot-app/product-analytics-export"]
 default = []
-cli = ["uniffi/cli"]
 otlp-export = ["marmot-app/otlp-export"]
 test-support = ["marmot-app/test-support"]
 
@@ -34,10 +33,9 @@ nostr.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 thiserror.workspace = true
 hex.workspace = true
-rand.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
-uniffi = "0.29.4"
+uniffi.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
@@ -45,15 +43,11 @@ marmot-app = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "test-util"] }
 keyring-core.workspace = true
-nostr-relay-builder.workspace = true
+nostr-sdk = { workspace = true, features = ["local-relay"] }
 futures.workspace = true
 libc.workspace = true
 tracing-subscriber.workspace = true
 workspace-hack.workspace = true
 
-# Its unit tests run in the library's test binary with `cli` (see lib.rs).
-[[bin]]
-name = "uniffi-bindgen"
-path = "src/bin/uniffi-bindgen.rs"
-required-features = ["cli"]
-test = false
+[lints]
+workspace = true

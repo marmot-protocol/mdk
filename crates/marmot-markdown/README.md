@@ -4,8 +4,10 @@ CommonMark and Nostr-aware display parser for Marmot app messages. It turns plai
 serde-friendly AST that CLI and mobile renderers draw from. It does not define wire format, persistence, or CGKA
 engine behavior.
 
-The parser is implemented in Odin. Rust provides the existing AST types, serde support and a private native bridge.
-Block parsing and inline tokenization remain separate passes; destination classification also runs in Odin.
+The parser is implemented in pure, safe Rust (`#![forbid(unsafe_code)]`) with `marmot-markdown-ast` (and its `serde`
+dependency) as its only runtime dependency. Block parsing and inline tokenization remain separate passes; a zero-AST
+visitor (`for_each_inline_nostr_entity`) reuses the exact same passes to extract inline Nostr entities without building
+an AST.
 
 ## What this crate does
 
@@ -17,31 +19,9 @@ Block parsing and inline tokenization remain separate passes; destination classi
 - Parses local-time timestamps into `Inline::Timestamp` with Unix seconds and a typed display style.
 - Does not parse general HTML. Tag-like sequences stay literal text; only autolinks, timestamps and the `<details>` extension get
   structured treatment.
-- Keeps dependencies minimal (`serde` only in normal builds).
+- Keeps dependencies minimal (`marmot-markdown-ast` / `serde` only in normal builds) and forbids `unsafe` code.
 
-## Build requirements
-
-Install Odin `dev-2026-10` at commit `84bc3fc2100b0f7880a3af37f71bccdcda41c6f9`, alongside the repository's Rust
-toolchain. `build.rs` checks the compiler version and compiles a static native archive for Cargo's target. Set `ODIN`
-to an executable path when Odin is not on `PATH`.
-
-The build uses `llvm-nm` and `llvm-objcopy` from `llvm-tools-preview` or `PATH` to keep the parser's runtime symbols
-separate from those in an Odin host. When cross-compiling for Windows, set `ODIN_WINDOWS_SDK_ROOT` to the target SDK
-directory. For `x86_64-pc-windows-gnullvm`, use LLVM-MinGW's `x86_64-w64-mingw32` directory. The build uses `llvm-ar`
-to package the resulting object.
-
-Optimized `x86_64-unknown-linux-gnu` builds use the pinned Rust toolchain's `llvm-tools-preview` component to optimize
-Odin's LLVM IR and generate native code in parallel. This work finishes before Rust consumes the archive; optimization
-is not deferred to an application link. Android also uses these LLVM tools, with complete Android target triples and
-the selected API level, to reserve arm64's `x18` register and preserve x86 stack alignment. Other targets use Odin's
-native backend. The separate
-[`marmot-markdown-ast`](../marmot-markdown-ast/README.md) crate lets serde/type compilation overlap native compilation
-without changing the public Rust module paths or JSON representation.
-
-Each parse starts in caller-owned stack scratch and grows an Odin arena only when needed. The bridge copies the
-completed graph into Rust-owned strings and vectors, then releases overflow blocks. Returned documents do not borrow
-the input or scratch memory. The unsafe boundary is confined to
-`src/native.rs`; the rest of the Rust crate denies unsafe code. There is no Rust parser fallback.
+## Usage
 
 ```rust
 use marmot_markdown::{Block, parse};
@@ -68,6 +48,10 @@ Renderers **must inspect `classification` before making a destination actionable
 
 The same classification is present on the MarmotKit/UniFFI Markdown types. Clients may still display the original
 destination or link text when policy keeps it inert.
+
+For links and autolinks, the bindings derive one verdict from this classification and the link's label: inert, an
+in-app route, or an external URL with the reasons it needs confirmation. App clients act on that verdict instead of
+the classification; see [Link safety](../marmot-uniffi/README.md#link-safety).
 
 ## What it does not do
 
@@ -150,29 +134,24 @@ the mobile timestamp renderer.
 
 ```sh
 cargo test -p marmot-markdown
-odin test crates/marmot-markdown/odin
 ```
 
 Golden fixtures under `tests/golden/` lock parser output. After an intentional output change, regenerate them with
 `MARMOT_MD_UPDATE_GOLDEN=1 cargo test -p marmot-markdown --test markdown golden::`, review the diff, and re-run without the variable.
 
-## Port acceptance measurements
+## Benchmarking
 
-The port must preserve the existing Rust integration tests and golden ASTs. Native tests retain disclosure grammar,
-boundary and linear-work checks. Every measured input must have an end-to-end parsing ratio of at most `0.95` against
-the Rust implementation; an aggregate cannot hide a failing case. Clean optimized-library compilation, including native
-compilation, must be at most `0.50`.
-These are acceptance thresholds, not performance claims.
-
-Compare an unchanged Rust checkout with this crate:
+Compare two checkouts of `crates/marmot-markdown` with the isolated measurement runner (requires Linux, Bun, a working
+systemd user manager, and >8 GiB `MemAvailable` so the cgroup can reserve 8 GiB + 512 MiB for the host):
 
 ```sh
-bun crates/marmot-markdown/measure.ts --baseline /path/to/rust/crates/marmot-markdown --candidate crates/marmot-markdown --output /tmp/marmot-markdown-measurements
+bun crates/marmot-markdown/measure.ts --baseline /path/to/baseline/crates/marmot-markdown --candidate crates/marmot-markdown --output /tmp/marmot-markdown-measurements
 ```
 
-The runner uses matching isolated manifests and toolchains, reports every corpus case and an aggregate, and includes
-AST allocation, native conversion and destruction in runtime samples. It reports debug and incremental build timings
-separately. Compilation measurements retain third-party dependency caches but rebuild the AST crate, parser shim and
-native archive on every clean sample.
+The runner uses matching isolated manifests and toolchains, reports every corpus case and a geometric mean, and includes
+AST allocation and destruction in runtime samples. It reports release clean, debug clean, incremental, and no-op build
+timings separately, rebuilding both `marmot-markdown-ast` and `marmot-markdown` on every clean sample. When comparing
+against a historical pre-migration Odin baseline, that baseline still executes its `build.rs` and requires the pinned
+Odin compiler on `PATH` or via `ODIN`.
 
 See [`AGENTS.md`](AGENTS.md) for scope and invariants.

@@ -585,90 +585,99 @@ impl SqliteAppStorage {
         query: crate::ChatListQuery,
         group: Option<&str>,
     ) -> StorageResult<Option<PresentedChatListSnapshot>> {
-        let group = canonical_group_id_hex_opt(group);
-        let group = group.as_deref();
-        let conn = self.lock()?;
-        // Keep this guard until the read transaction ends and use only `tx` below:
-        // never release/reacquire the account lock or call another storage method here.
-        // A deferred read snapshot avoids with_transaction's BEGIN IMMEDIATE write
-        // reservation, while the guard excludes interleaving users of this connection.
-        let tx = conn.unchecked_transaction().storage()?;
-        let pending: bool = match group {
-            Some(group) => tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM chat_presentation_row_work WHERE group_id_hex = ?1)",
-                [group], |r| r.get(0)).storage()?,
-            None => tx.query_row("SELECT EXISTS(SELECT 1 FROM chat_presentation_row_work)", [], |r| r.get(0)).storage()?,
-        };
-        if pending {
-            return Ok(None);
-        }
-        let rows = match group {
-            Some(group) => crate::app::chat_list::chat_list_row_tx(&tx, group)?
-                .into_iter()
-                .collect(),
-            None => crate::app::chat_list::chat_list_rows_tx(&tx, query.clone())?,
-        };
-        // One cached query for all selected envelopes; keyed reads retain an indexed lookup.
-        let mut statement = tx.prepare_cached(match group {
-            Some(_) => "SELECT group_id_hex, presentation_json, presentation_applied_source_revision != presentation_source_revision FROM chat_list_rows WHERE group_id_hex = ?1",
-            None if query.include_archived => "SELECT group_id_hex, presentation_json, presentation_applied_source_revision != presentation_source_revision FROM chat_list_rows",
-            None => "SELECT group_id_hex, presentation_json, presentation_applied_source_revision != presentation_source_revision FROM chat_list_rows WHERE archived = 0",
-        }).storage()?;
-        let parameters: Vec<&str> = group.into_iter().collect();
-        let mut selections = statement
-            .query_map(rusqlite::params_from_iter(parameters), |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    (r.get::<_, Option<Vec<u8>>>(1)?, r.get::<_, bool>(2)?),
-                ))
-            })
-            .storage()?
-            .collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()
-            .storage()?;
-        drop(statement);
-        let presentation_version = tx
-            .query_row(
-                "SELECT store_epoch, revision FROM chat_presentation_meta WHERE id = 1",
-                [],
-                |r| {
-                    Ok(ChatPresentationVersion {
-                        store_epoch: r.get(0)?,
-                        revision: nonnegative(r, 1)?,
-                    })
-                },
-            )
-            .storage()?;
-        let mut presented = Vec::with_capacity(rows.len());
-        for row in rows {
-            let Some((Some(bytes), dirty)) = selections.remove(&row.group_id_hex) else {
-                return Ok(None);
+        self.with_read_tx(|tx| {
+            // Any id of a chat's `ReInit` chain names its head, resolved once in
+            // this snapshot so the row and its presentation select the same chat.
+            let group = group
+                .map(|group| crate::app::reinit_lineage::resolve_reinit_head_hex_tx(tx, group))
+                .transpose()?;
+            let group = group.as_deref();
+            let pending: bool = match group {
+                Some(group) => tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM chat_presentation_row_work WHERE group_id_hex = ?1)",
+                        [group],
+                        |r| r.get(0),
+                    )
+                    .storage()?,
+                None => tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM chat_presentation_row_work)",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .storage()?,
             };
-            let presentation = decode_retained(&bytes, dirty)?.presentation;
-            let avatar_asset = crate::app::avatar_cache::access::target_presentation(
-                &tx,
-                &row.group_id_hex,
-                None,
-                &presentation.avatar,
-                crate::base::codec::unix_now_seconds(),
-            )?;
-            presented.push(PresentedChatRow {
-                draft_version: crate::app::message_drafts::revisioned::chat_list_version_tx(
-                    &tx,
+            if pending {
+                return Ok(None);
+            }
+            let rows = match group {
+                Some(group) => crate::app::chat_list::chat_list_row_tx(tx, group)?
+                    .into_iter()
+                    .collect(),
+                None => crate::app::chat_list::chat_list_rows_tx(tx, query.clone())?,
+            };
+            // One cached query for all selected envelopes; keyed reads retain an indexed lookup.
+            let mut statement = tx.prepare_cached(match group {
+                Some(_) => "SELECT group_id_hex, presentation_json, presentation_applied_source_revision != presentation_source_revision FROM chat_list_rows WHERE group_id_hex = ?1",
+                None if query.include_archived => "SELECT group_id_hex, presentation_json, presentation_applied_source_revision != presentation_source_revision FROM chat_list_rows",
+                None => "SELECT group_id_hex, presentation_json, presentation_applied_source_revision != presentation_source_revision FROM chat_list_rows WHERE archived = 0",
+            }).storage()?;
+            let parameters: Vec<&str> = group.into_iter().collect();
+            let mut selections = statement
+                .query_map(rusqlite::params_from_iter(parameters), |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        (r.get::<_, Option<Vec<u8>>>(1)?, r.get::<_, bool>(2)?),
+                    ))
+                })
+                .storage()?
+                .collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()
+                .storage()?;
+            drop(statement);
+            let presentation_version = tx
+                .query_row(
+                    "SELECT store_epoch, revision FROM chat_presentation_meta WHERE id = 1",
+                    [],
+                    |r| {
+                        Ok(ChatPresentationVersion {
+                            store_epoch: r.get(0)?,
+                            revision: nonnegative(r, 1)?,
+                        })
+                    },
+                )
+                .storage()?;
+            let mut presented = Vec::with_capacity(rows.len());
+            for row in rows {
+                let Some((Some(bytes), dirty)) = selections.remove(&row.group_id_hex) else {
+                    return Ok(None);
+                };
+                let presentation = decode_retained(&bytes, dirty)?.presentation;
+                let avatar_asset = crate::app::avatar_cache::access::target_presentation(
+                    tx,
                     &row.group_id_hex,
-                    &presentation_version.store_epoch,
-                )?,
-                preview: row_contract::selected_preview_tx(&tx, &row)?,
-                actions: ChatListRowActions::for_row(&row),
-                row,
-                presentation,
-                avatar_asset,
-            });
-        }
-        tx.commit().storage()?;
-        Ok(Some(PresentedChatListSnapshot {
-            rows: presented,
-            presentation_version,
-        }))
+                    None,
+                    &presentation.avatar,
+                    crate::base::codec::unix_now_seconds(),
+                )?;
+                presented.push(PresentedChatRow {
+                    draft_version: crate::app::message_drafts::revisioned::chat_list_version_tx(
+                        tx,
+                        &row.group_id_hex,
+                        &presentation_version.store_epoch,
+                    )?,
+                    preview: row_contract::selected_preview_tx(tx, &row)?,
+                    actions: ChatListRowActions::for_row(&row),
+                    row,
+                    presentation,
+                    avatar_asset,
+                });
+            }
+            Ok(Some(PresentedChatListSnapshot {
+                rows: presented,
+                presentation_version,
+            }))
+        })
     }
 }
 

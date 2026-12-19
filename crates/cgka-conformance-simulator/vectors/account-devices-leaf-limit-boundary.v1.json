@@ -1,0 +1,710 @@
+{
+  "scenario_name": "account-devices-leaf-limit-boundary/v1",
+  "vector_version": "1",
+  "conformance_version": "0.25.0-dev",
+  "seed": null,
+  "application_profile": {
+    "name": "current",
+    "required_group_context_extensions": [
+      "0x0006"
+    ],
+    "required_proposals": [
+      "0x0008"
+    ],
+    "required_app_components": [
+      "0x8003",
+      "0x8009"
+    ],
+    "required_group_context_state_components": [
+      "0x8003"
+    ],
+    "leaf_only_app_components": [
+      "0x8009"
+    ]
+  },
+  "scenario": {
+    "name": "account-devices-leaf-limit-boundary/v1",
+    "spec_version": "3",
+    "clients": [
+      "alice",
+      "bob-01",
+      "bob-02",
+      "bob-03",
+      "bob-04",
+      "bob-05",
+      "bob-06",
+      "bob-07",
+      "bob-08",
+      "bob-09",
+      "bob-10",
+      "bob-11",
+      "bob-12",
+      "bob-13",
+      "bob-14",
+      "bob-15",
+      "bob-16",
+      "bob-17",
+      "bob-18",
+      "bob-19",
+      "bob-20",
+      "bob-21"
+    ],
+    "topology": {
+      "accounts": [
+        {
+          "id": "alice",
+          "roles": [
+            "member"
+          ]
+        },
+        {
+          "id": "bob",
+          "roles": [
+            "member"
+          ]
+        }
+      ],
+      "devices": [
+        {
+          "id": "device:alice",
+          "account": "alice",
+          "process": "process:alice",
+          "client": "alice"
+        },
+        {
+          "id": "device:bob-01",
+          "account": "bob",
+          "process": "process:bob-01",
+          "client": "bob-01"
+        },
+        {
+          "id": "device:bob-02",
+          "account": "bob",
+          "process": "process:bob-02",
+          "client": "bob-02"
+        },
+        {
+          "id": "device:bob-03",
+          "account": "bob",
+          "process": "process:bob-03",
+          "client": "bob-03"
+        },
+        {
+          "id": "device:bob-04",
+          "account": "bob",
+          "process": "process:bob-04",
+          "client": "bob-04"
+        },
+        {
+          "id": "device:bob-05",
+          "account": "bob",
+          "process": "process:bob-05",
+          "client": "bob-05"
+        },
+        {
+          "id": "device:bob-06",
+          "account": "bob",
+          "process": "process:bob-06",
+          "client": "bob-06"
+        },
+        {
+          "id": "device:bob-07",
+          "account": "bob",
+          "process": "process:bob-07",
+          "client": "bob-07"
+        },
+        {
+          "id": "device:bob-08",
+          "account": "bob",
+          "process": "process:bob-08",
+          "client": "bob-08"
+        },
+        {
+          "id": "device:bob-09",
+          "account": "bob",
+          "process": "process:bob-09",
+          "client": "bob-09"
+        },
+        {
+          "id": "device:bob-10",
+          "account": "bob",
+          "process": "process:bob-10",
+          "client": "bob-10"
+        },
+        {
+          "id": "device:bob-11",
+          "account": "bob",
+          "process": "process:bob-11",
+          "client": "bob-11"
+        },
+        {
+          "id": "device:bob-12",
+          "account": "bob",
+          "process": "process:bob-12",
+          "client": "bob-12"
+        },
+        {
+          "id": "device:bob-13",
+          "account": "bob",
+          "process": "process:bob-13",
+          "client": "bob-13"
+        },
+        {
+          "id": "device:bob-14",
+          "account": "bob",
+          "process": "process:bob-14",
+          "client": "bob-14"
+        },
+        {
+          "id": "device:bob-15",
+          "account": "bob",
+          "process": "process:bob-15",
+          "client": "bob-15"
+        },
+        {
+          "id": "device:bob-16",
+          "account": "bob",
+          "process": "process:bob-16",
+          "client": "bob-16"
+        },
+        {
+          "id": "device:bob-17",
+          "account": "bob",
+          "process": "process:bob-17",
+          "client": "bob-17"
+        },
+        {
+          "id": "device:bob-18",
+          "account": "bob",
+          "process": "process:bob-18",
+          "client": "bob-18"
+        },
+        {
+          "id": "device:bob-19",
+          "account": "bob",
+          "process": "process:bob-19",
+          "client": "bob-19"
+        },
+        {
+          "id": "device:bob-20",
+          "account": "bob",
+          "process": "process:bob-20",
+          "client": "bob-20"
+        },
+        {
+          "id": "device:bob-21",
+          "account": "bob",
+          "process": "process:bob-21",
+          "client": "bob-21"
+        }
+      ],
+      "processes": [
+        {
+          "id": "process:alice",
+          "binary_version": "mdk-test",
+          "policy_version": "marmot-convergence-v1"
+        },
+        {
+          "id": "process:bob-01",
+          "binary_version": "mdk-test",
+          "policy_version": "marmot-convergence-v1"
+        },
+        {
+          "id": "process:bob-02",
+          "binary_version": "mdk-test",
+          "policy_version": "marmot-convergence-v1"
+        },
+        {
+          "id": "process:bob-03",
+          "binary_version": "mdk-test",
+          "policy_version": "marmot-convergence-v1"
+        },
+        {
+          "id": "process:bob-04",
+          "binary_version": "mdk-test",
+          "policy_version": "marmot-convergence-v1"
+        },
+        {
+          "id": "process:bob-05",
+          "binary_version": "mdk-test",
+          "policy_version": "marmot-convergence-v1"
+        },
+        {
+          "id": "process:bob-06",
+          "binary_version": "mdk-test",
+          "policy_version": "marmot-convergence-v1"
+        },
+        {
+          "id": "process:bob-07",
+          "binary_version": "mdk-test",
+          "policy_version": "marmot-convergence-v1"
+        },
+        {
+          "id": "process:bob-08",
+          "binary_version": "mdk-test",
+          "policy_version": "marmot-convergence-v1"
+        },
+        {
+          "id": "process:bob-09",
+          "binary_version": "mdk-test",
+          "policy_version": "marmot-convergence-v1"
+        },
+        {
+          "id": "process:bob-10",
+          "binary_version": "mdk-test",
+          "policy_version": "marmot-convergence-v1"
+        },
+        {
+          "id": "process:bob-11",
+          "binary_version": "mdk-test",
+          "policy_version": "marmot-convergence-v1"
+        },
+        {
+          "id": "process:bob-12",
+          "binary_version": "mdk-test",
+          "policy_version": "marmot-convergence-v1"
+        },
+        {
+          "id": "process:bob-13",
+          "binary_version": "mdk-test",
+          "policy_version": "marmot-convergence-v1"
+        },
+        {
+          "id": "process:bob-14",
+          "binary_version": "mdk-test",
+          "policy_version": "marmot-convergence-v1"
+        },
+        {
+          "id": "process:bob-15",
+          "binary_version": "mdk-test",
+          "policy_version": "marmot-convergence-v1"
+        },
+        {
+          "id": "process:bob-16",
+          "binary_version": "mdk-test",
+          "policy_version": "marmot-convergence-v1"
+        },
+        {
+          "id": "process:bob-17",
+          "binary_version": "mdk-test",
+          "policy_version": "marmot-convergence-v1"
+        },
+        {
+          "id": "process:bob-18",
+          "binary_version": "mdk-test",
+          "policy_version": "marmot-convergence-v1"
+        },
+        {
+          "id": "process:bob-19",
+          "binary_version": "mdk-test",
+          "policy_version": "marmot-convergence-v1"
+        },
+        {
+          "id": "process:bob-20",
+          "binary_version": "mdk-test",
+          "policy_version": "marmot-convergence-v1"
+        },
+        {
+          "id": "process:bob-21",
+          "binary_version": "mdk-test",
+          "policy_version": "marmot-convergence-v1"
+        }
+      ]
+    },
+    "steps": [
+      {
+        "type": "set_account_devices_support",
+        "client": "bob-01",
+        "supported": true
+      },
+      {
+        "type": "set_account_devices_support",
+        "client": "bob-02",
+        "supported": true
+      },
+      {
+        "type": "set_account_devices_support",
+        "client": "bob-03",
+        "supported": true
+      },
+      {
+        "type": "set_account_devices_support",
+        "client": "bob-04",
+        "supported": true
+      },
+      {
+        "type": "set_account_devices_support",
+        "client": "bob-05",
+        "supported": true
+      },
+      {
+        "type": "set_account_devices_support",
+        "client": "bob-06",
+        "supported": true
+      },
+      {
+        "type": "set_account_devices_support",
+        "client": "bob-07",
+        "supported": true
+      },
+      {
+        "type": "set_account_devices_support",
+        "client": "bob-08",
+        "supported": true
+      },
+      {
+        "type": "set_account_devices_support",
+        "client": "bob-09",
+        "supported": true
+      },
+      {
+        "type": "set_account_devices_support",
+        "client": "bob-10",
+        "supported": true
+      },
+      {
+        "type": "set_account_devices_support",
+        "client": "bob-11",
+        "supported": true
+      },
+      {
+        "type": "set_account_devices_support",
+        "client": "bob-12",
+        "supported": true
+      },
+      {
+        "type": "set_account_devices_support",
+        "client": "bob-13",
+        "supported": true
+      },
+      {
+        "type": "set_account_devices_support",
+        "client": "bob-14",
+        "supported": true
+      },
+      {
+        "type": "set_account_devices_support",
+        "client": "bob-15",
+        "supported": true
+      },
+      {
+        "type": "set_account_devices_support",
+        "client": "bob-16",
+        "supported": true
+      },
+      {
+        "type": "set_account_devices_support",
+        "client": "bob-17",
+        "supported": true
+      },
+      {
+        "type": "set_account_devices_support",
+        "client": "bob-18",
+        "supported": true
+      },
+      {
+        "type": "set_account_devices_support",
+        "client": "bob-19",
+        "supported": true
+      },
+      {
+        "type": "set_account_devices_support",
+        "client": "bob-20",
+        "supported": true
+      },
+      {
+        "type": "set_account_devices_support",
+        "client": "bob-21",
+        "supported": true
+      },
+      {
+        "type": "create_group",
+        "creator": "alice",
+        "name": "leaf-limit-boundary",
+        "invitees": [
+          "bob-01",
+          "bob-02",
+          "bob-03",
+          "bob-04",
+          "bob-05",
+          "bob-06",
+          "bob-07",
+          "bob-08",
+          "bob-09",
+          "bob-10",
+          "bob-11",
+          "bob-12",
+          "bob-13",
+          "bob-14",
+          "bob-15",
+          "bob-16",
+          "bob-17",
+          "bob-18",
+          "bob-19",
+          "bob-20",
+          "bob-21"
+        ],
+        "required_features": [],
+        "initial_admins": [
+          "alice"
+        ],
+        "pending": "create"
+      },
+      {
+        "type": "acknowledge_outbound",
+        "client": "alice",
+        "selection": "welcome",
+        "outcome": "accepted"
+      },
+      {
+        "type": "deliver_all"
+      },
+      {
+        "type": "tick",
+        "clients": [
+          "bob-01",
+          "bob-02",
+          "bob-03",
+          "bob-04",
+          "bob-05",
+          "bob-06",
+          "bob-07",
+          "bob-08",
+          "bob-09",
+          "bob-10",
+          "bob-11",
+          "bob-12",
+          "bob-13",
+          "bob-14",
+          "bob-15",
+          "bob-16",
+          "bob-17",
+          "bob-18",
+          "bob-19",
+          "bob-20",
+          "bob-21"
+        ]
+      },
+      {
+        "type": "set_account_devices_support",
+        "client": "alice",
+        "supported": true
+      },
+      {
+        "type": "self_update",
+        "client": "alice",
+        "pending": "alice-refresh"
+      },
+      {
+        "type": "acknowledge_outbound",
+        "client": "alice",
+        "publication": "alice-refresh",
+        "outcome": "accepted"
+      },
+      {
+        "type": "deliver_all"
+      },
+      {
+        "type": "tick",
+        "clients": [
+          "alice",
+          "bob-01",
+          "bob-02",
+          "bob-03",
+          "bob-04",
+          "bob-05",
+          "bob-06",
+          "bob-07",
+          "bob-08",
+          "bob-09",
+          "bob-10",
+          "bob-11",
+          "bob-12",
+          "bob-13",
+          "bob-14",
+          "bob-15",
+          "bob-16",
+          "bob-17",
+          "bob-18",
+          "bob-19",
+          "bob-20",
+          "bob-21"
+        ]
+      },
+      {
+        "type": "expect_require_account_devices_error",
+        "client": "alice",
+        "error": "account_devices_activation_refused"
+      },
+      {
+        "type": "leave",
+        "client": "bob-21"
+      },
+      {
+        "type": "deliver_all"
+      },
+      {
+        "type": "tick",
+        "clients": [
+          "alice"
+        ]
+      },
+      {
+        "type": "acknowledge_outbound",
+        "client": "alice",
+        "outcome": "accepted"
+      },
+      {
+        "type": "deliver_all"
+      },
+      {
+        "type": "tick",
+        "clients": [
+          "alice",
+          "bob-01",
+          "bob-02",
+          "bob-03",
+          "bob-04",
+          "bob-05",
+          "bob-06",
+          "bob-07",
+          "bob-08",
+          "bob-09",
+          "bob-10",
+          "bob-11",
+          "bob-12",
+          "bob-13",
+          "bob-14",
+          "bob-15",
+          "bob-16",
+          "bob-17",
+          "bob-18",
+          "bob-19",
+          "bob-20",
+          "bob-21"
+        ]
+      },
+      {
+        "type": "require_account_devices",
+        "client": "alice",
+        "pending": "activate-0x800d"
+      },
+      {
+        "type": "acknowledge_outbound",
+        "client": "alice",
+        "publication": "activate-0x800d",
+        "outcome": "accepted"
+      },
+      {
+        "type": "deliver_all"
+      },
+      {
+        "type": "tick",
+        "clients": [
+          "alice",
+          "bob-01",
+          "bob-02",
+          "bob-03",
+          "bob-04",
+          "bob-05",
+          "bob-06",
+          "bob-07",
+          "bob-08",
+          "bob-09",
+          "bob-10",
+          "bob-11",
+          "bob-12",
+          "bob-13",
+          "bob-14",
+          "bob-15",
+          "bob-16",
+          "bob-17",
+          "bob-18",
+          "bob-19",
+          "bob-20"
+        ]
+      },
+      {
+        "type": "expect_invite_members_error",
+        "inviter": "alice",
+        "invitees": [
+          "bob-21"
+        ],
+        "error": "account_devices_leaf_limit_exceeded"
+      },
+      {
+        "type": "observe_exact",
+        "clients": [
+          "alice",
+          "bob-01"
+        ]
+      }
+    ]
+  },
+  "expected_outcomes": [
+    {
+      "type": "pending_resolution",
+      "step_index": 27,
+      "client": "alice",
+      "pending": "alice-refresh",
+      "resolution": "confirmed"
+    },
+    {
+      "type": "expected_error",
+      "step_index": 30,
+      "client": "alice",
+      "operation": "require_account_devices",
+      "error": "account_devices_activation_refused"
+    },
+    {
+      "type": "pending_resolution",
+      "step_index": 38,
+      "client": "alice",
+      "pending": "activate-0x800d",
+      "resolution": "confirmed"
+    },
+    {
+      "type": "expected_error",
+      "step_index": 41,
+      "client": "alice",
+      "operation": "invite_members",
+      "error": "account_devices_leaf_limit_exceeded"
+    },
+    {
+      "type": "client_state",
+      "client": "alice",
+      "epoch": 4,
+      "member_count": 21
+    },
+    {
+      "type": "client_state",
+      "client": "bob-01",
+      "epoch": 4,
+      "member_count": 21
+    },
+    {
+      "type": "clients_exactly_equivalent",
+      "clients": [
+        "alice",
+        "bob-01"
+      ]
+    },
+    {
+      "type": "account_devices_state",
+      "client": "alice",
+      "required": true
+    },
+    {
+      "type": "account_devices_state",
+      "client": "bob-01",
+      "required": true
+    },
+    {
+      "type": "no_pending_work",
+      "clients": [
+        "alice",
+        "bob-01"
+      ]
+    }
+  ]
+}

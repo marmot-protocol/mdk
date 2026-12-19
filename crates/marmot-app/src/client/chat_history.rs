@@ -11,10 +11,20 @@
 //! attachment's key from the epoch's media secret. The sender puts each
 //! attachment's own key in the bundle instead, and the receiver keeps it with
 //! the message for downloads and for passing the history on.
+//!
+//! A chat an MLS `ReInit` replaced (mdk#3976) keeps its history under the
+//! group it was sent in. The sender sends each predecessor's history as its
+//! own bundles, carrying the `ReInit`s that lead to the chat; the receiver,
+//! which joined only the newest group, links each predecessor into that
+//! chat's conversation as a hidden group in the transaction that imports its
+//! rows. The last link must be the `ReInit` the held chat's MLS group context
+//! names, so a bundle never attaches history to a chat MLS says it did not
+//! replace.
 
 use super::AppClient;
 use crate::history_bundle::{
-    BundledEvent, ChatPosition, FileKey, HistoryBundle, HistoryBundleBuilder, open_history_bundle,
+    BundledEvent, ChatPosition, FileKey, HistoryBundle, HistoryBundleBuilder, ReInitLink,
+    links_form_chains, links_lead, open_history_bundle,
 };
 use crate::media::{
     EncryptedMediaVersion, MediaAttachmentReference, media_attachment_from_imeta_tag,
@@ -37,9 +47,10 @@ const TRACE_TARGET: &str = "marmot_app::chat_history";
 const EXPORT_PAGE_ROWS: usize = 512;
 
 impl AppClient {
-    /// The next bundle of the chat `group_id`'s history after `after`, the
-    /// previous bundle's `to`, or from the start, of at most `budget` bytes of
-    /// plaintext. None once nothing follows.
+    /// The next bundle of the chat `group_id`'s own history after `after`,
+    /// the previous bundle's `to`, or from the start, of at most `budget`
+    /// bytes of plaintext. None once nothing follows.
+    #[cfg(all(test, feature = "test-policy-overrides"))]
     pub(crate) fn export_chat_history(
         &self,
         group_id: &GroupId,
@@ -51,6 +62,7 @@ impl AppClient {
             &self.app.account_storage(&self.state.label)?,
             group_id,
             &group_id_hex,
+            &[],
             after,
             budget,
             self.app.allow_loopback_blob_endpoints(),
@@ -62,9 +74,9 @@ impl AppClient {
     /// projection change, or none when nothing was new.
     ///
     /// Refuses the whole bundle when its hash differs, it does not decrypt, it
-    /// breaks the format, or it names another chat. Drops an event outside the
-    /// bundle's stretch, or one that carries an authority verdict its kind does
-    /// not take.
+    /// breaks the format, or it names another chat than `group_id` or one of
+    /// its `ReInit` predecessors. Drops an event outside the bundle's stretch,
+    /// or one that carries an authority verdict its kind does not take.
     pub(crate) fn import_history_bundle(
         &mut self,
         group_id: &GroupId,
@@ -75,10 +87,12 @@ impl AppClient {
     ) -> Result<Option<AppProjectionUpdate>, AppError> {
         self.history_chat(group_id)?;
         let bundle = open_history_bundle(key, ciphertext_sha256, ciphertext)?;
+        let lineage = bundle.lineage().to_vec();
         self.import_plaintext_history_bundle(
             group_id,
             &storage_sqlite::HistoryImportProvenance::Device(*source_slot),
             bundle,
+            &lineage,
         )
         .map(|(_, update)| update)
     }
@@ -86,14 +100,23 @@ impl AppClient {
     /// Shared plaintext validation/application after either the sibling or
     /// backup archive envelope has opened. Backup callers additionally check
     /// authoritative current own-leaf membership immediately before this call.
+    ///
+    /// `lineage` leads from the bundle's chat to `group_id`, oldest first,
+    /// and is empty when the bundle is `group_id`'s own. Its last link must
+    /// be the `ReInit` `group_id`'s MLS group context names.
     pub(super) fn import_plaintext_history_bundle(
         &mut self,
         group_id: &GroupId,
         source: &storage_sqlite::HistoryImportProvenance,
         bundle: HistoryBundle,
+        lineage: &[ReInitLink],
     ) -> Result<(usize, Option<AppProjectionUpdate>), AppError> {
-        if !bundle.names_chat(group_id.as_slice()) {
+        let group_id_hex = self.history_chat(group_id)?;
+        if !links_lead(&bundle.chat, lineage, &group_id_hex) {
             return Err(AppError::DeviceGroupRefused("history_bundle_chat"));
+        }
+        if let Some(link) = lineage.last() {
+            self.check_reinit_origin(group_id, link)?;
         }
         let count = bundle.events.len();
         let events = bundle
@@ -111,21 +134,41 @@ impl AppClient {
                 "dropping history bundle events outside its stretch or with a misplaced verdict",
             );
         }
-        self.import_chat_history(group_id, source, &events)
+        self.import_chat_history(&bundle.chat, source, &events, lineage)
     }
 
-    /// Import `events` into `group_id` with their actual device or backup
-    /// provenance. Drops an event whose id does not match its content,
-    /// a group-system row (those are local to each device), a chat message or comment
-    /// whose encrypted-media reference the live path would reject, and each
-    /// attachment key that names none of its message's attachments.
+    /// Refuses `link` into the held chat `group_id` unless it is the `ReInit`
+    /// that `group_id`'s MLS group context names: the group it replaced and
+    /// that group's last epoch.
+    fn check_reinit_origin(&self, group_id: &GroupId, link: &ReInitLink) -> Result<(), AppError> {
+        let origin = self
+            .stored_group(group_id)?
+            .and_then(|group| group.reinit_origin);
+        if origin.is_some_and(|origin| {
+            hex::encode(origin.old_group_id.as_slice()) == link.predecessor
+                && origin.old_group_epoch.0 == link.old_epoch
+        }) {
+            Ok(())
+        } else {
+            Err(AppError::DeviceGroupRefused("history_bundle_lineage"))
+        }
+    }
+
+    /// Import `events` into the group `group_id_hex`, with their actual
+    /// device or backup provenance, after linking each predecessor `lineage`
+    /// names that this device does not hold into its successor's
+    /// conversation, in the same transaction. Drops an event whose id does
+    /// not match its content, a group-system row (those are local to each
+    /// device), a chat message or comment whose encrypted-media reference the
+    /// live path would reject, and each attachment key that names none of its
+    /// message's attachments.
     fn import_chat_history(
         &mut self,
-        group_id: &GroupId,
+        group_id_hex: &str,
         source: &storage_sqlite::HistoryImportProvenance,
         events: &[ImportedAppEvent],
+        lineage: &[ReInitLink],
     ) -> Result<(usize, Option<AppProjectionUpdate>), AppError> {
-        let group_id_hex = self.history_chat(group_id)?;
         let allow_loopback_http = self.app.allow_loopback_blob_endpoints();
         let importable = events
             .iter()
@@ -147,8 +190,52 @@ impl AppClient {
         // Until the next seam, storage may hold no names (a new connection)
         // or old ones: give it the roster's, so these rows name their source.
         self.refresh_device_labels(self.linked_devices_changed);
-        self.app
-            .import_account_app_events(&self.state.label, &group_id_hex, source, &importable)
+        // A predecessor this device holds is its own: its rows import as they
+        // are, only through the `ReInit` link it already holds, so a bundle
+        // never puts rows into a group this device has not seen replaced.
+        // The links it adds must form chains with those held and never name
+        // a device group: one that storage would refuse is refused here, not
+        // retried.
+        let (held, links): (Vec<_>, Vec<_>) = lineage
+            .iter()
+            .cloned()
+            .partition(|link| self.state.groups.get_hex(&link.predecessor).is_some());
+        if !lineage.is_empty() {
+            let mut chains = self
+                .app
+                .account_storage(&self.state.label)?
+                .app_storage()
+                .list_reinit_continuity_edges()?
+                .into_iter()
+                .map(ReInitLink::from)
+                .collect::<Vec<_>>();
+            let held_ok = held.iter().all(|link| chains.contains(link));
+            for link in &links {
+                if !chains.contains(link) {
+                    chains.push(link.clone());
+                }
+            }
+            let mut device_group = false;
+            for link in &links {
+                for group in [&link.predecessor, &link.successor] {
+                    device_group |= self.is_device_group(&GroupId::new(hex::decode(group)?))?;
+                }
+            }
+            if !held_ok || device_group || !links_form_chains(&chains) {
+                return Err(AppError::DeviceGroupRefused("history_bundle_lineage"));
+            }
+        }
+        let (imported, update, linked) = self.app.import_account_app_events(
+            &self.state.label,
+            group_id_hex,
+            source,
+            &importable,
+            &links,
+        )?;
+        if linked {
+            self.note_reinit_lineage_changed();
+        }
+        Ok((imported, update))
     }
 
     /// The chat's group id as hex, once this device advertises the roster and
@@ -175,20 +262,28 @@ impl AppClient {
         &self,
         group_id: &GroupId,
     ) -> Result<Vec<DevSealedHistoryBundle>, AppError> {
+        let group_id_hex = self.history_chat(group_id)?;
+        let storage = self.app.account_storage(&self.state.label)?;
         let mut sealed = Vec::new();
-        let mut after = None;
-        while let Some(ExportedBundle { bundle, .. }) = self.export_chat_history(
-            group_id,
-            after.as_ref(),
-            crate::history_bundle::HISTORY_BUNDLE_MAX_PLAINTEXT,
-        )? {
-            let bundle_sealed = crate::history_bundle::seal_history_bundle(&bundle)?;
-            sealed.push(DevSealedHistoryBundle {
-                key: *bundle_sealed.key,
-                ciphertext_sha256: bundle_sealed.ciphertext_sha256,
-                ciphertext: bundle_sealed.ciphertext,
-            });
-            after = Some(bundle.to);
+        for segment in history_segments(&storage.app_storage(), &group_id_hex)? {
+            let mut after = None;
+            while let Some(ExportedBundle { bundle, .. }) = export_history(
+                &storage,
+                &segment.group,
+                &segment.group_hex,
+                &segment.lineage,
+                after.as_ref(),
+                crate::history_bundle::HISTORY_BUNDLE_MAX_PLAINTEXT,
+                self.app.allow_loopback_blob_endpoints(),
+            )? {
+                let bundle_sealed = crate::history_bundle::seal_history_bundle(&bundle)?;
+                sealed.push(DevSealedHistoryBundle {
+                    key: *bundle_sealed.key,
+                    ciphertext_sha256: bundle_sealed.ciphertext_sha256,
+                    ciphertext: bundle_sealed.ciphertext,
+                });
+                after = Some(bundle.to);
+            }
         }
         Ok(sealed)
     }
@@ -230,13 +325,58 @@ pub(crate) struct ExportedBundle {
     pub(crate) left_out_oversized: bool,
 }
 
-/// The next bundle of the chat `group_id`'s history in `storage`, as
+/// One group whose history is part of a chat's: the chat itself, or a group
+/// an MLS `ReInit` replaced on the way to it.
+pub(crate) struct HistorySegment {
+    pub(crate) group: GroupId,
+    pub(crate) group_hex: String,
+    /// The `ReInit`s from this group to the chat, oldest first; empty for
+    /// the chat itself.
+    pub(crate) lineage: Vec<ReInitLink>,
+}
+
+/// The groups whose history is part of the chat `chat_hex`'s, oldest first,
+/// ending with the chat: each predecessor its `ReInit` links lead from.
+pub(crate) fn history_segments(
+    storage: &SqliteAppStorage,
+    chat_hex: &str,
+) -> Result<Vec<HistorySegment>, AppError> {
+    let edges = storage.list_reinit_continuity_edges()?;
+    let mut lineage = Vec::new();
+    let mut segments = vec![(chat_hex.to_owned(), Vec::new())];
+    let mut at = chat_hex.to_owned();
+    while let Some(edge) = edges.iter().find(|edge| edge.successor_group_id_hex == at) {
+        // The ledger is acyclic, so this ends; the bound only guards a
+        // corrupted one.
+        if lineage.len() == crate::history_bundle::MAX_REINIT_LINKS {
+            return Err(AppError::DeviceGroupRefused("history_bundle_lineage"));
+        }
+        lineage.insert(0, ReInitLink::from(edge.clone()));
+        at = edge.predecessor_group_id_hex.clone();
+        segments.push((at.clone(), lineage.clone()));
+    }
+    segments
+        .into_iter()
+        .rev()
+        .map(|(group_hex, lineage)| {
+            Ok(HistorySegment {
+                group: GroupId::new(hex::decode(&group_hex)?),
+                group_hex,
+                lineage,
+            })
+        })
+        .collect()
+}
+
+/// The next bundle of the group `group_id`'s history in `storage`, as
 /// [`AppClient::export_chat_history`] gives it, for a caller that already
-/// checked the chat and holds no client.
+/// checked the chat and holds no client. `lineage` leads from the group to
+/// the chat the bundle is for, and is empty when that is the group itself.
 pub(crate) fn export_history(
     storage: &SqliteAccountStorage,
     group_id: &GroupId,
     group_id_hex: &str,
+    lineage: &[ReInitLink],
     after: Option<&ChatPosition>,
     budget: usize,
     allow_loopback_http: bool,
@@ -246,7 +386,8 @@ pub(crate) fn export_history(
     // inside the stretch already read is never vouched for but left out.
     cgka_traits::StorageProvider::with_read_snapshot(storage, |storage| {
         let storage = storage.app_storage();
-        let mut bundle = HistoryBundleBuilder::new(group_id.as_slice(), after.cloned(), budget);
+        let mut bundle =
+            HistoryBundleBuilder::new(group_id.as_slice(), lineage, after.cloned(), budget);
         let mut cursor = after.cloned();
         let finish = |bundle: HistoryBundleBuilder| {
             let left_out_oversized = bundle.left_out_oversized();
@@ -292,24 +433,26 @@ pub(crate) fn export_history(
     })
 }
 
-/// Where the newest `cap` bundles of the chat's history start, each of at
-/// most `budget` bytes of plaintext: none, the history's start, when it takes
-/// at most `cap`, else the end of the bundle before them. It reads the whole
-/// history once, one bundle at a time.
+/// Where the newest `cap` bundles of the group's history start, each of at
+/// most `budget` bytes of plaintext, and how many of them there are: the
+/// history's start (none) when it takes at most `cap`, else the end of the
+/// bundle before them. It reads the whole history once, one bundle at a time.
 pub(crate) fn newest_bundles_start(
     storage: &SqliteAccountStorage,
     group_id: &GroupId,
     group_id_hex: &str,
+    lineage: &[ReInitLink],
     budget: usize,
     cap: usize,
     allow_loopback_http: bool,
-) -> Result<Option<ChatPosition>, AppError> {
+) -> Result<(Option<ChatPosition>, usize), AppError> {
     let mut starts = std::collections::VecDeque::with_capacity(cap + 1);
     let mut after = None;
     while let Some(exported) = export_history(
         storage,
         group_id,
         group_id_hex,
+        lineage,
         after.as_ref(),
         budget,
         allow_loopback_http,
@@ -319,7 +462,42 @@ pub(crate) fn newest_bundles_start(
             starts.pop_front();
         }
     }
-    Ok(starts.pop_front().flatten())
+    let count = starts.len();
+    Ok((starts.pop_front().flatten(), count))
+}
+
+/// The newest `cap` bundles of a history made of `segments`, oldest first:
+/// each segment that holds some of them, by its index, and where its share
+/// starts, as [`newest_bundles_start`] gives it.
+pub(crate) fn newest_segment_starts(
+    storage: &SqliteAccountStorage,
+    segments: &[HistorySegment],
+    budget: usize,
+    cap: usize,
+    allow_loopback_http: bool,
+) -> Result<Vec<(usize, Option<ChatPosition>)>, AppError> {
+    let mut starts = Vec::new();
+    let mut left = cap;
+    for (at, segment) in segments.iter().enumerate().rev() {
+        if left == 0 {
+            break;
+        }
+        let (start, count) = newest_bundles_start(
+            storage,
+            &segment.group,
+            &segment.group_hex,
+            &segment.lineage,
+            budget,
+            left,
+            allow_loopback_http,
+        )?;
+        if count > 0 {
+            starts.push((at, start));
+            left -= count;
+        }
+    }
+    starts.reverse();
+    Ok(starts)
 }
 
 fn importable(event: &ImportedAppEvent, allow_loopback_http: bool) -> bool {

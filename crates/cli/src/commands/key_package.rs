@@ -124,12 +124,25 @@ pub(crate) async fn key_package_command_with_runtime(
                 .as_ref()
                 .map(|status| status.phase.as_str().to_owned())
                 .unwrap_or_else(|| "uninitialized".to_owned());
+            // `None` when the status read fails, as with an unreadable
+            // device-group roster: the primary lifecycle still shows.
+            let slots = runtime
+                .device_security_status(&account.label)
+                .await
+                .ok()
+                .map(|status| status.key_package_slots);
+            let mut plain = format!("key package maintenance {phase}");
+            for slot in slots.iter().flatten() {
+                plain.push('\n');
+                plain.push_str(&crate::commands::devices::key_package_slot_plain(slot));
+            }
             Ok(CommandOutput {
-                plain: format!("key package maintenance {phase}"),
+                plain,
                 json: json!({
                     "account_id": account.account_id_hex,
                     "npub": npub_for_account_id(&account.account_id_hex)?,
                     "key_package_maintenance": status,
+                    "key_package_slots": slots,
                 }),
             })
         }

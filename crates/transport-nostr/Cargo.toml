@@ -15,7 +15,6 @@ test-support = ["transport-nostr-adapter/test-support"]
 
 [dependencies]
 async-trait.workspace = true
-async-wsocket.workspace = true
 cgka-traits.workspace = true
 futures.workspace = true
 hex.workspace = true
@@ -31,7 +30,10 @@ transport-nostr-peeler.workspace = true
 url.workspace = true
 
 [dev-dependencies]
-nostr-relay-builder.workspace = true
+nostr-sdk = { workspace = true, features = ["local-relay"] }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite.workspace = true
 workspace-hack.workspace = true
+
+[lints]
+workspace = true

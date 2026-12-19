@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cgka_traits::engine::{KeyPackage, SendIntent};
+use cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode;
 use cgka_traits::storage::MessageStorage as _;
 use cgka_traits::{
     EngineError, EventSizeClass, EventSizeLimits, FanoutMlsState, GroupId, MemberId, MessageId,
@@ -21,8 +22,8 @@ use cgka_traits::{
 use marmot_forensics::AuditEventContext;
 use marmot_observability::{AppPerformanceOperation, PerformanceRecorder};
 use marmot_session::{
-    AccountDeviceEffects, AccountError, PreparedSessionSend, PublishWork, SessionError,
-    TransportRoutingPolicy,
+    AccountDeviceEffects, AccountError, PreparedSessionCommit, PreparedSessionSend, PublishWork,
+    SessionError, TransportRoutingPolicy,
 };
 use nostr_directory::{
     MemberResolutionOutcome, MemberResolutionPolicy, MemberResolutionPurpose,
@@ -48,6 +49,7 @@ use crate::{AppError, AppInviteMembersOutcome, AppInvitePlan, GroupMemberResult,
 use super::{
     AppClient, GROUP_ADMIN_POLICY_COMPONENT_ID, UnpublishedWelcomeDelivery, UnpublishedWelcomeKind,
     group_is_terminal, record_app_performance, recover_post_canonical_result,
+    unique_key_package_recipients,
 };
 
 /// NIP-59 kind-13 seal envelope JSON bytes matching `transport-nostr-peeler`.
@@ -125,48 +127,211 @@ pub(crate) fn nip44_payload_len(plaintext_len: usize) -> usize {
     (1 + 32 + prefix + padded + 32).div_ceil(3) * 4
 }
 
+/// MLS bytes an `account-identity-proof-v3` (`0x8011`) entry adds to a leaf:
+/// the 3,836-byte proof and its app-data dictionary framing, rounded up.
+const V3_PROOF_LEAF_BYTES: usize = 3_900;
+
+/// Which ciphersuite's wire sizes an invite estimate assumes.
+///
+/// Post-quantum (`0x0020`) Commits and Welcomes are several times larger than
+/// classical ones and grow differently, so each has its own constants. The
+/// post-quantum ones are fitted to `tests/fixtures/pq_wire_sizes.json`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InviteSizeModel {
+    /// The default `0x0001` suite.
+    Classical,
+    /// Every other suite: ML-KEM/X25519 HPKE keys and ML-DSA signatures.
+    PostQuantum,
+}
+
+impl InviteSizeModel {
+    /// The model for a group on `ciphersuite`. A suite other than the classical
+    /// default takes the post-quantum model, whose estimates are larger.
+    pub(crate) fn for_ciphersuite(ciphersuite: u16) -> Self {
+        if ciphersuite == cgka_traits::DEFAULT_CIPHERSUITE_ID {
+            Self::Classical
+        } else {
+            Self::PostQuantum
+        }
+    }
+}
+
+/// The tree an invite adds to, as size estimates see it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct InviteTree {
+    pub model: InviteSizeModel,
+    /// Members, one per leaf.
+    pub leaves: usize,
+    /// Leaf slots: one past the highest leaf index.
+    pub leaf_slots: usize,
+    /// Leaves that will carry a `0x8011` proof in the Welcome.
+    pub v3_leaves: usize,
+}
+
+/// A post-quantum Add Commit's framing: its ML-DSA-44 signature,
+/// confirmation and membership tags. It carries no UpdatePath (mdk#4282).
+const PQ_ADD_COMMIT_BASE_BYTES: usize = 2_600;
+/// An Add proposal's framing around its KeyPackage.
+const PQ_ADD_PROPOSAL_BYTES: usize = 8;
+/// An ML-DSA-44 device tag (`0x800f`) on the committer's leaf: the
+/// 2,484-byte tag and its framing.
+const PQ_DEVICE_TAG_LEAF_BYTES: usize = 2_500;
+/// A Welcome's GroupInfo, signature and framing.
+const PQ_WELCOME_BASE_BYTES: usize = 4_000;
+/// An existing leaf in a Welcome's ratchet tree: its `0x8011` proof, ML-DSA-44
+/// key and signature, X-Wing key, and an allowance for a device tag.
+const PQ_WELCOME_LEAF_BYTES: usize = 9_060 + PQ_DEVICE_TAG_LEAF_BYTES;
+/// A ratchet-tree parent node: its X-Wing key, parent hash and framing.
+const PQ_WELCOME_PARENT_BYTES: usize = 1_280;
+/// What a KeyPackage carries that its leaf in the tree does not (init key,
+/// KeyPackage signature, `0x8014` wrap key), less the joiner's
+/// EncryptedGroupSecrets: a new leaf adds its KeyPackage's length minus this.
+const PQ_WELCOME_KP_NOT_IN_TREE_BYTES: usize = 3_400;
+/// A tree-free Welcome's GroupInfo, signature and framing.
+const PQ_REFERENCE_WELCOME_BASE_BYTES: usize = 3_200;
+/// One joiner's EncryptedGroupSecrets: an X-Wing ciphertext and its secrets.
+const PQ_GROUP_SECRETS_BYTES: usize = 1_400;
+/// Room for a ratchet-tree reference's hash, size, expiry and locators.
+const PQ_TREE_REFERENCE_BYTES: usize = 1_024;
+
+/// Leaf slots a tree of `leaves` members in `slots` slots (one past its
+/// highest leaf index) spans once `added` leaves join: an Add fills blank
+/// slots before it widens the tree.
+fn leaf_slots_after(leaves: usize, slots: usize, added: usize) -> usize {
+    slots.max(leaves.saturating_add(added)).max(2)
+}
+
 /// Conservative Nostr kind-445 event JSON byte bound for an MLS `Add` Commit
-/// covering `batch_kp_lens` appended onto a tree with `existing_leaves` leaves.
+/// covering `batch_kp_lens` appended onto a tree with `existing_leaves`
+/// members in `tree_leaf_slots` leaf slots. Removals leave blank slots, so
+/// the slots, not the members, bound a classical UpdatePath's depth.
+///
+/// A post-quantum Add carries no UpdatePath, so its size does not depend on
+/// the tree (mdk#4282). One whose committer's leaf is due a refresh (a device
+/// tag, `0x8013`, stale capabilities) does carry one, and can be refused for
+/// size where this estimate said it fits; the planner splits it then.
 pub(crate) fn estimate_add_commit_json_bytes(
+    model: InviteSizeModel,
     existing_leaves: usize,
+    tree_leaf_slots: usize,
     batch_kp_lens: &[usize],
     has_admin_extension_update: bool,
 ) -> usize {
-    let total_leaves = existing_leaves.saturating_add(batch_kp_lens.len()).max(2);
-    let tree_depth = (total_leaves.ilog2() as usize).saturating_add(1);
-    let kp_bytes: usize = batch_kp_lens
-        .iter()
-        .map(|len| len.saturating_add(144))
-        .sum();
-    let update_path_bytes = tree_depth.saturating_mul(260);
+    let total_leaves = leaf_slots_after(existing_leaves, tree_leaf_slots, batch_kp_lens.len());
     let extension_bytes = if has_admin_extension_update { 512 } else { 0 };
-    let mls_bytes = 640_usize
-        .saturating_add(kp_bytes)
-        .saturating_add(update_path_bytes)
-        .saturating_add(extension_bytes);
-    group_event_json_len_bound(mls_bytes)
+    let mls_bytes = match model {
+        InviteSizeModel::Classical => {
+            let tree_depth = (total_leaves.ilog2() as usize).saturating_add(1);
+            let kp_bytes: usize = batch_kp_lens
+                .iter()
+                .map(|len| len.saturating_add(144))
+                .sum();
+            640_usize
+                .saturating_add(kp_bytes)
+                .saturating_add(tree_depth.saturating_mul(260))
+                // The committer's UpdatePath leaf carries this client's `0x8011` proof.
+                .saturating_add(V3_PROOF_LEAF_BYTES)
+        }
+        InviteSizeModel::PostQuantum => PQ_ADD_COMMIT_BASE_BYTES.saturating_add(
+            batch_kp_lens
+                .iter()
+                .map(|len| len.saturating_add(PQ_ADD_PROPOSAL_BYTES))
+                .sum(),
+        ),
+    };
+    group_event_json_len_bound(mls_bytes.saturating_add(extension_bytes))
 }
 
 /// Conservative kind-1059 gift-wrap JSON byte estimate for an inline Welcome
 /// accompanying a Commit that produces `existing_leaves + batch_kp_lens.len()`
-/// total leaves, calibrated against `founding_welcome_sizes.json`.
+/// total leaves in at least `tree_leaf_slots` slots, `existing_v3_leaves` of
+/// the existing ones carrying a `0x8011` proof, calibrated against
+/// `founding_welcome_sizes.json` and `pq_wire_sizes.json`. An invitee's
+/// KeyPackage length already counts its own leaf's proofs. Every post-quantum
+/// leaf carries `0x8011`, so that model ignores `existing_v3_leaves`.
 pub(crate) fn estimate_inline_welcome_json_bytes(
+    model: InviteSizeModel,
     existing_leaves: usize,
+    tree_leaf_slots: usize,
+    existing_v3_leaves: usize,
     batch_kp_lens: &[usize],
 ) -> usize {
     let batch_kp_count = batch_kp_lens.len();
     let total_leaves = existing_leaves.saturating_add(batch_kp_count);
-    let extra_kp: usize = batch_kp_lens
-        .iter()
-        .map(|len| len.saturating_sub(380))
-        .sum();
-    let mls_welcome_bytes = 750_usize
-        .saturating_add(total_leaves.saturating_mul(280))
-        .saturating_add(batch_kp_count.saturating_mul(120))
-        .saturating_add(extra_kp);
-    let rumor_len = 320_usize.saturating_add(mls_welcome_bytes.div_ceil(3).saturating_mul(4));
+    match model {
+        InviteSizeModel::Classical => {
+            let extra_kp: usize = batch_kp_lens
+                .iter()
+                .map(|len| len.saturating_sub(380))
+                .sum();
+            let mls_welcome_bytes = 750_usize
+                .saturating_add(total_leaves.saturating_mul(280))
+                .saturating_add(batch_kp_count.saturating_mul(120))
+                .saturating_add(extra_kp)
+                .saturating_add(existing_v3_leaves.saturating_mul(V3_PROOF_LEAF_BYTES));
+            classical_welcome_wrap_len(320, mls_welcome_bytes)
+        }
+        InviteSizeModel::PostQuantum => {
+            let new_leaves: usize = batch_kp_lens
+                .iter()
+                .map(|len| len.saturating_sub(PQ_WELCOME_KP_NOT_IN_TREE_BYTES))
+                .sum();
+            // A tree whose every parent node is set: one fewer than its
+            // leaf slots.
+            let slots = leaf_slots_after(existing_leaves, tree_leaf_slots, batch_kp_count);
+            let mls_welcome_bytes = PQ_WELCOME_BASE_BYTES
+                .saturating_add(existing_leaves.saturating_mul(PQ_WELCOME_LEAF_BYTES))
+                .saturating_add(new_leaves)
+                .saturating_add((slots - 1).saturating_mul(PQ_WELCOME_PARENT_BYTES));
+            pq_welcome_wrap_len(mls_welcome_bytes)
+        }
+    }
+}
+
+/// Conservative kind-1059 gift-wrap JSON byte estimate for a tree-free
+/// external-reference Welcome (`ratchet_tree` tag carries locators rather than
+/// embedding the MLS ratchet tree in GroupInfo).
+pub(crate) fn estimate_reference_welcome_json_bytes(
+    model: InviteSizeModel,
+    batch_kp_lens: &[usize],
+) -> usize {
+    let batch_kp_count = batch_kp_lens.len().max(1);
+    match model {
+        InviteSizeModel::Classical => {
+            let extra_kp: usize = batch_kp_lens
+                .iter()
+                .map(|len| len.saturating_sub(380))
+                .sum();
+            let mls_welcome_bytes = 965_usize
+                .saturating_add(batch_kp_count.saturating_mul(220))
+                .saturating_add(extra_kp);
+            classical_welcome_wrap_len(768, mls_welcome_bytes)
+        }
+        InviteSizeModel::PostQuantum => pq_welcome_wrap_len(
+            PQ_REFERENCE_WELCOME_BASE_BYTES
+                .saturating_add(batch_kp_count.saturating_mul(PQ_GROUP_SECRETS_BYTES))
+                .saturating_add(PQ_TREE_REFERENCE_BYTES),
+        ),
+    }
+}
+
+/// Gift-wrap length for a kind 444 rumor carrying `mls_welcome_bytes` as
+/// base64 beside `rumor_overhead` bytes of other rumor JSON.
+fn classical_welcome_wrap_len(rumor_overhead: usize, mls_welcome_bytes: usize) -> usize {
+    let rumor_len = rumor_overhead.saturating_add(mls_welcome_bytes.div_ceil(3).saturating_mul(4));
     let seal_len = SEAL_JSON_OVERHEAD.saturating_add(nip44_payload_len(rumor_len));
     WRAP_JSON_OVERHEAD.saturating_add(nip44_payload_len(seal_len))
+}
+
+/// Gift-wrap length for a post-quantum Welcome: a kind 442 `MarmotPqWelcomeV1`
+/// when the invitee's KeyPackage carries a `0x8014` wrap key, otherwise a kind
+/// 444 rumor, whichever is larger.
+fn pq_welcome_wrap_len(mls_welcome_bytes: usize) -> usize {
+    // Out of range for a Welcome: no relay takes it.
+    match transport_nostr_peeler::pq_welcome_event_len(mls_welcome_bytes, None) {
+        0 => usize::MAX,
+        pq => pq.max(classical_welcome_wrap_len(320, mls_welcome_bytes)),
+    }
 }
 
 /// Partition ordered selected invitees into sequential inline batches fitting
@@ -175,13 +340,52 @@ pub(crate) fn estimate_inline_welcome_json_bytes(
 /// singleton batch so actual runtime sizing decides whether it fits or is
 /// refused as `EventTooLarge`, without blocking valid invitees.
 pub(crate) fn plan_inline_invite_batches(
-    existing_leaves: usize,
+    tree: InviteTree,
     group_target_commit_bytes: usize,
     group_known_max_commit_bytes: Option<usize>,
     invitees: &[InviteeSizingInput],
 ) -> Vec<Vec<String>> {
+    plan_invite_batches_with_welcome_check(
+        tree,
+        group_target_commit_bytes,
+        group_known_max_commit_bytes,
+        invitees,
+        true,
+    )
+}
+
+/// Partition ordered selected invitees into sequential external-reference
+/// batches sized against both Commit relay limits and tree-free Welcome inbox
+/// limits.
+pub(crate) fn plan_reference_invite_batches(
+    tree: InviteTree,
+    group_target_commit_bytes: usize,
+    group_known_max_commit_bytes: Option<usize>,
+    invitees: &[InviteeSizingInput],
+) -> Vec<Vec<String>> {
+    plan_invite_batches_with_welcome_check(
+        tree,
+        group_target_commit_bytes,
+        group_known_max_commit_bytes,
+        invitees,
+        false,
+    )
+}
+
+fn plan_invite_batches_with_welcome_check(
+    tree: InviteTree,
+    group_target_commit_bytes: usize,
+    group_known_max_commit_bytes: Option<usize>,
+    invitees: &[InviteeSizingInput],
+    include_inline_welcome_limits: bool,
+) -> Vec<Vec<String>> {
     let mut batches: Vec<Vec<String>> = Vec::new();
-    let mut completed_leaves = existing_leaves;
+    let model = tree.model;
+    let mut completed_leaves = tree.leaves;
+    let mut completed_slots = tree.leaf_slots;
+    // Leaves an earlier batch added count as carrying `0x8011`: an estimate
+    // may run high, never low.
+    let mut completed_v3_leaves = tree.v3_leaves;
     let mut current: Vec<&InviteeSizingInput> = Vec::new();
     let mut current_kps: Vec<usize> = Vec::new();
     let mut current_has_admin = false;
@@ -193,10 +397,24 @@ pub(crate) fn plan_inline_invite_batches(
         let mut tentative_kps = current_kps.clone();
         tentative_kps.extend_from_slice(&invitee.kp_lens);
         let tentative_has_admin = current_has_admin || invitee.initial_admin;
-        let tentative_commit =
-            estimate_add_commit_json_bytes(completed_leaves, &tentative_kps, tentative_has_admin);
-        let tentative_welcome =
-            estimate_inline_welcome_json_bytes(completed_leaves, &tentative_kps);
+        let tentative_commit = estimate_add_commit_json_bytes(
+            model,
+            completed_leaves,
+            completed_slots,
+            &tentative_kps,
+            tentative_has_admin,
+        );
+        let tentative_welcome = if include_inline_welcome_limits {
+            estimate_inline_welcome_json_bytes(
+                model,
+                completed_leaves,
+                completed_slots,
+                completed_v3_leaves,
+                &tentative_kps,
+            )
+        } else {
+            estimate_reference_welcome_json_bytes(model, &tentative_kps)
+        };
 
         let tentative_count = current.len() + 1;
         let fits_group = if tentative_count == 1 {
@@ -225,7 +443,10 @@ pub(crate) fn plan_inline_invite_batches(
         }
 
         if !current.is_empty() {
+            completed_slots =
+                leaf_slots_after(completed_leaves, completed_slots, current_kps.len());
             completed_leaves = completed_leaves.saturating_add(current_kps.len());
+            completed_v3_leaves = completed_v3_leaves.saturating_add(current_kps.len());
             batches.push(
                 current
                     .iter()
@@ -238,17 +459,32 @@ pub(crate) fn plan_inline_invite_batches(
         }
 
         let single_commit = estimate_add_commit_json_bytes(
+            model,
             completed_leaves,
+            completed_slots,
             &invitee.kp_lens,
             invitee.initial_admin,
         );
-        let single_welcome = estimate_inline_welcome_json_bytes(completed_leaves, &invitee.kp_lens);
+        let single_welcome = if include_inline_welcome_limits {
+            estimate_inline_welcome_json_bytes(
+                model,
+                completed_leaves,
+                completed_slots,
+                completed_v3_leaves,
+                &invitee.kp_lens,
+            )
+        } else {
+            estimate_reference_welcome_json_bytes(model, &invitee.kp_lens)
+        };
         let inbox_max = invitee
             .inbox_known_max_welcome_bytes
             .unwrap_or(invitee.inbox_target_welcome_bytes)
             .max(invitee.inbox_target_welcome_bytes);
         if single_commit > group_max || single_welcome > inbox_max {
+            completed_slots =
+                leaf_slots_after(completed_leaves, completed_slots, invitee.kp_lens.len());
             completed_leaves = completed_leaves.saturating_add(invitee.kp_lens.len());
+            completed_v3_leaves = completed_v3_leaves.saturating_add(invitee.kp_lens.len());
             batches.push(vec![invitee.account_id_hex.clone()]);
             continue;
         }
@@ -386,9 +622,20 @@ fn member_failure_from_app_error(error: &AppError) -> Option<StoredInvitePlanMem
             artifact: *artifact,
             size_class: *size_class,
         }),
+        AppError::RatchetTreeBlobUploadFailed => {
+            Some(StoredInvitePlanMemberFailure::BlobUploadFailed)
+        }
         AppError::NoUsableRelay => Some(StoredInvitePlanMemberFailure::NoUsableRelay),
         AppError::GroupDisbanding(_) | AppError::GroupRemoved(_) => {
             Some(StoredInvitePlanMemberFailure::GroupTerminal)
+        }
+        other
+            if matches!(
+                other.as_engine_error(),
+                Some(EngineError::MissingRequiredCapabilities { .. })
+            ) =>
+        {
+            Some(StoredInvitePlanMemberFailure::MissingRequiredCapabilities)
         }
         other if is_not_group_admin_error(other) => {
             Some(StoredInvitePlanMemberFailure::NotGroupAdmin)
@@ -413,6 +660,14 @@ fn app_error_from_member_failure(
             artifact,
             size_class,
         },
+        StoredInvitePlanMemberFailure::BlobUploadFailed => AppError::RatchetTreeBlobUploadFailed,
+        StoredInvitePlanMemberFailure::MissingRequiredCapabilities => {
+            SessionError::from(EngineError::MissingRequiredCapabilities {
+                required: Box::default(),
+                had: Box::default(),
+            })
+            .into()
+        }
         StoredInvitePlanMemberFailure::NoUsableRelay => AppError::NoUsableRelay,
         StoredInvitePlanMemberFailure::NotGroupAdmin => {
             SessionError::from(EngineError::NotGroupAdmin {
@@ -474,6 +729,8 @@ fn resolution_status_from_member_failure(
             Some(MemberResolutionStatus::Incomplete)
         }
         StoredInvitePlanMemberFailure::EventTooLarge { .. }
+        | StoredInvitePlanMemberFailure::BlobUploadFailed
+        | StoredInvitePlanMemberFailure::MissingRequiredCapabilities
         | StoredInvitePlanMemberFailure::NoUsableRelay
         | StoredInvitePlanMemberFailure::NotGroupAdmin
         | StoredInvitePlanMemberFailure::GroupTerminal
@@ -550,6 +807,15 @@ struct DrivePlanOutcome {
     last_maintenance_disposition: cgka_traits::SendMaintenanceDisposition,
 }
 
+/// How `invite_members_with_plan` should execute an invite call.
+pub(crate) enum InviteExecutionPlan {
+    SingleCommit(OutboundRatchetTreeMode),
+    DurablePlan {
+        batches: Vec<StoredInvitePlanBatch>,
+        initial_kps: HashMap<String, Vec<KeyPackage>>,
+    },
+}
+
 /// Shared outcome of staging and publishing a single MLS `Add` Commit for
 /// either the fast path or a durable invite plan batch.
 pub(crate) enum StagedInviteCommitOutcome {
@@ -577,10 +843,11 @@ impl AppClient {
         let storage = self.app.account_storage(&self.state.label)?.app_storage();
         match group_id {
             Some(group_id) => {
-                if !self.host_may_see_group(group_id) {
+                let resolved = self.resolve_group_id(group_id)?;
+                if !self.host_may_see_group(&resolved) {
                     return Ok(Vec::new());
                 }
-                let group_id_hex = hex::encode(group_id.as_slice());
+                let group_id_hex = hex::encode(resolved.as_slice());
                 Ok(storage
                     .list_invite_plans_for_group(&group_id_hex)?
                     .into_iter()
@@ -696,53 +963,277 @@ impl AppClient {
         Ok(storage.has_active_invite_plan_for_group(&group_id_hex)?)
     }
 
-    /// Decide whether a validated `invite_members` call should create a durable
-    /// batched invite plan or use the existing single-Commit fast path.
-    pub(crate) async fn maybe_plan_durable_inline_invite(
+    /// Whether every KeyPackage for one invitee advertises `0xF2E1`.
+    pub(crate) fn account_supports_ratchet_tree_reference(
+        &self,
+        kps: &[KeyPackage],
+    ) -> Result<bool, AppError> {
+        if kps.is_empty() {
+            return Ok(false);
+        }
+        for kp in kps {
+            if !self
+                .runtime
+                .key_package_supports_ratchet_tree_reference(kp)?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The inline-Welcome size above which an invite to `recipients` uses a
+    /// referenced ratchet tree: the app's inline threshold, capped at the
+    /// unknown-relay floor when any recipient's inbox relay limit is unknown,
+    /// the size above which a commit there is refused.
+    pub(crate) fn inline_welcome_threshold_for(&self, recipients: &[MemberId]) -> usize {
+        let threshold = self.app.ratchet_tree_inline_threshold_bytes();
+        let limits = self.adapter.event_size_limits();
+        let any_unknown = recipients.iter().any(|recipient| {
+            self.routing.inbox_target(recipient).map_or(true, |target| {
+                let endpoints = limits.publish_endpoints(&target);
+                limit_bounds_for_endpoints(limits.as_ref(), &endpoints)
+                    .known_max_bytes
+                    .is_none()
+            })
+        });
+        if any_unknown {
+            threshold.min(COMMIT_SIZE_FLOOR_BYTES)
+        } else {
+            threshold
+        }
+    }
+
+    /// Check whether inline Welcomes for `key_packages` into `group_id` would
+    /// exceed the inline threshold (see [`Self::inline_welcome_threshold_for`])
+    /// or any invitee's known inbox relay limit, and whether inline delivery
+    /// still fits known relay limits.
+    ///
+    /// Returns `(exceeds_threshold_or_limit, fits_relay_limits)`.
+    pub(crate) async fn inline_invite_needs_reference_mode(
+        &mut self,
+        group_id: &GroupId,
+        key_packages: &[KeyPackage],
+        initial_admins: &[MemberId],
+    ) -> Result<(bool, bool), AppError> {
+        if key_packages.is_empty() {
+            return Ok((false, true));
+        }
+        let (recipient_strs, recipients) = unique_key_package_recipients(key_packages)?;
+        self.warm_limits_for_group_and_accounts(
+            group_id,
+            recipient_strs.iter().map(String::as_str),
+        )
+        .await;
+
+        if let Ok((welcomes, _all_cap)) = self.runtime.measure_inline_invite_welcomes(
+            group_id,
+            key_packages.to_vec(),
+            initial_admins.to_vec(),
+        ) && !welcomes.is_empty()
+        {
+            let max_sealed_len = welcomes
+                .iter()
+                .map(|welcome| self.runtime.sealed_welcome_len(welcome))
+                .max()
+                .unwrap_or(0);
+            let relay_oversized = self
+                .runtime
+                .welcome_oversized_for_relays(&recipients, &welcomes)
+                .await
+                .is_some();
+            let exceeds = max_sealed_len > self.inline_welcome_threshold_for(&recipients);
+            return Ok((exceeds || relay_oversized, !relay_oversized));
+        }
+
+        // Fallback estimate when the engine cannot stage a dry Add momentarily.
+        let tree = self.invite_tree(group_id)?;
+        let kp_lens: Vec<usize> = key_packages.iter().map(|kp| kp.bytes.len()).collect();
+        let est_welcome = estimate_inline_welcome_json_bytes(
+            tree.model,
+            tree.leaves,
+            tree.leaf_slots,
+            tree.v3_leaves,
+            &kp_lens,
+        );
+        let limits = self.adapter.event_size_limits();
+        let mut relay_oversized = false;
+        for recipient in &recipients {
+            if let Ok(target) = self.routing.inbox_target(recipient) {
+                let endpoints = limits.publish_endpoints(&target);
+                let bounds = limit_bounds_for_endpoints(limits.as_ref(), &endpoints);
+                let max_allowed = bounds
+                    .known_max_bytes
+                    .unwrap_or(bounds.target_bytes)
+                    .max(bounds.target_bytes);
+                if est_welcome > max_allowed {
+                    relay_oversized = true;
+                    break;
+                }
+            }
+        }
+        let exceeds = est_welcome > self.inline_welcome_threshold_for(&recipients);
+        Ok((exceeds || relay_oversized, !relay_oversized))
+    }
+
+    /// Decide whether a validated `invite_members` call should execute as a
+    /// single inline/reference Commit or persist a durable (possibly mixed or
+    /// batched) invite plan (`R7`, `#3516` PR 5).
+    pub(crate) async fn maybe_plan_durable_invite(
         &mut self,
         group_id: &GroupId,
         initial_admins: &[MemberId],
         key_packages: &[KeyPackage],
         member_outcomes: &[MemberResolutionOutcome],
         has_active_plan: bool,
-    ) -> Result<Option<(Vec<Vec<String>>, HashMap<String, Vec<KeyPackage>>)>, AppError> {
+    ) -> Result<InviteExecutionPlan, AppError> {
         let kps_by_account = self.group_key_packages_by_account(key_packages)?;
-        if kps_by_account.len() <= 1 && !has_active_plan {
-            return Ok(None);
+        let (exceeds_threshold, _fits_relays) = self
+            .inline_invite_needs_reference_mode(group_id, key_packages, initial_admins)
+            .await?;
+
+        let mut legacy_outcomes = Vec::new();
+        let mut capable_outcomes = Vec::new();
+        let mut seen = HashSet::new();
+        for outcome in member_outcomes {
+            if outcome.status != MemberResolutionStatus::Selected {
+                continue;
+            }
+            let acct = outcome.account_id_hex.to_ascii_lowercase();
+            if !seen.insert(acct.clone()) {
+                continue;
+            }
+            let capable = kps_by_account
+                .get(&acct)
+                .map(|kps| self.account_supports_ratchet_tree_reference(kps))
+                .transpose()?
+                .unwrap_or(false);
+            if capable {
+                capable_outcomes.push(outcome.clone());
+            } else {
+                legacy_outcomes.push(outcome.clone());
+            }
         }
 
-        self.warm_limits_for_group_and_accounts(
-            group_id,
-            kps_by_account.keys().map(String::as_str),
-        )
-        .await;
-        let batches = self.build_inline_invite_batches(
+        let has_upload_endpoints = !self
+            .ratchet_tree_upload_endpoints(Some(group_id))
+            .is_empty();
+
+        if kps_by_account.len() <= 1 && !has_active_plan {
+            let mode = if has_upload_endpoints
+                && !capable_outcomes.is_empty()
+                && legacy_outcomes.is_empty()
+                && exceeds_threshold
+            {
+                OutboundRatchetTreeMode::ExternalReference
+            } else {
+                OutboundRatchetTreeMode::Inline
+            };
+            return Ok(InviteExecutionPlan::SingleCommit(mode));
+        }
+
+        let inline_batches = self.build_inline_invite_batches(
             group_id,
             initial_admins,
             member_outcomes,
             &kps_by_account,
         )?;
-        if batches.len() > 1 || has_active_plan {
-            Ok(Some((batches, kps_by_account)))
+
+        if has_upload_endpoints
+            && legacy_outcomes.is_empty()
+            && !capable_outcomes.is_empty()
+            && exceeds_threshold
+        {
+            let ref_batches = self.build_reference_invite_batches(
+                group_id,
+                initial_admins,
+                member_outcomes,
+                &kps_by_account,
+            )?;
+            if ref_batches.len() <= 1 && !has_active_plan {
+                return Ok(InviteExecutionPlan::SingleCommit(
+                    OutboundRatchetTreeMode::ExternalReference,
+                ));
+            }
+            let batches = ref_batches
+                .into_iter()
+                .map(|members| StoredInvitePlanBatch {
+                    members,
+                    tree_mode: StoredInviteTreeMode::Reference,
+                })
+                .collect();
+            return Ok(InviteExecutionPlan::DurablePlan {
+                batches,
+                initial_kps: kps_by_account,
+            });
+        }
+
+        if has_upload_endpoints
+            && !legacy_outcomes.is_empty()
+            && !capable_outcomes.is_empty()
+            && (exceeds_threshold || inline_batches.len() > 1)
+        {
+            // Mixed-capability invites whose inline Welcome needs a reference
+            // (`inline_invite_needs_reference_mode`), or that need several
+            // inline batches, split by capability into sequential Commits,
+            // inline ones first (R7).
+            let mut batches = Vec::new();
+            for members in self.build_inline_invite_batches(
+                group_id,
+                initial_admins,
+                &legacy_outcomes,
+                &kps_by_account,
+            )? {
+                batches.push(StoredInvitePlanBatch {
+                    members,
+                    tree_mode: StoredInviteTreeMode::Inline,
+                });
+            }
+            for members in self.build_reference_invite_batches(
+                group_id,
+                initial_admins,
+                &capable_outcomes,
+                &kps_by_account,
+            )? {
+                batches.push(StoredInvitePlanBatch {
+                    members,
+                    tree_mode: StoredInviteTreeMode::Reference,
+                });
+            }
+            return Ok(InviteExecutionPlan::DurablePlan {
+                batches,
+                initial_kps: kps_by_account,
+            });
+        }
+
+        if inline_batches.len() > 1 || has_active_plan {
+            let batches = inline_batches
+                .into_iter()
+                .map(|members| StoredInvitePlanBatch {
+                    members,
+                    tree_mode: StoredInviteTreeMode::Inline,
+                })
+                .collect();
+            Ok(InviteExecutionPlan::DurablePlan {
+                batches,
+                initial_kps: kps_by_account,
+            })
         } else {
-            Ok(None)
+            Ok(InviteExecutionPlan::SingleCommit(
+                OutboundRatchetTreeMode::Inline,
+            ))
         }
     }
 
-    /// Persist a durable batched invite plan from resolved member outcomes and
-    /// drive as many ready batches synchronously as `MAX_BATCHES_PER_INVITE_CALL`
-    /// and relay confirmations allow.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn start_and_run_durable_invite_plan(
-        &mut self,
+    /// Persist a durable [`StoredInvitePlan`] before staging batch 1.
+    pub(crate) fn persist_invite_plan(
+        &self,
         group_id: &GroupId,
-        initial_admins: Vec<MemberId>,
-        mut member_outcomes: Vec<MemberResolutionOutcome>,
-        batches: Vec<Vec<String>>,
-        initial_resolved_kps: HashMap<String, Vec<KeyPackage>>,
-        has_active_plan: bool,
-        telemetry: Option<&PerformanceRecorder>,
-    ) -> Result<AppInviteMembersOutcome, AppError> {
+        source: StoredInvitePlanSource,
+        initial_admins: &[MemberId],
+        member_outcomes: &[MemberResolutionOutcome],
+        pending_batches: Vec<StoredInvitePlanBatch>,
+    ) -> Result<StoredInvitePlan, AppError> {
         let storage = self.app.account_storage(&self.state.label)?.app_storage();
         let group_id_hex = hex::encode(group_id.as_slice());
         let created_ms = now_ms();
@@ -750,10 +1241,19 @@ impl AppClient {
             .iter()
             .map(|admin| hex::encode(admin.as_slice()))
             .collect();
+        let batch_mode_by_account: HashMap<&str, StoredInviteTreeMode> = pending_batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .members
+                    .iter()
+                    .map(move |acct| (acct.as_str(), batch.tree_mode))
+            })
+            .collect();
 
         let mut members = Vec::with_capacity(member_outcomes.len());
         let mut seen_accounts = HashSet::with_capacity(member_outcomes.len());
-        for outcome in &member_outcomes {
+        for outcome in member_outcomes {
             let account_id_hex = outcome.account_id_hex.to_ascii_lowercase();
             if !seen_accounts.insert(account_id_hex.clone()) {
                 continue;
@@ -762,28 +1262,24 @@ impl AppClient {
                 Some(failure) => StoredInvitePlanMemberStatus::Failed(failure),
                 None => StoredInvitePlanMemberStatus::Pending,
             };
+            let tree_mode = batch_mode_by_account
+                .get(account_id_hex.as_str())
+                .copied()
+                .unwrap_or(StoredInviteTreeMode::Inline);
             members.push(StoredInvitePlanMember {
                 position: u32::try_from(members.len()).unwrap_or(u32::MAX),
                 account_id_hex: account_id_hex.clone(),
                 initial_admin: admin_set.contains(&account_id_hex),
-                tree_mode: StoredInviteTreeMode::Inline,
+                tree_mode,
                 status,
                 updated_at_ms: created_ms,
             });
         }
 
-        let pending_batches: Vec<StoredInvitePlanBatch> = batches
-            .into_iter()
-            .map(|batch_members| StoredInvitePlanBatch {
-                members: batch_members,
-                tree_mode: StoredInviteTreeMode::Inline,
-            })
-            .collect();
-
         let mut plan = StoredInvitePlan {
             plan_id: new_invite_plan_id(),
-            group_id_hex: group_id_hex.clone(),
-            source: StoredInvitePlanSource::Invite,
+            group_id_hex,
+            source,
             status: StoredInvitePlanStatus::Active,
             held_reason: None,
             created_at_ms: created_ms,
@@ -799,6 +1295,33 @@ impl AppClient {
         };
         recompute_plan_status(&mut plan);
         storage.create_invite_plan(&plan)?;
+        Ok(plan)
+    }
+
+    /// Persist a durable batched invite plan from resolved member outcomes and
+    /// drive as many ready batches synchronously as `MAX_BATCHES_PER_INVITE_CALL`
+    /// and relay confirmations allow.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each input is a separate option of the invite plan it starts"
+    )]
+    pub(crate) async fn start_and_run_durable_invite_plan(
+        &mut self,
+        group_id: &GroupId,
+        initial_admins: Vec<MemberId>,
+        mut member_outcomes: Vec<MemberResolutionOutcome>,
+        pending_batches: Vec<StoredInvitePlanBatch>,
+        initial_resolved_kps: HashMap<String, Vec<KeyPackage>>,
+        has_active_plan: bool,
+        telemetry: Option<&PerformanceRecorder>,
+    ) -> Result<AppInviteMembersOutcome, AppError> {
+        let mut plan = self.persist_invite_plan(
+            group_id,
+            StoredInvitePlanSource::Invite,
+            &initial_admins,
+            &member_outcomes,
+            pending_batches,
+        )?;
         tracing::info!(
             target: "marmot_app::client",
             method = "start_and_run_durable_invite_plan",
@@ -935,6 +1458,20 @@ impl AppClient {
             }
             if selected_accounts.len() > 1 {
                 let initial_kps = self.group_key_packages_by_account(&fallback_kps)?;
+                let exceeds = self
+                    .inline_invite_needs_reference_mode(group_id, &fallback_kps, &fallback_admins)
+                    .await
+                    .is_ok_and(|(exceeds, _)| exceeds);
+                let all_capable = fallback_kps.iter().all(|kp| {
+                    self.runtime
+                        .key_package_supports_ratchet_tree_reference(kp)
+                        .unwrap_or(false)
+                });
+                let tree_mode = if exceeds && all_capable {
+                    StoredInviteTreeMode::Reference
+                } else {
+                    StoredInviteTreeMode::Inline
+                };
                 let mid = selected_accounts.len() / 2;
                 let (left, right) = selected_accounts.split_at(mid);
                 return self
@@ -942,7 +1479,16 @@ impl AppClient {
                         group_id,
                         fallback_admins,
                         member_outcomes,
-                        vec![left.to_vec(), right.to_vec()],
+                        vec![
+                            StoredInvitePlanBatch {
+                                members: left.to_vec(),
+                                tree_mode,
+                            },
+                            StoredInvitePlanBatch {
+                                members: right.to_vec(),
+                                tree_mode,
+                            },
+                        ],
                         initial_kps,
                         has_active_plan,
                         telemetry,
@@ -973,7 +1519,8 @@ impl AppClient {
             return Ok(0);
         }
         self.app.ensure_storage_open("durable invite plans")?;
-        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let account_storage = self.app.account_storage(&self.state.label)?;
+        let storage = account_storage.app_storage();
         let active_plans = storage.list_active_invite_plans()?;
         if active_plans.is_empty() {
             return Ok(0);
@@ -1007,6 +1554,16 @@ impl AppClient {
                 continue;
             };
             let group_id = GroupId::new(group_bytes);
+            if plan.source == StoredInvitePlanSource::FoundingCreate
+                && plan.in_flight.is_none()
+                && matches!(
+                    cgka_traits::storage::GroupStorage::get_group(&account_storage, &group_id),
+                    Err(cgka_traits::StorageError::NotFound)
+                )
+            {
+                let _ = storage.delete_invite_plan(&plan.plan_id);
+                continue;
+            }
             if !self.host_may_see_group(&group_id) {
                 continue;
             }
@@ -1146,7 +1703,10 @@ impl AppClient {
         Ok(outcome)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "plan state and per-call driving limits stay separate"
+    )]
     async fn drive_invite_plan_inner(
         &mut self,
         group_id: &GroupId,
@@ -1467,6 +2027,36 @@ impl AppClient {
                 return Err(AppError::Publish("injected pre-batch failure".into()));
             }
 
+            let mut effective_tree_mode = next_batch.tree_mode;
+            if effective_tree_mode == StoredInviteTreeMode::Reference {
+                let mut legacy_accounts = Vec::new();
+                let mut capable_accounts = Vec::new();
+                for acct in &ready_accounts {
+                    let supports = kps_by_account.get(acct).is_some_and(|kps| {
+                        self.account_supports_ratchet_tree_reference(kps)
+                            .unwrap_or(false)
+                    });
+                    if supports {
+                        capable_accounts.push(acct.clone());
+                    } else {
+                        legacy_accounts.push(acct.clone());
+                    }
+                }
+                if !legacy_accounts.is_empty() {
+                    if !capable_accounts.is_empty() {
+                        plan.pending_batches.insert(
+                            0,
+                            StoredInvitePlanBatch {
+                                members: capable_accounts,
+                                tree_mode: StoredInviteTreeMode::Reference,
+                            },
+                        );
+                        ready_accounts = legacy_accounts;
+                    }
+                    effective_tree_mode = StoredInviteTreeMode::Inline;
+                }
+            }
+
             // Refresh routing, warm limits, and recheck multi-member batches
             // against live tree leaf count (tree grew since earlier batches).
             // Singletons bypass pre-batch splitting so runtime measurement
@@ -1497,19 +2087,27 @@ impl AppClient {
                         batch_admin_ids.push(MemberId::new(bytes));
                     }
                 }
-                let rechecked_batches = self.build_inline_invite_batches(
-                    group_id,
-                    &batch_admin_ids,
-                    &pseudo_outcomes,
-                    &kps_by_account,
-                )?;
+                let rechecked_batches = match effective_tree_mode {
+                    StoredInviteTreeMode::Inline => self.build_inline_invite_batches(
+                        group_id,
+                        &batch_admin_ids,
+                        &pseudo_outcomes,
+                        &kps_by_account,
+                    )?,
+                    StoredInviteTreeMode::Reference => self.build_reference_invite_batches(
+                        group_id,
+                        &batch_admin_ids,
+                        &pseudo_outcomes,
+                        &kps_by_account,
+                    )?,
+                };
                 if rechecked_batches.len() > 1 {
                     let mut iter = rechecked_batches.into_iter();
                     ready_accounts = iter.next().unwrap_or_default();
                     let remaining_tail: Vec<StoredInvitePlanBatch> = iter
                         .map(|members| StoredInvitePlanBatch {
                             members,
-                            tree_mode: next_batch.tree_mode,
+                            tree_mode: effective_tree_mode,
                         })
                         .collect();
                     for tail_batch in remaining_tail.into_iter().rev() {
@@ -1534,6 +2132,17 @@ impl AppClient {
                 }
             }
 
+            let batch_tree_mode = if effective_tree_mode == StoredInviteTreeMode::Reference
+                && self
+                    .inline_invite_needs_reference_mode(group_id, &batch_kps, &batch_admins)
+                    .await
+                    .is_ok_and(|(exceeds, _)| exceeds)
+            {
+                OutboundRatchetTreeMode::ExternalReference
+            } else {
+                OutboundRatchetTreeMode::Inline
+            };
+
             // Stage + publish strictly one batch at a time.
             let pre_send_sync_started_at = PerformanceTimer::start();
             let pre_send_sync = self.sync_runtime_group_for_send(Some(group_id)).await;
@@ -1552,7 +2161,10 @@ impl AppClient {
             plan.in_flight = Some(StoredInvitePlanInFlight {
                 batch_seq,
                 state: StoredInvitePlanInFlightState::Staging,
-                tree_mode: next_batch.tree_mode,
+                tree_mode: match batch_tree_mode {
+                    OutboundRatchetTreeMode::Inline => StoredInviteTreeMode::Inline,
+                    OutboundRatchetTreeMode::ExternalReference => StoredInviteTreeMode::Reference,
+                },
                 commit_id_hex: None,
                 members: ready_accounts.clone(),
                 initial_admins: batch_admin_hexes,
@@ -1593,10 +2205,11 @@ impl AppClient {
             let stage_result = match injected_stage_error {
                 Some(error) => Err(error),
                 None => {
-                    self.stage_and_publish_invite_commit(
+                    self.stage_and_publish_invite_commit_with_mode(
                         group_id,
                         batch_kps,
                         batch_admins,
+                        batch_tree_mode,
                         &audit_context,
                         telemetry,
                         |commit_id_hex| {
@@ -1630,7 +2243,7 @@ impl AppClient {
                         let bisected = self.handle_reactive_size_refusal(
                             plan,
                             ready_accounts,
-                            next_batch.tree_mode,
+                            effective_tree_mode,
                             artifact,
                             size_class,
                             &mut remaining_bisect_budget,
@@ -1643,7 +2256,7 @@ impl AppClient {
                     if self.handle_non_size_stage_or_publish_error(
                         plan,
                         ready_accounts,
-                        next_batch.tree_mode,
+                        effective_tree_mode,
                         &refused_err,
                     )? {
                         continue;
@@ -1668,7 +2281,7 @@ impl AppClient {
                         let bisected = self.handle_reactive_size_refusal(
                             plan,
                             ready_accounts,
-                            next_batch.tree_mode,
+                            effective_tree_mode,
                             artifact,
                             size_class,
                             &mut remaining_bisect_budget,
@@ -1681,7 +2294,7 @@ impl AppClient {
                     if self.handle_non_size_stage_or_publish_error(
                         plan,
                         ready_accounts,
-                        next_batch.tree_mode,
+                        effective_tree_mode,
                         &error,
                     )? {
                         continue;
@@ -1710,6 +2323,7 @@ impl AppClient {
                         telemetry,
                     );
                     let _ = self.deliver_stashed_batch_welcomes(telemetry).await;
+                    self.note_ratchet_tree_custody_changed();
 
                     let ts = now_ms();
                     for acct in &ready_accounts {
@@ -1741,7 +2355,7 @@ impl AppClient {
                     if self.handle_non_size_stage_or_publish_error(
                         plan,
                         ready_accounts,
-                        next_batch.tree_mode,
+                        effective_tree_mode,
                         &error,
                     )? {
                         continue;
@@ -1754,18 +2368,129 @@ impl AppClient {
         Ok(())
     }
 
-    /// Stage and publish a single inline `Add` Commit + staged Welcomes,
-    /// invoking `on_staged(commit_id_hex)` after the commit is prepared and
-    /// before any relay publish begins. Shared by the single-Commit fast path
-    /// and durable batched invite plans.
-    pub(crate) async fn stage_and_publish_invite_commit(
+    /// Stage and publish a single `Add` Commit using either inline or external
+    /// Blossom ratchet-tree delivery (`R5`, `R7`), falling back to inline if a
+    /// pre-publish Blossom upload fails while inline still fits relay limits.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "passes group, invitees, admins, tree mode, audit context, telemetry, and staging callback"
+    )]
+    pub(crate) async fn stage_and_publish_invite_commit_with_mode(
         &mut self,
         group_id: &GroupId,
         key_packages: Vec<KeyPackage>,
         initial_admins: Vec<MemberId>,
+        ratchet_tree_mode: OutboundRatchetTreeMode,
         audit_context: &AuditEventContext,
         telemetry: Option<&PerformanceRecorder>,
-        on_staged: impl FnOnce(&str) -> Result<(), AppError>,
+        mut on_staged: impl FnMut(&str) -> Result<(), AppError>,
+    ) -> Result<StagedInviteCommitOutcome, AppError> {
+        let effective_mode = if ratchet_tree_mode == OutboundRatchetTreeMode::ExternalReference
+            && self
+                .ratchet_tree_upload_endpoints(Some(group_id))
+                .is_empty()
+        {
+            OutboundRatchetTreeMode::Inline
+        } else {
+            ratchet_tree_mode
+        };
+        match effective_mode {
+            OutboundRatchetTreeMode::Inline => {
+                self.stage_and_publish_invite_commit_in_mode(
+                    group_id,
+                    key_packages,
+                    initial_admins,
+                    OutboundRatchetTreeMode::Inline,
+                    audit_context,
+                    telemetry,
+                    on_staged,
+                )
+                .await
+            }
+            OutboundRatchetTreeMode::ExternalReference => {
+                let fallback_inputs = (key_packages.clone(), initial_admins.clone());
+                let outcome = self
+                    .stage_and_publish_invite_commit_in_mode(
+                        group_id,
+                        key_packages,
+                        initial_admins,
+                        OutboundRatchetTreeMode::ExternalReference,
+                        audit_context,
+                        telemetry,
+                        &mut on_staged,
+                    )
+                    .await?;
+                if matches!(
+                    outcome,
+                    StagedInviteCommitOutcome::Refused(AppError::RatchetTreeBlobUploadFailed)
+                ) {
+                    let (_, inline_fits_relays) = self
+                        .inline_invite_needs_reference_mode(
+                            group_id,
+                            &fallback_inputs.0,
+                            &fallback_inputs.1,
+                        )
+                        .await
+                        .unwrap_or((true, false));
+                    if inline_fits_relays {
+                        let fallback = self
+                            .stage_and_publish_invite_commit_in_mode(
+                                group_id,
+                                fallback_inputs.0,
+                                fallback_inputs.1,
+                                OutboundRatchetTreeMode::Inline,
+                                audit_context,
+                                telemetry,
+                                on_staged,
+                            )
+                            .await?;
+                        return match fallback {
+                            StagedInviteCommitOutcome::Refused(AppError::EventTooLarge {
+                                ..
+                            })
+                            | StagedInviteCommitOutcome::PublishFailed {
+                                error: AppError::EventTooLarge { .. },
+                                ..
+                            } => Ok(StagedInviteCommitOutcome::Refused(
+                                AppError::RatchetTreeBlobUploadFailed,
+                            )),
+                            other => Ok(other),
+                        };
+                    }
+                }
+                Ok(outcome)
+            }
+        }
+    }
+
+    async fn abort_staged_reference_invite_commit(
+        &mut self,
+        prepared: PreparedSessionCommit,
+        push_snapshot: &mut Option<super::push::RecordedPushSnapshot>,
+    ) {
+        let _ = self
+            .runtime
+            .rollback_prepared_session_commit(prepared)
+            .await;
+        if let Some(snapshot) = push_snapshot.take() {
+            self.restore_push_snapshot_owed(snapshot);
+        }
+        self.note_ratchet_tree_custody_changed();
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "passes group, invitees, admins, resolved tree mode, audit context, telemetry, and staging callback"
+    )]
+    async fn stage_and_publish_invite_commit_in_mode(
+        &mut self,
+        group_id: &GroupId,
+        key_packages: Vec<KeyPackage>,
+        initial_admins: Vec<MemberId>,
+        ratchet_tree_mode: OutboundRatchetTreeMode,
+        audit_context: &AuditEventContext,
+        telemetry: Option<&PerformanceRecorder>,
+        mut on_staged: impl FnMut(&str) -> Result<(), AppError>,
     ) -> Result<StagedInviteCommitOutcome, AppError> {
         let _ = self.runtime.ensure_group_hydrated(group_id);
         let mut push_snapshot = match self.runtime.epoch_state(group_id) {
@@ -1780,22 +2505,32 @@ impl AppClient {
             None => None,
         };
 
+        let upload_endpoints = if ratchet_tree_mode == OutboundRatchetTreeMode::ExternalReference {
+            self.ratchet_tree_upload_endpoints(Some(group_id))
+        } else {
+            Vec::new()
+        };
         let engine_publish_started_at = PerformanceTimer::start();
         let commit_result = self
             .runtime
-            .confirm_host_change_without_publish_with_audit_context(
+            .confirm_host_change_without_publish_with_ratchet_tree_mode_and_audit_context(
                 SendIntent::Invite {
                     group_id: group_id.clone(),
                     key_packages,
                     initial_admins,
                 },
+                ratchet_tree_mode,
+                &upload_endpoints,
                 audit_context.clone(),
             )
             .await
             .map_err(AppError::from);
 
         let adds_leaves = match &commit_result {
-            Ok(PreparedSessionSend::Commit(prepared)) => !prepared.welcomes().is_empty(),
+            Ok(PreparedSessionSend::Commit(prepared)) => {
+                !prepared.welcomes().is_empty()
+                    || ratchet_tree_mode == OutboundRatchetTreeMode::ExternalReference
+            }
             Ok(PreparedSessionSend::Queued(_)) => true,
             Ok(PreparedSessionSend::Refused(_)) | Err(_) => false,
         };
@@ -1820,6 +2555,7 @@ impl AppClient {
                     engine_publish_started_at.elapsed(),
                     queued.is_ok(),
                 );
+                self.note_ratchet_tree_custody_changed();
                 return Ok(StagedInviteCommitOutcome::Queued(
                     send_summary_from_effects(&queued?),
                 ));
@@ -1838,6 +2574,7 @@ impl AppClient {
                     engine_publish_started_at.elapsed(),
                     false,
                 );
+                self.note_ratchet_tree_custody_changed();
                 return Ok(StagedInviteCommitOutcome::Refused(refused_err));
             }
             Err(error) => {
@@ -1857,8 +2594,8 @@ impl AppClient {
             }
             _ => None,
         };
-        let (session_effects, welcomes) = prepared.into_effects_and_welcomes();
-        let commit_id = session_effects
+        let commit_id = prepared
+            .effects()
             .publish
             .iter()
             .find_map(|work| match work {
@@ -1872,6 +2609,82 @@ impl AppClient {
             })?;
         let commit_id_hex = hex::encode(commit_id.as_slice());
 
+        if ratchet_tree_mode == OutboundRatchetTreeMode::ExternalReference {
+            let blob = match self
+                .runtime
+                .outbound_ratchet_tree_blob_for_commit(group_id, &commit_id)?
+            {
+                Some(blob) => blob,
+                None => {
+                    self.abort_staged_reference_invite_commit(prepared, &mut push_snapshot)
+                        .await;
+                    return Err(AppError::from(SessionError::from(EngineError::Backend(
+                        "staged external invite missing outbound ratchet_tree blob".into(),
+                    ))));
+                }
+            };
+            match self
+                .upload_ratchet_tree_blob_to_endpoints(&upload_endpoints, &blob)
+                .await
+            {
+                Ok(locators) => {
+                    if let Err(err) = self
+                        .runtime
+                        .attach_staged_ratchet_tree_locators(&blob.blob_sha256, &locators)
+                    {
+                        self.abort_staged_reference_invite_commit(prepared, &mut push_snapshot)
+                            .await;
+                        return Err(err.into());
+                    }
+                    match self
+                        .runtime
+                        .validate_prepared_reference_invite_before_publish(
+                            &prepared,
+                            &blob.blob_sha256,
+                        )
+                        .await
+                    {
+                        Ok(None) => {}
+                        Ok(Some(oversized)) => {
+                            self.abort_staged_reference_invite_commit(prepared, &mut push_snapshot)
+                                .await;
+                            record_app_performance(
+                                telemetry,
+                                AppPerformanceOperation::GroupInviteEnginePublish,
+                                engine_publish_started_at.elapsed(),
+                                false,
+                            );
+                            return Ok(StagedInviteCommitOutcome::Refused(
+                                AppError::EventTooLarge {
+                                    artifact: oversized.artifact,
+                                    size_class: oversized.size_class,
+                                },
+                            ));
+                        }
+                        Err(err) => {
+                            self.abort_staged_reference_invite_commit(prepared, &mut push_snapshot)
+                                .await;
+                            return Err(err.into());
+                        }
+                    }
+                }
+                Err(_) => {
+                    self.abort_staged_reference_invite_commit(prepared, &mut push_snapshot)
+                        .await;
+                    record_app_performance(
+                        telemetry,
+                        AppPerformanceOperation::GroupInviteEnginePublish,
+                        engine_publish_started_at.elapsed(),
+                        false,
+                    );
+                    return Ok(StagedInviteCommitOutcome::Refused(
+                        AppError::RatchetTreeBlobUploadFailed,
+                    ));
+                }
+            }
+        }
+
+        let (session_effects, welcomes) = prepared.into_effects_and_welcomes();
         if let Err(error) = on_staged(&commit_id_hex) {
             tracing::warn!(
                 target: "marmot_app::client",
@@ -1881,13 +2694,16 @@ impl AppClient {
             );
         }
 
-        self.unpublished_welcome_delivery = Some(Box::new(UnpublishedWelcomeDelivery {
-            group_id: group_id.clone(),
-            audit_context: audit_context.clone(),
-            kind: UnpublishedWelcomeKind::Invite {
-                welcome_ids: welcomes.into_iter().map(|welcome| welcome.id).collect(),
-            },
-        }));
+        let stashed_welcomes = !welcomes.is_empty();
+        if stashed_welcomes {
+            self.unpublished_welcome_delivery = Some(Box::new(UnpublishedWelcomeDelivery {
+                group_id: group_id.clone(),
+                audit_context: audit_context.clone(),
+                kind: UnpublishedWelcomeKind::Invite {
+                    welcome_ids: welcomes.into_iter().map(|welcome| welcome.id).collect(),
+                },
+            }));
+        }
 
         let publish_res = match self
             .runtime
@@ -1910,11 +2726,14 @@ impl AppClient {
             engine_publish_started_at.elapsed(),
             publish_res.is_ok(),
         );
+        self.note_ratchet_tree_custody_changed();
 
         let effects = match publish_res {
             Ok(effects) => effects,
             Err(error) => {
-                self.unpublished_welcome_delivery = None;
+                if stashed_welcomes {
+                    self.unpublished_welcome_delivery = None;
+                }
                 if let Some(snapshot) = push_snapshot
                     && self.runtime.epoch_state(group_id).is_some_and(|state| {
                         !state.is_resolving_local_publish() && Some(state.epoch().0) == source_epoch
@@ -1932,7 +2751,9 @@ impl AppClient {
         self.push_registration_share_queued |= push_snapshot.is_some();
         let summary = send_summary_from_effects(&effects);
         if accept_disposition_from_effects(&effects) != SendAcceptDisposition::Published {
-            self.unpublished_welcome_delivery = None;
+            if stashed_welcomes {
+                self.unpublished_welcome_delivery = None;
+            }
             return Ok(StagedInviteCommitOutcome::HeldUnresolved { effects, summary });
         }
         Ok(StagedInviteCommitOutcome::Published {
@@ -2530,7 +3351,7 @@ impl AppClient {
     }
 
     async fn resolve_batch_key_packages(
-        &self,
+        &mut self,
         group_id: &GroupId,
         accounts: &[String],
     ) -> Result<ResolvedMemberKeyPackages, AppError> {
@@ -2538,7 +3359,7 @@ impl AppClient {
             .runtime
             .invite_key_package_requirements(group_id)
             .map_err(SessionError::from)?;
-        Ok(self
+        let mut resolved = self
             .app
             .directory()
             .resolve_compatible_member_key_packages(
@@ -2547,10 +3368,12 @@ impl AppClient {
                 MemberResolutionPurpose::CommitFresh,
                 MemberResolutionPolicy::Partial,
             )
-            .await?)
+            .await?;
+        self.check_selected_pq_keys(&mut resolved.key_packages, &mut resolved.member_outcomes)?;
+        Ok(resolved)
     }
 
-    async fn warm_limits_for_group_and_accounts<'a>(
+    pub(crate) async fn warm_limits_for_group_and_accounts<'a>(
         &self,
         group_id: &GroupId,
         accounts: impl IntoIterator<Item = &'a str>,
@@ -2581,15 +3404,75 @@ impl AppClient {
         }
     }
 
-    fn build_inline_invite_batches(
+    pub(crate) fn build_inline_invite_batches(
         &self,
         group_id: &GroupId,
         initial_admins: &[MemberId],
         member_outcomes: &[MemberResolutionOutcome],
         kps_by_account: &HashMap<String, Vec<KeyPackage>>,
     ) -> Result<Vec<Vec<String>>, AppError> {
+        self.build_batches_with_mode(
+            group_id,
+            initial_admins,
+            member_outcomes,
+            kps_by_account,
+            true,
+        )
+    }
+
+    pub(crate) fn build_reference_invite_batches(
+        &self,
+        group_id: &GroupId,
+        initial_admins: &[MemberId],
+        member_outcomes: &[MemberResolutionOutcome],
+        kps_by_account: &HashMap<String, Vec<KeyPackage>>,
+    ) -> Result<Vec<Vec<String>>, AppError> {
+        self.build_batches_with_mode(
+            group_id,
+            initial_admins,
+            member_outcomes,
+            kps_by_account,
+            false,
+        )
+    }
+
+    /// `group_id`'s tree for size estimates. The leaves that will carry a
+    /// `0x8011` proof are those that carry one now, plus the committer's,
+    /// whose UpdatePath leaf gains one if it lacks it. When the tree cannot be
+    /// read, every leaf counts and the slots are unbounded.
+    fn invite_tree(&self, group_id: &GroupId) -> Result<InviteTree, AppError> {
+        let model = InviteSizeModel::for_ciphersuite(self.runtime.group_ciphersuite_id(group_id)?);
+        let leaves = self.runtime.members(group_id)?.len();
+        let (leaf_slots, v3_leaves) = self.runtime.group_member_pq_keys(group_id, None).map_or(
+            (usize::MAX, leaves),
+            |tree| {
+                let slots = tree
+                    .iter()
+                    .map(|leaf| leaf.leaf_index as usize + 1)
+                    .max()
+                    .unwrap_or(0);
+                let carrying = tree.iter().filter(|leaf| leaf.carries_v3).count();
+                (slots, carrying.saturating_add(1).min(leaves))
+            },
+        );
+        Ok(InviteTree {
+            model,
+            leaves,
+            leaf_slots,
+            v3_leaves,
+        })
+    }
+
+    fn build_batches_with_mode(
+        &self,
+        group_id: &GroupId,
+        initial_admins: &[MemberId],
+        member_outcomes: &[MemberResolutionOutcome],
+        kps_by_account: &HashMap<String, Vec<KeyPackage>>,
+        include_inline_welcome_limits: bool,
+    ) -> Result<Vec<Vec<String>>, AppError> {
         let limits = self.adapter.event_size_limits();
-        let existing_leaves = self.runtime.members(group_id)?.len();
+        let tree = self.invite_tree(group_id)?;
         let admin_set: HashSet<String> = initial_admins
             .iter()
             .map(|admin| hex::encode(admin.as_slice()))
@@ -2647,12 +3530,21 @@ impl AppClient {
             });
         }
 
-        Ok(plan_inline_invite_batches(
-            existing_leaves,
-            group_bounds.target_bytes,
-            group_bounds.known_max_bytes,
-            &sizing_inputs,
-        ))
+        if include_inline_welcome_limits {
+            Ok(plan_inline_invite_batches(
+                tree,
+                group_bounds.target_bytes,
+                group_bounds.known_max_bytes,
+                &sizing_inputs,
+            ))
+        } else {
+            Ok(plan_reference_invite_batches(
+                tree,
+                group_bounds.target_bytes,
+                group_bounds.known_max_bytes,
+                &sizing_inputs,
+            ))
+        }
     }
 }
 
@@ -2719,6 +3611,28 @@ fn set_member_status(
 mod unit_tests {
     use super::*;
 
+    /// A one-member classical tree.
+    fn classical_tree() -> InviteTree {
+        InviteTree {
+            model: InviteSizeModel::Classical,
+            leaves: 1,
+            leaf_slots: 1,
+            v3_leaves: 0,
+        }
+    }
+
+    /// A tree that cannot be read has unbounded leaf slots: its post-quantum
+    /// Welcome estimate is too large for any relay rather than a panic.
+    #[test]
+    fn an_unbounded_tree_estimates_an_unsendable_welcome() {
+        let model = InviteSizeModel::PostQuantum;
+        assert_eq!(
+            estimate_inline_welcome_json_bytes(model, 3, usize::MAX, 3, &[13_912]),
+            usize::MAX
+        );
+        assert!(estimate_add_commit_json_bytes(model, 3, usize::MAX, &[13_912], false) > 0);
+    }
+
     fn sized_invitee(
         account_id_hex: &str,
         target_welcome: usize,
@@ -2735,25 +3649,83 @@ mod unit_tests {
 
     #[test]
     fn estimate_inline_welcome_aligns_with_founding_welcome_boundary() {
-        let two_members = estimate_inline_welcome_json_bytes(1, &[380]);
+        let two_members =
+            estimate_inline_welcome_json_bytes(InviteSizeModel::Classical, 1, 1, 0, &[380]);
         assert!(
             two_members < 10_000,
             "unexpected 2-member estimate: {two_members}"
         );
 
         let fifty_kps = vec![380; 50];
-        let fifty_one = estimate_inline_welcome_json_bytes(1, &fifty_kps);
+        let fifty_one =
+            estimate_inline_welcome_json_bytes(InviteSizeModel::Classical, 1, 1, 0, &fifty_kps);
         assert!(
-            fifty_one <= COMMIT_SIZE_FLOOR_BYTES,
-            "expected ~51 members to stay <= 64 KiB floor, got {fifty_one}"
+            fifty_one <= SIXTY_FOUR_KIB,
+            "expected ~51 members to stay <= 64 KiB, got {fifty_one}"
         );
 
         let fifty_six_kps = vec![380; 56];
-        let fifty_seven = estimate_inline_welcome_json_bytes(1, &fifty_six_kps);
+        let fifty_seven =
+            estimate_inline_welcome_json_bytes(InviteSizeModel::Classical, 1, 1, 0, &fifty_six_kps);
         assert!(
-            fifty_seven > COMMIT_SIZE_FLOOR_BYTES,
-            "expected 57 members to exceed 64 KiB floor, got {fifty_seven}"
+            fifty_seven > SIXTY_FOUR_KIB,
+            "expected 57 members to exceed 64 KiB, got {fifty_seven}"
         );
+    }
+
+    /// The 64 KiB relay limit `founding_welcome_sizes.json` measures against.
+    const SIXTY_FOUR_KIB: usize = 65_536;
+
+    /// A White Noise KeyPackage carrying both account-identity proofs
+    /// (`0x8009` and `0x8011`), measured by
+    /// `tests::invite_plans::conservative_estimate_above_limit_still_attempts_and_admits_fitting_singleton`.
+    const DUAL_PROOF_KP_LEN: usize = 5_543;
+
+    /// Every leaf of a dual-proof group carries the 3,836-byte `0x8011` proof,
+    /// the committer's UpdatePath leaf and the founder's leaf included. The
+    /// Welcome estimate must put each measured founding roster on the same side
+    /// of 64 KiB, and the Commit estimate must not run under what is sent.
+    #[test]
+    fn estimates_track_dual_proof_leaves() {
+        #[derive(serde::Deserialize)]
+        struct Row {
+            members: usize,
+            gift_wrap_json_bytes: usize,
+        }
+        #[derive(serde::Deserialize)]
+        struct Sizes {
+            device_groups_on: Vec<Row>,
+        }
+        let sizes: Sizes = serde_json::from_str(include_str!(
+            "../../tests/fixtures/founding_welcome_sizes.json"
+        ))
+        .unwrap();
+        for row in sizes.device_groups_on {
+            let estimate = estimate_inline_welcome_json_bytes(
+                InviteSizeModel::Classical,
+                1,
+                1,
+                1,
+                &vec![DUAL_PROOF_KP_LEN; row.members - 1],
+            );
+            assert_eq!(
+                estimate <= SIXTY_FOUR_KIB,
+                row.gift_wrap_json_bytes <= SIXTY_FOUR_KIB,
+                "{} members: estimate {estimate}, measured {}",
+                row.members,
+                row.gift_wrap_json_bytes
+            );
+        }
+        // A one-member Add Commit whose UpdatePath carries the committer's
+        // dual-proof leaf measures 13,744 bytes.
+        let commit = estimate_add_commit_json_bytes(
+            InviteSizeModel::Classical,
+            1,
+            1,
+            &[DUAL_PROOF_KP_LEN],
+            false,
+        );
+        assert!(commit >= 13_744, "Commit estimate {commit}");
     }
 
     #[test]
@@ -2762,7 +3734,8 @@ mod unit_tests {
             sized_invitee("aa", COMMIT_SIZE_FLOOR_BYTES, None),
             sized_invitee("bb", COMMIT_SIZE_FLOOR_BYTES, None),
         ];
-        let batches = plan_inline_invite_batches(1, COMMIT_SIZE_FLOOR_BYTES, None, &small);
+        let batches =
+            plan_inline_invite_batches(classical_tree(), COMMIT_SIZE_FLOOR_BYTES, None, &small);
         assert_eq!(batches, vec![vec!["aa".to_owned(), "bb".to_owned()]]);
 
         // Tighten group relay limit to force multi-batch splitting across 6 invitees.
@@ -2774,9 +3747,10 @@ mod unit_tests {
             sized_invitee("05", COMMIT_SIZE_FLOOR_BYTES, None),
             sized_invitee("06", COMMIT_SIZE_FLOOR_BYTES, None),
         ];
-        let single_commit = estimate_add_commit_json_bytes(1, &[380], false);
+        let single_commit =
+            estimate_add_commit_json_bytes(InviteSizeModel::Classical, 1, 1, &[380], false);
         let split = plan_inline_invite_batches(
-            1,
+            classical_tree(),
             single_commit.saturating_add(400),
             Some(single_commit.saturating_add(400)),
             &six,
@@ -2794,7 +3768,8 @@ mod unit_tests {
             sized_invitee("valid-2", COMMIT_SIZE_FLOOR_BYTES, None),
         ];
         inputs[2].initial_admin = true;
-        let batches = plan_inline_invite_batches(1, COMMIT_SIZE_FLOOR_BYTES, None, &inputs);
+        let batches =
+            plan_inline_invite_batches(classical_tree(), COMMIT_SIZE_FLOOR_BYTES, None, &inputs);
         assert_eq!(
             batches,
             vec![

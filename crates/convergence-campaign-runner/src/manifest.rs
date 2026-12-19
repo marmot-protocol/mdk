@@ -33,6 +33,23 @@ pub struct ScenarioArtifactV1 {
     pub canonical_ir_sha256: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParticipantCiphersuiteModeV1 {
+    /// Use the build's default supported ciphersuites (PQ-enabled).
+    #[default]
+    Default,
+    /// Pin this participant to classical-only (`0x0001`) for mixed
+    /// classical + post-quantum campaigns.
+    ClassicalOnly,
+}
+
+impl ParticipantCiphersuiteModeV1 {
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Default)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DistributedParticipantV1 {
     pub id: String,
@@ -41,6 +58,12 @@ pub struct DistributedParticipantV1 {
     /// Overrides the container backend default image for mixed-build runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_image: Option<String>,
+    /// Deterministic ciphersuite configuration for mixed classical + PQ runs.
+    #[serde(
+        default,
+        skip_serializing_if = "ParticipantCiphersuiteModeV1::is_default"
+    )]
+    pub ciphersuite_mode: ParticipantCiphersuiteModeV1,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +93,11 @@ pub struct ContainerBackendV1 {
     /// weakening the canonical scenario.
     #[serde(default)]
     pub enable_retained_relay_control: bool,
+    /// Run the campaign relay's offline Blossom HTTP sidecar on the isolated
+    /// container network and expose it to each participant through a
+    /// loopback-only proxy so zero production Blossom hosts are ever dialed.
+    #[serde(default)]
+    pub enable_blossom_sidecar: bool,
     pub default_participant_image: String,
     pub relay_image: String,
     #[serde(default = "default_relay_command")]
@@ -306,6 +334,15 @@ impl DistributedCampaignManifestV1 {
                     return Err(RunnerError::validation(
                         "retained_relay_control_command",
                         "file-backed retained relay control requires the repo-owned cgka-conformance-relay command",
+                    ));
+                }
+                if container.enable_blossom_sidecar
+                    && container.relay_command.first().map(String::as_str)
+                        != Some("cgka-conformance-relay")
+                {
+                    return Err(RunnerError::validation(
+                        "blossom_sidecar_command",
+                        "isolated Blossom sidecar requires the repo-owned cgka-conformance-relay command",
                     ));
                 }
                 if !container.allow_mutable_image_references

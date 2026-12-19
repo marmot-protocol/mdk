@@ -10,6 +10,8 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use tokio_util::sync::CancellationToken;
 
 static CATALOGUE: std::sync::LazyLock<serde_json::Value> = std::sync::LazyLock::new(|| {
@@ -430,13 +432,19 @@ pub(crate) fn generate_telemetry_install_id() -> String {
 /// Captures the grant; clones cannot become valid again after revocation.
 #[derive(Clone)]
 pub struct DiagnosticsPermit {
-    #[cfg_attr(not(feature = "otlp-export"), allow(dead_code))]
+    #[cfg_attr(
+        not(feature = "otlp-export"),
+        expect(dead_code, reason = "only the OTLP exporter reads the controller")
+    )]
     controller: Arc<Mutex<State>>,
     generation: u64,
     current: Arc<AtomicU64>,
     cancel: CancellationToken,
     pub(crate) diagnostic_id: String,
-    #[cfg_attr(not(feature = "otlp-export"), allow(dead_code))]
+    #[cfg_attr(
+        not(feature = "otlp-export"),
+        expect(dead_code, reason = "only the OTLP exporter flags rejected telemetry")
+    )]
     pub(crate) telemetry_rejected: Arc<AtomicBool>,
 }
 impl DiagnosticsPermit {
@@ -463,7 +471,10 @@ pub struct ProductAnalytics {
     clock: Arc<dyn AnalyticsClock>,
     generation: Arc<AtomicU64>,
     telemetry_rejected: Arc<AtomicBool>,
-    #[cfg_attr(not(feature = "product-analytics-export"), allow(dead_code))]
+    #[cfg_attr(
+        not(feature = "product-analytics-export"),
+        expect(dead_code, reason = "only the analytics exporter serializes sends")
+    )]
     send_lock: Arc<tokio::sync::Mutex<()>>,
     consent_lock: Arc<Mutex<()>>,
 }
@@ -492,7 +503,10 @@ struct State {
 }
 #[derive(Clone)]
 struct QueuedEvent {
-    #[cfg_attr(not(feature = "product-analytics-export"), allow(dead_code))]
+    #[cfg_attr(
+        not(feature = "product-analytics-export"),
+        expect(dead_code, reason = "only the analytics exporter sends the payload")
+    )]
     payload: serde_json::Value,
     bytes: usize,
     created: Duration,
@@ -553,25 +567,36 @@ impl ProductAnalytics {
         s.session = None;
         s.seen.clear();
         s.last_clock = None;
-        // Lifecycle state is not an observation. Preserve it across consent changes.
-        s.diagnostic_id.clear();
+    }
+    fn require_acceptance(s: &mut State) {
+        if s.settings.decision == UsageDiagnosticsDecision::Granted {
+            s.settings.decision = UsageDiagnosticsDecision::AcceptanceRequired;
+            s.diagnostic_id.clear();
+        }
+    }
+    fn granted(s: &State) -> bool {
+        !s.silent
+            && !s.persistence_failed
+            && s.settings.decision == UsageDiagnosticsDecision::Granted
     }
     pub(crate) fn permit(&self) -> Option<DiagnosticsPermit> {
         let s = self.lock();
-        if s.silent
-            || s.persistence_failed
-            || s.settings.decision != UsageDiagnosticsDecision::Granted
-        {
-            return None;
-        }
-        Some(DiagnosticsPermit {
+        Self::granted(&s).then(|| self.make_permit(&s))
+    }
+    /// A permit for a caller that marks an observation reported only while collection is enabled.
+    pub(crate) fn collection_permit(&self) -> Option<DiagnosticsPermit> {
+        let s = self.lock();
+        Self::enabled(&s).then(|| self.make_permit(&s))
+    }
+    fn make_permit(&self, s: &State) -> DiagnosticsPermit {
+        DiagnosticsPermit {
             controller: self.inner.clone(),
             generation: self.generation.load(Ordering::Acquire),
             current: self.generation.clone(),
             cancel: s.cancel.clone(),
             diagnostic_id: s.diagnostic_id.clone(),
             telemetry_rejected: self.telemetry_rejected.clone(),
-        })
+        }
     }
     pub(crate) fn silence(&self, silent: bool) {
         let mut s = self.lock();
@@ -584,6 +609,7 @@ impl ProductAnalytics {
         let mut s = self.lock();
         self.invalidate(&mut s);
         s.settings.decision = UsageDiagnosticsDecision::Declined;
+        s.diagnostic_id.clear();
     }
     pub(crate) fn set_receipt(&self, receipt: UsageDiagnosticsSettings, diagnostic_id: String) {
         let mut s = self.lock();
@@ -617,22 +643,20 @@ impl ProductAnalytics {
     pub(crate) fn configure(
         &self,
         config: ProductAnalyticsRuntimeConfig,
-        scope: String,
+        product_origin: String,
     ) -> Result<(), ProductAnalyticsError> {
         config.validate()?;
         let registry_revision = config.registry_revision();
         let _consent = self.consent_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut s = self.lock();
+        let scope = Self::scope(&config, &product_origin, &s.telemetry_origin);
         self.invalidate(&mut s);
-        if s.registry_revision != registry_revision
-            && s.settings.decision == UsageDiagnosticsDecision::Granted
-        {
-            // The app reloads its durable receipt after configure returns.
-            s.settings.decision = UsageDiagnosticsDecision::AcceptanceRequired;
+        if s.registry_revision != registry_revision || s.scope != scope {
+            Self::require_acceptance(&mut s);
         }
         s.config = config;
         s.registry_revision = registry_revision;
-        s.scope = Self::scope(&s.config, &scope, &s.telemetry_origin);
+        s.scope = scope;
         s.status = UsageDiagnosticsStatus::default();
         Ok(())
     }
@@ -647,14 +671,14 @@ impl ProductAnalytics {
         ))
     }
     pub(crate) fn telemetry_origin(&self, endpoint: Option<&str>) {
-        let mut s = self.lock();
         let origin = endpoint
             .and_then(|v| url::Url::parse(v).ok())
             .map(|v| v.origin().ascii_serialization())
             .unwrap_or_default();
-        if s.telemetry_origin != origin {
-            self.invalidate(&mut s);
-            s.telemetry_origin = origin;
+        let _consent = self.consent_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = self.lock();
+        if s.telemetry_origin == origin {
+            return;
         }
         let product = s
             .config
@@ -663,7 +687,10 @@ impl ProductAnalytics {
             .and_then(|v| url::Url::parse(v).ok())
             .map(|v| v.origin().ascii_serialization())
             .unwrap_or_default();
-        s.scope = Self::scope(&s.config, &product, &s.telemetry_origin);
+        self.invalidate(&mut s);
+        Self::require_acceptance(&mut s);
+        s.scope = Self::scope(&s.config, &product, &origin);
+        s.telemetry_origin = origin;
     }
     pub fn settings(&self) -> UsageDiagnosticsSettings {
         self.lock().settings.clone()
@@ -693,9 +720,7 @@ impl ProductAnalytics {
     }
     fn enabled(s: &State) -> bool {
         cfg!(feature = "product-analytics-export")
-            && !s.persistence_failed
-            && !s.silent
-            && s.settings.decision == UsageDiagnosticsDecision::Granted
+            && Self::granted(s)
             && s.config.ready()
             && s.status.product_analytics != DiagnosticsExporterStatus::ConfigurationRejected
     }
@@ -739,9 +764,11 @@ impl ProductAnalytics {
         timestamp: u64,
     ) {
         let m = &s.config.metadata;
-        let timestamp = chrono::DateTime::from_timestamp(timestamp as i64, 0)
-            .unwrap_or_default()
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let timestamp = i64::try_from(timestamp)
+            .ok()
+            .and_then(|seconds| OffsetDateTime::from_unix_timestamp(seconds).ok())
+            .and_then(|date| date.format(&Rfc3339).ok())
+            .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_owned());
         let props = props
             .into_iter()
             .chain([
@@ -824,12 +851,12 @@ impl ProductAnalytics {
         let Some(stamp) = payload
             .get("timestamp")
             .and_then(|v| v.as_str())
-            .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
+            .and_then(|v| OffsetDateTime::parse(v, &Rfc3339).ok())
         else {
             return false;
         };
         let now = self.clock.wall_seconds();
-        let seconds = stamp.timestamp();
+        let seconds = stamp.unix_timestamp();
         if seconds < 0
             || seconds as u64 > now.saturating_add(600)
             || now.saturating_sub(seconds as u64) > 86400
@@ -888,6 +915,21 @@ impl ProductAnalytics {
                     && ["count_bucket", "partial"]
                         .iter()
                         .any(|key| !props.contains_key(*key)))
+            {
+                return false;
+            }
+        } else if name == "mdk_maintenance_health" {
+            if [
+                "operation",
+                "outcome",
+                "due_age_bucket",
+                "due_count_bucket",
+                "completed_bucket",
+                "count_bucket",
+                "partial",
+            ]
+            .iter()
+            .any(|key| !props.contains_key(*key))
             {
                 return false;
             }
@@ -1024,7 +1066,7 @@ impl ProductAnalytics {
         let permit = self.permit();
         self.observe_with_permit(permit.as_ref(), family, operation, outcome, unit, duration);
     }
-    fn observe_with_permit(
+    pub(crate) fn observe_with_permit(
         &self,
         permit: Option<&DiagnosticsPermit>,
         family: ProductFamily,
@@ -1054,6 +1096,50 @@ impl ProductAnalytics {
         }
         self.accumulate(&mut s, family.as_str(), props);
     }
+    pub(crate) fn observe_audit_expiry_health(
+        &self,
+        permit: &DiagnosticsPermit,
+        health: crate::MaintenanceHealth,
+    ) {
+        let mut s = self.lock();
+        if !permit.valid() || !Self::enabled(&s) {
+            return;
+        }
+        self.advance(&mut s);
+        let due_age = match health.oldest_due_age {
+            Some(age) if age <= Duration::from_secs(15 * 60) => "le_15m",
+            Some(age) if age <= Duration::from_secs(60 * 60) => "le_60m",
+            Some(age) if age <= Duration::from_secs(2 * 60 * 60) => "le_2h",
+            Some(_) => "gt_2h",
+            None if health.remaining_due > 0
+                || matches!(
+                    health.state,
+                    crate::MaintenanceHealthState::Unknown | crate::MaintenanceHealthState::Failure
+                ) =>
+            {
+                "unknown"
+            }
+            None => "none",
+        };
+        self.accumulate(
+            &mut s,
+            "mdk_maintenance_health",
+            BTreeMap::from([
+                ("operation".into(), "audit_expiry".into()),
+                ("outcome".into(), health.state.label().into()),
+                ("due_age_bucket".into(), due_age.into()),
+                (
+                    "due_count_bucket".into(),
+                    product_count_bucket(health.remaining_due).into(),
+                ),
+                (
+                    "completed_bucket".into(),
+                    product_count_bucket(health.completed).into(),
+                ),
+            ]),
+        );
+    }
+
     pub(crate) fn observe_media(
         &self,
         operation: &'static str,

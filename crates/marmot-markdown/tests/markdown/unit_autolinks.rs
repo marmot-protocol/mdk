@@ -247,6 +247,77 @@ fn bare_whitenoise_staging() {
 }
 
 #[test]
+fn bare_wss() {
+    assert_eq!(
+        parse_inlines("relay wss://relay.example.com ok"),
+        vec![t("relay "), uri("wss://relay.example.com"), t(" ok")]
+    );
+}
+
+#[test]
+fn bare_ws() {
+    assert_eq!(
+        parse_inlines("relay ws://relay.example.com ok"),
+        vec![t("relay "), uri("ws://relay.example.com"), t(" ok")]
+    );
+}
+
+#[test]
+fn bare_wss_strips_trailing_period() {
+    assert_eq!(
+        parse_inlines("Visit wss://relay.example.com."),
+        vec![t("Visit "), uri("wss://relay.example.com"), t(".")]
+    );
+}
+
+#[test]
+fn bare_ws_strips_trailing_period() {
+    assert_eq!(
+        parse_inlines("Visit ws://relay.example.com."),
+        vec![t("Visit "), uri("ws://relay.example.com"), t(".")]
+    );
+}
+
+#[test]
+fn bare_websocket_urls_preserve_paths_and_queries() {
+    assert_eq!(
+        parse_inlines("wss://relay.example.com/path/to/relay?token=abc123&mode=fast"),
+        vec![uri(
+            "wss://relay.example.com/path/to/relay?token=abc123&mode=fast"
+        )]
+    );
+    assert_eq!(
+        parse_inlines("See ws://relay.example.com/path?relay=one."),
+        vec![
+            t("See "),
+            uri("ws://relay.example.com/path?relay=one"),
+            t("."),
+        ]
+    );
+}
+
+#[test]
+fn websocket_angle_autolinks_preserve_paths_and_queries() {
+    assert_eq!(
+        parse_inlines("<wss://relay.example.com/path?relay=one>"),
+        vec![uri("wss://relay.example.com/path?relay=one")]
+    );
+    assert_eq!(
+        parse_inlines("<ws://relay.example.com/path?relay=one>"),
+        vec![uri("ws://relay.example.com/path?relay=one")]
+    );
+}
+
+#[test]
+fn word_internal_wss_rejected() {
+    // "xwss://" must not become a URL; the `w` is mid-word.
+    assert_eq!(
+        parse_inlines("xwss://relay.example.com"),
+        vec![t("xwss://relay.example.com")]
+    );
+}
+
+#[test]
 fn whitenoise_opaque_form_stays_text() {
     // Only the authority form (`whitenoise://`) is recognized as a URL.
     // Opaque `whitenoise:foo` (no `//`) is not a known shape and stays literal.
@@ -348,6 +419,15 @@ fn non_url_h_t_m_w_bytes_stay_text() {
 fn malformed_scheme_falls_through_to_text() {
     // "http:/x" — single slash, not a recognized prefix; stays literal.
     assert_eq!(parse_inlines("http:/x"), vec![t("http:/x")]);
+    assert_eq!(
+        parse_inlines("ws:/relay.example.com"),
+        vec![t("ws:/relay.example.com")]
+    );
+    assert_eq!(
+        parse_inlines("wss:relay.example.com"),
+        vec![t("wss:relay.example.com")]
+    );
+    assert_eq!(parse_inlines("wss://"), vec![t("wss://")]);
 }
 
 #[test]
@@ -369,4 +449,20 @@ fn malformed_bare_nostr_stays_text() {
     // Per the documented design: `nostr:` without valid bech32 does NOT fall
     // back to a generic bare-URL autolink — it stays literal.
     assert_eq!(parse_inlines("nostr:foo"), vec![t("nostr:foo")]);
+}
+
+#[test]
+fn bare_url_stops_at_unmatched_closing_bracket_but_keeps_balanced_brackets() {
+    assert_eq!(
+        parse_inlines("[https://example.com]"),
+        vec![t("["), uri("https://example.com"), t("]")]
+    );
+    assert_eq!(
+        parse_inlines("https://[::1]:8080/path"),
+        vec![uri("https://[::1]:8080/path")]
+    );
+    assert_eq!(
+        parse_inlines("https://example.com/search?a[0]=1]"),
+        vec![uri("https://example.com/search?a[0]=1"), t("]")]
+    );
 }

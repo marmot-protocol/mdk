@@ -23,14 +23,16 @@ use cgka_traits::storage::SiblingAddStorage as _;
 use sha2::{Digest as _, Sha256};
 use storage_sqlite::{ParkedBundle, SqliteAppStorage};
 
-/// A Blossom server on loopback: an upload keeps the blob by its SHA-256, a
-/// fetch serves it and a delete drops it, once a valid BUD-11 delete
-/// authorization for that blob allows it; `deleters` records who signed
-/// each. Uploads fail while `refuse_uploads` is set.
+/// A Blossom server on loopback: an upload keeps the blob by its SHA-256 and
+/// records who signed a valid BUD-11 upload authorization for it, a fetch
+/// serves it and a delete drops it, once a valid BUD-11 delete authorization
+/// for that blob allows it; `deleters` records who signed each. Uploads fail
+/// while `refuse_uploads` is set.
 pub(in crate::tests) struct LocalBlossom {
     pub(in crate::tests) url: String,
     pub(in crate::tests) blobs: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     pub(in crate::tests) refuse_uploads: Arc<AtomicBool>,
+    pub(super) uploaders: Arc<Mutex<Vec<String>>>,
     pub(super) deleters: Arc<Mutex<Vec<String>>>,
     pub(in crate::tests) reads: Arc<Mutex<Vec<String>>>,
     get_gate: Arc<Mutex<Vec<BlossomHttpGate>>>,
@@ -108,17 +110,36 @@ pub(in crate::tests) fn local_blossom() -> LocalBlossom {
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let blobs = Arc::<Mutex<HashMap<String, Vec<u8>>>>::default();
     let refuse_uploads = Arc::<AtomicBool>::default();
+    let uploaders = Arc::<Mutex<Vec<String>>>::default();
     let deleters = Arc::<Mutex<Vec<String>>>::default();
     let reads = Arc::<Mutex<Vec<String>>>::default();
     let get_gate = Arc::<Mutex<Vec<BlossomHttpGate>>>::default();
-    let (served, refused, signed) = (blobs.clone(), refuse_uploads.clone(), deleters.clone());
+    let (served, refused, uploaded_by, signed) = (
+        blobs.clone(),
+        refuse_uploads.clone(),
+        uploaders.clone(),
+        deleters.clone(),
+    );
     let (read_log, gate) = (reads.clone(), get_gate.clone());
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            let (served, refused, signed) = (served.clone(), refused.clone(), signed.clone());
+            let (served, refused, uploaded_by, signed) = (
+                served.clone(),
+                refused.clone(),
+                uploaded_by.clone(),
+                signed.clone(),
+            );
             let (reads, gate) = (read_log.clone(), gate.clone());
             std::thread::spawn(move || {
-                serve_blossom(stream, &served, &refused, &signed, &reads, &gate)
+                serve_blossom(
+                    stream,
+                    &served,
+                    &refused,
+                    &uploaded_by,
+                    &signed,
+                    &reads,
+                    &gate,
+                )
             });
         }
     });
@@ -126,15 +147,16 @@ pub(in crate::tests) fn local_blossom() -> LocalBlossom {
         url,
         blobs,
         refuse_uploads,
+        uploaders,
         deleters,
         reads,
         get_gate,
     }
 }
 
-/// Who signed `authorization`, when it is a valid BUD-11 token to delete
+/// Who signed `authorization`, when it is a valid BUD-11 token for `action` on
 /// blob `hash`.
-fn delete_authorizer(authorization: &str, hash: &str) -> Option<String> {
+fn blossom_authorizer(authorization: &str, action: &str, hash: &str) -> Option<String> {
     use ::nostr::prelude::Event;
     use base64::Engine as _;
     let json = base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -149,7 +171,7 @@ fn delete_authorizer(authorization: &str, hash: &str) -> Option<String> {
         })
     };
     (event.kind.as_u16() == 24242
-        && tag("t").as_deref() == Some("delete")
+        && tag("t").as_deref() == Some(action)
         && tag("x").as_deref() == Some(hash))
     .then(|| event.pubkey.to_hex())
 }
@@ -158,6 +180,7 @@ fn serve_blossom(
     stream: std::net::TcpStream,
     blobs: &Mutex<HashMap<String, Vec<u8>>>,
     refuse_uploads: &AtomicBool,
+    uploaders: &Mutex<Vec<String>>,
     deleters: &Mutex<Vec<String>>,
     reads: &Mutex<Vec<String>>,
     gate: &Mutex<Vec<BlossomHttpGate>>,
@@ -215,6 +238,9 @@ fn serve_blossom(
                 let _ = held.released.recv();
             }
             let hash = hex::encode(Sha256::digest(&body));
+            if let Some(signer) = blossom_authorizer(&authorization, "upload", &hash) {
+                uploaders.lock().unwrap().push(signer);
+            }
             blobs.lock().unwrap().insert(hash.clone(), body);
             respond("200 OK", format!(r#"{{"sha256":"{hash}"}}"#).as_bytes())
         }
@@ -236,16 +262,18 @@ fn serve_blossom(
                 None => respond("404 Not Found", b""),
             }
         }
-        (Some("DELETE"), Some(path)) => match delete_authorizer(&authorization, &path[1..]) {
-            None => respond("401 Unauthorized", b""),
-            Some(signer) => {
-                deleters.lock().unwrap().push(signer);
-                match blobs.lock().unwrap().remove(&path[1..]) {
-                    Some(_) => respond("200 OK", b""),
-                    None => respond("404 Not Found", b""),
+        (Some("DELETE"), Some(path)) => {
+            match blossom_authorizer(&authorization, "delete", &path[1..]) {
+                None => respond("401 Unauthorized", b""),
+                Some(signer) => {
+                    deleters.lock().unwrap().push(signer);
+                    match blobs.lock().unwrap().remove(&path[1..]) {
+                        Some(_) => respond("200 OK", b""),
+                        None => respond("404 Not Found", b""),
+                    }
                 }
             }
-        },
+        }
         _ => respond("405 Method Not Allowed", b""),
     };
     let _ = reader.get_mut().write_all(&response);
@@ -394,10 +422,30 @@ fn phone_named(devices: &Devices, label: &str) -> HistoryImportSource {
     }
 }
 
-/// The phone adds the laptop's tagged KeyPackage to `chat`; the laptop joins.
+/// The phone adds the laptop's tagged KeyPackage in `chat`'s ciphersuite to
+/// `chat`; the laptop joins. A post-quantum chat takes the laptop's
+/// KeyPackage at its derived suite slot, as the app's own sibling Adds do.
 pub(super) async fn add_laptop(devices: &mut Devices, chat: &GroupId) {
     let mut cursor = published_count(&devices.relay);
-    let key_package = published_key_package(&mut devices.laptop, &devices.relay).await;
+    let suite = devices.phone.runtime.group_ciphersuite_id(chat).unwrap();
+    // The laptop publishes as a host does, so its announcement moves the
+    // device group on; the phone invites the KeyPackage at the chat's suite.
+    let key_package = if suite == cgka_traits::DEFAULT_CIPHERSUITE_ID {
+        crate::tests::canonical_membership::published_primary_key_package(
+            &mut devices.laptop,
+            &devices.relay,
+        )
+        .await
+    } else {
+        let key_package = published_key_package(&mut devices.laptop, &devices.relay).await;
+        assert_eq!(
+            marmot_session::key_package_metadata(&key_package)
+                .unwrap()
+                .ciphersuite,
+            suite
+        );
+        key_package
+    };
     let effects = devices
         .phone
         .runtime
@@ -639,6 +687,14 @@ async fn the_device_that_adds_a_sibling_to_a_chat_sends_it_the_history() {
     let chat_hex = hex::encode(chat.as_slice());
     let first = send_text(&mut devices.phone, &chat, "before the laptop").await;
     add_laptop(&mut devices, &chat).await;
+    if devices.phone.runtime.group_ciphersuite_id(&chat).unwrap()
+        != cgka_traits::DEFAULT_CIPHERSUITE_ID
+    {
+        // Only the primary KeyPackage is announced in the device group, so
+        // the replacement of a consumed post-quantum one moves nothing: a
+        // rotation does.
+        devices.laptop.rotate_key_package().await.unwrap();
+    }
     let laptop_storage = storage(&devices.laptop_app);
     assert!(
         laptop_storage
@@ -646,7 +702,7 @@ async fn the_device_that_adds_a_sibling_to_a_chat_sends_it_the_history() {
             .unwrap()
             .is_none()
     );
-    // The laptop's second KeyPackage moved the device group on, and the phone
+    // The laptop's announced KeyPackage moved the device group on, and the phone
     // sends before it takes that commit: the laptop reads who sent the
     // delivery at the delivery's epoch, not its own later one.
     assert!(
@@ -709,6 +765,80 @@ async fn the_device_that_adds_a_sibling_to_a_chat_sends_it_the_history() {
             .unwrap()
             .is_empty(),
         "only the adder owes the history"
+    );
+}
+
+/// The ids of the messages the chat `chat_hex` shows, oldest first: one
+/// conversation across every group a `ReInit` replaced on the way to it.
+pub(in crate::tests) fn conversation(app: &MarmotApp, chat_hex: &str) -> Vec<String> {
+    app.timeline_messages_with_query(
+        "alice",
+        TimelineMessageQuery {
+            group_id_hex: Some(chat_hex.to_owned()),
+            ..TimelineMessageQuery::default()
+        },
+    )
+    .unwrap()
+    .messages
+    .into_iter()
+    .map(|message| message.message_id_hex)
+    .collect()
+}
+
+/// After an MLS `ReInit`, the device that adds a sibling to the new group
+/// sends it the replaced group's history too, and the sibling, which never
+/// held that group, shows both groups' history as one conversation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sibling_added_after_a_reinit_gets_the_replaced_groups_history_in_the_same_chat() {
+    use crate::tests::reinit_continuity::{record_and_stitch_reinit, record_reinit_origin};
+    let (mut devices, _group, old, before) = history_devices().await;
+    let new = devices
+        .phone
+        .create_group("team, upgraded", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    let after = send_text(&mut devices.phone, &new, "after the upgrade").await;
+    record_and_stitch_reinit(&mut devices.phone, &old, &new, 0x0021);
+    let old_epoch = storage(&devices.phone_app)
+        .list_reinit_continuity_edges()
+        .unwrap()[0]
+        .old_group_epoch;
+    add_laptop(&mut devices, &new).await;
+    record_reinit_origin(&devices.laptop, &new, &old, old_epoch);
+    let (old_hex, new_hex) = (hex::encode(old.as_slice()), hex::encode(new.as_slice()));
+
+    let sent = published_count(&devices.relay);
+    devices.phone.drive_history_deliveries().await;
+    assert_eq!(
+        published_count(&devices.relay),
+        sent + 2,
+        "one delivery for each group's history"
+    );
+    deliver_all(&mut devices.laptop, &devices.relay).await;
+
+    let laptop = storage(&devices.laptop_app);
+    assert_eq!(
+        laptop.reinit_lineage_chain_hex(&new_hex).unwrap(),
+        vec![old_hex.clone(), new_hex.clone()]
+    );
+    assert_eq!(
+        conversation(&devices.laptop_app, &new_hex),
+        vec![before.clone(), after]
+    );
+    assert_eq!(
+        laptop.app_event_import_source(&old_hex, &before).unwrap(),
+        Some(slot_of(&devices.phone))
+    );
+    assert!(
+        devices
+            .laptop_app
+            .groups("alice")
+            .unwrap()
+            .iter()
+            .all(|group| group.group_id_hex != old_hex),
+        "the replaced group is no chat of its own"
     );
 }
 
@@ -1128,6 +1258,28 @@ async fn a_history_too_long_to_send_inline_goes_through_blossom() {
                 blossom.blobs.lock().unwrap().len(),
                 2,
                 "one bundle per attempt; the held upload had no carrier"
+            );
+            let account_pubkey = devices
+                .phone_app
+                .account_home()
+                .account("alice")
+                .unwrap()
+                .account_id_hex;
+            let uploaders = blossom.uploaders.lock().unwrap().clone();
+            assert_eq!(
+                uploaders.len(),
+                2,
+                "each history bundle upload must carry a valid BUD-11 upload authorization"
+            );
+            for uploader in &uploaders {
+                assert_ne!(
+                    uploader, &account_pubkey,
+                    "history bundle uploads must not authenticate with the account's long-term pubkey"
+                );
+            }
+            assert_ne!(
+                uploaders[0], uploaders[1],
+                "each history bundle upload must use a fresh ephemeral Blossom key"
             );
             assert_eq!(published_count(&devices.relay), before_carrier + 1);
             assert!(
@@ -1668,16 +1820,17 @@ async fn a_history_longer_than_the_cap_sends_its_newest_bundles() {
             &account,
             &chat,
             &chat_hex,
+            &[],
             INLINE_BUNDLE_MAX_PLAINTEXT,
             cap,
             true,
         )
         .unwrap()
     };
-    assert_eq!(start(2), Some(ends[1].clone()));
-    assert_eq!(start(3), Some(ends[0].clone()));
-    assert_eq!(start(4), None);
-    assert_eq!(start(16), None);
+    assert_eq!(start(2), (Some(ends[1].clone()), 2));
+    assert_eq!(start(3), (Some(ends[0].clone()), 3));
+    assert_eq!(start(4), (None, 4));
+    assert_eq!(start(16), (None, 4));
 }
 
 /// A storage failure while the history is exported is no refusal: the
@@ -2290,107 +2443,36 @@ async fn a_blossom_history_reads_receiving_then_retrying_then_imported() {
 /// ciphertexts (`1,608` base64 chars), delivers bundles up to the `22 KiB`
 /// (`22,528` B) PQ inline budget within `32,768` B, and dynamically falls back
 /// to Blossom when an event pushes inline `kind 473` over budget.
-#[cfg(feature = "pq-ciphersuites-experimental")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pq_device_group_uses_mlkem768_history_keys_and_delivers_22_kib_inline_or_blossom() {
     use base64::Engine as _;
 
-    const PQ_SUITE: u16 = 0x0020;
-
     fn scenario() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> {
         Box::pin(async {
-            let dirs: [tempfile::TempDir; 2] =
-                std::array::from_fn(|_| tempfile::tempdir().unwrap());
-            let home = AccountHome::open(dirs[0].path());
-            let alice_id = home.create_account("alice").unwrap().account_id_hex;
-            let secret = home
-                .load_signing_keys("alice")
-                .unwrap()
-                .secret_key()
-                .to_secret_hex();
-            AccountHome::open(dirs[1].path())
-                .import_account("alice", &secret)
+            let mut devices = boxed(|| pq_phone_and_laptop_on(loopback_media_deployment())).await;
+            devices
+                .laptop
+                .dev_record_confirmed_device_link(devices.link.clone())
                 .unwrap();
-
-            let relay = Arc::new(ScriptedPushRelayClient::default());
-            let cfg = MarmotAppConfig::white_noise()
-                .with_dev_settlement_quiescence_ms(0)
-                .with_dev_scheduled_convergence_delay_ms(0)
-                .with_device_groups(true)
-                .with_allow_loopback_blob_endpoints(true)
-                .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE]);
-            let phone_app = MarmotApp::with_relay_and_config(
-                dirs[0].path(),
-                "wss://relay.example",
-                cfg.clone(),
-            )
-            .with_test_relay_client(relay.clone());
-            let laptop_app =
-                MarmotApp::with_relay_and_config(dirs[1].path(), "wss://relay.example", cfg)
-                    .with_test_relay_client(relay.clone());
-            for app in [&phone_app, &laptop_app] {
-                remember_test_member_inbox(app, &alice_id, "wss://relay.example");
-            }
-
-            let mut phone = boxed(|| phone_app.client("alice")).await.unwrap();
-            let mut laptop = boxed(|| laptop_app.client("alice")).await.unwrap();
-            boxed(|| published_key_package(&mut phone, &relay)).await;
-            boxed(|| published_key_package(&mut laptop, &relay)).await;
-
-            let d_primary = slot_of(&laptop);
-            let d_s = cgka_traits::app_components::derive_suite_slot(&d_primary, PQ_SUITE);
-            let pq_kp = laptop
-                .runtime
-                .session_mut()
-                .fresh_key_package_for_ciphersuite(PQ_SUITE)
-                .unwrap();
-            let (_pq_kp, pq_event_id, pq_kp_ref) = sign_and_publish_key_package_event(
-                &laptop_app,
-                "alice",
-                &relay,
-                pq_kp,
-                d_s,
-                unix_now_seconds(),
-            );
-            let link = ConfirmedDeviceLink {
-                key_package_event_id_hex: hex::encode(pq_event_id),
-                key_package_ref_hex: hex::encode(pq_kp_ref),
-                device_group_id: GroupId::new(vec![0x5e; 16]),
-                welcome_sender_key: phone
-                    .runtime
-                    .own_signature_key_for_ciphersuite(PQ_SUITE)
-                    .unwrap(),
-            };
-            laptop
-                .dev_record_confirmed_device_link(link.clone())
-                .unwrap();
-            let group = boxed(|| phone.dev_create_device_group(link.clone()))
+            let group = boxed(|| devices.phone.dev_create_device_group(devices.link.clone()))
                 .await
                 .unwrap();
             let mut cursor = 0;
-            boxed(|| deliver_new(&mut laptop, &relay, &mut cursor)).await;
-            boxed(|| laptop.sync()).await.unwrap();
-            for client in [&mut phone, &mut laptop] {
+            boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut cursor)).await;
+            boxed(|| devices.laptop.sync()).await.unwrap();
+            for client in [&mut devices.phone, &mut devices.laptop] {
                 boxed(|| client.drive_small_state()).await;
             }
-            let start = relay.published_events.lock().unwrap().len();
+            let start = published_count(&devices.relay);
             let (mut phone_cursor, mut laptop_cursor) = (start, start);
-            boxed(|| laptop.run_due_maintenance()).await.unwrap();
-            boxed(|| deliver_new(&mut phone, &relay, &mut phone_cursor)).await;
-            boxed(|| phone.sync()).await.unwrap();
-            boxed(|| phone.run_due_maintenance()).await.unwrap();
-            boxed(|| deliver_new(&mut laptop, &relay, &mut laptop_cursor)).await;
-            boxed(|| laptop.sync()).await.unwrap();
-
-            let mut devices = Devices {
-                _dirs: dirs,
-                relay,
-                phone_app,
-                laptop_app,
-                phone,
-                laptop,
-                link,
-            };
+            boxed(|| devices.laptop.run_due_maintenance())
+                .await
+                .unwrap();
+            boxed(|| deliver_new(&mut devices.phone, &devices.relay, &mut phone_cursor)).await;
+            boxed(|| devices.phone.sync()).await.unwrap();
+            boxed(|| devices.phone.run_due_maintenance()).await.unwrap();
+            boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor)).await;
+            boxed(|| devices.laptop.sync()).await.unwrap();
 
             // Both devices hold 1,216-byte MLKEM768-X25519 history keys in the 0x0020 roster.
             let current_roster = roster(&devices.phone, &group);

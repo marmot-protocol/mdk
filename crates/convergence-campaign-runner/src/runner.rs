@@ -436,11 +436,10 @@ async fn run_container_scenario(
             run_token: None,
         }
     })?;
-    let scenario = lower_container_host_faults(manifest, &input.scenario).map_err(|error| {
-        ContainerScenarioFailure {
-            error,
-            run_token: None,
-        }
+    let (scenario, crash_cleanup_faults) = lower_container_host_faults(manifest, &input.scenario)
+        .map_err(|error| ContainerScenarioFailure {
+        error,
+        run_token: None,
     })?;
     let compiled = compile_scenario(&scenario).map_err(|error| ContainerScenarioFailure {
         error: RunnerError::environment("scenario_compile", error),
@@ -506,9 +505,30 @@ async fn run_container_scenario(
             run_token: None,
         })?
         .to_owned();
+    let (runtime_executable, relay_container) = match &manifest.backend {
+        DistributedBackendV1::Container(container) => (
+            container.runtime.executable().to_owned(),
+            format!("{}-{resource_token}-relay", container.namespace),
+        ),
+        DistributedBackendV1::VirtualMachine(_) => {
+            return Err(ContainerScenarioFailure {
+                error: RunnerError::validation(
+                    "container_backend_required",
+                    "container scenario execution requires a container backend",
+                ),
+                run_token: Some(run_token),
+            });
+        }
+    };
     let host_run_root = orchestrator.run_root().to_path_buf();
+    let mut hook_faults = plan.faults.clone();
+    for (barrier, faults) in crash_cleanup_faults {
+        hook_faults.entry(barrier).or_default().extend(faults);
+    }
     let mut hook = ContainerFaultHook {
-        faults: plan.faults.clone(),
+        faults: hook_faults,
+        runtime: runtime_executable,
+        relay_container,
         resource_token: resource_token.to_owned(),
         run_token: run_token.clone(),
         host_run_root,
@@ -528,15 +548,24 @@ async fn run_container_scenario(
 fn lower_container_host_faults(
     manifest: &DistributedCampaignManifestV1,
     scenario: &ScenarioSpec,
-) -> Result<ScenarioSpec, RunnerError> {
+) -> Result<(ScenarioSpec, BTreeMap<String, Vec<PlannedFaultV1>>), RunnerError> {
+    let runtime = match &manifest.backend {
+        DistributedBackendV1::Container(container) => container.runtime.executable(),
+        DistributedBackendV1::VirtualMachine(_) => {
+            return Err(RunnerError::validation(
+                "container_backend_required",
+                "host crash lowering requires a container backend",
+            ));
+        }
+    };
     let process_by_participant = scenario
         .topology
         .devices
         .iter()
         .map(|device| (device.client.as_str(), device.process.as_str()))
         .collect::<BTreeMap<_, _>>();
-    let mut crashes = BTreeMap::<&str, Vec<&str>>::new();
-    for fault in &manifest.faults {
+    let mut crashes = BTreeMap::<&str, Vec<(usize, &str, &str)>>::new();
+    for (manifest_index, fault) in manifest.faults.iter().enumerate() {
         if let crate::DistributedFaultV1::CrashParticipantHost { participant } = &fault.action {
             let process = process_by_participant
                 .get(participant.as_str())
@@ -547,38 +576,70 @@ fn lower_container_host_faults(
                         "crashed participant has no topology process",
                     )
                 })?;
-            crashes
-                .entry(fault.at_barrier.as_str())
-                .or_default()
-                .push(process);
+            crashes.entry(fault.at_barrier.as_str()).or_default().push((
+                manifest_index,
+                participant.as_str(),
+                process,
+            ));
         }
     }
+    let mut cleanup_faults = BTreeMap::<String, Vec<PlannedFaultV1>>::new();
     let mut lowered = scenario.clone();
-    lowered.steps = Vec::with_capacity(scenario.steps.len() + crashes.len() * 2);
+    lowered.steps = Vec::with_capacity(scenario.steps.len() + crashes.len() * 3);
     for step in &scenario.steps {
         lowered.steps.push(step.clone());
         if let cgka_conformance_simulator::ScenarioStep::Barrier { name } = step
-            && let Some(processes) = crashes.get(name.as_str())
+            && let Some(entries) = crashes.get(name.as_str())
         {
-            for process in processes {
+            for &(manifest_index, participant, process) in entries {
+                let participant_token = process_participant_token(participant);
+                let cleanup_barrier =
+                    format!("__marmot_remove_crashed_{manifest_index}_{participant_token}");
                 lowered
                     .steps
                     .push(cgka_conformance_simulator::ScenarioStep::CrashProcess {
-                        process: (*process).into(),
+                        process: process.into(),
+                    });
+                lowered
+                    .steps
+                    .push(cgka_conformance_simulator::ScenarioStep::Barrier {
+                        name: cleanup_barrier.clone(),
                     });
                 lowered
                     .steps
                     .push(cgka_conformance_simulator::ScenarioStep::RestartProcess {
-                        process: (*process).into(),
+                        process: process.into(),
+                    });
+                // Killing the host `docker run` client does not guarantee the
+                // container daemon has finished releasing `{run_token}-{participant}`
+                // before `RestartProcess` recreates that container name.
+                cleanup_faults
+                    .entry(cleanup_barrier)
+                    .or_default()
+                    .push(PlannedFaultV1 {
+                        manifest_index,
+                        commands: vec![PlannedCommandV1 {
+                            purpose: "remove_crashed_participant_container".into(),
+                            program: runtime.into(),
+                            args: vec![
+                                "rm".into(),
+                                "--force".into(),
+                                format!("{{run_token}}-{participant_token}"),
+                            ],
+                            success_exit_codes: vec![0, 1],
+                        }],
+                        rollbacks: Vec::new(),
                     });
             }
         }
     }
-    Ok(lowered)
+    Ok((lowered, cleanup_faults))
 }
 
 struct ContainerFaultHook<'a> {
     faults: BTreeMap<String, Vec<PlannedFaultV1>>,
+    runtime: String,
+    relay_container: String,
     resource_token: String,
     run_token: String,
     host_run_root: PathBuf,
@@ -621,12 +682,18 @@ impl ContainerFaultHook<'_> {
         &mut self,
         command: &PlannedCommandV1,
     ) -> Result<(), RunnerError> {
+        let resolved_relay_ip = if command.args.iter().any(|arg| arg.contains("{relay_ip}")) {
+            Some(resolve_container_ipv4(&self.runtime, &self.relay_container).await?)
+        } else {
+            None
+        };
         match execute(
             command,
             CommandContext {
                 resource_token: Some(&self.resource_token),
                 run_token: Some(&self.run_token),
                 host_run_root: Some(&self.host_run_root),
+                relay_ip: resolved_relay_ip.as_deref(),
                 ..Default::default()
             },
         )
@@ -743,25 +810,68 @@ async fn cleanup_participants(
         return;
     };
     for participant in &manifest.participants {
-        let command = PlannedCommandV1 {
-            purpose: "remove_participant_container".into(),
-            program: container.runtime.executable().into(),
-            args: vec![
-                "rm".into(),
-                "--force".into(),
-                format!("{run_token}-{}", process_participant_token(&participant.id)),
-            ],
-            success_exit_codes: vec![0, 1],
-        };
-        match execute(&command, CommandContext::default()).await {
-            Ok(receipt) => receipts.push(receipt),
-            Err(failure) => {
-                if let Some(receipt) = failure.receipt {
-                    receipts.push(receipt);
-                }
-                failures.push(failure.error.code);
-            }
+        remove_participant_container(
+            container.runtime.executable(),
+            format!("{run_token}-{}", process_participant_token(&participant.id)),
+            receipts,
+            failures,
+        )
+        .await;
+    }
+}
+
+async fn remove_participant_container(
+    program: &str,
+    name: String,
+    receipts: &mut Vec<CommandReceiptV1>,
+    failures: &mut Vec<String>,
+) {
+    let remove = PlannedCommandV1 {
+        purpose: "remove_participant_container".into(),
+        program: program.into(),
+        args: vec!["rm".into(), "--force".into(), name],
+        success_exit_codes: vec![0],
+    };
+    let mut failure = match execute(&remove, CommandContext::default()).await {
+        Ok(receipt) => {
+            receipts.push(receipt);
+            return;
         }
+        Err(failure) => failure,
+    };
+    if let Some(mut receipt) = failure.receipt.take() {
+        if receipt.exit_code == Some(1) {
+            // Both runtimes can report an already-absent container as code 1.
+            let check = verify_participant_absent(program, &remove.args[2]).await;
+            receipt.accepted = check.accepted;
+            receipts.push(receipt);
+            let absent = check.accepted;
+            receipts.push(check);
+            if absent {
+                return;
+            }
+        } else {
+            receipts.push(receipt);
+        }
+    }
+    failures.push(failure.error.code);
+}
+
+async fn verify_participant_absent(program: &str, name: &str) -> CommandReceiptV1 {
+    let mut list = Command::new(program);
+    list.args(["container", "ls", "--all", "--quiet", "--filter"])
+        .arg(format!("name=^/?{name}$"))
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let output = timeout(INFRASTRUCTURE_COMMAND_TIMEOUT, list.output())
+        .await
+        .ok()
+        .and_then(Result::ok);
+    CommandReceiptV1 {
+        purpose: "verify_participant_container_absent".into(),
+        exit_code: output.as_ref().and_then(|output| output.status.code()),
+        accepted: output.is_some_and(|output| output.status.success() && output.stdout.is_empty()),
     }
 }
 
@@ -801,6 +911,56 @@ struct CommandContext<'a> {
     run_token: Option<&'a str>,
     host_run_root: Option<&'a Path>,
     relay_control_root: Option<&'a Path>,
+    relay_ip: Option<&'a str>,
+}
+
+async fn resolve_container_ipv4(runtime: &str, container: &str) -> Result<String, RunnerError> {
+    let mut command = Command::new(runtime);
+    command
+        .args([
+            "inspect",
+            "--format",
+            "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
+            container,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let output = timeout(INFRASTRUCTURE_COMMAND_TIMEOUT, command.output())
+        .await
+        .map_err(|_| {
+            RunnerError::validation(
+                "relay_ip_inspect_timeout",
+                "timed out inspecting campaign relay IP address",
+            )
+        })?
+        .map_err(|error| RunnerError::environment("relay_ip_inspect", error))?;
+    if !output.status.success() {
+        return Err(RunnerError::validation(
+            "relay_ip_inspect_failed",
+            "failed to inspect campaign relay IP address",
+        ));
+    }
+    let raw = String::from_utf8(output.stdout)
+        .map_err(|_| {
+            RunnerError::validation("relay_ip_non_utf8", "campaign relay IP must be UTF-8")
+        })?
+        .trim()
+        .to_owned();
+    let parsed: std::net::Ipv4Addr = raw.parse().map_err(|_| {
+        RunnerError::validation(
+            "relay_ip_invalid",
+            "campaign relay inspect did not return a single IPv4 address",
+        )
+    })?;
+    if !parsed.is_private() {
+        return Err(RunnerError::validation(
+            "relay_ip_non_private",
+            "campaign relay IP must be a private container address",
+        ));
+    }
+    Ok(parsed.to_string())
 }
 
 #[derive(Debug)]
@@ -842,6 +1002,16 @@ fn render_command_args(
                 receipt: None,
             })?;
             rendered = rendered.replace("{run_token}", token);
+        }
+        if rendered.contains("{relay_ip}") {
+            let ip = context.relay_ip.ok_or_else(|| CommandFailure {
+                error: RunnerError::validation(
+                    "missing_relay_ip",
+                    format!("{} requires an unavailable relay IP", command.purpose),
+                ),
+                receipt: None,
+            })?;
+            rendered = rendered.replace("{relay_ip}", ip);
         }
         if rendered.contains("{host_run_root}") {
             let root = context.host_run_root.ok_or_else(|| CommandFailure {
@@ -972,6 +1142,7 @@ mod tests {
                     id: id.into(),
                     build_id: "test".into(),
                     container_image: None,
+                    ciphersuite_mode: Default::default(),
                 })
                 .collect(),
             backend,
@@ -986,6 +1157,63 @@ mod tests {
             program: program.into(),
             args,
             success_exit_codes: vec![0],
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn participant_cleanup_requires_absence_after_ambiguous_removal() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let runtime = root.path().join("oci-runtime");
+        fs_private::write_private(
+            &runtime,
+            br#"#!/bin/sh
+case "$*" in
+    'rm --force removed') exit 0 ;;
+    'rm --force '*) exit 1 ;;
+    'container ls --all --quiet --filter name=^/?absent$') exit 0 ;;
+    'container ls --all --quiet --filter name=^/?present$') printf 'container-id\n'; exit 0 ;;
+    'container ls --all --quiet --filter name=^/?unknown$') exit 125 ;;
+    *) exit 2 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        for (name, remove_code, listed_code, accepted) in [
+            ("removed", 0, None, true),
+            ("absent", 1, Some(0), true),
+            ("present", 1, Some(0), false),
+            ("unknown", 1, Some(125), false),
+        ] {
+            let mut receipts = Vec::new();
+            let mut failures = Vec::new();
+            remove_participant_container(
+                runtime.to_str().unwrap(),
+                name.into(),
+                &mut receipts,
+                &mut failures,
+            )
+            .await;
+            assert_eq!(receipts[0].exit_code, Some(remove_code), "{name}");
+            assert_eq!(receipts[0].accepted, accepted, "{name}");
+            assert_eq!(
+                receipts.get(1).and_then(|row| row.exit_code),
+                listed_code,
+                "{name}"
+            );
+            assert_eq!(
+                failures,
+                if accepted {
+                    &[][..]
+                } else {
+                    &["command_failed"][..]
+                },
+                "{name}"
+            );
         }
     }
 
@@ -1064,6 +1292,8 @@ mod tests {
                     rollbacks: vec![planned("restore_prior_state", "true", Vec::new())],
                 }],
             )]),
+            runtime: "docker".into(),
+            relay_container: "test-relay".into(),
             resource_token: "resource-test".into(),
             run_token: "test-run".into(),
             host_run_root: root.path().into(),
@@ -1101,6 +1331,8 @@ mod tests {
                     ],
                 }],
             )]),
+            runtime: "docker".into(),
+            relay_container: "test-relay".into(),
             resource_token: "resource-test".into(),
             run_token: "test-run".into(),
             host_run_root: root.path().into(),
@@ -1147,6 +1379,8 @@ mod tests {
                     },
                 ],
             )]),
+            runtime: "docker".into(),
+            relay_container: "test-relay".into(),
             resource_token: "resource-test".into(),
             run_token: "test-run".into(),
             host_run_root: root.path().into(),
@@ -1292,6 +1526,7 @@ mod tests {
                 allow_mutable_image_references: true,
                 allow_cleartext_isolated_relay: true,
                 enable_retained_relay_control: false,
+                enable_blossom_sidecar: false,
                 default_participant_image: "unused".into(),
                 relay_image: "unused".into(),
                 relay_command: vec!["unused".into()],
@@ -1340,6 +1575,7 @@ mod tests {
                 allow_mutable_image_references: true,
                 allow_cleartext_isolated_relay: true,
                 enable_retained_relay_control: false,
+                enable_blossom_sidecar: false,
                 default_participant_image: "unused".into(),
                 relay_image: "unused".into(),
                 relay_command: vec!["unused".into()],
@@ -1377,7 +1613,7 @@ mod tests {
                 name: "crash".into(),
             }],
         };
-        let lowered = lower_container_host_faults(&manifest, &scenario).unwrap();
+        let (lowered, cleanup_faults) = lower_container_host_faults(&manifest, &scenario).unwrap();
         assert_ne!(
             cgka_conformance_simulator::canonical_scenario_ir_sha256(&scenario).unwrap(),
             cgka_conformance_simulator::canonical_scenario_ir_sha256(&lowered).unwrap(),
@@ -1388,8 +1624,13 @@ mod tests {
             cgka_conformance_simulator::ScenarioStep::CrashProcess { process }
                 if process == "process:alice"
         ));
+        let cleanup_barrier = match &lowered.steps[2] {
+            cgka_conformance_simulator::ScenarioStep::Barrier { name } => name.as_str(),
+            other => panic!("expected crash-cleanup barrier, got {other:?}"),
+        };
+        assert!(cleanup_faults.contains_key(cleanup_barrier));
         assert!(matches!(
-            &lowered.steps[2],
+            &lowered.steps[3],
             cgka_conformance_simulator::ScenarioStep::RestartProcess { process }
                 if process == "process:alice"
         ));
@@ -1444,6 +1685,7 @@ mod tests {
                 allow_mutable_image_references: true,
                 allow_cleartext_isolated_relay: true,
                 enable_retained_relay_control: false,
+                enable_blossom_sidecar: false,
                 default_participant_image: "unused".into(),
                 relay_image: "unused".into(),
                 relay_command: vec!["unused".into()],
@@ -1457,6 +1699,7 @@ mod tests {
                 id: id.clone(),
                 build_id: "test".into(),
                 container_image: None,
+                ciphersuite_mode: Default::default(),
             })
             .collect();
         let error = validate_scenario_binding(&manifest, &scenario).unwrap_err();
@@ -1488,6 +1731,7 @@ mod tests {
                 allow_mutable_image_references: true,
                 allow_cleartext_isolated_relay: true,
                 enable_retained_relay_control: false,
+                enable_blossom_sidecar: false,
                 default_participant_image: "unused".into(),
                 relay_image: "unused".into(),
                 relay_command: vec!["unused".into()],
@@ -1523,6 +1767,7 @@ mod tests {
                 allow_mutable_image_references: true,
                 allow_cleartext_isolated_relay: true,
                 enable_retained_relay_control: false,
+                enable_blossom_sidecar: false,
                 default_participant_image: "unused".into(),
                 relay_image: "unused".into(),
                 relay_command: vec!["unused".into()],
@@ -1566,6 +1811,7 @@ mod tests {
                 allow_mutable_image_references: true,
                 allow_cleartext_isolated_relay: true,
                 enable_retained_relay_control: false,
+                enable_blossom_sidecar: false,
                 default_participant_image: "unused".into(),
                 relay_image: "unused".into(),
                 relay_command: vec!["unused".into()],

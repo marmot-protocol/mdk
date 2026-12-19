@@ -102,6 +102,7 @@ async fn exact_oracle_matches_full_canonical_state_after_join() {
         pending_resolutions: vec![],
         errors: vec![],
         admin_policies: vec![],
+        group_ciphersuites: vec![],
         decryptability_probes: vec![],
         observations: vec![
             observe_client_exact("alice", &mut alice),
@@ -179,6 +180,7 @@ async fn exact_oracle_projects_terminal_disband_tombstone_across_restart() {
         pending_resolutions: vec![],
         errors: vec![],
         admin_policies: vec![],
+        group_ciphersuites: vec![],
         decryptability_probes: vec![],
         observations: vec![observe_client_exact("alice", &mut alice)],
     };
@@ -599,6 +601,7 @@ async fn no_pending_work_rejects_delayed_transport_then_accepts_drained_delivery
         pending_resolutions: vec![],
         errors: vec![],
         admin_policies: vec![],
+        group_ciphersuites: vec![],
         decryptability_probes: vec![],
         observations: vec![observe_client_exact("alice", &mut alice)],
     };
@@ -624,6 +627,7 @@ async fn no_pending_work_rejects_delayed_transport_then_accepts_drained_delivery
         pending_resolutions: vec![],
         errors: vec![],
         admin_policies: vec![],
+        group_ciphersuites: vec![],
         decryptability_probes: vec![],
         observations: vec![observe_client_exact("alice", &mut alice)],
     };
@@ -749,6 +753,7 @@ async fn no_pending_work_does_not_claim_delivery_of_dropped_application_input() 
         pending_resolutions: vec![],
         errors: vec![],
         admin_policies: vec![],
+        group_ciphersuites: vec![],
         decryptability_probes: vec![],
         observations: vec![alice_observation, bob_observation],
     };
@@ -817,6 +822,7 @@ async fn no_pending_work_rejects_unconfirmed_publish() {
         pending_resolutions: vec![],
         errors: vec![],
         admin_policies: vec![],
+        group_ciphersuites: vec![],
         decryptability_probes: vec![],
         observations: vec![observation],
     };
@@ -2333,6 +2339,7 @@ async fn scenario_report_records_mismatch_as_invariant_failure() {
         pending_resolutions: vec![],
         errors: vec![],
         admin_policies: vec![],
+        group_ciphersuites: vec![],
         decryptability_probes: vec![],
         observations: vec![],
     };
@@ -2666,6 +2673,7 @@ async fn convergence_e2e_from_peeler_ingest_to_group_events() {
         pending_resolutions: vec![],
         errors: vec![],
         admin_policies: vec![],
+        group_ciphersuites: vec![],
         decryptability_probes: vec![],
         observations: vec![
             observe_client_exact("carol", &mut carol),
@@ -3341,6 +3349,7 @@ async fn harness_captures_and_asserts_convergence_decision() {
         pending_resolutions: Vec::new(),
         errors: Vec::new(),
         admin_policies: Vec::new(),
+        group_ciphersuites: Vec::new(),
         decryptability_probes: Vec::new(),
         observations: vec![observe_client("carol", &mut carol)],
     };

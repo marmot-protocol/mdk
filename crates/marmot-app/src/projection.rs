@@ -1,6 +1,8 @@
-#![allow(dead_code)]
+#![expect(
+    dead_code,
+    reason = "the old projection store is kept only for migration reads, which use part of it"
+)]
 
-use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -39,7 +41,7 @@ struct RawGroupRow {
 impl LegacyAccountProjectionDb {
     pub(crate) fn open(path: PathBuf, key: &SqlCipherKey) -> Result<Self, AppError> {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            fs_private::create_missing_dirs_private(parent)?;
         }
         // Pre-create 0600 so SQLite's -wal/-shm sidecars (which copy the main
         // file's mode) never appear at umask-default permissions, and tighten

@@ -1,7 +1,5 @@
 //! Header-level validation of untrusted still and animated images (PNG/APNG,
-//! GIF, WebP, JPEG) shared by sticker assets and custom emoji. The limits are
-//! White Noise's public-image limits: at most 4096 px per side, 4096x4096
-//! pixels and 200 animation frames.
+//! GIF, WebP, JPEG). Stickers and custom emoji also limit animation frames.
 
 pub(crate) const MAX_IMAGE_DIMENSION: u32 = 4096;
 pub(crate) const MAX_IMAGE_PIXELS: u64 = 4096 * 4096;
@@ -10,14 +8,14 @@ pub(crate) const MAX_IMAGE_FRAMES: u32 = 200;
 /// Why an image was refused. `ExceedsLimits` is a well-formed image over a
 /// dimension or frame limit, so hosts can tell "too big" from "not an image".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ImageRejection {
+pub enum ImageRejection {
     Unsupported(&'static str),
     Malformed(&'static str),
     ExceedsLimits(&'static str),
 }
 
 impl ImageRejection {
-    pub(crate) fn reason(self) -> &'static str {
+    pub fn reason(self) -> &'static str {
         match self {
             Self::Unsupported(reason) | Self::Malformed(reason) | Self::ExceedsLimits(reason) => {
                 reason
@@ -41,28 +39,76 @@ fn too_large(reason: &'static str) -> ImageRejection {
 /// What a header walk found: the canonical MIME type for the bytes' format,
 /// the canvas size and the frame count (1 for a still image).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct InspectedImage {
-    pub(crate) mime: &'static str,
-    pub(crate) width: u32,
-    pub(crate) height: u32,
-    pub(crate) frames: u32,
+pub struct InspectedImage {
+    pub mime: &'static str,
+    pub width: u32,
+    pub height: u32,
+    pub frames: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImageFormat {
+    Png,
+    Gif,
+    WebP,
+    Jpeg,
+}
+
+impl ImageFormat {
+    pub(crate) fn detect(bytes: &[u8]) -> Option<Self> {
+        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            Some(Self::Png)
+        } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+            Some(Self::Gif)
+        } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+            Some(Self::WebP)
+        } else if bytes.starts_with(b"\xff\xd8\xff") {
+            Some(Self::Jpeg)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn mime(self) -> &'static str {
+        match self {
+            Self::Png => "image/png",
+            Self::Gif => "image/gif",
+            Self::WebP => "image/webp",
+            Self::Jpeg => "image/jpeg",
+        }
+    }
+
+    fn inspect(self, bytes: &[u8], policy: ImagePolicy) -> Result<InspectedImage, ImageRejection> {
+        match self {
+            Self::Png => inspect_png(bytes, policy),
+            Self::Gif => inspect_gif(bytes, policy),
+            Self::WebP => inspect_webp(bytes, policy),
+            Self::Jpeg => inspect_jpeg(bytes, policy),
+        }
+    }
+
+    pub(crate) fn avatar_dimensions(self, bytes: &[u8]) -> Result<(u32, u32), ImageRejection> {
+        let image = self.inspect(bytes, ImagePolicy::Avatar)?;
+        if image.width == 0 || image.height == 0 {
+            return Err(malformed("empty image dimensions"));
+        }
+        Ok((image.width, image.height))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImagePolicy {
+    Avatar,
+    StickerOrEmoji,
 }
 
 /// Identify the format from its magic bytes and enforce the shared limits.
 /// Only headers and chunk/frame structure are read; pixel data is never
 /// decoded, so the limits bound what a later decoder will be asked to do.
-pub(crate) fn inspect_image(bytes: &[u8]) -> Result<InspectedImage, ImageRejection> {
-    let inspected = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        inspect_png(bytes)?
-    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        inspect_gif(bytes)?
-    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
-        inspect_webp(bytes)?
-    } else if bytes.starts_with(b"\xff\xd8\xff") {
-        inspect_jpeg(bytes)?
-    } else {
-        return Err(unsupported("unsupported image format"));
-    };
+pub fn inspect_image(bytes: &[u8]) -> Result<InspectedImage, ImageRejection> {
+    let inspected = ImageFormat::detect(bytes)
+        .ok_or_else(|| unsupported("unsupported image format"))?
+        .inspect(bytes, ImagePolicy::StickerOrEmoji)?;
     if inspected.width == 0
         || inspected.height == 0
         || inspected.width > MAX_IMAGE_DIMENSION
@@ -77,12 +123,24 @@ pub(crate) fn inspect_image(bytes: &[u8]) -> Result<InspectedImage, ImageRejecti
     Ok(inspected)
 }
 
-fn inspect_png(bytes: &[u8]) -> Result<InspectedImage, ImageRejection> {
+fn inspect_png(bytes: &[u8], policy: ImagePolicy) -> Result<InspectedImage, ImageRejection> {
     if bytes.len() < 33 || bytes.get(12..16) != Some(b"IHDR") {
         return Err(malformed("invalid PNG image"));
     }
     let width = be_u32(bytes, 16)?;
     let height = be_u32(bytes, 20)?;
+    if policy == ImagePolicy::Avatar {
+        let depth = bytes[24];
+        let valid_depth = match bytes[25] {
+            0 => matches!(depth, 1 | 2 | 4 | 8 | 16),
+            2 | 4 | 6 => matches!(depth, 8 | 16),
+            3 => matches!(depth, 1 | 2 | 4 | 8),
+            _ => false,
+        };
+        if be_u32(bytes, 8)? != 13 || !valid_depth || bytes[26..28] != [0, 0] || bytes[28] > 1 {
+            return Err(malformed("invalid PNG header"));
+        }
+    }
     let mut offset = 8_usize;
     let mut declared_frames = None;
     let mut frame_controls = 0_u32;
@@ -95,12 +153,30 @@ fn inspect_png(bytes: &[u8]) -> Result<InspectedImage, ImageRejection> {
             .filter(|end| *end <= bytes.len())
             .ok_or_else(|| malformed("invalid PNG chunk length"))?;
         let kind = &bytes[offset + 4..offset + 8];
+        if policy == ImagePolicy::Avatar {
+            if kind == b"IDAT" {
+                return Ok(InspectedImage {
+                    mime: "image/png",
+                    width,
+                    height,
+                    frames: declared_frames.unwrap_or(1),
+                });
+            }
+            if kind == b"IHDR" && offset != 8
+                || kind[0].is_ascii_uppercase() && !matches!(kind, b"IHDR" | b"PLTE")
+            {
+                return Err(malformed("unexpected PNG chunk before image data"));
+            }
+            if crc32fast::hash(&bytes[offset + 4..chunk_end - 4]) != be_u32(bytes, chunk_end - 4)? {
+                return Err(malformed("invalid PNG chunk checksum"));
+            }
+        }
         if kind == b"acTL" {
             if length != 8 || declared_frames.is_some() {
                 return Err(malformed("invalid APNG animation header"));
             }
             let frames = be_u32(bytes, offset + 8)?;
-            if frames == 0 || frames > MAX_IMAGE_FRAMES {
+            if frames == 0 || (policy == ImagePolicy::StickerOrEmoji && frames > MAX_IMAGE_FRAMES) {
                 return Err(too_large("animation frame count exceeds limits"));
             }
             declared_frames = Some(frames);
@@ -114,8 +190,6 @@ fn inspect_png(bytes: &[u8]) -> Result<InspectedImage, ImageRejection> {
             let frame_y = be_u32(bytes, offset + 24)?;
             if frame_width == 0
                 || frame_height == 0
-                || frame_width > MAX_IMAGE_DIMENSION
-                || frame_height > MAX_IMAGE_DIMENSION
                 || frame_x
                     .checked_add(frame_width)
                     .is_none_or(|right| right > width)
@@ -128,7 +202,7 @@ fn inspect_png(bytes: &[u8]) -> Result<InspectedImage, ImageRejection> {
             frame_controls = frame_controls
                 .checked_add(1)
                 .ok_or_else(|| too_large("animation frame count exceeds limits"))?;
-            if frame_controls > MAX_IMAGE_FRAMES {
+            if policy == ImagePolicy::StickerOrEmoji && frame_controls > MAX_IMAGE_FRAMES {
                 return Err(too_large("animation frame count exceeds limits"));
             }
         }
@@ -159,7 +233,7 @@ fn inspect_png(bytes: &[u8]) -> Result<InspectedImage, ImageRejection> {
     })
 }
 
-fn inspect_gif(bytes: &[u8]) -> Result<InspectedImage, ImageRejection> {
+fn inspect_gif(bytes: &[u8], policy: ImagePolicy) -> Result<InspectedImage, ImageRejection> {
     if bytes.len() < 14 {
         return Err(malformed("invalid GIF image"));
     }
@@ -182,7 +256,7 @@ fn inspect_gif(bytes: &[u8]) -> Result<InspectedImage, ImageRejection> {
         match bytes[offset] {
             0x2c => {
                 frames = frames.saturating_add(1);
-                if frames > MAX_IMAGE_FRAMES {
+                if policy == ImagePolicy::StickerOrEmoji && frames > MAX_IMAGE_FRAMES {
                     return Err(too_large("animation frame count exceeds limits"));
                 }
                 if offset + 10 > bytes.len() {
@@ -257,7 +331,7 @@ fn skip_gif_sub_blocks(bytes: &[u8], mut offset: usize) -> Result<usize, ImageRe
     }
 }
 
-fn inspect_webp(bytes: &[u8]) -> Result<InspectedImage, ImageRejection> {
+fn inspect_webp(bytes: &[u8], policy: ImagePolicy) -> Result<InspectedImage, ImageRejection> {
     if bytes.len() < 20 {
         return Err(malformed("invalid WebP image"));
     }
@@ -265,11 +339,16 @@ fn inspect_webp(bytes: &[u8]) -> Result<InspectedImage, ImageRejection> {
     let riff_end = riff_len
         .checked_add(8)
         .ok_or_else(|| malformed("invalid WebP size"))?;
-    if riff_end != bytes.len() {
+    if riff_end != bytes.len()
+        && !(policy == ImagePolicy::Avatar
+            && riff_len % 2 == 1
+            && riff_end.checked_add(1) == Some(bytes.len()))
+    {
         return Err(malformed("WebP RIFF size does not match input"));
     }
     let mut offset = 12_usize;
     let mut dimensions = None;
+    let mut saw_bitstream = false;
     let mut frames = 0_u32;
     while offset.checked_add(8).is_some_and(|end| end <= riff_end) {
         let kind = &bytes[offset..offset + 4];
@@ -280,6 +359,9 @@ fn inspect_webp(bytes: &[u8]) -> Result<InspectedImage, ImageRejection> {
             .filter(|end| *end <= riff_end)
             .ok_or_else(|| malformed("invalid WebP chunk length"))?;
         match kind {
+            b"VP8X" if policy == ImagePolicy::Avatar && length != 10 => {
+                return Err(malformed("invalid WebP extended header"));
+            }
             b"VP8X" if length >= 10 => {
                 record_webp_dimensions(
                     &mut dimensions,
@@ -289,6 +371,7 @@ fn inspect_webp(bytes: &[u8]) -> Result<InspectedImage, ImageRejection> {
             }
             b"VP8 " | b"VP8L" => {
                 let (width, height) = webp_bitstream_dimensions(kind, &bytes[data..end])?;
+                saw_bitstream = true;
                 record_webp_dimensions(&mut dimensions, width, height)?;
             }
             b"ANMF" => {
@@ -319,13 +402,18 @@ fn inspect_webp(bytes: &[u8]) -> Result<InspectedImage, ImageRejection> {
                 frames = frames
                     .checked_add(1)
                     .ok_or_else(|| too_large("animation frame count exceeds limits"))?;
-                if frames > MAX_IMAGE_FRAMES {
+                if policy == ImagePolicy::StickerOrEmoji && frames > MAX_IMAGE_FRAMES {
                     return Err(too_large("animation frame count exceeds limits"));
                 }
             }
             _ => {}
         }
-        offset = end + (length & 1);
+        offset = end
+            .checked_add(length & 1)
+            .ok_or_else(|| malformed("invalid WebP padding"))?;
+    }
+    if policy == ImagePolicy::Avatar && ((!saw_bitstream && frames == 0) || offset != bytes.len()) {
+        return Err(malformed("missing or truncated WebP image"));
     }
     let (width, height) = dimensions.ok_or_else(|| malformed("WebP dimensions missing"))?;
     Ok(InspectedImage {
@@ -411,9 +499,6 @@ fn validate_frame_rectangle(
 ) -> Result<(), ImageRejection> {
     if frame_width == 0
         || frame_height == 0
-        || frame_width > MAX_IMAGE_DIMENSION
-        || frame_height > MAX_IMAGE_DIMENSION
-        || u64::from(frame_width).saturating_mul(u64::from(frame_height)) > MAX_IMAGE_PIXELS
         || frame_x
             .checked_add(frame_width)
             .is_none_or(|right| right > canvas_width)
@@ -464,10 +549,11 @@ fn le_u16(bytes: &[u8], offset: usize) -> Result<u16, ImageRejection> {
         .ok_or_else(|| malformed("truncated image header"))
 }
 
-/// Walk JPEG marker segments to the first start-of-frame and read its size.
+/// Read the first JPEG frame size. Avatars also require a scan header.
 /// A JPEG is always one frame. Entropy-coded data is never read: a frame
 /// header must come before the first scan.
-fn inspect_jpeg(bytes: &[u8]) -> Result<InspectedImage, ImageRejection> {
+fn inspect_jpeg(bytes: &[u8], policy: ImagePolicy) -> Result<InspectedImage, ImageRejection> {
+    let mut frame = None;
     let mut offset = 2_usize;
     loop {
         if bytes.get(offset) != Some(&0xff) {
@@ -483,8 +569,7 @@ fn inspect_jpeg(bytes: &[u8]) -> Result<InspectedImage, ImageRejection> {
         match marker {
             // Standalone markers carry no length.
             0x01 | 0xd0..=0xd7 => continue,
-            // A second SOI, the end of the image or a scan before any frame.
-            0x00 | 0xd8 | 0xd9 | 0xda => return Err(malformed("JPEG frame header missing")),
+            0x00 | 0xd8 | 0xd9 => return Err(malformed("JPEG frame header missing")),
             _ => {}
         }
         let length = usize::from(be_u16(bytes, offset)?);
@@ -492,17 +577,43 @@ fn inspect_jpeg(bytes: &[u8]) -> Result<InspectedImage, ImageRejection> {
             .checked_add(length)
             .filter(|end| length >= 2 && *end <= bytes.len())
             .ok_or_else(|| malformed("invalid JPEG segment length"))?;
+        if marker == 0xda {
+            let (image, components) =
+                frame.ok_or_else(|| malformed("JPEG frame header missing"))?;
+            if length < 6 {
+                return Err(malformed("invalid JPEG scan header"));
+            }
+            let count = usize::from(bytes[offset + 2]);
+            if count == 0 || count > components || length != 6 + 2 * count {
+                return Err(malformed("invalid JPEG scan components"));
+            }
+            return Ok(image);
+        }
         // SOF0..SOF15, except DHT (C4), JPG (C8) and DAC (CC).
         if (0xc0..=0xcf).contains(&marker) && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
             if length < 8 {
                 return Err(malformed("invalid JPEG frame header"));
             }
-            return Ok(InspectedImage {
+            let components = usize::from(bytes[offset + 7]);
+            if policy == ImagePolicy::Avatar
+                && (frame.is_some()
+                    || !matches!(marker, 0xc0..=0xc2)
+                    || bytes[offset + 2] != 8
+                    || !matches!(components, 1 | 3 | 4)
+                    || length != 8 + components * 3)
+            {
+                return Err(malformed("invalid JPEG frame header"));
+            }
+            let image = InspectedImage {
                 mime: "image/jpeg",
                 width: u32::from(be_u16(bytes, offset + 5)?),
                 height: u32::from(be_u16(bytes, offset + 3)?),
                 frames: 1,
-            });
+            };
+            if policy == ImagePolicy::StickerOrEmoji {
+                return Ok(image);
+            }
+            frame = Some((image, components));
         }
         offset = end;
     }

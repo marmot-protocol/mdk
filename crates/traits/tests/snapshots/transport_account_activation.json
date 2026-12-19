@@ -1,0 +1,32 @@
+{
+  "account_id": [
+    97,
+    108,
+    105,
+    99,
+    101
+  ],
+  "inbox_endpoints": [
+    "wss://inbox.example"
+  ],
+  "group_subscriptions": [
+    {
+      "group_id": [
+        170,
+        170,
+        170,
+        170
+      ],
+      "transport_group_id": [
+        204,
+        204,
+        204,
+        204
+      ],
+      "endpoints": [
+        "wss://group.example"
+      ]
+    }
+  ],
+  "since": 1717171717
+}

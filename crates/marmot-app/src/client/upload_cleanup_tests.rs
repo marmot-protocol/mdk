@@ -1,4 +1,10 @@
 //! Failed outgoing cleanup must not change the host-visible primary failure.
+
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
+
 use super::*;
 use marmot_account::AccountHome;
 use sha2::Digest;
@@ -13,6 +19,9 @@ fn finish() -> EncryptedMediaUploadFinish {
         caption: None,
         message_tags: Vec::new(),
         control: None,
+        server: None,
+        reuploads: 0,
+        rules: crate::media::UploadRules::Bytes,
     }
 }
 
@@ -143,8 +152,63 @@ fn fault_connection(app: &MarmotApp) -> rusqlite::Connection {
     connection
 }
 
+/// Holds each PUT after its body arrives: `entered` is notified, and the
+/// reply waits for one `release` permit.
+pub(crate) struct UploadGate {
+    pub(crate) entered: tokio::sync::Notify,
+    pub(crate) release: tokio::sync::Semaphore,
+    authorizations: Option<tokio::sync::mpsc::UnboundedSender<nostr::prelude::PublicKey>>,
+}
+
+impl Default for UploadGate {
+    /// Holds every PUT until a permit is added.
+    fn default() -> Self {
+        Self {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Semaphore::new(0),
+            authorizations: None,
+        }
+    }
+}
+
 /// Serve genuine encrypted PUTs and reject any unexpected acquisition.
+fn loopback_config(media_endpoint: &str) -> crate::MarmotAppConfig {
+    crate::MarmotAppConfig::default()
+        .with_deployment(crate::MarmotDeployment {
+            new_group_media_endpoints: vec![media_endpoint.to_owned()],
+            ..crate::MarmotDeployment::neutral()
+        })
+        .with_allow_loopback_blob_endpoints(true)
+}
+
 pub(crate) async fn upload_endpoint() -> (
+    String,
+    Arc<std::sync::atomic::AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
+    gated_upload_endpoint(None, EndpointReplies::default()).await
+}
+
+/// How the fixture endpoint answers, beyond holding PUTs at a gate.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct EndpointReplies {
+    /// Answer each PUT with `{}`, as a server that omits the BUD-02 fields
+    /// does, instead of a descriptor with `url`, `sha256` and `size`.
+    pub(crate) bare_descriptor: bool,
+    /// Keep each body and serve it on `GET /<sha256>`. Otherwise a GET fails
+    /// the test, since retained uploads must never be fetched back.
+    pub(crate) serve_downloads: bool,
+    /// Answer the PUT with this 1-based number, and every later one, with
+    /// HTTP 401.
+    pub(crate) refuse_from_put: Option<usize>,
+}
+
+/// [`upload_endpoint`] whose PUTs wait at `gate`, when one is given, and
+/// answer as `replies` says.
+pub(crate) async fn gated_upload_endpoint(
+    gate: Option<Arc<UploadGate>>,
+    replies: EndpointReplies,
+) -> (
     String,
     Arc<std::sync::atomic::AtomicUsize>,
     tokio::task::JoinHandle<()>,
@@ -155,6 +219,7 @@ pub(crate) async fn upload_endpoint() -> (
     let server_url = url.clone();
     let puts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let ledger = puts.clone();
+    let mut blobs = HashMap::<String, Vec<u8>>::new();
     let task = tokio::spawn(async move {
         loop {
             let (mut socket, _) = listener.accept().await.unwrap();
@@ -168,7 +233,23 @@ pub(crate) async fn upload_endpoint() -> (
                     break i + 4;
                 }
             };
-            let headers = String::from_utf8_lossy(&request[..end]);
+            let headers = String::from_utf8_lossy(&request[..end]).into_owned();
+            if replies.serve_downloads && headers.starts_with("GET /") {
+                let name = headers[5..].split([' ', '.']).next().unwrap_or_default();
+                let reply = match blobs.get(name) {
+                    Some(blob) => {
+                        let mut reply = format!("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", blob.len()).into_bytes();
+                        reply.extend_from_slice(blob);
+                        reply
+                    }
+                    None => {
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_vec()
+                    }
+                };
+                let _ = socket.write_all(&reply).await;
+                continue;
+            }
             assert!(
                 headers.starts_with("PUT /upload "),
                 "retention must not reacquire"
@@ -187,8 +268,28 @@ pub(crate) async fn upload_endpoint() -> (
                 request.extend_from_slice(&buffer[..count]);
             }
             let hash = hex::encode(sha2::Sha256::digest(&request[end..end + size]));
-            ledger.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let body=serde_json::json!({"url":format!("{server_url}/{hash}"),"sha256":hash,"size":size,"type":"application/octet-stream","uploaded":1}).to_string();
+            if replies.serve_downloads {
+                blobs.insert(hash.clone(), request[end..end + size].to_vec());
+            }
+            let put = ledger.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            if let Some(gate) = &gate {
+                if let Some(captured) = &gate.authorizations {
+                    let author =
+                        crate::media::tests::blossom_upload_author(&headers, &server_url, &hash);
+                    captured.send(author).unwrap();
+                }
+                gate.entered.notify_one();
+                gate.release.acquire().await.unwrap().forget();
+            }
+            if replies.refuse_from_put.is_some_and(|first| put >= first) {
+                let _ = socket.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                continue;
+            }
+            let body = if replies.bare_descriptor {
+                "{}".to_owned()
+            } else {
+                serde_json::json!({"url":format!("{server_url}/{hash}"),"sha256":hash,"size":size,"type":"application/octet-stream","uploaded":1}).to_string()
+            };
             socket.write_all(format!("HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).as_bytes()).await.unwrap();
         }
     });
@@ -206,10 +307,11 @@ async fn file_backed_sends_retain_bounded_bodies_and_publish_once() {
         AccountHome::open(dir.path())
             .create_account("alice")
             .unwrap();
+        let (url, puts, server) = upload_endpoint().await;
         let app = MarmotApp::with_relay_and_config(
             dir.path(),
             "wss://relay.example",
-            crate::MarmotAppConfig::white_noise().with_allow_loopback_blob_endpoints(true),
+            loopback_config(&url),
         )
         .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
         let mut client = app.client("alice").await.unwrap();
@@ -222,7 +324,6 @@ async fn file_backed_sends_retain_bounded_bodies_and_publish_once() {
         let group_hex = hex::encode(group.as_slice());
         drop(client);
         let connection = fault_connection(&app);
-        let (url, puts, server) = upload_endpoint().await;
         let source_dir = tempfile::tempdir().unwrap();
         let plain = (0..(200 * 1024 + 3))
             .map(|i| (i % 249) as u8)
@@ -357,12 +458,10 @@ async fn cancelled_file_upload_is_refused_without_upload_or_admission() {
     AccountHome::open(dir.path())
         .create_account("alice")
         .unwrap();
-    let app = MarmotApp::with_relay_and_config(
-        dir.path(),
-        "wss://relay.example",
-        crate::MarmotAppConfig::white_noise().with_allow_loopback_blob_endpoints(true),
-    )
-    .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
+    let (url, puts, server) = upload_endpoint().await;
+    let app =
+        MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", loopback_config(&url))
+            .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
     let mut client = app.client("alice").await.unwrap();
     let group = client
         .create_group("generated cancel", &[])
@@ -371,7 +470,6 @@ async fn cancelled_file_upload_is_refused_without_upload_or_admission() {
         .operation
         .expect("eligible fixture members");
     drop(client);
-    let (url, puts, server) = upload_endpoint().await;
     let source_dir = tempfile::tempdir().unwrap();
     let path = source_dir.path().join("generated.bin");
     std::fs::write(&path, [9u8; 4096]).unwrap();
@@ -499,10 +597,11 @@ async fn outgoing_sends_ignore_the_budget_and_refuse_what_they_cannot_stage() {
             AccountHome::open(dir.path())
                 .create_account("alice")
                 .unwrap();
+            let (url, puts, server) = upload_endpoint().await;
             let app = MarmotApp::with_relay_and_config(
                 dir.path(),
                 "wss://relay.example",
-                crate::MarmotAppConfig::white_noise().with_allow_loopback_blob_endpoints(true),
+                loopback_config(&url),
             )
             .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
             let mut client = app.client("alice").await.unwrap();
@@ -515,7 +614,6 @@ async fn outgoing_sends_ignore_the_budget_and_refuse_what_they_cannot_stage() {
             let group_hex = hex::encode(group.as_slice());
             let storage = app.account_storage("alice").unwrap().app_storage();
             let connection = fault_connection(&app);
-            let (url, puts, server) = upload_endpoint().await;
             let request = || crate::MediaUploadRequest {
                 attachments: vec![crate::MediaUploadAttachmentRequest {
                     file_name: "generated.bin".into(),
@@ -778,6 +876,250 @@ async fn staging_does_not_hold_an_account_transaction() {
     .await;
 }
 
+/// A re-upload dropped before its first poll cancels the host's transfer too:
+/// after a real upload a commit overtakes, the prepared re-upload's future is
+/// dropped unpolled, as when the worker stops before running it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_re_upload_dropped_before_its_first_poll_cancels_the_host_transfer() {
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let (url, _puts, _server) = upload_endpoint().await;
+    let app =
+        MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", loopback_config(&url))
+            .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
+    let mut client = app.client("alice").await.unwrap();
+    let group = client
+        .create_group("unpolled re-upload", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    let source_dir = tempfile::tempdir().unwrap();
+    let path = source_dir.path().join("unpolled.bin");
+    std::fs::write(&path, vec![6u8; 1024]).unwrap();
+    let control = Arc::new(crate::MediaFileTransferControl::default());
+    let request = crate::MediaFileUploadRequest {
+        attachments: vec![crate::MediaFileUploadAttachmentRequest {
+            source_path: path.to_string_lossy().into_owned(),
+            expected_size: Some(1024),
+            file_name: "unpolled.bin".into(),
+            media_type: "application/octet-stream".into(),
+            dim: None,
+            thumbhash: None,
+        }],
+        caption: None,
+        send: false,
+        blossom_server: Some(url),
+        message_tags: Vec::new(),
+    };
+    let (http, mut finish) = client
+        .prepare_encrypted_media_upload_payload(
+            &group,
+            crate::media::file_transfer::MediaUploadPayload::Files(
+                crate::media::file_transfer::FileUploadSources::Host(request),
+                control.clone(),
+            ),
+        )
+        .await
+        .unwrap();
+    let (result, uploads) = http.run().await.unwrap();
+    client
+        .update_group_profile(&group, Some("renamed"), None)
+        .await
+        .unwrap();
+    let reupload = client
+        .prepare_reupload_after_epoch_change(&mut finish, &result, true)
+        .unwrap()
+        .expect("the commit overtook the upload");
+    assert!(!control.is_cancelled());
+    drop(reupload.run(
+        result,
+        uploads,
+        crate::runtime::account_worker::WorkerTaskScope::new(),
+    ));
+    assert!(
+        control.is_cancelled(),
+        "an unpolled re-upload dropped mid-flight cancels the transfer"
+    );
+}
+
+/// A completed upload of alice's that a commit overtook, with alice's client
+/// closed after the commit, so a test can open it again in another state.
+struct OvertakenUpload {
+    _dir: tempfile::TempDir,
+    app: MarmotApp,
+    group: GroupId,
+    finish: EncryptedMediaUploadFinish,
+    result: MediaUploadResult,
+    _uploads: crate::media::outgoing::OutgoingUploads,
+    _server: tokio::task::JoinHandle<()>,
+}
+
+/// Uploads one attachment to a loopback endpoint, then commits in its group,
+/// as another member's change would while the upload was on the network.
+async fn overtaken_upload() -> OvertakenUpload {
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let (url, _puts, server) = upload_endpoint().await;
+    let app =
+        MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", loopback_config(&url))
+            .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
+    let mut client = app.client("alice").await.unwrap();
+    let group = client
+        .create_group("overtaken upload", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    let request = crate::MediaUploadRequest {
+        attachments: vec![crate::MediaUploadAttachmentRequest {
+            file_name: "overtaken.bin".into(),
+            media_type: "application/octet-stream".into(),
+            plaintext: vec![9; 1024],
+            dim: None,
+            thumbhash: None,
+        }],
+        caption: None,
+        send: false,
+        blossom_server: Some(url),
+        message_tags: Vec::new(),
+    };
+    let (http, finish) = client
+        .prepare_encrypted_media_upload(&group, request)
+        .await
+        .unwrap();
+    let (result, uploads) = http.run().await.unwrap();
+    client
+        .update_group_profile(&group, Some("renamed"), None)
+        .await
+        .unwrap();
+    drop(client);
+    OvertakenUpload {
+        _dir: dir,
+        app,
+        group,
+        finish,
+        result,
+        _uploads: uploads,
+        _server: server,
+    }
+}
+
+/// A group this device cannot read as live when an upload completes, here
+/// one hydration quarantines because it refuses its stored record, gets no
+/// re-upload: the result stays as it is, so a send reports the group's state
+/// as it does for an upload no commit overtook, and the check itself does
+/// not fail with the quarantine's `UnknownGroup`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upload_whose_group_was_quarantined_is_not_uploaded_again() {
+    use cgka_traits::storage::GroupStorage;
+
+    let mut upload = overtaken_upload().await;
+    let storage = upload.app.account_storage("alice").unwrap();
+    let mut damaged = storage.get_group(&upload.group).unwrap();
+    damaged.protocol_profile = cgka_traits::group::ProtocolProfile::Legacy;
+    storage.put_group(&damaged).unwrap();
+    let mut client = upload.app.client("alice").await.unwrap();
+    assert_eq!(client.quarantined_groups().len(), 1);
+    assert!(
+        client
+            .prepare_reupload_after_epoch_change(&mut upload.finish, &upload.result, true)
+            .unwrap()
+            .is_none(),
+        "a quarantined group gets no re-upload"
+    );
+}
+
+/// A group only seeded when its client opened, not yet hydrated, is hydrated
+/// when an upload a commit overtook completes, and the upload goes again at
+/// the current epoch instead of being left stale.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upload_whose_group_awaits_hydration_is_uploaded_again() {
+    let mut upload = overtaken_upload().await;
+    let plane = MarmotRelayPlane::new(
+        None,
+        Arc::new(crate::tests::ScriptedPushRelayClient::default()),
+    );
+    let mut client = upload
+        .app
+        .local_client_with_relay_plane_and_hydration("alice", &plane, None, true, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        client.runtime.unhydrated_group_ids(),
+        vec![upload.group.clone()]
+    );
+    assert!(
+        client
+            .prepare_reupload_after_epoch_change(&mut upload.finish, &upload.result, true)
+            .unwrap()
+            .is_some(),
+        "the hydrated group's upload goes again"
+    );
+}
+
+/// A file upload dropped before its first poll, as when the account worker
+/// stops before the upload task runs, still cancels the host's transfer: the
+/// guard is armed when the upload is handed over, not on its first poll.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upload_dropped_before_its_first_poll_cancels_the_host_transfer() {
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        loopback_config("http://127.0.0.1:9"),
+    )
+    .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
+    let mut client = app.client("alice").await.unwrap();
+    let group = client
+        .create_group("unpolled upload", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    let source_dir = tempfile::tempdir().unwrap();
+    let path = source_dir.path().join("unpolled.bin");
+    std::fs::write(&path, vec![5u8; 1024]).unwrap();
+    let control = Arc::new(crate::MediaFileTransferControl::default());
+    let request = crate::MediaFileUploadRequest {
+        attachments: vec![crate::MediaFileUploadAttachmentRequest {
+            source_path: path.to_string_lossy().into_owned(),
+            expected_size: Some(1024),
+            file_name: "unpolled.bin".into(),
+            media_type: "application/octet-stream".into(),
+            dim: None,
+            thumbhash: None,
+        }],
+        caption: None,
+        send: false,
+        // Never reached: the upload is dropped before it starts.
+        blossom_server: Some("http://127.0.0.1:9".into()),
+        message_tags: Vec::new(),
+    };
+    let (http, _finish) = client
+        .prepare_encrypted_media_upload_payload(
+            &group,
+            crate::media::file_transfer::MediaUploadPayload::Files(
+                crate::media::file_transfer::FileUploadSources::Host(request),
+                control.clone(),
+            ),
+        )
+        .await
+        .unwrap();
+    drop(http.run());
+    assert!(
+        control.is_cancelled(),
+        "an unpolled upload dropped mid-flight cancels the transfer"
+    );
+}
+
 /// A send dropped while its body is still being staged (a caller timing out
 /// its upload) releases the reserved upload and its staged file once the
 /// staging task finishes.
@@ -790,7 +1132,7 @@ async fn a_send_dropped_during_staging_releases_its_upload() {
     let app = MarmotApp::with_relay_and_config(
         dir.path(),
         "wss://relay.example",
-        crate::MarmotAppConfig::white_noise().with_allow_loopback_blob_endpoints(true),
+        loopback_config("http://127.0.0.1:9"),
     )
     .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
     let mut client = app.client("alice").await.unwrap();
@@ -866,12 +1208,10 @@ async fn a_completed_upload_dropped_before_admission_is_released() {
     AccountHome::open(dir.path())
         .create_account("alice")
         .unwrap();
-    let app = MarmotApp::with_relay_and_config(
-        dir.path(),
-        "wss://relay.example",
-        crate::MarmotAppConfig::white_noise().with_allow_loopback_blob_endpoints(true),
-    )
-    .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
+    let (url, puts, server) = upload_endpoint().await;
+    let app =
+        MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", loopback_config(&url))
+            .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
     let mut client = app.client("alice").await.unwrap();
     let group = client
         .create_group("generated dropped completion", &[])
@@ -880,7 +1220,6 @@ async fn a_completed_upload_dropped_before_admission_is_released() {
         .operation
         .expect("eligible fixture members");
     let connection = fault_connection(&app);
-    let (url, puts, server) = upload_endpoint().await;
     let request = crate::MediaUploadRequest {
         attachments: vec![crate::MediaUploadAttachmentRequest {
             file_name: "generated.bin".into(),
@@ -990,12 +1329,10 @@ async fn media_token_retries_respect_admission_before_blossom_put() {
     AccountHome::open(dir.path())
         .create_account("alice")
         .unwrap();
-    let app = MarmotApp::with_relay_and_config(
-        dir.path(),
-        "wss://relay.example",
-        crate::MarmotAppConfig::white_noise().with_allow_loopback_blob_endpoints(true),
-    )
-    .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
+    let (url, puts, server) = upload_endpoint().await;
+    let app =
+        MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", loopback_config(&url))
+            .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
     let mut client = app.client("alice").await.unwrap();
     let group = client
         .create_group("token preflight", &[])
@@ -1005,8 +1342,6 @@ async fn media_token_retries_respect_admission_before_blossom_put() {
         .expect("eligible fixture members");
     let group_hex = hex::encode(group.as_slice());
     drop(client);
-
-    let (url, puts, server) = upload_endpoint().await;
     let source_dir = tempfile::tempdir().unwrap();
     let file_path = source_dir.path().join("sample.bin");
     std::fs::write(&file_path, [7u8; 4096]).unwrap();
@@ -1163,4 +1498,1557 @@ async fn media_token_retries_respect_admission_before_blossom_put() {
     let _ = held_server.await;
     server.abort();
     let _ = server.await;
+}
+
+/// A one-member group behind a publish-holding relay and a loopback Blossom
+/// endpoint, for uploads a host abandons or an epoch change overtakes.
+struct UploadFixture {
+    _dir: tempfile::TempDir,
+    app: MarmotApp,
+    relay: Arc<crate::tests::ScriptedPushRelayClient>,
+    group: GroupId,
+    runtime: crate::MarmotAppRuntime,
+    url: String,
+    puts: Arc<std::sync::atomic::AtomicUsize>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl UploadFixture {
+    fn new() -> impl Future<Output = Self> {
+        Self::with_gate(None)
+    }
+
+    /// Boxed so the client open and group create stay out of each test's poll frame.
+    fn with_gate(gate: Option<Arc<UploadGate>>) -> impl Future<Output = Self> {
+        Self::with_endpoint(gate, EndpointReplies::default())
+    }
+
+    /// [`Self::with_gate`] whose endpoint answers as `replies` says.
+    fn with_endpoint(
+        gate: Option<Arc<UploadGate>>,
+        replies: EndpointReplies,
+    ) -> impl Future<Output = Self> {
+        Self::with_config(
+            gate,
+            replies,
+            crate::MarmotAppConfig::default().with_allow_loopback_blob_endpoints(true),
+        )
+    }
+
+    /// [`Self::with_gate`] whose group operations settle at once, so a
+    /// disband completes while a PUT is held.
+    fn settling_at_once(gate: Option<Arc<UploadGate>>) -> impl Future<Output = Self> {
+        Self::with_config(
+            gate,
+            EndpointReplies::default(),
+            crate::MarmotAppConfig::default()
+                .with_dev_settlement_quiescence_ms(0)
+                .with_dev_scheduled_convergence_delay_ms(0)
+                .with_allow_loopback_blob_endpoints(true),
+        )
+    }
+
+    /// [`Self::with_endpoint`] on an app built with `config`.
+    fn with_config(
+        gate: Option<Arc<UploadGate>>,
+        replies: EndpointReplies,
+        config: crate::MarmotAppConfig,
+    ) -> impl Future<Output = Self> {
+        boxed(move || async move {
+            let (url, puts, server) = gated_upload_endpoint(gate, replies).await;
+            let config = if config.deployment.new_group_media_endpoints.is_empty() {
+                config.with_deployment(crate::MarmotDeployment {
+                    new_group_media_endpoints: vec![url.clone()],
+                    ..crate::MarmotDeployment::neutral()
+                })
+            } else {
+                config
+            };
+            let dir = tempfile::tempdir().unwrap();
+            AccountHome::open(dir.path())
+                .create_account("alice")
+                .unwrap();
+            let relay = Arc::new(crate::tests::ScriptedPushRelayClient::default());
+            let app = MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", config)
+                .with_test_relay_client(relay.clone());
+            let mut client = boxed(|| app.client("alice")).await.unwrap();
+            let group = boxed(|| client.create_group("fixture uploads", &[]))
+                .await
+                .unwrap()
+                .operation
+                .expect("eligible fixture members");
+            drop(client);
+            let runtime = crate::MarmotAppRuntime::new(app.clone());
+            Self {
+                _dir: dir,
+                app,
+                relay,
+                group,
+                runtime,
+                url,
+                puts,
+                server,
+            }
+        })
+    }
+
+    /// One attachment of 1024 `byte`s for the fixture's endpoint.
+    fn request(&self, byte: u8, send: bool) -> crate::MediaUploadRequest {
+        crate::MediaUploadRequest {
+            attachments: vec![crate::MediaUploadAttachmentRequest {
+                file_name: "fixture.bin".into(),
+                media_type: "application/octet-stream".into(),
+                plaintext: vec![byte; 1024],
+                dim: None,
+                thumbhash: None,
+            }],
+            caption: None,
+            send,
+            blossom_server: Some(self.url.clone()),
+            message_tags: Vec::new(),
+        }
+    }
+
+    /// Upload one attachment without admitting it, as a host's split send does.
+    fn upload(
+        &self,
+        byte: u8,
+    ) -> impl Future<Output = Result<Vec<crate::MediaAttachmentReference>, AppError>> + '_ {
+        boxed(move || async move {
+            let (upload, _) = boxed(|| {
+                self.runtime.upload_media_with_client_token(
+                    "alice",
+                    &self.group,
+                    self.request(byte, false),
+                    format!("upload-{byte}"),
+                )
+            })
+            .await?;
+            Ok(upload
+                .attachments
+                .into_iter()
+                .map(|attachment| attachment.reference)
+                .collect())
+        })
+    }
+
+    /// The group's stored epoch.
+    fn epoch(&self) -> u64 {
+        self.epoch_of(&self.group)
+    }
+
+    /// `group`'s stored epoch.
+    fn epoch_of(&self, group: &GroupId) -> u64 {
+        let store = self.app.account_storage("alice").unwrap();
+        cgka_traits::GroupStorage::get_group(&store, group)
+            .unwrap()
+            .epoch
+            .0
+    }
+
+    /// PUTs the endpoint has received.
+    fn puts(&self) -> usize {
+        self.puts.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Once a PUT waits at `gate`, commit a group change that advances the
+    /// epoch. The PUT stays held until the caller releases it.
+    async fn commit_during_held_put(&self, gate: &UploadGate, name: &str) {
+        gate.entered.notified().await;
+        boxed(|| {
+            self.runtime
+                .update_group_profile("alice", &self.group, Some(name.into()), None)
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Once a PUT waits at `gate`, replace the group with `successor` in a
+    /// stitched `ReInit`, then commit once in `successor`, as its first
+    /// commits do. The PUT stays held until the caller releases it.
+    async fn reinit_during_held_put(&self, gate: &UploadGate, successor: &GroupId) {
+        gate.entered.notified().await;
+        let accounts = self.runtime.accounts();
+        boxed(|| accounts.reinit_for_test("alice", &self.group, successor))
+            .await
+            .unwrap();
+        boxed(|| {
+            self.runtime
+                .update_group_profile("alice", successor, Some("upgraded".into()), None)
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Run `upload`, commit a group change while its first PUT is held, then
+    /// release that PUT and the re-upload's. An upload that settles before
+    /// any PUT, or stops making progress, fails the test instead of hanging.
+    async fn overtake_first_put<T>(
+        &self,
+        gate: &UploadGate,
+        upload: impl Future<Output = Result<T, AppError>>,
+    ) -> Result<T, AppError> {
+        self.overtake_first_put_with(gate, self.commit_during_held_put(gate, "renamed"), upload)
+            .await
+    }
+
+    /// [`Self::overtake_first_put`], with `overtake` changing the group while
+    /// the first PUT is held.
+    async fn overtake_first_put_with<T>(
+        &self,
+        gate: &UploadGate,
+        overtake: impl Future<Output = ()>,
+        upload: impl Future<Output = Result<T, AppError>>,
+    ) -> Result<T, AppError> {
+        let mut upload = std::pin::pin!(upload);
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::select! {
+                biased;
+                outcome = &mut upload => {
+                    panic!("the upload settled before its first PUT: {:?}", outcome.err())
+                }
+                () = overtake => {}
+            }
+            gate.release.add_permits(2);
+            upload.await
+        })
+        .await
+        .expect("the upload settled")
+    }
+
+    /// The bytes of a sent message's first attachment, once its staged upload
+    /// was promoted into the local store (the endpoint refuses downloads).
+    async fn promoted_bytes(&self, message_id: &str) -> Vec<u8> {
+        let group_hex = hex::encode(self.group.as_slice());
+        let asset = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let source = self
+                    .runtime
+                    .timeline_message("alice", &group_hex, message_id)
+                    .unwrap()
+                    .and_then(|row| row.source_message_id_hex);
+                if let Some(source) = source {
+                    let target = crate::AttachmentLocalTarget {
+                        message_id_hex: message_id.into(),
+                        source_message_id_hex: source,
+                        attachment_index: 0,
+                    };
+                    if let Some(asset) = self
+                        .runtime
+                        .attachment_local_assets("alice", &self.group, vec![target])
+                        .await
+                        .unwrap()
+                        .remove(0)
+                    {
+                        break asset;
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the sent attachment was promoted locally");
+        self.runtime
+            .read_attachment_asset("alice", asset.reference, 0, 64 * 1024)
+            .await
+            .unwrap()
+            .unwrap()
+            .to_vec()
+    }
+
+    /// Staging rows bound to an uploaded descriptor, by plaintext digest.
+    fn bound_staging(&self) -> std::collections::BTreeSet<String> {
+        let connection = fault_connection(&self.app);
+        let mut statement = connection
+            .prepare("SELECT hex(plaintext_digest) FROM outgoing_attachment_uploads WHERE slot_json IS NOT NULL")
+            .unwrap();
+        statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(|digest| digest.unwrap().to_ascii_lowercase())
+            .collect()
+    }
+
+    async fn close(self) {
+        self.relay.release_publish();
+        boxed(|| self.runtime.shutdown_and_close()).await.unwrap();
+        self.server.abort();
+        let _ = self.server.await;
+    }
+}
+
+/// Abandoning an upload the host will not admit frees its staging row, so an
+/// account whose staging is full can upload again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_abandoned_upload_frees_its_staging_for_the_next_upload() {
+    let f = UploadFixture::new().await;
+    let abandoned = f.upload(1).await.unwrap();
+    let connection = fault_connection(&f.app);
+    let storage = f.app.account_storage("alice").unwrap().app_storage();
+    let group_hex = hex::encode(f.group.as_slice());
+    let mut free = 256 - count(&connection, "outgoing_attachment_uploads") as usize;
+    while free > 0 {
+        let batch = free.min(64);
+        storage
+            .stage_attachment_uploads(
+                &group_hex,
+                0,
+                &vec![b"x".as_slice(); batch],
+                crate::unix_now_seconds(),
+                1_000_000,
+            )
+            .unwrap();
+        free -= batch;
+    }
+    match f.upload(2).await {
+        Err(AppError::InvalidEncryptedMedia(message)) => {
+            assert_eq!(message, "too many attachments are awaiting publication")
+        }
+        Err(_) => panic!("a full staging table refused with the wrong error"),
+        Ok(_) => panic!("uploaded past a full staging table"),
+    }
+
+    f.runtime
+        .abandon_uploaded_media("alice", &f.group, abandoned)
+        .await
+        .unwrap();
+    assert_eq!(count(&connection, "outgoing_attachment_uploads"), 255);
+    let replacement = f.upload(2).await.unwrap();
+    assert_eq!(
+        f.bound_staging(),
+        [replacement[0].plaintext_sha256.clone()].into()
+    );
+    f.close().await;
+}
+
+/// A refused admission leaves its uploads staged until the host abandons
+/// them, and the same references can still be admitted on a retry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_admission_keeps_its_staging_for_a_retry() {
+    let f = UploadFixture::new().await;
+    let uploaded = f.upload(1).await.unwrap();
+    f.runtime
+        .submit_text("alice", &f.group, "taken".into(), "media-send".into())
+        .await
+        .unwrap();
+    let send = |token: &str| {
+        f.runtime.submit_prepared_media_snapshot(
+            "alice",
+            &f.group,
+            uploaded.clone(),
+            None,
+            token.into(),
+            None,
+        )
+    };
+    match send("media-send").await {
+        Err(AppError::InvalidAppMessagePayload(message)) => assert_eq!(
+            message,
+            "client token is already bound to another submission"
+        ),
+        Err(_) => panic!("a reused token was refused with the wrong error"),
+        Ok(_) => panic!("a reused token admitted the media"),
+    }
+    let staged = [uploaded[0].plaintext_sha256.clone()].into();
+    assert_eq!(f.bound_staging(), staged);
+
+    send("media-retry").await.unwrap();
+    f.close().await;
+}
+
+/// Abandoning references keeps any a message already owns: an engine-owned
+/// send keeps its upload while the unadmitted one is released.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn abandoning_uploads_keeps_those_a_message_owns() {
+    let f = UploadFixture::new().await;
+    let owned = f.upload(1).await.unwrap();
+    let unadmitted = f.upload(2).await.unwrap();
+    f.relay
+        .block_next_publish_of_kind(transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE);
+    f.runtime
+        .submit_prepared_media_snapshot(
+            "alice",
+            &f.group,
+            owned.clone(),
+            None,
+            "owned".into(),
+            None,
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        f.relay.wait_for_blocked_publish(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        f.runtime
+            .local_send_status("alice", &f.group, "owned")
+            .unwrap(),
+        Some(crate::LocalSendStatus::EngineOwned { .. })
+    ));
+
+    let mut both = owned.clone();
+    both.extend(unadmitted);
+    f.runtime
+        .abandon_uploaded_media("alice", &f.group, both)
+        .await
+        .unwrap();
+    assert_eq!(
+        f.bound_staging(),
+        [owned[0].plaintext_sha256.clone()].into()
+    );
+    f.close().await;
+}
+
+/// An upload a group commit overtakes is encrypted again at the new epoch,
+/// uploaded again and sent, and the sent message still keeps its local copy,
+/// also to a server whose replies omit `sha256` and `size`, which the first
+/// byte upload accepts and so the re-upload must too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upload_overtaken_by_a_commit_is_sent_at_the_new_epoch() {
+    for bare_descriptor in [false, true] {
+        let (authorizations, mut captured) = tokio::sync::mpsc::unbounded_channel();
+        let gate = Arc::new(UploadGate {
+            authorizations: Some(authorizations),
+            ..UploadGate::default()
+        });
+        let replies = EndpointReplies {
+            bare_descriptor,
+            ..EndpointReplies::default()
+        };
+        let f = UploadFixture::with_endpoint(Some(gate.clone()), replies).await;
+        let before = f.epoch();
+        let sent = f
+            .overtake_first_put(
+                &gate,
+                boxed(|| {
+                    f.runtime
+                        .upload_media("alice", &f.group, f.request(1, true))
+                }),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("bare_descriptor={bare_descriptor}: {error:?}"));
+        assert_eq!(f.epoch(), before + 1);
+        assert_eq!(sent.attachments[0].reference.source_epoch, before + 1);
+        assert_eq!(f.puts(), 2, "the first upload and one at the new epoch");
+        let account = f
+            .app
+            .account_home()
+            .account("alice")
+            .unwrap()
+            .account_id_hex;
+        let first = captured.try_recv().unwrap();
+        let retry = captured.try_recv().unwrap();
+        assert_ne!(
+            first.to_hex(),
+            account,
+            "byte upload disclosed the account key"
+        );
+        assert_ne!(
+            retry.to_hex(),
+            account,
+            "epoch re-upload disclosed the account key"
+        );
+        assert_ne!(first, retry, "new ciphertext must use a fresh upload key");
+        let id = sent.sent.unwrap().message_ids[0].clone();
+        assert_eq!(f.promoted_bytes(&id).await, vec![1; 1024]);
+        assert_eq!(
+            count(&fault_connection(&f.app), "outgoing_attachment_uploads"),
+            0,
+            "promotion consumed the upload"
+        );
+        f.close().await;
+    }
+}
+
+/// A sending upload whose caller stopped waiting is still encrypted again
+/// when a commit overtakes it, and sent at the new epoch: dropping the wait is
+/// not a cancellation, so the message goes out as it would have without the
+/// commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sending_upload_whose_caller_left_is_still_sent_at_the_new_epoch() {
+    let gate = Arc::new(UploadGate::default());
+    let f = UploadFixture::with_gate(Some(gate.clone())).await;
+    let before = f.epoch();
+    let mut caller = tokio::spawn({
+        let (runtime, group, request) = (f.runtime.clone(), f.group.clone(), f.request(1, true));
+        async move { runtime.upload_media("alice", &group, request).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::select! {
+            biased;
+            outcome = &mut caller => {
+                panic!("the upload settled before its first PUT: {:?}", outcome.map(|r| r.err()))
+            }
+            () = gate.entered.notified() => {}
+        }
+    })
+    .await
+    .expect("the upload reached its first PUT");
+    boxed(|| {
+        f.runtime
+            .update_group_profile("alice", &f.group, Some("renamed".into()), None)
+    })
+    .await
+    .unwrap();
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    gate.release.add_permits(2);
+    let sent_at_new_epoch = || {
+        f.app.messages("alice").unwrap().into_iter().any(|message| {
+            message.source_epoch == Some(before + 1)
+                && message
+                    .tags
+                    .iter()
+                    .any(|tag| tag.first().is_some_and(|name| name == "imeta"))
+        })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !sent_at_new_epoch() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the message is sent at the new epoch");
+    assert_eq!(f.puts(), 2, "the first upload and one at the new epoch");
+    f.close().await;
+}
+
+/// A sending upload whose group is disbanded, and its MLS state deleted,
+/// while its PUT is on the network fails as disbanding, as a send to that
+/// group does, instead of as an unknown group, and is not uploaded again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sending_upload_whose_group_disbands_mid_put_fails_as_disbanding() {
+    let gate = Arc::new(UploadGate::default());
+    let f = UploadFixture::settling_at_once(Some(gate.clone())).await;
+    let mut upload = tokio::spawn({
+        let (runtime, group, request) = (f.runtime.clone(), f.group.clone(), f.request(1, true));
+        async move { runtime.upload_media("alice", &group, request).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::select! {
+            biased;
+            outcome = &mut upload => {
+                panic!("the upload settled before its first PUT: {:?}", outcome.map(|r| r.err()))
+            }
+            () = gate.entered.notified() => {}
+        }
+    })
+    .await
+    .expect("the upload reached its first PUT");
+    boxed(|| f.runtime.disband_group("alice", &f.group))
+        .await
+        .unwrap();
+    let disbanded =
+        || {
+            f.app.groups("alice").unwrap().into_iter().any(|group| {
+                group.group_id_hex == hex::encode(f.group.as_slice()) && group.disbanded
+            })
+        };
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !disbanded() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the disband settles while the PUT is held");
+    gate.release.add_permits(2);
+    let error = tokio::time::timeout(std::time::Duration::from_secs(30), upload)
+        .await
+        .expect("the upload settles")
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(error, AppError::GroupDisbanding(_)), "{error:?}");
+    assert_eq!(f.puts(), 1, "no upload at a group that ended");
+    f.close().await;
+}
+
+/// A file-backed batch that another member's commit overtakes is encrypted
+/// again at that member's epoch and sent once, and that member opens every
+/// attachment of the message it receives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_batch_another_members_commit_overtakes_opens_for_that_member() {
+    use cgka_traits::engine::SendIntent;
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let alice_account = home.create_account("alice").unwrap();
+    let bob_account = home.create_account("bob").unwrap();
+    let relay = Arc::new(crate::tests::ScriptedPushRelayClient::default());
+    let (authorizations, mut captured) = tokio::sync::mpsc::unbounded_channel();
+    let gate = Arc::new(UploadGate {
+        authorizations: Some(authorizations),
+        ..UploadGate::default()
+    });
+    let replies = EndpointReplies {
+        serve_downloads: true,
+        ..EndpointReplies::default()
+    };
+    let (url, puts, server) = gated_upload_endpoint(Some(gate.clone()), replies).await;
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        loopback_config(&url)
+            .with_dev_settlement_quiescence_ms(0)
+            .with_dev_scheduled_convergence_delay_ms(0),
+    )
+    .with_test_relay_client(relay.clone());
+    crate::tests::remember_test_member_inbox(
+        &app,
+        &bob_account.account_id_hex,
+        "wss://relay.example",
+    );
+    let mut bob = boxed(|| app.client("bob")).await.unwrap();
+    boxed(|| bob.publish_key_package()).await.unwrap();
+    let mut alice = boxed(|| app.client("alice")).await.unwrap();
+    let members = [bob_account.account_id_hex.as_str()];
+    let group = boxed(|| alice.create_group("overtaken batch", &members))
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    drop(alice);
+    let mut bob_cursor = 0;
+    crate::tests::invite_plans::deliver_new(&mut bob, &relay, &mut bob_cursor).await;
+    boxed(|| bob.sync()).await.unwrap();
+    bob.accept_group_invite(&group).unwrap();
+    let alice_epoch = || {
+        let store = app.account_storage("alice").unwrap();
+        cgka_traits::GroupStorage::get_group(&store, &group)
+            .unwrap()
+            .epoch
+            .0
+    };
+    let before = alice_epoch();
+
+    let sources = tempfile::tempdir().unwrap();
+    let bodies = [3u8, 5].map(|step| {
+        (0..(48 * 1024))
+            .map(|i| (i * step as usize % 251) as u8)
+            .collect::<Vec<_>>()
+    });
+    let attachments = bodies
+        .iter()
+        .enumerate()
+        .map(|(index, body)| {
+            let path = sources.path().join(format!("item-{index}.bin"));
+            std::fs::write(&path, body).unwrap();
+            crate::MediaFileUploadAttachmentRequest {
+                source_path: path.to_string_lossy().into_owned(),
+                expected_size: Some(body.len() as u64),
+                file_name: format!("item-{index}.bin"),
+                media_type: "application/octet-stream".into(),
+                dim: None,
+                thumbhash: None,
+            }
+        })
+        .collect();
+    let request = crate::MediaFileUploadRequest {
+        attachments,
+        caption: None,
+        send: true,
+        blossom_server: Some(url),
+        message_tags: Vec::new(),
+    };
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
+    let control = Arc::new(crate::MediaFileTransferControl::default());
+    let mut upload = std::pin::pin!(boxed(
+        || runtime.upload_media_files("alice", &group, request, control)
+    ));
+    let sent = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::select! {
+            biased;
+            outcome = &mut upload => {
+                panic!("the upload settled before its first PUT: {:?}", outcome.err())
+            }
+            () = gate.entered.notified() => {}
+        }
+        // Bob commits while Alice's first PUT is held, and the commit reaches
+        // Alice's runtime as a relay delivery, as another member's would.
+        let published = relay.published_events.lock().unwrap().len();
+        boxed(|| {
+            bob.runtime.send(SendIntent::SelfUpdate {
+                group_id: group.clone(),
+            })
+        })
+        .await
+        .unwrap();
+        let commit = relay.published_events.lock().unwrap()[published..].to_vec();
+        for event in commit {
+            app.inner
+                .relay_plane
+                .handle_relay_event_for_test(transport_nostr_adapter::NostrRelayEvent {
+                    endpoint: cgka_traits::TransportEndpoint("wss://relay.example".to_owned()),
+                    subscription_id: Some("overtaken-batch".to_owned()),
+                    event,
+                })
+                .await
+                .unwrap();
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while alice_epoch() == before {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("bob's commit reaches alice");
+        // Both first PUTs and both re-uploads.
+        gate.release.add_permits(4);
+        upload.await
+    })
+    .await
+    .expect("the upload settled")
+    .unwrap();
+    assert_eq!(alice_epoch(), before + 1);
+    assert_eq!(puts.load(std::sync::atomic::Ordering::SeqCst), 4);
+    let upload_keys = (0..4)
+        .map(|_| captured.try_recv().unwrap().to_hex())
+        .collect::<std::collections::HashSet<_>>();
+    assert!(!upload_keys.contains(&alice_account.account_id_hex));
+    assert_eq!(upload_keys.len(), 4, "one key per encrypted blob");
+    for attachment in &sent.attachments {
+        assert_eq!(attachment.reference.source_epoch, before + 1);
+    }
+    let id = sent.sent.unwrap().message_ids[0].clone();
+
+    crate::tests::invite_plans::deliver_new(&mut bob, &relay, &mut bob_cursor).await;
+    let received = app
+        .messages("bob")
+        .unwrap()
+        .into_iter()
+        .find(|message| message.message_id_hex == id)
+        .expect("bob received the message");
+    // Bob opens the message at the epoch he stored it under: his own commit's.
+    assert_eq!(received.source_epoch, Some(before + 1));
+    let references = received
+        .tags
+        .iter()
+        .filter(|tag| tag.first().is_some_and(|name| name == "imeta"))
+        .map(|tag| crate::media::media_attachment_from_imeta_tag(tag, received.source_epoch, true))
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(references.len(), bodies.len());
+    for (reference, body) in references.into_iter().zip(&bodies) {
+        let opened = boxed(|| bob.download_media(&group, reference))
+            .await
+            .unwrap();
+        assert_eq!(&opened.plaintext, body);
+    }
+    drop(bob);
+    boxed(|| runtime.shutdown_and_close()).await.unwrap();
+    server.abort();
+}
+
+/// A file upload that fails, or whose re-upload after a commit fails, returns
+/// its error and releases its staging without marking the host's transfer
+/// control cancelled, which hosts read as a cancellation the user asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_upload_or_re_upload_leaves_the_host_control_uncancelled() {
+    for refused_put in [1, 2] {
+        let (authorizations, mut captured) = tokio::sync::mpsc::unbounded_channel();
+        let gate = Arc::new(UploadGate {
+            authorizations: Some(authorizations),
+            ..UploadGate::default()
+        });
+        let replies = EndpointReplies {
+            refuse_from_put: Some(refused_put),
+            ..EndpointReplies::default()
+        };
+        let f = UploadFixture::with_endpoint(Some(gate.clone()), replies).await;
+        let sources = tempfile::tempdir().unwrap();
+        let path = sources.path().join("fixture.bin");
+        std::fs::write(&path, vec![7u8; 1024]).unwrap();
+        let request = crate::MediaFileUploadRequest {
+            attachments: vec![crate::MediaFileUploadAttachmentRequest {
+                source_path: path.to_string_lossy().into_owned(),
+                expected_size: Some(1024),
+                file_name: "fixture.bin".into(),
+                media_type: "application/octet-stream".into(),
+                dim: None,
+                thumbhash: None,
+            }],
+            caption: None,
+            send: true,
+            blossom_server: Some(f.url.clone()),
+            message_tags: Vec::new(),
+        };
+        let control = Arc::new(crate::MediaFileTransferControl::default());
+        let upload = boxed(|| {
+            f.runtime
+                .upload_media_files("alice", &f.group, request, control.clone())
+        });
+        let error = if refused_put > 1 {
+            f.overtake_first_put(&gate, upload).await.err()
+        } else {
+            gate.release.add_permits(2);
+            tokio::time::timeout(std::time::Duration::from_secs(10), upload)
+                .await
+                .expect("the refused upload settled")
+                .err()
+        };
+        assert!(
+            matches!(error, Some(AppError::BlobStore(_))),
+            "refused_put={refused_put}: {error:?}"
+        );
+        assert_eq!(f.puts(), refused_put);
+        let account = f
+            .app
+            .account_home()
+            .account("alice")
+            .unwrap()
+            .account_id_hex;
+        for _ in 0..refused_put {
+            assert_ne!(captured.try_recv().unwrap().to_hex(), account);
+        }
+        assert!(
+            !control.is_cancelled(),
+            "refused_put={refused_put}: a failure is not a cancellation"
+        );
+        assert_eq!(
+            count(&fault_connection(&f.app), "outgoing_attachment_uploads"),
+            0,
+            "refused_put={refused_put}: failed upload releases its staging"
+        );
+        assert_eq!(media_files_on_disk(&f.app), 0);
+        f.close().await;
+    }
+}
+
+/// An upload-only result a group commit overtakes returns references at the
+/// new epoch, which a later prepared-media admission accepts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upload_only_result_overtaken_by_a_commit_admits_at_the_new_epoch() {
+    let gate = Arc::new(UploadGate::default());
+    let f = UploadFixture::with_gate(Some(gate.clone())).await;
+    let before = f.epoch();
+    let uploaded = f.overtake_first_put(&gate, f.upload(1)).await.unwrap();
+    assert_eq!(uploaded[0].source_epoch, before + 1);
+    assert_eq!(f.puts(), 2);
+    f.runtime
+        .submit_prepared_media_snapshot(
+            "alice",
+            &f.group,
+            uploaded,
+            None,
+            "after-commit".into(),
+            None,
+        )
+        .await
+        .unwrap();
+    f.close().await;
+}
+
+/// An upload whose group a `ReInit` replaces while its PUT is held is
+/// encrypted again for the successor, the chat's lineage head, and is sent
+/// there: at once when it was to be sent, or when the host later sends the
+/// returned references under the predecessor's id. A successor at the
+/// predecessor's epoch number gets the same, since an epoch number alone
+/// does not say which group a reference was encrypted for (mdk#4194).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upload_a_reinit_overtakes_is_sent_in_the_successor() {
+    for (send, same_epoch_number) in [(true, true), (true, false), (false, true), (false, false)] {
+        let case = format!("send={send} same_epoch_number={same_epoch_number}");
+        let gate = Arc::new(UploadGate::default());
+        let f = UploadFixture::with_gate(Some(gate.clone())).await;
+        let successor = boxed(|| f.runtime.create_group("alice", "successor", &[], None))
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members");
+        // The `ReInit` below commits once in the successor, which starts at
+        // the predecessor's epoch: one commit here first leaves the two at
+        // the same epoch number when the upload finishes.
+        if same_epoch_number {
+            boxed(|| {
+                f.runtime
+                    .update_group_profile("alice", &f.group, Some("ahead".into()), None)
+            })
+            .await
+            .unwrap();
+        }
+        let upload: std::pin::Pin<
+            Box<dyn Future<Output = Result<Vec<crate::MediaAttachmentReference>, AppError>> + Send>,
+        > = if send {
+            Box::pin(async {
+                let sent = boxed(|| {
+                    f.runtime
+                        .upload_media("alice", &f.group, f.request(1, true))
+                })
+                .await?;
+                Ok(sent
+                    .attachments
+                    .into_iter()
+                    .map(|attachment| attachment.reference)
+                    .collect())
+            })
+        } else {
+            Box::pin(f.upload(1))
+        };
+        let uploaded = f
+            .overtake_first_put_with(&gate, f.reinit_during_held_put(&gate, &successor), upload)
+            .await
+            .unwrap_or_else(|error| panic!("{case}: {error:?}"));
+        let successor_epoch = f.epoch_of(&successor);
+        assert_eq!(f.epoch() == successor_epoch, same_epoch_number, "{case}");
+        assert_eq!(uploaded[0].source_epoch, successor_epoch, "{case}");
+        assert_eq!(
+            f.puts(),
+            2,
+            "{case}: the first upload and one for the successor"
+        );
+        if !send {
+            boxed(|| {
+                f.runtime.submit_prepared_media_snapshot(
+                    "alice",
+                    &f.group,
+                    uploaded,
+                    None,
+                    "after-reinit".into(),
+                    None,
+                )
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{case}: {error:?}"));
+        }
+        let successor_hex = hex::encode(successor.as_slice());
+        let sent_in_successor = || {
+            f.app.messages("alice").unwrap().into_iter().any(|message| {
+                message.group_id_hex == successor_hex
+                    && message.source_epoch == Some(successor_epoch)
+                    && message
+                        .tags
+                        .iter()
+                        .any(|tag| tag.first().is_some_and(|name| name == "imeta"))
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !sent_in_successor() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{case}: the message is sent in the successor"));
+        // The successor's message owns the staged upload, so its promotion
+        // consumes it instead of leaving it to expire.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while count(&fault_connection(&f.app), "outgoing_attachment_uploads") != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{case}: promotion consumed the upload"));
+        f.close().await;
+    }
+}
+
+/// An upload commits overtake on its first attempt and on both re-uploads
+/// fails as stale and releases its staging, whether it was to be sent or its
+/// references returned to the host.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upload_overtaken_on_every_attempt_fails_as_stale_after_two_reuploads() {
+    for send in [true, false] {
+        let gate = Arc::new(UploadGate::default());
+        let f = UploadFixture::with_gate(Some(gate.clone())).await;
+        // Commit during every held PUT until the upload settles, so a build
+        // that never uploads again fails here instead of waiting for a PUT.
+        let outcome = {
+            let mut upload: std::pin::Pin<Box<dyn Future<Output = Result<(), AppError>> + Send>> =
+                if send {
+                    Box::pin(async {
+                        boxed(|| {
+                            f.runtime
+                                .upload_media("alice", &f.group, f.request(1, true))
+                        })
+                        .await
+                        .map(|_| ())
+                    })
+                } else {
+                    Box::pin(async { f.upload(1).await.map(|_| ()) })
+                };
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                for round in 0.. {
+                    let name = format!("renamed {round}");
+                    tokio::select! {
+                        biased;
+                        outcome = &mut upload => return outcome,
+                        () = f.commit_during_held_put(&gate, &name) => {
+                            gate.release.add_permits(1);
+                        }
+                    }
+                }
+                unreachable!("the upload settles within its re-upload bound")
+            })
+            .await
+            .expect("the upload settled")
+        };
+        match outcome {
+            Err(AppError::MediaReferenceStaleEpoch { .. }) => {}
+            Err(_) => panic!("send={send}: an overtaken upload failed with the wrong error"),
+            Ok(()) => panic!("send={send}: an upload whose epoch kept moving succeeded"),
+        }
+        assert_eq!(
+            f.puts(),
+            3,
+            "send={send}: the first upload and two re-uploads"
+        );
+        assert_eq!(
+            count(&fault_connection(&f.app), "outgoing_attachment_uploads"),
+            0,
+            "send={send}: stale upload releases its staging"
+        );
+        assert_eq!(media_files_on_disk(&f.app), 0);
+        f.close().await;
+    }
+}
+
+/// A stalled system DNS lookup must run outside Tokio's blocking pool so that
+/// even with a single blocking thread, a timed-out staged upload runs staging
+/// cleanup, returns its error to the host, and frees its media slot before the
+/// held OS lookup exits (`mdk#4148`).
+#[test]
+fn stalled_dns_upload_releases_staging_and_media_slot_before_lookup_exits() {
+    // Current-thread runtime allows pausing and advancing the clock after the OS lookup thread enters.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .thread_stack_size(8 * 1024 * 1024)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered_tx = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+        let dns_pool = crate::media::BoundedDnsLookupPool::new_with_lookup(
+            1,
+            Arc::new(move |_domain, _port| {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = release_rx.lock().unwrap().recv();
+                Ok(Vec::new())
+            }),
+        );
+        let bound = std::time::Duration::from_secs(10);
+        let transport = crate::media::BlossomHttpTransport::for_test_with_resolver(
+            true,
+            std::time::Duration::from_secs(60),
+            bound,
+            dns_pool.resolver(bound),
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let relay = Arc::new(crate::tests::ScriptedPushRelayClient::default());
+        let config = loopback_config("http://127.0.0.1:9").with_device_groups(false);
+        let app = MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", config)
+            .with_test_relay_client(relay)
+            .with_test_blossom_transport(transport);
+        let mut client = boxed(|| app.client("alice")).await.unwrap();
+        let group = boxed(|| client.create_group("stalled dns upload", &[]))
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members");
+        drop(client);
+        let (literal_url, _puts, server) =
+            gated_upload_endpoint(None, EndpointReplies::default()).await;
+        let runtime = crate::MarmotAppRuntime::new(app.clone());
+        runtime.accounts().reconcile().await.unwrap();
+
+        // Fill every media slot except the last one with held literal-IP uploads
+        // so the stalled-DNS upload takes the final slot and any slot leak
+        // immediately blocks the recovery upload below.
+        let held_count = crate::runtime::account_worker::MEDIA_HTTP_IN_FLIGHT_LIMIT - 1;
+        let mut held_gates = Vec::with_capacity(held_count);
+        let mut held_servers = Vec::with_capacity(held_count);
+        let mut held_uploads = Vec::with_capacity(held_count);
+        for index in 0..held_count {
+            let gate = Arc::new(UploadGate::default());
+            let (held_url, _puts, held_server) =
+                gated_upload_endpoint(Some(gate.clone()), EndpointReplies::default()).await;
+            let entered = gate.entered.notified();
+            let upload_runtime = runtime.clone();
+            let upload_group = group.clone();
+            let task = tokio::spawn(async move {
+                upload_runtime
+                    .upload_media(
+                        "alice",
+                        &upload_group,
+                        crate::MediaUploadRequest {
+                            attachments: vec![crate::MediaUploadAttachmentRequest {
+                                file_name: format!("held-{index}.bin"),
+                                media_type: "application/octet-stream".into(),
+                                plaintext: vec![index as u8; 1024],
+                                dim: None,
+                                thumbhash: None,
+                            }],
+                            caption: None,
+                            send: false,
+                            blossom_server: Some(held_url),
+                            message_tags: Vec::new(),
+                        },
+                    )
+                    .await
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(5), entered)
+                .await
+                .expect("held upload reached its PUT gate");
+            held_gates.push(gate);
+            held_servers.push(held_server);
+            held_uploads.push(task);
+        }
+
+        // Wait until the stalled DNS OS thread actually enters the lookup
+        // before advancing the deadline, so a starved runner cannot expire the
+        // upload before the thread starts.
+        let stalled_runtime = runtime.clone();
+        let stalled_group = group.clone();
+        let stalled_task = tokio::spawn(async move {
+            stalled_runtime
+                .upload_media(
+                    "alice",
+                    &stalled_group,
+                    crate::MediaUploadRequest {
+                        attachments: vec![crate::MediaUploadAttachmentRequest {
+                            file_name: "stalled.bin".into(),
+                            media_type: "application/octet-stream".into(),
+                            plaintext: vec![7; 1024],
+                            dim: None,
+                            thumbhash: None,
+                        }],
+                        caption: None,
+                        send: false,
+                        blossom_server: Some("http://localhost:9".into()),
+                        message_tags: Vec::new(),
+                    },
+                )
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx)
+            .await
+            .expect("stalled DNS lookup actually ran on its dedicated thread")
+            .expect("entry channel did not drop");
+
+        tokio::time::pause();
+        tokio::time::advance(bound + std::time::Duration::from_secs(1)).await;
+        tokio::time::resume();
+
+        let stalled_err = tokio::time::timeout(std::time::Duration::from_secs(5), stalled_task)
+            .await
+            .expect("stalled DNS upload must fail and finish staging cleanup before lookup exits")
+            .expect("stalled upload task joined")
+            .expect_err("stalled DNS upload must fail");
+        assert!(
+            stalled_err
+                .to_string()
+                .contains("media host DNS lookup failed"),
+            "{stalled_err:?}"
+        );
+
+        // While the OS DNS thread and all other slots are STILL held, staging
+        // cleanup for the stalled upload must have run on Tokio's single
+        // blocking thread and the final media slot must be free again.
+        assert_eq!(
+            count(&fault_connection(&app), "outgoing_attachment_uploads"),
+            held_count as i64,
+            "staging cleanup must delete the stalled upload's row while the DNS thread is held"
+        );
+        assert_eq!(
+            media_files_on_disk(&app),
+            held_count,
+            "stalled upload's staged file must be removed while held uploads remain"
+        );
+
+        // Verify the last media slot came back by completing another upload to
+        // an ungated literal-IP server while all held uploads and the stalled
+        // DNS thread remain blocked.
+        let recovered = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            runtime.upload_media(
+                "alice",
+                &group,
+                crate::MediaUploadRequest {
+                    attachments: vec![crate::MediaUploadAttachmentRequest {
+                        file_name: "recovered.bin".into(),
+                        media_type: "application/octet-stream".into(),
+                        plaintext: vec![9; 1024],
+                        dim: None,
+                        thumbhash: None,
+                    }],
+                    caption: None,
+                    send: false,
+                    blossom_server: Some(literal_url),
+                    message_tags: Vec::new(),
+                },
+            ),
+        )
+        .await
+        .expect("last media slot must be free while the stalled DNS lookup is still held")
+        .expect("literal-IP upload succeeds while DNS thread is held");
+        assert_eq!(recovered.attachments.len(), 1);
+
+        // Release the held uploads and DNS thread cleanly before teardown.
+        for gate in &held_gates {
+            gate.release.add_permits(1);
+        }
+        for task in held_uploads {
+            task.await
+                .expect("held upload task joined")
+                .expect("held upload succeeded after release");
+        }
+        for held_server in held_servers {
+            held_server.abort();
+        }
+        let _ = release_tx.send(());
+        server.abort();
+        runtime.shutdown_and_close().await.unwrap();
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn media_token_retry_matches_after_exif_stripping_for_bytes_and_files() {
+    use sha2::{Digest, Sha256};
+
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let (url, puts, server) = upload_endpoint().await;
+    let app =
+        MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", loopback_config(&url))
+            .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
+    let mut client = app.client("alice").await.unwrap();
+    let group = client
+        .create_group("exif token retry", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    drop(client);
+    let jpeg =
+        crate::media::tests::test_jpeg_with_exif_secret(6, b"GPS:40.7128,-74.0060;RetryCam\0");
+    let expected_clean = crate::media::image_sanitize::sanitize_image_bytes(&jpeg)
+        .unwrap()
+        .into_owned();
+    let source_dir = tempfile::tempdir().unwrap();
+    let file_path = source_dir.path().join("photo.jpg");
+    std::fs::write(&file_path, &jpeg).unwrap();
+
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
+    let first = runtime
+        .upload_media_with_client_token(
+            "alice",
+            &group,
+            crate::MediaUploadRequest {
+                attachments: vec![crate::MediaUploadAttachmentRequest {
+                    file_name: "photo.jpg".into(),
+                    media_type: "image/jpeg".into(),
+                    plaintext: jpeg.clone(),
+                    dim: Some("4x3".into()),
+                    thumbhash: None,
+                }],
+                caption: Some("hi".into()),
+                send: true,
+                blossom_server: Some(url.clone()),
+                message_tags: Vec::new(),
+            },
+            "exif-token".into(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(puts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        first.0.attachments[0].reference.plaintext_sha256,
+        hex::encode(Sha256::digest(&expected_clean))
+    );
+
+    // Retry via file-backed API with the original unstripped JPEG matches the
+    // saved receipt without issuing another PUT.
+    let replay = runtime
+        .upload_media_files_with_client_token(
+            "alice",
+            &group,
+            crate::MediaFileUploadRequest {
+                attachments: vec![crate::MediaFileUploadAttachmentRequest {
+                    source_path: file_path.to_string_lossy().into_owned(),
+                    expected_size: Some(jpeg.len() as u64),
+                    file_name: "photo.jpg".into(),
+                    media_type: "image/jpeg".into(),
+                    dim: Some("4x3".into()),
+                    thumbhash: None,
+                }],
+                caption: Some("hi".into()),
+                send: true,
+                blossom_server: Some(url.clone()),
+                message_tags: Vec::new(),
+            },
+            Arc::new(crate::MediaFileTransferControl::default()),
+            "exif-token".into(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay, first);
+    assert_eq!(puts.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Retry via bytes API with a different image still conflicts on the token.
+    let other_img = include_bytes!("../../tests/fixtures/images/progressive.jpg").to_vec();
+    let conflict = runtime
+        .upload_media_with_client_token(
+            "alice",
+            &group,
+            crate::MediaUploadRequest {
+                attachments: vec![crate::MediaUploadAttachmentRequest {
+                    file_name: "photo.jpg".into(),
+                    media_type: "image/jpeg".into(),
+                    plaintext: other_img,
+                    dim: Some("4x3".into()),
+                    thumbhash: None,
+                }],
+                caption: Some("hi".into()),
+                send: true,
+                blossom_server: Some(url),
+                message_tags: Vec::new(),
+            },
+            "exif-token".into(),
+        )
+        .await
+        .unwrap_err();
+    assert!(conflict.to_string().contains("already bound"));
+
+    server.abort();
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_v1_media_receipt_replays_original_exif_image_across_restart_for_bytes_and_files() {
+    use sha2::{Digest, Sha256};
+
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let (url, puts, server) = upload_endpoint().await;
+    let open_app = || {
+        MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", loopback_config(&url))
+            .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()))
+    };
+
+    let app = open_app();
+    let mut client = app.client("alice").await.unwrap();
+    let group = client
+        .create_group("legacy v1 exif receipt", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    let group_hex = hex::encode(group.as_slice());
+    drop(client);
+    let jpeg = crate::media::tests::test_jpeg_with_exif_secret(6, b"GPS:51.5074,-0.1278;Legacy\0");
+    let malformed = b"\xFF\xD8\xFF\xE1\x00\x10truncated".to_vec();
+    let source_dir = tempfile::tempdir().unwrap();
+    let file_path = source_dir.path().join("legacy.jpg");
+    std::fs::write(&file_path, &jpeg).unwrap();
+
+    // Persist legacy v1 receipts (omitted `version`, `mdk-local-media-upload-v1`
+    // domain, raw unstripped plaintext SHA-256) directly into SQLite.
+    let make_legacy_receipt = |raw_bytes: &[u8], file_name: &str, dim: Option<&str>| {
+        let raw_hash_hex = hex::encode(Sha256::digest(raw_bytes));
+        let input = serde_json::to_vec(&(
+            "hi",
+            Option::<&str>::None,
+            Vec::<Vec<String>>::new(),
+            &Some(url.clone()),
+            vec![(file_name, "image/jpeg", dim, Option::<&str>::None)],
+        ))
+        .unwrap();
+        let mut fp = Sha256::new();
+        fp.update(b"mdk-local-media-upload-v1");
+        fp.update(input);
+        fp.update(&raw_hash_hex);
+        let fp_bytes: [u8; 32] = fp.finalize().into();
+
+        let (mut reference, _) = crate::media::tests::attachment_worker_fixture(raw_bytes);
+        reference.file_name = file_name.into();
+        reference.media_type = "image/jpeg".into();
+        reference.plaintext_sha256 = raw_hash_hex;
+        reference.dim = dim.map(str::to_owned);
+        let attachment_result = crate::media::MediaUploadAttachmentResult {
+            reference,
+            encrypted_size_bytes: raw_bytes.len() as u64 + 16,
+        };
+        let receipt_json = serde_json::json!({
+            "fingerprint": fp_bytes.to_vec(),
+            "attachments": [attachment_result.clone()],
+        })
+        .to_string();
+        (attachment_result, receipt_json)
+    };
+
+    let (expected_exif_attachment, exif_receipt_json) =
+        make_legacy_receipt(&jpeg, "legacy.jpg", Some("4x3"));
+    let (expected_malformed_attachment, malformed_receipt_json) =
+        make_legacy_receipt(&malformed, "broken.jpg", None);
+    let exif_message_id = "aa".repeat(32);
+    let malformed_message_id = "bb".repeat(32);
+    {
+        let storage = app.account_storage("alice").unwrap();
+        let app_storage = storage.app_storage();
+        for (token, msg_id, receipt_json) in [
+            ("legacy-exif-token", &exif_message_id, exif_receipt_json),
+            (
+                "legacy-malformed-token",
+                &malformed_message_id,
+                malformed_receipt_json,
+            ),
+        ] {
+            app_storage
+                .insert_local_submission(&storage_sqlite::LocalSubmission {
+                    group_id_hex: group_hex.clone(),
+                    client_token: token.into(),
+                    message_id_hex: msg_id.clone(),
+                    request_hash: vec![1; 32],
+                    payload_hash: vec![2; 32],
+                    payload: Some(vec![3]),
+                    request_json: Some("{}".into()),
+                    state: 0,
+                    outcome_json: None,
+                    media_upload_receipt_json: Some(receipt_json),
+                })
+                .unwrap();
+        }
+    }
+    // Reopen runtime across restart before retrying.
+    drop(app);
+    let reopened = crate::MarmotAppRuntime::new(open_app());
+
+    // 1. Byte-API retry with the original unstripped EXIF JPEG matches the v1 receipt.
+    let bytes_replay = reopened
+        .upload_media_with_client_token(
+            "alice",
+            &group,
+            crate::MediaUploadRequest {
+                attachments: vec![crate::MediaUploadAttachmentRequest {
+                    file_name: "legacy.jpg".into(),
+                    media_type: "image/jpeg".into(),
+                    plaintext: jpeg.clone(),
+                    dim: Some("4x3".into()),
+                    thumbhash: None,
+                }],
+                caption: Some("hi".into()),
+                send: true,
+                blossom_server: Some(url.clone()),
+                message_tags: Vec::new(),
+            },
+            "legacy-exif-token".into(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        bytes_replay.0.attachments,
+        vec![expected_exif_attachment.clone()]
+    );
+    assert_eq!(
+        bytes_replay.1,
+        Some(crate::LocalSendAcceptance {
+            client_token: "legacy-exif-token".into(),
+            message_id_hex: exif_message_id.clone(),
+        })
+    );
+    assert_eq!(puts.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // 2. File-API retry with the original unstripped EXIF JPEG also matches the v1 receipt.
+    let file_replay = reopened
+        .upload_media_files_with_client_token(
+            "alice",
+            &group,
+            crate::MediaFileUploadRequest {
+                attachments: vec![crate::MediaFileUploadAttachmentRequest {
+                    source_path: file_path.to_string_lossy().into_owned(),
+                    expected_size: Some(jpeg.len() as u64),
+                    file_name: "legacy.jpg".into(),
+                    media_type: "image/jpeg".into(),
+                    dim: Some("4x3".into()),
+                    thumbhash: None,
+                }],
+                caption: Some("hi".into()),
+                send: true,
+                blossom_server: Some(url.clone()),
+                message_tags: Vec::new(),
+            },
+            Arc::new(crate::MediaFileTransferControl::default()),
+            "legacy-exif-token".into(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(file_replay, bytes_replay);
+    assert_eq!(puts.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // 3. A legacy v1 receipt covering a malformed JPEG replays without failing sanitization.
+    let malformed_replay = reopened
+        .upload_media_with_client_token(
+            "alice",
+            &group,
+            crate::MediaUploadRequest {
+                attachments: vec![crate::MediaUploadAttachmentRequest {
+                    file_name: "broken.jpg".into(),
+                    media_type: "image/jpeg".into(),
+                    plaintext: malformed,
+                    dim: None,
+                    thumbhash: None,
+                }],
+                caption: Some("hi".into()),
+                send: true,
+                blossom_server: Some(url.clone()),
+                message_tags: Vec::new(),
+            },
+            "legacy-malformed-token".into(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        malformed_replay.0.attachments,
+        vec![expected_malformed_attachment]
+    );
+    assert_eq!(
+        malformed_replay.1,
+        Some(crate::LocalSendAcceptance {
+            client_token: "legacy-malformed-token".into(),
+            message_id_hex: malformed_message_id,
+        })
+    );
+    assert_eq!(puts.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // 4. Retrying the legacy token with different bytes still reports a token conflict.
+    let cleaned = crate::media::image_sanitize::sanitize_image_bytes(&jpeg)
+        .unwrap()
+        .into_owned();
+    let conflict = reopened
+        .upload_media_with_client_token(
+            "alice",
+            &group,
+            crate::MediaUploadRequest {
+                attachments: vec![crate::MediaUploadAttachmentRequest {
+                    file_name: "legacy.jpg".into(),
+                    media_type: "image/jpeg".into(),
+                    plaintext: cleaned,
+                    dim: Some("4x3".into()),
+                    thumbhash: None,
+                }],
+                caption: Some("hi".into()),
+                send: true,
+                blossom_server: Some(url),
+                message_tags: Vec::new(),
+            },
+            "legacy-exif-token".into(),
+        )
+        .await
+        .unwrap_err();
+    assert!(conflict.to_string().contains("already bound"));
+
+    server.abort();
+    reopened.shutdown_and_close().await.unwrap();
 }

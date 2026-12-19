@@ -49,9 +49,14 @@ async fn launch(root: PathBuf, relay: &str, create_identity: bool) -> Participan
                 root: root.clone(),
                 relay_url: relay.to_owned(),
                 extra_relay_urls: Vec::new(),
+                blossom_endpoints: Vec::new(),
+                relay_max_event_bytes: None,
                 settlement_ms: None,
                 immediate_maintenance: false,
+                post_quantum: None,
+                classical: false,
                 create_identity,
+                import_nsec: None,
             })
             .unwrap(),
         )
@@ -356,6 +361,7 @@ async fn resumed_group_after_strfry_restart() {
     assert_eq!(status.groups.len(), 1);
     let group = GroupId::new(hex::decode(&status.groups[0].group_id_hex).unwrap());
 
+    catch_up_all(&participants).await;
     assert_group_agreement(&participants, &group, count).await;
     for participant in &participants {
         assert!(has_message(participant, &group, "strfry-process-founder-message").await);

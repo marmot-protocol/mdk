@@ -33,6 +33,7 @@ pub enum GroupLifecycleState {
     Recovering,
     Unrecoverable,
     Disbanded,
+    Reinitialized,
 }
 use std::fmt;
 
@@ -167,6 +168,17 @@ impl Disbanded {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reinitialized {
+    epoch: EpochId,
+}
+
+impl Reinitialized {
+    pub fn epoch(&self) -> EpochId {
+        self.epoch
+    }
+}
+
 impl Unrecoverable {
     pub fn last_stable_epoch(&self) -> EpochId {
         self.last_stable_epoch
@@ -239,6 +251,9 @@ pub enum EpochState {
     /// A selected authenticated disband Commit terminalized the group. Live MLS
     /// state no longer exists and there is no legal transition out.
     Disbanded(Disbanded),
+    /// A selected authenticated `ReInit` Commit terminalized the predecessor
+    /// group and persisted `ReInitInfo` for its successor group.
+    Reinitialized(Reinitialized),
 }
 
 impl EpochState {
@@ -248,6 +263,10 @@ impl EpochState {
 
     pub fn disbanded(epoch: EpochId) -> Self {
         EpochState::Disbanded(Disbanded { epoch })
+    }
+
+    pub fn reinitialized(epoch: EpochId) -> Self {
+        EpochState::Reinitialized(Reinitialized { epoch })
     }
 
     /// Current epoch this state reflects. For `Recovering`, returns the last
@@ -260,6 +279,7 @@ impl EpochState {
             EpochState::Recovering(r) => r.last_stable_epoch(),
             EpochState::Unrecoverable(u) => u.last_stable_epoch(),
             EpochState::Disbanded(d) => d.epoch(),
+            EpochState::Reinitialized(r) => r.epoch(),
         }
     }
 
@@ -300,6 +320,16 @@ impl EpochState {
         matches!(self, EpochState::Disbanded(_))
     }
 
+    pub fn is_reinitialized(&self) -> bool {
+        matches!(self, EpochState::Reinitialized(_))
+    }
+
+    /// Whether this group has reached a permanent terminal predecessor state
+    /// (`Disbanded` or `Reinitialized`).
+    pub fn is_terminal(&self) -> bool {
+        self.is_disbanded() || self.is_reinitialized()
+    }
+
     /// Whether this group is in the `Stable` state — the only state from which
     /// a new pending publish (`begin_pending`) is legal. Callers that stage a
     /// commit MUST confirm this first; staging from a non-`Stable` state (e.g.
@@ -318,6 +348,7 @@ impl EpochState {
             EpochState::Recovering(_) => "Recovering",
             EpochState::Unrecoverable(_) => "Unrecoverable",
             EpochState::Disbanded(_) => "Disbanded",
+            EpochState::Reinitialized(_) => "Reinitialized",
         }
     }
 
@@ -436,6 +467,19 @@ impl EpochState {
             }),
         }
     }
+
+    /// `Recovering → Reinitialized`. Terminalization is legal only after the
+    /// mandatory bounded convergence pass selects a validated `ReInit` branch.
+    pub fn settle_to_reinitialized(self, epoch: EpochId) -> Result<Self, InvalidTransition> {
+        match self {
+            EpochState::Recovering(_) => Ok(EpochState::reinitialized(epoch)),
+            other => Err(InvalidTransition {
+                from: other.name(),
+                to: "Reinitialized",
+                reason: "reinit terminalization requires Recovering",
+            }),
+        }
+    }
 }
 
 impl From<&EpochState> for GroupLifecycleState {
@@ -447,6 +491,7 @@ impl From<&EpochState> for GroupLifecycleState {
             EpochState::Recovering(_) => Self::Recovering,
             EpochState::Unrecoverable(_) => Self::Unrecoverable,
             EpochState::Disbanded(_) => Self::Disbanded,
+            EpochState::Reinitialized(_) => Self::Reinitialized,
         }
     }
 }
@@ -639,6 +684,7 @@ mod tests {
             (EpochState::stable(EpochId(1)).detect_fork(vec![]), false),
             (EpochState::stable(EpochId(1)).to_unrecoverable(), false),
             (EpochState::disbanded(EpochId(1)), false),
+            (EpochState::reinitialized(EpochId(1)), false),
         ];
 
         for (state, retains_outbound_work) in cases {
@@ -654,7 +700,7 @@ mod tests {
                 [
                     state.is_stable(),
                     retains_outbound_work,
-                    state.is_unrecoverable() || state.is_disbanded()
+                    state.is_unrecoverable() || state.is_terminal()
                 ]
                 .iter()
                 .filter(|holds| **holds)
@@ -674,7 +720,7 @@ mod tests {
             !recovering.is_stable()
                 && !recovering.is_resolving_local_publish()
                 && !recovering.is_unrecoverable()
-                && !recovering.is_disbanded(),
+                && !recovering.is_terminal(),
             "Recovering must stay unclassified; classifying it is a policy change"
         );
     }

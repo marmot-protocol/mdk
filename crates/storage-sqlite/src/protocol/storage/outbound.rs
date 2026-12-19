@@ -307,8 +307,8 @@ impl OutboundFanoutStorage for SqliteAccountStorage {
                 .storage()?
                 .map(|record| deserialize::<OutboundFanout>(&record))
                 .transpose()?;
-            if let Some(previous) = previous {
-                fanout.validate_successor_of(&previous).map_err(|_| {
+            if let Some(previous) = &previous {
+                fanout.validate_successor_of(previous).map_err(|_| {
                     StorageError::Backend(
                         "outbound fanout update would alter or regress durable state".into(),
                     )
@@ -330,6 +330,35 @@ impl OutboundFanoutStorage for SqliteAccountStorage {
                 ],
             )
             .storage()?;
+            conn.execute_cached(
+                "DELETE FROM cgka_outbound_fanout_pending_welcomes
+                 WHERE outbound_message_id = ?1",
+                params![fanout.message_id().as_slice()],
+            )
+            .storage()?;
+            for welcome in fanout.pending_post_confirmation_welcomes() {
+                conn.execute_cached(
+                    "INSERT OR IGNORE INTO cgka_outbound_fanout_pending_welcomes
+                         (outbound_message_id, welcome_id)
+                     VALUES (?1, ?2)",
+                    params![fanout.message_id().as_slice(), welcome.id.as_slice()],
+                )
+                .storage()?;
+            }
+            if let Some(previous) = &previous {
+                for welcome in previous.pending_post_confirmation_welcomes() {
+                    let still_referenced = fanout
+                        .pending_post_confirmation_welcomes()
+                        .iter()
+                        .any(|kept| kept.id == welcome.id);
+                    if !still_referenced {
+                        super::maintenance::compact_completed_welcome_fanout_on_connection(
+                            &conn,
+                            &welcome.id,
+                        )?;
+                    }
+                }
+            }
             let changed = if let Some(message) = fanout.application_message() {
                 crate::cross::outbound::accept_confirmed_event(
                     &conn,
@@ -421,12 +450,36 @@ impl OutboundFanoutStorage for SqliteAccountStorage {
 
     fn delete_outbound_fanout(&self, message_id: &MessageId) -> StorageResult<()> {
         let delete = || {
-            self.lock()?
-                .execute_cached(
+            self.connection.with_transaction(|| {
+                let mut connection = self.lock()?;
+                let conn = connection.savepoint().storage()?;
+                let released_ids: Vec<MessageId> = {
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT welcome_id FROM cgka_outbound_fanout_pending_welcomes
+                             WHERE outbound_message_id = ?1",
+                        )
+                        .storage()?;
+                    stmt.query_map(params![message_id.as_slice()], |row| {
+                        row.get::<_, Vec<u8>>(0).map(MessageId::new)
+                    })
+                    .storage()?
+                    .collect::<Result<Vec<_>, _>>()
+                    .storage()?
+                };
+                conn.execute_cached(
                     "DELETE FROM cgka_outbound_fanout WHERE message_id = ?1",
                     params![message_id.as_slice()],
                 )
-                .storage()
+                .storage()?;
+                for welcome_id in &released_ids {
+                    super::maintenance::compact_completed_welcome_fanout_on_connection(
+                        &conn, welcome_id,
+                    )?;
+                }
+                conn.commit().storage()?;
+                Ok(())
+            })
         };
         if self.connection.is_current_thread_transaction_owner() {
             delete()?;

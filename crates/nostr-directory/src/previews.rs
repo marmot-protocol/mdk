@@ -47,12 +47,16 @@ use cgka_traits::storage::StorageError;
 use nostr::event::Event;
 use nostr::nips::nip01::Coordinate;
 use nostr::nips::nip19::{Nip19Coordinate, Nip19Event, ToBech32};
-use nostr::prelude::{EventId, Filter, Kind, PublicKey, RelayUrl};
+#[cfg(test)]
+use nostr::prelude::PublicKey;
+use nostr::prelude::{EventId, Filter, Kind, RelayUrl};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use transport_nostr::{PublicEventFetch, RelayEndpointPolicy, RelaySafetyPolicy, canonical_relay};
+#[cfg(test)]
 use transport_nostr_peeler::NostrTransportEvent;
 use url::Url;
 
+#[cfg(test)]
 use super::published_records::relay_list_state_from_event;
 use super::resources::{DirectoryAccount, DirectoryResources};
 use super::search::SEARCH_MAX_WRITE_RELAYS_PER_AUTHOR;
@@ -79,6 +83,7 @@ const MAX_QUERY_RELAYS: usize = 6;
 const MAX_SUPPLEMENTARY_RELAYS: usize = 8;
 /// Kind-10002 versions each indexer returns for one author's relay list: the
 /// newest. The read's shared buffer holds one per indexer it asks.
+#[cfg(test)]
 const AUTHOR_RELAY_LIST_EVENTS_PER_INDEXER: usize = 1;
 /// Replies one relay may send for a filter without a limit. Every preview
 /// filter sets one; this only bounds a filter that might not.
@@ -122,12 +127,15 @@ enum Target {
 #[derive(Clone, Debug)]
 struct Reference {
     target: Target,
+    #[cfg(test)]
     relay_hints: Vec<TransportEndpoint>,
-    /// An `nevent` author. Like relay hints it only routes queries: it never
-    /// decides which event is admitted or which deletions count.
+    /// An `nevent` author hint for supplementary NIP-65 write-relay routing; it
+    /// never decides which event is admitted or which deletions count.
+    #[cfg(test)]
     author_hint: Option<PublicKey>,
 }
 
+#[cfg(test)]
 impl Reference {
     /// Whose NIP-65 write relays the supplementary query may ask.
     fn routing_author(&self) -> Option<PublicKey> {
@@ -170,11 +178,13 @@ fn parse_reference(raw: &str) -> Option<Reference> {
     };
     Some(Reference {
         target,
+        #[cfg(test)]
         relay_hints: decoded
             .relay_hints
             .iter()
             .map(|relay| TransportEndpoint(relay.to_string()))
             .collect(),
+        #[cfg(test)]
         author_hint: decoded.author_hint,
     })
 }
@@ -1010,20 +1020,13 @@ impl<R: DirectoryResources> Directory<R> {
         Ok(read(preview))
     }
 
-    /// At most two safe reference hints, then the configured directory relays.
-    pub(crate) fn public_event_query_relays(
-        &self,
-        hints: Vec<TransportEndpoint>,
-    ) -> Vec<TransportEndpoint> {
-        let hints = self
-            .relay_plane
-            .retain_safe_discovered_endpoints(hints, "public event hint");
+    /// Automatic event-preview refreshes query only the configured directory
+    /// relays; sender-supplied relay hints in the message are dropped so a
+    /// compromised member cannot trigger automatic connections to attacker-chosen
+    /// relays (mdk#4225, R7).
+    pub(crate) fn public_event_query_relays(&self) -> Vec<TransportEndpoint> {
         let mut relays = Vec::new();
-        for relay in hints
-            .into_iter()
-            .take(MAX_HINT_RELAYS)
-            .chain(self.directory_source_relays(&[]))
-        {
+        for relay in self.directory_source_relays(&[]) {
             if relays.len() == MAX_QUERY_RELAYS {
                 break;
             }
@@ -1050,7 +1053,7 @@ impl<R: DirectoryResources> Directory<R> {
         discovery_indexers: &[TransportEndpoint],
     ) -> (Result<Fetched, String>, Vec<TransportEndpoint>) {
         let filters = parsed.target.filters(stored_event);
-        let relays = self.public_event_query_relays(parsed.relay_hints.clone());
+        let relays = self.public_event_query_relays();
         let first = self
             .relay_plane
             .fetch_public_events(
@@ -1069,11 +1072,11 @@ impl<R: DirectoryResources> Directory<R> {
             return (first, relays);
         }
 
-        let (author_relays, author_route_complete) = self
-            .public_event_author_relays(parsed.routing_author(), discovery_indexers)
-            .await;
+        // Automatic event-preview refreshes never dial sender-supplied relay
+        // hints or author-advertised NIP-65 write relays (mdk#4225, R7): only
+        // configured directory relays and configured discovery indexers.
         let supplementary =
-            self.public_event_supplementary_relays(&relays, discovery_indexers, author_relays);
+            self.public_event_supplementary_relays(&relays, discovery_indexers, Vec::new());
         let mut queried = relays;
         let merged = if supplementary.is_empty() {
             first
@@ -1100,18 +1103,10 @@ impl<R: DirectoryResources> Directory<R> {
                 (Err(error), Err(_)) => Err(error),
             }
         };
-        let merged = merged.map(|mut merged| {
-            merged.complete &= author_route_complete;
-            merged
-        });
         (merged, queried)
     }
 
-    /// Safe NIP-65 write relays for `author`, and whether the relay list read
-    /// finished. A cached list is used as it is; otherwise one kind-10002 read
-    /// goes to the discovery indexers only. A failed or partial read skips the
-    /// author route: it reports no relays and is not complete. Nothing read
-    /// here is cached, and the inbox list (kind 10050) is never consulted.
+    #[cfg(test)]
     async fn public_event_author_relays(
         &self,
         author: Option<PublicKey>,
@@ -1183,6 +1178,7 @@ impl<R: DirectoryResources> Directory<R> {
 
     /// An author's write relays are their own published data: each one passes
     /// the discovered-endpoint safety rule, and one bad entry drops only itself.
+    #[cfg(test)]
     fn safe_author_write_relays(&self, relays: Vec<String>) -> Vec<TransportEndpoint> {
         self.relay_plane.retain_safe_discovered_endpoints(
             relays.into_iter().map(TransportEndpoint).collect(),

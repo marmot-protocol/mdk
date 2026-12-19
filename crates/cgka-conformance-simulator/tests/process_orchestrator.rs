@@ -9,9 +9,9 @@ use cgka_conformance_simulator::{
     AppRuntimeHarness, AppRuntimeObservationV1, GeneratedScenarioCase, GeneratedScenarioInputV1,
     GeneratedSubjectKind, HarnessStorageMode, RetainedRelaySubject, ScenarioAccountV2,
     ScenarioDeviceV2, ScenarioInputDisposition, ScenarioProcessV2, ScenarioRelayV2, ScenarioSpec,
-    ScenarioStep, ScenarioTopologyV2, TraceExpectation, compile_scenario,
-    node_protocol::NodeObservationV1, resolve_scenario_input_bytes, run_scenario_report,
-    run_scenario_report_with_subject,
+    ScenarioStep, ScenarioTopologyV2, TraceExpectation, assert_default_protocol_projection_pq,
+    compile_scenario, node_protocol::NodeObservationV1, resolve_scenario_input_bytes,
+    run_scenario_report, run_scenario_report_with_subject,
 };
 use cgka_traits::group::ProtocolProfile;
 
@@ -384,6 +384,7 @@ async fn orchestrator_runs_canonical_schedule_with_isolated_process_roots() {
         "{final_observations:#?}"
     );
     for observation in final_observations {
+        assert_default_protocol_projection_pq(&observation.protocol);
         assert_eq!(observation.protocol.member_identities, ["alice", "bob"]);
         assert_eq!(observation.protocol.group_name, "settled process group");
         assert_eq!(
@@ -416,6 +417,16 @@ async fn engine_app_runtime_and_process_adapters_reach_equivalent_public_state()
         let app = &app_observations[client];
         let process = &process_observations[client];
 
+        assert_default_protocol_projection_pq(&app.protocol);
+        assert_default_protocol_projection_pq(&process.protocol);
+        assert_eq!(
+            app.protocol.ciphersuite, process.protocol.ciphersuite,
+            "{client} app/process ciphersuite"
+        );
+        assert_eq!(
+            app.protocol.leaf_count, process.protocol.leaf_count,
+            "{client} app/process leaf count"
+        );
         assert_eq!(engine.epoch, app.protocol.epoch, "{client} app epoch");
         assert_eq!(
             engine.epoch, process.protocol.epoch,
@@ -1555,4 +1566,327 @@ async fn unsupported_process_assertions_fail_before_launch() {
         assert!(error.message.contains("required by assert"), "{error}");
         assert_eq!(std::fs::read_dir(artifacts.path()).unwrap().count(), 0);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_device_process_orchestrator_pairs_pq_device_group_and_removes_sibling() {
+    use cgka_traits::app_components::{
+        ACCOUNT_DEVICES_COMPONENT_ID, ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
+        DEVICE_ROSTER_COMPONENT_ID,
+    };
+    use std::time::Duration;
+
+    let expected_pq = cgka_conformance_simulator::expected_default_app_ciphersuite_id();
+    let clients = vec![
+        "alice:phone".to_owned(),
+        "alice:laptop".to_owned(),
+        "bob:phone".to_owned(),
+    ];
+    let topology = ScenarioTopologyV2 {
+        accounts: vec![
+            ScenarioAccountV2 {
+                id: "account:alice".into(),
+                roles: vec!["member".into()],
+            },
+            ScenarioAccountV2 {
+                id: "account:bob".into(),
+                roles: vec!["member".into()],
+            },
+        ],
+        devices: vec![
+            ScenarioDeviceV2 {
+                id: "device:alice-phone".into(),
+                account: "account:alice".into(),
+                process: "process:alice-phone".into(),
+                client: "alice:phone".into(),
+            },
+            ScenarioDeviceV2 {
+                id: "device:alice-laptop".into(),
+                account: "account:alice".into(),
+                process: "process:alice-laptop".into(),
+                client: "alice:laptop".into(),
+            },
+            ScenarioDeviceV2 {
+                id: "device:bob-phone".into(),
+                account: "account:bob".into(),
+                process: "process:bob-phone".into(),
+                client: "bob:phone".into(),
+            },
+        ],
+        processes: vec![
+            ScenarioProcessV2 {
+                id: "process:alice-phone".into(),
+                binary_version: "current-test-node".into(),
+                policy_version: "marmot-convergence-v1".into(),
+                relays: vec!["relay:shared".into()],
+            },
+            ScenarioProcessV2 {
+                id: "process:alice-laptop".into(),
+                binary_version: "current-test-node".into(),
+                policy_version: "marmot-convergence-v1".into(),
+                relays: vec!["relay:shared".into()],
+            },
+            ScenarioProcessV2 {
+                id: "process:bob-phone".into(),
+                binary_version: "current-test-node".into(),
+                policy_version: "marmot-convergence-v1".into(),
+                relays: vec!["relay:shared".into()],
+            },
+        ],
+        groups: Vec::new(),
+        relays: vec![ScenarioRelayV2 {
+            id: "relay:shared".into(),
+            implementation_version: "mock-relay-v1".into(),
+            policy_version: "retain-all-v1".into(),
+        }],
+    };
+    let spec = ScenarioSpec {
+        name: "multi-device-process-orchestrator".into(),
+        spec_version: "3".into(),
+        clients: clients.clone(),
+        topology,
+        steps: vec![
+            in_group(
+                "main",
+                ScenarioStep::CreateGroup {
+                    creator: "alice:phone".into(),
+                    name: "multi-device process group".into(),
+                    invitees: vec!["bob:phone".into()],
+                    required_features: Vec::new(),
+                    initial_admins: Some(vec!["alice:phone".into()]),
+                    pending: "create".into(),
+                },
+            ),
+            ScenarioStep::DeliverAll,
+            ScenarioStep::Tick {
+                clients: clients.clone(),
+            },
+            in_group(
+                "main",
+                ScenarioStep::SendAppMessage {
+                    sender: "alice:phone".into(),
+                    payload: "hello-multi-device-processes".into(),
+                },
+            ),
+            ScenarioStep::DeliverAll,
+            ScenarioStep::Tick {
+                clients: clients.clone(),
+            },
+            ScenarioStep::AwaitQuiescence {
+                policy: Default::default(),
+            },
+            in_group(
+                "main",
+                ScenarioStep::Observe {
+                    clients: clients.clone(),
+                },
+            ),
+        ],
+    };
+
+    let artifacts = tempfile::tempdir().unwrap();
+    let mut orchestrator = ProcessOrchestrator::launch(
+        env!("CARGO_BIN_EXE_cgka-conformance-node"),
+        &spec,
+        artifacts.path(),
+    )
+    .await
+    .unwrap();
+
+    // Separate OS roots sharing Alice's account identity.
+    let roots = orchestrator.participant_roots();
+    assert_eq!(roots.values().collect::<BTreeSet<_>>().len(), 3);
+    assert_eq!(
+        orchestrator.account_id("alice:phone").unwrap(),
+        orchestrator.account_id("alice:laptop").unwrap()
+    );
+    assert_ne!(
+        orchestrator.account_id("alice:phone").unwrap(),
+        orchestrator.account_id("bob:phone").unwrap()
+    );
+
+    // Pair alice:phone and alice:laptop across real OS processes and wait for
+    // kind-478 PQ seed sync so both leaves agree on one account PQ key.
+    let phone_key = orchestrator
+        .device_security_status("alice:phone")
+        .await
+        .unwrap()
+        .account_pq_key_hash_hex
+        .expect("alice:phone PQ key hash");
+    orchestrator
+        .link_devices(
+            "alice:phone",
+            "alice:laptop",
+            "Laptop",
+            Duration::from_secs(120),
+        )
+        .await
+        .unwrap();
+    let alice_pair = vec!["alice:phone".to_owned(), "alice:laptop".to_owned()];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        orchestrator
+            .catch_up_participants(&alice_pair)
+            .await
+            .unwrap();
+        orchestrator.run_due_maintenance(&alice_pair).await.unwrap();
+        orchestrator
+            .catch_up_participants(&alice_pair)
+            .await
+            .unwrap();
+        let phone_sec = orchestrator
+            .device_security_status("alice:phone")
+            .await
+            .unwrap();
+        let laptop_sec = orchestrator
+            .device_security_status("alice:laptop")
+            .await
+            .unwrap();
+        let dg = phone_sec.device_group.as_ref().expect("PQ device group");
+        assert_eq!(dg.ciphersuite, expected_pq);
+        assert!(dg.post_quantum);
+        assert!(
+            dg.required_app_components
+                .contains(&DEVICE_ROSTER_COMPONENT_ID)
+        );
+        assert!(
+            dg.required_app_components
+                .contains(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)
+        );
+        assert!(
+            dg.required_app_components
+                .contains(&ACCOUNT_DEVICES_COMPONENT_ID)
+        );
+        if laptop_sec.account_pq_key_hash_hex.as_deref() == Some(phone_key.as_str())
+            && laptop_sec.key_package_slots.iter().all(|s| {
+                s.published && s.account_pq_key_hash_hex.as_deref() == Some(phone_key.as_str())
+            })
+        {
+            // Give alice:laptop one maintenance/catch-up round after adopting
+            // the seed so its private KeyPackage reaches alice:phone before
+            // CreateGroup runs.
+            orchestrator.run_due_maintenance(&alice_pair).await.unwrap();
+            orchestrator
+                .catch_up_participants(&alice_pair)
+                .await
+                .unwrap();
+            orchestrator.run_due_maintenance(&alice_pair).await.unwrap();
+            orchestrator
+                .catch_up_participants(&alice_pair)
+                .await
+                .unwrap();
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "kind-478 PQ seed did not sync across OS processes: laptop={laptop_sec:?}"
+        );
+    }
+
+    // Run canonical Scenario IR across all 3 OS processes and verify 3-leaf convergence.
+    let report = orchestrator.run().await.unwrap();
+    assert!(report.completed, "{report:#?}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    let settled = loop {
+        orchestrator.catch_up_participants(&clients).await.unwrap();
+        orchestrator.run_due_maintenance(&clients).await.unwrap();
+        orchestrator.catch_up_participants(&clients).await.unwrap();
+        let obs = orchestrator.observe_participants(&clients).await.unwrap();
+        if obs.iter().all(|o| {
+            o.protocol.leaf_count == 3
+                && o.protocol.member_count == 2
+                && o.protocol.state_commitment_sha256 == obs[0].protocol.state_commitment_sha256
+                && o.application
+                    .visible_plaintexts
+                    .iter()
+                    .any(|p| p == "hello-multi-device-processes")
+        }) {
+            break obs;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "3-leaf multi-device process group did not converge: {obs:#?}"
+        );
+    };
+    for obs in &settled {
+        assert_default_protocol_projection_pq(&obs.protocol);
+        assert_eq!(obs.protocol.ciphersuite, expected_pq);
+        assert_eq!(
+            obs.protocol.member_identities,
+            ["alice:laptop+alice:phone", "bob:phone"]
+        );
+        assert_eq!(obs.protocol.leaf_count, 3);
+        assert_eq!(obs.protocol.member_count, 2);
+    }
+
+    // Exercise 0x800d same-account device removal across real OS processes.
+    let laptop_slot = orchestrator
+        .device_security_status("alice:laptop")
+        .await
+        .unwrap()
+        .key_package_slots[0]
+        .slot_id_hex
+        .clone()
+        .expect("laptop primary slot");
+    orchestrator
+        .remove_linked_device("alice:phone", &laptop_slot)
+        .await
+        .unwrap();
+    let remaining = vec!["alice:phone".to_owned(), "bob:phone".to_owned()];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        orchestrator
+            .catch_up_participants(&remaining)
+            .await
+            .unwrap();
+        orchestrator.run_due_maintenance(&remaining).await.unwrap();
+        orchestrator
+            .catch_up_participants(&remaining)
+            .await
+            .unwrap();
+        let obs = orchestrator.observe_participants(&remaining).await.unwrap();
+        let phone_devices = orchestrator.linked_devices("alice:phone").await.unwrap();
+        if phone_devices.len() == 1
+            && obs.iter().all(|o| {
+                o.protocol.leaf_count == 2
+                    && o.protocol.member_count == 2
+                    && o.protocol.ciphersuite == expected_pq
+                    && o.protocol.state_commitment_sha256 == obs[0].protocol.state_commitment_sha256
+            })
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "0x800d device removal did not drop leaf_count to 2 across processes: obs={obs:#?}, devices={phone_devices:?}"
+        );
+    }
+
+    // Post-removal messaging succeeds between surviving OS processes.
+    orchestrator
+        .send_application_message("bob:phone", "main", "after-process-device-removal")
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        orchestrator
+            .catch_up_participants(&remaining)
+            .await
+            .unwrap();
+        let obs = orchestrator.observe_participants(&remaining).await.unwrap();
+        if obs.iter().all(|o| {
+            o.application
+                .visible_plaintexts
+                .iter()
+                .any(|p| p == "after-process-device-removal")
+        }) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "post-removal message did not reach alice:phone: {obs:#?}"
+        );
+    }
+
+    orchestrator.shutdown().await;
 }

@@ -1,6 +1,11 @@
-// These tests read a relay's stored events with nostr-sdk's `fetch_events`,
-// which upstream deprecates in favour of `stream_events`.
-#![allow(deprecated)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
+#![expect(
+    deprecated,
+    reason = "reads stored relay events with nostr-sdk's deprecated `fetch_events`"
+)]
 use std::collections::{BTreeSet, HashMap};
 use std::env;
 use std::fmt;
@@ -19,8 +24,8 @@ use marmot_app::{
     AccountRelayListBootstrap, AccountRelayListStatus, MarmotApp, UserProfileMetadata,
 };
 use nostr::nips::nip19::ToBech32;
-use nostr_relay_builder::LocalRelay;
-use nostr_relay_builder::builder::{PolicyResult, RelayBuilder, WritePolicy};
+use nostr_sdk::local_relay::LocalRelay;
+use nostr_sdk::local_relay::{LocalRelayBuilder, WritePolicy, WritePolicyResult};
 use serde_json::Value;
 
 const POLL_TIMEOUT: Duration = Duration::from_secs(8);
@@ -98,38 +103,43 @@ impl fmt::Debug for RecordingKind5WritePolicy {
 impl WritePolicy for RecordingKind5WritePolicy {
     fn admit_event<'a>(
         &'a self,
-        event: &'a nostr_relay_builder::prelude::Event,
+        event: &'a nostr::prelude::Event,
         _addr: &'a std::net::SocketAddr,
-    ) -> nostr_relay_builder::prelude::BoxedFuture<'a, PolicyResult> {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = WritePolicyResult> + Send + 'a>> {
         Box::pin(async move {
             if event.kind.as_u16() != 5 {
-                return PolicyResult::Accept;
+                return WritePolicyResult::Accept;
             }
-            let targets = kind5_tag_targets(event.tags.iter().map(|tag| tag.as_slice()));
+            let targets = kind5_event_targets(event);
             let mut state = self.state.lock().expect("kind5 policy");
-            let reject = targets
-                .iter()
-                .any(|target| state.rejected_targets.contains(target));
+            // A single ACK can finish publication. Only the current relay may
+            // accept deletions, so a lagging ACK cannot win that race.
+            let reject = self.relay == "lagging"
+                || targets
+                    .iter()
+                    .any(|target| state.rejected_targets.contains(target));
             for target in targets {
                 state
                     .attempts
                     .push((self.relay.to_owned(), target, !reject));
             }
             if reject {
-                PolicyResult::Reject("superseded kind-5 target rejected".to_owned())
+                WritePolicyResult::reject(
+                    nostr::prelude::MachineReadablePrefix::Blocked,
+                    "kind-5 target rejected",
+                )
             } else {
-                PolicyResult::Accept
+                WritePolicyResult::Accept
             }
         })
     }
 }
 
 fn kind5_event_targets(event: &nostr::prelude::Event) -> Vec<String> {
-    kind5_tag_targets(event.tags.iter().map(|tag| tag.as_slice()))
-}
-
-fn kind5_tag_targets<'a>(tags: impl IntoIterator<Item = &'a [String]>) -> Vec<String> {
-    tags.into_iter()
+    event
+        .tags
+        .iter()
+        .map(|tag| tag.as_slice())
         .filter_map(|tag| {
             (tag.first().map(String::as_str) == Some("e"))
                 .then(|| tag.get(1).cloned())
@@ -140,38 +150,26 @@ fn kind5_tag_targets<'a>(tags: impl IntoIterator<Item = &'a [String]>) -> Vec<St
 
 impl TestRelay {
     fn new() -> Self {
-        Self::from_local_builder(RelayBuilder::default())
+        Self::from_local_builder(LocalRelay::builder())
     }
 
     fn with_write_policy(policy: impl WritePolicy + 'static) -> Self {
-        Self::from_local_builder(RelayBuilder::default().write_policy(policy))
+        Self::from_local_builder(LocalRelay::builder().write_policy(policy))
     }
 
-    fn from_local_builder(builder: RelayBuilder) -> Self {
+    fn from_local_builder(builder: LocalRelayBuilder) -> Self {
         let runtime = tokio::runtime::Runtime::new().expect("test relay runtime");
-        let relay = LocalRelay::new(builder.max_filter_limit(RELAY_FILTER_LIMIT));
-        let mut last_error = None;
-        for attempt in 0..8 {
-            match runtime.block_on(relay.run()) {
-                Ok(()) => {
-                    let url = publish_relay_information(
-                        &runtime,
-                        &runtime.block_on(relay.url()).to_string(),
-                    );
-                    return Self {
-                        _runtime: runtime,
-                        _relay: relay,
-                        url,
-                    };
-                }
-                Err(err) => {
-                    eprintln!("local relay startup attempt {} failed: {err}", attempt + 1);
-                    last_error = Some(err);
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-            }
+        let relay = builder
+            .max_filter_limit(RELAY_FILTER_LIMIT)
+            .max_event_size(2 * 1024 * 1024)
+            .build();
+        runtime.block_on(relay.run()).expect("start local relay");
+        let url = publish_relay_information(&runtime, &runtime.block_on(relay.url()).to_string());
+        Self {
+            _runtime: runtime,
+            _relay: relay,
+            url,
         }
-        panic!("local relay should start: {last_error:?}");
     }
 
     fn url(&self) -> &str {
@@ -1097,6 +1095,33 @@ fn create_account(home: &std::path::Path) -> String {
         .to_owned()
 }
 
+/// The account's `0x0001` KeyPackage slot, from `keys maintenance-status`:
+/// the lifecycle `keys publish` and `keys rotate` report on. A device on the
+/// shipped post-quantum default also keeps a `0x0020` KeyPackage in a slot
+/// of its own (#3973).
+fn primary_key_package_slot(maintenance_status: &Value) -> String {
+    maintenance_status["key_package_maintenance"]["stable_slot_id"]
+        .as_str()
+        .expect("primary key package slot")
+        .to_owned()
+}
+
+/// The relay-visible current `keys list` row in `slot`.
+fn current_relay_row(listed: &Value, slot: &str) -> Value {
+    let rows = listed["keys"]
+        .as_array()
+        .expect("keys array")
+        .iter()
+        .filter(|key| key["relay"] == true && key["key_package_id"] == slot)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rows.len(),
+        1,
+        "one current relay row in slot {slot}: {listed}"
+    );
+    rows[0].clone()
+}
+
 fn create_account_with_relays(
     home: &std::path::Path,
     default_relays: &str,
@@ -1148,6 +1173,17 @@ fn import_nsec_account_with_relays(home: &std::path::Path, nsec: &str, relay: &s
         .as_str()
         .expect("imported account id")
         .to_owned()
+}
+
+// Replaceable events with equal timestamps compete by ID. Separate the two
+// CLI processes at the wall-clock boundary so the second edit is newer.
+fn next_event_second() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    std::thread::sleep(
+        Duration::from_secs(1) - Duration::from_nanos(u64::from(now.subsec_nanos())),
+    );
 }
 
 fn publish_follow_list(home: &std::path::Path, account_id: &str, relay: &str, follows: &[&str]) {
@@ -2904,6 +2940,7 @@ fn follows_add_fetches_remote_list_before_publishing_replaceable_event() {
     assert_eq!(stale_account, fresh_account);
 
     publish_follow_list(fresh_home.path(), &fresh_account, relay.url(), &[&bob]);
+    next_event_second();
 
     let stale_update =
         run_json_with_relay(stale_home.path(), relay.url(), &["follows", "add", &carol]);
@@ -2931,6 +2968,7 @@ fn follows_add_refuses_when_selected_relay_has_no_current_list_event() {
     let fresh_account = import_nsec_account_with_relays(fresh_home.path(), &nsec, list_relay.url());
     assert_eq!(stale_account, fresh_account);
     publish_follow_list(fresh_home.path(), &fresh_account, list_relay.url(), &[&bob]);
+    next_event_second();
 
     let error = run_json_error_with_relay(
         stale_home.path(),
@@ -3065,12 +3103,14 @@ fn relays_add_fetches_remote_list_before_publishing_replaceable_event() {
     let fresh_account = import_nsec_account_with_relays(fresh_home.path(), &nsec, seed_relay.url());
     assert_eq!(stale_account, fresh_account);
 
+    next_event_second();
     let remote_update = run_json_with_relay(
         fresh_home.path(),
         seed_relay.url(),
         &["relays", "add", existing_relay.url(), "--type", "nip65"],
     );
     assert_relay_urls(&remote_update, &[seed_relay.url(), existing_relay.url()]);
+    next_event_second();
 
     let stale_update = run_json_with_relay(
         stale_home.path(),
@@ -3096,6 +3136,154 @@ fn relays_add_fetches_remote_list_before_publishing_replaceable_event() {
 }
 
 #[test]
+fn daemon_relay_edits_preserve_the_previous_edit_on_a_lagging_relay() {
+    #[derive(Debug)]
+    struct PublishGate {
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Semaphore,
+    }
+
+    #[derive(Debug)]
+    struct FirstEditPolicy(Option<Arc<PublishGate>>);
+
+    impl WritePolicy for FirstEditPolicy {
+        fn admit_event<'a>(
+            &'a self,
+            event: &'a nostr::prelude::Event,
+            _addr: &'a std::net::SocketAddr,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = WritePolicyResult> + Send + 'a>>
+        {
+            Box::pin(async move {
+                let has_edit = |suffix| {
+                    event.tags.iter().any(|tag| {
+                        matches!(tag.as_slice(), [name, url] if name == "relay" && url.ends_with(suffix))
+                    })
+                };
+                if event.kind.as_u16() == 10_050
+                    && has_edit("/first-edit")
+                    && !has_edit("/second-edit")
+                {
+                    let Some(gate) = &self.0 else {
+                        return WritePolicyResult::reject(
+                            nostr::prelude::MachineReadablePrefix::Blocked,
+                            "lagging replica",
+                        );
+                    };
+                    gate.entered.notify_one();
+                    let _permit = gate.release.acquire().await.unwrap();
+                }
+                WritePolicyResult::Accept
+            })
+        }
+    }
+
+    let gate = Arc::new(PublishGate {
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Semaphore::new(0),
+    });
+    let current = TestRelay::with_write_policy(FirstEditPolicy(Some(gate.clone())));
+    let lagging = TestRelay::with_write_policy(FirstEditPolicy(None));
+    let home = tempfile::tempdir().unwrap();
+    let alice = create_account_on_relay(home.path(), current.url());
+    let bob = create_account_on_relay(home.path(), current.url());
+    for kind in [10_002, 10_050] {
+        let events = current
+            .fetch_events(nostr::prelude::Filter::new().kind(nostr::prelude::Kind::Custom(kind)));
+        assert_eq!(events.len(), 2);
+        for event in &events {
+            lagging.send_event(event);
+        }
+    }
+
+    let socket = home.path().join("dev").join("wnd.sock");
+    let daemon = DaemonGuard::start(&socket, |wnd| {
+        wnd.arg("--home")
+            .arg(home.path())
+            .arg("--relay")
+            .arg(lagging.url())
+            .arg("--secret-store")
+            .arg("file")
+            .env("WN_ALLOW_LOOPBACK_RELAYS", "1")
+            .env("WN_DEV_DISCOVERY_INDEXERS", lagging.url())
+    });
+    let socket = socket.to_str().unwrap();
+    let run = |account: &str, args: &[&str]| {
+        let args = [
+            "wn",
+            "--socket",
+            socket,
+            "--json",
+            "--account",
+            account,
+            "relays",
+        ]
+        .into_iter()
+        .chain(args.iter().copied())
+        .map(std::ffi::OsString::from)
+        .collect::<Vec<_>>();
+        async move {
+            let output = wn_cli::run_from(args).await;
+            assert_eq!(output.code, 0, "{} {}", output.stdout, output.stderr);
+            serde_json::from_str::<Value>(&output.stdout).unwrap()["result"].clone()
+        }
+    };
+    let first_url = format!("{}/first-edit", current.url());
+    let second_url = format!("{}/second-edit", current.url());
+    let bob_url = format!("{}/bob-edit", current.url());
+    let (first, second, during, unrelated, final_list) = current._runtime.block_on(async {
+        tokio::time::timeout(POLL_TIMEOUT, async {
+            let mut first = Box::pin(run(&alice, &["add", &first_url, "--type", "inbox"]));
+            tokio::select! {
+                () = gate.entered.notified() => {}
+                output = &mut first => panic!("first edit bypassed the held publication: {output}"),
+            }
+            let mut second = Box::pin(run(&alice, &["add", &second_url, "--type", "inbox"]));
+            let (during, unrelated) = tokio::select! {
+                biased;
+                output = &mut second => panic!("second edit finished before the first: {output}"),
+                results = async {
+                    tokio::join!(
+                        run(&alice, &["list", "--type", "inbox"]),
+                        run(&bob, &["add", &bob_url, "--type", "inbox"]),
+                    )
+                } => results,
+            };
+            gate.release.add_permits(1);
+            let (first, second) = tokio::join!(first, second);
+            let final_list = run(&alice, &["list", "--type", "inbox"]).await;
+            (first, second, during, unrelated, final_list)
+        })
+        .await
+        .expect("both relay-list edits and the independent paths finish")
+    });
+    daemon.stop();
+    assert_relay_urls(&during, &[current.url()]);
+    assert_relay_urls(&unrelated, &[current.url(), &bob_url]);
+    assert_relay_urls(&first, &[current.url(), &first_url]);
+    assert_relay_urls(&second, &[current.url(), &first_url, &second_url]);
+    assert_relay_urls(&final_list, &[current.url(), &first_url, &second_url]);
+
+    let filter = nostr::prelude::Filter::new()
+        .author(nostr::prelude::PublicKey::from_hex(&alice).unwrap())
+        .kind(nostr::prelude::Kind::Custom(10_050));
+    let published = current
+        .fetch_events(filter.clone())
+        .into_iter()
+        .chain(lagging.fetch_events(filter))
+        .max_by_key(|event| event.created_at)
+        .expect("at least one relay acknowledged the edited list");
+    let relays = published
+        .tags
+        .iter()
+        .filter_map(|tag| match tag.as_slice() {
+            [name, relay] if name == "relay" => Some(relay.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_string_list(relays, &[current.url(), &first_url, &second_url]);
+}
+
+#[test]
 fn relays_add_refuses_when_selected_relay_has_no_current_list_event() {
     let seed_relay = TestRelay::new();
     let empty_relay = TestRelay::new();
@@ -3109,12 +3297,14 @@ fn relays_add_refuses_when_selected_relay_has_no_current_list_event() {
     let fresh_account = import_nsec_account_with_relays(fresh_home.path(), &nsec, seed_relay.url());
     assert_eq!(stale_account, fresh_account);
 
+    next_event_second();
     let remote_update = run_json_with_relay(
         fresh_home.path(),
         seed_relay.url(),
         &["relays", "add", existing_relay.url(), "--type", "nip65"],
     );
     assert_relay_urls(&remote_update, &[seed_relay.url(), existing_relay.url()]);
+    next_event_second();
 
     let error = run_json_error_with_relay(
         stale_home.path(),
@@ -3359,7 +3549,25 @@ fn key_package_fetches_latest_package_via_relay_list_discovery() {
     );
 
     assert_eq!(fetched["account_id"], account_id);
-    assert_eq!(fetched["key_package_bytes"].as_u64(), Some(published_bytes));
+    // `keys publish` reports the `0x0001` KeyPackage and `keys fetch` the
+    // account's latest, its `0x0020` one on the shipped default (#3973):
+    // each matches the current row of its own slot.
+    let listed = run_json(home.path(), &["--account", account_id, "keys", "list"]);
+    let primary_slot = primary_key_package_slot(&run_json(
+        home.path(),
+        &["--account", account_id, "keys", "maintenance-status"],
+    ));
+    assert_eq!(
+        current_relay_row(&listed, &primary_slot)["key_package_bytes"].as_u64(),
+        Some(published_bytes)
+    );
+    assert_eq!(
+        current_relay_row(
+            &listed,
+            fetched["key_package_id"].as_str().expect("fetched slot")
+        )["key_package_bytes"],
+        fetched["key_package_bytes"]
+    );
     assert_eq!(
         fetched["relay_lists"]["nip65"]["relays"],
         serde_json::json!([relay])
@@ -3378,14 +3586,40 @@ fn keys_publish_republishes_create_identity_key_package_under_stable_slot() {
         home.path(),
         &["keys", "fetch", account_id, "--bootstrap-relays", relay],
     );
+    // `keys publish` republishes the `0x0001` KeyPackage, while `keys fetch`
+    // reports the account's latest, its `0x0020` one on the shipped default
+    // (#3973): compare the republished one with its own slot's current row.
+    let primary_slot = primary_key_package_slot(&run_json(
+        home.path(),
+        &["--account", account_id, "keys", "maintenance-status"],
+    ));
+    let primary_before = current_relay_row(
+        &run_json(home.path(), &["--account", account_id, "keys", "list"]),
+        &primary_slot,
+    );
 
     let republished = run_json(home.path(), &["--account", account_id, "keys", "publish"]);
     let second = run_json(
         home.path(),
         &["keys", "fetch", account_id, "--bootstrap-relays", relay],
     );
+    let primary_after = current_relay_row(
+        &run_json(home.path(), &["--account", account_id, "keys", "list"]),
+        &primary_slot,
+    );
 
-    assert_eq!(republished["key_package_bytes"], first["key_package_bytes"]);
+    assert_eq!(
+        republished["key_package_bytes"],
+        primary_before["key_package_bytes"]
+    );
+    assert_eq!(
+        primary_after["key_package_event_id"],
+        primary_before["key_package_event_id"]
+    );
+    assert_eq!(
+        primary_after["key_package_ref"],
+        primary_before["key_package_ref"]
+    );
     assert_eq!(second["key_package_bytes"], first["key_package_bytes"]);
     assert_eq!(second["key_package_id"], first["key_package_id"]);
     assert_eq!(second["key_package_ref"], first["key_package_ref"]);
@@ -3412,21 +3646,38 @@ fn keys_rotate_changes_ref_and_publish_republishes_current_ref() {
 
     let created = run_json_with_relay(home.path(), relay, &["create-identity"]);
     let account_id = created["account_id"].as_str().expect("account id");
-    let first = run_json(
+    // `keys rotate` and `keys publish` report on the `0x0001` KeyPackage;
+    // `keys fetch` reports the account's latest, its `0x0020` one on the
+    // shipped default (#3973). Follow the `0x0001` slot's current row.
+    let primary_slot = primary_key_package_slot(&run_json(
         home.path(),
-        &["keys", "fetch", account_id, "--bootstrap-relays", relay],
-    );
+        &["--account", account_id, "keys", "maintenance-status"],
+    ));
+    let primary_row = || {
+        current_relay_row(
+            &run_json(home.path(), &["--account", account_id, "keys", "list"]),
+            &primary_slot,
+        )
+    };
+    let first = primary_row();
 
     let rotated = run_json(home.path(), &["--account", account_id, "keys", "rotate"]);
     assert_eq!(rotated["rotated"], true);
-    let second = run_json(
+    let second = primary_row();
+    run_json(home.path(), &["--account", account_id, "keys", "publish"]);
+    let third = primary_row();
+    // The relay fetch reports the current KeyPackage of the slot it names.
+    let fetched = run_json(
         home.path(),
         &["keys", "fetch", account_id, "--bootstrap-relays", relay],
     );
-    run_json(home.path(), &["--account", account_id, "keys", "publish"]);
-    let third = run_json(
-        home.path(),
-        &["keys", "fetch", account_id, "--bootstrap-relays", relay],
+    let fetched_slot = fetched["key_package_id"].as_str().expect("fetched slot");
+    assert_eq!(
+        fetched["key_package_event_id"],
+        current_relay_row(
+            &run_json(home.path(), &["--account", account_id, "keys", "list"]),
+            fetched_slot,
+        )["key_package_event_id"]
     );
 
     assert_eq!(second["key_package_id"], first["key_package_id"]);
@@ -3475,7 +3726,25 @@ fn global_account_selects_subject_for_keys_fetch_and_relay_lists() {
     let published = run_json(home.path(), &["--account", account_id, "keys", "publish"]);
     let fetched = run_json(home.path(), &["--account", account_id, "keys", "fetch"]);
     assert_eq!(fetched["account_id"], account_id);
-    assert_eq!(fetched["key_package_bytes"], published["key_package_bytes"]);
+    // `keys publish` reports the `0x0001` KeyPackage and `keys fetch` the
+    // account's latest, its `0x0020` one on the shipped default (#3973):
+    // each matches the current row of its own slot.
+    let listed = run_json(home.path(), &["--account", account_id, "keys", "list"]);
+    let primary_slot = primary_key_package_slot(&run_json(
+        home.path(),
+        &["--account", account_id, "keys", "maintenance-status"],
+    ));
+    assert_eq!(
+        current_relay_row(&listed, &primary_slot)["key_package_bytes"],
+        published["key_package_bytes"]
+    );
+    assert_eq!(
+        current_relay_row(
+            &listed,
+            fetched["key_package_id"].as_str().expect("fetched slot")
+        )["key_package_bytes"],
+        fetched["key_package_bytes"]
+    );
 }
 
 #[test]
@@ -3498,22 +3767,27 @@ fn keys_list_reports_startup_published_key_package() {
     let listed = run_json(home.path(), &["--account", &account_id, "keys", "list"]);
     assert_eq!(listed["account_id"], account_id);
     let keys = listed["keys"].as_array().expect("keys array");
+    // One startup-published KeyPackage per suite the device operates, each in
+    // its own slot: `0x0001` and `0x0020` on the shipped default (#3973).
     assert_eq!(
         keys.len(),
-        1,
-        "expected the startup-published key package, got {keys:?}"
+        2,
+        "expected the startup-published key packages, got {keys:?}"
     );
-    assert_eq!(keys[0]["account_id"], account_id);
-    assert!(
-        keys[0]["key_package_event_id"]
-            .as_str()
-            .is_some_and(|event_id| !event_id.is_empty())
-    );
-    assert_eq!(keys[0]["local"], true);
-    assert_eq!(
-        keys[0]["relay"], true,
-        "expected startup-published key package to remain relay-visible: {keys:?}"
-    );
+    assert_ne!(keys[0]["key_package_id"], keys[1]["key_package_id"]);
+    for key in keys {
+        assert_eq!(key["account_id"], account_id);
+        assert!(
+            key["key_package_event_id"]
+                .as_str()
+                .is_some_and(|event_id| !event_id.is_empty())
+        );
+        assert_eq!(key["local"], true);
+        assert_eq!(
+            key["relay"], true,
+            "expected startup-published key package to remain relay-visible: {keys:?}"
+        );
+    }
 }
 
 #[test]
@@ -3529,20 +3803,24 @@ fn keys_list_reports_published_key_package() {
     let listed = run_json(home.path(), &["--account", &account_id, "keys", "list"]);
     assert_eq!(listed["account_id"], account_id);
     let keys = listed["keys"].as_array().expect("keys array");
+    // One merged row per slot: `0x0001` and `0x0020` on the shipped default
+    // (#3973).
     assert_eq!(
         keys.len(),
-        1,
-        "expected one merged current key package inventory row, got {keys:?}"
+        2,
+        "expected one merged current key package inventory row per slot, got {keys:?}"
     );
-    let published = &keys[0];
-    assert_eq!(published["account_id"], account_id);
-    assert!(
-        published["key_package_event_id"]
-            .as_str()
-            .is_some_and(|event_id| !event_id.is_empty())
-    );
-    assert_eq!(published["local"], true);
-    assert_eq!(published["relay"], true);
+    assert_ne!(keys[0]["key_package_id"], keys[1]["key_package_id"]);
+    for published in keys {
+        assert_eq!(published["account_id"], account_id);
+        assert!(
+            published["key_package_event_id"]
+                .as_str()
+                .is_some_and(|event_id| !event_id.is_empty())
+        );
+        assert_eq!(published["local"], true);
+        assert_eq!(published["relay"], true);
+    }
 }
 
 #[test]
@@ -3558,16 +3836,24 @@ fn keys_list_after_rotate_keeps_one_current_row() {
         .iter()
         .filter(|key| key["relay"] == true)
         .collect::<Vec<_>>();
+    // One current row per slot: `0x0001` and `0x0020` on the shipped
+    // default, both rotated (#3973).
     assert_eq!(
         relay_rows.len(),
-        1,
-        "rotate must keep one current relay inventory row"
+        2,
+        "rotate must keep one current relay inventory row per slot"
     );
-    assert!(
-        relay_rows[0]["key_package_event_id"]
-            .as_str()
-            .is_some_and(|event_id| !event_id.is_empty())
+    assert_ne!(
+        relay_rows[0]["key_package_id"],
+        relay_rows[1]["key_package_id"]
     );
+    for row in &relay_rows {
+        assert!(
+            row["key_package_event_id"]
+                .as_str()
+                .is_some_and(|event_id| !event_id.is_empty())
+        );
+    }
 
     let delete_all = run_json(
         home.path(),
@@ -3646,12 +3932,16 @@ fn keys_delete_all_attempts_current_and_superseded_same_slot_events() {
         current.url(),
         &["--account", &account_id, "keys", "list"],
     );
-    let older_id = listed["keys"]
-        .as_array()
-        .expect("keys array")
-        .iter()
-        .find(|key| key["relay"] == true)
-        .expect("startup relay-visible key package")["key_package_event_id"]
+    // The `0x0001` slot's key. `keys rotate` also replaces the `0x0020` one
+    // in its own slot on the shipped default, which the lagging relay never
+    // sees: this test follows the `0x0001` slot (#3973).
+    let primary_slot = primary_key_package_slot(&run_json_with_relay(
+        home.path(),
+        current.url(),
+        &["--account", &account_id, "keys", "maintenance-status"],
+    ));
+    let older = current_relay_row(&listed, &primary_slot);
+    let older_id = older["key_package_event_id"]
         .as_str()
         .expect("older event id")
         .to_owned();
@@ -3698,7 +3988,7 @@ fn keys_delete_all_attempts_current_and_superseded_same_slot_events() {
     let keys = listed["keys"].as_array().expect("keys array");
     let relay_rows = keys
         .iter()
-        .filter(|key| key["relay"] == true)
+        .filter(|key| key["relay"] == true && key["key_package_id"] == older["key_package_id"])
         .collect::<Vec<_>>();
     assert_eq!(
         relay_rows.len(),
@@ -3725,6 +4015,7 @@ fn keys_delete_all_attempts_current_and_superseded_same_slot_events() {
         current
             .key_package_events(&account_id)
             .iter()
+            .filter(|event| event.tags.identifier().as_deref() == Some(primary_slot.as_str()))
             .map(|event| event.id.to_hex())
             .collect::<BTreeSet<_>>(),
         BTreeSet::from([newer_id.clone()]),
@@ -3755,8 +4046,11 @@ fn keys_delete_all_attempts_current_and_superseded_same_slot_events() {
             ))
             .expect("observe current and superseded relay history")
     };
+    let (primary_history, other_slots): (Vec<_>, Vec<_>) = history
+        .iter()
+        .partition(|event| event.key_package_id == primary_slot);
     assert_eq!(
-        history
+        primary_history
             .iter()
             .map(|event| event.key_package_event_id.as_str())
             .collect::<BTreeSet<_>>(),
@@ -3764,13 +4058,22 @@ fn keys_delete_all_attempts_current_and_superseded_same_slot_events() {
         "history must expose both same-slot event ids"
     );
     assert_eq!(
-        history
+        primary_history
             .iter()
             .filter(|event| event.is_current)
             .map(|event| event.key_package_event_id.as_str())
             .collect::<BTreeSet<_>>(),
         BTreeSet::from([newer_id.as_str()]),
         "only the rotated winner is current in the observed window"
+    );
+    // The `0x0020` slot's current event, which delete-all deletes as well.
+    let other_slot_ids = other_slots
+        .iter()
+        .map(|event| event.key_package_event_id.clone())
+        .collect::<BTreeSet<_>>();
+    assert!(
+        other_slots.iter().all(|event| event.is_current),
+        "the other slot's event was replaced in place on the current relay"
     );
 
     // Reject the superseded id on every deletion endpoint after setup so a
@@ -3823,15 +4126,18 @@ fn keys_delete_all_attempts_current_and_superseded_same_slot_events() {
         .chain(failed_ids.iter())
         .cloned()
         .collect::<BTreeSet<_>>();
+    let mut expected_attempts = BTreeSet::from([older_id.clone(), newer_id.clone()]);
+    expected_attempts.extend(other_slot_ids.iter().cloned());
     assert_eq!(
-        attempted_ids,
-        BTreeSet::from([older_id.clone(), newer_id.clone()]),
+        attempted_ids, expected_attempts,
         "delete-all must attempt the current and superseded ids exactly once: {delete_all}"
     );
+    let mut expected_deleted = BTreeSet::from([newer_id.clone()]);
+    expected_deleted.extend(other_slot_ids.iter().cloned());
     assert_eq!(
         deleted_ids.iter().cloned().collect::<BTreeSet<_>>(),
-        BTreeSet::from([newer_id.clone()]),
-        "the current winner must be the only successful delete-all target: {delete_all}"
+        expected_deleted,
+        "the current winners must be the only successful delete-all targets: {delete_all}"
     );
     assert_eq!(
         failed_ids.iter().cloned().collect::<BTreeSet<_>>(),
@@ -3840,15 +4146,15 @@ fn keys_delete_all_attempts_current_and_superseded_same_slot_events() {
     );
     assert_eq!(
         deleted_ids.len(),
-        1,
-        "exactly one deleted event: {delete_all}"
+        expected_deleted.len(),
+        "each current event deleted once: {delete_all}"
     );
     assert_eq!(
         failed_ids.len(),
         1,
         "exactly one failed event: {delete_all}"
     );
-    assert_eq!(delete_all["deleted_count"], 1);
+    assert_eq!(delete_all["deleted_count"], expected_deleted.len());
     assert_eq!(delete_all["failed_count"], 1);
     assert!(
         delete_all["failed"][0]["error"]
@@ -3874,9 +4180,8 @@ fn keys_delete_all_attempts_current_and_superseded_same_slot_events() {
         .map(|(_, target, _)| target.clone())
         .collect::<BTreeSet<_>>();
     assert_eq!(
-        fresh_targets,
-        BTreeSet::from([older_id.clone(), newer_id.clone()]),
-        "delete-all must publish both ids after the pre-delete-all baseline"
+        fresh_targets, expected_attempts,
+        "delete-all must publish every id after the pre-delete-all baseline"
     );
     assert!(
         fresh_attempts
@@ -6550,9 +6855,13 @@ fn daemon_start_error(start: &Output) -> (String, String) {
 
 #[test]
 fn daemon_start_reports_the_daemon_it_spawned_once_it_answers() {
+    use std::os::unix::fs::MetadataExt;
+
     let home = tempfile::tempdir().expect("tempdir");
     let socket = home.path().join("dev").join("wnd.sock");
     let _daemon = DaemonGuard::detached(&socket);
+    fs_private::create_dir_all_private(socket.parent().unwrap()).expect("socket directory");
+    drop(fs_private::bind_unix_listener_private(&socket, 0o600).expect("leave a stale socket"));
 
     let start = daemon_start_command(home.path(), &socket)
         .output()
@@ -6569,6 +6878,50 @@ fn daemon_start_reports_the_daemon_it_spawned_once_it_answers() {
         .as_i64()
         .and_then(|pid| libc::pid_t::try_from(pid).ok())
         .expect("started daemon pid");
+    let original = socket.symlink_metadata().expect("live socket metadata");
+    let lock_mode = socket
+        .with_extension("sock.lock")
+        .metadata()
+        .expect("daemon socket lease metadata")
+        .permissions()
+        .mode();
+    assert_eq!(lock_mode & 0o777, 0o600);
+
+    let other_home = tempfile::tempdir().expect("other home");
+    let competing_wnd = cli_binary(env!("CARGO_BIN_EXE_wnd"))
+        .arg("--home")
+        .arg(other_home.path())
+        .arg("--socket")
+        .arg(&socket)
+        .arg("--discovery-relays")
+        .arg(test_relay_url())
+        .env("WN_ALLOW_LOOPBACK_RELAYS", "1")
+        .output()
+        .expect("competing wnd should run");
+    assert_eq!(competing_wnd.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&competing_wnd.stderr).contains("daemon already running"),
+        "{}",
+        command_output_summary(&competing_wnd)
+    );
+
+    let competing_wn = daemon_start_command(other_home.path(), &socket)
+        .output()
+        .expect("competing wn daemon start should run");
+    assert!(
+        competing_wn.status.success(),
+        "{}",
+        command_output_summary(&competing_wn)
+    );
+    let value: Value = serde_json::from_slice(&competing_wn.stdout).expect("start JSON");
+    assert_eq!(value["result"]["pid"], pid, "{value}");
+    assert_eq!(
+        socket
+            .symlink_metadata()
+            .expect("live socket retained")
+            .ino(),
+        original.ino()
+    );
     assert_eq!(wnd_pids_for_socket(&socket), vec![pid]);
 }
 
@@ -6786,16 +7139,21 @@ fn unavailable_create_is_noop() {
         relay_url,
         &["--account", &bob, "keys", "list"],
     );
-    let event_id = listed["keys"][0]["key_package_event_id"]
-        .as_str()
-        .expect("Bob's published KeyPackage event id")
-        .to_owned();
-    let deleted = run_json_with_relay(
-        bob_home.path(),
-        relay_url,
-        &["--account", &bob, "keys", "delete", &event_id],
-    );
-    assert_eq!(deleted["deleted"], true);
+    // Both of Bob's KeyPackages: the classical and the post-quantum one.
+    for key in listed["keys"]
+        .as_array()
+        .expect("Bob's published KeyPackages")
+    {
+        let event_id = key["key_package_event_id"]
+            .as_str()
+            .expect("Bob's published KeyPackage event id");
+        let deleted = run_json_with_relay(
+            bob_home.path(),
+            relay_url,
+            &["--account", &bob, "keys", "delete", event_id],
+        );
+        assert_eq!(deleted["deleted"], true);
+    }
 
     let alice = create_account_with_real_relay(alice_home.path(), relay_url);
     let result = run_json_with_relay(
@@ -9547,6 +9905,8 @@ fn devices_link_across_daemon_commands_at_production_timing() {
             "approve",
             "confirm-match",
             "reset",
+            "keys",
+            "maintenance-status",
         ];
         args.iter()
             .skip_while(|arg| !COMMAND_WORDS.contains(arg))
@@ -9753,6 +10113,76 @@ fn devices_link_across_daemon_commands_at_production_timing() {
             })
             .collect();
         assert_ne!(own_slots[0], own_slots[1]);
+        // Both devices name the same device group, suite and roster, and
+        // their own primary slot first.
+        let statuses = [selected(0, &["status"]), selected(1, &["status"])];
+        for (status, own_slot) in statuses.iter().zip(&own_slots) {
+            let group = &status["device_group"];
+            assert!(group["group_id_hex"].is_string());
+            assert_eq!(
+                group["group_id_hex"],
+                statuses[0]["device_group"]["group_id_hex"]
+            );
+            assert_eq!(
+                group["ciphersuite"],
+                statuses[0]["device_group"]["ciphersuite"]
+            );
+            // The shipped default founds a device group post-quantum only.
+            assert_eq!(group["ciphersuite"], 0x0020);
+            let mut slots: Vec<_> = group["devices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|device| device["slot_id_hex"].as_str().unwrap().to_owned())
+                .collect();
+            slots.sort_unstable();
+            let mut expected = own_slots.clone();
+            expected.sort_unstable();
+            assert_eq!(slots, expected);
+            let primary = &status["key_package_slots"][0];
+            assert_eq!(primary["primary"], true);
+            assert_eq!(primary["slot_id_hex"], own_slot.as_str());
+        }
+        let group_id = statuses[0]["device_group"]["group_id_hex"]
+            .as_str()
+            .unwrap();
+        let plain_status = wn_plain(homes[0].path())
+            .arg("--socket")
+            .arg(&sockets[0])
+            .args(["--account", accounts[0].as_str(), "devices", "status"])
+            .env_remove("WN_DEV_SETTLEMENT_QUIESCENCE_MS")
+            .output()
+            .unwrap();
+        assert!(plain_status.status.success(), "plain status should succeed");
+        let plain_status = String::from_utf8(plain_status.stdout).unwrap();
+        assert!(
+            plain_status.contains(&format!(
+                "device group {group_id}: suite 0x0020 (quantum-safe)"
+            )),
+            "plain status names the device group"
+        );
+        assert!(plain_status.contains("key package 0x0001 (primary): published"));
+        // `keys maintenance-status` lists the same slots as `devices status`.
+        let maintenance = invoke(
+            homes[0].path(),
+            &sockets[0],
+            &[
+                "--account",
+                accounts[0].as_str(),
+                "keys",
+                "maintenance-status",
+            ],
+        );
+        // A replacement may publish between the reads; the slots stay.
+        let slots = |value: &Value| -> Vec<(Value, Value)> {
+            value["key_package_slots"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|slot| (slot["ciphersuite"].clone(), slot["slot_id_hex"].clone()))
+                .collect()
+        };
+        assert_eq!(slots(&maintenance), slots(&statuses[0]));
         let linked = lists[0]["devices"]
             .as_array()
             .unwrap()

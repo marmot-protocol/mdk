@@ -13,6 +13,8 @@ use std::sync::{
 
 static NOTIFICATION_REVISIONS: LazyLock<Mutex<HashMap<PathBuf, Weak<AtomicU64>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+static RECOVERY_FENCE_REVISIONS: LazyLock<Mutex<HashMap<PathBuf, Weak<AtomicU64>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// The canonical path of `conn`'s main database, which every connection to
 /// that file in this process shares; `None` for an in-memory database.
@@ -49,13 +51,14 @@ pub(crate) fn database_file(conn: &Connection) -> StorageResult<Option<PathBuf>>
         .map_err(|error| StorageError::Backend(format!("database identity: {error}")))
 }
 
-fn database_revision(conn: &Connection) -> StorageResult<Arc<AtomicU64>> {
+fn database_revision(
+    revisions: &Mutex<HashMap<PathBuf, Weak<AtomicU64>>>,
+    conn: &Connection,
+) -> StorageResult<Arc<AtomicU64>> {
     let Some(path) = database_file(conn)? else {
         return Ok(Arc::new(AtomicU64::new(0)));
     };
-    let mut revisions = NOTIFICATION_REVISIONS
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
+    let mut revisions = revisions.lock().unwrap_or_else(|error| error.into_inner());
     revisions.retain(|_, revision| revision.strong_count() > 0);
     if let Some(revision) = revisions.get(&path).and_then(Weak::upgrade) {
         return Ok(revision);
@@ -66,7 +69,7 @@ fn database_revision(conn: &Connection) -> StorageResult<Arc<AtomicU64>> {
 }
 
 pub(crate) fn notification_counter(conn: &Connection) -> StorageResult<Arc<AtomicU64>> {
-    let revision = database_revision(conn)?;
+    let revision = database_revision(&NOTIFICATION_REVISIONS, conn)?;
     let counter = revision.clone();
     conn.create_scalar_function(
         "marmot_notification_changed",
@@ -107,6 +110,86 @@ pub(crate) fn notification_counter(conn: &Connection) -> StorageResult<Arc<Atomi
     Ok(revision)
 }
 
+/// Process-local invalidation token for every SQLite table that feeds
+/// `Admission::live_fences()` (mdk#4446). Ignores attempt-timestamp, slicing,
+/// and relay-caps metadata writes that cannot alter live-frame fences, while
+/// firing on every fence, goal, coverage, span, staging, epoch-gap, unit
+/// retry/saturation, and relay health/cooldown change (including rollbacks).
+pub(crate) fn recovery_fence_counter(conn: &Connection) -> StorageResult<Arc<AtomicU64>> {
+    let revision = database_revision(&RECOVERY_FENCE_REVISIONS, conn)?;
+    let counter = revision.clone();
+    conn.create_scalar_function(
+        "marmot_recovery_fence_changed",
+        0,
+        FunctionFlags::SQLITE_UTF8,
+        move |_| {
+            counter.fetch_add(1, Ordering::Release);
+            Ok(0i64)
+        },
+    )
+    .storage()?;
+    conn.execute_batch(
+        "CREATE TEMP TRIGGER recovery_fence_unit_fences_ins AFTER INSERT ON main.account_recovery_unit_fences
+         BEGIN SELECT marmot_recovery_fence_changed(); END;
+         CREATE TEMP TRIGGER recovery_fence_unit_fences_upd AFTER UPDATE ON main.account_recovery_unit_fences
+         BEGIN SELECT marmot_recovery_fence_changed(); END;
+         CREATE TEMP TRIGGER recovery_fence_unit_fences_del AFTER DELETE ON main.account_recovery_unit_fences
+         BEGIN SELECT marmot_recovery_fence_changed(); END;
+         CREATE TEMP TRIGGER recovery_fence_goals_ins AFTER INSERT ON main.account_recovery_coverage_goals
+         BEGIN SELECT marmot_recovery_fence_changed(); END;
+         CREATE TEMP TRIGGER recovery_fence_goals_upd AFTER UPDATE ON main.account_recovery_coverage_goals
+         BEGIN SELECT marmot_recovery_fence_changed(); END;
+         CREATE TEMP TRIGGER recovery_fence_goals_del AFTER DELETE ON main.account_recovery_coverage_goals
+         BEGIN SELECT marmot_recovery_fence_changed(); END;
+         CREATE TEMP TRIGGER recovery_fence_coverage_ins AFTER INSERT ON main.account_recovery_coverage
+         BEGIN SELECT marmot_recovery_fence_changed(); END;
+         CREATE TEMP TRIGGER recovery_fence_coverage_upd AFTER UPDATE ON main.account_recovery_coverage
+         BEGIN SELECT marmot_recovery_fence_changed(); END;
+         CREATE TEMP TRIGGER recovery_fence_coverage_del AFTER DELETE ON main.account_recovery_coverage
+         BEGIN SELECT marmot_recovery_fence_changed(); END;
+         CREATE TEMP TRIGGER recovery_fence_spans_ins AFTER INSERT ON main.account_recovery_unit_spans
+         BEGIN SELECT marmot_recovery_fence_changed(); END;
+         CREATE TEMP TRIGGER recovery_fence_spans_upd AFTER UPDATE ON main.account_recovery_unit_spans
+         BEGIN SELECT marmot_recovery_fence_changed(); END;
+         CREATE TEMP TRIGGER recovery_fence_spans_del AFTER DELETE ON main.account_recovery_unit_spans
+         BEGIN SELECT marmot_recovery_fence_changed(); END;
+         CREATE TEMP TRIGGER recovery_fence_staged_ins AFTER INSERT ON main.account_recovery_staged
+         BEGIN SELECT marmot_recovery_fence_changed(); END;
+         CREATE TEMP TRIGGER recovery_fence_staged_upd AFTER UPDATE ON main.account_recovery_staged
+         BEGIN SELECT marmot_recovery_fence_changed(); END;
+         CREATE TEMP TRIGGER recovery_fence_staged_del AFTER DELETE ON main.account_recovery_staged
+         BEGIN SELECT marmot_recovery_fence_changed(); END;
+         CREATE TEMP TRIGGER recovery_fence_epoch_gaps_ins AFTER INSERT ON main.account_recovery_epoch_gaps
+         BEGIN SELECT marmot_recovery_fence_changed(); END;
+         CREATE TEMP TRIGGER recovery_fence_epoch_gaps_upd AFTER UPDATE ON main.account_recovery_epoch_gaps
+         BEGIN SELECT marmot_recovery_fence_changed(); END;
+         CREATE TEMP TRIGGER recovery_fence_epoch_gaps_del AFTER DELETE ON main.account_recovery_epoch_gaps
+         BEGIN SELECT marmot_recovery_fence_changed(); END;
+         CREATE TEMP TRIGGER recovery_fence_units_ins AFTER INSERT ON main.account_recovery_units
+         WHEN NEW.state != 0 OR NEW.probe != 0 OR NEW.no_progress != 0 OR NEW.saturated_second IS NOT NULL
+         BEGIN SELECT marmot_recovery_fence_changed(); END;
+         CREATE TEMP TRIGGER recovery_fence_units_upd AFTER UPDATE ON main.account_recovery_units
+         WHEN OLD.state IS NOT NEW.state
+           OR OLD.probe IS NOT NEW.probe
+           OR OLD.no_progress IS NOT NEW.no_progress
+           OR OLD.saturated_second IS NOT NEW.saturated_second
+         BEGIN SELECT marmot_recovery_fence_changed(); END;
+         CREATE TEMP TRIGGER recovery_fence_units_del AFTER DELETE ON main.account_recovery_units
+         BEGIN SELECT marmot_recovery_fence_changed(); END;
+         CREATE TEMP TRIGGER recovery_fence_relays_ins AFTER INSERT ON main.account_recovery_relays
+         WHEN NEW.unreachable_streak != 0 OR NEW.cooldown_until_seconds IS NOT NULL
+         BEGIN SELECT marmot_recovery_fence_changed(); END;
+         CREATE TEMP TRIGGER recovery_fence_relays_upd AFTER UPDATE ON main.account_recovery_relays
+         WHEN OLD.unreachable_streak IS NOT NEW.unreachable_streak
+           OR OLD.cooldown_until_seconds IS NOT NEW.cooldown_until_seconds
+         BEGIN SELECT marmot_recovery_fence_changed(); END;
+         CREATE TEMP TRIGGER recovery_fence_relays_del AFTER DELETE ON main.account_recovery_relays
+         BEGIN SELECT marmot_recovery_fence_changed(); END;",
+    )
+    .storage()?;
+    Ok(revision)
+}
+
 impl SqliteAccountStorage {
     /// The app side's handle on this account database, over the same
     /// connection: it opens nothing and closes with this storage.
@@ -114,6 +197,7 @@ impl SqliteAccountStorage {
         SqliteAppStorage {
             connection: self.connection.clone(),
             notification_revision: self.notification_revision.clone(),
+            recovery_fence_revision: self.recovery_fence_revision.clone(),
         }
     }
 }

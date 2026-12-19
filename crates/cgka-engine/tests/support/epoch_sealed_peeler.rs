@@ -21,7 +21,10 @@
 //! tests need no sealing step of their own: route the `TransportMessage` a
 //! `SendResult` carries and the sealing is already faithful.
 
-#![allow(dead_code)]
+#![expect(
+    dead_code,
+    reason = "each test binary that includes this support module uses a different part of it"
+)]
 
 use cgka_traits::error::PeelerError;
 use cgka_traits::group_context::GroupContextSnapshot;

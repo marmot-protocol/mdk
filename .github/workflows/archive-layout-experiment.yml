@@ -32,13 +32,11 @@ jobs:
         env:
           MDK_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: python3 scripts/ci_runner.py prepare
-      - name: Install pinned Odin
-        uses: ./.github/actions/setup-odin
       - name: Install Rust toolchain
         run: |
           set -euo pipefail
           toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
-          rustup toolchain install "$toolchain" --profile minimal
+          rustup toolchain install "$toolchain" --profile minimal --component rustfmt
           rustup default "$toolchain"
           rustc --version
           cargo --version

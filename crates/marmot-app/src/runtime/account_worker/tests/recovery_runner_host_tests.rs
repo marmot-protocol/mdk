@@ -2,17 +2,17 @@
 //! worker, serves the account's debt over its own relay pool, answers a pass,
 //! stops with `shutdown_and_close` even while a quantum waits on its relay,
 //! gives a preempted quantum's attempt back across a reconnect, serves an
-//! explicit repair, one queued during startup too, and announces what it
-//! catches up, across a reconnect too.
+//! explicit repair, one queued during startup too, announces what it catches
+//! up, across a reconnect too, and keeps no durable send waiting behind its
+//! sweeps.
 
 use super::*;
 use crate::runtime::account_worker::recovery_credits::{MAX_CONCURRENT_JOBS, available_credits};
 use cgka_traits::EpochId;
 use cgka_traits::storage::GroupStorage;
-use nostr_relay_builder::prelude::{
-    BoxedFuture, Filter as RelayFilter, PolicyResult, QueryPolicy, SingleLetterTag,
-};
-use nostr_relay_builder::{LocalRelay, RelayBuilder};
+use futures::future::BoxFuture;
+use nostr_sdk::local_relay::{QueryPolicy, QueryPolicyResult};
+use nostr_sdk::prelude::{Filter, SingleLetterTag};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use storage_sqlite::TransportReconciliationRoute;
@@ -55,9 +55,9 @@ impl Drop for ReleaseOnDrop {
 impl QueryPolicy for HeldSweep {
     fn admit_query<'a>(
         &'a self,
-        query: &'a RelayFilter,
+        query: &'a mut Filter,
         _addr: &'a std::net::SocketAddr,
-    ) -> BoxedFuture<'a, PolicyResult> {
+    ) -> BoxFuture<'a, QueryPolicyResult> {
         Box::pin(async move {
             let released = self.release.notified();
             tokio::pin!(released);
@@ -67,7 +67,7 @@ impl QueryPolicy for HeldSweep {
                     && query.ids.is_none()
                     && query
                         .generic_tags
-                        .get(&SingleLetterTag::from_char('h').expect("h is a valid tag"))
+                        .get(&SingleLetterTag::LOWERCASE_H)
                         .is_some_and(|values| values.contains(route))
             });
             if held {
@@ -76,7 +76,7 @@ impl QueryPolicy for HeldSweep {
                 self.held.fetch_add(1, Ordering::SeqCst);
                 released.await;
             }
-            PolicyResult::Accept
+            QueryPolicyResult::Accept
         })
     }
 }
@@ -233,7 +233,9 @@ async fn the_workers_runner_announces_what_it_catches_up() {
     let _serial = BOUNDED_WORKER_FIXTURE_LOCK.lock().await;
     let hold = HeldSweep::default();
     let _release = ReleaseOnDrop(hold.clone());
-    let relay = LocalRelay::new(RelayBuilder::default().query_policy(hold.clone()));
+    let relay = crate::tests::limited_relay::app_relay_builder()
+        .query_policy(hold.clone())
+        .build();
     relay.run().await.unwrap();
     let url = relay.url().await.to_string();
     let started = crate::unix_now_seconds();
@@ -313,7 +315,9 @@ async fn a_read_right_after_the_recovery_event_sees_the_survey_it_announces() {
     let _serial = BOUNDED_WORKER_FIXTURE_LOCK.lock().await;
     let hold = HeldSweep::default();
     let _release = ReleaseOnDrop(hold.clone());
-    let relay = LocalRelay::new(RelayBuilder::default().query_policy(hold.clone()));
+    let relay = crate::tests::limited_relay::app_relay_builder()
+        .query_policy(hold.clone())
+        .build();
     relay.run().await.unwrap();
     let url = relay.url().await.to_string();
     let started = crate::unix_now_seconds();
@@ -379,7 +383,9 @@ async fn a_reconnected_workers_runner_still_announces_what_it_catches_up() {
     let _serial = BOUNDED_WORKER_FIXTURE_LOCK.lock().await;
     let hold = HeldSweep::default();
     let _release = ReleaseOnDrop(hold.clone());
-    let relay = LocalRelay::new(RelayBuilder::default().query_policy(hold.clone()));
+    let relay = crate::tests::limited_relay::app_relay_builder()
+        .query_policy(hold.clone())
+        .build();
     relay.run().await.unwrap();
     let url = relay.url().await.to_string();
     let started = crate::unix_now_seconds();
@@ -459,8 +465,7 @@ async fn a_reconnected_workers_runner_still_announces_what_it_catches_up() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_workers_runner_serves_an_explicit_repair() {
     let _serial = BOUNDED_WORKER_FIXTURE_LOCK.lock().await;
-    let relay = LocalRelay::new(RelayBuilder::default());
-    relay.run().await.unwrap();
+    let relay = crate::tests::limited_relay::app_relay().await;
     let url = relay.url().await.to_string();
     let started = crate::unix_now_seconds();
     let worker = RunnerWorker::start(&url).await;
@@ -502,8 +507,7 @@ async fn a_repair_queued_during_startup_goes_through_the_runner() {
     use storage_sqlite::{RecoveryUnitBreak, RecoveryUnitOutcome, RecoveryUnitState};
 
     let _serial = BOUNDED_WORKER_FIXTURE_LOCK.lock().await;
-    let relay = LocalRelay::new(RelayBuilder::default());
-    relay.run().await.unwrap();
+    let relay = crate::tests::limited_relay::app_relay().await;
     let url = relay.url().await.to_string();
     let started = crate::unix_now_seconds();
     let worker = RunnerWorker::start(&url).await;
@@ -601,8 +605,7 @@ async fn a_repair_queued_during_startup_goes_through_the_runner() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_workers_runner_serves_debt_and_answers_a_pass() {
     let _serial = BOUNDED_WORKER_FIXTURE_LOCK.lock().await;
-    let relay = LocalRelay::new(RelayBuilder::default());
-    relay.run().await.unwrap();
+    let relay = crate::tests::limited_relay::app_relay().await;
     let url = relay.url().await.to_string();
     let started = crate::unix_now_seconds();
     let worker = RunnerWorker::start(&url).await;
@@ -624,7 +627,9 @@ async fn shutdown_and_close_stops_the_runner_mid_quantum() {
     let _serial = BOUNDED_WORKER_FIXTURE_LOCK.lock().await;
     let hold = HeldSweep::default();
     let _release = ReleaseOnDrop(hold.clone());
-    let relay = LocalRelay::new(RelayBuilder::default().query_policy(hold.clone()));
+    let relay = crate::tests::limited_relay::app_relay_builder()
+        .query_policy(hold.clone())
+        .build();
     relay.run().await.unwrap();
     let url = relay.url().await.to_string();
     let started = crate::unix_now_seconds();
@@ -674,7 +679,9 @@ async fn a_reconnect_mid_quantum_gives_the_preempted_attempt_back() {
     let _serial = BOUNDED_WORKER_FIXTURE_LOCK.lock().await;
     let hold = HeldSweep::default();
     let _release = ReleaseOnDrop(hold.clone());
-    let relay = LocalRelay::new(RelayBuilder::default().query_policy(hold.clone()));
+    let relay = crate::tests::limited_relay::app_relay_builder()
+        .query_policy(hold.clone())
+        .build();
     relay.run().await.unwrap();
     let url = relay.url().await.to_string();
     let started = crate::unix_now_seconds();
@@ -777,8 +784,7 @@ async fn a_reconnect_mid_quantum_gives_the_preempted_attempt_back() {
 async fn successive_group_joins_lose_nothing_and_catch_up() {
     const GROUPS: u64 = 6;
     let _serial = BOUNDED_WORKER_FIXTURE_LOCK.lock().await;
-    let relay = LocalRelay::new(RelayBuilder::default());
-    relay.run().await.unwrap();
+    let relay = crate::tests::limited_relay::app_relay().await;
     let url = relay.url().await.to_string();
     let dir = tempfile::tempdir().unwrap();
     let home = AccountHome::open(dir.path());
@@ -906,8 +912,7 @@ async fn successive_group_joins_lose_nothing_and_catch_up() {
 async fn a_burst_of_quiet_joins_costs_recovery_linear_in_the_joins() {
     const GROUPS: u64 = 12;
     let _serial = BOUNDED_WORKER_FIXTURE_LOCK.lock().await;
-    let relay = LocalRelay::new(RelayBuilder::default());
-    relay.run().await.unwrap();
+    let relay = crate::tests::limited_relay::app_relay().await;
     let url = relay.url().await.to_string();
     let dir = tempfile::tempdir().unwrap();
     let home = AccountHome::open(dir.path());
@@ -1014,8 +1019,7 @@ async fn a_burst_of_quiet_joins_costs_recovery_linear_in_the_joins() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rejoin_the_survey_does_not_show_is_still_announced() {
     let _serial = BOUNDED_WORKER_FIXTURE_LOCK.lock().await;
-    let relay = LocalRelay::new(RelayBuilder::default());
-    relay.run().await.unwrap();
+    let relay = crate::tests::limited_relay::app_relay().await;
     let url = relay.url().await.to_string();
     let started = crate::unix_now_seconds();
     let worker = RunnerWorker::start(&url).await;
@@ -1095,4 +1099,243 @@ async fn a_rejoin_the_survey_does_not_show_is_still_announced() {
         .collect::<Vec<_>>();
     assert_eq!(rejoins, [crate::HistoryNoticeCause::BeforeRejoin]);
     worker.runtime.shutdown_and_close().await.unwrap();
+}
+
+mod attachment;
+
+/// Counts the bounded history requests (sweeps) a relay answers; it holds
+/// none, so the runner's relay lanes return as fast as the relay replies.
+#[derive(Clone, Debug)]
+struct CountedSweeps {
+    before: u64,
+    observed: tokio::sync::watch::Sender<usize>,
+}
+
+impl QueryPolicy for CountedSweeps {
+    fn admit_query<'a>(
+        &'a self,
+        query: &'a mut Filter,
+        _addr: &'a std::net::SocketAddr,
+    ) -> BoxFuture<'a, QueryPolicyResult> {
+        if query
+            .until
+            .is_some_and(|until| until.as_secs() < self.before)
+            && query.ids.is_none()
+            && query
+                .generic_tags
+                .contains_key(&SingleLetterTag::LOWERCASE_H)
+        {
+            self.observed.send_modify(|count| *count += 1);
+        }
+        Box::pin(async { QueryPolicyResult::Accept })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sends_and_downloads_complete_during_recovery() {
+    const GROUPS: usize = 12;
+    const GAPS: u64 = 8;
+    let _serial = BOUNDED_WORKER_FIXTURE_LOCK.lock().await;
+    let (observed, mut sweeps) = tokio::sync::watch::channel(0);
+    let history = CountedSweeps {
+        before: crate::unix_now_seconds(),
+        observed,
+    };
+    let mut relays = Vec::new();
+    let mut urls = Vec::new();
+    for _ in 0..3 {
+        let relay = crate::tests::limited_relay::app_relay_builder()
+            .query_policy(history.clone())
+            .build();
+        relay.run().await.unwrap();
+        urls.push(relay.url().await.to_string());
+        relays.push(relay);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let label = AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap()
+        .label;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let config = crate::MarmotAppConfig::default()
+        .with_deployment(crate::MarmotDeployment {
+            new_group_media_endpoints: vec![base_url],
+            ..crate::MarmotDeployment::neutral()
+        })
+        .with_allow_loopback_relay_endpoints(true)
+        .with_allow_loopback_blob_endpoints(true)
+        .with_attachment_acquisition_mode(crate::AttachmentAcquisitionMode::HostManaged);
+    let app = MarmotApp::with_relay_and_config(dir.path(), urls[0].clone(), config);
+    let mut client = app.client(&label).await.unwrap();
+    let mut create = async |name: String, relay: &String| {
+        let group = client
+            .create_group_with_options(
+                &name,
+                &[],
+                AppCreateGroupOptions {
+                    relays: Some(vec![relay.clone()]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members");
+        let route = app
+            .group(&label, &hex::encode(&group))
+            .unwrap()
+            .unwrap()
+            .nostr_routing
+            .nostr_group_id_hex;
+        let route =
+            TransportReconciliationRoute::Group(hex::decode(route).unwrap().try_into().unwrap());
+        (group, route)
+    };
+    let (healthy, _) = create("healthy".into(), &urls[0]).await;
+    let mut owing = Vec::with_capacity(GROUPS);
+    for (index, relay) in urls.iter().cycle().take(GROUPS).enumerate() {
+        owing.push(create(format!("owing {index}"), relay).await.1);
+    }
+    let attachment = attachment::prepare(&client, &healthy, listener);
+    drop(client);
+
+    // Stagger the missing hours so the runner cannot serve the whole relay
+    // in one query. Only pre-startup history requests count as sweeps.
+    let now = crate::unix_now_seconds();
+    let storage = app.account_storage(&label).unwrap();
+    for (index, (route, relay)) in owing.iter().zip(urls.iter().cycle()).enumerate() {
+        let relay = transport_nostr::canonical_relay(relay);
+        let floor = now - (2 * GAPS * HOUR + index as u64 * 60);
+        let storage = storage.app_storage();
+        storage
+            .widen_recovery_coverage_goals(
+                std::slice::from_ref(route),
+                floor,
+                storage_sqlite::CopyFloorReason::Clamp,
+            )
+            .unwrap();
+        let slices: Vec<_> = (0..GAPS)
+            .map(|i| storage_sqlite::RecoveryCoverageSlice {
+                route,
+                relay: &relay,
+                since_seconds: floor + (2 * i + 1) * HOUR,
+                until_seconds: if i + 1 == GAPS {
+                    now
+                } else {
+                    floor + (2 * i + 2) * HOUR
+                },
+                proof: storage_sqlite::RecoveryCoverageProof::SweepSlice,
+            })
+            .collect();
+        storage.record_recovery_coverage(&slices, now).unwrap();
+    }
+    drop(storage);
+
+    let app = app.with_unvouched_relay_replies_for_test();
+    let runtime = super::super::super::MarmotAppRuntime::new(app.clone());
+    let _credits = runtime
+        .shared_services()
+        .use_private_recovery_credit_pool_for_test();
+    runtime.reconcile_accounts().await.unwrap();
+    timeout(SETTLE, sweeps.wait_for(|count| *count >= 3))
+        .await
+        .expect("group sweeps started after reopening the account")
+        .unwrap();
+
+    let send = timeout(Duration::from_secs(5), async {
+        let accepted = runtime
+            .submit_text(
+                &label,
+                &healthy,
+                "while recovery sweeps".into(),
+                "storm".into(),
+            )
+            .await
+            .unwrap();
+        let mut tick = tokio::time::interval(Duration::from_millis(10));
+        loop {
+            if let Some(crate::LocalSendStatus::Completed(summary)) = runtime
+                .local_send_status(&label, &healthy, "storm")
+                .unwrap()
+            {
+                assert_eq!(
+                    summary.accept_disposition,
+                    cgka_traits::SendAcceptDisposition::Published
+                );
+                assert_eq!(summary.message_ids, [accepted.message_id_hex]);
+                break;
+            }
+            tick.tick().await;
+        }
+    })
+    .await;
+    let download = timeout(
+        Duration::from_secs(5),
+        attachment.download(&runtime, &label, &healthy),
+    )
+    .await;
+    sweeps.borrow_and_update();
+    let next_sweep = timeout(SETTLE, sweeps.changed()).await;
+    runtime.shutdown_and_close().await.unwrap();
+    send.expect("healthy-group send stalled during recovery");
+    download.expect("explicit download stalled during recovery");
+    next_sweep
+        .expect("group sweeps continued after foreground work")
+        .unwrap();
+}
+
+#[cfg(feature = "test-policy-overrides")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_download_returns_bytes_before_an_unrelated_chat_hydrates() {
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        crate::MarmotAppConfig::default()
+            .with_deployment(crate::MarmotDeployment {
+                new_group_media_endpoints: vec![base_url],
+                ..crate::MarmotDeployment::neutral()
+            })
+            .with_dev_startup_hydration_batch_delay_ms(30_000)
+            .with_allow_loopback_blob_endpoints(true)
+            .with_attachment_acquisition_mode(crate::AttachmentAcquisitionMode::HostManaged),
+    )
+    .with_test_relay_client(relay.clone());
+    let mut setup = app.client("alice").await.unwrap();
+    let chat = setup
+        .create_group("photo", &[])
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    setup
+        .create_group("unrelated", &[])
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    let photo = attachment::prepare(&setup, &chat, listener);
+    drop(setup);
+    relay.block_next_subscribe();
+
+    let runtime = crate::MarmotAppRuntime::new(app);
+    runtime.reconcile_accounts().await.unwrap();
+    let acquired = timeout(Duration::from_secs(5), async {
+        photo.download(&runtime, "alice", &chat).await;
+        runtime
+            .unhydrated_group_count_for_test("alice")
+            .await
+            .unwrap()
+    })
+    .await;
+    relay.release_subscribe();
+    runtime.shutdown_and_close().await.unwrap();
+    assert!(acquired.expect("explicit download waited for relay activation") > 0);
 }

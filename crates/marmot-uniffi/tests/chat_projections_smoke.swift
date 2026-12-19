@@ -42,7 +42,9 @@ struct ChatProjectionsSmoke {
         let localTarget = AttachmentLocalTargetFfi(messageIdHex: "message", sourceMessageIdHex: "source", attachmentIndex: UInt32.max)
         let localTargetCopy = try FfiConverterTypeAttachmentLocalTargetFfi.lift(FfiConverterTypeAttachmentLocalTargetFfi.lower(localTarget))
         precondition(localTargetCopy == localTarget)
-        for asset in [AttachmentLocalAssetFfi(reference: nil, byteCount: 0), AttachmentLocalAssetFfi(reference: "opaque", byteCount: UInt64.max)] {
+        let verification = AttachmentVerificationFfi(kind: .apk, declaredMediaType: "image/jpeg",
+            declaredMatch: .differs, openClass: .runsCode, fileName: "cat.apk")
+        for asset in [AttachmentLocalAssetFfi(reference: nil, byteCount: 0, verification: nil), AttachmentLocalAssetFfi(reference: "opaque", byteCount: UInt64.max, verification: verification)] {
             let copy = try FfiConverterTypeAttachmentLocalAssetFfi.lift(FfiConverterTypeAttachmentLocalAssetFfi.lower(asset))
             precondition(copy == asset)
         }
@@ -61,7 +63,7 @@ struct ChatProjectionsSmoke {
             precondition(outcomeCopy == outcome)
         }
         for state in [AvatarAvailabilityFfi.missing, .ready, .stale, .invalidated] {
-            for acquisition in [AvatarAcquisitionStateFfi.idle, .queued, .fetching, .retryScheduled, .blocked] {
+            for acquisition in [AvatarAcquisitionStateFfi.idle, .queued, .fetching, .retryScheduled, .blocked, .heldForBlockedAccount] {
                 let asset = AvatarAssetFfi(target: "opaque-target", reference: "opaque-reference", availability: state, acquisition: acquisition, contentRevision: 7, byteCount: 4)
                 let copy = try FfiConverterTypeAvatarAssetFfi.lift(FfiConverterTypeAvatarAssetFfi.lower(asset))
                 precondition(copy == asset)
@@ -90,9 +92,11 @@ struct ChatProjectionsSmoke {
             }
         }
         for source in [DeletionSourceFfi.author, .admin, .unknown] {
-            let preview = TimelineReplyPreviewFfi(messageIdHex: "deleted", sender: "author", plaintext: "",
+            let preview = TimelineReplyPreviewFfi(messageIdHex: "deleted", replyToMessageIdHex: "parent", sender: "author", plaintext: "",
                 contentTokens: MarkdownDocumentFfi(blocks: [], truncated: false, blankLinesBefore: Data()), kind: 9, sticker: nil,
-                mediaJson: nil, media: [], deleted: true, deletionSource: source, invalidationStatus: nil)
+                mediaJson: nil, media: [], deleted: true, deletionSource: source, invalidationStatus: nil,
+                thread: TimelineThreadRefFfi(rootMessageIdHex: "root", parentMessageIdHex: "parent"),
+                retentionSeconds: 300, retentionExpiresAt: 350)
             let copy = try FfiConverterTypeTimelineReplyPreviewFfi.lift(FfiConverterTypeTimelineReplyPreviewFfi.lower(preview))
             precondition(copy == preview && copy.deletionSource == source)
         }
@@ -175,11 +179,13 @@ func conversationRoundTrips() throws {
     }
     let reactions = ConversationReactionsFfi(totalCount: UInt64.max, totalKinds: 10,
         items: [ConversationReactionFfi(emoji: "👍", count: UInt64.max, reactors: ["author"], viewerReacted: true, reactionMessageIdHex: nil)], omittedKinds: 9)
-    let refs = ConversationMessageReferencesFfi(messageIdHex: "message", sender: "author", replyAuthor: nil,
-        mentions: ["author"], mentionsTruncated: true, replyMentions: [], replyMentionsTruncated: false,
-        system: ConversationSystemReferencesFfi(systemType: "member_removed", actor: "author", subject: nil), reactions: reactions)
-    let copy = try FfiConverterTypeConversationMessageReferencesFfi.lift(FfiConverterTypeConversationMessageReferencesFfi.lower(refs))
-    precondition(copy == refs)
+    for mentionsViewer in [false, true] {
+        let refs = ConversationMessageReferencesFfi(messageIdHex: "message", sender: "author", replyAuthor: nil,
+            mentions: ["author"], mentionsTruncated: true, mentionsViewer: mentionsViewer, replyMentions: [], replyMentionsTruncated: false,
+            system: ConversationSystemReferencesFfi(systemType: "member_removed", actor: "author", subject: nil), reactions: reactions)
+        let copy = try FfiConverterTypeConversationMessageReferencesFfi.lift(FfiConverterTypeConversationMessageReferencesFfi.lower(refs))
+        precondition(copy.mentionsViewer == mentionsViewer && copy == refs)
+    }
     let attachment = SelectedMessageDraftAttachmentFfi(id: "a", fileName: "voice.ogg", mediaType: "audio/ogg",
         plaintextSize: UInt64.max, dim: nil, thumbhash: "thumb", durationSeconds: 1.5, waveformSamples: [0.2, 0.5])
     precondition(!attachment.fileBacked)

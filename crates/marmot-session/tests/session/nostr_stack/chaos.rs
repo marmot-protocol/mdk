@@ -1,3 +1,8 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "chaos reports are build output under target/session-stack-chaos, not private state"
+)]
+
 use crate::support;
 
 use std::path::Path;

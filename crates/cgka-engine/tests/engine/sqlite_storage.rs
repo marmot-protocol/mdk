@@ -6,8 +6,10 @@
 //! and confirm a group while all Marmot + OpenMLS state is backed by an
 //! encrypted SQLite database.
 
-// Tests read stored records and OpenMLS state directly (see the crate clippy.toml).
-#![allow(clippy::disallowed_methods)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "tests read stored records and OpenMLS state directly to assert what the engine persisted"
+)]
 
 use cgka_engine::feature_registry::FeatureRegistry;
 use cgka_engine::wire_format::{
@@ -841,6 +843,7 @@ fn an_offer_left_out_on_a_failed_load_leaves_the_listing_incomplete() {
             welcomer: MemberId::new(pad32(b"bob-rejoin-offers")),
             local_state_token: Vec::new(),
         }),
+        reinit_deferred: None,
     };
     let no_state = GroupId::new(vec![0xa5; 16]);
     let token = Sha256::digest(

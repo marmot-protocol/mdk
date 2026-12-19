@@ -103,7 +103,8 @@ cargo test -p cgka-traits
 cargo bench -p cgka-traits --bench stored_message_codec
 ```
 
-`tests/snapshots.rs` uses `insta` to lock the JSON / debug shape of cross-boundary value types.
+`tests/snapshots.rs` compares serialized JSON with fixtures in `tests/snapshots/` and inline strings.
+For deliberate format changes, update the affected expectations and review the diff.
 
 ## Stability
 

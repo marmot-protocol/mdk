@@ -1,0 +1,15 @@
+[package]
+name = "marmot-uniffi-bindgen"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+uniffi = { workspace = true, features = ["cli"] }
+
+[dev-dependencies]
+workspace-hack.workspace = true
+
+[lints]
+workspace = true

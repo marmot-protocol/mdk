@@ -63,7 +63,7 @@ use cgka_traits::{
     Timestamp,
 };
 use marmot_session::{ChangeStamp, GroupChangeGeneration, GroupMaintenanceRows, WallClockWindow};
-use storage_sqlite::{SelfMembership, StoredGroupStanding};
+use storage_sqlite::{SelfMembership, StoredGroupStanding, StoredReInitSuccessorWait};
 use tokio::sync::watch;
 
 use super::AppClient;
@@ -104,6 +104,9 @@ pub(crate) struct ReadState {
     pub(crate) account: Arc<AccountAnswers>,
     /// One entry per group in the account's group mirror.
     pub(crate) groups: Arc<HashMap<GroupId, Arc<GroupAnswers>>>,
+    /// Authenticated `predecessor -> terminal head` lineage map from stitched app
+    /// continuity so published snapshots resolve legacy group ids in memory.
+    pub(crate) reinit_lineage_heads: Arc<HashMap<GroupId, GroupId>>,
 }
 
 /// The worker's answer to a hydration request (mdk#3273 PR 4): the version
@@ -135,7 +138,6 @@ pub(crate) struct AccountAnswers {
     pub(crate) key_package_maintenance_status: ReadAnswer<Option<KeyPackageLifecycleState>>,
     pub(crate) durably_owned_key_packages: ReadAnswer<Vec<KeyPackage>>,
     pub(crate) periodic_maintenance_policy: ReadAnswer<PeriodicMaintenancePolicy>,
-    #[cfg_attr(not(test), allow(dead_code))] // Only the oracle reads it.
     pub(crate) maintenance_paused: bool,
     pub(crate) backup_restore_status: BackupRestoreStatus,
     /// A receiver of the client's backup-restore progress channel, which
@@ -148,6 +150,7 @@ pub(crate) struct AccountAnswers {
     /// (a column only it decodes holds another type), from the list's own
     /// statement: their status goes to the worker. Empty when the list failed.
     pub(crate) prepared_group_image_records_unread: HashSet<String>,
+    pub(crate) device_link_activity: Option<Vec<crate::DeviceLinkAttempt>>,
     pub(crate) started_fresh: ReadAnswer<bool>,
     pub(crate) chat_history_imports: ReadAnswer<Vec<ChatHistoryImport>>,
     /// The account's recovery status, whose notices `HistoryNotices` lists
@@ -169,6 +172,7 @@ impl AccountAnswers {
             backup_restore_updates: _,
             prepared_group_images,
             prepared_group_image_records_unread: _,
+            device_link_activity: _,
             started_fresh,
             chat_history_imports,
             recovery_status,
@@ -195,6 +199,7 @@ impl AccountAnswers {
             backup_restore_updates,
             prepared_group_images,
             prepared_group_image_records_unread,
+            device_link_activity,
             started_fresh,
             chat_history_imports,
             recovery_status,
@@ -231,6 +236,7 @@ impl AccountAnswers {
                 PartialEq::eq,
             )
             && *prepared_group_image_records_unread == other.prepared_group_image_records_unread
+            && *device_link_activity == other.device_link_activity
             && same_answer(started_fresh, &other.started_fresh, PartialEq::eq)
             && same_answer(
                 chat_history_imports,
@@ -289,6 +295,10 @@ pub(crate) struct GroupAnswers {
     /// `GroupRecoveryStatus`, from the publish's recovery read (mdk#3273
     /// PR 8).
     pub(crate) recovery_status: ReadAnswer<GroupRecoveryStatus>,
+    /// The group's wait for its `ReInit` successor, from its engine record:
+    /// `None` unless it was reinitialized and no successor is recorded. The
+    /// roster stamps it on the mirror record, as `MarmotApp::group` does.
+    pub(crate) reinit_successor_wait: ReadAnswer<Option<StoredReInitSuccessorWait>>,
 }
 
 impl GroupAnswers {
@@ -309,6 +319,7 @@ impl GroupAnswers {
             maintenance_status,
             app_components,
             recovery_status,
+            reinit_successor_wait,
         } = self;
         *record == other.record
             && *host_may_see == other.host_may_see
@@ -322,6 +333,11 @@ impl GroupAnswers {
             && same_answer(maintenance_status, &other.maintenance_status, PartialEq::eq)
             && same_answer(app_components, &other.app_components, PartialEq::eq)
             && same_answer(recovery_status, &other.recovery_status, PartialEq::eq)
+            && same_answer(
+                reinit_successor_wait,
+                &other.reinit_successor_wait,
+                PartialEq::eq,
+            )
     }
 }
 
@@ -369,11 +385,23 @@ fn with_profiles(
 
 /// The answers the moved reads give, from this version alone.
 impl ReadState {
-    fn group(&self, group_id: &GroupId) -> ReadAnswer<&GroupAnswers> {
-        self.groups
+    fn resolve_group_id<'a>(&'a self, group_id: &'a GroupId) -> &'a GroupId {
+        self.reinit_lineage_heads
             .get(group_id)
+            .filter(|head| self.groups.contains_key(head))
+            .unwrap_or(group_id)
+    }
+
+    pub(crate) fn contains_group(&self, group_id: &GroupId) -> bool {
+        self.groups.contains_key(self.resolve_group_id(group_id))
+    }
+
+    fn group(&self, group_id: &GroupId) -> ReadAnswer<&GroupAnswers> {
+        let resolved = self.resolve_group_id(group_id);
+        self.groups
+            .get(resolved)
             .map(Arc::as_ref)
-            .ok_or_else(|| unknown_group(group_id))
+            .ok_or_else(|| unknown_group(resolved))
     }
 
     /// `Members`: `profiles` is loaded at read time, before anything else.
@@ -394,10 +422,11 @@ impl ReadState {
         group_ids
             .iter()
             .map(|group_id| {
-                let group = self.group(group_id)?;
+                let resolved = self.resolve_group_id(group_id);
+                let group = self.group(resolved)?;
                 let members = group.members.as_ref().map_err(Arc::clone)?;
                 Ok(AppGroupMemberIds {
-                    group_id_hex: hex::encode(group_id.as_slice()),
+                    group_id_hex: hex::encode(resolved.as_slice()),
                     member_ids_hex: members
                         .iter()
                         .map(|(member_id, _)| hex::encode(member_id.as_slice()))
@@ -421,6 +450,8 @@ impl ReadState {
         if let Some(standing) = group.standing.as_ref().map_err(Arc::clone)? {
             group_record.self_membership = standing.self_membership;
         }
+        let wait = group.reinit_successor_wait.as_ref().map_err(Arc::clone)?;
+        group_record.stamp_reinit_successor_wait(wait.as_ref(), crate::unix_now_seconds());
         let mls_state = group.mls_state.clone()?;
         Ok(AppGroupRosterSession {
             group_record,
@@ -470,9 +501,11 @@ impl ReadState {
 
     /// Whether the host may see a group in the mirror; `None` outside it,
     /// where every group read already answers `UnknownGroup`.
-    #[cfg_attr(not(test), allow(dead_code))] // Only the oracle reads it.
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn host_may_see(&self, group_id: &GroupId) -> Option<bool> {
-        self.groups.get(group_id).map(|group| group.host_may_see)
+        self.groups
+            .get(self.resolve_group_id(group_id))
+            .map(|group| group.host_may_see)
     }
 
     /// The groups of `group_ids`, in order, that this version shows seeded
@@ -480,15 +513,20 @@ impl ReadState {
     /// the worker first. A group outside the mirror awaits nothing; every
     /// read answers it `UnknownGroup`.
     pub(crate) fn awaiting_hydration(&self, group_ids: &[GroupId]) -> Vec<GroupId> {
-        group_ids
-            .iter()
-            .filter(|group_id| {
-                self.groups
-                    .get(*group_id)
+        let mut seen = HashSet::with_capacity(group_ids.len());
+        let mut awaiting = Vec::new();
+        for group_id in group_ids {
+            let resolved = self.resolve_group_id(group_id);
+            if seen.insert(resolved)
+                && self
+                    .groups
+                    .get(resolved)
                     .is_some_and(|group| group.awaits_hydration)
-            })
-            .cloned()
-            .collect()
+            {
+                awaiting.push(resolved.clone());
+            }
+        }
+        awaiting
     }
 
     /// Whether this version holds every group in `group_ids` or lists it
@@ -497,12 +535,17 @@ impl ReadState {
     /// after it (mdk#3273 PR 4; the oracle checks it at every publish).
     pub(crate) fn holds(&self, group_ids: &[GroupId]) -> bool {
         group_ids.iter().all(|group_id| {
-            self.groups.contains_key(group_id)
-                || self
-                    .account
-                    .quarantined_groups
-                    .iter()
-                    .any(|group| group.group_id_hex == hex::encode(group_id.as_slice()))
+            let resolved = self.resolve_group_id(group_id);
+            let mapped = self.reinit_lineage_heads.get(group_id);
+            self.groups.contains_key(resolved)
+                || self.account.quarantined_groups.iter().any(|group| {
+                    let group_hex = hex::encode(group_id.as_slice());
+                    let resolved_hex = hex::encode(resolved.as_slice());
+                    group.group_id_hex == group_hex
+                        || group.group_id_hex == resolved_hex
+                        || mapped
+                            .is_some_and(|head| group.group_id_hex == hex::encode(head.as_slice()))
+                })
         })
     }
 
@@ -552,7 +595,13 @@ impl ReadState {
     /// quarantined nor awaiting hydration) and the host may see, at the
     /// committed roster revision it recorded. A group with no roster, or
     /// whose revision read failed, is not trusted.
-    #[cfg_attr(not(test), allow(dead_code))] // People search reads it (mdk#2983 slice 6).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "people search (mdk#2983 slice 6) reads it; only tests do so far"
+        )
+    )]
     pub(crate) fn trusted_rosters(&self) -> Vec<(GroupId, RosterRevision)> {
         let mut trusted: Vec<(GroupId, RosterRevision)> = self
             .groups
@@ -570,7 +619,13 @@ impl ReadState {
     /// The members of each roster this version trusts, read from `storage`
     /// at the revisions it recorded alone (mdk#3273 PR 6): a roster written
     /// since, which no version has published yet, never matches.
-    #[cfg_attr(not(test), allow(dead_code))] // People search reads it (mdk#2983 slice 6).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "people search (mdk#2983 slice 6) reads it; only tests do so far"
+        )
+    )]
     pub(crate) fn trusted_roster_members(
         &self,
         storage: &storage_sqlite::SqliteAppStorage,
@@ -703,7 +758,7 @@ impl ReadState {
         group_id: &GroupId,
     ) -> Option<ReadAnswer<GroupRecoveryStatus>> {
         self.groups
-            .get(group_id)
+            .get(self.resolve_group_id(group_id))
             .map(|group| group.recovery_status.clone())
     }
 }
@@ -916,6 +971,7 @@ pub(crate) fn read_state_channel() -> (ReadStateSender, ReadStateReader) {
         valid_until: None,
         account: Arc::new(empty_account_answers()),
         groups: Arc::new(HashMap::new()),
+        reinit_lineage_heads: Arc::default(),
     }));
     #[cfg(test)]
     let counts = Arc::<PublishCounts>::default();
@@ -945,6 +1001,7 @@ fn empty_account_answers() -> AccountAnswers {
         backup_restore_updates: watch::channel(BackupRestoreStatus::default()).1,
         prepared_group_images: Ok(Vec::new()),
         prepared_group_image_records_unread: HashSet::new(),
+        device_link_activity: None,
         started_fresh: Ok(false),
         chat_history_imports: Ok(Vec::new()),
         recovery_status: Ok(Arc::default()),
@@ -964,6 +1021,7 @@ impl ReadStateSender {
             valid_until: None,
             account: Arc::new(account),
             groups: Arc::default(),
+            reinit_lineage_heads: Arc::default(),
         }));
     }
 }
@@ -1376,6 +1434,7 @@ struct MemoryInputs {
     profile: ProtocolProfile,
     storage_closed: bool,
     engine_closed: bool,
+    reinit_lineage_revision: u64,
     backup_restore: BackupRestoreStatus,
     uploads_in_flight: Option<HashSet<String>>,
 }
@@ -1388,6 +1447,7 @@ impl MemoryInputs {
             profile: client.runtime.new_protocol_profile(),
             storage_closed: client.app.inner.storage_closed.load(Ordering::Acquire),
             engine_closed: client.engine_storage.is_closed(),
+            reinit_lineage_revision: client.reinit_lineage_revision,
             backup_restore: client.backup_restore_status(),
             uploads_in_flight: publisher.uploads_in_flight(),
         }
@@ -1430,6 +1490,9 @@ pub(crate) struct ReadStatePublisher {
     unit_open: bool,
     /// The memory inputs the last publish read.
     inputs: Option<MemoryInputs>,
+    /// The `client.reinit_lineage_revision` at which `reinit_lineage_heads`
+    /// was last built; `None` until populated or after `forget_inputs()`.
+    reinit_lineage_heads_revision: Option<u64>,
     /// The group mirror's revision at the last publish: the mirror's change
     /// log names the groups changed since.
     mirror_revision: u64,
@@ -1515,6 +1578,7 @@ impl ReadStatePublisher {
             // drives) rebuilds as it did before marks (mdk#3805).
             unit_open: true,
             inputs: None,
+            reinit_lineage_heads_revision: None,
             mirror_revision: 0,
             #[cfg(test)]
             counts,
@@ -1538,6 +1602,7 @@ impl ReadStatePublisher {
         self.recovery = None;
         self.dirty.all = true;
         self.inputs = None;
+        self.reinit_lineage_heads_revision = None;
         #[cfg(any(test, feature = "test-support"))]
         {
             self.key_package_inputs = None;
@@ -1550,6 +1615,28 @@ impl ReadStatePublisher {
 
     pub(crate) fn current(&self) -> Arc<ReadState> {
         self.sender.borrow().clone()
+    }
+
+    /// Publish the current version without its incoming link activity, and
+    /// every other answer as it is; whether there was activity to withdraw.
+    /// The worker calls it when it drops the client whose pairing sessions
+    /// the activity lists, so hosts read it as unavailable until a reopened
+    /// client publishes its own.
+    pub(crate) fn withdraw_device_link_activity(&mut self) -> bool {
+        let current = self.current();
+        if current.version == 0 || current.account.device_link_activity.is_none() {
+            return false;
+        }
+        let mut account = AccountAnswers::clone(&current.account);
+        account.device_link_activity = None;
+        self.sender.send_replace(Arc::new(ReadState {
+            version: current.version + 1,
+            valid_until: current.valid_until,
+            account: Arc::new(account),
+            groups: Arc::clone(&current.groups),
+            reinit_lineage_heads: Arc::clone(&current.reinit_lineage_heads),
+        }));
+        true
     }
 
     fn uploads_in_flight(&self) -> Option<HashSet<String>> {
@@ -1608,7 +1695,7 @@ impl ReadStatePublisher {
         // A group entering or leaving the mirror changes account answers
         // (the held chats a history import lists), so it rebuilds them all.
         all |= groups.iter().any(|group_id| {
-            client.state.groups.contains(group_id) != current.groups.contains_key(group_id)
+            client.state.groups.contains(group_id) != current.contains_group(group_id)
         });
         if !self.unit_open {
             self.dirty.all = false;
@@ -1817,7 +1904,19 @@ impl ReadStatePublisher {
         // build checks every entry's validity too, in memory: a write a mark
         // did not name still rebuilds its group, and only an entry whose
         // validity fails is read again.
-        let mirror: Vec<(GroupId, &AppGroupRecord)> = client
+        let (reinit_lineage_heads, reinit_lineage_unsettled) =
+            if self.reinit_lineage_heads_revision != Some(client.reinit_lineage_revision) {
+                match build_reinit_lineage_heads(client) {
+                    Ok(heads) => {
+                        self.reinit_lineage_heads_revision = Some(client.reinit_lineage_revision);
+                        (heads, false)
+                    }
+                    Err(_) => (HashMap::clone(&current.reinit_lineage_heads), true),
+                }
+            } else {
+                (HashMap::clone(&current.reinit_lineage_heads), false)
+            };
+        let raw_mirror: Vec<(GroupId, &AppGroupRecord)> = client
             .state
             .groups
             .iter()
@@ -1825,6 +1924,25 @@ impl ReadStatePublisher {
                 hex::decode(&record.group_id_hex)
                     .ok()
                     .map(|bytes| (GroupId::new(bytes), record))
+            })
+            .collect();
+        let mirror_ids: HashSet<GroupId> = raw_mirror
+            .iter()
+            .map(|(group_id, _)| group_id.clone())
+            .collect();
+        let quarantined_ids: HashSet<GroupId> = client
+            .runtime
+            .quarantined_groups()
+            .into_iter()
+            .map(|(group_id, _)| group_id)
+            .collect();
+        let mirror: Vec<(GroupId, &AppGroupRecord)> = raw_mirror
+            .into_iter()
+            .filter(|(group_id, _)| {
+                reinit_lineage_heads.get(group_id).is_none_or(|head| {
+                    head == group_id
+                        || (!mirror_ids.contains(head) && !quarantined_ids.contains(head))
+                })
             })
             .collect();
         let generations = client
@@ -1970,17 +2088,20 @@ impl ReadStatePublisher {
             || !self
                 .recovery
                 .as_ref()
-                .is_some_and(|answer| answer.read().is_ok());
+                .is_some_and(|answer| answer.read().is_ok())
+            || reinit_lineage_unsettled;
         let valid_until = earliest(
             earliest(key_packages_valid_until, groups_valid_until),
             groups_key_packages_until,
         );
+        let reinit_lineage_changed = reinit_lineage_heads != *current.reinit_lineage_heads;
         // Version 0 is the channel's empty state, never a publish.
         let first = current.version == 0;
         if !first
             && !account_changed
             && changed == 0
             && !dropped
+            && !reinit_lineage_changed
             && valid_until == current.valid_until
         {
             return false;
@@ -1992,6 +2113,7 @@ impl ReadStatePublisher {
             valid_until,
             account,
             groups: Arc::new(groups),
+            reinit_lineage_heads: Arc::new(reinit_lineage_heads),
         }));
         let elapsed = started.elapsed();
         if let Some(telemetry) = client.runtime_telemetry.as_ref() {
@@ -2025,6 +2147,58 @@ fn arc_err<T>(result: Result<T, AppError>) -> ReadAnswer<T> {
     result.map_err(Arc::new)
 }
 
+/// Build the `predecessor -> terminal head` lineage map from stitched app
+/// continuity (`app_group_reinit_continuity`) so published snapshots resolve
+/// legacy group ids consistently with `AppClient::resolve_group_id` and
+/// `MarmotApp::groups()`.
+fn build_reinit_lineage_heads(client: &AppClient) -> Result<HashMap<GroupId, GroupId>, AppError> {
+    if client.engine_storage.is_closed()
+        || client
+            .app
+            .inner
+            .storage_closed
+            .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return Ok(HashMap::new());
+    }
+    let edges = client
+        .app
+        .account_storage(&client.state.label)?
+        .app_storage()
+        .list_reinit_continuity_edges()?;
+    if edges.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut next: HashMap<GroupId, GroupId> = HashMap::with_capacity(edges.len());
+    for edge in edges {
+        let Ok(pred_bytes) = hex::decode(&edge.predecessor_group_id_hex) else {
+            continue;
+        };
+        let Ok(succ_bytes) = hex::decode(&edge.successor_group_id_hex) else {
+            continue;
+        };
+        next.insert(GroupId::new(pred_bytes), GroupId::new(succ_bytes));
+    }
+    let mut heads = HashMap::with_capacity(next.len());
+    for predecessor in next.keys() {
+        let mut visited = HashSet::new();
+        visited.insert(predecessor);
+        let mut cursor = predecessor;
+        while let Some(successor) = next.get(cursor) {
+            if !visited.insert(successor) {
+                return Err(AppError::Storage(StorageError::Corruption(
+                    "cycle detected in app_group_reinit_continuity".into(),
+                )));
+            }
+            cursor = successor;
+        }
+        if cursor != predecessor {
+            heads.insert(predecessor.clone(), cursor.clone());
+        }
+    }
+    Ok(heads)
+}
+
 /// The account answers, by today's read code, around the owned KeyPackage
 /// list and the recovery status the caller read or kept.
 fn account_answers(
@@ -2052,6 +2226,7 @@ fn account_answers(
         backup_restore_updates: client.watch_backup_restore().receiver,
         prepared_group_images,
         prepared_group_image_records_unread,
+        device_link_activity: client.device_link_activity(),
         started_fresh: arc_err(client.started_fresh()),
         chat_history_imports: arc_err(client.chat_history_imports()),
         recovery_status,
@@ -2076,7 +2251,10 @@ pub(crate) fn with_uploads_in_flight(
 /// with what they were read at. `earlier` is the entry this one replaces,
 /// whose app components are kept while they hold; `recovery` is the
 /// publish's recovery read.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each input is a separately read part of the group entry"
+)]
 fn group_entry(
     client: &AppClient,
     group_id: &GroupId,
@@ -2108,6 +2286,14 @@ fn group_entry(
         .runtime
         .group_record(group_id)
         .map_err(AppError::from);
+    // A failed record read fails the recovery status below, so the entry is
+    // never reused; the wait reads as absent meanwhile.
+    let reinit_successor_wait = match engine_record.as_ref() {
+        Ok(group) => client
+            .reinit_successor_wait(group_id, group)
+            .map_err(Arc::new),
+        Err(_) => Ok(None),
+    };
     let recovery_facts = OwnFacts {
         host_may_see: Fact {
             value: matches!(device_group, Ok(false)),
@@ -2164,6 +2350,7 @@ fn group_entry(
             .map_err(|error| Arc::new(AppError::from(error))),
         app_components,
         recovery_status,
+        reinit_successor_wait,
         record: record.clone(),
     };
     let reusable = device_group.is_ok()
@@ -2176,6 +2363,7 @@ fn group_entry(
         && settled(&answers.maintenance_status)
         && settled(&answers.app_components)
         && settled(&answers.recovery_status)
+        && settled(&answers.reinit_successor_wait)
         && recovery_inputs
             .as_ref()
             .is_none_or(|inputs| inputs.reusable);
@@ -2384,10 +2572,13 @@ impl AppClient {
             }
             if !publisher.dirty.recovery {
                 #[cfg(test)]
-                publisher
+                if publisher
                     .counts
                     .runner_turn_pending
-                    .store(false, Ordering::Release);
+                    .swap(false, Ordering::AcqRel)
+                {
+                    publisher.counts.note(&publisher.counts.runner_turn_skipped);
+                }
                 return false;
             }
             let recovery_inputs = self.recovery_inputs();
@@ -2398,10 +2589,13 @@ impl AppClient {
             {
                 publisher.dirty.recovery = false;
                 #[cfg(test)]
-                publisher
+                if publisher
                     .counts
                     .runner_turn_pending
-                    .store(false, Ordering::Release);
+                    .swap(false, Ordering::AcqRel)
+                {
+                    publisher.counts.note(&publisher.counts.runner_turn_skipped);
+                }
                 false
             } else {
                 true
@@ -2998,6 +3192,11 @@ pub(crate) mod oracle {
             &state.account.started_fresh,
             &client.started_fresh(),
         );
+        assert_eq!(
+            state.account.device_link_activity,
+            client.device_link_activity(),
+            "device link activity"
+        );
         same(
             window,
             "chat history imports",
@@ -3546,6 +3745,7 @@ mod tests {
                 maintenance_status: published.maintenance_status.clone(),
                 app_components: published.app_components.clone(),
                 recovery_status: Err(Arc::new(AppError::UnknownGroup("marker".to_owned()))),
+                reinit_successor_wait: published.reinit_successor_wait.clone(),
             });
             let mut groups = HashMap::clone(&state.groups);
             groups.insert(group.clone(), Arc::clone(&answers));
@@ -3555,6 +3755,7 @@ mod tests {
                 valid_until: state.valid_until,
                 account: Arc::clone(&state.account),
                 groups: Arc::new(groups),
+                reinit_lineage_heads: Arc::clone(&state.reinit_lineage_heads),
             });
         });
         let marked = marked.unwrap();
@@ -3613,6 +3814,7 @@ mod tests {
                 valid_until: None,
                 account: Arc::clone(&empty.account),
                 groups: Arc::clone(&empty.groups),
+                reinit_lineage_heads: Arc::default(),
             })
         };
         sender.send_replace(Arc::clone(&published));
@@ -3648,6 +3850,7 @@ mod tests {
                 ..empty_account_answers()
             }),
             groups: Arc::default(),
+            reinit_lineage_heads: Arc::default(),
         };
         assert!(!state.watch_backup_restore().receiver.has_changed().unwrap());
 
@@ -3680,6 +3883,7 @@ mod tests {
                 ..empty_account_answers()
             }),
             groups: Arc::default(),
+            reinit_lineage_heads: Arc::default(),
         };
         let mut watch = state.watch_backup_restore();
         assert_eq!(watch.snapshot(), announced);
@@ -3840,6 +4044,27 @@ mod tests {
         assert_eq!(counts.scoped_builds(), scoped_before);
         assert!(Arc::ptr_eq(&initial, &state.borrow()));
 
+        // `publish_pending_read_state` also counts a tagged runner turn when it
+        // fast-skips (either with no mark or with an unchanged recovery mark)
+        // without calling `publish_read_state`, and clears the tag so it cannot
+        // spill into a later publish (mdk#4264).
+        let runner_skipped_before = counts.runner_turn_skipped();
+        let runner_full_before = counts.runner_turn_full();
+        let runner_scoped_before = counts.runner_turn_scoped();
+        ACCOUNT_READS.store(0, AtomicOrdering::Relaxed);
+        client.note_read_state_runner_turn();
+        client.mark_read_state_recovery();
+        trace_all(true);
+        client.publish_pending_read_state();
+        client.note_read_state_runner_turn();
+        client.publish_pending_read_state();
+        trace_all(false);
+        assert_eq!(ACCOUNT_READS.load(AtomicOrdering::Relaxed), 0);
+        assert_eq!(counts.runner_turn_skipped(), runner_skipped_before + 2);
+        assert_eq!(counts.runner_turn_full(), runner_full_before);
+        assert_eq!(counts.runner_turn_scoped(), runner_scoped_before);
+        assert_eq!(counts.skipped(), skipped_before + 1);
+
         // 2. Non-notice write to `account_recovery_epoch_gaps` (arming an active
         // gap): bumps `recovery_notice_write_count`, runs a scoped build with 0
         // account-answer reads and 0 group-entry rebuilds, and keeps the version.
@@ -3860,6 +4085,9 @@ mod tests {
         assert_eq!(ACCOUNT_READS.load(AtomicOrdering::Relaxed), 0);
         assert_eq!(counts.full_builds(), full_before);
         assert_eq!(counts.scoped_builds(), scoped_before + 1);
+        assert_eq!(counts.runner_turn_skipped(), runner_skipped_before + 2);
+        assert_eq!(counts.runner_turn_scoped(), runner_scoped_before);
+        assert_eq!(counts.runner_turn_full(), runner_full_before);
         assert!(Arc::ptr_eq(&initial, &state.borrow()));
 
         // Subsequent `mark_read_state_recovery` skips again once the new count is held.

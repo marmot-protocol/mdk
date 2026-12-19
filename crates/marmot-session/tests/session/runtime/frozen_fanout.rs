@@ -720,7 +720,7 @@ async fn terminal_application_fanout_replays_failure_after_restart_before_delete
                     reason: "relay rejected the event".into(),
                     kind,
                     rejection_category: Some(category),
-                },
+                required_pow_difficulty: None },
             )
             .unwrap();
         assert!(fanout.outcome().fanout_complete);
@@ -959,8 +959,26 @@ async fn deferred_fanout_blocks_newer_sends_but_not_convergence_settlement() {
         .await
         .unwrap();
 
+    let unrelated = alice
+        .create_group(CreateGroupRequest {
+            name: "unrelated fanout".into(),
+            description: String::new(),
+            members: Vec::new(),
+            required_features: Vec::new(),
+            app_components: Vec::new(),
+            initial_admins: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let [PublishWork::GroupCreated { pending, .. }] = unrelated.effects.publish.as_slice() else {
+        panic!("expected founding group publication");
+    };
+    alice.confirm_published(*pending).await.unwrap();
+
     let endpoint = TransportEndpoint("wss://ordered-fanout.example".into());
-    let make_request = |id: u8| TransportPublishRequest {
+    let blocked = TransportEndpoint("wss://ordered-fanout-blocked.example".into());
+    let make_request = |group_id: &GroupId, id: u8, endpoints: Vec<TransportEndpoint>| TransportPublishRequest {
+        required_acks: endpoints.len(),
         account_id: alice.self_id(),
         message: TransportMessage {
             id: MessageId::new(vec![id; 32]),
@@ -975,28 +993,50 @@ async fn deferred_fanout_blocks_newer_sends_but_not_convergence_settlement() {
         target: TransportPublishTarget::Group {
             group_id: group_id.clone(),
             transport_group_id: group_id.as_slice().to_vec(),
-            endpoints: vec![endpoint.clone()],
+            endpoints,
         },
-        required_acks: 1,
     };
-    let mut older = OutboundFanout::stage(make_request(1), None, None, 100_000).unwrap();
+    let mut older = OutboundFanout::stage(
+        make_request(&group_id, 1, vec![endpoint.clone(), blocked.clone()]),
+        None,
+        None,
+        100_000,
+    )
+    .unwrap();
     older.mark_attempt_started_at(0, 100_000).unwrap();
+    older.mark_target_accepted(0).unwrap();
+    older.mark_attempt_started_at(1, 100_000).unwrap();
     older
         .record_target_failure(
-            0,
+            1,
             TransportEndpointFailure {
                 pre_send: false,
                 size_class: None,
-                endpoint: endpoint.clone(),
+                required_pow_difficulty: None,
+                endpoint: blocked,
                 reason: "acknowledgement unknown".into(),
                 kind: TransportEndpointFailureKind::PossiblyExposed,
                 rejection_category: None,
             },
         )
         .unwrap();
-    let newer = OutboundFanout::stage(make_request(2), None, None, 100_001).unwrap();
+    let newer = OutboundFanout::stage(
+        make_request(&group_id, 2, vec![endpoint.clone()]),
+        None,
+        None,
+        100_001,
+    )
+    .unwrap();
+    let other = OutboundFanout::stage(
+        make_request(&unrelated.group_id, 3, vec![endpoint.clone()]),
+        None,
+        None,
+        100_002,
+    )
+    .unwrap();
     alice.put_outbound_fanout(&older).unwrap();
     alice.put_outbound_fanout(&newer).unwrap();
+    alice.put_outbound_fanout(&other).unwrap();
     let convergence_delay = alice
         .prepare_convergence_cutoff_delay_ms(&group_id)
         .unwrap()
@@ -1050,6 +1090,12 @@ async fn deferred_fanout_blocks_newer_sends_but_not_convergence_settlement() {
         runtime.has_queued_outbound_intents(&group_id).unwrap(),
         "newer queued outbound work must remain behind the older durable fanout"
     );
+
+    runtime.resume_outbound_fanouts().await.unwrap();
+    let attempts = adapter.publishes();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(&attempts[0].message, &other.request().message);
+    assert_eq!(attempts[0].target, other.request().target);
 }
 
 #[tokio::test]
@@ -1173,6 +1219,7 @@ async fn assert_met_quorum_secondary_retry(newer_below_quorum: bool) {
             TransportEndpointFailure {
                 pre_send: false,
                 size_class: None,
+                required_pow_difficulty: None,
                 endpoint: secondary.clone(),
                 reason: "acknowledgement unknown".into(),
                 kind: TransportEndpointFailureKind::PossiblyExposed,
@@ -1199,6 +1246,7 @@ async fn assert_met_quorum_secondary_retry(newer_below_quorum: bool) {
                 TransportEndpointFailure {
                     pre_send: false,
                     size_class: None,
+                    required_pow_difficulty: None,
                     endpoint: secondary.clone(),
                     reason: "second required acknowledgement unknown".into(),
                     kind: TransportEndpointFailureKind::PossiblyExposed,
@@ -3061,6 +3109,92 @@ async fn recovery_one_admin_device() {
     .await;
 }
 
+/// mdk#4276: a member of a post-quantum group is recovered end to end. Its
+/// grant carries a KeyPackage in the group's suite, signed by the same key
+/// as its leaf there, so its own engine signs the grant and the coordinator
+/// re-adds it. While that suite's slot may not publish, the grant waits
+/// without failing the recovery turn.
+#[tokio::test]
+async fn recovery_in_pq_group() {
+    const PQ_ID: u16 = 0x0020;
+    let mut peers = recovery_peers_in(0, PQ_ID).await;
+    assert_eq!(
+        peers.coordinator.session().group_ciphersuite_id(&peers.group).unwrap(),
+        PQ_ID
+    );
+    let challenge = issue_recovery_challenge(&mut peers).await;
+    let bob_id = peers.recipient.self_id();
+    peers
+        .recipient
+        .ingest_delivery(&recovery_inbox_delivery(bob_id.clone(), challenge))
+        .await
+        .unwrap();
+    // An unreadable device group keeps the secondary slot from publishing.
+    peers
+        .recipient
+        .set_key_package_announcement_group(Some(GroupId::new(vec![0xd9; 16])));
+    let sent = peers.bob_adapter.publishes().len();
+    peers.recipient.prepare_group_recovery().unwrap();
+    peers
+        .recipient
+        .advance_group_recovery(&[], &mut AccountDeviceEffects::default())
+        .await
+        .unwrap();
+    assert_eq!(peers.bob_adapter.publishes().len(), sent, "no grant yet");
+    peers.recipient.set_key_package_announcement_group(None);
+    // Past the turn's jittered retry backoff, inside the Challenge's lifetime.
+    peers.wall.set(peers.wall.now().0 + 150);
+    peers.recipient.prepare_group_recovery().unwrap();
+    peers
+        .recipient
+        .advance_group_recovery(&[], &mut AccountDeviceEffects::default())
+        .await
+        .unwrap();
+    let grant = peers.bob_adapter.publishes().last().unwrap().message.clone();
+    let alice_id = peers.coordinator.self_id();
+    peers
+        .coordinator
+        .ingest_delivery(&recovery_inbox_delivery(alice_id, grant))
+        .await
+        .unwrap();
+    peers.coordinator.prepare_group_recovery().unwrap();
+    peers
+        .coordinator
+        .advance_group_recovery(&[], &mut AccountDeviceEffects::default())
+        .await
+        .unwrap();
+    let welcome = peers
+        .adapter
+        .publishes()
+        .into_iter()
+        .find(|request| is_recovery_welcome(&request.message))
+        .expect("the coordinator re-adds the recovering device")
+        .message;
+    peers
+        .recipient
+        .ingest_delivery(&recovery_inbox_delivery(bob_id, welcome))
+        .await
+        .unwrap();
+    assert!(
+        !peers
+            .recipient
+            .group_record(&peers.group)
+            .unwrap()
+            .unrecoverable
+    );
+    assert_eq!(
+        peers.recipient.session().epoch(&peers.group).unwrap(),
+        peers.coordinator.session().epoch(&peers.group).unwrap()
+    );
+    assert_recovery_chat(
+        &mut peers.coordinator,
+        &peers.adapter,
+        &mut peers.recipient,
+        &peers.group,
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn recovery_welcome_cancel() {
     assert_recovery_cancel(RecoveryCancelPoint::Welcome).await;
@@ -3271,20 +3405,87 @@ struct RecoveryPeers {
 }
 
 async fn recovery_peers(extra_updates: u32) -> RecoveryPeers {
+    recovery_peers_in(extra_updates, cgka_traits::DEFAULT_CIPHERSUITE_ID).await
+}
+
+/// A session for one of [`recovery_peers_in`]'s devices: the classical
+/// default, or configured for `ciphersuite` beside it.
+fn recovery_session(
+    path: impl Into<std::path::PathBuf>,
+    key: &SqlCipherKey,
+    account: &[u8],
+    ciphersuite: u16,
+) -> AccountDeviceSession {
+    let mut config = nostr_device_config(path, key, account, Arc::new(nostr_sealer(account)));
+    if ciphersuite != cgka_traits::DEFAULT_CIPHERSUITE_ID {
+        config = config.supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID, ciphersuite]);
+    }
+    AccountDeviceSession::open(config).unwrap()
+}
+
+/// A device whose fetched KeyPackage is in `ciphersuite`.
+async fn recovery_device(
+    path: std::path::PathBuf,
+    key: &SqlCipherKey,
+    account: &[u8],
+    ciphersuite: u16,
+) -> Device {
+    let mut device = Device::with_session(
+        recovery_session(path, key, account, ciphersuite),
+        cgka_traits::engine::KeyPackage::new(Vec::new()),
+    );
+    // A secondary suite's slot waits for the primary KeyPackage to advertise it.
+    device.publish().await;
+    if ciphersuite != cgka_traits::DEFAULT_CIPHERSUITE_ID {
+        let key_package = device
+            .runtime
+            .publish_fresh_key_package_for(ciphersuite)
+            .await
+            .unwrap();
+        let event_id = device
+            .runtime
+            .key_package_maintenance_status_for(ciphersuite)
+            .unwrap()
+            .unwrap()
+            .authored_event_id
+            .unwrap();
+        device.key_package = cgka_traits::engine::KeyPackage {
+            source: Some(cgka_traits::engine::KeyPackageSource { event_id }),
+            ..key_package
+        };
+    }
+    device
+}
+
+/// Alice and Bob share a group in `ciphersuite`, and Bob's copy is marked
+/// unrecoverable so he asks Alice to recover him.
+async fn recovery_peers_in(extra_updates: u32, ciphersuite: u16) -> RecoveryPeers {
     use cgka_traits::storage::GroupStorage;
 
     let dir = relaxed_storage_dir().unwrap();
     let key = SqlCipherKey::new("live recovery cancellation key").unwrap();
     let bob_path = dir.path().join("bob.sqlite");
-    let mut bob_device = Device::open(bob_path.clone(), &key, b"cancel-bob").await;
-    let filler = Device::open(dir.path().join("filler.sqlite"), &key, b"cancel-filler").await;
+    let mut bob_device = recovery_device(bob_path.clone(), &key, b"cancel-bob", ciphersuite).await;
+    let filler = recovery_device(
+        dir.path().join("filler.sqlite"),
+        &key,
+        b"cancel-filler",
+        ciphersuite,
+    )
+    .await;
     let bob_id = bob_device.runtime.self_id();
-    let mut alice = nostr_device_session(dir.path().join("alice.sqlite"), &key, b"cancel-alice");
+    let mut alice = recovery_session(
+        dir.path().join("alice.sqlite"),
+        &key,
+        b"cancel-alice",
+        ciphersuite,
+    );
     let alice_id = alice.self_id();
-    let (group, welcomes) = create_group(
+    let (group, welcomes) = create_group_in(
         &mut alice,
         &[&filler.key_package, &bob_device.key_package],
         "cancel recovery",
+        ciphersuite,
     )
     .await;
     let welcome = welcomes
@@ -3325,7 +3526,7 @@ async fn recovery_peers(extra_updates: u32) -> RecoveryPeers {
     frozen.unrecoverable = true;
     store.put_group(&frozen).unwrap();
     drop(store);
-    let bob = nostr_device_session(bob_path, &key, b"cancel-bob");
+    let bob = recovery_session(bob_path, &key, b"cancel-bob", ciphersuite);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()

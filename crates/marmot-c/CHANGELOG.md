@@ -7,6 +7,70 @@ Versions track the workspace version; releases are tagged `marmotc-v<version>`.
 
 Unreleased entries wait as fragment files in `changelog.d/` until a release folds them in here.
 
+## [0.24.0] - 2026-12-17
+
+### Breaking changes
+
+- Added `mentions_viewer` to `MarmotConversationMessageReferences`, changing its C struct layout and that of enclosing `MarmotConversationMessage` (#3866). Regenerate `marmot.h` and use the matching library.
+- Added `reinitialized: bool` to `MarmotAppGroupRecord` and `MARMOT_GROUP_LIFECYCLE_STATE_REINITIALIZED` to `MarmotGroupLifecycleState`, updating C ABI struct layout (`Part of #3976`).
+- Appended `MarmotStatus::ExternalSignerUnanswered = 137` (`MARMOT_STATUS_EXTERNAL_SIGNER_UNANSWERED`): the registered signer did not answer a Blossom upload or delete authorization in time. The signer is still registered, so check it and retry later instead of asking the user to register it again. Handle it in switches over `MarmotStatus` (`#4141`).
+- Added `successor_group_id_hex`, `has_successor_status` and `successor_status` (`MarmotReInitSuccessorStatus`) to `MarmotAppGroupRecord`, changing its C struct layout and that of the types that embed it (#4185).
+- Added `verification` (`MarmotAttachmentVerification`: `kind`, `declared_media_type`, `declared_match`, `open_class`, `file_name`) to `MarmotAttachmentLocalAsset` (nullable), `MarmotAttachmentHandoff` and `MarmotMediaDownloadResult`, and `display_name` to `MarmotMediaAttachmentReference` (output only; ignored and may be NULL on input), changing those structs' layouts. Added the enums `MarmotAttachmentKind`, `MarmotAttachmentDeclaredMatch` and `MarmotAttachmentOpenClass` (#4223).
+- `MarmotEvent` gains the tag `MARMOT_EVENT_DEVICE_LINK_ACTIVITY_CHANGED`, appended after the existing tags so their values are unchanged. Update exhaustive event switches and rebuild clients with the matching header and library.
+- Appended `MarmotStatus::ReferenceUnrepresentable = 140` (`mdk#2362`); exhaustive C switches on `MarmotStatus` must handle it.
+
+### Added
+
+- `marmot_send_custom_event_to_members_with_client_token` is the C binding of `send_custom_event_to_members_with_client_token`; free its result with `marmot_local_send_acceptance_free`. Requires the matching header and library (`#3913`).
+- `marmot_next_retention_sweep_due` is the C binding of `next_retention_sweep_due`; free its result with `marmot_retention_sweep_due_free`. Requires the matching header and library (`#3986`).
+- Added additive C ABI `marmot-push-v2` bindings: `MarmotPushServerKemConfig`, `marmot_push_server_kem_config_free`, `marmot_push_server_kem_config`, `marmot_set_push_server_kem_public_key`, and `marmot_upsert_push_registration_v2`, preserving backwards compatibility for `marmot_upsert_push_registration` (`#4159`).
+- Added `marmot_dismiss_reinit_successor_notice` (#4185).
+- `marmot_device_security_status` writes an owned `MarmotDeviceSecurityStatus` (nested `MarmotDeviceGroupSecurity`, `MarmotDeviceGroupDeviceKey` and `MarmotKeyPackageSlotStatus`), freed with `marmot_device_security_status_free`. Regenerate `marmot.h` and use the matching library (`marmot#562`).
+- `marmot_begin_nip46_onboarding` mirrors `Marmot::begin_nip46_onboarding` over the C ABI, returning a `MarmotOnboardingSnapshot` freed with `marmot_onboarding_snapshot_free`.
+- Read published incoming device link requests with `marmot_device_link_activity`. Free returned lists with `marmot_device_link_attempt_list_free`. Refresh them on `MARMOT_EVENT_DEVICE_LINK_ACTIVITY_CHANGED`.
+- The C ABI gains `marmot_decode_reference`: a client-free decode of one Nostr reference token for a `MarmotReferenceContext`
+  discriminant (0 Identity, 1 Event, 2 Prose — the enum is exported in the generated header, so C callers pass its
+  `MARMOT_REFERENCE_CONTEXT_*` constants instead of hard-coding the numbers), writing an owned `MarmotDecodedReference` (typed
+  target plus untrusted relay, author and kind hints) or, for a bounded failure, NULL with a `MarmotReferenceDecodeError` reason
+  while still returning `MARMOT_STATUS_OK` without touching `marmot_last_error_message()` — a bounded rejection is not a
+  failed call, so it preserves the most recent failure's diagnostic and reports only through the reason. Free the record with
+  the new `marmot_decoded_reference_free` (mdk#2362). A reference
+  that decodes but whose target carries a U+0000 byte — which a NUL-terminated C string cannot hold unaltered — returns
+  `MARMOT_STATUS_REFERENCE_UNREPRESENTABLE` (140), sets `*out` to NULL, and leaves `*out_reason` unchanged, instead of
+  silently altering the identifier; the uniffi surface is unaffected. The hints cannot carry a U+0000: relay hints are
+  WHATWG-serialized relay URLs (C0 controls percent-encode in the path, NUL hosts are refused at parse) and the author
+  hint is lowercase hex. Matching headers/libraries required.
+
+### Changed
+
+- Byte uploads (`marmot_upload_media` and `marmot_upload_media_with_client_token`) allow up to 48 minutes for the outer worker-response wait so epoch-change re-uploads fit within the deadline (`#2158`).
+
+### Fixed
+
+- When a group commit lands while an upload is on the network and is visible when it finishes, `marmot_upload_media`, `marmot_upload_media_files` and their client-token forms encrypt the staged bodies again at the current epoch and upload them again, up to twice, before returning instead of returning `MARMOT_STATUS_MEDIA_REFERENCE_STALE_EPOCH` (`#2158`). That status still applies if the group keeps moving through both re-uploads or if admission applies a commit the upload did not see (`#4140`). When a ReInit replaced the group mid-upload and this device has joined the successor, the upload is encrypted again for the successor at its current epoch, and the returned references and a sent message belong to the successor (`#4194`).
+- A file upload that returns an error no longer sets its transfer control's cancellation bit; dropping an upload in flight (such as worker shutdown) still sets it and returns `MARMOT_STATUS_TRANSPORT_CLOSED` (`#2158`).
+- A Blossom upload whose signer does not answer the authorization now returns `MARMOT_STATUS_EXTERNAL_SIGNER_UNANSWERED`, when its NIP-46 request times out or after three minutes at most, instead of blocking forever or asking the signer again for the next server (`#4141`).
+
+## [0.23.0] - 2026-12-09
+
+### Breaking changes
+
+- Appended `MarmotStatus::RatchetTreeBlobUploadFailed = 136`, extended `MarmotAppInvitePlanSource` (`FoundingCreate`), `MarmotAppInviteTreeMode` (`Reference`), and `MarmotAppInvitePlanMemberFailureKind` (`MissingRequiredCapabilities`, `BlobUploadFailed`) (`#3516`).
+- `MarmotAppGroupHydrationQuarantineReason` adds `MARMOT_APP_GROUP_HYDRATION_QUARANTINE_REASON_UNSUPPORTED_CIPHERSUITE`; exhaustive C switches must handle it (`#3974`).
+- `MarmotInviteDeliveryProblem` adds `MARMOT_INVITE_DELIVERY_PROBLEM_PROOF_OF_WORK_REQUIRED` for Welcomes refused by all answering inbox relays for NIP-13 proof of work even after MDK's bounded PoW pre-check and retry; exhaustive C switches must handle it.
+
+### Added
+
+- `marmot_abandon_uploaded_media` is the C binding of `abandon_uploaded_media`. Requires the matching header and library (`#4102`).
+- `marmot_send_prepared_media_reply_with_client_token` is the C binding of `send_prepared_media_reply_with_client_token`; free its result with `marmot_local_send_acceptance_free`. Requires the matching header and library (`#4103`).
+- `marmot_submit_tagged_media` durably admits uploaded attachments and
+  application tags in a single kind-9 message with a client token.
+- Added `MarmotAppExpiredInvitation`, `MarmotAppExpiredInvitationList`, `marmot_app_expired_invitation_free`, `marmot_app_expired_invitation_list_free`, `marmot_expired_invitations`, and `marmot_dismiss_expired_invitation` (`#3516`).
+
+### Changed
+
+- `marmot_begin_recovery_words` now returns 24 BIP-39 words (Recovery Key v2) and `marmot_begin_backup_restore` accepts both 24-word v2 and legacy 12-word v1 phrases, with `recovery_public_key_hex` returning variable-length hex (`2,446` chars for v2, `64` chars for legacy v1) and no C ABI break (`#3975`).
+
 ## [0.22.0] - 2026-12-06
 
 ### Breaking changes
@@ -1436,7 +1500,9 @@ downgrade is unsupported. See the [cohort upgrade notes](../cli/CHANGELOG.md#092
   just a local account's. Both return `MarmotAccountRelayLists`.
   ([#1605](https://github.com/marmot-protocol/mdk/pull/1605))
 
-[Unreleased]: https://github.com/marmot-protocol/mdk/compare/marmotc-v0.22.0...HEAD
+[Unreleased]: https://github.com/marmot-protocol/mdk/compare/marmotc-v0.24.0...HEAD
+[0.24.0]: https://github.com/marmot-protocol/mdk/compare/marmotc-v0.23.0...marmotc-v0.24.0
+[0.23.0]: https://github.com/marmot-protocol/mdk/compare/marmotc-v0.22.0...marmotc-v0.23.0
 [0.22.0]: https://github.com/marmot-protocol/mdk/compare/marmotc-v0.21.0...marmotc-v0.22.0
 [0.21.0]: https://github.com/marmot-protocol/mdk/compare/marmotc-v0.20.0...marmotc-v0.21.0
 [0.20.0]: https://github.com/marmot-protocol/mdk/compare/marmotc-v0.19.0...marmotc-v0.20.0

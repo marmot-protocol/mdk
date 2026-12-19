@@ -33,18 +33,13 @@ before adding behavior or bindings.
 | Nostr transport adapter | `crates/transport-nostr-adapter/AGENTS.md` |
 | Nostr relay plane (relay sessions, delivery, publish accounting, directory fetches) | `crates/transport-nostr/AGENTS.md` |
 | Nostr transport peeler | `crates/transport-nostr-peeler/AGENTS.md` |
-| Agent control protocol DTOs / framing | `crates/agent-control/AGENTS.md` |
-| `wn-agent` connector daemon | `crates/agent-connector/AGENTS.md` |
-| Host integrations / connector coexistence | `integrations/AGENTS.md` |
-| Hermes gateway plugin | `integrations/hermes/marmot/AGENTS.md` (tests: `integrations/hermes/tests/marmot/AGENTS.md`) |
-| OpenClaw channel plugin | `integrations/openclaw/marmot/AGENTS.md` |
-| Shared terminal-harness runtime | `integrations/terminal-harness/AGENTS.md` |
-| Claude Code / Codex / OpenCode / Pi / Goose harnesses | `integrations/{claude,codex,opencode,pi,goose}/marmot/AGENTS.md` |
 | Forensic audit schema | `crates/marmot-forensics/AGENTS.md` |
 | Production audit pipeline (White Noise audit receiver and reader in `internet-privacy/whitenoise-data`), investigating a group from audit records | `docs/marmot-architecture/audit-logging.md#downstream-whitenoise-data`; query with `.agents/skills/whitenoise-reader/SKILL.md` |
 | App runtime UniFFI bindings | `crates/marmot-uniffi/AGENTS.md` |
 | UniFFI async-export runtime macro | `crates/marmot-uniffi-macros/AGENTS.md` |
 | App runtime C ABI bindings | `crates/marmot-c/AGENTS.md` |
+| C wrapper and layout generation (`crates/marmot-c-bindgen`) | `crates/marmot-c/AGENTS.md` and `crates/marmot-c-bindgen/README.md` |
+| Native allocations, callbacks and blocking calls (`crates/marmot-ffi-runtime`) | `crates/marmot-c/AGENTS.md` and `crates/marmot-ffi-runtime/README.md` |
 | CLI / daemon surface | `crates/cli/AGENTS.md` |
 | Multi-client harness / vectors | `crates/cgka-conformance-simulator/AGENTS.md` (`src/`, `tests/`, `vectors/` have their own) |
 | Container/VM convergence campaigns | `crates/convergence-campaign-runner/AGENTS.md` |
@@ -59,6 +54,16 @@ before adding behavior or bindings.
 | Writing, reviewing, or pruning tests | `.agents/skills/test-audit/SKILL.md` |
 | Landing a change (verify, review, PR, squash-merge) | `.agents/skills/land-change/SKILL.md` |
 | Writing a PR description | `.agents/skills/gh-create-pr/SKILL.md` |
+
+## Design rules
+
+- When a change adds code, remove dead code and needless indirection in the code it touches first.
+  Put standalone removals in their own commit before the addition. Report dead code elsewhere and leave it alone.
+- Design the affected part as if the new requirement had been there from the start. Plan the whole redesign
+  before the first step. Treat flags, special cases, and adapters that only preserve the old design as problems to fix.
+  Leave no shims or aliases for the old design.
+- Stop and ask before changing a public interface, widening visibility, or changing behavior that users or callers
+  rely on. If a redesign adds more than about 100 lines, explain before writing it why a smaller design won't work.
 
 ## Local disk hygiene
 
@@ -115,7 +120,7 @@ no merge queue. The shipping flow is:
    `tree-state` (`red`) on tangled/failed reverts, unisolatable failures, or 2 consecutive unreproducible reds
    (auto-clearing to `green` on recovery). Daily `.github/workflows/rc-releases.yml` builds SemVer Release Candidates
    (`0.X.(Y+1)-rc.N` / `0.(X+1).0-rc.N`) strictly from the verified `canary` branch tip, gated on `simulator-nightly` +
-   `convergence-hardening` + all three tracks, and publishes `rc/latest.json` + `rc/signature_delta.json` on `rc-meta`.
+   `convergence-hardening` + both binding tracks, and publishes `rc/latest.json` + `rc/signature_delta.json` on `rc-meta`.
    Promote a verified RC to a formal Stable cohort with `just promote-rc <rc>` (`.github/workflows/promote-release.yml`).
 
 ## Documentation
@@ -153,7 +158,8 @@ no merge queue. The shipping flow is:
   `docs/marmot-architecture/overview/observability.md`.
 - Create local files, sockets, and databases restrictive-by-construction via `crates/fs-private` (or equivalent
   posture with an on-disk mode test), and release their file locks explicitly before a host suspends
-  (`MarmotAppRuntime::shutdown_and_close`); see `docs/marmot-architecture/overview/local-artifact-safety.md`.
+  (`MarmotAppRuntime::shutdown_and_close`); see `docs/marmot-architecture/overview/local-artifact-safety.md`. The
+  root `clippy.toml` bans the std/tokio creation calls outside `fs-private`; a crate's own `clippy.toml` repeats them.
 - Route every outbound connection through the host-safety dial discipline: validate each resolved address with
   `cgka_traits::app_components::reject_non_public_ip`, pin the validated address, choose TLS trust from config (never a
   resolved IP), apply a connect timeout, and gate loopback behind an explicit dev flag. See
@@ -165,6 +171,16 @@ no merge queue. The shipping flow is:
 - Keep multi-step state changes torn-write-free: validate before mutating, compensate every applied step on the error
   path, record intent before external side effects, and never confirm work that reached no one. See
   `docs/marmot-architecture/overview/multi-step-state-changes.md`.
+- Escape a lint with `#[expect(lint, reason = "...")]`, never `#[allow]`: the reason says why the code cannot follow
+  the lint, and the escape fails once the code no longer trips it, so delete it then. Only a module whose builds
+  disagree, such as test support shared by several test binaries that each use part of it, takes a module-wide
+  `#![allow(lint, reason = "...")]`. Every workspace member, new crates included, opts in with
+  `[lints] workspace = true`. Escapes from `clippy.toml` bans (`clippy::disallowed_methods`/`disallowed_types`) in
+  production code only shrink: `just lint-escape-gate` checks both. Call the API the ban names instead of adding one.
+- Turn a correction you would add here as prose into a check where a program can see it: a `clippy.toml` ban, a
+  type or API that makes the mistake impossible, or a rule module in `scripts/agent_rules/` (`check(root)` returning
+  `path:line: message [rule-id]`, with a `test_*.py` beside it). `just agent-rules-gate` runs them;
+  `scripts/agent_rules_baseline.json` holds the violations that predate a rule and only shrinks.
 - Treat workspace and conformance-fixture version bumps as manual release operations. Never change the root workspace
   version, workspace package versions in `Cargo.lock`, or vector `conformance_version` values during feature, fix,
   binding, or review-feedback work unless the user explicitly requests that version bump. The post-release move of
@@ -176,8 +192,8 @@ no merge queue. The shipping flow is:
   distinguish required changes, new defaults, optional adoption and automatic fixes; preserve supported lower-level
   APIs and exact artifact provenance. Post-tag documentation uses a supplement commit, never a moved release tag.
 - Title GitHub Releases with the version first so release lists group by cohort: whole-workspace `v<version> - MDK`,
-  WN Agent `v<version> - wn-agent`, and MarmotKit `v<version> - MarmotKit`.
-- Prefer `just release-all <version>` for a full MDK/WN Agent/MarmotKit cohort release, or
+  MarmotKit `v<version> - MarmotKit`, and Marmot C `v<version> - Marmot C`.
+- Prefer `just release-all <version>` for a full MDK/MarmotKit/Marmot C cohort release, or
   `just release-all-draft <version>` when releases should stay draft for manual publication.
 - Sign every commit before pushing. This repository accepts only cryptographically signed commits;
   configure Git SSH signing (or another accepted signing method) and verify the signature locally.
@@ -205,9 +221,10 @@ just dependents-nextest                                                        #
 
 - `just dependents-nextest` runs the full suites of every crate you changed and of every crate that depends on one,
   with the Canary's test features, so a change to a lower crate cannot break `marmot-session` or `marmot-app` unseen.
-  When `wn-cli` is affected it also runs its CLI end-to-end suite. Run it once per push, and record it in
-  `Local-Checks:`: `Required CI` rejects a team PR that changes a crate without it. Both `just dependents-nextest` and
-  `just simulator-smoke` build their test binaries first, then run the tests in one of a machine-wide pool of slots
+  When `wn-cli` is affected it also runs its CLI end-to-end suite. Run it
+  once per push, and record it in `Local-Checks:`: `Required CI` rejects a team PR that changes a crate without it.
+  `just dependents-nextest` and `just simulator-smoke` build their test
+  binaries first, then run the tests in one of a machine-wide pool of slots
   (one per 5 CPUs; `MDK_VERIFY_SLOTS=<n>` overrides it, `MDK_VERIFY_LOCK=0` disables it) at
   `${XDG_CACHE_HOME:-$HOME/.cache}/mdk-verify.lock*`, so a few suites run at once across worktrees and the rest queue.
   Run every other check (`cargo check`, `cargo clippy`, `cargo fmt`, `just fast-ci`, `just wasm-check`,
@@ -216,8 +233,8 @@ just dependents-nextest                                                        #
   Also run any feature-gated suite the nearest `AGENTS.md` Verification section names.
 - Stress every test you added or edited, alone and without retries: `just flake-stress <crate> 'test(=<name>)' 5`.
 - Run the `just` gates the nearest `AGENTS.md` names for the files you touched. Outside crates:
-  `.github/workflows/` and CI scripts → `just ci-path-classifier-gate`; installers and install docs →
-  `just agent-install-docs-gate` and `just install-example-sha256-gate`; new or renamed paths → `just naming-gate`.
+  `.github/workflows/` and CI scripts → `just ci-path-classifier-gate`; install docs and shell scripts →
+  `just install-example-sha256-gate`; new or renamed paths → `just naming-gate`.
 - When CI fails, reproduce the failing test by name (`cargo nextest run -p <crate> -E 'test(=<name>)'`) instead of
   rerunning a suite or the whole gate.
 
@@ -247,7 +264,5 @@ builds, or artifact builds before opening that PR. If preparing the release expo
 defect, fix it in a separate PR with the normal targeted verification instead of expanding the metadata PR. After the
 metadata PR is merged and required CI succeeds, run `just release-all <version>` to build and publish the cohort.
 
-The install-example gate renders all six installer `--help` surfaces and checks
-release guidance plus workflow-generated notes for download, sibling `.sha256`
-verification (`shasum` or `sha256sum`), then local execution. It also rejects
-new download-to-shell examples in tracked Markdown, shell, and workflow files.
+The install-example gate rejects new download-to-shell examples (`curl`/`wget`
+piped to `sh`/`bash`) in tracked Markdown, shell, and workflow files.

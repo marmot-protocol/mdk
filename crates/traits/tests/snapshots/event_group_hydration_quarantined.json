@@ -1,0 +1,11 @@
+{
+  "GroupHydrationQuarantined": {
+    "group_id": [
+      170,
+      170,
+      170,
+      170
+    ],
+    "reason": "OpenMlsGroupMissing"
+  }
+}

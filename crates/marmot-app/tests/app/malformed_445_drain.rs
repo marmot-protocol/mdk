@@ -17,8 +17,10 @@
 //! real message land in his backlog, and a cold boot's first catch-up must
 //! deliver the real message and record zero sync failures.
 
-// Test fixtures dial local relays directly; the proxy policy is crate-private.
-#![allow(clippy::disallowed_methods)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "the fixture dials local relays directly; the proxy policy is crate-private"
+)]
 
 use std::time::Duration;
 

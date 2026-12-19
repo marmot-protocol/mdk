@@ -9,9 +9,9 @@ Use the run artifacts to distinguish selection, preflight, execution and semanti
 journeys, generated app families, report `--adapter app-runtime`, and the app-stack
 campaign use one child process per account-device participant plus a separate relay child.
 Each participant owns its public `MarmotAppRuntime`, four Tokio workers, and its own private
-SQLCipher database root. The relay is the existing `nostr-relay-builder` loopback WebSocket
-relay with retained history and a real socket fault proxy. It is a real local relay service;
-this does not test a public relay operator's admission limits or deployment configuration.
+SQLCipher database root. The SDK's `LocalRelay` retains history and runs on a loopback WebSocket
+behind a socket fault proxy. This setup does not test a public relay operator's admission limits
+or deployment configuration.
 
 The coordinator retains the existing action scheduling, public assertions, exact publication
 correlation, concurrent-call barrier, recovery consent, and fault-evidence checks. Processes
@@ -115,7 +115,7 @@ and the Python campaign-contract tests. They do **not** execute the full 72-case
 The nightly workflow runs the broader simulator lane and two separate production-policy
 1,024-message app recovery journeys. The weekly hardening lane runs broader engine/container
 campaigns. Its separate app-catalog job runs the generated canary selection followed by all 72
-seed-7 catalog cases with eight-way participant catch-up, one family at a time, and uploaded evidence.
+seed-7 catalog cases with four-way participant catch-up, one family at a time, and uploaded evidence.
 It uses `--generated-only` to exclude fixed journeys and the separately classified invite/rename
 diagnostic. It runs weekly or by manual workflow dispatch, never on PR events.
 

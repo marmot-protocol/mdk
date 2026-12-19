@@ -22,33 +22,61 @@ impl std::fmt::Debug for AttachmentLocalTarget {
             .finish_non_exhaustive()
     }
 }
+/// A retained attachment held locally, and what its bytes really are.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachmentLocalAsset {
+    pub reference: AttachmentAssetRef,
+    pub byte_count: u64,
+    /// Sniffed from the verified bytes when looked up: decode, present and
+    /// name copies by this, never by the declared type or name.
+    pub verification: crate::AttachmentVerification,
+}
+
 impl MarmotAppRuntime {
     /// Look up up to 64 retained assets in input order, including duplicate targets.
-    /// None means not locally available, not a download failure or queued demand.
-    /// Metadata contains no bytes. Results are advisory: every subsequent read
-    /// rechecks the source and retention deadline. No account worker is needed.
+    /// None means not locally available, not a download failure or queued demand;
+    /// a body that cannot be read is None for its own target only. Each asset
+    /// carries its verified type, read from a bounded header of its bytes. Results are advisory: every subsequent read rechecks the source
+    /// and retention deadline. No account worker is needed.
     pub async fn attachment_local_assets(
         &self,
         account_ref: &str,
         group: &GroupId,
         mut targets: Vec<AttachmentLocalTarget>,
-    ) -> Result<Vec<Option<RetainedAttachmentAsset>>, AppError> {
+    ) -> Result<Vec<Option<AttachmentLocalAsset>>, AppError> {
         validate_targets(&mut targets)?;
         let group = hex::encode(group.as_slice());
-        self.attachment_read(account_ref, move |storage, _| {
+        self.attachment_read_with(account_ref, move |app, label, storage, loopback| {
             targets
                 .into_iter()
                 .map(|target| {
-                    storage
-                        .app_storage()
-                        .retained_attachment_asset(
-                            &group,
-                            &target.message_id_hex,
-                            &target.source_message_id_hex,
-                            target.attachment_index,
-                            crate::unix_now_seconds(),
-                        )
-                        .map_err(Into::into)
+                    let Some(source) = crate::media::handoff::HandoffSource::find(
+                        &storage, &group, &target, loopback,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    // One body that cannot be read is that target's
+                    // unavailability, never the whole batch's failure.
+                    let verification = source.verify(app, label, &storage).unwrap_or_else(|_| {
+                        tracing::warn!(
+                            target: "marmot_app::runtime",
+                            method = "attachment_local_assets",
+                            "retained attachment body unreadable; reporting it unavailable",
+                        );
+                        None
+                    });
+                    Ok(match (source.body, verification) {
+                        (
+                            crate::media::handoff::HandoffBody::Retained(reference),
+                            Some(verification),
+                        ) => Some(AttachmentLocalAsset {
+                            reference,
+                            byte_count: source.byte_count,
+                            verification,
+                        }),
+                        _ => None,
+                    })
                 })
                 .collect()
         })

@@ -2,6 +2,83 @@
 
 Unreleased entries wait as fragment files in `changelog.d/` until a release folds them in here.
 
+## 0.24.0 - 2026-12-17
+
+### Breaking changes
+
+- Added migration `0251_app_group_reinit_continuity` (`app_group_reinit_continuity`, `app_group_reinit_detached`, `idx_account_groups_reinitialized`, and `chat_list_rows` continuity triggers with `list_scope = 3` for superseded predecessors) and added `reinitialized: bool` to `StoredAccountGroupState` (`Part of #3976`).
+- `SqliteAccountStorage::ensure_hidden_reinit_predecessor_for_import` returns whether it inserted a new link (`StorageResult<bool>`) (`Part of #3976`).
+- Added account-database schema migration `0248_group_reinit_lineage`, creating `cgka_group_reinit_lineage`, backfilling existing non-device `ReInit` pairs with durable verified completion evidence (`created_locally` creator admission or matching `accepted_reinit_welcomes` digest + `resumption_psk_erased`) and verified successor OpenMLS `GroupContext` ciphersuites, and implementing `GroupStorage`'s authenticated `ReInit` lineage methods. Older binaries refuse schema version 248; schema downgrade is not supported (`Part of #3976`).
+- Added migration `0250_account_groups_reinitialized` (`account_groups.reinitialized` column, historical backfill from `cgka_group_reinit_lineage` and non-device `cgka_groups`, and push state retirement), added required `reinitialized: bool` field to `StoredAccountGroup` and `ConversationAccountSnapshot`, and extended `CONVERSATION_GROUP_STATE_SQL` (`Part of #3976`).
+- Added `lineage_hop_index: u32` (`#[serde(default)]`) to `TimelineMessageRecord` so `canonical_order_key()` preserves hop-shifted chronology across stamped lineage heads (`Part of #3976`).
+- Added account-database schema migration `0249_app_event_retention_expiry_index`, a partial index on `app_events(retention_expires_at, group_id_hex)` over rows that carry an expiry. Older binaries refuse schema version 249; schema downgrade is not supported (`#3986`).
+- Added account schema migration `0252_push_v2_state` creating `push_server_kem_configs`, `group_push_tokens_v2`, and `group_push_token_tombstones_v2` (schema version 252); older readers refuse upgraded account databases (`#4159`).
+- Account schema migration `0264_binary_group_fanout_records` gates binary `MDKGR` v1, `MDKTF` v1, and `MDKS` v3 writes so older binaries capped at schema `263` refuse upgraded databases with `UnsupportedSchemaVersion` instead of failing JSON decode; existing databases upgrade lazily without rewriting legacy rows.
+- Added no-op schema migration `0263_openmls_values_v3` to gate downgrade refusal (`StorageError::UnsupportedSchemaVersion`) for older binaries that cannot decode `[0x00, 0x03]` `openmls_values` rows. Existing databases upgrade automatically and lazily without rewriting rows (Part of `#4414`).
+- Added account-database schema migration `0262_app_event_content_scrubbed` (`app_events.content_scrubbed`), advancing the SQLite schema version to 262; older binaries reject upgraded account databases (`StorageError::UnsupportedSchemaVersion`) (#4433).
+- `RetentionExpiryScan` gains `prunable_expired_rows: bool`; callers constructing `RetentionExpiryScan` with a struct literal must set the new field (#4433).
+- Added account schema migration `0253_held_chat_avatars` (schema version 253): triggers that drop or restore automatic avatar work when a chat starts or stops being held, and a one-time drop of avatar work already queued for held chats. Older readers refuse upgraded account databases.
+
+### Added
+
+- `SqliteAppStorage::rebind_attachment_uploads` rebinds staged outgoing uploads to the descriptors of a re-encryption at a newer epoch, or for the ReInit successor that replaced their group, moving each row's `group_id_hex`, `slot_json` and `source_epoch` together so ownership and promotion still match the sent message (`#2158`, `#4194`).
+- `ConversationPresentationPage::original_plaintext` captures retained `app_events.plaintext` for edited chat rows in the same bounded read transaction so prepared conversation mention classification stays aligned with `unread_mention_count` across edits (#3866).
+- Added `app/reinit_lineage.rs`, `cross/reinit_lineage.rs`, and lineage-aware continuity across `app/chat_list` (including `small_state.rs`, `pages.rs`, `query.rs`), `app/message_drafts/revisioned.rs`, `app/local_submissions.rs`, and `cross/wipe.rs` (`Part of #3976`).
+- Exported `AppReInitContinuityEdge` from crate root and added public `SqliteAppStorage::{resolve_reinit_lineage_head_hex, resolve_reinit_lineage_head_hex_rw, reinit_lineage_chain_hex, reinit_lineage_chain_hex_rw, list_reinit_continuity_edges, message_origin_group_id_hex}` continuity lookup APIs (`Part of #3976`).
+- Added `#[cfg(any(test, feature = "test-support"))]` `SqliteAppStorage::hold_all_connections_for_test` to lock both primary RW and WAL read-only companion connections in `marmot-app` `ReadState` responsiveness tests (`Part of #3976`).
+- `SqliteAppStorage::attachment_ciphertext_hop` names the `ReInit` hop whose attachment history holds a file at a source epoch (`Part of #3976`).
+- `AppReInitContinuityEdge` gains `old_group_epoch` and `new_ciphersuite` (`Part of #3976`).
+- Enforced non-device, acyclic `cgka_group_reinit_lineage` persistence with group-write generation tracking (`cross/group_writes.rs`), durable retention across terminal `delete_local_group_data` and successor forgets, and cleanup only when explicitly forgetting the predecessor (`cross/wipe.rs`) (`Part of #3976`).
+- Added `SqliteAppStorage::mark_group_reinitialized_and_retire_push` and excluded `reinitialized = 1` groups from push registration shares, removals, and push gossip queries (`Part of #3976`).
+- Extended `app::timeline` (queries, `opening`, `capture`, `edits`, `presentation`, `removal_validation`, `reports`, `threads`, poll tallies/vote pages, and prune/rebuild helpers), `app::caches`, `cross::reinit_lineage` (`reproject_stitched_chain_if_needed_tx`), and `app::account_projection` (`GROUP_STANDING_COLUMNS`, hidden stub handling, visible `app_messages`) across stitched multi-hop `ReInit` lineage chains (`Part of #3976`).
+- `SqliteAppStorage::earliest_retention_expiry_after` returns the earliest pinned retention expiry after a time, in any group, including groups whose policy is now `0` and groups absent from the chat list. It is one seek of the new index, however much expiring history an account keeps (`#3986`).
+- Added `AccountPushServerKemConfig`, `AccountGroupPushTokenV2`, `AccountGroupPushTokenTombstoneV2`, `AccountPushLeafBindingV2`, and `PushV2ReconcileOutcome`, along with `SqliteAppStorage` server KEM config reads and writes (`push_server_kem_config`, `upsert_push_server_kem_config`), v2 registration queueing (`upsert_push_registration_with_kem`, `queue_push_registration_shares`), active token/tombstone projection (`apply_group_push_token_v2`, `apply_group_push_token_v2_tombstone`, `active_group_push_tokens_v2`, `active_group_push_token_tombstones_v2`, `max_own_push_v2_owner_ts`), rollback-horizon leaf reconciliation / rewind reactivation / purge (`reconcile_group_push_v2_leaves`), and ReInit/forget/wipe cleanup (`#4159`, `marmot#460`).
+- `SqliteAppStorage::{set_chat_pinned_at_head, delete_message_draft_at_head}`, which also return the `ReInit` head the transaction wrote to (#4181).
+- `SqliteAppStorage::scrub_settled_deleted_app_events`, `SqliteAppStorage::scrub_deleted_app_events_by_control`, and `ScrubDeletedAppEventsResult` to zero-overwrite and scrub deleted `app_events` rows, dependent `kind: 1009` edits, `message_timeline` / `chat_list_rows` copies, `imported_media_file_keys`, `encrypted_media_epoch_secret_references`, unreferenced media files, and retired media epoch secrets past the convergence rollback horizon or on immediate local delete (#4433).
+- `SqliteAppStorage::secure_prune_read_expired_app_events` and `SqliteAppStorage::secure_prune_read_expired_app_events_with_commit` to prune eligible expired rows while preserving unread expired rows and their `kind IN (7, 1009, 1018)` modifiers (#4433).
+
+### Changed
+
+- Attachment history pages, versions and cursors, account attachment history, retained-asset and descriptor lookups, transfer status and snapshots, explicit/automatic/again download requests, reaction artwork lookups, storage usage by chat, largest retained attachments and chat attachment removal all follow `app_group_reinit_continuity`: callers may name a stitched chat by its head or any predecessor (`Part of #3976`).
+- `SqliteAppStorage::groups_with_expiring_app_events` steps through the groups holding an expiry with a few index seeks each, rather than walking every expiring row. A retention sweep, or a next-sweep read while an unread backlog keeps a group deferred, costs the number of such groups, not their rows (`#3986`).
+- The retention scan's unread check, which the sweep and the next-sweep read share, looks up each unread row's expiry instead of listing every expired message in the chat. A chat that one unread row holds back no longer costs its whole read history on each check (`#3986`).
+- Added compact version-prefixed binary codecs (`MDKGR` v1 for `cgka_groups` and `MDKS` v3 snapshots, `MDKTF` v1 for `cgka_transport_fanout`) with transparent fallback to legacy JSON and `MDKS` v2 records.
+- Compacted terminal Welcome rows in `cgka_transport_fanout` to metadata-only and stripped dead `rewrap_material` from settled `OutboundWelcome` rows once delivery is complete, unreferenced by `cgka_outbound_fanout`, and `Processed`.
+- Added additive v3 compact binary + per-value byte-blob deduplication encoding (`0x00 0x03`) for `openmls_values` (excluding `KeyPackage` bundles, which remain JSON), eliminating MessagePack `uint`-array bloat and collapsing repeated past-epoch post-quantum member keys in `MessageSecrets` while preserving indefinite reads of legacy JSON and v2 (`0x00 0x02`) rows (Part of `#4414`).
+- Chat avatar maintenance, the avatar bootstrap pass and identity avatar maintenance no longer queue automatic acquisition for a held chat: a pending invitation, a chat whose membership ended (declined, left or removed), or a chat whose avatar is a blocked peer's picture. They still bind the selected source, so `request_avatar_target` queues it when the host asks. Accepting an invitation, rejoining or unblocking queues the chat's avatar as for any other chat; a decline, removal or block drops queued work for it. A blocked member's registered identity avatars are held the same way in every chat.
+
+### Fixed
+
+- `SqliteAppStorage::bind_attachment_uploads` and `rebind_attachment_uploads` run in a savepoint, so a batch with a row that fails moves none of its rows even inside a caller's transaction that goes on to commit (`#2158`).
+- In a chat with no read marker, the retention scan no longer counts a blocked sender's expired row as unread. The projection never counted it, so blocking the sender now lets the sweep prune it instead of deferring it until the chat is read (`#3986`).
+- Each `ReInit` stitch retires the predecessor's push state and queues the head's push-registration share in its own transaction, so a crash before the app layer's post-stitch pass can neither lose the head's share nor leave one owed to a hop an earlier edge of the same pass made head. `stitch_all_pending_reinit_continuity` finds the edges it may still have work for in one query instead of re-validating every edge at each checkpoint (#4181).
+- `SqliteAppStorage` draft reads and writes (`message_draft`, `selected_message_draft`, `save_message_draft`, `delete_message_draft`, `message_draft_attachment_files`), `set_chat_muted`, `clear_chat_muted` and `read_presented_chat_list` resolve any id of a chat's `ReInit` chain to its head inside their own transaction; `abandon_bound_attachment_uploads` and `list_invite_plans_for_group` cover every hop of the chain (#4181).
+- **Skipped byte-identical `cgka_group_snapshots` row rewrites (`#4414`)**: `create_group_snapshot` and `create_group_state_snapshot` now compare the newly encoded snapshot bytes against any existing row for `(group_id, name)` and skip `INSERT OR REPLACE` when unchanged, avoiding redundant `secure_delete` overflow-page zeroing and WAL churn while still refreshing immediately whenever any group record or OpenMLS state byte changes.
+- `forget_group_local_data` now deletes `small_state_items` and `invitation_decisions` across the head and stitched `ReInit` predecessor hops, and clears `attachment_body_removals` (preserving `high_water` so hosts trigger one full derivative-cache reconciliation without retaining forgotten group IDs) whenever the forgotten lineage had removal records (#4433).
+
+### Security
+
+- Added migration `0261_salted_push_token_fingerprints` to rewrite legacy unsalted `push_registration.token_fingerprint` values to account-salted local fingerprints and queue re-shares for active non-reinitialized joined groups when native push is enabled.
+
+## 0.23.0 - 2026-12-09
+
+### Breaking changes
+
+- Added public field `ciphersuite: u16` to `SignInRecord` and `ObservedSignIn` (backed by migration `0244_sign_in_ciphersuite`).
+- Changed `BackupHistorySource.recovery_public_key` from `[u8; 32]` to `Vec<u8>` and changed `SqliteAppStorage::retain_backup_restore_archives` key parameter from `&[u8; 32]` to `&[u8]` (validated `1..=8192` bytes).
+- Added account-database schema migration `0242_cache_schema_versions`, which creates `cache_schema_versions` and records version 1 of the `timeline` cache for the `message_timeline` table a database already has, so the upgrade rebuilds nothing. Older binaries refuse schema version 242; schema downgrade is not supported.
+- Added account-database schema migration `0243_chat_activity_anchors`. It moves the `retained_activity_sort_at` and `accepted_activity_insert_order` columns of `chat_list_rows` into the new `chat_activity_anchors` table, and drops them. It also replaces `chat_list_projection_meta` with the `chat_list` row of `cache_schema_versions`. A chat list already built at the current projection version keeps every chat's place without a rebuild; an older one is rebuilt by `install_caches` at the first open instead of at the first chat-list read. Older binaries refuse schema version 243; schema downgrade is not supported (#3506).
+- Added account-database schema migration `0245_ratchet_tree_reference_receive`, creating `held_ratchet_tree_welcomes`, `ratchet_tree_blobs`, and `expired_ratchet_tree_invites`. Older binaries refuse schema version 245; schema downgrade is not supported (`#3516`).
+- Added account-database schema migration `0247_ratchet_tree_reference_send` creating `cgka_outbound_ratchet_tree_blobs` and `cgka_ratchet_tree_invite_custody` (and persisting `FoundingCreate`, `Reference`, `MissingRequiredCapabilities`, and `BlobUploadFailed` variants in existing `app_invite_plans` text columns) (`#3516`).
+
+### Added
+
+- `SqliteAccountStorage::list_key_package_lifecycles` returning all persisted ciphersuite KeyPackage lifecycle rows, `SqliteAppStorage::sign_in_removals` listing recorded sign-in removal timestamps, and `SqliteAppStorage::dismiss_paired_secondary_sign_ins`.
+- Added ciphersuite-scoped private KeyPackage need storage helpers (`private_key_package_need_for_ciphersuite`, `put_private_key_package_need_for_ciphersuite`, `delete_private_key_package_need_for_ciphersuite`, and `list_private_key_package_needs_for_issuer`) cleared atomically when discarding a sibling (`#3975`).
+- Added migration `0246_widen_backup_recovery_keys` widening recovery public key length bounds to `BETWEEN 1 AND 8192` across `backup_recovery_key`, `backup_runs`, `backup_condemned_blobs`, `backup_schedule`, `backup_restore_catalog`, and `app_event_imports` (`#3975`).
+- Added `SqliteAppStorage::install_caches(&CacheRebuildContext)`. It drops, recreates and rebuilds, in one transaction, each cache whose registered version differs from the version in `cache_schema_versions`, and returns the rebuild's error with the old tables kept. `CacheRebuildContext` names the local account and its mention classifier, which the chat-list cache counts unread mentions with. `marmot-app` calls it on every account open; a host that opens account storage without `marmot-app` must call it once per open, before any read (#3505, #3506).
+- Added `SqliteAppStorage` helpers for R10-bounded held external-tree Welcomes, atomic held-to-sibling-stash transfer, verified encrypted blob LRU caching, and bounded/age-pruned Decision 7 expired-invite notices (`#3516`).
+
 ## 0.22.0 - 2026-12-06
 
 ### Breaking changes

@@ -233,6 +233,21 @@ pub struct AppGroupRecord {
     /// request row has been cleared.
     #[serde(default)]
     pub disbanded: bool,
+    /// Durable terminal projection for a predecessor group settled into MLS
+    /// `ReInit` (`Reinitialized`).
+    #[serde(default)]
+    pub reinitialized: bool,
+    /// For a reinitialized group whose successor has not joined on this
+    /// device: the successor's group id, as the `ReInit` Commit named it.
+    /// `None` otherwise. Once the successor joins, this group leaves group
+    /// lists and [`crate::MarmotApp::group`] given this id returns the
+    /// successor's record instead. Derived from the engine's `ReInit`
+    /// tombstone when the record is read; not part of the stored projection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub successor_group_id_hex: Option<String>,
+    /// Where that successor stands, whenever `successor_group_id_hex` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub successor_status: Option<AppReInitSuccessorStatus>,
     /// The engine has frozen this local group copy because it cannot safely
     /// select canonical state from retained material. Sending and applying
     /// group traffic remain blocked until a verified repair replaces it.
@@ -446,9 +461,24 @@ pub struct AppGroupMlsState {
     pub protocol_profile: AppProtocolProfile,
     pub lifecycle_state: AppGroupLifecycleState,
     pub epoch: u64,
+    /// Active MLS ciphersuite id for the group (for example `0x0001` or
+    /// `0x0020`). Zero when live MLS state was deleted without recording a
+    /// prior ciphersuite (for example a disbanded tombstone).
+    #[serde(default)]
+    pub ciphersuite: u16,
+    /// Derived encryption classification for the group's active MLS
+    /// ciphersuite, using the engine's suite table. `Unavailable` for terminal
+    /// records (removed, disbanded, or reinitialized) or when no live,
+    /// recognized MLS ciphersuite is present.
+    #[serde(default)]
+    pub encryption_status: AppGroupEncryptionStatus,
     /// Number of member accounts. An account with several devices in the
     /// group counts once.
     pub member_count: usize,
+    /// Number of MLS leaves currently in the group (one per device, so a
+    /// multi-device account contributes more than one leaf).
+    #[serde(default)]
+    pub leaf_count: u32,
     #[serde(default)]
     pub unrecoverable: bool,
     /// Convergence stopped retrying a batch that kept failing (mdk#2684).
@@ -579,6 +609,77 @@ pub(crate) fn app_group_roster_from_session(
     }
 }
 
+/// How long a reinitialized group waits for its successor before it reads as
+/// [`AppReInitSuccessorStatus::NotReceived`]. The spec asks for a "short
+/// timeout" (`features/group-reinit.md`). A day is short beside the 84-day
+/// abandonment deadline, and long enough that a creator whose Phase 2 waits
+/// on a backgrounded or offline device does not trigger a notice whose
+/// dismissal would then refuse the late Welcome for good.
+pub const REINIT_SUCCESSOR_NOTICE_DELAY_SECS: u64 = 24 * 60 * 60;
+
+/// Where a reinitialized group's successor stands on this device, while it
+/// has not joined (`features/group-reinit.md`, "successor group not
+/// received").
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AppReInitSuccessorStatus {
+    /// The successor may still arrive.
+    Awaiting,
+    /// The successor did not arrive: [`REINIT_SUCCESSOR_NOTICE_DELAY_SECS`]
+    /// passed since the group was reinitialized, or it can no longer arrive
+    /// (its offer lapsed or the abandonment deadline passed). Show the
+    /// "successor group not received" notice and offer to dismiss it.
+    NotReceived,
+    /// The user dismissed the notice. The successor can no longer be joined;
+    /// an ordinary invitation can bring the account back.
+    Dismissed,
+}
+
+impl AppReInitSuccessorStatus {
+    fn of(wait: &storage_sqlite::StoredReInitSuccessorWait, now_secs: u64) -> Self {
+        let notice_at = wait
+            .settled_at
+            .saturating_add(REINIT_SUCCESSOR_NOTICE_DELAY_SECS)
+            .min(wait.abandonment_deadline);
+        if wait.dismissed {
+            Self::Dismissed
+        } else if wait.resumption_psk_erased || now_secs >= notice_at {
+            Self::NotReceived
+        } else {
+            Self::Awaiting
+        }
+    }
+}
+
+/// Derived encryption classification for a group's active MLS ciphersuite.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AppGroupEncryptionStatus {
+    /// Terminal record (removed, disbanded, or reinitialized) or no live,
+    /// recognized MLS ciphersuite is present.
+    #[default]
+    Unavailable,
+    /// Active group operating on a classical MLS ciphersuite.
+    Classical,
+    /// Active group operating on a post-quantum MLS ciphersuite.
+    PostQuantum,
+}
+
+impl AppGroupEncryptionStatus {
+    /// Classify a live, non-terminal MLS ciphersuite id using the engine's
+    /// suite table. Fails closed to [`Self::Unavailable`] for zero or any
+    /// suite this build does not classify as classical default or post-quantum.
+    pub(crate) fn from_live_ciphersuite(ciphersuite: u16) -> Self {
+        if marmot_session::is_post_quantum_ciphersuite_id(ciphersuite) {
+            Self::PostQuantum
+        } else if ciphersuite == cgka_traits::DEFAULT_CIPHERSUITE_ID {
+            Self::Classical
+        } else {
+            Self::Unavailable
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AppGroupLifecycleState {
@@ -589,6 +690,7 @@ pub enum AppGroupLifecycleState {
     Recovering,
     Unrecoverable,
     Disbanded,
+    Reinitialized,
 }
 
 impl From<cgka_traits::GroupLifecycleState> for AppGroupLifecycleState {
@@ -600,6 +702,7 @@ impl From<cgka_traits::GroupLifecycleState> for AppGroupLifecycleState {
             cgka_traits::GroupLifecycleState::Recovering => Self::Recovering,
             cgka_traits::GroupLifecycleState::Unrecoverable => Self::Unrecoverable,
             cgka_traits::GroupLifecycleState::Disbanded => Self::Disbanded,
+            cgka_traits::GroupLifecycleState::Reinitialized => Self::Reinitialized,
         }
     }
 }
@@ -916,6 +1019,19 @@ impl AppGroupRecord {
         self.leave_blocked = request.is_some_and(|request| request.blocked.is_some());
     }
 
+    /// Stamp the read-time successor fields from this group's wait for its
+    /// `ReInit` successor, as of `now_secs`. Only a group the projection
+    /// marks reinitialized gets them.
+    pub(crate) fn stamp_reinit_successor_wait(
+        &mut self,
+        wait: Option<&storage_sqlite::StoredReInitSuccessorWait>,
+        now_secs: u64,
+    ) {
+        let wait = wait.filter(|_| self.reinitialized);
+        self.successor_group_id_hex = wait.map(|wait| hex::encode(wait.new_group_id.as_slice()));
+        self.successor_status = wait.map(|wait| AppReInitSuccessorStatus::of(wait, now_secs));
+    }
+
     pub(crate) fn new(
         group_id_hex: String,
         nostr_routing: AppGroupNostrRoutingComponent,
@@ -951,13 +1067,19 @@ impl AppGroupRecord {
             disbanding: false,
             disband_request: None,
             disbanded: false,
+            reinitialized: false,
+            successor_group_id_hex: None,
+            successor_status: None,
             unrecoverable: false,
             welcomer_account_id_hex: None,
             via_welcome_message_id_hex: None,
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each input is a separate source of the group record it assembles"
+    )]
     pub(crate) fn from_group(
         group_id: &GroupId,
         nostr_routing: AppGroupNostrRoutingComponent,
@@ -990,6 +1112,7 @@ impl AppGroupRecord {
             record.member_count = u64::try_from(member_account_count(&group.members)).ok();
             record.unrecoverable = group.unrecoverable;
             record.disbanded = group.disbanded.is_some();
+            record.reinitialized = group.reinitialized.is_some();
             record.set_direct_member_ids_from_roster(&group.members);
         }
         record
@@ -1038,6 +1161,7 @@ impl AppGroupRecord {
             self.member_count = u64::try_from(member_account_count(&group.members)).ok();
             self.unrecoverable = group.unrecoverable;
             self.disbanded = group.disbanded.is_some();
+            self.reinitialized |= group.reinitialized.is_some();
             self.set_direct_member_ids_from_roster(&group.members);
         }
     }
@@ -1180,9 +1304,24 @@ impl AppGroupRecord {
     pub(crate) fn apply_confirmation_state(&mut self, state: GroupConfirmationProjection) {
         match state {
             GroupConfirmationProjection::Preserve => {}
+            GroupConfirmationProjection::PendingWithoutWelcome => {
+                self.pending_confirmation = true;
+            }
             GroupConfirmationProjection::Accepted => {
                 self.pending_confirmation = false;
                 // Acceptance preserves explicit archive intent. Restore is a separate command.
+            }
+            GroupConfirmationProjection::ReInitAutoAccepted {
+                via_welcome_message_id_hex,
+                welcomer_account_id_hex,
+            } => {
+                // Linked-sibling `kind 444` `i`-tag auto-accept clears pending confirmation
+                // while preserving explicit archive standing and any prior welcomer attribution.
+                self.pending_confirmation = false;
+                self.via_welcome_message_id_hex = Some(via_welcome_message_id_hex);
+                if let Some(welcomer) = welcomer_account_id_hex {
+                    self.welcomer_account_id_hex = Some(welcomer);
+                }
             }
             GroupConfirmationProjection::Welcome {
                 explicitly_confirmed,
@@ -1326,7 +1465,12 @@ mod prior_nostr_route_tests {
             local_copy_install_epoch: EpochId(0),
             self_removed_sibling_slots: Default::default(),
             local_copy_welcome_created_at: None,
+            local_copy_welcome_created_at_is_lower_bound: false,
             device_roster_departures: Vec::new(),
+            leaf_incarnations: Default::default(),
+            reinit_offers: Vec::new(),
+            reinitialized: None,
+            reinit_origin: None,
         }
     }
 
@@ -2199,7 +2343,15 @@ pub(crate) struct EventGroupProjection<'a> {
 #[derive(Clone, Debug)]
 pub(crate) enum GroupConfirmationProjection {
     Preserve,
+    PendingWithoutWelcome,
     Accepted,
+    /// Authenticated `ReInit` Welcome addressed to an own-account sibling when the
+    /// predecessor chat was already accepted: clears `pending_confirmation`
+    /// while preserving explicit `archived` standing.
+    ReInitAutoAccepted {
+        via_welcome_message_id_hex: String,
+        welcomer_account_id_hex: Option<String>,
+    },
     Welcome {
         explicitly_confirmed: bool,
         via_welcome_message_id_hex: String,
@@ -2276,7 +2428,12 @@ mod delete_moderation_grant_tests {
             local_copy_install_epoch: EpochId(0),
             self_removed_sibling_slots: Default::default(),
             local_copy_welcome_created_at: None,
+            local_copy_welcome_created_at_is_lower_bound: false,
             device_roster_departures: Vec::new(),
+            leaf_incarnations: Default::default(),
+            reinit_offers: Vec::new(),
+            reinitialized: None,
+            reinit_origin: None,
         }
     }
 
@@ -2378,7 +2535,10 @@ mod delete_moderation_grant_tests {
 /// the MLS-authenticated sender. Returns `None` (rejecting the message) when the
 /// canonical id does not match or the inner `pubkey` is not the authenticated
 /// sender — both are integrity failures that must not reach the timeline.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "payload, authenticated sender and receipt context are independent decode inputs"
+)]
 pub fn decode_received_event(
     payload: &[u8],
     sender_hex: &str,
@@ -2451,7 +2611,10 @@ pub fn decode_received_event(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the observed event plus each account-state table it updates"
+)]
 pub(crate) fn observe_event(
     state: &mut AccountState,
     display_names: &HashMap<String, String>,
@@ -2550,6 +2713,12 @@ pub(crate) fn observe_event(
                     kind = message.kind,
                     "ignoring a device-group kind outside the device group",
                 );
+                return None;
+            }
+            // A `ReInit` KeyPackage request or offer (kinds 462 and 463) is
+            // protocol traffic the session runtime answers: no host summary,
+            // no stored row, no unread count, no notification.
+            if crate::messages::is_reinit_kind(message.kind) {
                 return None;
             }
             // Gossip remains available to native ingestion, but must never enter
@@ -2666,6 +2835,8 @@ pub(crate) fn add_group(
 
 /// Decide whether per-endpoint publish failures should abort an app-layer
 /// operation, gated on how the underlying MLS pending state resolved.
+/// Application sends check their own fanout's outcome first: the MLS
+/// resolution in this batch may belong to a different operation.
 ///
 /// A `PublishFailure` lands in `effects.failures` whenever an outbound message
 /// fails to reach the required acknowledgement count. On its own that is *not*
@@ -3382,7 +3553,10 @@ mod group_roster_api_tests {
             protocol_profile: AppProtocolProfile::Current,
             lifecycle_state: AppGroupLifecycleState::Stable,
             epoch: 7,
+            ciphersuite: cgka_traits::DEFAULT_CIPHERSUITE_ID,
+            encryption_status: AppGroupEncryptionStatus::Classical,
             member_count: 1,
+            leaf_count: 1,
             unrecoverable: false,
             convergence_parked: false,
             required_app_components: Vec::new(),
@@ -3468,7 +3642,7 @@ mod group_roster_api_tests {
     }
 
     #[test]
-    fn observe_event_omits_rejected_and_device_group_messages_from_summary_events() {
+    fn observe_event_omits_rejected_and_protocol_messages_from_summary_events() {
         let group_id = GroupId::new(vec![0x42; 16]);
         let sender = MemberId::new(vec![0x11; 32]);
         let sender_hex = hex::encode(sender.as_slice());
@@ -3514,46 +3688,58 @@ mod group_roster_api_tests {
             "rejected messages must not be pushed to SyncSummary.events"
         );
 
-        // 2. Validly signed/canonical device-group kind received outside a device group.
-        let inner = cgka_traits::app_event::MarmotAppEvent::new(
-            sender_hex,
-            100,
+        // 2. Validly signed/canonical protocol kinds: a device-group kind
+        // received outside a device group, and a `ReInit` KeyPackage request
+        // or offer. None is a message: no summary, no row, no unread count.
+        for (index, kind) in [
             crate::client::device_group::KIND_DEVICE_HEARTBEAT,
-            Vec::new(),
-            "{}",
-        );
-        let device_kind_event = GroupEvent::MessageReceived {
-            group_id,
-            message_id: cgka_traits::MessageId::new(vec![0xbb; 32]),
-            sender,
-            sender_leaf_index: Some(1),
-            epoch: cgka_traits::EpochId(1),
-            payload: inner.encode().unwrap(),
-            retention: None,
-            authority: None,
-            encrypted_media_secret: None,
-        };
-        let mut summary = SyncSummary::default();
-        let source_b = "bb".repeat(32);
-        assert!(
-            observe_event(
-                &mut state,
-                &display_names,
-                &mut summary,
-                &device_kind_event,
-                None,
-                &source_b,
+            cgka_engine::reinit::KIND_REINIT_KEY_PACKAGE_REQUEST,
+            cgka_engine::reinit::KIND_REINIT_KEY_PACKAGE_OFFER,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let inner = cgka_traits::app_event::MarmotAppEvent::new(
+                sender_hex.clone(),
                 100,
-                None,
-                false,
-            )
-            .is_none()
-        );
-        assert!(summary.messages.is_empty());
-        assert!(
-            summary.events.is_empty(),
-            "device-group kinds in non-device chats must not reach SyncSummary.events"
-        );
+                kind,
+                Vec::new(),
+                "{}",
+            );
+            let protocol_event = GroupEvent::MessageReceived {
+                group_id: group_id.clone(),
+                message_id: cgka_traits::MessageId::new(vec![0xb0 + index as u8; 32]),
+                sender: sender.clone(),
+                sender_leaf_index: Some(1),
+                epoch: cgka_traits::EpochId(1),
+                payload: inner.encode().unwrap(),
+                retention: None,
+                authority: None,
+                encrypted_media_secret: None,
+            };
+            let mut summary = SyncSummary::default();
+            let source = format!("{:02x}", 0xb0 + index).repeat(32);
+            assert!(
+                observe_event(
+                    &mut state,
+                    &display_names,
+                    &mut summary,
+                    &protocol_event,
+                    None,
+                    &source,
+                    100,
+                    None,
+                    false,
+                )
+                .is_none(),
+                "kind {kind}"
+            );
+            assert!(summary.messages.is_empty(), "kind {kind}");
+            assert!(
+                summary.events.is_empty(),
+                "kind {kind} must not reach SyncSummary.events"
+            );
+        }
     }
 
     #[test]
@@ -3588,6 +3774,68 @@ mod group_roster_api_tests {
                 && !rendered.contains(&upload_key_hex)
                 && !rendered.contains(&component.data_hex),
             "AppGroupImageComponent Debug must redact keys and encoded component bytes: {rendered}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod reinit_successor_status_tests {
+    use super::{AppReInitSuccessorStatus, REINIT_SUCCESSOR_NOTICE_DELAY_SECS};
+    use cgka_traits::GroupId;
+    use storage_sqlite::StoredReInitSuccessorWait;
+
+    const SETTLED_AT: u64 = 1_000_000;
+
+    fn wait(abandonment_deadline: u64) -> StoredReInitSuccessorWait {
+        StoredReInitSuccessorWait {
+            new_group_id: GroupId::new(vec![0x22; 16]),
+            settled_at: SETTLED_AT,
+            abandonment_deadline,
+            resumption_psk_erased: false,
+            dismissed: false,
+        }
+    }
+
+    /// The "successor group not received" notice (`features/group-reinit.md`)
+    /// comes after the notice delay, or as soon as the successor can no
+    /// longer arrive (secret erased, or an abandonment deadline that falls
+    /// before the delay ends), and a dismissal ends it. Catches a status
+    /// that shows the notice early, never shows it for an offer that lapsed,
+    /// or shows it again after the user dismissed it.
+    #[test]
+    fn successor_status_follows_the_notice_delay_erasure_and_dismissal() {
+        let notice_at = SETTLED_AT + REINIT_SUCCESSOR_NOTICE_DELAY_SECS;
+        let far_deadline = notice_at * 10;
+        let status = AppReInitSuccessorStatus::of;
+        assert_eq!(
+            status(&wait(far_deadline), notice_at - 1),
+            AppReInitSuccessorStatus::Awaiting
+        );
+        assert_eq!(
+            status(&wait(far_deadline), notice_at),
+            AppReInitSuccessorStatus::NotReceived
+        );
+        let erased = StoredReInitSuccessorWait {
+            resumption_psk_erased: true,
+            ..wait(far_deadline)
+        };
+        assert_eq!(
+            status(&erased, SETTLED_AT),
+            AppReInitSuccessorStatus::NotReceived
+        );
+        let early_deadline = SETTLED_AT + 60;
+        assert_eq!(
+            status(&wait(early_deadline), early_deadline),
+            AppReInitSuccessorStatus::NotReceived
+        );
+        let dismissed = StoredReInitSuccessorWait {
+            resumption_psk_erased: true,
+            dismissed: true,
+            ..wait(far_deadline)
+        };
+        assert_eq!(
+            status(&dismissed, notice_at),
+            AppReInitSuccessorStatus::Dismissed
         );
     }
 }

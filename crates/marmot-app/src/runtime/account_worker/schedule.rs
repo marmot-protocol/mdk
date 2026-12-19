@@ -61,6 +61,8 @@ pub(super) enum Job {
     HistoryDispatch,
     /// Out-of-band external ratchet-tree fetches and expiry sweeps.
     RatchetTreeFetch,
+    /// Outbound external ratchet-tree Blossom custody, repair, and expiry (`#3516` PR 5).
+    RatchetTreeCustody,
     /// Session maintenance (`run_due_maintenance`), at the earliest time its
     /// data gives (mdk#3265).
     SessionMaintenance,
@@ -69,7 +71,7 @@ pub(super) enum Job {
 }
 
 impl Job {
-    pub(super) const ALL: [Self; 16] = [
+    pub(super) const ALL: [Self; 17] = [
         Self::Recovery,
         Self::PostJoin,
         Self::AttachmentPass,
@@ -84,6 +86,7 @@ impl Job {
         Self::Push,
         Self::HistoryDispatch,
         Self::RatchetTreeFetch,
+        Self::RatchetTreeCustody,
         Self::SessionMaintenance,
         Self::RelayConfig,
     ];
@@ -104,6 +107,7 @@ impl Job {
             Self::Push => "push",
             Self::HistoryDispatch => "history_dispatch",
             Self::RatchetTreeFetch => "ratchet_tree_fetch",
+            Self::RatchetTreeCustody => "ratchet_tree_custody",
             Self::SessionMaintenance => "session_maintenance",
             Self::RelayConfig => "relay_config",
         }
@@ -212,15 +216,17 @@ impl Schedule {
     pub(super) fn next_at(&self, now: Instant, now_wall: u64) -> Option<Instant> {
         Job::ALL
             .into_iter()
-            .filter_map(|job| {
-                let state = self.get(job);
-                if state.woken {
-                    return Some(now);
-                }
-                let wall = state.wall.map(|at| wall_deadline(at, now_wall, now));
-                state.deadline.into_iter().chain(wall).min()
-            })
+            .filter_map(|job| self.next_for_job_at(job, now, now_wall))
             .min()
+    }
+
+    pub(super) fn next_for_job_at(&self, job: Job, now: Instant, now_wall: u64) -> Option<Instant> {
+        let state = self.get(job);
+        if state.woken {
+            return Some(now);
+        }
+        let wall = state.wall.map(|at| wall_deadline(at, now_wall, now));
+        state.deadline.into_iter().chain(wall).min()
     }
 
     /// Whether an event woke `job` and it has not run since.

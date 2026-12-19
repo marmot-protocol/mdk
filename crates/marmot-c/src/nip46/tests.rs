@@ -1,10 +1,14 @@
-use super::*;
+use crate::nip46::*;
+use crate::{MarmotClient, MarmotStatus};
 use futures::StreamExt;
+use marmot_uniffi::Nip46SessionFfi;
 use nostr::nips::{nip44, nip46::NostrConnectUri};
 use nostr::prelude::*;
 use nostr_sdk::prelude::ClientNotification;
 use serde_json::{Value, json};
+use std::ffi::c_char;
 use std::sync::Mutex;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use transport_nostr_adapter::network_proxy as process_proxy;
 
@@ -400,6 +404,90 @@ fn nip46_owner_and_review() {
         MarmotStatus::InvalidArgument
     );
     assert!(summary.is_null());
+    assert_eq!(
+        crate::status::take_last_error().as_deref(),
+        Some("NIP-46 session belongs to another client")
+    );
+    assert_eq!(
+        unsafe { marmot_nip46_register(other.0, std::ptr::null(), session.0) },
+        MarmotStatus::InvalidArgument
+    );
+    assert_eq!(
+        unsafe { marmot_nip46_register(client.0, std::ptr::null(), session.0) },
+        MarmotStatus::NullPointer
+    );
+    let mut onboarding = std::ptr::dangling_mut();
+    assert_eq!(
+        unsafe {
+            marmot_begin_nip46_onboarding(
+                other.0,
+                session.0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                0,
+                &mut onboarding,
+            )
+        },
+        MarmotStatus::InvalidArgument
+    );
+    assert!(onboarding.is_null());
+    assert_eq!(
+        unsafe {
+            marmot_begin_nip46_onboarding(
+                client.0,
+                session.0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                0x80,
+                &mut onboarding,
+            )
+        },
+        MarmotStatus::InvalidArgument
+    );
+    assert!(onboarding.is_null());
+    assert_eq!(
+        unsafe {
+            marmot_begin_nip46_onboarding(
+                client.0,
+                session.0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                0,
+                &mut onboarding,
+            )
+        },
+        MarmotStatus::ExternalSignerUnavailable
+    );
+    assert!(onboarding.is_null());
+    assert_eq!(
+        unsafe {
+            marmot_begin_nip46_onboarding(
+                client.0,
+                session.0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                0,
+                std::ptr::null_mut(),
+            )
+        },
+        MarmotStatus::NullPointer
+    );
     let account = std::ffi::CString::new("unknown").unwrap();
     assert_eq!(
         unsafe { marmot_nip46_register(other.0, account.as_ptr(), session.0) },
@@ -438,9 +526,11 @@ fn nip46_owner_and_review() {
 #[cfg(feature = "alloc-audit")]
 #[test]
 fn nip46_status_deep_free() {
+    use marmot_uniffi::{Nip46StateFfi, Nip46StatusFfi};
+
     let _audit = crate::memory::audit::test_lock();
     let before = crate::memory::audit::live_allocations();
-    let auth = memory::boxed(MarmotNip46Status::from(Nip46StatusFfi {
+    let auth = crate::memory::boxed(MarmotNip46Status::from(Nip46StatusFfi {
         state: Nip46StateFfi::Approval,
         last_error: None,
         auth_url: Some("https://signer.example/approve".into()),
@@ -464,14 +554,12 @@ fn nip46_live_lifecycle() {
         .enable_all()
         .build()
         .unwrap();
-    let relay = nostr_relay_builder::LocalRelay::new(
-        nostr_relay_builder::RelayBuilder::default().rate_limit(
-            nostr_relay_builder::builder::RateLimit {
-                notes_per_minute: 1_000,
-                ..Default::default()
-            },
-        ),
-    );
+    let relay = nostr_sdk::local_relay::LocalRelay::builder()
+        .rate_limit(nostr_sdk::local_relay::RateLimit {
+            notes_per_minute: 1_000,
+            ..Default::default()
+        })
+        .build();
     peer_runtime.block_on(relay.run()).unwrap();
     let url = peer_runtime.block_on(relay.url()).to_string();
     let remote = keys(2);
@@ -667,7 +755,7 @@ fn nip46_live_lifecycle() {
         unsafe { account_snapshot(&client) },
         (user.public_key().to_hex(), true, false)
     );
-    for expected in [450, 30_443] {
+    for expected in [450, 490, 30_443] {
         assert!(
             observed
                 .lock()

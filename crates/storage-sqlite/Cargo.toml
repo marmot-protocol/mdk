@@ -55,3 +55,6 @@ test-support = ["rusqlite/backup"]
 [[example]]
 name = "media_store_bench"
 required-features = ["media-store-benchmarks"]
+
+[lints]
+workspace = true

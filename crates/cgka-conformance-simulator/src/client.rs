@@ -11,8 +11,10 @@ use crate::pending_work::{ClientStructuralProgress, PendingWorkObservation};
 use crate::scenario_input_ledger::{
     ScenarioInputKind, ScenarioInputLedgerEntry, ScenarioInputMetadata, ScenarioInputTracker,
 };
+use cgka_engine::Ciphersuite;
 use cgka_engine::account_identity_proof::{
-    AccountIdentityProofRequest, AccountIdentityProofSigner,
+    AccountIdentityProofRequest, AccountIdentityProofSigner, AccountIdentityProofV3Request,
+    AccountIdentityProofV3Signer, MlDsa44ProofKeyPair,
 };
 use cgka_engine::canonicalization::{CanonicalizationPolicy, CanonicalizationResult};
 use cgka_engine::conformance_snapshot::ConformanceStructuralProgressSnapshot;
@@ -20,8 +22,10 @@ use cgka_engine::engine_metrics::{EngineMetricsSnapshot, HistogramSnapshot};
 use cgka_engine::feature_registry::FeatureRegistry;
 use cgka_engine::{ConvergenceClock, Engine, EngineBuilder};
 use cgka_traits::app_components::{
-    ACCOUNT_DEVICES_COMPONENT_ID, AppComponentData, GROUP_ADMIN_POLICY_COMPONENT_ID,
-    NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1, default_group_components, encode_nostr_routing_v1,
+    ACCOUNT_DEVICES_COMPONENT_ID, AppComponentData, DEVICE_ROSTER_COMPONENT_ID,
+    GROUP_ADMIN_POLICY_COMPONENT_ID, GROUP_REINIT_COMPONENT_ID, ML_DSA_44_PUBLIC_KEY_LEN,
+    ML_DSA_44_SIGNATURE_LEN, NOSTR_ROUTING_COMPONENT_ID, NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
+    NostrRoutingV1, default_group_components, encode_nostr_routing_v1,
 };
 use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
 use cgka_traits::engine::{
@@ -46,7 +50,7 @@ use cgka_traits::transport::{TransportEnvelope, TransportMessage};
 use cgka_traits::types::{EpochId, GroupId, MemberId, MessageId};
 use cgka_traits::{ConvergenceCutoffCause, ConvergencePassPhase, DurableConvergencePass};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -54,6 +58,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use storage_sqlite::{SqlCipherKey, SqliteAccountStorage, SqliteStorageOptions};
 use transport_nostr_peeler::{NostrInboxSealer, NostrMlsPeeler};
+
+/// Marmot's post-quantum MLS ciphersuite (`0x0020`, X-Wing + ML-DSA-44).
+pub const POST_QUANTUM_CIPHERSUITE: Ciphersuite =
+    Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
 
 const STORAGE_MODE_ENV: &str = "MDK_CONFORMANCE_SQLITE_STORAGE";
 const TEMP_FILE_KEY: &str = "marmot-conformance-sqlite-temp-key";
@@ -80,6 +88,18 @@ pub struct HarnessClient {
     deferred_peel_limits_override: Option<(usize, usize, usize)>,
     /// Whether this client's build advertises `marmot.group.account-devices.v1`.
     account_devices_supported: bool,
+    /// Whether this client's build advertises `marmot.account.device-roster.v1`.
+    device_roster_supported: bool,
+    /// Whether this client's build advertises `marmot.group.reinit.v1`.
+    reinit_supported: bool,
+    /// Whether this client's build advertises `marmot.transport.nostr.welcome-wrap-key.v1`.
+    welcome_wrap_key_supported: bool,
+    /// Whether this client wires a hybrid `0x8011` (`account-identity-proof-v3`) signer.
+    account_identity_proof_v3_supported: bool,
+    /// Optional primary MLS ciphersuite configured on the wrapped engine.
+    ciphersuite: Option<Ciphersuite>,
+    /// Optional explicit ciphersuite list configured on the wrapped engine.
+    supported_ciphersuites: Option<Vec<Ciphersuite>>,
     completed_replay_probe_count: u64,
     completed_engine_metrics: EngineMetricsSnapshot,
     virtual_time_tick_enabled: bool,
@@ -808,7 +828,9 @@ mod tests {
                     keys: client.signer.clone(),
                 }))
                 .protocol_profile(ProtocolProfile::Current)
-                .supported_app_components(harness_supported_app_components(false))
+                .supported_app_components(harness_supported_app_components(
+                    false, false, false, false,
+                ))
                 .peeler(Box::new(OpaquePeeler(NostrMlsPeeler::default())))
                 .build()
                 .unwrap(),
@@ -1354,6 +1376,12 @@ pub struct ClientBuilder {
     replay_probe_budget_override: Option<u64>,
     deferred_peel_limits_override: Option<(usize, usize, usize)>,
     account_devices_supported: bool,
+    device_roster_supported: bool,
+    reinit_supported: bool,
+    welcome_wrap_key_supported: bool,
+    account_identity_proof_v3_supported: bool,
+    ciphersuite: Option<Ciphersuite>,
+    supported_ciphersuites: Option<Vec<Ciphersuite>>,
     #[cfg(test)]
     welcome_wrap_refusal: Option<Arc<AtomicBool>>,
 }
@@ -1504,6 +1532,12 @@ impl ClientBuilder {
             replay_probe_budget_override: None,
             deferred_peel_limits_override: None,
             account_devices_supported: false,
+            device_roster_supported: false,
+            reinit_supported: false,
+            welcome_wrap_key_supported: false,
+            account_identity_proof_v3_supported: false,
+            ciphersuite: None,
+            supported_ciphersuites: None,
             #[cfg(test)]
             welcome_wrap_refusal: None,
         }
@@ -1556,6 +1590,58 @@ impl ClientBuilder {
     pub fn account_devices_supported(mut self, supported: bool) -> Self {
         self.account_devices_supported = supported;
         self
+    }
+
+    /// Advertise `marmot.account.device-roster.v1` (`0x800e`).
+    pub fn device_roster_supported(mut self, supported: bool) -> Self {
+        self.device_roster_supported = supported;
+        self
+    }
+
+    /// Advertise `marmot.group.reinit.v1` (`0x8010`).
+    pub fn reinit_supported(mut self, supported: bool) -> Self {
+        self.reinit_supported = supported;
+        self
+    }
+
+    /// Advertise `marmot.transport.nostr.welcome-wrap-key.v1` (`0x8014`).
+    pub fn welcome_wrap_key_supported(mut self, supported: bool) -> Self {
+        self.welcome_wrap_key_supported = supported;
+        self
+    }
+
+    /// Wire a deterministic hybrid `0x8011` (`account-identity-proof-v3`) signer
+    /// for this client's KeyPackages and leaves.
+    pub fn account_identity_proof_v3_supported(mut self, supported: bool) -> Self {
+        self.account_identity_proof_v3_supported = supported;
+        self
+    }
+
+    /// Select the primary/default MLS ciphersuite passed to `EngineBuilder`.
+    pub fn ciphersuite(mut self, cs: Ciphersuite) -> Self {
+        self.ciphersuite = Some(cs);
+        self
+    }
+
+    /// Override the supported MLS ciphersuite list passed to `EngineBuilder`.
+    pub fn supported_ciphersuites(mut self, suites: Vec<Ciphersuite>) -> Self {
+        self.supported_ciphersuites = Some(suites);
+        self
+    }
+
+    /// Configure the native post-quantum `Current` profile defaults:
+    /// primary `0x0020`, supported `[0x0001, 0x0020]`, `0x8010` ReInit,
+    /// `0x8014` Welcome wrap key, and hybrid `0x8011` account-identity proofs.
+    pub fn current_pq_defaults(self) -> Self {
+        self.protocol_profile(ProtocolProfile::Current)
+            .ciphersuite(POST_QUANTUM_CIPHERSUITE)
+            .supported_ciphersuites(vec![
+                cgka_engine::DEFAULT_CIPHERSUITE,
+                POST_QUANTUM_CIPHERSUITE,
+            ])
+            .reinit_supported(true)
+            .welcome_wrap_key_supported(true)
+            .account_identity_proof_v3_supported(true)
     }
 
     #[cfg(feature = "test-policy-overrides")]
@@ -1611,6 +1697,12 @@ impl ClientBuilder {
                 replay_probe_budget_override: self.replay_probe_budget_override,
                 deferred_peel_limits_override: self.deferred_peel_limits_override,
                 account_devices_supported: self.account_devices_supported,
+                device_roster_supported: self.device_roster_supported,
+                reinit_supported: self.reinit_supported,
+                welcome_wrap_key_supported: self.welcome_wrap_key_supported,
+                account_identity_proof_v3_supported: self.account_identity_proof_v3_supported,
+                ciphersuite: self.ciphersuite,
+                supported_ciphersuites: self.supported_ciphersuites.as_deref(),
             },
         );
         let bus_id = bus.attach(MemberId::new(self.identity.clone()));
@@ -1630,6 +1722,12 @@ impl ClientBuilder {
             replay_probe_budget_override: self.replay_probe_budget_override,
             deferred_peel_limits_override: self.deferred_peel_limits_override,
             account_devices_supported: self.account_devices_supported,
+            device_roster_supported: self.device_roster_supported,
+            reinit_supported: self.reinit_supported,
+            welcome_wrap_key_supported: self.welcome_wrap_key_supported,
+            account_identity_proof_v3_supported: self.account_identity_proof_v3_supported,
+            ciphersuite: self.ciphersuite,
+            supported_ciphersuites: self.supported_ciphersuites,
             completed_replay_probe_count: 0,
             completed_engine_metrics: EngineMetricsSnapshot::default(),
             virtual_time_tick_enabled: false,
@@ -1663,6 +1761,12 @@ struct HarnessEngineOptions<'a> {
     replay_probe_budget_override: Option<u64>,
     deferred_peel_limits_override: Option<(usize, usize, usize)>,
     account_devices_supported: bool,
+    device_roster_supported: bool,
+    reinit_supported: bool,
+    welcome_wrap_key_supported: bool,
+    account_identity_proof_v3_supported: bool,
+    ciphersuite: Option<Ciphersuite>,
+    supported_ciphersuites: Option<&'a [Ciphersuite]>,
 }
 
 fn build_harness_engine(
@@ -1696,10 +1800,24 @@ fn build_harness_engine(
         .feature_registry(registry.clone())
         .supported_app_components(harness_supported_app_components(
             options.account_devices_supported,
+            options.device_roster_supported,
+            options.reinit_supported,
+            options.welcome_wrap_key_supported,
         ))
         .peeler(peeler)
         .maintenance_sources(clock, entropy)
         .recorder(Box::new(CapturingRecorder::new(audit_capture.clone())));
+    if options.account_identity_proof_v3_supported {
+        builder = builder.account_identity_proof_v3_signer(Arc::new(
+            NostrAccountIdentityProofV3Signer::from_keys(signer),
+        ));
+    }
+    if let Some(ciphersuite) = options.ciphersuite {
+        builder = builder.ciphersuite(ciphersuite);
+    }
+    if let Some(suites) = options.supported_ciphersuites {
+        builder = builder.supported_ciphersuites(suites.iter().copied());
+    }
     #[cfg(debug_assertions)]
     if protocol_profile == ProtocolProfile::Legacy {
         builder = builder.legacy_compatibility_profile();
@@ -1751,11 +1869,25 @@ fn deterministic_nostr_keys(seed: &[u8]) -> nostr::prelude::Keys {
     }
 }
 
-fn harness_supported_app_components(account_devices_supported: bool) -> Vec<u16> {
+fn harness_supported_app_components(
+    account_devices_supported: bool,
+    device_roster_supported: bool,
+    reinit_supported: bool,
+    welcome_wrap_key_supported: bool,
+) -> Vec<u16> {
     let mut components = default_group_components();
     components.insert(NOSTR_ROUTING_COMPONENT_ID);
     if account_devices_supported {
         components.insert(ACCOUNT_DEVICES_COMPONENT_ID);
+    }
+    if device_roster_supported {
+        components.insert(DEVICE_ROSTER_COMPONENT_ID);
+    }
+    if reinit_supported {
+        components.insert(GROUP_REINIT_COMPONENT_ID);
+    }
+    if welcome_wrap_key_supported {
+        components.insert(NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID);
     }
     components.into_iter().collect()
 }
@@ -1828,6 +1960,48 @@ impl AccountIdentityProofSigner for NostrAccountIdentityProofSigner {
     }
 }
 
+#[derive(Clone)]
+struct NostrAccountIdentityProofV3Signer {
+    keys: nostr::prelude::Keys,
+    pq: MlDsa44ProofKeyPair,
+}
+
+impl NostrAccountIdentityProofV3Signer {
+    fn from_keys(keys: &nostr::prelude::Keys) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(b"marmot-cgka-conformance-mldsa44-v1");
+        hasher.update(keys.secret_key().as_secret_bytes());
+        let seed: [u8; 32] = hasher.finalize().into();
+        Self {
+            keys: keys.clone(),
+            pq: MlDsa44ProofKeyPair::from_seed(seed),
+        }
+    }
+}
+
+impl AccountIdentityProofV3Signer for NostrAccountIdentityProofV3Signer {
+    fn pq_public_key(&self) -> [u8; ML_DSA_44_PUBLIC_KEY_LEN] {
+        self.pq.public_key()
+    }
+
+    fn sign_classical_v3_proof(
+        &self,
+        request: &AccountIdentityProofV3Request,
+    ) -> Result<[u8; 64], String> {
+        if self.keys.public_key().to_bytes().as_slice() != request.account_identity.as_slice() {
+            return Err("request account identity does not match harness Nostr key".into());
+        }
+        let event = request
+            .proof_event()
+            .and_then(|event| event.finalize(&self.keys).map_err(|err| err.to_string()))?;
+        request.signature_from_signed_event(event)
+    }
+
+    fn sign_pq_v3_proof(&self, tbs: &[u8]) -> Result<[u8; ML_DSA_44_SIGNATURE_LEN], String> {
+        self.pq.sign_hedged(tbs, &cgka_traits::OsEntropy)
+    }
+}
+
 pub(crate) fn logical_label_for_member_id(bytes: &[u8]) -> Option<String> {
     logical_identity_labels()
         .lock()
@@ -1866,7 +2040,7 @@ fn logical_label_from_seed(seed: &[u8]) -> Option<String> {
 }
 
 impl HarnessClient {
-    pub(crate) fn select_default_group(&mut self, group_id: GroupId) {
+    pub fn select_default_group(&mut self, group_id: GroupId) {
         self.default_group = Some(group_id);
     }
     pub fn engine(&self) -> &Engine<SqliteAccountStorage> {
@@ -2023,6 +2197,12 @@ impl HarnessClient {
                 replay_probe_budget_override: self.replay_probe_budget_override,
                 deferred_peel_limits_override: self.deferred_peel_limits_override,
                 account_devices_supported: self.account_devices_supported,
+                device_roster_supported: self.device_roster_supported,
+                reinit_supported: self.reinit_supported,
+                welcome_wrap_key_supported: self.welcome_wrap_key_supported,
+                account_identity_proof_v3_supported: self.account_identity_proof_v3_supported,
+                ciphersuite: self.ciphersuite,
+                supported_ciphersuites: self.supported_ciphersuites.as_deref(),
             },
         );
         engine
@@ -2221,6 +2401,76 @@ impl HarnessClient {
         self.release_unconsumed_scenario_input_on_err(result)
     }
 
+    pub async fn fresh_key_package_for_ciphersuite(
+        &mut self,
+        ciphersuite: Ciphersuite,
+    ) -> KeyPackage {
+        self.try_fresh_key_package_for_ciphersuite(ciphersuite)
+            .await
+            .expect("kp for ciphersuite")
+    }
+
+    pub(crate) async fn try_fresh_key_package_for_ciphersuite(
+        &mut self,
+        ciphersuite: Ciphersuite,
+    ) -> Result<KeyPackage, EngineError> {
+        let result = self
+            .engine_mut()
+            .fresh_key_package_for_ciphersuite(ciphersuite)
+            .map(key_package_with_harness_source);
+        self.release_unconsumed_scenario_input_on_err(result)
+    }
+
+    /// Create a group explicitly under `ciphersuite` (for founding native
+    /// `0x0020` groups without changing the engine's default ciphersuite).
+    pub async fn create_group_with_ciphersuite(
+        &mut self,
+        name: &str,
+        invitees: Vec<KeyPackage>,
+        required_features: Vec<cgka_traits::capabilities::Feature>,
+        initial_admins: Vec<MemberId>,
+        ciphersuite: Ciphersuite,
+    ) -> (GroupId, Option<PendingStateRef>) {
+        self.try_create_group_with_ciphersuite(
+            name,
+            invitees,
+            required_features,
+            initial_admins,
+            ciphersuite,
+        )
+        .await
+        .expect("create_group_with_ciphersuite")
+    }
+
+    pub(crate) async fn try_create_group_with_ciphersuite(
+        &mut self,
+        name: &str,
+        invitees: Vec<KeyPackage>,
+        required_features: Vec<cgka_traits::capabilities::Feature>,
+        initial_admins: Vec<MemberId>,
+        ciphersuite: Ciphersuite,
+    ) -> Result<(GroupId, Option<PendingStateRef>), EngineError> {
+        let result = self
+            .try_create_group_inner(
+                name,
+                invitees,
+                required_features,
+                initial_admins,
+                Some(ciphersuite),
+            )
+            .await;
+        self.release_unconsumed_scenario_input_on_err(result)
+    }
+
+    /// Live MLS ciphersuite for the default group.
+    pub fn group_ciphersuite(&self) -> Result<Ciphersuite, EngineError> {
+        let gid = self
+            .default_group
+            .clone()
+            .ok_or_else(Self::missing_default_group)?;
+        self.engine().group_ciphersuite(&gid)
+    }
+
     /// Create a new group with the given members + features.
     pub async fn create_group(
         &mut self,
@@ -2309,15 +2559,33 @@ impl HarnessClient {
         required_features: Vec<cgka_traits::capabilities::Feature>,
         initial_admins: Vec<MemberId>,
     ) -> Result<(GroupId, Option<PendingStateRef>), EngineError> {
+        self.try_create_group_inner(name, invitees, required_features, initial_admins, None)
+            .await
+    }
+
+    async fn try_create_group_inner(
+        &mut self,
+        name: &str,
+        invitees: Vec<KeyPackage>,
+        required_features: Vec<cgka_traits::capabilities::Feature>,
+        initial_admins: Vec<MemberId>,
+        explicit_ciphersuite: Option<Ciphersuite>,
+    ) -> Result<(GroupId, Option<PendingStateRef>), EngineError> {
         let routing_component = harness_nostr_routing_component(&self.identity, name);
-        let res = self.engine_mut().create_group(CreateGroupRequest {
+        let req = CreateGroupRequest {
             name: name.into(),
             description: "".into(),
             members: invitees,
             required_features,
             app_components: vec![routing_component],
             initial_admins,
-        })?;
+        };
+        let res = match explicit_ciphersuite {
+            Some(ciphersuite) => self
+                .engine_mut()
+                .create_group_with_ciphersuite(req, ciphersuite)?,
+            None => self.engine_mut().create_group(req)?,
+        };
         let (gid, pending, welcomes) = match res {
             (gid, SendResult::GroupCreated { pending, welcomes }) => (gid, Some(pending), welcomes),
             (gid, SendResult::FoundingGroupCreated { welcomes }) => (gid, None, welcomes),
@@ -2382,6 +2650,7 @@ impl HarnessClient {
             };
             sealed.push(SealedWelcome {
                 local_id: welcome.local_id.clone(),
+                rewrap_material: None,
                 message,
             });
         }
@@ -2427,6 +2696,7 @@ impl HarnessClient {
             Arc::new(self.signer.clone()),
             Arc::new(cgka_traits::SystemWallClock),
         )
+        .with_welcome_wrap_key_source(Arc::new(self.storage().clone()))
     }
 
     pub(crate) async fn try_confirm(
@@ -2721,6 +2991,135 @@ impl HarnessClient {
         self.account_devices_supported = supported;
     }
 
+    /// Update PQ/ReInit/0x8011/0x8014 capability configuration for the next
+    /// `restart()`.
+    pub fn configure_pq_capabilities(
+        &mut self,
+        ciphersuite: Option<Ciphersuite>,
+        supported_ciphersuites: Option<Vec<Ciphersuite>>,
+        reinit_supported: Option<bool>,
+        welcome_wrap_key_supported: Option<bool>,
+        account_identity_proof_v3_supported: Option<bool>,
+    ) {
+        if let Some(ciphersuite) = ciphersuite {
+            self.ciphersuite = Some(ciphersuite);
+        }
+        if let Some(supported) = supported_ciphersuites {
+            self.supported_ciphersuites = Some(supported);
+        }
+        if let Some(supported) = reinit_supported {
+            self.reinit_supported = supported;
+        }
+        if let Some(supported) = welcome_wrap_key_supported {
+            self.welcome_wrap_key_supported = supported;
+        }
+        if let Some(supported) = account_identity_proof_v3_supported {
+            self.account_identity_proof_v3_supported = supported;
+        }
+    }
+
+    /// Broadcast a `kind 462` ReInit KeyPackage request on the default group.
+    pub fn try_send_reinit_key_package_request(
+        &mut self,
+        target_ciphersuite: Ciphersuite,
+    ) -> Result<(), EngineError> {
+        let gid = self
+            .default_group
+            .clone()
+            .ok_or_else(Self::missing_default_group)?;
+        match self
+            .engine_mut()
+            .send_reinit_key_package_request(&gid, target_ciphersuite, None)?
+        {
+            SendResult::ApplicationMessage { msg, .. } => {
+                self.broadcast_transport(msg);
+                Ok(())
+            }
+            other => Err(EngineError::Backend(format!(
+                "expected ApplicationMessage from send_reinit_key_package_request, got {}",
+                send_result_kind(&other)
+            ))),
+        }
+    }
+
+    /// Respond with `kind 463` ReInit KeyPackage offers for any `kind 462`
+    /// requests observed in pending events on the default group.
+    pub fn try_respond_to_reinit_requests(&mut self) -> Result<usize, EngineError> {
+        let gid = self
+            .default_group
+            .clone()
+            .ok_or_else(Self::missing_default_group)?;
+        let mut responded = 0usize;
+        let mut kept = Vec::with_capacity(self.pending_events.len());
+        let mut events = std::mem::take(&mut self.pending_events).into_iter();
+        while let Some(event) = events.next() {
+            let reinit_req = match &event {
+                GroupEvent::MessageReceived {
+                    group_id,
+                    sender,
+                    sender_leaf_index: Some(leaf_index),
+                    payload,
+                    ..
+                } if *group_id == gid => MarmotAppEvent::decode(payload)
+                    .ok()
+                    .filter(|app| app.kind == cgka_engine::reinit::KIND_REINIT_KEY_PACKAGE_REQUEST)
+                    .map(|app| (sender.clone(), *leaf_index, app)),
+                _ => None,
+            };
+            if let Some((sender, leaf_index, app)) = reinit_req {
+                match self
+                    .engine_mut()
+                    .respond_to_reinit_request(&gid, leaf_index, &sender, &app)
+                {
+                    Ok(Some(SendResult::ApplicationMessage { msg, .. })) => {
+                        self.broadcast_transport(msg);
+                        responded += 1;
+                    }
+                    Ok(_) => {
+                        kept.push(event);
+                    }
+                    Err(err) => {
+                        kept.push(event);
+                        kept.extend(events);
+                        self.pending_events = kept;
+                        return Err(err);
+                    }
+                }
+            } else {
+                kept.push(event);
+            }
+        }
+        self.pending_events = kept;
+        Ok(responded)
+    }
+
+    /// Stage a Phase-1 `ReInit` Commit on the default group, registering its
+    /// pending publication and scenario input like any other group evolution.
+    pub async fn try_prepare_reinit_commit(
+        &mut self,
+        target_ciphersuite: Ciphersuite,
+    ) -> Result<PendingStateRef, EngineError> {
+        let result = self
+            .try_prepare_reinit_commit_inner(target_ciphersuite)
+            .await;
+        self.release_unconsumed_scenario_input_on_err(result)
+    }
+
+    async fn try_prepare_reinit_commit_inner(
+        &mut self,
+        target_ciphersuite: Ciphersuite,
+    ) -> Result<PendingStateRef, EngineError> {
+        let gid = self
+            .default_group
+            .clone()
+            .ok_or_else(Self::missing_default_group)?;
+        let result = self
+            .engine_mut()
+            .prepare_reinit_commit(&gid, target_ciphersuite, None)?;
+        self.publish_group_evolution(result, &gid, "prepare_reinit_commit")
+            .await
+    }
+
     /// Stage the Commit that adds `marmot.group.account-devices.v1` to the
     /// default group's required app components.
     pub async fn try_require_account_devices(&mut self) -> Result<PendingStateRef, EngineError> {
@@ -2783,7 +3182,7 @@ impl HarnessClient {
     /// Send a same-account Commit that removes the devices with
     /// `leaf_signature_keys`, other devices of this client's account
     /// (`SendIntent::RemoveOwnAccountDevices`).
-    pub(crate) async fn try_remove_own_account_devices(
+    pub async fn try_remove_own_account_devices(
         &mut self,
         leaf_signature_keys: Vec<Vec<u8>>,
     ) -> Result<PendingStateRef, EngineError> {
@@ -3122,11 +3521,94 @@ impl HarnessClient {
         outcomes
     }
 
+    /// Broadcast an engine-produced [`TransportMessage`] over the attached bus.
+    pub fn broadcast_transport(&self, msg: TransportMessage) {
+        self.bus.send(self.bus_id, msg);
+    }
+
+    /// Seal and bind `ReInit` Phase-2 `OutboundWelcome` bundles and broadcast them on the bus.
+    /// Welcomes that carry the ratchet tree by reference release its blob, as
+    /// a session's founding seal does; receivers here take the tree out of
+    /// band ([`Self::tick_ingest_only_with_ratchet_tree`]).
+    pub async fn publish_reinit_welcomes(
+        &mut self,
+        phase2: &cgka_engine::reinit::ReInitPhase2Output,
+    ) -> Result<Vec<TransportMessage>, EngineError> {
+        use cgka_traits::maintenance::WallClock as _;
+        let now = cgka_traits::SystemWallClock.now().0;
+        let blobs = self
+            .engine()
+            .unsealed_owed_welcomes_with_refs_for_group(&phase2.new_group_id)?
+            .into_iter()
+            .filter_map(|(_, pending)| pending.map(|pending| pending.blob_sha256))
+            .collect::<BTreeSet<_>>();
+        let releases = blobs
+            .into_iter()
+            .map(|blob| (blob, now, now.saturating_add(86_400)))
+            .collect::<Vec<_>>();
+        let sealer = self.sealer();
+        let mut sealed = Vec::with_capacity(phase2.welcomes.len());
+        for welcome in &phase2.welcomes {
+            sealed.push(SealedWelcome {
+                local_id: welcome.local_id.clone(),
+                rewrap_material: None,
+                message: self
+                    .seal_welcome(&sealer, welcome)
+                    .await
+                    .map_err(EngineError::Peeler)?,
+            });
+        }
+        self.engine_mut()
+            .bind_sealed_ratchet_tree_welcomes(&sealed, &releases, None)?;
+        let messages: Vec<TransportMessage> =
+            sealed.into_iter().map(|sealed| sealed.message).collect();
+        for msg in &messages {
+            self.bus.send(self.bus_id, msg.clone());
+        }
+        Ok(messages)
+    }
+
+    /// Phase 2 of `old_group_id` as its primary creator, with the ratchet tree
+    /// inline, or by reference to a blob whose Blossom upload this stands in
+    /// for.
+    pub fn complete_reinit_phase2(
+        &mut self,
+        old_group_id: &GroupId,
+        inline_ratchet_tree: bool,
+    ) -> Result<cgka_engine::reinit::ReInitPhase2Output, EngineError> {
+        if inline_ratchet_tree {
+            return self.engine_mut().complete_reinit_phase2(old_group_id);
+        }
+        let prepared = self
+            .engine_mut()
+            .prepare_reinit_phase2_reference(old_group_id)?;
+        let blob_sha256 = *prepared.blob_sha256();
+        let locator =
+            cgka_traits::ratchet_tree_reference::RatchetTreeLocator::canonical_blossom_v1(
+                "https://blossom.simulator.test",
+                &blob_sha256,
+            )
+            .map_err(|error| EngineError::Other(error.into()))?;
+        self.engine()
+            .attach_staged_ratchet_tree_locators(&blob_sha256, &[locator])?;
+        self.engine_mut()
+            .commit_prepared_reinit_phase2(prepared, None)
+    }
+
     /// Ingest every message in the mailbox without running convergence.
     ///
     /// Production clients defer commit application to a scheduled convergence
     /// pass; this helper models that ingest-only boundary.
     pub async fn tick_ingest_only(&mut self) -> Vec<Result<IngestOutcome, EngineError>> {
+        self.tick_ingest_only_with_ratchet_tree(None).await
+    }
+
+    /// Ingest every message in the mailbox without running convergence, attaching
+    /// an optional out-of-band ratchet tree to sealed Welcome deliveries.
+    pub async fn tick_ingest_only_with_ratchet_tree(
+        &mut self,
+        ratchet_tree: Option<&[u8]>,
+    ) -> Vec<Result<IngestOutcome, EngineError>> {
         let inbound = self.bus.mailbox(self.bus_id);
         let mut outcomes = Vec::with_capacity(inbound.len());
         for msg in inbound {
@@ -3134,7 +3616,8 @@ impl HarnessClient {
             let result = match self.engine_mut().ingest(msg.clone()) {
                 Ok(IngestOutcome::InboxSealed) => {
                     let unsealed = self.sealer().unseal(&msg).await;
-                    self.engine_mut().ingest_unsealed(msg, unsealed)
+                    self.engine_mut()
+                        .ingest_unsealed_with_ratchet_tree(msg, unsealed, ratchet_tree)
                 }
                 result => result,
             };
@@ -3852,7 +4335,14 @@ impl HarnessClient {
                     via_welcome,
                     ..
                 } => {
-                    if self.default_group.is_none() {
+                    let supersedes_default = self.default_group.as_ref().is_some_and(|current| {
+                        self.engine()
+                            .group_record(group_id)
+                            .ok()
+                            .and_then(|record| record.reinit_origin)
+                            .is_some_and(|origin| origin.old_group_id == *current)
+                    });
+                    if self.default_group.is_none() || supersedes_default {
                         self.default_group = Some(group_id.clone());
                     }
                     delivered_application_events.push(via_welcome.clone());

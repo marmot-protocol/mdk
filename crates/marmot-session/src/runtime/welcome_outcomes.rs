@@ -176,6 +176,18 @@ where
     /// Welcome that existed before this device kept records (an upgrade) gets
     /// none, is never listed, and is delivered as before.
     pub(super) fn record_new_welcomes(&self, welcome_ids: &[cgka_traits::MessageId]) {
+        for record in self.insert_new_welcome_delivery_records(welcome_ids) {
+            self.queue_welcome_delivery_change(&record);
+        }
+    }
+
+    /// Best-effort insert of missing Welcome delivery records without emitting
+    /// in-memory notifications yet, so callers batching this inside a larger
+    /// storage transaction can queue notifications only after commit.
+    pub(super) fn insert_new_welcome_delivery_records(
+        &self,
+        welcome_ids: &[cgka_traits::MessageId],
+    ) -> Vec<WelcomeDeliveryRecord> {
         let mut new: Vec<(GroupId, Vec<WelcomeDeliveryRecord>)> = Vec::new();
         for welcome_id in welcome_ids {
             match self.new_welcome_delivery_record(welcome_id) {
@@ -191,21 +203,21 @@ where
                 // does. It is then delivered as usual but never listed.
                 Err(error) => {
                     log_unrecorded_welcome_delivery(&error);
-                    return;
+                    return Vec::new();
                 }
             }
         }
+        let mut inserted = Vec::new();
         for (group_id, records) in new {
             match self
                 .session
                 .insert_missing_welcome_delivery_records(&group_id, &records)
             {
-                Ok(()) => records
-                    .iter()
-                    .for_each(|record| self.queue_welcome_delivery_change(record)),
+                Ok(()) => inserted.extend(records),
                 Err(error) => log_unrecorded_welcome_delivery(&error.into()),
             }
         }
+        inserted
     }
 
     /// Count a publish of the Welcome `welcome_id` that found no route to the
@@ -470,7 +482,8 @@ pub(super) fn record_pass(
         record.attempts = record.attempts.saturating_add(1);
         record.last_attempt_at = Some(now);
     }
-    record.last_problem = relay_problem(relays, fanout.required_acks);
+    let all_refused_pow = all_refused_for_pow(fanout, pass.attempted, pass.report);
+    record.last_problem = relay_problem(relays, fanout.required_acks, all_refused_pow);
     record.relays = relays;
     if relays.accepted > 0 && record.accepted_at.is_none() {
         record.accepted_at = Some(now);
@@ -520,18 +533,53 @@ fn relay_refused(failure: &cgka_traits::TransportEndpointFailure) -> bool {
             .is_some_and(|category| category != TransportEndpointRejectionCategory::Error)
 }
 
+/// Whether at least one relay refused this pass and every refusing relay
+/// specifically rejected the Welcome for insufficient proof of work (`pow:`).
+fn all_refused_for_pow(
+    fanout: &DurableTransportFanout,
+    attempted: &[TransportEndpoint],
+    report: Option<&TransportPublishReport>,
+) -> bool {
+    let mut saw_refusal = false;
+    for target in &fanout.targets {
+        if target.state == TransportFanoutAttemptState::Accepted
+            || !attempted.contains(&target.endpoint)
+        {
+            continue;
+        }
+        let Some(failure) = report.and_then(|report| {
+            report
+                .failed
+                .iter()
+                .find(|failure| failure.endpoint == target.endpoint)
+        }) else {
+            continue;
+        };
+        if !relay_refused(failure) {
+            continue;
+        }
+        saw_refusal = true;
+        if failure.rejection_category != Some(TransportEndpointRejectionCategory::Pow) {
+            return false;
+        }
+    }
+    saw_refusal
+}
+
 /// Why a pass whose relays answered `counts` fell short of `required_acks`;
 /// `None` when enough relays stored the Welcome or none was refused or
 /// unreachable.
 fn relay_problem(
     counts: WelcomeRelayCounts,
     required_acks: usize,
+    all_refused_pow: bool,
 ) -> Option<WelcomeDeliveryProblem> {
     if usize::try_from(counts.accepted).unwrap_or(usize::MAX) >= required_acks.max(1) {
         return None;
     }
     match (counts.refused > 0, counts.unreachable > 0) {
         (true, true) => Some(WelcomeDeliveryProblem::Mixed),
+        (true, false) if all_refused_pow => Some(WelcomeDeliveryProblem::ProofOfWorkRequired),
         (true, false) => Some(WelcomeDeliveryProblem::RefusedByRelays),
         (false, true) => Some(WelcomeDeliveryProblem::RelaysUnreachable),
         (false, false) => None,
@@ -610,9 +658,14 @@ mod tests {
             ..WelcomeRelayCounts::default()
         };
         assert_eq!(
-            relay_problem(counts, 2),
+            relay_problem(counts, 2, false),
             Some(WelcomeDeliveryProblem::RefusedByRelays)
         );
-        assert_eq!(relay_problem(counts, 1), None);
+        assert_eq!(
+            relay_problem(counts, 2, true),
+            Some(WelcomeDeliveryProblem::ProofOfWorkRequired)
+        );
+        assert_eq!(relay_problem(counts, 1, false), None);
+        assert_eq!(relay_problem(counts, 1, true), None);
     }
 }

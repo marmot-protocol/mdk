@@ -6,8 +6,10 @@
 //! routing working for seeded groups, with a one-shot backfill for records
 //! predating the route table.
 
-// Tests read stored records and OpenMLS state directly (see the crate clippy.toml).
-#![allow(clippy::disallowed_methods)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "tests read stored records and OpenMLS state directly to assert what the engine persisted"
+)]
 
 use cgka_engine::feature_registry::FeatureRegistry;
 use cgka_engine::{Engine, EngineBuilder};
@@ -198,7 +200,12 @@ fn insert_marmot_group_without_openmls_state(
             local_copy_install_epoch: EpochId(0),
             self_removed_sibling_slots: Default::default(),
             local_copy_welcome_created_at: None,
+            local_copy_welcome_created_at_is_lower_bound: false,
             device_roster_departures: Vec::new(),
+            leaf_incarnations: Default::default(),
+            reinit_offers: Vec::new(),
+            reinitialized: None,
+            reinit_origin: None,
         })
         .expect("insert marmot group record without openmls state");
 }
@@ -1038,7 +1045,10 @@ fn rotated_route_is_retired_once_retention_window_passes() {
     let group_id = create_confirmed_group(&mut engine, true);
     rotate_route(&mut engine, &group_id, ROTATED);
 
-    // Both routes coexist through the overlap window right after rotation.
+    // At epoch five the retained window still includes the epoch-zero route.
+    for step in 2..=5 {
+        rename_group(&mut engine, &group_id, &format!("rename {step}"));
+    }
     assert_eq!(
         route_pairs(&storage),
         vec![
@@ -1047,12 +1057,7 @@ fn rotated_route_is_retired_once_retention_window_passes() {
         ]
     );
 
-    // Advance the tip past the retained-history window (pinned v1
-    // max_rewind_commits = 5); each commit apply refreshes the current
-    // route's stamp and retires rows the window moved past.
-    for step in 0..7 {
-        rename_group(&mut engine, &group_id, &format!("rename {step}"));
-    }
+    rename_group(&mut engine, &group_id, "epoch six");
     assert_eq!(
         route_pairs(&storage),
         vec![(ROTATED.to_vec(), group_id.clone())],

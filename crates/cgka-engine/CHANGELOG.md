@@ -2,6 +2,72 @@
 
 Unreleased entries wait as fragment files in `changelog.d/` until a release folds them in here.
 
+## 0.24.0 - 2026-12-17
+
+### Breaking changes
+
+- `cgka_engine::group_authority::GroupAuthorityFacts`: added `reinitialized: bool` reflecting terminal `ReInit` state (`Part of #3976`).
+- Removed `complete_reinit_phase2_with_ratchet_tree_mode`. Phase 2 by reference is now staged with `prepare_reinit_phase2_reference` (its encrypted tree blob stored before commit), committed with `commit_prepared_reinit_phase2` once the caller has attached locators, or dropped with `abort_prepared_reinit_phase2`; `measure_reinit_phase2_inline_welcomes` measures the inline Welcomes without committing. A crash between prepare and commit leaves `G_old`'s resumption PSK intact, and the next attempt discards the leftover state (#4191).
+- Removed `engine::ciphersuite_preference_rank`; creators now order suites by `ciphersuite_security_rank`, which moved from `reinit::` to the crate root (#4234).
+- Builds with `pq-ciphersuites-experimental` no longer accept `0x0021` or `0x0022` as configured ciphersuites: `validate_configured_ciphersuite` and `EngineBuilder` reject them with `UnsupportedCiphersuite` until they are supported end to end. Only `0x0001` and `0x0020` can be configured (#4234).
+- `measure_reinit_phase2_before_commit` takes the `ReInitAccountProofTransition` the Commit will use, so it measures the Commit `prepare_reinit_commit_with_account_proof_transition` stages (#4235).
+
+### Added
+
+- Added `Engine::forget_group_chain_local` to capture pending publish references and routes across an entire stitched `ReInit` lineage chain before executing a single storage wipe (`Part of #3976`).
+- Recorded authenticated `cgka_group_reinit_lineage` edges in `cgka-engine` strictly upon OpenMLS-verified `ReInit` + resumption PSK + `0x8010` for non-device groups (`!0x800e`), and enforced durable `reinit_successor` anti-rollback checks across hydration, `create_group`, and `do_join_welcome` even after terminal local wipe (`Part of #3976`).
+- `Engine::reinit_phase2_owed_group_ids` lists the settled `ReInit` predecessors whose Phase 2 this device still owes as primary creator; an empty automatic-upgrade countdown no longer keeps a maintenance row alive (`Part of #3976`).
+- Implemented `marmot.member.leaf-instance.v1` (`0x8013`) lifecycle management, `0xf2e3` (`marmot.feature.push_notifications.v2`) leaf capability advertisement + self-update extension refresh (`leaf_advertisement`), non-requireability enforcement in `GroupContext` / `RequiredCapabilities`, and canonical ratchet-tree `PushSignedRecordV2` `SignWithLabel` / `VerifyWithLabel` (`"MarmotPushRecordV2"`) in `push_v2` (`#4159`).
+- Added `CanonicalPushLeafV2`, `GroupPushV2Context`, and `Engine::group_push_v2_context` (with `group_push_v2_context_from_mls_group`) exposing the canonical ratchet tree's `0x8013` leaf instances, `0xf2e3` capability flags, `signature_key` SHA-256 digests, `0x8011` / PQ anti-downgrade flags, and rollback horizon (`max_rewind_commits`) (`#4159`, `marmot#460`).
+- `measure_reinit_phase2_before_commit` measures the Phase 2 Welcomes a `ReInit` would send, inline and with the ratchet tree by reference, before its Phase 1 Commit and without writing anything (#4199).
+- `is_post_quantum_ciphersuite`, `is_post_quantum_ciphersuite_id` and `known_secondary_ciphersuite_ids`, read from the one table of suites this build operates, which names suites by OpenMLS variant so a codepoint move follows the OpenMLS pin (#4234).
+- `reinit_upgrade_account_proof_transition`: the transition an upgrade should request, `RequireV3Only` when the target is post-quantum and every offer and this device carry a valid `0x8011` proof, `Preserve` otherwise (#4235).
+
+### Fixed
+
+- `Engine::forget_group_local` and `forget_group_chain_local` treat the `ReInit` offer sweep that follows the committed wipe as best-effort: a failing sweep logs a privacy-safe warning instead of reporting a failed forget that already happened (#4181).
+- Abandoning a `ReInit`'s Phase 2 (dismissed, past its deadline, or lapsed) deletes the staged successor's MLS state and condemns its unreleased ratchet-tree blob (#4199).
+- **Eliminated disk-backed guard snapshots on SQLite probes, duplicate post-apply anchor writes, and unbatched engine write transactions (`#4414`)**:
+  - `SnapshotRollbackGuard::contained` and `with_rewound_anchor` now run speculative/read-only probes inside rolled-back SQLite savepoints with zero `cgka_group_snapshots` writes when `StorageProvider::has_atomic_group_savepoints()` is true, keeping the snapshot-guard fallback on non-savepoint backends and full legacy open-time recovery.
+  - Removed duplicate post-savepoint `openmls-retained-anchor-E` writes on commit apply, aligned pre-projected `SelfRemove` auto-commit records to `source_epoch` before snapping the pre-commit anchor, and flushed replayed `ReInit` offers before advancing intermediate epochs.
+  - Batched commit staging, commit confirmation/application (including transport route indexing), and application message sends into minimal SQLite transactions.
+
+## 0.23.0 - 2026-12-09
+
+### Breaking changes
+
+- Added `KeyPackageMetadata.advertised_ciphersuites: Vec<u16>` on a non-`#[non_exhaustive]` struct; downstream struct literals or exhaustive destructuring must handle the new field (`#3974`).
+- Added `ciphersuite: u16` to `private_key_packages::PrivateKeyPackageRequest`, encoding canonical v1 JSON for `0x0001` and canonical v2 JSON with `"ciphersuite"` for other suites (`#3975`).
+- Replaced unversioned `RECOVERY_ENTROPY_LEN`, `derive_recovery_key_pair`, `open_with_recovery_key`, and `Engine::{recovery_public_key, open_with_recovery_key}` in `recovery_key` with explicit v1 (`16`-byte entropy) and v2 (`32`-byte entropy, explicit `RecoveryKeyHpkeSuite`) APIs (`#3975`).
+- Adapted `EngineOpenMlsProvider`, `device_tag::seal_device_tag`, and `history_key::generate_history_key_pair` to OpenMLS `d8f4c85cd4` (`openmls#2328`), removing `OpenMlsRand` bounds and `OpenMlsProvider::rand()`.
+- Updated `pq-ciphersuites-experimental` ciphersuite codepoints to `draft-08` (`openmls#2354`: `0x0020`, `0x0021`, `0x0022` replacing provisional `0x0052`, `0x0051`, `0x0907`), keeping `pq-ciphersuites-experimental` off by default and production `supported_ciphersuites` gated strictly on `0x0001` (`#3973`).
+- Added `ratchet_tree: Option<RatchetTreeReference>` to `private_key_packages::SiblingWelcome`; downstream constructors for v1–v3 sibling Welcomes must set `ratchet_tree: None` (`#3516`).
+- Added `RatchetTreeCustodyStorage` methods and `OutboundRatchetTreeBlob` / `OutboundRatchetTreeBlobMetadata` storage types required of `StorageProvider` backends, plus `confirm_*` / `commit_prepared_founding_create` / outbound reference API updates (`#3516`).
+- `Engine` and `CgkaEngine` operations now return directly and need no async runtime. Remove `.await` from engine calls and `async` from implementations of `CgkaEngine`. Session networking and account-inbox signing remain asynchronous (mdk#3502).
+
+### Added
+
+- Added `Engine::{own_leaf_ciphersuites_stale, own_leaf_advertises_ciphersuite, sibling_leaf_advertises_ciphersuite}` (`#3974`).
+- Multi-suite ciphersuite configuration and queries (`supported_ciphersuite_ids`, `own_signature_keys`), per-ciphersuite KeyPackage capability and lifecycle methods (`key_package_advertises_current_capabilities_for_ciphersuite_id`, `stage_key_package_replacement_for_ciphersuite_id`, `promote_key_package_lifecycle_for_ciphersuite_id`, `retire_key_package_lifecycle_material`), and device-group leaf ciphersuite inspection (`own_leaf_advertises_ciphersuite_id`, `sibling_leaf_advertises_ciphersuite_id`, `sibling_leaf_advertised_ciphersuites`).
+- Added `ciphersuite_preference_rank`, `preferred_ciphersuites`, `preferred_ciphersuite_ids`, `Engine::create_group_with_optional_group_id_and_ciphersuite_and_siblings_and_audit_context`, and `KeyPackageRequirements::validate_for_ciphersuite_ids` to support spec-compliant creator ciphersuite selection (`#3975`).
+- Added `MAX_HAND_OFF_RAW_BYTES`, `hand_off_encoded_len`, `partition_hand_off_batches`, `private_key_package_ciphersuite_id`, and `private_key_package_stock_for_ciphersuite` (`#3975`).
+- Added `engine::validate_configured_ciphersuite`, `Engine::create_group_with_chosen_id_and_ciphersuite_and_audit_context`, `device_tag::device_tag_claim_for_ciphersuite`, and `private_key_packages::validate_received_private_key_package_for_ciphersuite` (`#3975`).
+- Implemented **Recovery Key v2** (`marmot#545`): `MLKEM768-X25519` / `HKDF-SHA384` / `ChaCha20Poly1305` (`0x647a` / `0x0002` / `0x0003`) via `hpke-rs` + `hpke-rs-rust-crypto/experimental` decoupled from MLS `supported_ciphersuites = [0x0001]` (`#3973`), tagged `0x02 || ...` encoding/decoding (`parse_recovery_public_key`, `recovery_key_version`, `encode_recovery_v2_public_key`), and version-aware `seal_to_recovery_key` / `open_with_recovery_key_v2` alongside legacy v1.
+- Added `SiblingWelcomeV4` wire encoding/decoding, `ratchet_tree_blob` encryption/verification (`MLS-Exporter("marmot", "ratchet-tree-v1", 32)` + ChaCha20-Poly1305 + NIP-44 padding), non-consuming pre-fetch inspection (`inspect_welcome_for_ratchet_tree_fetch`, `inspect_sibling_welcome_for_ratchet_tree_fetch`, `inspect_rejoin_welcome_for_ratchet_tree_fetch`), external-tree join/ingest/rejoin helpers, and `0xF2E1` leaf capability advertisement excluded from group `RequiredCapabilities` (`#3516`).
+- Added outbound external ratchet-tree reference preparation, padding/encryption for upload before publish, R8 custody state transitions (never deleted early on completion evidence; condemned on abandonment/rollback/branch loss), R12 expired-invitation observation tracking, Decision 9 Option A mixed-capability founding validation, and `SiblingWelcomeV4` external sibling Add generation (`#3516`).
+
+### Changed
+
+- Populated `LeafNode.capabilities.ciphersuites` on built KeyPackages, founding groups, self-updates, and own UpdatePath commits with the engine's deduplicated locally supported ciphersuites (plus the active suite), and included advertised ciphersuites in `key_package_advertises_current_capabilities_for_ciphersuite` (`#3974`).
+- Scoped per-`(recipient, ciphersuite)` retained caps, request re-counting, and at-cap reissuance in `issue_private_key_packages_for_ciphersuite`, decoupled `KeyPackageRequirements::supported_by_leaf` from the device group's ciphersuite, and verified device-group leaf tags with the active group signature scheme (`#3975`).
+- Signed and verified `0x800f` device tags using the device group's active MLS ciphersuite signature scheme instead of hardcoding Ed25519 (`#3975`).
+- Reopening an engine without a stored group's MLS ciphersuite configured now quarantines the group with `GroupHydrationQuarantineReason::UnsupportedCiphersuite` (`"unsupported_ciphersuite"`) instead of `OpenMlsLoadFailed` (`#3974`).
+- Incoming Welcome admission avoids duplicate Welcome deserialization on the normal join path while keeping unconfigured-suite refusal strictly before KeyPackage lookup or consumption (`#3974`).
+
+### Fixed
+
+- Adopted OpenMLS `d8f4c85cd4` with the `ResumptionPskStore` oldest-first overflow eviction fix (`openmls#2229`).
+
 ## 0.22.0 - 2026-12-06
 
 ### Added

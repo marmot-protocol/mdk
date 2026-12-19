@@ -253,9 +253,14 @@ Clients should expect signer callbacks during:
 - NIP-42 relay authentication and any Nostr transport event publish (`signEvent`)
 - relay-list, KeyPackage, user metadata, and follow-list publication (`signEvent`)
 - push registration/removal owner proofs and notification triggers (`signEvent`)
-- Blossom/media upload authorization events (`signEvent`)
+- Blossom authorization for public profile image uploads and backup blob uploads
+  and deletions (`signEvent`)
 - welcome wrapping/decryption or other encrypted app-data paths that require
   Nostr encryption/decryption (`nip44Encrypt` / `nip44Decrypt`)
+
+Encrypted chat attachment uploads and linked-device history bundle uploads use a
+fresh upload key per encrypted blob and do not ask the account signer to
+authorize the upload.
 
 The exact number of prompts depends on the platform signer. For Amber-like
 signers, clients should use the signer's permission/remember model where
@@ -269,6 +274,17 @@ MDK exposes typed errors for the client-significant external signer states:
 
 - `ExternalSignerUnavailable`: the account requires an external signer callback
   but none is registered in this runtime process.
+- `ExternalSignerUnanswered`: the registered signer did not answer a Blossom
+  upload or delete authorization in time. A Blossom authorization waits at most
+  three minutes, longer than a signer's own approval prompt; a NIP-46 request
+  that times out, a host adapter that refuses a Blossom authorization because
+  the host still owes eight callbacks MDK stopped waiting for, and a host
+  callback that returns `ExternalSignerUnanswered` count the same way. The
+  signer is still registered, so check it and retry later instead of asking the
+  user to register it again. Other signing paths, such as relay AUTH and
+  KeyPackage signing, report a signer that does not answer as before, and
+  onboarding repair reports `OnboardingIssue::SignerUnavailable` after 60
+  seconds.
 - `ExternalSignerMismatch`: the registered signer returned a different public
   key than the account being opened.
 - `ExternalSignerRejected`: the user rejected/cancelled an external signer

@@ -4,6 +4,9 @@ use marmot_markdown::{LinkDestinationKind, classify_link_destination};
 fn classifies_renderer_relevant_destination_categories() {
     for (destination, expected) in [
         ("https://example.com", LinkDestinationKind::Web),
+        ("wss://relay.example.com", LinkDestinationKind::Web),
+        ("ws://relay.example.com", LinkDestinationKind::Web),
+        ("WSS://relay.example.com", LinkDestinationKind::Web),
         ("mailto:a@example.com", LinkDestinationKind::Contact),
         ("marmot://group/abc", LinkDestinationKind::App),
         ("npub1qqqqqq", LinkDestinationKind::Nostr),

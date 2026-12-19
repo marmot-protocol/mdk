@@ -14,10 +14,10 @@ use cgka_traits::engine::{SupersededIntentKind, SupersededIntentOutcome};
 use cgka_traits::{GroupId, TransportEndpoint};
 use marmot_app::MaintenanceTiming;
 use marmot_app::{
-    AccountSetupRequest, AppError, AppMessageQuery, MarmotApp, MarmotAppConfig, MarmotAppEvent,
-    MarmotAppRuntime, Nip46Error,
+    AccountSetupRequest, AppError, AppGroupMlsState, AppMessageQuery, ChatListRow, MarmotApp,
+    MarmotAppConfig, MarmotAppEvent, MarmotAppRuntime, Nip46Error, ReInitAutoUpgradeTiers,
 };
-use nostr_relay_builder::LocalRelay;
+use nostr_sdk::local_relay::LocalRelay;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -40,6 +40,9 @@ use process_backend::{ParticipantApp, ParticipantRuntime};
 use process_relay::{ProxyBackend, RelayBackend};
 pub use process_server::run as run_app_process_stdio;
 
+use crate::node_protocol::{
+    DeviceLinkSnapshotV1, LinkedDeviceV1, UnrecognizedSignInV1, canonical_account_labels,
+};
 use crate::relay_control::{
     RELAY_ACTION_PUBLICATION_TIMEOUT, RelayActionEvents, RelayActionExpectation, RelayControlError,
 };
@@ -50,6 +53,7 @@ use crate::{
     SubjectOutboundOutcome, SubjectRemoveMembers, SubjectSelfUpdate, SubjectSendApplication,
     SubjectUpdateAdminPolicy, SubjectUpdateGroupData,
 };
+use nostr::prelude::{Keys as NostrKeys, ToBech32 as _};
 
 pub const APP_RUNTIME_OBSERVATION_SCHEMA_VERSION: &str = "1";
 
@@ -66,17 +70,73 @@ fn tolerates_unknown_group(error: &SubjectError) -> bool {
             && error.message.ends_with("unknown_group"))
 }
 
+/// Highest-ranked MLS ciphersuite that [`MarmotAppConfig::default`] negotiates
+/// for a new group when every member runs the current build.
+pub fn expected_default_app_ciphersuite_id() -> u16 {
+    MarmotAppConfig::default()
+        .supported_ciphersuites
+        .into_iter()
+        .filter_map(|id| {
+            let suite = cgka_engine::Ciphersuite::try_from(id).ok()?;
+            let rank = cgka_engine::provider::ciphersuite_security_rank(suite)?;
+            Some((rank, id))
+        })
+        .max_by_key(|&(rank, _)| rank)
+        .map_or(cgka_traits::DEFAULT_CIPHERSUITE_ID, |(_, id)| id)
+}
+
+/// Fail-closed oracle check for a default-config group projection: verifies
+/// that the negotiated ciphersuite matches [`expected_default_app_ciphersuite_id`]
+/// (preventing silent downgrade from post-quantum to classical `0x0001`),
+/// carries `0x8011` (`ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID`) whenever a
+/// post-quantum suite is negotiated, and reports a valid leaf count.
+pub fn assert_default_protocol_projection_pq(projection: &AppRuntimeProtocolProjectionV1) {
+    let expected = expected_default_app_ciphersuite_id();
+    assert!(
+        cgka_engine::provider::is_post_quantum_ciphersuite_id(expected),
+        "MarmotAppConfig::default() must negotiate a post-quantum ciphersuite, got 0x{:04x}",
+        expected
+    );
+    assert_eq!(
+        projection.ciphersuite, expected,
+        "default-config group ciphersuite silently downgraded or drifted (got 0x{:04x}, expected 0x{:04x})",
+        projection.ciphersuite, expected
+    );
+    assert!(
+        projection
+            .required_app_components
+            .contains(&cgka_traits::app_components::ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID),
+        "post-quantum group must require 0x8011 (account-identity-proof-v3): {:?}",
+        projection.required_app_components
+    );
+    assert!(
+        projection.leaf_count >= u32::try_from(projection.member_count).unwrap_or(u32::MAX),
+        "leaf_count ({}) must be at least member_count ({})",
+        projection.leaf_count,
+        projection.member_count
+    );
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppRuntimeProtocolProjectionV1 {
     pub epoch: u64,
+    #[serde(default)]
+    pub ciphersuite: u16,
+    #[serde(default)]
+    pub required_app_components: Vec<u16>,
     pub member_identities: Vec<String>,
     pub admin_identities: Vec<String>,
     pub group_name: String,
     #[serde(default)]
     pub group_description: String,
     pub member_count: usize,
-    /// SHA-256 over the canonical JSON encoding of the preceding public facts.
-    /// This is an opaque comparison value, not an MLS secret or engine dump.
+    #[serde(default)]
+    pub leaf_count: u32,
+    /// SHA-256 over the canonical JSON encoding of the stable v1 public facts
+    /// (`epoch`, `member_identities`, `admin_identities`, `group_name`,
+    /// `group_description`, `member_count`) so mixed-build campaigns comparing
+    /// baseline and current nodes produce identical commitments for the same
+    /// settled group. This is an opaque comparison value, not an MLS secret.
     pub state_commitment_sha256: String,
 }
 
@@ -200,6 +260,39 @@ pub struct QueuedIntentRefusals {
     pub lagged_events: u64,
 }
 
+/// Specification for one participant device in a multi-device [`AppRuntimeHarness`].
+///
+/// Multiple participants sharing the same logical `account` sign into the same
+/// freshly generated Nostr account key while each owning an isolated OS
+/// process, SQLCipher root, and device identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppParticipantSpec {
+    pub label: String,
+    pub account: String,
+    pub classical: bool,
+}
+
+impl AppParticipantSpec {
+    /// A participant running the build's shipped (post-quantum) suites.
+    pub fn pq(label: impl Into<String>, account: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            account: account.into(),
+            classical: false,
+        }
+    }
+
+    /// A participant pinned to classical `0x0001` only until reopened with
+    /// [`AppRuntimeHarness::reopen_post_quantum`].
+    pub fn classical(label: impl Into<String>, account: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            account: account.into(),
+            classical: true,
+        }
+    }
+}
+
 /// Public runtime commands and committed projection reads for one
 /// participant, callable concurrently. It holds no private state.
 #[derive(Clone)]
@@ -256,8 +349,37 @@ impl AppRuntimeProbe {
     }
 
     pub async fn epoch(&self, group: &GroupId) -> Result<u64, SubjectError> {
+        Ok(self.group_mls_state(group).await?.epoch)
+    }
+
+    /// The group's public MLS state. A group a `ReInit` replaced reads as
+    /// the successor that now holds its chat.
+    pub async fn group_mls_state(&self, group: &GroupId) -> Result<AppGroupMlsState, SubjectError> {
         let state = self.runtime.group_mls_state(&self.account_id, group);
-        Ok(state.await.map_err(app_error)?.epoch)
+        state.await.map_err(app_error)
+    }
+
+    /// The account's chat list as a host shows it, archived chats left out.
+    pub async fn chat_list(&self) -> Result<Vec<ChatListRow>, SubjectError> {
+        let (app, account) = (self.app.clone(), self.account_id.clone());
+        let read = tokio::task::spawn_blocking(move || app.chat_list(&account, false));
+        read.await.map_err(environment_error)?.map_err(app_error)
+    }
+
+    /// The inner app-event kind of every stored message of the group's chat.
+    pub async fn message_kinds(&self, group: &GroupId) -> Result<Vec<u64>, SubjectError> {
+        let (app, account) = (self.app.clone(), self.account_id.clone());
+        let group_id_hex = hex::encode(group.as_slice());
+        let read = tokio::task::spawn_blocking(move || {
+            let query = AppMessageQuery {
+                group_id_hex: Some(group_id_hex),
+                kinds: None,
+                limit: None,
+            };
+            let messages = app.messages_with_query(&account, query)?;
+            Ok::<_, AppError>(messages.into_iter().map(|m| m.kind).collect())
+        });
+        read.await.map_err(environment_error)?.map_err(app_error)
     }
 
     /// Phases of the group's own-leaf maintenance obligations that may still
@@ -425,6 +547,288 @@ impl AppRuntimeProbe {
         });
         read.await.map_err(environment_error)?.map_err(app_error)
     }
+
+    /// Create a group directly through `MarmotAppRuntime` (bypassing single-device
+    /// scenario relay-cursor Welcome count assumptions).
+    pub async fn create_group(
+        &self,
+        name: &str,
+        member_accounts: &[String],
+    ) -> Result<GroupId, SubjectError> {
+        self.runtime
+            .create_group(&self.account_id, name, member_accounts, None)
+            .await
+            .map_err(app_error)
+    }
+
+    /// Invite member accounts directly into `group`.
+    pub async fn invite_members(
+        &self,
+        group: &GroupId,
+        member_accounts: &[String],
+    ) -> Result<usize, SubjectError> {
+        self.runtime
+            .invite_members(&self.account_id, group, member_accounts)
+            .await
+            .map(|receipt| receipt.published)
+            .map_err(app_error)
+    }
+
+    /// Update group profile directly on `group`.
+    pub async fn update_group_profile(
+        &self,
+        group: &GroupId,
+        name: Option<String>,
+        description: Option<String>,
+    ) -> Result<usize, SubjectError> {
+        self.runtime
+            .update_group_profile(&self.account_id, group, name, description)
+            .await
+            .map(|receipt| receipt.published)
+            .map_err(app_error)
+    }
+
+    /// Promote `member_account` to admin in `group`.
+    pub async fn promote_admin(
+        &self,
+        group: &GroupId,
+        member_account: &str,
+    ) -> Result<usize, SubjectError> {
+        self.runtime
+            .promote_admin(&self.account_id, group, member_account)
+            .await
+            .map(|receipt| receipt.published)
+            .map_err(app_error)
+    }
+
+    /// Schedule a manual self-update on `group`.
+    pub async fn schedule_manual_self_update(
+        &self,
+        group: &GroupId,
+    ) -> Result<String, SubjectError> {
+        self.runtime
+            .schedule_manual_self_update(&self.account_id, group)
+            .await
+            .map_err(app_error)
+    }
+
+    /// Accept a pending group invite directly (single attempt, preserving
+    /// refusal classifications such as `peer_pq_key_unconfirmed`).
+    pub async fn accept_group_invite(&self, group: &GroupId) -> Result<(), SubjectError> {
+        self.runtime
+            .accept_group_invite(&self.account_id, group)
+            .await
+            .map_err(app_error)
+    }
+
+    /// Decline a pending group invite.
+    pub async fn decline_group_invite(&self, group: &GroupId) -> Result<(), SubjectError> {
+        self.runtime
+            .decline_group_invite(&self.account_id, group)
+            .await
+            .map_err(app_error)
+    }
+
+    /// Run one due maintenance pass for this participant.
+    pub async fn run_due_maintenance(&self) -> Result<(), SubjectError> {
+        self.runtime
+            .run_due_maintenance(&self.account_id)
+            .await
+            .map_err(app_error)
+    }
+
+    /// Pause background maintenance for this participant.
+    pub async fn pause_maintenance(&self) -> Result<(), SubjectError> {
+        self.runtime
+            .pause_maintenance(&self.account_id)
+            .await
+            .map_err(app_error)
+    }
+
+    /// Resume background maintenance for this participant.
+    pub async fn resume_maintenance(&self) -> Result<(), SubjectError> {
+        self.runtime
+            .resume_maintenance(&self.account_id)
+            .await
+            .map_err(app_error)
+    }
+
+    /// Start device pairing from this (new) device.
+    pub async fn start_device_link(&self) -> Result<DeviceLinkSnapshotV1, SubjectError> {
+        self.runtime
+            .start_device_link(&self.account_id)
+            .await
+            .map_err(app_error)
+    }
+
+    /// Read this device's current device-pairing snapshot.
+    pub async fn device_link_snapshot(&self) -> Result<DeviceLinkSnapshotV1, SubjectError> {
+        self.runtime
+            .device_link_snapshot(&self.account_id)
+            .await
+            .map_err(app_error)
+    }
+
+    /// Approve a pending pairing prompt on an existing device.
+    pub async fn link_device(
+        &self,
+        prompt_id: &str,
+        label: &str,
+        add_to_all_chats: bool,
+        bring_history: bool,
+    ) -> Result<DeviceLinkSnapshotV1, SubjectError> {
+        self.runtime
+            .link_device(
+                &self.account_id,
+                prompt_id,
+                label,
+                add_to_all_chats,
+                bring_history,
+            )
+            .await
+            .map_err(app_error)
+    }
+
+    /// Confirm emoji match on the new device.
+    pub async fn confirm_device_link_match(&self) -> Result<DeviceLinkSnapshotV1, SubjectError> {
+        self.runtime
+            .confirm_device_link_match(&self.account_id)
+            .await
+            .map_err(app_error)
+    }
+
+    /// Read this account's trusted linked devices.
+    pub async fn linked_devices(&self) -> Result<Vec<LinkedDeviceV1>, SubjectError> {
+        self.runtime
+            .linked_devices(&self.account_id)
+            .await
+            .map_err(app_error)
+    }
+
+    /// Remove a linked sibling device by its primary slot id hex (`0x800d`).
+    pub async fn remove_linked_device(&self, slot_id_hex: &str) -> Result<(), SubjectError> {
+        self.runtime
+            .remove_linked_device(&self.account_id, slot_id_hex)
+            .await
+            .map_err(app_error)
+    }
+
+    /// Read this device's security status (device group, PQ key hash, KeyPackage slots).
+    pub async fn device_security_status(
+        &self,
+    ) -> Result<marmot_app::DeviceSecurityStatus, SubjectError> {
+        self.runtime
+            .device_security_status(&self.account_id)
+            .await
+            .map_err(app_error)
+    }
+
+    /// Actively check the account's KeyPackage slots for unrecognized sign-ins.
+    pub async fn check_sign_ins(&self) -> Result<Vec<UnrecognizedSignInV1>, SubjectError> {
+        self.runtime
+            .check_sign_ins(&self.account_id)
+            .await
+            .map_err(app_error)
+    }
+
+    /// Read currently listed unrecognized sign-ins.
+    pub async fn unrecognized_sign_ins(&self) -> Result<Vec<UnrecognizedSignInV1>, SubjectError> {
+        self.runtime
+            .unrecognized_sign_ins(&self.account_id)
+            .await
+            .map_err(app_error)
+    }
+
+    /// Read open peer post-quantum key pinning alerts on this device.
+    pub async fn peer_pq_key_alerts(
+        &self,
+    ) -> Result<Vec<marmot_app::PeerPqKeyAlert>, SubjectError> {
+        self.runtime
+            .peer_pq_key_alerts(&self.account_id)
+            .await
+            .map_err(app_error)
+    }
+
+    /// Confirm an observed peer post-quantum key hash, adding it to the pin set.
+    pub async fn confirm_peer_pq_key(
+        &self,
+        peer_account_id_hex: &str,
+        observed_pq_key_hash_hex: Option<&str>,
+    ) -> Result<(), SubjectError> {
+        self.runtime
+            .confirm_peer_pq_key(
+                &self.account_id,
+                peer_account_id_hex,
+                observed_pq_key_hash_hex,
+            )
+            .await
+            .map_err(app_error)
+    }
+
+    /// Dismiss a peer post-quantum key alert without confirming the key.
+    pub async fn dismiss_peer_pq_key_alert(
+        &self,
+        peer_account_id_hex: &str,
+        observed_pq_key_hash_hex: Option<&str>,
+    ) -> Result<(), SubjectError> {
+        self.runtime
+            .dismiss_peer_pq_key_alert(
+                &self.account_id,
+                peer_account_id_hex,
+                observed_pq_key_hash_hex,
+            )
+            .await
+            .map_err(app_error)
+    }
+
+    /// Enable or disable native push notifications for this account.
+    pub async fn set_native_push_enabled(&self, enabled: bool) -> Result<(), SubjectError> {
+        self.runtime
+            .set_native_push_enabled(&self.account_id, enabled)
+            .await
+            .map_err(app_error)
+    }
+
+    /// Register a native push token with a push server pubkey.
+    pub async fn upsert_push_registration(
+        &self,
+        platform: marmot_app::PushPlatform,
+        raw_token: &str,
+        server_pubkey_hex: &str,
+        relay_hint: Option<String>,
+    ) -> Result<(), SubjectError> {
+        self.runtime
+            .upsert_push_registration(
+                &self.account_id,
+                platform,
+                raw_token,
+                server_pubkey_hex,
+                relay_hint,
+            )
+            .await
+            .map_err(app_error)
+    }
+
+    /// Pin a push server's `marmot-push-v2` ML-KEM-768 public key.
+    pub async fn set_push_server_kem_public_key(
+        &self,
+        server_pubkey_hex: &str,
+        server_kem_pk: &[u8],
+    ) -> Result<(), SubjectError> {
+        self.runtime
+            .set_push_server_kem_public_key(&self.account_id, server_pubkey_hex, server_kem_pk)
+            .await
+            .map_err(app_error)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct CachedMlsProtocolState {
+    epoch: u64,
+    ciphersuite: u16,
+    required_app_components: Vec<u16>,
+    member_count: usize,
+    leaf_count: u32,
 }
 
 struct Participant {
@@ -444,8 +848,10 @@ struct Participant {
     /// Every superseded-change notice drained so far, oldest first.
     superseded_group_changes: Vec<(GroupId, SupersededGroupChange)>,
     cached_members: BTreeMap<String, Vec<String>>,
-    cached_epochs: BTreeMap<String, u64>,
+    cached_mls: BTreeMap<String, CachedMlsProtocolState>,
     offline_observation: Option<AppRuntimeObservationV1>,
+    /// The suites this client is configured for; kept across reopens.
+    suites: ClientSuites,
     // Drop the child handles before removing its database directory.
     root: TempDir,
 }
@@ -471,6 +877,8 @@ impl Participant {
 pub struct AppRuntimeHarness {
     _relay: Option<LocalRelay>,
     relay_fault_proxy: ProxyBackend,
+    blossom_server: Option<crate::blossom_server::LoopbackBlossomServer>,
+    relay_max_event_bytes: u64,
     stimulus_observations: Vec<crate::ScenarioStimulusObservation>,
     relay_control: RelayBackend,
     relay_url: String,
@@ -479,10 +887,15 @@ pub struct AppRuntimeHarness {
     // Participants whose runtime lives in this process so probes can overlap.
     in_process: BTreeSet<String>,
     participants: BTreeMap<String, Participant>,
+    /// Ephemeral in-memory `nsec` secrets keyed by public `account_id_hex` for
+    /// multi-device accounts, allowing additional sibling devices to sign in
+    /// mid-scenario. Never logged or persisted outside participant homes.
+    account_nsecs: BTreeMap<String, String>,
     scenario_groups: BTreeMap<String, GroupId>,
     active_scenario_group: Option<String>,
     accepted_publications: BTreeMap<String, BTreeSet<String>>,
     relay_action_events: RelayActionEvents,
+    attributed_relay_publications: BTreeSet<String>,
     settlement_quiescence_ms: Option<u64>,
     maintenance_timing: Option<MaintenanceTiming>,
     participant_processes: bool,
@@ -511,6 +924,58 @@ impl AppRuntimeHarness {
         Self::new_with_policy(clients, Some(1_000), Some(MaintenanceTiming::immediate())).await
     }
 
+    /// [`Self::new_with_immediate_maintenance`] with every client on
+    /// `0x0001` alone, as a build from before #3973 runs, until
+    /// [`Self::reopen_post_quantum`] turns the post-quantum suite on.
+    pub async fn new_classical_with_immediate_maintenance(
+        clients: &[String],
+    ) -> Result<Self, SubjectError> {
+        Self::new_with_execution(
+            clients,
+            Some(1_000),
+            Some(MaintenanceTiming::immediate()),
+            true,
+            Topology::default(),
+            true,
+            HARNESS_RELAY_MAX_EVENT_BYTES,
+            true,
+        )
+        .await
+    }
+
+    /// Build a harness with an explicit relay event-size ceiling and optional
+    /// loopback Blossom server (for testing external ratchet-tree Welcomes and
+    /// Blossom fault injection completely offline).
+    pub async fn new_with_relay_event_limit(
+        clients: &[String],
+        relay_max_event_bytes: u64,
+        enable_blossom: bool,
+    ) -> Result<Self, SubjectError> {
+        Self::new_with_execution(
+            clients,
+            Some(1_000),
+            None,
+            true,
+            Topology::default(),
+            false,
+            relay_max_event_bytes,
+            enable_blossom,
+        )
+        .await
+    }
+
+    /// The harness-owned loopback Blossom server, when enabled.
+    pub fn blossom_server(&self) -> Option<&crate::blossom_server::LoopbackBlossomServer> {
+        self.blossom_server.as_ref()
+    }
+
+    /// Base HTTP URL of the harness-owned loopback Blossom server, when enabled.
+    pub fn blossom_url(&self) -> Option<&str> {
+        self.blossom_server
+            .as_ref()
+            .map(crate::blossom_server::LoopbackBlossomServer::url)
+    }
+
     /// Whether this build can honor maintenance timing overrides at all.
     pub const fn honors_maintenance_timing_override() -> bool {
         cfg!(feature = "test-policy-overrides")
@@ -527,13 +992,26 @@ impl AppRuntimeHarness {
             maintenance_timing,
             true,
             Topology::default(),
+            false,
+            HARNESS_RELAY_MAX_EVENT_BYTES,
+            true,
         )
         .await
     }
 
     /// Explicit resource-contention/component diagnostic; acceptance defaults to processes.
     pub async fn new_in_process_stress(clients: &[String]) -> Result<Self, SubjectError> {
-        Self::new_with_execution(clients, None, None, false, Topology::default()).await
+        Self::new_with_execution(
+            clients,
+            None,
+            None,
+            false,
+            Topology::default(),
+            false,
+            HARNESS_RELAY_MAX_EVENT_BYTES,
+            true,
+        )
+        .await
     }
 
     /// Production-policy measurement layout: every participant uses both
@@ -548,15 +1026,103 @@ impl AppRuntimeHarness {
             relay_pair: true,
             in_process: in_process.iter().cloned().collect(),
         };
-        Self::new_with_execution(clients, None, None, true, topology).await
+        Self::new_with_execution(
+            clients,
+            None,
+            None,
+            true,
+            topology,
+            false,
+            HARNESS_RELAY_MAX_EVENT_BYTES,
+            true,
+        )
+        .await
     }
 
+    /// Build a multi-device harness where multiple participant processes can
+    /// share the same Nostr account while each owning an isolated SQLCipher
+    /// root and device identity, at production settlement timing.
+    pub async fn new_multi_device(specs: &[AppParticipantSpec]) -> Result<Self, SubjectError> {
+        Self::new_multi_device_with_execution(
+            specs,
+            Some(1_000),
+            None,
+            true,
+            Topology::default(),
+            HARNESS_RELAY_MAX_EVENT_BYTES,
+            true,
+            true,
+        )
+        .await
+    }
+
+    /// Build a multi-device harness with zeroed maintenance scheduling windows
+    /// (honored under `test-policy-overrides`) and protocol-pinned 1,000 ms
+    /// settlement.
+    pub async fn new_multi_device_with_immediate_maintenance(
+        specs: &[AppParticipantSpec],
+    ) -> Result<Self, SubjectError> {
+        Self::new_multi_device_with_execution(
+            specs,
+            Some(1_000),
+            Some(MaintenanceTiming::immediate()),
+            true,
+            Topology::default(),
+            HARNESS_RELAY_MAX_EVENT_BYTES,
+            true,
+            true,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal constructor fanning out harness execution options"
+    )]
     async fn new_with_execution(
         clients: &[String],
         settlement_quiescence_ms: Option<u64>,
         maintenance_timing: Option<MaintenanceTiming>,
         participant_processes: bool,
         topology: Topology,
+        classical: bool,
+        relay_max_event_bytes: u64,
+        enable_blossom: bool,
+    ) -> Result<Self, SubjectError> {
+        let specs = clients
+            .iter()
+            .map(|client| AppParticipantSpec {
+                label: client.clone(),
+                account: client.clone(),
+                classical,
+            })
+            .collect::<Vec<_>>();
+        Self::new_multi_device_with_execution(
+            &specs,
+            settlement_quiescence_ms,
+            maintenance_timing,
+            participant_processes,
+            topology,
+            relay_max_event_bytes,
+            enable_blossom,
+            false,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal constructor fanning out multi-device harness execution options"
+    )]
+    async fn new_multi_device_with_execution(
+        specs: &[AppParticipantSpec],
+        settlement_quiescence_ms: Option<u64>,
+        maintenance_timing: Option<MaintenanceTiming>,
+        participant_processes: bool,
+        topology: Topology,
+        relay_max_event_bytes: u64,
+        enable_blossom: bool,
+        retain_account_secrets: bool,
     ) -> Result<Self, SubjectError> {
         // Opt-in scheduling experiment; ordinary acceptance keeps its serial order.
         let catch_up_parallelism = match std::env::var("MDK_APP_CATCH_UP_PARALLELISM") {
@@ -570,32 +1136,84 @@ impl AppRuntimeHarness {
                 "expected an integer from 1 to 8",
             )
         })?;
+        let blossom_server = if enable_blossom {
+            Some(
+                crate::blossom_server::LoopbackBlossomServer::start()
+                    .await
+                    .map_err(environment_error)?,
+            )
+        } else {
+            None
+        };
+        let blossom_endpoints: Vec<String> = blossom_server
+            .as_ref()
+            .map(|server| server.url().to_owned())
+            .into_iter()
+            .collect();
         let (relay_control, relay_fault_proxy, relay, relay_url) =
             RelayBackend::start(participant_processes).await?;
         let mut relay_urls = vec![relay_url.clone()];
         if topology.relay_pair {
             relay_urls = relay_control.relay_urls().await?;
         }
+        let mut account_counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for spec in specs {
+            *account_counts.entry(spec.account.as_str()).or_default() += 1;
+        }
+        let mut logical_nsecs: BTreeMap<String, String> = BTreeMap::new();
+        let has_multi_device =
+            retain_account_secrets || account_counts.values().any(|&count| count > 1);
+        for spec in specs {
+            if (has_multi_device || account_counts[spec.account.as_str()] > 1)
+                && !logical_nsecs.contains_key(&spec.account)
+            {
+                let nsec = NostrKeys::generate()
+                    .secret_key()
+                    .to_bech32()
+                    .map_err(environment_error)?;
+                logical_nsecs.insert(spec.account.clone(), nsec);
+            }
+        }
         let mut participants = BTreeMap::new();
-        for client in clients {
+        let mut account_nsecs = BTreeMap::new();
+        for spec in specs {
+            if participants.contains_key(&spec.label) {
+                return Err(SubjectError::new(
+                    "duplicate_participant",
+                    format!("duplicate participant label {}", spec.label),
+                ));
+            }
             let root = tempfile::Builder::new()
                 .prefix("marmot-app-conformance-")
                 .tempdir()
                 .map_err(environment_error)?;
             fs_private::create_dir_all_private(root.path()).map_err(environment_error)?;
-            let in_process = !participant_processes || topology.in_process.contains(client);
+            let in_process = !participant_processes || topology.in_process.contains(&spec.label);
+            let initial_suites = if spec.classical {
+                ClientSuites::Classical
+            } else {
+                ClientSuites::Shipped
+            };
+            let import_nsec = logical_nsecs.get(&spec.account).cloned();
             let (app, runtime, events, account_id) = make_participant(
                 root.path(),
                 &relay_urls,
+                relay_max_event_bytes,
+                &blossom_endpoints,
                 settlement_quiescence_ms,
                 maintenance_timing,
+                initial_suites,
                 Seat::new(in_process),
                 true,
+                import_nsec.clone(),
             )
             .await
             .map_err(app_error)?;
+            if let Some(nsec) = import_nsec {
+                account_nsecs.entry(account_id.clone()).or_insert(nsec);
+            }
             participants.insert(
-                client.clone(),
+                spec.label.clone(),
                 Participant {
                     root,
                     app,
@@ -613,29 +1231,240 @@ impl AppRuntimeHarness {
                     runtime_events_observed: 0,
                     superseded_group_changes: Vec::new(),
                     cached_members: BTreeMap::new(),
-                    cached_epochs: BTreeMap::new(),
+                    cached_mls: BTreeMap::new(),
                     offline_observation: None,
+                    suites: initial_suites,
                 },
             );
         }
         Ok(Self {
             _relay: relay,
             relay_fault_proxy,
+            blossom_server,
+            relay_max_event_bytes,
             stimulus_observations: Vec::new(),
             relay_control,
             extra_relay_urls: relay_urls.split_off(1),
             relay_url,
             in_process: topology.in_process,
             participants,
+            account_nsecs,
             scenario_groups: BTreeMap::new(),
             active_scenario_group: None,
             accepted_publications: BTreeMap::new(),
             relay_action_events: BTreeMap::new(),
+            attributed_relay_publications: BTreeSet::new(),
             settlement_quiescence_ms,
             maintenance_timing,
             participant_processes,
             catch_up_parallelism,
         })
+    }
+
+    /// Spawn a fresh sibling device process signed into the same Nostr account
+    /// as `existing_participant` (requires a multi-device harness so the
+    /// account's ephemeral test secret is retained in memory).
+    pub async fn spawn_sibling_device(
+        &mut self,
+        label: &str,
+        existing_participant: &str,
+        classical: bool,
+    ) -> Result<(), SubjectError> {
+        if self.participants.contains_key(label) {
+            return Err(SubjectError::new(
+                "duplicate_participant",
+                format!("duplicate participant label {label}"),
+            ));
+        }
+        let account_id = self.participant(existing_participant)?.account_id.clone();
+        let nsec = self
+            .account_nsecs
+            .get(&account_id)
+            .cloned()
+            .ok_or_else(|| {
+                SubjectError::new(
+                    "missing_account_secret",
+                    "spawning a sibling device requires a multi-device harness",
+                )
+            })?;
+        let relay_urls = self.relay_urls();
+        let blossom_endpoints: Vec<String> = self
+            .blossom_server
+            .as_ref()
+            .map(|server| server.url().to_owned())
+            .into_iter()
+            .collect();
+        let root = tempfile::Builder::new()
+            .prefix("marmot-app-conformance-")
+            .tempdir()
+            .map_err(environment_error)?;
+        fs_private::create_dir_all_private(root.path()).map_err(environment_error)?;
+        let in_process = !self.participant_processes || self.in_process.contains(label);
+        let suites = if classical {
+            ClientSuites::Classical
+        } else {
+            ClientSuites::Shipped
+        };
+        let (app, runtime, events, imported_account_id) = make_participant(
+            root.path(),
+            &relay_urls,
+            self.relay_max_event_bytes,
+            &blossom_endpoints,
+            self.settlement_quiescence_ms,
+            self.maintenance_timing,
+            suites,
+            Seat::new(in_process),
+            true,
+            Some(nsec),
+        )
+        .await
+        .map_err(app_error)?;
+        if imported_account_id != account_id {
+            return Err(environment_error(
+                "sibling device imported a different account identity",
+            ));
+        }
+        self.participants.insert(
+            label.to_owned(),
+            Participant {
+                root,
+                app,
+                runtime: Some(runtime),
+                events,
+                account_id,
+                online: true,
+                catch_up_attempts: 0,
+                history_repairs_without_coverage: 0,
+                reopen_count: 0,
+                retryable_failures: 0,
+                terminal_failures: 0,
+                last_error_kind: None,
+                background_errors: Vec::new(),
+                runtime_events_observed: 0,
+                superseded_group_changes: Vec::new(),
+                cached_members: BTreeMap::new(),
+                cached_mls: BTreeMap::new(),
+                offline_observation: None,
+                suites,
+            },
+        );
+        Ok(())
+    }
+
+    /// Register a group id created via [`AppRuntimeProbe::create_group`] under a
+    /// scenario group label and select it as active.
+    pub fn register_scenario_group(&mut self, label: &str, group_id: GroupId) {
+        self.scenario_groups.insert(label.to_owned(), group_id);
+        self.active_scenario_group = Some(label.to_owned());
+    }
+
+    /// All currently registered participant labels.
+    pub fn participant_labels(&self) -> Vec<String> {
+        self.participants.keys().cloned().collect()
+    }
+
+    /// Complete the real device-pairing code exchange between `existing` and
+    /// `new_device`, asserting identical 7-emoji comparison codes and waiting
+    /// until both devices list each other in their trusted `linked_devices`.
+    pub async fn link_devices(
+        &mut self,
+        existing: &str,
+        new_device: &str,
+        label: &str,
+        budget: Duration,
+    ) -> Result<(), SubjectError> {
+        let pair = vec![existing.to_owned(), new_device.to_owned()];
+        let deadline = tokio::time::Instant::now() + budget;
+        self.probe(new_device)?.start_device_link().await?;
+        let (prompt_id, existing_code) = loop {
+            self.catch_up(&pair).await?;
+            let existing_snap = self.probe(existing)?.device_link_snapshot().await?;
+            let new_snap = self.probe(new_device)?.device_link_snapshot().await?;
+            let comparing_prompt = existing_snap
+                .prompts
+                .iter()
+                .find(|prompt| prompt.state == "comparing" && prompt.code.is_some());
+            if let (Some(prompt), Some(new_code)) =
+                (comparing_prompt, new_snap.new_device_code.as_ref())
+                && new_snap.new_device_state.as_deref() == Some("comparing")
+            {
+                let prompt_code = prompt.code.as_ref().expect("checked is_some");
+                if prompt_code != new_code || prompt_code.len() != 7 {
+                    return Err(SubjectError::new(
+                        "device_link_code_mismatch",
+                        "pairing comparison codes did not match across devices",
+                    ));
+                }
+                break (prompt.prompt_id.clone(), prompt_code.clone());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(SubjectError::new(
+                    "device_link_compare_timeout",
+                    "devices did not reach Comparing state before deadline",
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        assert_eq!(existing_code.len(), 7);
+        self.probe(existing)?
+            .link_device(&prompt_id, label, true, true)
+            .await?;
+        self.probe(new_device)?.confirm_device_link_match().await?;
+
+        let new_slot = self
+            .probe(new_device)?
+            .device_security_status()
+            .await?
+            .key_package_slots
+            .first()
+            .and_then(|slot| slot.slot_id_hex.clone())
+            .ok_or_else(|| {
+                SubjectError::new("missing_primary_slot", "new device has no primary slot")
+            })?;
+        let existing_slot = self
+            .probe(existing)?
+            .device_security_status()
+            .await?
+            .key_package_slots
+            .first()
+            .and_then(|slot| slot.slot_id_hex.clone())
+            .ok_or_else(|| {
+                SubjectError::new(
+                    "missing_primary_slot",
+                    "existing device has no primary slot",
+                )
+            })?;
+
+        loop {
+            self.catch_up(&pair).await?;
+            self.run_due_maintenance(&pair).await?;
+            self.catch_up(&pair).await?;
+            let existing_devices = self.probe(existing)?.linked_devices().await?;
+            let new_devices = self.probe(new_device)?.linked_devices().await?;
+            let existing_has_new = existing_devices
+                .iter()
+                .any(|d| d.slot_id_hex == new_slot && d.status == "active");
+            let new_has_existing = new_devices
+                .iter()
+                .any(|d| d.slot_id_hex == existing_slot && d.status == "active");
+            let existing_prompt_linked = self
+                .probe(existing)?
+                .device_link_snapshot()
+                .await?
+                .prompts
+                .iter()
+                .any(|p| p.prompt_id == prompt_id && p.state == "linked");
+            if existing_has_new && new_has_existing && existing_prompt_linked {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(SubjectError::new(
+                    "device_link_settle_timeout",
+                    "linked devices did not settle in trusted device group before deadline",
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     async fn relay_publication_cursor(&self) -> Result<usize, SubjectError> {
@@ -647,6 +1476,27 @@ impl AppRuntimeHarness {
     /// all, independently of any participant's projection.
     pub async fn relay_admitted_events(&self) -> Result<usize, SubjectError> {
         self.relay_publication_cursor().await
+    }
+
+    /// Number of `Kind::MlsGroupMessage` (kind 445) events the shared relay has
+    /// admitted so far, optionally filtered to a specific `#h` Nostr routing id.
+    pub async fn relay_admitted_mls_messages(
+        &self,
+        nostr_group_id_hex: Option<&str>,
+    ) -> Result<usize, SubjectError> {
+        let events = self.relay_control.diagnostic_publications().await?;
+        Ok(events
+            .iter()
+            .filter(|event| event.kind == nostr::prelude::Kind::MlsGroupMessage)
+            .filter(|event| match nostr_group_id_hex {
+                None => true,
+                Some(route) => event.tags.iter().any(|tag| {
+                    let slice = tag.as_slice();
+                    slice.first().map(String::as_str) == Some("h")
+                        && slice.get(1).map(String::as_str) == Some(route)
+                }),
+            })
+            .count())
     }
 
     async fn set_all_maintenance_paused(&self, paused: bool) -> Result<(), SubjectError> {
@@ -723,6 +1573,77 @@ impl AppRuntimeHarness {
                     expectation,
                 )
                 .await
+        }
+    }
+
+    async fn record_exact_ids_and_welcomes_action_events(
+        &mut self,
+        action_id: &str,
+        before: usize,
+        expected_welcomes: usize,
+        expected_event_ids: &[String],
+    ) -> Result<(), SubjectError> {
+        let expected_ids = expected_event_ids.iter().cloned().collect::<BTreeSet<_>>();
+        let deadline = tokio::time::Instant::now() + RELAY_ACTION_PUBLICATION_TIMEOUT;
+        loop {
+            // Snapshot `include_welcomes = true` before `false`: the relay
+            // publication log is append-only, so any MlsGroupMessage present
+            // in the first read is also present in the second, making the set
+            // difference strictly GiftWrap Welcomes.
+            let with_welcomes = self
+                .relay_control
+                .action_publication_ids(before, true)
+                .await?;
+            let without_welcomes = self
+                .relay_control
+                .action_publication_ids(before, false)
+                .await?;
+            let non_welcomes: BTreeSet<&str> =
+                without_welcomes.iter().map(String::as_str).collect();
+            let all_admitted: BTreeSet<String> = with_welcomes
+                .iter()
+                .chain(without_welcomes.iter())
+                .filter(|id| !self.attributed_relay_publications.contains(*id))
+                .cloned()
+                .collect();
+            let admitted_welcomes: BTreeSet<String> = with_welcomes
+                .into_iter()
+                .filter(|id| {
+                    !non_welcomes.contains(id.as_str())
+                        && !self.attributed_relay_publications.contains(id)
+                })
+                .collect();
+            if admitted_welcomes.len() > expected_welcomes {
+                return Err(SubjectError::classified(
+                    SubjectFailureCategory::Environment,
+                    "relay_action_publication_count_mismatch",
+                    "the process action published more retained relay Welcomes than expected",
+                ));
+            }
+            if admitted_welcomes.len() == expected_welcomes && expected_ids.is_subset(&all_admitted)
+            {
+                let mut attributed = expected_ids;
+                attributed.extend(admitted_welcomes);
+                self.relay_control
+                    .record_action_publication_ids(
+                        &mut self.relay_action_events,
+                        action_id,
+                        before,
+                        true,
+                        &attributed,
+                    )
+                    .await?;
+                self.attributed_relay_publications.extend(attributed);
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(SubjectError::classified(
+                    SubjectFailureCategory::Environment,
+                    "relay_action_publication_timeout",
+                    "the action's expected retained relay publications were not admitted before the deadline",
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 
@@ -851,7 +1772,9 @@ impl AppRuntimeHarness {
         let others = self
             .participants
             .iter()
-            .filter(|(label, _)| label.as_str() != client)
+            .filter(|(label, participant)| {
+                label.as_str() != client && participant.account_id.as_str() != own
+            })
             .map(|(_, participant)| participant.account_id.as_str())
             .collect::<BTreeSet<_>>();
         let traffic = self.relay_traffic(since, true).await?;
@@ -882,7 +1805,9 @@ impl AppRuntimeHarness {
         let others = self
             .participants
             .iter()
-            .filter(|(label, _)| label.as_str() != client)
+            .filter(|(label, participant)| {
+                label.as_str() != client && participant.account_id.as_str() != own
+            })
             .map(|(_, participant)| participant.account_id.as_str())
             .collect::<BTreeSet<_>>();
         let traffic = self.relay_traffic(since, true).await?;
@@ -946,7 +1871,7 @@ impl AppRuntimeHarness {
     }
 
     pub async fn catch_up(&mut self, clients: &[String]) -> Result<(), SubjectError> {
-        if self.catch_up_parallelism > 1 {
+        if self.catch_up_parallelism > 1 && clients.len() > 1 {
             return self.catch_up_parallel(clients).await;
         }
         let progress = std::env::var_os("MDK_SCENARIO_PROGRESS").is_some();
@@ -1158,8 +2083,64 @@ impl AppRuntimeHarness {
         Err(app_error(AppError::AccountWorkerBusy))
     }
 
+    /// Reopen `client` configured for the post-quantum suite `0x0020` beside
+    /// `0x0001`, the #3973 rollout gate on, with the automatic `ReInit`
+    /// upgrade on for `tiers` (mdk#3976). Later reopens keep both. A fresh
+    /// runtime reads every group's upgrade readiness on its first
+    /// maintenance pass.
+    pub async fn reopen_post_quantum(
+        &mut self,
+        client: &str,
+        tiers: ReInitAutoUpgradeTiers,
+    ) -> Result<(), SubjectError> {
+        self.participant_mut(client)?.suites = ClientSuites::PostQuantum(tiers);
+        self.reopen(client).await
+    }
+
+    /// Like [`Self::run_due_maintenance`], with every named participant's
+    /// pass released at the same instant, so work that comes due on several
+    /// devices at once is sent by each before any reads the others'.
+    pub async fn run_due_maintenance_together(
+        &mut self,
+        clients: &[String],
+    ) -> Result<(), SubjectError> {
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(clients.len()));
+        let mut passes = tokio::task::JoinSet::new();
+        for label in clients {
+            let participant = self.participant(label)?;
+            let (runtime, account_id) = (
+                participant.runtime()?.clone(),
+                participant.account_id.clone(),
+            );
+            let (barrier, label) = (barrier.clone(), label.clone());
+            passes.spawn(async move {
+                barrier.wait().await;
+                (label, runtime.run_due_maintenance(&account_id).await)
+            });
+        }
+        let mut first_error = None;
+        while let Some(joined) = passes.join_next().await {
+            let (label, result) = joined.map_err(environment_error)?;
+            if let Err(error) = result {
+                record_failure(self.participant_mut(&label)?, &error);
+                first_error.get_or_insert(app_error(error));
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        self.refresh_cached_members(clients).await
+    }
+
     pub async fn reopen(&mut self, client: &str) -> Result<(), SubjectError> {
         let relay_urls = self.relay_urls();
+        let relay_max_event_bytes = self.relay_max_event_bytes;
+        let blossom_endpoints: Vec<String> = self
+            .blossom_server
+            .as_ref()
+            .map(|server| server.url().to_owned())
+            .into_iter()
+            .collect();
         let settlement_quiescence_ms = self.settlement_quiescence_ms;
         let maintenance_timing = self.maintenance_timing;
         let in_process = !self.participant_processes || self.in_process.contains(client);
@@ -1173,10 +2154,14 @@ impl AppRuntimeHarness {
         let (app, runtime, events, account_id) = make_participant(
             participant.root(),
             &relay_urls,
+            relay_max_event_bytes,
+            &blossom_endpoints,
             settlement_quiescence_ms,
             maintenance_timing,
+            participant.suites,
             seat,
             false,
+            None,
         )
         .await
         .map_err(app_error)?;
@@ -1461,7 +2446,7 @@ impl AppRuntimeHarness {
                 Err(error) => ConcurrentMutationOutcome {
                     client,
                     accepted: false,
-                    error_kind: Some(app_error_kind(&error).to_owned()),
+                    error_kind: Some(app_error_kind(&error).into_owned()),
                 },
             });
         }
@@ -1520,10 +2505,24 @@ impl AppRuntimeHarness {
     }
 
     fn account_ids(&self, labels: &[String]) -> Result<Vec<String>, SubjectError> {
-        labels
-            .iter()
-            .map(|label| Ok(self.participant(label)?.account_id.clone()))
-            .collect()
+        let mut seen = BTreeSet::new();
+        let mut accounts = Vec::with_capacity(labels.len());
+        for label in labels {
+            let account = self.participant(label)?.account_id.clone();
+            if seen.insert(account.clone()) {
+                accounts.push(account);
+            }
+        }
+        Ok(accounts)
+    }
+
+    fn has_shared_accounts(&self) -> bool {
+        self.participants
+            .values()
+            .map(|participant| participant.account_id.as_str())
+            .collect::<BTreeSet<_>>()
+            .len()
+            < self.participants.len()
     }
 
     fn record_accepted_publication(&mut self, client: &str, publication: &str) {
@@ -1556,7 +2555,7 @@ impl AppRuntimeHarness {
                 .is_none()
             {
                 participant.cached_members.remove(&group_label);
-                participant.cached_epochs.remove(&group_label);
+                participant.cached_mls.remove(&group_label);
                 drain_runtime_events(participant)?;
                 continue;
             }
@@ -1587,9 +2586,16 @@ impl AppRuntimeHarness {
                     error.message = format!("reading group MLS state: {}", error.message);
                     error
                 })?;
-            participant
-                .cached_epochs
-                .insert(group_label.clone(), state.epoch);
+            participant.cached_mls.insert(
+                group_label.clone(),
+                CachedMlsProtocolState {
+                    epoch: state.epoch,
+                    ciphersuite: state.ciphersuite,
+                    required_app_components: state.required_app_components,
+                    member_count: state.member_count as usize,
+                    leaf_count: state.leaf_count,
+                },
+            );
             drain_runtime_events(participant)?;
         }
         Ok(())
@@ -1641,11 +2647,12 @@ impl AppRuntimeHarness {
             SubjectError::new("scenario_group_missing", "no scenario group is selected")
         })?;
         let group_id = self.active_group()?;
-        let participant_by_account = self
+        let accounts_by_participant = self
             .participants
             .iter()
-            .map(|(label, participant)| (participant.account_id.clone(), label.clone()))
+            .map(|(label, participant)| (label.clone(), participant.account_id.clone()))
             .collect::<BTreeMap<_, _>>();
+        let participant_by_account = canonical_account_labels(&accounts_by_participant);
         let participant = self.participant_mut(client)?;
         drain_runtime_events(participant)?;
         let group_id_hex = hex::encode(group_id.as_slice());
@@ -1681,18 +2688,30 @@ impl AppRuntimeHarness {
             })
             .collect::<Vec<_>>();
         admins.sort();
-        let epoch = participant
-            .cached_epochs
-            .get(&group_label)
-            .copied()
-            .unwrap_or(group.nostr_routing_last_epoch);
+        let cached = participant.cached_mls.get(&group_label);
+        let epoch = cached.map_or(group.nostr_routing_last_epoch, |mls| mls.epoch);
+        let ciphersuite = cached.map_or(0, |mls| mls.ciphersuite);
+        let required_app_components = cached
+            .map(|mls| mls.required_app_components.clone())
+            .unwrap_or_default();
+        let live_member_count = group.member_count.unwrap_or_default() as usize;
+        let (member_count, leaf_count) = match cached {
+            Some(mls) => (mls.member_count, mls.leaf_count),
+            None => (
+                live_member_count,
+                u32::try_from(live_member_count).unwrap_or(u32::MAX),
+            ),
+        };
         let protocol = public_protocol_projection(
             epoch,
+            ciphersuite,
+            required_app_components,
             members,
             admins,
             group.profile.name.clone(),
             group.profile.description.clone(),
-            group.member_count.unwrap_or_default() as usize,
+            member_count,
+            leaf_count,
         );
         let messages = participant
             .app
@@ -1879,18 +2898,39 @@ impl ConvergenceSubject for AppRuntimeHarness {
             // for subsequent public reads and commands, just like explicit IR.
             self.active_scenario_group = Some(group_label.clone());
             self.scenario_groups.insert(group_label, group_id.clone());
+            let participant = self.participant(action.creator)?;
+            let members = participant
+                .runtime()?
+                .group_members(&participant.account_id, &group_id)
+                .await
+                .map_err(app_error)?;
+            let founding_welcome_count: usize = members
+                .iter()
+                .filter(|member| !member.local)
+                .map(|member| member.device_count as usize)
+                .sum();
             let message_ids = self
                 .apply_admin_set(action.creator, &group_id, action.initial_admins)
                 .await?;
-            self.record_relay_action_events(
-                action.action_id,
-                action.creator,
-                before,
-                true,
-                action.invitees.len() + message_ids.len(),
-                &message_ids,
-            )
-            .await
+            if self.has_shared_accounts() {
+                self.record_exact_ids_and_welcomes_action_events(
+                    action.action_id,
+                    before,
+                    founding_welcome_count,
+                    &message_ids,
+                )
+                .await
+            } else {
+                self.record_relay_action_events(
+                    action.action_id,
+                    action.creator,
+                    before,
+                    true,
+                    founding_welcome_count + message_ids.len(),
+                    &message_ids,
+                )
+                .await
+            }
         }
         .await;
         let resume = self.set_all_maintenance_paused(false).await;
@@ -2545,7 +3585,19 @@ impl ConvergenceSubject for AppRuntimeHarness {
     }
 
     fn set_client_online(&mut self, client: &str, online: bool) -> Result<(), SubjectError> {
-        block_on_subject(self.set_online(client, online))
+        block_on_subject(async {
+            self.set_online(client, online).await?;
+            if online {
+                // Match `process_orchestrator`: settle each reconnected
+                // participant's startup hydration and initial live catch-up
+                // before the next step opens another one, preventing
+                // back-to-back `ReconnectClient` bursts from launching an
+                // unbounded startup storm past `MDK_APP_CATCH_UP_PARALLELISM`.
+                let clients = [client.to_owned()];
+                self.catch_up(&clients).await?;
+            }
+            Ok(())
+        })
     }
 
     fn sync_relay_history(
@@ -2776,7 +3828,10 @@ fn public_group_states_match(
         first.epoch >= minimum_epoch
             && states.iter().all(|state| {
                 state.epoch == first.epoch
+                    && state.ciphersuite == first.ciphersuite
+                    && state.required_app_components == first.required_app_components
                     && state.member_count == members.len()
+                    && state.leaf_count == first.leaf_count
                     && state.member_identities == members
                     && state.admin_identities == admins
                     && state.group_name == name
@@ -2800,13 +3855,86 @@ pub(crate) fn full_history_settlement_window(quiescence_ms: Option<u64>) -> Dura
     ) + FULL_HISTORY_SETTLEMENT_MARGIN
 }
 
+/// The event size the harness relays are known to take: the operated
+/// relays' limit.
+pub(crate) const HARNESS_RELAY_MAX_EVENT_BYTES: u64 = 2 * 1024 * 1024;
+
+/// The ciphersuites a participant's app is configured for.
+#[derive(Clone, Copy)]
+enum ClientSuites {
+    /// What `MarmotAppConfig::default()` ships with.
+    Shipped,
+    /// `0x0001` alone, as a build from before #3973 runs.
+    Classical,
+    /// `0x0001` and the build's operated post-quantum suite(s), upgrading
+    /// these tiers by `ReInit`.
+    PostQuantum(ReInitAutoUpgradeTiers),
+}
+
+/// Offline-only deployment for harness and node participants: never inherits
+/// White Noise's live Blossom, discovery, operated relay, or Open Ranking
+/// endpoints.
+pub(crate) fn harness_deployment(
+    relay_urls: &[String],
+    relay_max_event_bytes: u64,
+    blossom_endpoints: &[String],
+) -> marmot_app::MarmotDeployment {
+    let primary_blossom = blossom_endpoints.first().cloned();
+    marmot_app::MarmotDeployment {
+        new_group_media_endpoints: blossom_endpoints.to_vec(),
+        group_image_endpoint: primary_blossom.clone(),
+        profile_image_endpoint: primary_blossom,
+        relay_event_limits: relay_urls
+            .iter()
+            .map(|relay| marmot_app::RelayEventLimit {
+                relay: relay.clone(),
+                max_event_bytes: relay_max_event_bytes,
+            })
+            .collect(),
+        ..marmot_app::MarmotDeployment::neutral()
+    }
+}
+
+/// Build an offline [`MarmotAppConfig`] for a simulator participant or node.
+pub(crate) fn harness_app_config(
+    relay_urls: &[String],
+    relay_max_event_bytes: u64,
+    blossom_endpoints: &[String],
+) -> MarmotAppConfig {
+    let deployment = harness_deployment(relay_urls, relay_max_event_bytes, blossom_endpoints);
+    MarmotAppConfig::default()
+        .with_deployment(deployment)
+        .with_service_endpoints(marmot_app::MarmotServiceEndpoints::default())
+        .with_allow_loopback_relay_endpoints(true)
+        .with_loopback_only_relay_endpoints(true)
+        .with_allow_loopback_blob_endpoints(!blossom_endpoints.is_empty())
+}
+
 fn app_for_root(
     root: &Path,
     relay_urls: &[String],
+    relay_max_event_bytes: u64,
+    blossom_endpoints: &[String],
     settlement_quiescence_ms: Option<u64>,
     maintenance_timing: Option<MaintenanceTiming>,
+    suites: ClientSuites,
 ) -> MarmotApp {
-    let mut config = MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true);
+    let mut config = harness_app_config(relay_urls, relay_max_event_bytes, blossom_endpoints);
+    match suites {
+        ClientSuites::Shipped => {}
+        ClientSuites::Classical => {
+            config = config.with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID]);
+        }
+        ClientSuites::PostQuantum(tiers) => {
+            let pq_suites = std::iter::once(cgka_traits::DEFAULT_CIPHERSUITE_ID).chain(
+                cgka_engine::provider::known_secondary_ciphersuite_ids()
+                    .filter(|&id| cgka_engine::provider::is_post_quantum_ciphersuite_id(id)),
+            );
+            config = config
+                .with_supported_ciphersuites(pq_suites)
+                .with_reinit_auto_upgrade_tiers(tiers);
+        }
+    }
     if let Some(ms) = settlement_quiescence_ms {
         config = config.with_dev_settlement_quiescence_ms(ms);
     }
@@ -2816,14 +3944,23 @@ fn app_for_root(
     MarmotApp::with_relays_and_config(root, relay_urls.to_vec(), config)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "projection constructor captures the exact public protocol fields"
+)]
 pub(crate) fn public_protocol_projection(
     epoch: u64,
+    ciphersuite: u16,
+    mut required_app_components: Vec<u16>,
     member_identities: Vec<String>,
     admin_identities: Vec<String>,
     group_name: String,
     group_description: String,
     member_count: usize,
+    leaf_count: u32,
 ) -> AppRuntimeProtocolProjectionV1 {
+    required_app_components.sort_unstable();
+    required_app_components.dedup();
     #[derive(Serialize)]
     struct Commitment<'a> {
         epoch: u64,
@@ -2844,11 +3981,14 @@ pub(crate) fn public_protocol_projection(
     .expect("public convergence commitment is serializable");
     AppRuntimeProtocolProjectionV1 {
         epoch,
+        ciphersuite,
+        required_app_components,
         member_identities,
         admin_identities,
         group_name,
         group_description,
         member_count,
+        leaf_count,
         state_commitment_sha256: hex::encode(Sha256::digest(encoded)),
     }
 }
@@ -2955,15 +4095,23 @@ pub(crate) async fn accept_group_invite_retrying_busy(
 
 /// Privacy-safe classification of a public runtime error: a fixed label per
 /// variant family, never the variant's inner details.
-fn app_error_kind(error: &AppError) -> &str {
+fn app_error_kind(error: &AppError) -> std::borrow::Cow<'_, str> {
     if let AppError::Io(error) = error
         && let Some(remote) = error
             .get_ref()
             .and_then(|e| e.downcast_ref::<process_io::WireError>())
     {
-        return &remote.kind;
+        return std::borrow::Cow::Borrowed(&remote.kind);
     }
-    match error {
+    if let AppError::AccountCatchUp(failure) = error {
+        let classification = failure.classification();
+        return std::borrow::Cow::Owned(format!(
+            "account_catch_up({}:{})",
+            classification.failure_stage.as_str(),
+            classification.error_class.as_str(),
+        ));
+    }
+    let label = match error {
         AppError::AccountSessionBusy => "account_session_busy",
         AppError::AccountWorkerBusy => "account_worker_busy",
         AppError::AccountWorkerResponseTimedOut => "account_worker_response_timed_out",
@@ -2973,7 +4121,6 @@ fn app_error_kind(error: &AppError) -> &str {
         AppError::RuntimeStopping => "runtime_stopping",
         AppError::RelayCheckRunning => "relay_check_running",
         AppError::TransportClosed => "transport_closed",
-        AppError::AccountCatchUp(_) => "account_catch_up",
         AppError::Publish(_) => "publish",
         AppError::Storage(_) | AppError::Sqlite(_) | AppError::SqlcipherKeyDerivation(_) => {
             "storage"
@@ -2985,6 +4132,7 @@ fn app_error_kind(error: &AppError) -> &str {
         AppError::GroupCommitUndelivered(_) => "group_commit_undelivered",
         AppError::GroupCommitPending(_) => "group_commit_pending",
         AppError::GroupInviteNotPending => "group_invite_not_pending",
+        AppError::PeerPqKeyUnconfirmed => "peer_pq_key_unconfirmed",
         AppError::UserBlocked => "user_blocked",
         AppError::MessageDraftRevisionConflict => "message_draft_revision_conflict",
         AppError::MissingKeyPackage { .. } => "missing_key_package",
@@ -2995,6 +4143,7 @@ fn app_error_kind(error: &AppError) -> &str {
         AppError::StickerNotFound => "sticker_not_found",
         AppError::EventTooLarge { .. } => "event_too_large",
         AppError::NoUsableRelay => "no_usable_relay",
+        AppError::RatchetTreeBlobUploadFailed => "ratchet_tree_blob_upload_failed",
         AppError::StickerRelay(_) => "sticker_relay",
         AppError::StickerImport(_) => "sticker_import",
         AppError::StickerExternalSignerImportUnsupported => {
@@ -3009,11 +4158,12 @@ fn app_error_kind(error: &AppError) -> &str {
         AppError::EmojiSetChanged { .. } => "emoji_set_changed",
         AppError::EmojiSetInstallCancelled => "emoji_set_install_cancelled",
         _ => "app_runtime_operation",
-    }
+    };
+    std::borrow::Cow::Borrowed(label)
 }
 
 fn record_failure(participant: &mut Participant, error: &AppError) {
-    participant.last_error_kind = Some(app_error_kind(error).to_owned());
+    participant.last_error_kind = Some(app_error_kind(error).into_owned());
     if app_error_retryable(error) {
         participant.retryable_failures = participant.retryable_failures.saturating_add(1);
     } else {
@@ -3079,6 +4229,7 @@ fn app_error(error: AppError) -> SubjectError {
             | Nip46Error::RequestNotFound => SubjectFailureCategory::ExpectedRefusal,
         },
         AppError::UserBlocked
+        | AppError::HeldForBlockedAccount
         | AppError::MessageDraftRevisionConflict
         | AppError::AttachmentModeRequired
         | AppError::AttachmentAccountSignedOut => SubjectFailureCategory::ExpectedRefusal,
@@ -3105,6 +4256,7 @@ fn app_error(error: AppError) -> SubjectError {
         | AppError::MediaDownloadFailed(_)
         | AppError::AuditLogUpload(_)
         | AppError::ExternalSignerUnavailable(_)
+        | AppError::ExternalSignerUnanswered(_)
         | AppError::StickerRelay(_)
         | AppError::EmojiSetNetwork(_)
         | AppError::BlockingTask(_) => SubjectFailureCategory::Resource,
@@ -3146,6 +4298,7 @@ fn app_error(error: AppError) -> SubjectError {
         | AppError::MissingMemberInboxRoute(_)
         | AppError::UnknownGroup(_)
         | AppError::GroupInviteNotPending
+        | AppError::PeerPqKeyUnconfirmed
         | AppError::GroupCreateIncludesCreator
         | AppError::GroupCreateAdminNotMember
         | AppError::GroupInviteIncludesInviter
@@ -3194,7 +4347,8 @@ fn app_error(error: AppError) -> SubjectError {
         | AppError::BlockPublicationUncertain
         | AppError::ModerationReportingNotConfigured
         | AppError::InvalidModerationReportConfig(_)
-        | AppError::NoUsableRelay => SubjectFailureCategory::Environment,
+        | AppError::NoUsableRelay
+        | AppError::RatchetTreeBlobUploadFailed => SubjectFailureCategory::Environment,
     };
     SubjectError::classified(
         category,
@@ -3286,13 +4440,21 @@ impl Seat {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal participant constructor forwards harness options"
+)]
 async fn make_participant(
     root: &Path,
     relay_urls: &[String],
+    relay_max_event_bytes: u64,
+    blossom_endpoints: &[String],
     settlement_ms: Option<u64>,
     maintenance: Option<MaintenanceTiming>,
+    suites: ClientSuites,
     seat: Seat,
     create_identity: bool,
+    import_nsec: Option<String>,
 ) -> Result<
     (
         ParticipantApp,
@@ -3310,30 +4472,63 @@ async fn make_participant(
                     root: root.to_path_buf(),
                     relay_url: relay_urls[0].clone(),
                     extra_relay_urls: relay_urls[1..].to_vec(),
+                    blossom_endpoints: blossom_endpoints.to_vec(),
+                    relay_max_event_bytes: Some(relay_max_event_bytes),
                     settlement_ms,
                     immediate_maintenance: maintenance.is_some(),
+                    post_quantum: match suites {
+                        ClientSuites::PostQuantum(tiers) => {
+                            Some((tiers.direct_messages, tiers.multi_member_groups))
+                        }
+                        ClientSuites::Shipped | ClientSuites::Classical => None,
+                    },
+                    classical: matches!(suites, ClientSuites::Classical),
                     create_identity,
+                    import_nsec,
                 })
                 .await?;
             return Ok((app, runtime, None, account));
         }
     }
-    let app = app_for_root(root, relay_urls, settlement_ms, maintenance);
+    let app = app_for_root(
+        root,
+        relay_urls,
+        relay_max_event_bytes,
+        blossom_endpoints,
+        settlement_ms,
+        maintenance,
+        suites,
+    );
     let runtime = MarmotAppRuntime::new(app.clone());
     runtime.start().await?;
     let account = if create_identity {
         let endpoints = relay_endpoints(relay_urls);
-        runtime
-            .create_identity(AccountSetupRequest {
-                default_relays: endpoints.clone(),
-                bootstrap_relays: endpoints,
-                publish_missing_relay_lists: true,
-                publish_initial_key_package: true,
-                ..Default::default()
-            })
-            .await?
-            .account
-            .account_id_hex
+        if let Some(nsec) = import_nsec {
+            runtime
+                .create_or_import_account(AccountSetupRequest {
+                    import_nsec: Some(nsec.into()),
+                    default_relays: endpoints.clone(),
+                    bootstrap_relays: endpoints,
+                    publish_missing_relay_lists: true,
+                    publish_initial_key_package: true,
+                    ..Default::default()
+                })
+                .await?
+                .account
+                .account_id_hex
+        } else {
+            runtime
+                .create_identity(AccountSetupRequest {
+                    default_relays: endpoints.clone(),
+                    bootstrap_relays: endpoints,
+                    publish_missing_relay_lists: true,
+                    publish_initial_key_package: true,
+                    ..Default::default()
+                })
+                .await?
+                .account
+                .account_id_hex
+        }
     } else {
         runtime
             .accounts()
@@ -3495,10 +4690,13 @@ mod tests {
         let admins = vec!["alice".into()];
         let state = public_protocol_projection(
             7,
+            cgka_traits::DEFAULT_CIPHERSUITE_ID,
+            vec![0x8009, 0x8011],
             members.clone(),
             admins.clone(),
             "name".into(),
             "description".into(),
+            2,
             2,
         );
         let states = vec![state.clone(), state];
@@ -3507,7 +4705,7 @@ mod tests {
         };
         assert!(matches(&states)); // Additional epochs do not change the requested state.
         assert!(!matches(&[]));
-        for mutation in 0..7 {
+        for mutation in 0..10 {
             let mut wrong = states.clone();
             match mutation {
                 0 => wrong[1].member_identities[1] = "carol".into(), // Same count, wrong person.
@@ -3516,6 +4714,9 @@ mod tests {
                 3 => wrong[1].group_description.clear(),
                 4 => wrong[1].member_count = 3,
                 5 => wrong[1].epoch += 1, // Must agree at the same checkpoint.
+                6 => wrong[1].ciphersuite = 0x0020,
+                7 => wrong[1].required_app_components.push(0x8010),
+                8 => wrong[1].leaf_count = 3,
                 _ => wrong.iter_mut().for_each(|state| state.epoch = 2),
             }
             assert!(
@@ -3688,5 +4889,101 @@ mod tests {
             expected_refusal.category,
             SubjectFailureCategory::ExpectedRefusal
         );
+    }
+
+    #[test]
+    fn harness_app_config_never_leaks_live_production_endpoints() {
+        let relays = vec!["ws://127.0.0.1:41001/".to_owned()];
+
+        let without_blossom = harness_app_config(&relays, HARNESS_RELAY_MAX_EVENT_BYTES, &[]);
+        assert!(
+            without_blossom
+                .deployment
+                .new_group_media_endpoints
+                .is_empty()
+        );
+        assert_eq!(without_blossom.deployment.group_image_endpoint, None);
+        assert_eq!(without_blossom.deployment.profile_image_endpoint, None);
+        assert!(
+            without_blossom
+                .deployment
+                .recovery_operated_relays
+                .is_empty()
+        );
+        assert!(
+            without_blossom
+                .deployment
+                .discovery_indexer_relays
+                .is_empty()
+        );
+        assert_eq!(without_blossom.deployment.open_ranking, None);
+        assert_eq!(
+            without_blossom.service_endpoints,
+            marmot_app::MarmotServiceEndpoints::default()
+        );
+        assert!(without_blossom.allow_loopback_relay_endpoints);
+        assert!(without_blossom.loopback_only_relay_endpoints);
+        assert!(!without_blossom.allow_loopback_blob_endpoints);
+        assert_eq!(
+            without_blossom.deployment.relay_event_limits,
+            vec![marmot_app::RelayEventLimit {
+                relay: relays[0].clone(),
+                max_event_bytes: HARNESS_RELAY_MAX_EVENT_BYTES,
+            }]
+        );
+
+        let blossom = vec!["http://127.0.0.1:42001".to_owned()];
+        let with_blossom = harness_app_config(&relays, 32_768, &blossom);
+        assert_eq!(with_blossom.deployment.new_group_media_endpoints, blossom);
+        assert_eq!(
+            with_blossom.deployment.group_image_endpoint.as_deref(),
+            Some("http://127.0.0.1:42001")
+        );
+        assert_eq!(
+            with_blossom.deployment.profile_image_endpoint.as_deref(),
+            Some("http://127.0.0.1:42001")
+        );
+        assert!(with_blossom.deployment.recovery_operated_relays.is_empty());
+        assert!(with_blossom.deployment.discovery_indexer_relays.is_empty());
+        assert_eq!(with_blossom.deployment.open_ranking, None);
+        assert!(with_blossom.allow_loopback_blob_endpoints);
+        assert_eq!(
+            with_blossom.deployment.relay_event_limits,
+            vec![marmot_app::RelayEventLimit {
+                relay: relays[0].clone(),
+                max_event_bytes: 32_768,
+            }]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn subject_set_client_online_settles_startup_catch_up() {
+        let clients = vec!["alice".to_owned()];
+        let mut subject = AppRuntimeHarness::new_in_process_stress(&clients)
+            .await
+            .unwrap();
+        assert_eq!(subject.participant("alice").unwrap().catch_up_attempts, 0);
+
+        // Direct `set_online` and `ConvergenceSubject::restart` keep cold-reopen
+        // semantics (local readiness without waiting on startup catch-up).
+        subject.set_online("alice", false).await.unwrap();
+        subject.set_online("alice", true).await.unwrap();
+        assert_eq!(subject.participant("alice").unwrap().catch_up_attempts, 0);
+        ConvergenceSubject::restart(&mut subject, "alice").unwrap();
+        assert_eq!(subject.participant("alice").unwrap().catch_up_attempts, 0);
+
+        // Scenario-level `ReconnectClient` (`set_client_online(..., true)`)
+        // settles startup catch-up before returning; going offline does not.
+        ConvergenceSubject::set_client_online(&mut subject, "alice", false).unwrap();
+        assert_eq!(subject.participant("alice").unwrap().catch_up_attempts, 0);
+        ConvergenceSubject::set_client_online(&mut subject, "alice", true).unwrap();
+        assert_eq!(subject.participant("alice").unwrap().catch_up_attempts, 1);
+
+        // `ReconnectClient` on an already-online participant reopens a fresh
+        // runtime and settles that runtime's startup catch-up too.
+        ConvergenceSubject::set_client_online(&mut subject, "alice", true).unwrap();
+        assert_eq!(subject.participant("alice").unwrap().catch_up_attempts, 2);
+
+        subject.shutdown().await.unwrap();
     }
 }

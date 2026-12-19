@@ -15,6 +15,7 @@ use std::sync::{
 pub struct SqliteAppStorage {
     pub(crate) connection: SharedConnection,
     pub(crate) notification_revision: Arc<AtomicU64>,
+    pub(crate) recovery_fence_revision: Arc<AtomicU64>,
 }
 
 impl SqliteAppStorage {
@@ -48,6 +49,15 @@ impl SqliteAppStorage {
         self.connection.serial()
     }
 
+    /// SQL-free, process-local invalidation token for every recovery-ledger
+    /// table/column that feeds `Admission::live_fences()`. File-backed handles
+    /// share it by canonical database path; in-memory handles are independent.
+    /// Rollbacks may also advance it. Pair it with [`Self::connection_serial`]
+    /// when caching across opens.
+    pub fn recovery_fence_revision(&self) -> u64 {
+        self.recovery_fence_revision.load(Ordering::Acquire)
+    }
+
     /// Run `f` inside one SQLite write transaction on the shared account
     /// connection. Nested calls on the same thread join the outer transaction
     /// so multi-step app writes commit or roll back atomically.
@@ -57,5 +67,95 @@ impl SqliteAppStorage {
         F: FnOnce() -> Result<T, E>,
     {
         self.connection.with_transaction(f)
+    }
+
+    /// Run `f` inside a SQLite savepoint nested within an enclosing
+    /// [`Self::with_transaction`] (or inside a fresh transaction at top level).
+    /// An inner error rolls back only the savepoint's writes and post-commit
+    /// wakeups, leaving outer writes intact.
+    pub fn with_savepoint<T, E, F>(&self, f: F) -> Result<T, E>
+    where
+        E: From<cgka_traits::storage::StorageError>,
+        F: FnOnce() -> Result<T, E>,
+    {
+        self.connection.with_savepoint(f)
+    }
+
+    /// Returns whether the current thread already owns an enclosing write
+    /// transaction on this shared account connection.
+    pub fn is_current_thread_transaction_owner(&self) -> bool {
+        self.connection.is_current_thread_transaction_owner()
+    }
+
+    /// Run `f` inside a SQLite transaction that nests cleanly inside an
+    /// enclosing [`Self::with_transaction`].
+    ///
+    /// At top level, opens a deferred transaction (`BEGIN DEFERRED`) so
+    /// read-only / no-op paths never acquire a SQLite write lock or emit
+    /// `WriteBegin`; when nested on the same thread, wraps `f` in a SQLite
+    /// savepoint so an inner error rolls back only the nested step even if
+    /// the outer caller catches the error and continues.
+    pub(crate) fn with_write_tx<T>(
+        &self,
+        f: impl FnOnce(&rusqlite::Connection) -> StorageResult<T>,
+    ) -> StorageResult<T> {
+        use crate::SqliteResultExt as _;
+        let mut conn = self.connection.lock()?;
+        if self.connection.is_current_thread_transaction_owner() {
+            let sp = conn.savepoint().storage()?;
+            let out = f(&sp)?;
+            sp.commit().storage()?;
+            Ok(out)
+        } else {
+            let tx = conn.transaction().storage()?;
+            let out = f(&tx)?;
+            tx.commit().storage()?;
+            Ok(out)
+        }
+    }
+
+    /// Like [`Self::with_write_tx`], but uses `BEGIN IMMEDIATE` (via
+    /// `with_transaction`, with zero `SAVEPOINT` overhead) at top level for
+    /// callers that intentionally take an immediate write lock.
+    pub(crate) fn with_immediate_tx<T>(
+        &self,
+        f: impl FnOnce(&rusqlite::Connection) -> StorageResult<T>,
+    ) -> StorageResult<T> {
+        use crate::SqliteResultExt as _;
+        let nested = self.connection.is_current_thread_transaction_owner();
+        self.connection.with_transaction(|| {
+            let mut conn = self.connection.lock()?;
+            if nested {
+                let sp = conn.savepoint().storage()?;
+                let out = f(&sp)?;
+                sp.commit().storage()?;
+                Ok(out)
+            } else {
+                f(&conn)
+            }
+        })
+    }
+
+    /// Run a multi-statement read under a consistent snapshot. If the current
+    /// thread already holds an enclosing transaction on this connection, reuse
+    /// that transaction's snapshot directly; otherwise open a deferred read
+    /// transaction so readers do not acquire a write reservation.
+    pub(crate) fn with_read_tx<T, E>(
+        &self,
+        f: impl FnOnce(&rusqlite::Connection) -> Result<T, E>,
+    ) -> Result<T, E>
+    where
+        E: From<cgka_traits::storage::StorageError>,
+    {
+        use crate::SqliteResultExt as _;
+        let conn = self.lock()?;
+        if self.connection.is_current_thread_transaction_owner() {
+            f(&conn)
+        } else {
+            let tx = conn.unchecked_transaction().storage()?;
+            let out = f(&tx)?;
+            tx.commit().storage()?;
+            Ok(out)
+        }
     }
 }

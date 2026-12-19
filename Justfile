@@ -1,6 +1,6 @@
 set shell := ["bash", "-cu"]
 
-diagnostics-features := "marmot-app/otlp-export,marmot-uniffi/otlp-export,marmot-c/otlp-export,wn-cli/otlp-export,agent-connector/otlp-export,marmot-app/product-analytics-export,marmot-uniffi/product-analytics-export,marmot-c/product-analytics-export,wn-cli/product-analytics-export,agent-connector/product-analytics-export,marmot-app/app-performance-telemetry,marmot-uniffi/app-performance-telemetry,marmot-c/app-performance-telemetry,wn-cli/app-performance-telemetry,agent-connector/app-performance-telemetry"
+diagnostics-features := "marmot-app/otlp-export,marmot-uniffi/otlp-export,marmot-c/otlp-export,wn-cli/otlp-export,marmot-app/product-analytics-export,marmot-uniffi/product-analytics-export,marmot-c/product-analytics-export,wn-cli/product-analytics-export,marmot-app/app-performance-telemetry,marmot-uniffi/app-performance-telemetry,marmot-c/app-performance-telemetry,wn-cli/app-performance-telemetry"
 test-features := "wn-cli/test-policy-overrides,cgka-engine/test-policy-overrides,cgka-engine/test-crash-hooks"
 simulator-dedicated-filter := "not (binary(convergence_verification) & not test(/^route_assurance::/) & not test(/^semantic_reduction::/)) and not binary(process_orchestrator)"
 simulator-smoke-filter := simulator-dedicated-filter + " and not (binary(simulator) & (test(=canonical_scenarios::convergence_chaos_family_generates_specs_with_semantic_expectations) | test(=canonical_scenarios::convergence_chaos_family_seed_changes_scenarios) | test(=canonical_scenarios::convergence_e2e_delivery_family_runs_generated_variants) | test(=canonical_scenarios::bounded_convergence_pressure_family_settles_every_seeded_permutation)))"
@@ -125,7 +125,7 @@ checkout-hygiene-contract:
 # passed iterations. Iterations run one after another, so load the machine
 # by widening the filter and raising FLAKE_STRESS_THREADS (default num-cpus);
 # the test groups in .config/nextest.toml still cap their binaries.
-flake-stress package filter count="40" *args:
+flake-stress package filter count="40" *args="":
     cargo nextest run -p {{quote(package)}} -E {{quote(filter)}} --stress-count {{quote(count)}} --retries 0 --no-fail-fast --test-threads "${FLAKE_STRESS_THREADS:-num-cpus}" {{args}}
 
 # Test every crate changed since `base` and every crate depending on one, with the Canary's test features.
@@ -177,15 +177,6 @@ bench-storage-upgrade:
 bench-media-store:
     cargo run --release -p storage-sqlite --features media-store-benchmarks --example media_store_bench
 
-# Idle reconciliation regression benchmark (mdk#1380). Builds one agent
-# account with several joined groups, idles a long-lived inbound subscription
-# over many compressed former-intervals, asserts the adaptive safety nets stay
-# bounded, and prints stable `MDK_BENCH ...` lines for pass counts, per-pass
-# latency, invite candidate rows, and the activity wake gap. Override the
-# default 8 groups with `MDK_IDLE_RECONCILE_GROUPS=<count>`.
-bench-idle-reconciliation:
-    cargo test --release -p agent-connector --lib tests::bench_idle_reconciliation_scaling -- --ignored --exact --nocapture --test-threads=1
-
 relay-up:
     docker compose up -d
     ./scripts/wait_for_relays.sh
@@ -199,19 +190,6 @@ relay-down:
 relay-logs:
     docker compose logs -f
 
-hermes-dev-setup args="":
-    ./scripts/hermes_marmot_dev_setup.sh {{args}}
-
-hermes-dev-teardown args="":
-    ./scripts/hermes_marmot_dev_teardown.sh {{args}}
-
-hermes-dev-script-test:
-    integrations/hermes/tests/marmot/test_dev_scripts.sh
-
-[positional-arguments]
-hermes-verify-persisted-config root="":
-    ./scripts/hermes_marmot_verify_persisted_config.sh {{ if root == "" { "" } else { "--root \"$1\"" } }}
-
 release-all version:
     ./scripts/cut-full-release.sh {{version}}
 
@@ -220,6 +198,10 @@ release-all-draft version:
 
 release-all-dry-run version:
     ./scripts/cut-full-release.sh --dry-run {{version}}
+
+# Report Rust lines by crate from a commit, with deltas when a baseline is given.
+rust-lines commit baseline="":
+    python3 scripts/rust_line_counts.py {{quote(commit)}} {{ if baseline == "" { "" } else { quote(baseline) } }}
 
 # One-click promotion of a verified SemVer RC (e.g. 0.20.0-rc.1) to a formal Stable cohort.
 promote-rc rc_version override_version="" dry_run="false":
@@ -235,120 +217,7 @@ promote-rc rc_version override_version="" dry_run="false":
 # GitHub CI owns compilation, tests, and artifact builds for this stage.
 release-pr-preflight version:
     git diff --check
-    ./scripts/check_agent_install_docs.sh
     ./scripts/cut-full-release.sh --dry-run {{version}}
-
-release-wn-agent version:
-    ./scripts/cut-wn-agent-release.sh {{version}}
-
-release-wn-agent-dry-run version:
-    ./scripts/cut-wn-agent-release.sh --dry-run {{version}}
-
-hermes-bootstrap-test:
-    PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s integrations/hermes/tests/marmot -p 'test_bootstrap_agent.py'
-
-hermes-phone-test-up:
-    docker compose --profile hermes-phone-test up -d --build hermes-marmot-phone-test
-
-hermes-phone-test-bootstrap:
-    docker compose exec hermes-marmot-phone-test wn-agent bootstrap --qr --home /data/marmot-agent --socket /run/marmot-agent/wn-agent.sock --auth-token-file /data/marmot-agent/control.token
-
-hermes-phone-test-logs:
-    docker compose logs -f hermes-marmot-phone-test
-
-hermes-phone-test-down:
-    docker compose --profile hermes-phone-test down
-
-hermes-phone-test-reset:
-    docker compose --profile hermes-phone-test down -v
-
-hermes-dev-smoke root="":
-    #!/usr/bin/env bash
-    set -euo pipefail
-    root="{{root}}"
-    if [ -z "$root" ]; then
-        root="${HERMES_MARMOT_DEV_ROOT:-${TMPDIR:-/tmp}/hermes-marmot-test}"
-    fi
-    "$root/smoke-plugin.sh"
-
-hermes-dev-e2e-deterministic root="":
-    #!/usr/bin/env bash
-    set -euo pipefail
-    if [ -z "{{root}}" ]; then
-        ./scripts/hermes_marmot_deterministic_e2e.sh
-    else
-        ./scripts/hermes_marmot_deterministic_e2e.sh --root "{{root}}"
-    fi
-
-hermes-dev-e2e-connector root="":
-    #!/usr/bin/env bash
-    set -euo pipefail
-    if [ -z "{{root}}" ]; then
-        ./scripts/hermes_marmot_connector_e2e.sh
-    else
-        ./scripts/hermes_marmot_connector_e2e.sh --root "{{root}}"
-    fi
-
-openclaw-dev-setup args="":
-    ./scripts/openclaw_marmot_dev_setup.sh {{args}}
-
-openclaw-dev-teardown args="":
-    ./scripts/openclaw_marmot_dev_teardown.sh {{args}}
-
-openclaw-dev-test:
-    cd integrations/openclaw/marmot && pnpm install && pnpm typecheck && pnpm test
-
-openclaw-host-compat-test:
-    integrations/openclaw/marmot/test/openclaw-host-compat.sh
-
-openclaw-dev-script-test:
-    integrations/openclaw/marmot/test/dev-scripts.sh
-
-# Fresh install and 0.11.0 upgrade of a plugin tarball through the real `openclaw` CLI.
-# Packs the checkout when no tarball is given; args pass through (e.g. --host-version 2026.11.4).
-openclaw-packaged-install-test *args:
-    cd "{{invocation_directory()}}" && node "{{justfile_directory()}}/integrations/openclaw/marmot/test/packaged-install.ts" {{args}}
-
-# Live release acceptance of a plugin tarball: local relay (Docker), wn-agent, wnd client, OpenClaw gateway.
-openclaw-release-acceptance tarball *args:
-    cargo build -p agent-connector --bin wn-agent -p wn-cli --bin wn --bin wnd
-    cd "{{invocation_directory()}}" && node "{{justfile_directory()}}/integrations/openclaw/marmot/test/release-acceptance.ts" --tarball "{{tarball}}" {{args}}
-
-claude-installer-test:
-    integrations/claude/marmot/tests/test_installer.sh
-
-claude-dev-e2e-connector:
-    cargo test -p wn-claude --test e2e_connector -- --ignored --nocapture
-
-codex-installer-test:
-    integrations/codex/marmot/tests/test_installer.sh
-
-codex-dev-e2e-connector:
-    cargo test -p wn-codex --test e2e_connector -- --ignored --nocapture
-
-opencode-installer-test:
-    integrations/opencode/marmot/tests/test_installer.sh
-
-opencode-dev-e2e-connector:
-    cargo test -p wn-opencode --test e2e_connector -- --ignored --nocapture
-
-pi-installer-test:
-    integrations/pi/marmot/tests/test_installer.sh
-
-pi-dev-e2e-connector:
-    cargo test -p wn-pi --test e2e_connector -- --ignored --nocapture
-
-goose-installer-test:
-    integrations/goose/marmot/tests/test_installer.sh
-
-wn-agent-installer-test:
-    integrations/terminal-harness/tests/test_connector_only_installer.sh
-
-goose-dev-e2e-connector:
-    cargo test -p wn-goose --test e2e_connector -- --ignored --nocapture
-
-agent-install-docs-gate:
-    scripts/check_agent_install_docs.sh
 
 install-example-sha256-gate:
     python3 scripts/check_install_example_sha256.py
@@ -374,70 +243,19 @@ ci-path-classifier-gate:
     python3 scripts/test_classify_ci_changes.py
     python3 scripts/test_ci_workflow_policy.py
     python3 scripts/test_dependents_nextest.py
+    python3 scripts/test_scale_tier.py
     python3 scripts/test_with_verify_lock.py
 
-openclaw-dev-smoke root="":
-    #!/usr/bin/env bash
-    set -euo pipefail
-    root="{{root}}"
-    if [ -z "$root" ]; then
-        root="${OPENCLAW_MARMOT_DEV_ROOT:-${TMPDIR:-/tmp}/openclaw-marmot-test}"
-    fi
-    "$root/smoke-plugin.sh"
-
-openclaw-dev-control-smoke root="":
-    #!/usr/bin/env bash
-    set -euo pipefail
-    root="{{root}}"
-    if [ -z "$root" ]; then
-        root="${OPENCLAW_MARMOT_DEV_ROOT:-${TMPDIR:-/tmp}/openclaw-marmot-test}"
-    fi
-    "$root/control-smoketest.sh"
-
-openclaw-dev-e2e-connector root="":
-    #!/usr/bin/env bash
-    set -euo pipefail
-    if [ -z "{{root}}" ]; then
-        ./scripts/openclaw_marmot_connector_e2e.sh
-    else
-        ./scripts/openclaw_marmot_connector_e2e.sh --root "{{root}}"
-    fi
-
-openclaw-phone-test-up:
-    docker compose --profile openclaw-phone-test up -d --build openclaw-marmot-phone-test
-
-openclaw-phone-test-bootstrap:
-    docker compose exec openclaw-marmot-phone-test wn-agent bootstrap --qr --home /data/marmot-agent --socket /run/marmot-agent/wn-agent.sock --auth-token-file /data/marmot-agent/control.token
-
-openclaw-phone-test-logs:
-    docker compose logs -f openclaw-marmot-phone-test
-
-openclaw-phone-test-down:
-    docker compose --profile openclaw-phone-test down
-
-openclaw-phone-test-reset:
-    docker compose --profile openclaw-phone-test down -v
-
-openclaw-gateway-up:
-    docker compose --profile openclaw-gateway up -d --build openclaw-gateway
-
-openclaw-gateway-bootstrap:
-    @echo "openclaw-gateway runs offline (MARMOT_NO_DEFAULT_RELAYS=1, MARMOT_ACCOUNT_ID_HEX set); no bootstrap is needed."
-
-openclaw-gateway-logs:
-    docker compose logs -f openclaw-gateway
-
-openclaw-gateway-down:
-    docker compose --profile openclaw-gateway down
-
-openclaw-gateway-reset:
-    docker compose --profile openclaw-gateway down -v
+# Dedicated bare-metal / weekly scale and process-kill tier (heavy #[ignore] suites).
+[positional-arguments]
+scale-tier *args:
+    python3 scripts/scale_tier.py "$@"
 
 e2e-test test="":
     #!/usr/bin/env bash
     set -euo pipefail
     if [ -z "{{test}}" ]; then
-        MDK_E2E_REQUIRE_RELAYS=1 cargo nextest run -p wn-cli --test cli --features test-policy-overrides -E 'test(=real_local_relays_deliver_cli_messages_over_sdk_path)'
+        MDK_E2E_REQUIRE_RELAYS=1 cargo nextest run -p wn-cli --test cli --features test-policy-overrides -E 'test(=real_local_relays_deliver_cli_messages_over_sdk_path) | test(=daemon_real_relay_keeps_live_subscriptions_without_polling_knobs)'
     else
         MDK_E2E_REQUIRE_RELAYS=1 cargo nextest run -p wn-cli --test cli --features test-policy-overrides "{{test}}"
     fi
@@ -470,6 +288,12 @@ simulator-full: simulator-filter-contract
 # Public app self-update journey with the maintenance quiet window and jitter zeroed.
 simulator-fast-maintenance:
     cargo nextest run -p cgka-conformance-simulator --features test-policy-overrides --locked --profile ci --test app_runtime_journeys -E 'test(=app_runtime_interaction_journeys::public_app_11_manual_self_update_advances_every_member)'
+
+# Post-quantum auto-upgrade and fast-maintenance journeys through the public app
+# runtime and distributed process campaign (mdk#3976, multi-device ReInit & Push v2).
+simulator-pq-auto-upgrade:
+    cargo nextest run -p cgka-conformance-simulator --features test-policy-overrides --locked --profile ci --no-tests fail --test app_runtime_journeys -E 'test(=app_reinit_auto_upgrade::public_app_reinit_auto_upgrade_moves_a_direct_message_and_a_group_to_one_post_quantum_successor) | test(=pq_multi_device_journeys::pq_md_02_staggered_reinit_upgrade_across_devices_and_restart) | test(=pq_multi_device_journeys::pq_md_05_push_v2_kem_hold_and_reinit_unblock)'
+    cargo nextest run -p convergence-campaign-runner --features test-policy-overrides --locked --profile ci --no-tests fail --test campaign -E 'test(=mixed_pq_campaigns::rolling_upgrade_classical_to_pq_converges_on_single_reinit_successor)'
 
 # Production-policy public app catalog, including explicitly ignored journeys.
 app-stack-campaign out *args:
@@ -548,7 +372,7 @@ focused-convergence-regressions:
 
 # Capability-level entry points used by the scheduled workflows. PR checks
 # remain split into separately named steps for useful failure attribution.
-convergence-nightly-lane: convergence-lane-policy convergence-failure-corpus simulator-full simulator-fast-maintenance adversarial-reliability-ci convergence-verification-ci
+convergence-nightly-lane: convergence-lane-policy convergence-failure-corpus simulator-full simulator-fast-maintenance simulator-pq-auto-upgrade adversarial-reliability-ci convergence-verification-ci
     cargo nextest run -p cgka-conformance-simulator --test process_orchestrator --locked
     cargo nextest run -p convergence-campaign-runner --locked
 
@@ -639,17 +463,8 @@ tla-liveness: _tla-tools
     #!/usr/bin/env bash
     set -euo pipefail
     jar="${TLA2TOOLS_JAR:-target/tla/tla2tools-v1.7.4.jar}"
-    mkdir -p target/tla/states
-    python3 formal/liveness/verify_convergence_lifecycle.py --jar "$jar" \
-        --out "${CARGO_TARGET_DIR:-target}/convergence-lifecycle"
-    python3 formal/liveness/verify_device_linking.py --jar "$jar" \
-        --out "${CARGO_TARGET_DIR:-target}/device-linking"
-    python3 formal/liveness/verify_outbound_fanout.py --jar "$jar" \
-        --out "${CARGO_TARGET_DIR:-target}/outbound-fanout"
-    python3 formal/liveness/verify_inbound_recovery.py --jar "$jar" \
-        --out "${CARGO_TARGET_DIR:-target}/inbound-recovery"
-    python3 formal/liveness/verify_recovery_lane_scheduling.py --jar "$jar" \
-        --out "${CARGO_TARGET_DIR:-target}/recovery-lane-scheduling"
+    python3 formal/liveness/run_models.py --jar "$jar" \
+        --out "${CARGO_TARGET_DIR:-target}" --jobs "${TLA_JOBS:-2}"
 
 tla-liveness-counterexample: _tla-tools
     #!/usr/bin/env bash
@@ -697,11 +512,24 @@ coverage-conformance-html:
     cargo llvm-cov -p cgka-conformance-simulator --test simulator --test proptest_invariants --ignore-filename-regex 'src/bin/' --html --open
 
 dead-code-audit:
-    @rg -n '#\[allow\(([^]]*dead_code|dead_code)' crates docs plans Cargo.toml || true
+    @rg -n '(allow|expect)\([^]]*dead_code' crates docs plans Cargo.toml || true
 
 test-hygiene-gate:
     python3 scripts/check_test_hygiene.py
     python3 -B scripts/test_check_test_hygiene.py
+
+# Every workspace member inherits the lint policy (`#[expect]` with a reason,
+# never `#[allow]`), and escapes from clippy.toml bans only shrink.
+lint-escape-gate:
+    python3 scripts/check_lint_escapes.py
+    python3 -B scripts/test_check_lint_escapes.py
+
+# Rules that used to be AGENTS.md prose (scripts/agent_rules/); violations
+# that predate the gate are baselined and only shrink.
+agent-rules-gate:
+    python3 -B scripts/check_agent_rules.py
+    python3 -B scripts/test_check_agent_rules.py
+    python3 -B -m unittest discover -s scripts/agent_rules -p 'test_*.py'
 
 # Guard against retired legacy naming reappearing (see PR #725).
 naming-gate:
@@ -745,10 +573,29 @@ c-smoke: c-header
 uniffi-projections-smoke language="swift":
     ./crates/marmot-uniffi/chat-projections-smoke.sh {{quote(language)}}
 
+# Generate host bindings and run the reference-decode host checks (swift or
+# kotlin). Requires swiftc, or kotlinc with MDK_KOTLIN_CLASSPATH containing its
+# dependencies.
+uniffi-reference-smoke language="swift":
+    ./crates/marmot-uniffi/reference-smoke.sh {{quote(language)}}
+
+# Generate C wrappers for inspection without compiling the C crate.
+c-generate:
+    python3 scripts/check_c_binding_parity.py --print-dir
+
 # Keep the C ABI covering the same marmot-uniffi command surface Swift and
 # Kotlin get; deliberate omissions live in the script's allowlist.
 c-parity-gate:
     python3 scripts/check_c_binding_parity.py
+    cargo test --locked -p marmot-c-bindgen
+    python3 -B -m unittest discover -s scripts -p 'test_*c_binding*.py'
+    python3 scripts/test_generated_c_records.py
+    python3 scripts/c_binding_inventory.py
+
+# During a mechanical C migration, reject any diff from the pre-migration ABI.
+c-migration-check base: c-parity-gate binding-docs-gate
+    git diff --exit-code {{quote(base)}} -- crates/marmot-c/abi.json
+    cargo test --locked -p marmot-c --features alloc-audit
 
 # Generate both complete API references and test the generator.
 binding-docs-gate: c-header
@@ -804,12 +651,12 @@ campaign-toolchain-gate:
 # Prove the normal-build convergence policy pin (mdk#970). The broader test
 # matrix explicitly enables test-policy-overrides; this target must not.
 test-convergence-policy-pin:
-    cargo test -p cgka-engine --test convergence_policy_pin --locked
+    bash scripts/test_convergence_policy_pin.sh
 
-# Exercise experimental multi-suite PQ engine tests behind the non-default
-# `pq-ciphersuites-experimental` feature (marmot-protocol/mdk#3974).
-test-pq-ciphersuites-experimental:
-    cargo test -p cgka-engine --test engine --features pq-ciphersuites-experimental --locked -- multi_suite:: pq_provider_kats:: scaffold::
+# Check that `cgka-engine` still compiles cleanly without default features
+# (classical-only build with `pq-ciphersuites-experimental` disabled).
+check-engine-no-default-features:
+    cargo check -p cgka-engine --no-default-features --all-targets --locked
 
 apple-privacy-gate:
     python3 crates/marmot-uniffi/test-apple-privacy.py
@@ -821,6 +668,6 @@ release-profile-gate:
 # passes, and the release pin proof. Run it once for shared build-input or
 # workflow changes; ordinary pushes use the scoped checks in AGENTS.md.
 # GitHub CI invokes the static gates directly and runs the full test matrix.
-fast-ci: fmt-check naming-gate test-hygiene-gate tracing-audit c-parity-gate uniffi-docs-gate changelog-gate pr-trailers-contract bisect-agent-contract rc-release-contract binding-build-gate convergence-ledger-gate campaign-toolchain-gate app-stack-campaign-contract agent-install-docs-gate install-example-sha256-gate cargo-audit-policy-gate workspace-hack-gate ci-path-classifier-gate flake-report-contract checkout-hygiene-contract test-timing-ratchet apple-privacy-gate release-profile-gate clippy test-convergence-policy-pin test-pq-ciphersuites-experimental
+fast-ci: fmt-check naming-gate test-hygiene-gate lint-escape-gate agent-rules-gate tracing-audit c-parity-gate uniffi-docs-gate changelog-gate pr-trailers-contract bisect-agent-contract rc-release-contract binding-build-gate convergence-ledger-gate campaign-toolchain-gate app-stack-campaign-contract install-example-sha256-gate cargo-audit-policy-gate workspace-hack-gate ci-path-classifier-gate flake-report-contract checkout-hygiene-contract test-timing-ratchet apple-privacy-gate release-profile-gate clippy check-engine-no-default-features test-convergence-policy-pin
 
-ci: fmt-check naming-gate test-hygiene-gate tracing-audit c-parity-gate binding-docs-gate changelog-gate pr-trailers-contract bisect-agent-contract rc-release-contract binding-build-gate convergence-ledger-gate campaign-toolchain-gate app-stack-campaign-contract agent-install-docs-gate install-example-sha256-gate cargo-audit-policy-gate workspace-hack-gate ci-path-classifier-gate flake-report-contract checkout-hygiene-contract test-timing-ratchet apple-privacy-gate release-profile-gate clippy test-convergence-policy-pin test-pq-ciphersuites-experimental test
+ci: fmt-check naming-gate test-hygiene-gate lint-escape-gate agent-rules-gate tracing-audit c-parity-gate binding-docs-gate changelog-gate pr-trailers-contract bisect-agent-contract rc-release-contract binding-build-gate convergence-ledger-gate campaign-toolchain-gate app-stack-campaign-contract install-example-sha256-gate cargo-audit-policy-gate workspace-hack-gate ci-path-classifier-gate flake-report-contract checkout-hygiene-contract test-timing-ratchet apple-privacy-gate release-profile-gate clippy check-engine-no-default-features test-convergence-policy-pin test

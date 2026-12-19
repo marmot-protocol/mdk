@@ -18,6 +18,7 @@ pub struct ConversationAccountSnapshot {
     pub draft: SelectedMessageDraft,
     pub archived: bool,
     pub disbanded: bool,
+    pub reinitialized: bool,
     pub leave_request_pending: bool,
     /// The outstanding leave is blocked (see `ChatListRow::leave_blocked`).
     pub leave_blocked: bool,
@@ -48,33 +49,36 @@ impl SqliteAppStorage {
         let group = canonical_group_id_hex(group);
         let group = group.as_ref();
         opening::validate_window_query(&query)?;
-        let group_bytes = hex::decode(group)
+        let _ = hex::decode(group)
             .map_err(|_| StorageError::Serialization("invalid conversation group id".into()))?;
         self.connection
-            .with_deferred_read_only(|conn| capture_tx(conn, group, &group_bytes, query))
+            .with_deferred_read_only(|conn| capture_tx(conn, group, query))
     }
 }
 
 fn capture_tx(
     conn: &Connection,
     group: &str,
-    group_bytes: &[u8],
     query: ConversationWindowQuery,
 ) -> Result<ConversationAccountSnapshot, ConversationOpenError> {
-    let opening = opening::opening_tx(conn, group, query.opening, query.before_anchor)?;
-    let presentation_input = crate::app::chat_presentation::presentation_input_tx(conn, group)?
+    let head = crate::app::reinit_lineage::resolve_reinit_head_hex_tx(conn, group)?;
+    let head_bytes = hex::decode(&head)
+        .map_err(|_| StorageError::Serialization("invalid conversation group id".into()))?;
+    let opening = opening::opening_tx(conn, &head, query.opening, query.before_anchor)?;
+    let presentation_input = crate::app::chat_presentation::presentation_input_tx(conn, &head)?
         .ok_or(StorageError::NotFound)?;
-    let draft = crate::app::message_drafts::revisioned::selected_tx(conn, group)?;
-    let (archived, admin_keys_hex, leave_record, disbanded) = conn
+    let draft = crate::app::message_drafts::revisioned::selected_tx(conn, &head)?;
+    let (archived, admin_keys_hex, leave_record, disbanded, reinitialized) = conn
         .query_row_cached(
             crate::cross::views::CONVERSATION_GROUP_STATE_SQL,
-            params![group, group_bytes],
+            params![&head, &head_bytes],
             |r| {
                 Ok((
                     r.get(0)?,
                     r.get(1)?,
                     r.get::<_, Option<Vec<u8>>>(2)?,
                     r.get(3)?,
+                    r.get(4)?,
                 ))
             },
         )
@@ -92,6 +96,7 @@ fn capture_tx(
         draft,
         archived,
         disbanded,
+        reinitialized,
         leave_request_pending: leave_request.is_some(),
         leave_blocked: leave_request.is_some_and(|request| request.blocked.is_some()),
         admin_keys_hex,

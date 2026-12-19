@@ -1,6 +1,7 @@
+use super::record_codec::{decode_group, encode_group};
 use crate::base::connection::CachedSql;
 use crate::protocol::openmls_storage::mls_group_key;
-use crate::{SqliteAccountStorage, SqliteResultExt, deserialize, epoch_to_i64, serialize};
+use crate::{SqliteAccountStorage, SqliteResultExt, epoch_to_i64};
 use cgka_traits::group::Group;
 use cgka_traits::storage::{
     CommittedMembers, GroupStorage, StorageError, StorageResult, TransportGroupRoute,
@@ -90,6 +91,18 @@ impl GroupStorage for SqliteAccountStorage {
             .transpose()
     }
 
+    fn max_group_local_reset_cutoff(&self) -> StorageResult<Option<cgka_traits::Timestamp>> {
+        self.lock()?
+            .query_row_cached(
+                "SELECT MAX(forgotten_at) FROM locally_forgotten_groups",
+                [],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .storage()?
+            .map(|at| crate::base::codec::i64_to_u64(at).map(cgka_traits::Timestamp))
+            .transpose()
+    }
+
     fn complete_group_local_reset(&self, id: &GroupId) -> StorageResult<()> {
         let conn = self.lock()?;
         crate::cross::groups::clear_media_barrier_on_rejoin(&conn, id)?;
@@ -131,7 +144,7 @@ impl GroupStorage for SqliteAccountStorage {
             .optional()
             .storage()?
             .ok_or(StorageError::NotFound)?;
-        deserialize(&record)
+        decode_group(&record)
     }
 
     fn delete_group(&self, id: &GroupId) -> StorageResult<()> {
@@ -168,7 +181,7 @@ impl GroupStorage for SqliteAccountStorage {
             .storage()?
             .collect::<Result<Vec<_>, _>>()
             .storage()?;
-        records.iter().map(|record| deserialize(record)).collect()
+        records.iter().map(|record| decode_group(record)).collect()
     }
 
     fn put_transport_group_route(
@@ -199,6 +212,26 @@ impl GroupStorage for SqliteAccountStorage {
     fn delete_transport_group_routes_for_group(&self, group_id: &GroupId) -> StorageResult<()> {
         super::transport_routes::delete_for_group(self, group_id)
     }
+
+    fn record_group_reinit_lineage(
+        &self,
+        edge: &cgka_traits::group::GroupReInitLineageEdge,
+    ) -> StorageResult<()> {
+        super::reinit_lineage::record(self, edge)
+    }
+
+    fn reinit_successor(
+        &self,
+        group_id: &GroupId,
+    ) -> StorageResult<Option<cgka_traits::group::GroupReInitLineageEdge>> {
+        super::reinit_lineage::successor(self, group_id)
+    }
+
+    fn list_group_reinit_lineage(
+        &self,
+    ) -> StorageResult<Vec<cgka_traits::group::GroupReInitLineageEdge>> {
+        super::reinit_lineage::list(self)
+    }
 }
 
 impl SqliteAccountStorage {
@@ -214,6 +247,7 @@ impl SqliteAccountStorage {
 }
 
 fn put_group_record(conn: &rusqlite::Connection, group: &Group) -> StorageResult<()> {
+    let encoded = encode_group(group)?;
     conn.execute_cached(
         "INSERT INTO cgka_groups (id, epoch, record)
          VALUES (?1, ?2, ?3)
@@ -223,7 +257,7 @@ fn put_group_record(conn: &rusqlite::Connection, group: &Group) -> StorageResult
         params![
             group.id.as_slice(),
             epoch_to_i64(group.epoch)?,
-            serialize(group)?
+            encoded.as_slice()
         ],
     )
     .storage()?;
@@ -236,6 +270,7 @@ pub(crate) fn delete_group_tx(tx: &rusqlite::Connection, id: &GroupId) -> Storag
     let mls_group_key = mls_group_key(id)?;
     crate::cross::sibling_welcome_resends::delete_group_resends(tx, id)?;
     crate::cross::routes::delete_group_recovery_state(tx, id.as_slice())?;
+    super::ratchet_tree_custody::condemn_group_blobs_tx(tx, id.as_slice(), "group_wiped", 0)?;
     let deleted = tx
         .execute_cached(
             "DELETE FROM cgka_groups WHERE id = ?1",
@@ -541,6 +576,7 @@ mod tests {
         group.join_epoch = EpochId(2);
         group.local_copy_install_epoch = EpochId(4);
         group.local_copy_welcome_created_at = Some(Timestamp(1_800_000_000));
+        group.local_copy_welcome_created_at_is_lower_bound = true;
         store.put_group(&group).unwrap();
         assert_eq!(store.get_group(&group.id).unwrap(), group);
     }
@@ -723,5 +759,88 @@ mod tests {
         ));
         let state: Option<TestGroupState> = store.mls_storage().group_state(&mls_group_id).unwrap();
         assert!(state.is_none());
+    }
+
+    #[test]
+    fn legacy_json_and_binary_group_records_coexist_with_snapshots_and_wipe() {
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        let legacy_group = sample_group(gid(1), 5, 4);
+        let binary_group = sample_group(gid(2), 8, 4);
+
+        // Seed gid(1) directly as legacy JSON, and write gid(2) via put_group (MDKGR v1).
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO cgka_groups (id, epoch, record) VALUES (?1, ?2, ?3)",
+                rusqlite::params![
+                    legacy_group.id.as_slice(),
+                    5_i64,
+                    serde_json::to_vec(&legacy_group).unwrap(),
+                ],
+            )
+            .unwrap();
+        store.put_group(&binary_group).unwrap();
+
+        let stored_binary: Vec<u8> = store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT record FROM cgka_groups WHERE id = ?1",
+                rusqlite::params![binary_group.id.as_slice()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(stored_binary.starts_with(b"MDKGR\0\x01"));
+
+        assert_eq!(store.get_group(&legacy_group.id).unwrap(), legacy_group);
+        assert_eq!(store.get_group(&binary_group.id).unwrap(), binary_group);
+        assert_eq!(
+            store.list_group_records().unwrap(),
+            vec![legacy_group.clone(), binary_group.clone()]
+        );
+
+        // Snapshot capture reads legacy JSON group and writes MDKS v3; rollback upgrades row to MDKGR v1.
+        store
+            .create_group_snapshot(&legacy_group.id, "from-legacy")
+            .unwrap();
+        let snapshot_blob: Vec<u8> = store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT snapshot FROM cgka_group_snapshots WHERE group_id = ?1 AND name = 'from-legacy'",
+                rusqlite::params![legacy_group.id.as_slice()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(snapshot_blob.starts_with(b"MDKS\0\x03"));
+        store
+            .rollback_group_to_snapshot(&legacy_group.id, "from-legacy")
+            .unwrap();
+        assert_eq!(store.get_group(&legacy_group.id).unwrap(), legacy_group);
+        let upgraded: Vec<u8> = store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT record FROM cgka_groups WHERE id = ?1",
+                rusqlite::params![legacy_group.id.as_slice()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(upgraded.starts_with(b"MDKGR\0\x01"));
+
+        // Wipe/reinit checks decode binary group records cleanly.
+        let conn = store.lock().unwrap();
+        assert!(
+            !crate::protocol::storage::reinit_lineage::has_reinitialized_state_tx(
+                &conn,
+                &binary_group.id
+            )
+            .unwrap()
+        );
+        drop(conn);
+        store
+            .delete_local_group_data(&hex::encode(binary_group.id.as_slice()))
+            .unwrap();
     }
 }

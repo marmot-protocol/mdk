@@ -20,6 +20,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
+mod account_identity_proof_v3;
 mod avatar_url;
 mod blossom_image;
 mod codec;
@@ -27,14 +28,28 @@ mod device_roster;
 mod device_tag;
 mod encrypted_media;
 mod encrypted_media_v2;
+mod group_reinit;
 mod host_safety;
+mod leaf_instance;
 mod lifecycle;
+mod nostr_welcome_wrap_key;
 mod profile;
 mod routing;
 
 #[cfg(test)]
 mod tests;
 
+pub use account_identity_proof_v3::{
+    ACCOUNT_IDENTITY_PROOF_V3_CONTENT, ACCOUNT_IDENTITY_PROOF_V3_DOMAIN,
+    ACCOUNT_IDENTITY_PROOF_V3_EVENT_KIND, ACCOUNT_IDENTITY_PROOF_V3_LEN,
+    ACCOUNT_IDENTITY_PROOF_V3_MAX_MLS_SIGNATURE_KEY_LEN, ACCOUNT_IDENTITY_PROOF_V3_MAX_TIMESTAMP,
+    ACCOUNT_IDENTITY_PROOF_V3_ML_DSA_CONTEXT, AccountIdentityProofV3, AccountIdentityProofV3TBS,
+    MARMOT_AUTHORIZATION_PROOF_LEN, ML_DSA_44_PUBLIC_KEY_LEN, ML_DSA_44_SIGNATURE_LEN,
+    MarmotAuthorizationProof, decode_account_identity_proof_v3,
+    decode_account_identity_proof_v3_tbs, decode_marmot_authorization_proof,
+    encode_account_identity_proof_v3, encode_account_identity_proof_v3_tbs,
+    encode_marmot_authorization_proof, pq_pubkey_hash,
+};
 pub use avatar_url::{
     GroupAvatarUrlV1, decode_group_avatar_url_v1, encode_group_avatar_url_v1,
     reject_unsafe_group_avatar_contact_url, validate_and_normalize_group_avatar_url,
@@ -43,6 +58,7 @@ pub use blossom_image::{
     GroupBlossomImageV1, canonicalize_marmot_media_type, decode_group_blossom_image_v1,
     encode_group_blossom_image_v1,
 };
+pub(crate) use codec::encode_var_bytes;
 pub use codec::{
     MAX_QUIC_VARINT, decode_components_list, decode_quic_varint, encode_component_vectors,
     encode_components_list, encode_quic_varint,
@@ -69,11 +85,32 @@ pub use encrypted_media_v2::{
     BlobStoreEndpointV2, EncryptedMediaPolicyV2, decode_encrypted_media_policy_v2,
     encode_encrypted_media_policy_v2, validate_and_normalize_blob_endpoint_url_v2,
 };
+pub use group_reinit::{
+    GROUP_REINIT_KEY_OR_SIG_MAX_LEN, GROUP_REINIT_OLD_GROUP_ID_MAX_LEN,
+    GROUP_REINIT_RECORD_TYPE_LEAF_PROOF, GROUP_REINIT_RECORD_TYPE_ORIGIN, GroupReInitComponentV1,
+    GroupReInitOriginV1, REINIT_LEAF_PROOF_SIGN_LABEL, REINIT_MAX_OFFER_LIFETIME_SECS,
+    REINIT_MIN_OFFER_REMAINING_LIFETIME_SECS, ReInitLeafProofContentV1, ReInitLeafProofV1,
+    decode_group_reinit_component_v1, decode_group_reinit_origin_v1,
+    decode_reinit_leaf_proof_content_v1, decode_reinit_leaf_proof_v1,
+    encode_group_reinit_component_v1, encode_group_reinit_origin_v1,
+    encode_reinit_leaf_proof_content_v1, encode_reinit_leaf_proof_v1,
+    reinit_leaf_proof_sign_content,
+};
 pub use host_safety::{
     is_loopback_host, is_loopback_ip, is_public_ip, is_public_ipv4, is_public_ipv6,
     reject_non_public_ip, reject_non_public_socket_addr,
 };
+pub use leaf_instance::{
+    LEAF_INSTANCE_ID_LEN, LeafInstanceV1, decode_leaf_instance_v1, encode_leaf_instance_v1,
+};
 pub use lifecycle::{GroupLifecycleV1, decode_group_lifecycle_v1, encode_group_lifecycle_v1};
+pub use nostr_welcome_wrap_key::{
+    NOSTR_WELCOME_WRAP_KEY_CANONICAL_LEN, NOSTR_WELCOME_WRAP_KEY_KEM_MLKEM768_X25519,
+    NOSTR_WELCOME_WRAP_KEY_MAX_PUBLIC_KEY_LEN, NOSTR_WELCOME_WRAP_KEY_MLKEM768_X25519_ENC_LEN,
+    NOSTR_WELCOME_WRAP_KEY_MLKEM768_X25519_PK_LEN, NostrWelcomeWrapKeyV1,
+    decode_nostr_welcome_wrap_key_v1, encode_nostr_welcome_wrap_key_v1,
+    validate_mlkem768_x25519_public_key,
+};
 pub use profile::{
     GROUP_PROFILE_DESCRIPTION_MAX_LEN, GROUP_PROFILE_NAME_MAX_LEN, GroupProfileV1,
     decode_group_profile_v1, encode_group_profile_v1,
@@ -150,9 +187,32 @@ pub const DEVICE_ROSTER_COMPONENT_ID: AppComponentId = 0x800e;
 /// LeafNode is unknown data.
 pub const DEVICE_TAG_COMPONENT_ID: AppComponentId = 0x800f;
 
+/// `marmot.group.reinit.v1`: carries predecessor group binding (`reinit_origin`)
+/// in `G_new`'s `GroupContext` and predecessor leaf continuity proofs
+/// (`leaf_proof`) in non-creator `ReInit` `KeyPackage`s and Epoch-1 leaves.
+pub const GROUP_REINIT_COMPONENT_ID: AppComponentId = 0x8010;
+
+/// `marmot.member.account-identity-proof.v3` (`0x8011`): LeafNode-only hybrid
+/// post-quantum account identity proof binding the Marmot account key and
+/// `ML-DSA-44` verifying key to the MLS leaf signature key. Its 3,836-byte
+/// payload lives solely in `LeafNode` `app_data_dictionary`.
+pub const ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID: AppComponentId = 0x8011;
+
+/// `marmot.member.leaf-instance.v1`: fixed 32-byte non-zero random per-membership
+/// instance identifier in an active group member's `LeafNode`. Never required in
+/// `GroupContext` and never placed in `KeyPackage`s.
+pub const LEAF_INSTANCE_COMPONENT_ID: AppComponentId = 0x8013;
+
+/// `marmot.transport.nostr.welcome-wrap-key.v1`: carries a per-KeyPackage PQ
+/// HPKE encapsulation public key (`MLKEM768-X25519`, `0x647a`) strictly in
+/// `KeyPackage.extensions` `app_data_dictionary` (`0x0006`) for standard NIP-59
+/// `kind 442` (`MarmotPqWelcomeV1`) Welcome delivery. Never required in
+/// `GroupContext`.
+pub const NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID: AppComponentId = 0x8014;
+
 /// First component id applications may allocate for themselves.
 ///
-/// The protocol registry allocates upward from `0x8001` and is at `0x800f`
+/// The protocol registry allocates upward from `0x8001` and is at `0x8014`
 /// today, so "any private-use id the registry has not taken yet" is not a
 /// safe rule for applications: an id chosen that way can be assigned by a
 /// later registry entry, stranding state already committed in live groups.
@@ -195,6 +255,10 @@ pub const PROTOCOL_OWNED_APP_COMPONENT_IDS: &[AppComponentId] = &[
     ACCOUNT_DEVICES_COMPONENT_ID,
     DEVICE_ROSTER_COMPONENT_ID,
     DEVICE_TAG_COMPONENT_ID,
+    GROUP_REINIT_COMPONENT_ID,
+    ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
+    LEAF_INSTANCE_COMPONENT_ID,
+    NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
 ];
 
 /// Lookup key for the encrypted-media secret in the
@@ -220,6 +284,10 @@ pub const GROUP_ENCRYPTED_MEDIA_V2_COMPONENT: &str = "marmot.group.encrypted-med
 pub const GROUP_LIFECYCLE_COMPONENT: &str = "marmot.group.lifecycle.v1";
 pub const ACCOUNT_DEVICES_COMPONENT: &str = "marmot.group.account-devices.v1";
 pub const DEVICE_ROSTER_COMPONENT: &str = "marmot.account.device-roster.v1";
+pub const GROUP_REINIT_COMPONENT: &str = "marmot.group.reinit.v1";
+pub const ACCOUNT_IDENTITY_PROOF_V3_COMPONENT: &str = "marmot.member.account-identity-proof.v3";
+pub const LEAF_INSTANCE_COMPONENT: &str = "marmot.member.leaf-instance.v1";
+pub const NOSTR_WELCOME_WRAP_KEY_COMPONENT: &str = "marmot.transport.nostr.welcome-wrap-key.v1";
 pub const ENCRYPTED_MEDIA_FORMAT_V1: &str = "encrypted-media-v1";
 pub const ENCRYPTED_MEDIA_FORMAT_V2: &str = "encrypted-media-v2";
 pub const BLOSSOM_LOCATOR_KIND_V1: &str = "blossom-v1";

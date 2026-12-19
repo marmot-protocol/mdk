@@ -39,7 +39,7 @@ pub(crate) fn welcome_deliver_until(staged_at: Timestamp, key_package_not_after:
 pub(crate) fn stored_welcome_deliver_until(payload: &StoredMessagePayload) -> Option<Timestamp> {
     match payload {
         StoredMessagePayload::UnsealedWelcome {
-            origin: UnsealedWelcomeOrigin::Founding,
+            origin: UnsealedWelcomeOrigin::Founding | UnsealedWelcomeOrigin::ConfirmedCommit(_),
             deliver_until,
             ..
         } => *deliver_until,

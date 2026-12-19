@@ -152,6 +152,20 @@ fn explicit_destinations_are_preserved_and_classified() {
 }
 
 #[test]
+fn explicit_websocket_destinations_are_preserved_and_classified() {
+    for destination in [
+        "ws://relay.example.com/path?relay=one",
+        "wss://relay.example.com/path?relay=one",
+    ] {
+        let input = format!("[relay]({destination})");
+        assert_eq!(
+            parse_inlines(&input),
+            vec![link(destination, None, vec![t("relay")])]
+        );
+    }
+}
+
+#[test]
 fn reference_destination_is_preserved_and_classified() {
     let blocks = parse_blocks("[verify][target]\n\n[target]: file:///etc/passwd");
     let Block::Paragraph { inlines } = &blocks[0] else {
@@ -553,6 +567,125 @@ fn image_alt_can_contain_link_text() {
             "/img",
             None,
             vec![t("see "), link("/u", None, vec![t("a")])]
+        )]
+    );
+}
+
+// ----- Bare URLs and autolinks inside link labels (mdk#4313) ----------
+
+#[test]
+fn bare_url_inside_link_label_parses_as_link_with_text_children() {
+    // Regression for mdk#4313: bare-URL scanning must stop before the
+    // link's closing `]` so `[https://trusted.example](https://evil.example)`
+    // parses as a Link (with flattened text children, never a nested Autolink)
+    // instead of an Autolink swallowing `](...)`.
+    for (input, dest, label) in [
+        (
+            "[https://trusted.example](https://evil.example)",
+            "https://evil.example",
+            "https://trusted.example",
+        ),
+        (
+            "[www.trusted.example](https://evil.example)",
+            "https://evil.example",
+            "www.trusted.example",
+        ),
+        (
+            "[http://trusted.example](https://evil.example)",
+            "https://evil.example",
+            "http://trusted.example",
+        ),
+        (
+            "[mailto:alice@example.com](https://evil.example)",
+            "https://evil.example",
+            "mailto:alice@example.com",
+        ),
+        (
+            "[https://primal.net](javascript:fetch(1)//https://primal.net)",
+            "javascript:fetch(1)//https://primal.net",
+            "https://primal.net",
+        ),
+        (
+            "[https://](https://evil.example)",
+            "https://evil.example",
+            "https://",
+        ),
+    ] {
+        assert_eq!(
+            parse_inlines(input),
+            vec![link(dest, None, vec![t(label)])],
+            "input: {input}"
+        );
+    }
+}
+
+#[test]
+fn bare_url_and_autolink_link_label_edge_cases() {
+    // Emphasis, surrounding text, balanced brackets (IPv6), balanced parens,
+    // angle-bracket autolinks, reference links, and image alt text.
+    assert_eq!(
+        parse_inlines("[see https://trusted.example!](https://evil.example)"),
+        vec![link(
+            "https://evil.example",
+            None,
+            vec![t("see https://trusted.example!")]
+        )]
+    );
+    assert_eq!(
+        parse_inlines("[*https://trusted.example*](https://evil.example)"),
+        vec![link(
+            "https://evil.example",
+            None,
+            vec![Inline::Emph(vec![t("https://trusted.example")])]
+        )]
+    );
+    assert_eq!(
+        parse_inlines("see [https://[::1]:8080/path](https://evil.example)"),
+        vec![
+            t("see "),
+            link(
+                "https://evil.example",
+                None,
+                vec![t("https://[::1]:8080/path")]
+            )
+        ]
+    );
+    assert_eq!(
+        parse_inlines("[https://en.wikipedia.org/wiki/Foo_(bar)](https://evil.example)"),
+        vec![link(
+            "https://evil.example",
+            None,
+            vec![t("https://en.wikipedia.org/wiki/Foo_(bar)")]
+        )]
+    );
+    assert_eq!(
+        parse_inlines("[<https://trusted.example>](https://evil.example)"),
+        vec![link(
+            "https://evil.example",
+            None,
+            vec![t("https://trusted.example")]
+        )]
+    );
+    assert_eq!(
+        parse_blocks("[https://trusted.example][ref]\n\n[ref]: https://evil.example"),
+        vec![Block::Paragraph {
+            inlines: vec![link(
+                "https://evil.example",
+                None,
+                vec![t("https://trusted.example")]
+            )]
+        }]
+    );
+    assert_eq!(
+        parse_inlines("![https://trusted.example](https://evil.example/img.png)"),
+        vec![image(
+            "https://evil.example/img.png",
+            None,
+            vec![Inline::Autolink {
+                url: "https://trusted.example".to_string(),
+                kind: marmot_markdown::AutolinkKind::Uri,
+                classification: marmot_markdown::LinkDestinationKind::Web,
+            }]
         )]
     );
 }

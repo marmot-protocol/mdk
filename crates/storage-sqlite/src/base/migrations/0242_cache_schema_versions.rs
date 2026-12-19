@@ -1,9 +1,10 @@
 //! Migration 0242: the installed version of each cache (mdk#3505).
 //!
-//! - `cache_schema_versions`: one row per cache in `app::caches::CACHES`, the
-//!   version its tables were last built at. At open, `install_caches` drops,
-//!   recreates and rebuilds a cache whose row differs from its registered
-//!   version.
+//! - `cache_schema_versions`: one row per cache in `app::caches::CACHES` plus
+//!   targeted one-shot cache repair markers installed by `install_caches` (such
+//!   as `reinit_timeline_continuity`). For registered caches in `CACHES`,
+//!   `install_caches` drops, recreates, and rebuilds any cache whose stored
+//!   version differs from its registered version.
 //!
 //! The row for `timeline` adopts the `message_timeline` table this database
 //! already has, so the first open after this migration rebuilds nothing.

@@ -143,7 +143,10 @@ fn signed_event(payload_len: usize) -> (Value, [u8; 32]) {
     (serde_json::to_value(event).unwrap(), id)
 }
 
-#[allow(clippy::disallowed_methods)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test dials local relays directly"
+)]
 async fn acquire_exact(
     endpoints: &[String],
     id: [u8; 32],

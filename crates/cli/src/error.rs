@@ -733,6 +733,10 @@ fn app_error_json(err: &AppError) -> Value {
             "code": "group_invite_not_pending",
             "message": err.to_string(),
         }),
+        AppError::PeerPqKeyUnconfirmed => json!({
+            "code": "peer_pq_key_unconfirmed",
+            "message": err.to_string(),
+        }),
         AppError::InvalidEncryptedMedia(reason) => json!({
             "code": "invalid_encrypted_media",
             "message": err.to_string(),
@@ -791,6 +795,10 @@ fn app_error_json(err: &AppError) -> Value {
         // way while the group's relays stay the same (mdk#3305).
         AppError::NoUsableRelay => json!({
             "code": "no_usable_relay",
+            "message": err.to_string(),
+        }),
+        AppError::RatchetTreeBlobUploadFailed => json!({
+            "code": "ratchet_tree_blob_upload_failed",
             "message": err.to_string(),
         }),
         AppError::MissingDefaultRelays => json!({
@@ -896,6 +904,14 @@ fn app_error_json(err: &AppError) -> Value {
             "message": err.to_string(),
             "repair": {
                 "action": "edit only an available chat message this account sent; nothing was published",
+            },
+        }),
+        AppError::ExternalSignerUnanswered(account_id) => json!({
+            "code": "external_signer_unanswered",
+            "message": err.to_string(),
+            "account_id": account_id,
+            "repair": {
+                "action": "the registered signer did not answer; check that it is running and can approve requests, then retry the command",
             },
         }),
         AppError::ExternalSignerUnavailable(account_id) => json!({
@@ -1299,6 +1315,12 @@ mod tests {
                 "aa".repeat(32)
             )))["code"],
             "external_signer_unavailable"
+        );
+        assert_eq!(
+            wn_error_json(&WnError::App(AppError::ExternalSignerUnanswered(
+                "aa".repeat(32)
+            )))["code"],
+            "external_signer_unanswered"
         );
     }
 

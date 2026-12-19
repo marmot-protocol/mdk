@@ -11,7 +11,7 @@ use std::{
 use cgka_conformance_simulator::{
     AppRuntimeHarness, AppRuntimeObservationV1, ConvergenceSubject, ScenarioStep,
     SubjectCreateGroup, SubjectInviteMembers, SubjectRemoveMembers, SubjectSendApplication,
-    SubjectUpdateGroupData, resolve_scenario_input_bytes,
+    SubjectUpdateGroupData, expected_default_app_ciphersuite_id, resolve_scenario_input_bytes,
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -26,8 +26,11 @@ mod recovery_runner_proofs;
 mod recovery_scorecard;
 
 mod app_generated_variance;
+mod app_reinit_auto_upgrade;
 mod app_runtime_adapter;
 mod app_runtime_interaction_journeys;
+mod large_account_send;
+mod pq_multi_device_journeys;
 mod public_app_families;
 
 #[derive(Clone, Copy, Debug)]
@@ -111,6 +114,8 @@ fn complete(
     expected: &BTreeMap<String, Vec<String>>,
     members: usize,
 ) -> bool {
+    let expected_ciphersuite = expected_default_app_ciphersuite_id();
+    let expects_pq = cgka_engine::provider::is_post_quantum_ciphersuite_id(expected_ciphersuite);
     observations.len() == expected.len()
         && !observations.is_empty()
         && observations.iter().all(|o| {
@@ -118,6 +123,12 @@ fn complete(
                 multiset(&o.application.visible_plaintexts) == multiset(payloads)
             }) && !o.application.pending_confirmation
                 && o.protocol.member_count == members
+                && o.protocol.leaf_count == u32::try_from(members).unwrap_or(u32::MAX)
+                && o.protocol.ciphersuite == expected_ciphersuite
+                && (!expects_pq
+                    || o.protocol.required_app_components.contains(
+                        &cgka_traits::app_components::ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
+                    ))
                 && o.protocol.state_commitment_sha256
                     == observations[0].protocol.state_commitment_sha256
                 && o.local.database_exists

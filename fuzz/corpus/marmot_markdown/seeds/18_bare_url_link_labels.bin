@@ -1,0 +1,12 @@
+[https://trusted.example/](https://evil.example/)
+[www.trusted.example](https://evil.example/)
+[*https://trusted.example/*](https://evil.example/)
+see [https://site.example/search?a[0]=1](https://evil.example/)
+[https://trusted.example/wiki/Foo_(bar)](https://evil.example/)
+[<https://trusted.example/>](https://evil.example/)
+[https://site.example/]
+https://site.example/search?a[0]=1]
+![https://trusted.example/](https://evil.example/img.png)
+[https://trusted.example/][ref]
+
+[ref]: https://evil.example/

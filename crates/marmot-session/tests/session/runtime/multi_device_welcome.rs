@@ -124,9 +124,7 @@ struct Device {
     runtime: AccountDeviceRuntime<RecordingAdapter, SharedRouting, RecordingKeyPackages>,
     /// What the runtime publishes, and where. Only the test-policy
     /// tagged-sibling tests read them.
-    #[cfg_attr(not(feature = "test-policy-overrides"), allow(dead_code))]
     adapter: RecordingAdapter,
-    #[cfg_attr(not(feature = "test-policy-overrides"), allow(dead_code))]
     routing: SharedRouting,
     /// The device's current KeyPackage as an inviter fetches it, carrying the
     /// id of its publication for the inviter to name in the rumor.
@@ -269,7 +267,12 @@ async fn rumor(welcome: &TransportMessage, account: &[u8]) -> (MessageId, Vec<u8
     };
     let provenance = provenance.expect("Welcome has authenticated provenance");
     (
-        MessageId::new(provenance.key_package_event_id.to_vec()),
+        MessageId::new(
+            provenance
+                .key_package_event_id
+                .expect("Welcome provenance carries KeyPackage event id")
+                .to_vec(),
+        ),
         bytes,
     )
 }
@@ -290,10 +293,10 @@ async fn rewrapped(
                 ciphertext: welcome_bytes,
                 aad: Vec::new(),
             },
-            metadata: Some(cgka_traits::engine::WelcomeMetadata {
+            metadata: Some(cgka_traits::engine::WelcomeMetadata::published(
                 key_package_event_id,
-                relays: vec![TransportEndpoint("wss://group.example".into())],
-            }),
+                vec![TransportEndpoint("wss://group.example".into())],
+            )),
         })
         .await
         .unwrap()
@@ -399,17 +402,38 @@ async fn create_group(
     members: &[&cgka_traits::engine::KeyPackage],
     name: &str,
 ) -> (GroupId, Vec<TransportMessage>) {
-    let created = inviter
-        .create_group(CreateGroupRequest {
-            name: name.into(),
-            description: String::new(),
-            members: members.iter().map(|&member| member.clone()).collect(),
-            required_features: Vec::new(),
-            app_components: vec![nostr_routing()],
-            initial_admins: Vec::new(),
-        })
-        .await
-        .unwrap();
+    create_group_in(inviter, members, name, cgka_traits::DEFAULT_CIPHERSUITE_ID).await
+}
+
+async fn create_group_in(
+    inviter: &mut AccountDeviceSession,
+    members: &[&cgka_traits::engine::KeyPackage],
+    name: &str,
+    ciphersuite: u16,
+) -> (GroupId, Vec<TransportMessage>) {
+    let request = CreateGroupRequest {
+        name: name.into(),
+        description: String::new(),
+        members: members.iter().map(|&member| member.clone()).collect(),
+        required_features: Vec::new(),
+        app_components: vec![nostr_routing()],
+        initial_admins: Vec::new(),
+    };
+    let created = if ciphersuite == cgka_traits::DEFAULT_CIPHERSUITE_ID {
+        inviter.create_group(request).await
+    } else {
+        inviter
+            .create_group_with_chosen_id_and_ciphersuite_and_audit_context(
+                request,
+                GroupId::new(vec![0xc2; 16]),
+                ciphersuite,
+                None,
+                Timestamp(u64::MAX),
+                Default::default(),
+            )
+            .await
+    }
+    .unwrap();
     let welcomes = match &created.effects.publish[..] {
         [PublishWork::FoundingGroupCreated { welcomes }] => welcomes.clone(),
         [PublishWork::GroupCreated { welcomes, pending }] => {
@@ -1673,10 +1697,10 @@ async fn single_recipient_welcomes_fit_under_cached_relay_limits_where_multi_rec
                     ciphertext: combined_mls.unwrap(),
                     aad: Vec::new(),
                 },
-                metadata: Some(cgka_traits::engine::WelcomeMetadata {
-                    key_package_event_id: publication_id(sample_kp),
-                    relays: vec![group_relay.clone()],
-                }),
+                metadata: Some(cgka_traits::engine::WelcomeMetadata::published(
+                    publication_id(sample_kp),
+                    vec![group_relay.clone()],
+                )),
             });
             assert!(
                 combined > max_single + 500,

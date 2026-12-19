@@ -4,7 +4,9 @@
 //! it, and shows the sibling inactive 30 days after its last activity.
 
 use super::*;
-use crate::client::device_heartbeats::{HEARTBEAT_INTERVAL_SECS, INACTIVE_AFTER_SECS};
+use crate::client::device_heartbeats::{
+    HEARTBEAT_INTERVAL_SECS, HEARTBEAT_JITTER_MAX_SECS, INACTIVE_AFTER_SECS,
+};
 use storage_sqlite::DeviceHeartbeatSent;
 
 pub(super) fn devices_storage(client: &AppClient) -> storage_sqlite::SqliteAppStorage {
@@ -15,10 +17,10 @@ pub(super) fn heartbeat_sent(client: &AppClient) -> Option<DeviceHeartbeatSent> 
     devices_storage(client).device_heartbeat_sent().unwrap()
 }
 
-/// Make `client`'s last heartbeat an hour and a minute old.
+/// Make `client`'s last heartbeat older than the hourly floor plus max jitter.
 pub(super) fn age_heartbeat(client: &AppClient) {
     let mut sent = heartbeat_sent(client).expect("a heartbeat was sent");
-    sent.sent_at -= HEARTBEAT_INTERVAL_SECS + 60;
+    sent.sent_at -= HEARTBEAT_INTERVAL_SECS + HEARTBEAT_JITTER_MAX_SECS + 60;
     devices_storage(client)
         .put_device_heartbeat_sent(Some(&sent))
         .unwrap();
@@ -323,4 +325,45 @@ async fn a_heartbeat_that_reached_no_one_is_sent_again() {
     devices.laptop.run_due_maintenance().await.unwrap();
     assert_eq!(group_messages_since(&devices.relay, before), 1);
     assert_ne!(heartbeat_sent(&devices.laptop), aged);
+}
+
+/// Device heartbeats add a randomized [1 m, 15 m] jitter past the 1-hour floor
+/// so linked devices do not emit kind:457 beacons on an exact 3600 s cadence,
+/// while device_group_due reports the same jittered deadline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_heartbeat_waits_for_randomized_jitter_past_the_hourly_floor() {
+    let (mut devices, _) = settled_linked_devices().await;
+    // Run the initial sign-in check so device_group_due surfaces the heartbeat
+    // deadline rather than the shorter startup sign-in jitter window.
+    devices.laptop.check_sign_ins_now().await.unwrap();
+    let now = crate::unix_now_seconds();
+    let mut sent = heartbeat_sent(&devices.laptop).expect("a heartbeat was sent");
+    // Place the last heartbeat exactly one hour ago: jitter must still hold it back.
+    sent.sent_at = now - HEARTBEAT_INTERVAL_SECS;
+    devices_storage(&devices.laptop)
+        .put_device_heartbeat_sent(Some(&sent))
+        .unwrap();
+
+    let expected_due = devices.laptop.next_device_heartbeat_at(&sent);
+    let due = devices.laptop.device_group_due(&[]).unwrap();
+    let due_at = due.at.expect("heartbeat deadline scheduled");
+    let min_due = sent.sent_at + HEARTBEAT_INTERVAL_SECS + 60;
+    let max_due = sent.sent_at + HEARTBEAT_INTERVAL_SECS + 15 * 60;
+    assert_eq!(due_at, expected_due);
+    assert!(
+        (min_due..=max_due).contains(&due_at),
+        "expected heartbeat due in {min_due}..={max_due}, got {due_at}"
+    );
+
+    let before = devices.relay.published_events.lock().unwrap().len();
+    devices.laptop.device_heartbeat_upkeep(&[], now).await;
+    assert_eq!(
+        group_messages_since(&devices.relay, before),
+        0,
+        "heartbeat must not fire at exact +3600 s"
+    );
+
+    // At the scheduled jittered deadline, the heartbeat goes out.
+    devices.laptop.device_heartbeat_upkeep(&[], due_at).await;
+    assert_eq!(group_messages_since(&devices.relay, before), 1);
 }

@@ -3,15 +3,16 @@
 //! Families produce ordinary [`ScenarioSpec`] values plus the metadata needed
 //! to replay or promote a generated case into a fixed vector.
 
-use crate::scenario::subject_setup_error;
+use crate::scenario::{
+    run_scenario_report_with_outcomes_and_capture_with_profile,
+    run_scenario_report_with_outcomes_and_profile, subject_setup_error,
+};
 use crate::{
     AppRuntimeHarness, GeneratedScenarioMetadata, HarnessStorageMode, RetainedRelaySubject,
     ScenarioFailureCaptureV1, ScenarioMessageSelectorV2, ScenarioOutboundSelection, ScenarioReport,
     ScenarioRunError, ScenarioSpec, ScenarioStep, ScenarioTrace, ScenarioTransportClass,
     SubjectFailureCategory, SubjectOutboundOutcome, TraceExpectation, VectorFixture,
-    fingerprint_report_failure, run_scenario_report_with_outcomes_and_capture,
-    run_scenario_report_with_outcomes_and_storage_mode, run_scenario_report_with_subject,
-    stable_action_id,
+    fingerprint_report_failure, run_scenario_report_with_subject, stable_action_id,
 };
 use cgka_traits::group::ProtocolProfile;
 use rand::rngs::StdRng;
@@ -176,7 +177,7 @@ impl GeneratedScenarioCase {
             vector_version: "1".into(),
             conformance_version: conformance_version.into(),
             seed: Some(self.seed),
-            application_profile: None,
+            application_profile: scenario_application_profile_contract(&self.scenario),
             scenario: self.scenario.clone(),
             expected_trace,
             expected_outcomes: self.expected_outcomes.clone(),
@@ -242,8 +243,14 @@ pub fn generate_family_case(
         crate::LARGE_GROUP_PRESSURE_FAMILY => {
             crate::generate_large_group_pressure_case(seed, case_index)
         }
+        crate::PQ_LARGE_GROUP_PRESSURE_FAMILY => {
+            crate::generate_pq_large_group_pressure_case(seed, case_index)
+        }
         crate::OFFLINE_CATCHUP_PRESSURE_FAMILY => {
             crate::generate_offline_catchup_pressure_case(seed, case_index)
+        }
+        crate::PQ_OFFLINE_CATCHUP_PRESSURE_FAMILY => {
+            crate::generate_pq_offline_catchup_pressure_case(seed, case_index)
         }
         crate::MEMBERSHIP_REENTRY_FAMILY => {
             crate::generate_membership_reentry_case(seed, case_index)
@@ -779,6 +786,53 @@ pub async fn run_generated_case_report_with_capture_on_subject(
     Ok((report, failure_capture))
 }
 
+pub(crate) fn scenario_application_profile_contract(
+    scenario: &ScenarioSpec,
+) -> Option<crate::ApplicationProfileContract> {
+    if scenario_protocol_profile(scenario) != ProtocolProfile::Current {
+        return None;
+    }
+    let uses_proof_v3 = scenario.steps.iter().any(|step| {
+        let mut s = step;
+        while let ScenarioStep::InGroup { action, .. } = s {
+            s = action.as_ref();
+        }
+        matches!(
+            s,
+            ScenarioStep::ConfigureClientCapabilities {
+                account_identity_proof_v3_supported: Some(true),
+                ..
+            }
+        )
+    });
+    if uses_proof_v3 {
+        Some(crate::ApplicationProfileContract::current_pq())
+    } else {
+        Some(crate::ApplicationProfileContract::current())
+    }
+}
+
+fn scenario_protocol_profile(scenario: &ScenarioSpec) -> ProtocolProfile {
+    let needs_current = scenario.steps.iter().any(|step| {
+        let mut s = step;
+        while let ScenarioStep::InGroup { action, .. } = s {
+            s = action.as_ref();
+        }
+        matches!(
+            s,
+            ScenarioStep::ConfigureClientCapabilities { .. }
+                | ScenarioStep::ExchangeReinitOffers { .. }
+                | ScenarioStep::PrepareReinitCommit { .. }
+                | ScenarioStep::CompleteReinit { .. }
+        )
+    });
+    if needs_current {
+        ProtocolProfile::Current
+    } else {
+        ProtocolProfile::Legacy
+    }
+}
+
 pub(crate) async fn run_generated_case_report_with_capture_on_subject_before_minimization(
     case: &GeneratedScenarioCase,
     execution_subject: GeneratedSubjectKind,
@@ -787,12 +841,14 @@ pub(crate) async fn run_generated_case_report_with_capture_on_subject_before_min
     capture_sensitive_replay: bool,
     budget: GeneratedScenarioMinimizationBudget,
 ) -> Result<(ScenarioReport, crate::ScenarioFailureCaptureV1), ScenarioRunError> {
+    let protocol_profile = scenario_protocol_profile(&case.scenario);
     let (mut report, failure_capture) = match execution_subject {
         GeneratedSubjectKind::Engine => {
-            run_scenario_report_with_outcomes_and_capture(
+            run_scenario_report_with_outcomes_and_capture_with_profile(
                 &case.scenario,
                 expected_trace.clone(),
                 case.expected_outcomes.clone(),
+                protocol_profile,
                 storage_mode,
                 capture_sensitive_replay,
             )
@@ -811,7 +867,7 @@ pub(crate) async fn run_generated_case_report_with_capture_on_subject_before_min
             let mut subject = RetainedRelaySubject::new(
                 &case.scenario.clients,
                 &case.scenario.topology,
-                ProtocolProfile::Legacy,
+                protocol_profile,
                 storage_mode,
             )
             .map_err(subject_setup_error)?;
@@ -1209,12 +1265,14 @@ async fn run_generated_scenario(
     expected_outcomes: Vec<TraceExpectation>,
     storage_mode: HarnessStorageMode,
 ) -> Result<ScenarioReport, ScenarioRunError> {
+    let protocol_profile = scenario_protocol_profile(scenario);
     match subject {
         GeneratedSubjectKind::Engine => {
-            run_scenario_report_with_outcomes_and_storage_mode(
+            run_scenario_report_with_outcomes_and_profile(
                 scenario,
                 expected_trace,
                 expected_outcomes,
+                protocol_profile,
                 storage_mode,
             )
             .await
@@ -1223,7 +1281,7 @@ async fn run_generated_scenario(
             let mut retained = RetainedRelaySubject::new(
                 &scenario.clients,
                 &scenario.topology,
-                ProtocolProfile::Legacy,
+                protocol_profile,
                 storage_mode,
             )
             .map_err(subject_setup_error)?;

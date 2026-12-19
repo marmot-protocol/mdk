@@ -23,6 +23,10 @@ pub use app::group_system::{
     GroupSystemEventProjection, GroupSystemEventProvenance, group_system_event_from_message,
 };
 pub use app::handle::SqliteAppStorage;
+pub use app::peer_pq_keys::{
+    GroupPqKeyScan, PEER_PQ_KEY_ALERT_CAP, PeerPqKeyAlertRecord, PeerPqKeyAlertSource,
+    PeerPqKeyLeaf, PqKeyHash,
+};
 
 pub use app::account_recovery::{
     MAX_LOSS_ROUTES, ParkedRecoveryObligation, RecoveryCause, RecoveryConvertedLoss,
@@ -47,12 +51,13 @@ pub use app::transport::user_blocks::{
 
 pub use app::account_projection::{
     AccountChatNotificationSettings, AccountGroupPushGossipState, AccountGroupPushToken,
-    AccountGroupPushTokenTombstone, AccountNotificationSettings,
-    AccountPendingPushRegistrationRemoval, AccountPushRegistration, AccountPushTokenRemovalProof,
+    AccountGroupPushTokenTombstone, AccountGroupPushTokenTombstoneV2, AccountGroupPushTokenV2,
+    AccountNotificationSettings, AccountPendingPushRegistrationRemoval, AccountPushLeafBindingV2,
+    AccountPushRegistration, AccountPushServerKemConfig, AccountPushTokenRemovalProof,
     AccountStoredPushRegistration, AppEventReplayCursor, DeleteLocalGroupDataResult,
-    LocalGroupDeletionInvitation, SelfMembership, StoredAccountGroup, StoredAccountGroupComponent,
-    StoredAccountState, StoredAppMessageQuery, StoredAppMessageRecord, StoredEpochBackfillIntent,
-    StoredGroupStanding, StoredNostrRoute, clamp_to_max_future_skew,
+    LocalGroupDeletionInvitation, PushV2ReconcileOutcome, SelfMembership, StoredAccountGroup,
+    StoredAccountGroupComponent, StoredAccountState, StoredAppMessageQuery, StoredAppMessageRecord,
+    StoredEpochBackfillIntent, StoredGroupStanding, StoredNostrRoute, clamp_to_max_future_skew,
 };
 pub use app::attachment_acquisition::{
     ATTACHMENT_ACQUISITION_BATCH_LIMIT, ATTACHMENT_CHECKPOINT_BYTES, ATTACHMENT_REMOVAL_BATCH,
@@ -75,13 +80,17 @@ pub use app::attachment_history::{
     AttachmentHistoryCursor, AttachmentHistoryEntry, AttachmentHistoryError, AttachmentHistoryPage,
     AttachmentHistoryVersion, MAX_ATTACHMENT_HISTORY_PAGE,
 };
+pub use app::automatic_fetch_policy::{
+    AutoFetchHostPolicy, AutoFetchNetworkRule, AutoFetchSenderAudience, AutomaticFetchPolicy,
+    PolicyBlockReason, RuntimeNetworkClass, canonical_fetch_sender_pubkey,
+};
 pub use app::avatar_cache::{
     AVATAR_IDENTITY_BATCH_LIMIT, AvatarAcquisition, AvatarAcquisitionState,
     AvatarAssetPresentation, AvatarAssetRead, AvatarAssetRef, AvatarAssetStatus, AvatarAssetTarget,
     AvatarAvailability, AvatarCacheUsage, AvatarFileImage, AvatarIdentityDemand, AvatarImage,
-    AvatarImageFormat, AvatarPublication, AvatarPublishResult, AvatarStoredFile, DatabaseAvatar,
-    DatabaseAvatarBody, MAX_AVATAR_BYTES, MAX_AVATAR_CACHE_BYTES, MAX_AVATAR_CACHE_ENTRIES,
-    MAX_AVATAR_DIMENSION,
+    AvatarImageFormat, AvatarPublication, AvatarPublishResult, AvatarStoredFile, AvatarWorkFilter,
+    DatabaseAvatar, DatabaseAvatarBody, MAX_AVATAR_BYTES, MAX_AVATAR_CACHE_BYTES,
+    MAX_AVATAR_CACHE_ENTRIES, MAX_AVATAR_DIMENSION, url_matches_trusted_origins,
 };
 pub use app::backup_ledger::{BackupRun, BackupRunHead, BackupSchedule, CondemnedBackupBlob};
 pub use app::backup_restore::BackupRestoreArchive;
@@ -140,8 +149,10 @@ pub use app::message_drafts::{
 pub use app::pending_welcome_delivery::PendingWelcomeDeliveryRecord;
 pub use app::private_key_packages::{PrivateKeyPackageNeed, ReceivedPrivateKeyPackage};
 pub use app::ratchet_tree_welcomes::{
+    DEFAULT_MAX_HELD_IDENTITY_FREE_PER_ACCOUNT, DEFAULT_MAX_HELD_IDENTITY_FREE_PER_KEY_PACKAGE,
     ExpiredRatchetTreeInvite, HeldRatchetTreeUpsertOutcome, HeldRatchetTreeWelcome,
-    HeldRatchetTreeWelcomeKind,
+    HeldRatchetTreeWelcomeKind, IDENTITY_FREE_HELD_SENDER_PREFIX, identity_free_held_partition_key,
+    is_identity_free_held_partition,
 };
 pub use app::recovery_copies::{
     CopyFloorReason, RecoveryCopy, RecoveryRejoin, RecoveryRejoinNotice,
@@ -163,7 +174,7 @@ pub use app::recovery_units::{
     RecoveryUnitState,
 };
 pub use app::sibling_welcomes::{MAX_STASHED_SIBLING_WELCOMES, StashedSiblingWelcome};
-pub use app::sign_ins::{ObservedSignIn, SignInAnswer, SignInCheck, SignInRecord};
+pub use app::sign_ins::{ObservedSignIn, SignInAnswer, SignInCheck, SignInPqKey, SignInRecord};
 pub use app::stickers::{
     StoredInstalledStickerState, StoredSticker, StoredStickerInstallOperation,
     StoredStickerOutboxEvent, StoredStickerPack, StoredStickerPackVersion,
@@ -176,11 +187,12 @@ pub use app::timeline::{
     ConversationPresentationPage, ConversationWindowQuery, DeletionSource, HistoryExportEvent,
     HistoryExportRow, HistoryImportProvenance, HistoryImportSource, ImportedAppEvent,
     ImportedFileKey, LOCAL_PUBLISH_FAILED_REASON, LatestHistoryImport, MAX_TIMELINE_LIMIT,
-    SecurePruneAppEventsResult, StoredAppEvent, TimelineAttachmentType, TimelineEditHistoryPage,
-    TimelineEditSummary, TimelineEditVersion, TimelineMessageChange, TimelineMessageQuery,
-    TimelineMessageRecord, TimelineMessageTarget, TimelinePage, TimelinePagination,
-    TimelineProjectionUpdate, TimelineReactionSummary, TimelineRemoveReason, TimelineReplyPreview,
-    TimelineThreadRef, TimelineUpdateTrigger, TimelineUserReaction,
+    ScrubDeletedAppEventsResult, SecurePruneAppEventsResult, StoredAppEvent,
+    TimelineAttachmentType, TimelineEditHistoryPage, TimelineEditSummary, TimelineEditVersion,
+    TimelineMessageChange, TimelineMessageQuery, TimelineMessageRecord, TimelineMessageTarget,
+    TimelinePage, TimelinePagination, TimelineProjectionUpdate, TimelineReactionSummary,
+    TimelineRemoveReason, TimelineReplyPreview, TimelineThreadRef, TimelineUpdateTrigger,
+    TimelineUserReaction,
 };
 pub use app::transport::prepared_group_image_upload::{
     ACTIVE_PREPARED_GROUP_IMAGE_UPLOAD_TTL_SECONDS,
@@ -200,10 +212,21 @@ pub use base::connection::{
 #[cfg(any(test, feature = "test-support"))]
 pub use base::connection::{SnapshotFault, relax_storage_for_test_process};
 #[cfg(any(test, feature = "test-support"))]
+pub fn decode_group_record(
+    bytes: &[u8],
+) -> cgka_traits::storage::StorageResult<cgka_traits::group::Group> {
+    protocol::storage::record_codec::decode_group(bytes)
+}
+pub use cross::group_state::{StoredAccountGroupState, StoredReInitSuccessorWait};
+#[cfg(any(test, feature = "test-support"))]
 pub use cross::group_writes::expect_uncounted_writes_for_test;
 pub use cross::outbound::MessageDraftCommitObserver;
+pub use cross::reinit_lineage::StitchedReInitEdge;
 pub use protocol::handle::SqliteAccountStorage;
-#[allow(deprecated)]
+#[expect(
+    deprecated,
+    reason = "re-exports the deprecated alias so existing callers keep compiling"
+)]
 pub use protocol::handle::SqliteStorage;
 pub use protocol::openmls_storage::SqliteOpenMlsStorageError;
 pub use protocol::storage::group_recovery::{
@@ -223,9 +246,9 @@ pub use shared::{
 
 pub(crate) use base::codec::{
     SQLITE_BIND_PARAMETER_CHUNK, SqliteResultExt, bool_i64, created_at_to_i64, deserialize,
-    epoch_to_i64, i64_to_u64, i64_to_usize, message_state_from_i64, message_state_to_i64,
-    optional_u64_to_i64, serialize, tags_from_json, u64_to_i64, unix_now_ms, unix_now_seconds,
-    unix_now_seconds_i64, usize_to_i64,
+    epoch_to_i64, i64_to_u64, i64_to_usize, in_placeholders, message_state_from_i64,
+    message_state_to_i64, optional_u64_to_i64, serialize, tags_from_json, u64_to_i64, unix_now_ms,
+    unix_now_seconds, unix_now_seconds_i64, usize_to_i64,
 };
 
 pub use app::timeline::reports::{
@@ -241,3 +264,4 @@ pub use app::attachment_acquisition::{
 pub use base::open_progress::{StorageOpenPhase, StorageOpenProgress};
 
 pub use app::invitation_decisions::{InvitationDecision, InvitationDecisionWork};
+pub use app::reinit_lineage::AppReInitContinuityEdge;

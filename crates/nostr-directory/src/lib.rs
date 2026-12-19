@@ -39,7 +39,8 @@ pub use ids::{
 pub use member_key_packages::{
     MemberKeyPackagePrewarmSummary, MemberKeyPackageReadCoverage, MemberKeyPackageResolutionStats,
     MemberResolutionOutcome, MemberResolutionPolicy, MemberResolutionPurpose,
-    MemberResolutionStatus, ResolvedMemberKeyPackages, key_package_requirements_are_incompatible,
+    MemberResolutionStatus, ResolvedFoundingMemberKeyPackages, ResolvedMemberKeyPackages,
+    key_package_requirements_are_incompatible,
 };
 pub use observer::{DirectoryObservation, DirectoryObserver, ObservedFamily, ObservedUnit};
 pub use previews::{MAX_PUBLIC_EVENT_REFERENCES, PublicEventPreview, PublicEventPreviewRead};
@@ -57,6 +58,9 @@ pub use records::{
     UserDirectoryRefresh, UserDirectorySearch, UserDirectorySearchResult, UserProfileMetadata,
     display_name_for_profile, followed_account_id, follows_from_tags, profile_content_json,
     public_directory_user_record,
+};
+pub use reference::{
+    DecodedReference, ReferenceContext, ReferenceDecodeError, ReferenceTarget, decode_reference,
 };
 pub use resources::{BlockListSink, DirectoryAccount, DirectoryResources};
 pub use search::{

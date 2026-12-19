@@ -4,7 +4,7 @@ use cgka_traits::transport::EncryptedPayload;
 use cgka_traits::{GroupId, MessageId, SystemWallClock, WelcomeMetadata};
 use cgka_traits::{group::ProtocolProfile, storage::GroupStorage};
 use marmot_account::AccountHome;
-use nostr_relay_builder::MockRelay;
+use nostr_sdk::local_relay::LocalRelay;
 use std::{path::Path, time::Duration};
 
 #[derive(Debug, Default)]
@@ -139,6 +139,7 @@ async fn blocked_inbox_demux() {
         ),
         slot: Arc::new(Mutex::new(PeelSlot::default())),
         storage: storage.clone(),
+        account_storage: None,
         pairing: None,
     };
     let welcome = from
@@ -149,10 +150,10 @@ async fn blocked_inbox_demux() {
                 ciphertext: b"blocked invitation".to_vec(),
                 aad: Vec::new(),
             },
-            metadata: Some(WelcomeMetadata {
-                key_package_event_id: MessageId::new(vec![4; 32]),
-                relays: vec!["wss://relay.example".into()],
-            }),
+            metadata: Some(WelcomeMetadata::published(
+                MessageId::new(vec![4; 32]),
+                vec!["wss://relay.example".into()],
+            )),
         })
         .await
         .unwrap();
@@ -216,12 +217,27 @@ impl marmot_session::AccountIdentityProofSigner for OnceSigner {
     }
 }
 
+impl marmot_session::AccountIdentityProofV3ClassicalSigner for OnceSigner {
+    fn sign_account_identity_proof_v3(
+        &self,
+        request: &marmot_session::AccountIdentityProofV3Request,
+    ) -> Result<[u8; 64], String> {
+        use nostr::prelude::FinalizeEvent;
+        let event = request.proof_event().and_then(|event| {
+            event
+                .finalize(&self.keys)
+                .map_err(|error| error.to_string())
+        })?;
+        request.signature_from_signed_event(event)
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn blocked_inbox_single_unseal() {
     tokio::time::timeout(Duration::from_secs(60), async {
         use cgka_traits::{GroupRecoveryBody, GroupRecoveryMessage};
         use nostr::prelude::Keys;
-        let relay = MockRelay::run().await.unwrap();
+        let relay = crate::tests::limited_relay::app_relay().await;
         let url = relay.url().await.to_string();
         let alice_dir = tempfile::tempdir().unwrap();
         let bob_dir = tempfile::tempdir().unwrap();
@@ -364,7 +380,7 @@ async fn blocked_inbox_single_unseal() {
 async fn welcome_policy_single_unseal() {
     tokio::time::timeout(Duration::from_secs(60), async {
         use nostr::prelude::Keys;
-        let relay = MockRelay::run().await.unwrap();
+        let relay = crate::tests::limited_relay::app_relay().await;
         let url = relay.url().await.to_string();
         let alice_dir = tempfile::tempdir().unwrap();
         let bob_dir = tempfile::tempdir().unwrap();
@@ -568,7 +584,7 @@ mod rejoin_policy {
 
     async fn assert_rejoin_policy(path: RejoinPath) {
         tokio::time::timeout(Duration::from_secs(60), async {
-            let relay = MockRelay::run().await.unwrap();
+            let relay = crate::tests::limited_relay::app_relay().await;
             let url = relay.url().await.to_string();
             let alice_dir = tempfile::tempdir().unwrap();
             let bob_dir = tempfile::tempdir().unwrap();
@@ -913,7 +929,7 @@ async fn opened_inventory_selects_current_groups_before_the_64_group_cap() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn normal_opt_in_records_real_welcome_and_operational_v5_rows() {
     tokio::time::timeout(Duration::from_secs(60), async {
-        let relay = MockRelay::run().await.unwrap();
+        let relay = crate::tests::limited_relay::app_relay().await;
         let relay_url = relay.url().await.to_string();
         let alice_dir = tempfile::tempdir().unwrap();
         let bob_dir = tempfile::tempdir().unwrap();
@@ -1097,7 +1113,7 @@ async fn normal_opt_in_records_real_welcome_and_operational_v5_rows() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn invite_into_existing_group_records_prepared_and_publish_rows() {
     tokio::time::timeout(Duration::from_secs(60), async {
-        let relay = MockRelay::run().await.unwrap();
+        let relay = crate::tests::limited_relay::app_relay().await;
         let relay_url = relay.url().await.to_string();
         let alice_dir = tempfile::tempdir().unwrap();
         let carol_dir = tempfile::tempdir().unwrap();
@@ -1168,13 +1184,21 @@ async fn invite_into_existing_group_records_prepared_and_publish_rows() {
         assert_eq!(finished.policy, Policy::Met);
         // Its first pass resolved carol's inbox.
         assert_eq!(started.route_source, RouteSource::ResolvedInbox);
-        // The Welcome's size, as the transport sends it.
+        // The Welcome's size, as the transport sends it: an inline
+        // post-quantum tree takes it past 64 KiB.
+        let size_class = if marmot_session::is_post_quantum_ciphersuite_id(
+            alice.runtime.group_ciphersuite_id(&group).unwrap(),
+        ) {
+            EventSizeClass::From64To128Kib
+        } else {
+            EventSizeClass::Under64Kib
+        };
         assert!(sender.iter().any(|row| matches!(
             &row.fields().event,
             Event::WelcomeEventSize(event)
                 if event.outer_event_ref == observed
                     && event.op_id == prepared.op_id
-                    && event.event_size_class == EventSizeClass::Under64Kib
+                    && event.event_size_class == size_class
         )));
         // The generic publish rows of the Welcome are found with its group.
         let welcome_publishes = sender
@@ -1196,7 +1220,7 @@ async fn invite_into_existing_group_records_prepared_and_publish_rows() {
 }
 
 struct Scenario {
-    _relay: MockRelay,
+    _relay: LocalRelay,
     _alice_dir: tempfile::TempDir,
     _bob_dir: tempfile::TempDir,
     alice: AppClient,
@@ -1207,9 +1231,29 @@ struct Scenario {
     retained_welcome: Option<TransportMessage>,
 }
 
+/// The event id of `client`'s published KeyPackage in the suite its chats
+/// found at, the one an inviter consumes: `0x0020` on the shipped default.
+fn chat_key_package_event_id(client: &AppClient) -> [u8; 32] {
+    use cgka_traits::MaintenanceStorage as _;
+    let suite =
+        marmot_session::preferred_ciphersuite_ids(&client.runtime.supported_ciphersuite_ids())[0];
+    client
+        .app
+        .account_storage(&client.state.label)
+        .unwrap()
+        .key_package_lifecycle(suite)
+        .unwrap()
+        .unwrap()
+        .authored_event_id
+        .unwrap()
+        .as_slice()
+        .try_into()
+        .unwrap()
+}
+
 impl Scenario {
     async fn new() -> Self {
-        let relay = MockRelay::run().await.unwrap();
+        let relay = crate::tests::limited_relay::app_relay().await;
         let url = relay.url().await.to_string();
         let alice_dir = tempfile::tempdir().unwrap();
         let bob_dir = tempfile::tempdir().unwrap();
@@ -1229,16 +1273,7 @@ impl Scenario {
         let mut alice = alice_app.client("alice").await.unwrap();
         let mut bob = bob_app.client("bob").await.unwrap();
         bob.publish_key_package().await.unwrap();
-        let key_package_event_id: [u8; 32] = bob
-            .runtime
-            .key_package_maintenance_status()
-            .unwrap()
-            .unwrap()
-            .authored_event_id
-            .unwrap()
-            .as_slice()
-            .try_into()
-            .unwrap();
+        let key_package_event_id: [u8; 32] = chat_key_package_event_id(&bob);
         bob.audit_v5_probe = Some(probe());
         alice.audit_v5_probe = Some(probe_with_ids(0x33, 0x44));
         Self {
@@ -1384,13 +1419,20 @@ async fn recovery_inbox_audit_metrics() {
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_secs();
+            // Bob's leaf key in the group's suite.
+            let bob_key = scenario
+                .bob
+                .runtime
+                .own_signature_key_for_ciphersuite(
+                    scenario.alice.runtime.group_ciphersuite_id(&group).unwrap(),
+                )
+                .unwrap();
             let request = GroupRecoveryMessage {
                 group_id: group,
                 request_id: [0x97; 32],
                 expires_at: now + 60,
                 body: GroupRecoveryBody::Request {
-                    device_key_hash: Sha256::digest(scenario.bob.runtime.own_signature_key())
-                        .into(),
+                    device_key_hash: Sha256::digest(bob_key).into(),
                 },
             };
             let path = scenario.alice.app.account_storage_path("alice");
@@ -1569,6 +1611,7 @@ async fn pairing_inbox_audit_metrics() {
                     .account_storage("alice")
                     .unwrap()
                     .app_storage(),
+                account_storage: None,
                 pairing: None,
             };
             assert!(sealer.unseal(&message).await.is_err());
@@ -1970,16 +2013,7 @@ async fn founding_preparation_matches_two_recipients_without_order_inference() {
         let carol_app = app(carol_dir.path(), &scenario._relay.url().await.to_string());
         let mut carol = carol_app.client("carol").await.unwrap();
         carol.publish_key_package().await.unwrap();
-        let carol_key_package_event_id: [u8; 32] = carol
-            .runtime
-            .key_package_maintenance_status()
-            .unwrap()
-            .unwrap()
-            .authored_event_id
-            .unwrap()
-            .as_slice()
-            .try_into()
-            .unwrap();
+        let carol_key_package_event_id: [u8; 32] = chat_key_package_event_id(&carol);
 
         let group = scenario
             .alice
@@ -2113,30 +2147,22 @@ async fn founding_preparation_records_every_device_of_one_account() {
     tokio::time::timeout(Duration::from_secs(60), async {
         let mut scenario = Scenario::new().await;
         let bob_second_dir = tempfile::tempdir().unwrap();
-        let secret = AccountHome::open(scenario._bob_dir.path())
+        let bob_home = AccountHome::open(scenario._bob_dir.path());
+        let secret = bob_home
             .load_signing_keys("bob")
             .unwrap()
             .secret_key()
             .to_secret_hex();
-        AccountHome::open(bob_second_dir.path())
-            .import_account("bob", &secret)
-            .unwrap();
+        let bob_second_home = AccountHome::open(bob_second_dir.path());
+        bob_second_home.import_account("bob", &secret).unwrap();
+        crate::tests::share_account_pq_key(&bob_home, &bob_second_home, "bob");
         let bob_second_app = app(
             bob_second_dir.path(),
             &scenario._relay.url().await.to_string(),
         );
         let mut bob_second = bob_second_app.client("bob").await.unwrap();
         bob_second.publish_key_package().await.unwrap();
-        let second_key_package_event_id: [u8; 32] = bob_second
-            .runtime
-            .key_package_maintenance_status()
-            .unwrap()
-            .unwrap()
-            .authored_event_id
-            .unwrap()
-            .as_slice()
-            .try_into()
-            .unwrap();
+        let second_key_package_event_id: [u8; 32] = chat_key_package_event_id(&bob_second);
 
         let group = scenario
             .alice
@@ -2342,10 +2368,10 @@ async fn ambiguous_nip59_decrypt_error_is_failed_without_inner_refs() {
                 ciphertext: b"synthetic MLS bytes".to_vec(),
                 aad: Vec::new(),
             },
-            metadata: Some(WelcomeMetadata {
-                key_package_event_id: cgka_traits::MessageId::new(vec![0x44; 32]),
-                relays: vec![cgka_traits::TransportEndpoint("wss://group.example".into())],
-            }),
+            metadata: Some(WelcomeMetadata::published(
+                cgka_traits::MessageId::new(vec![0x44; 32]),
+                vec![cgka_traits::TransportEndpoint("wss://group.example".into())],
+            )),
         })
         .await
         .unwrap();
@@ -2364,6 +2390,7 @@ async fn ambiguous_nip59_decrypt_error_is_failed_without_inner_refs() {
         storage: storage_sqlite::SqliteAccountStorage::in_memory_for_test()
             .unwrap()
             .app_storage(),
+        account_storage: None,
         pairing: None,
     };
     assert!(matches!(
@@ -2388,6 +2415,73 @@ async fn ambiguous_nip59_decrypt_error_is_failed_without_inner_refs() {
     };
     assert!(row.rumor_event_ref.is_none());
     assert!(row.key_package_event_ref.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn validated_reinit_welcome_without_key_package_event_id_records_welcome_unwrapped() {
+    let sender = nostr::prelude::Keys::generate();
+    let recipient = nostr::prelude::Keys::generate();
+    let clock = Arc::new(SystemWallClock);
+    let message = NostrInboxSealer::new(Arc::new(sender), clock.clone())
+        .seal_welcome(&OutboundWelcome {
+            local_id: MessageId::new(Vec::new()),
+            recipient: MemberId::new(recipient.public_key().to_bytes().to_vec()),
+            payload: EncryptedPayload {
+                ciphertext: b"synthetic ReInit MLS bytes".to_vec(),
+                aad: Vec::new(),
+            },
+            metadata: Some(WelcomeMetadata::reinit_offer(
+                vec![0x55; 32],
+                vec![cgka_traits::TransportEndpoint("wss://group.example".into())],
+            )),
+        })
+        .await
+        .unwrap();
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(PeelSlot::default()));
+    let id: [u8; 32] = message.id.as_slice().try_into().unwrap();
+    slot.lock().unwrap().arm(
+        &message,
+        (
+            "44".repeat(16).try_into().unwrap(),
+            NostrEventRef::from_validated_event_id(&id),
+        ),
+    );
+    let sealer = ProbeSealer {
+        inner: NostrInboxSealer::new(Arc::new(recipient), clock),
+        slot: slot.clone(),
+        storage: storage_sqlite::SqliteAccountStorage::in_memory_for_test()
+            .unwrap()
+            .app_storage(),
+        account_storage: None,
+        pairing: None,
+    };
+    let _peeled = sealer.unseal(&message).await.unwrap();
+    let (is_recovery, completion) = slot.lock().unwrap().take();
+    assert!(!is_recovery);
+    let completion = completion.unwrap();
+    assert_eq!(completion.result, UnwrapResult::Validated);
+    assert_eq!(completion.reason, None);
+    let provenance = completion.provenance.as_ref().unwrap();
+    assert_eq!(provenance.key_package_event_id, None);
+    assert_eq!(
+        provenance.key_package_ref.as_deref(),
+        Some([0x55; 32].as_slice())
+    );
+
+    let mut capture = probe();
+    capture.unwrapped(completion);
+    assert_eq!(capture.invalid, 0);
+    assert!(matches!(
+        capture.rows[0].fields().event,
+        Event::WelcomeObserved(_)
+    ));
+    let Event::WelcomeUnwrapped(row) = &capture.rows[1].fields().event else {
+        panic!("expected unwrap row")
+    };
+    assert_eq!(row.result, UnwrapResult::Validated);
+    assert!(row.rumor_event_ref.is_some());
+    assert!(row.key_package_event_ref.is_none());
+    assert_eq!(row.reason, None);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

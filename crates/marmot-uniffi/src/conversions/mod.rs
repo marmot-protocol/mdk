@@ -29,6 +29,7 @@ mod chat_list;
 mod common;
 mod compromise_warning;
 mod device_link;
+mod device_security;
 mod directory_search;
 mod draft;
 mod emoji_set;
@@ -43,7 +44,9 @@ mod media;
 mod message;
 mod notification;
 mod onboarding;
+mod peer_pq_keys;
 mod push;
+mod reference;
 mod relay;
 mod sign_in;
 mod sticker;
@@ -61,6 +64,7 @@ pub use chat_list::*;
 pub use common::*;
 pub use compromise_warning::*;
 pub use device_link::*;
+pub use device_security::*;
 pub use directory_search::*;
 pub use draft::*;
 pub use emoji_set::*;
@@ -75,7 +79,9 @@ pub use media::*;
 pub use message::*;
 pub use notification::*;
 pub use onboarding::*;
+pub use peer_pq_keys::*;
 pub use push::*;
+pub use reference::*;
 pub use relay::*;
 pub use sign_in::*;
 pub use sticker::*;
@@ -89,6 +95,7 @@ mod tests {
         let status = AttachmentTransferStatusFfi {
             reference: Some("PRIVATE_TRANSFER_REFERENCE".into()),
             state: AttachmentTransferStateFfi::Ready,
+            policy_block_reason: None,
             attempt: 1,
             received: 3,
             total: Some(3),
@@ -123,6 +130,7 @@ mod tests {
                         source_epoch_identity: Some("PRIVATE_EPOCH_IDENTITY".into()),
                         dim: Some("PRIVATE_DIM".into()),
                         thumbhash: Some("PRIVATE_THUMBHASH".into()),
+                        display_name: "PRIVATE_DISPLAY_NAME".into(),
                     },
                 },
             },
@@ -134,6 +142,20 @@ mod tests {
                 byte_count: 3,
                 media_type: "PRIVATE_MEDIA_TYPE".into(),
                 file_name: "PRIVATE_FILE_NAME".into(),
+                verification: AttachmentVerificationFfi {
+                    kind: AttachmentKindFfi::Pdf,
+                    declared_media_type: "PRIVATE_DECLARED_TYPE".into(),
+                    declared_match: AttachmentDeclaredMatchFfi::Matches,
+                    open_class: AttachmentOpenClassFfi::Document,
+                    file_name: "PRIVATE_VERIFIED_NAME".into(),
+                },
+            }),
+            Box::new(AttachmentVerificationFfi {
+                kind: AttachmentKindFfi::Zip,
+                declared_media_type: "PRIVATE_DECLARED_TYPE".into(),
+                declared_match: AttachmentDeclaredMatchFfi::Differs,
+                open_class: AttachmentOpenClassFfi::Archive,
+                file_name: "PRIVATE_VERIFIED_NAME".into(),
             }),
             Box::new(AttachmentLocalTargetFfi {
                 message_id_hex: "PRIVATE_MESSAGE".into(),
@@ -143,6 +165,7 @@ mod tests {
             Box::new(AttachmentLocalAssetFfi {
                 reference: Some("PRIVATE_ASSET".into()),
                 byte_count: 3,
+                verification: None,
             }),
             Box::new(AttachmentLocalBytesFfi {
                 available: true,
@@ -245,6 +268,9 @@ mod tests {
             disbanding: false,
             disband_request: None,
             disbanded: false,
+            reinitialized: false,
+            successor_group_id_hex: None,
+            successor_status: None,
             welcomer_account_id_hex: None,
             via_welcome_message_id_hex: None,
         }
@@ -279,6 +305,7 @@ mod tests {
             disbanding_blockers: vec![],
             disband_request: None,
             convergence_parked: false,
+            encryption_status: GroupEncryptionStatusFfi::Classical,
         }
     }
 
@@ -588,6 +615,7 @@ mod tests {
             history_import_provenance: None,
             agent_item: None,
             timeline_order_seq: 0,
+            lineage_hop_index: 0,
             agent_item_first_event_missing: false,
         };
 
@@ -697,6 +725,7 @@ mod tests {
             history_import_provenance: None,
             agent_item: Some(item),
             timeline_order_seq: 9,
+            lineage_hop_index: 0,
             agent_item_first_event_missing: false,
         };
 
@@ -768,6 +797,7 @@ mod tests {
             history_import_provenance: None,
             agent_item: None,
             timeline_order_seq: 0,
+            lineage_hop_index: 0,
             agent_item_first_event_missing: false,
         };
 
@@ -826,6 +856,7 @@ mod tests {
             history_import_provenance: None,
             agent_item: None,
             timeline_order_seq: 0,
+            lineage_hop_index: 0,
             agent_item_first_event_missing: false,
         };
 

@@ -6,7 +6,6 @@
 //! cache import, the future-dated cleanup, and the label-based wrappers that
 //! resolve an account before calling the directory.
 
-use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
@@ -62,6 +61,7 @@ impl MarmotApp {
                 .map(TransportEndpoint)
                 .collect(),
             default_relays: self.relay_endpoints(),
+            discovery_indexers: self.member_discovery_indexers(),
             max_future_skew: self.inner.config.directory_max_future_skew,
             open_ranking: self.deployment().open_ranking.clone(),
             fallback_seeds: self.inner.config.directory_search_fallback_seeds.clone(),
@@ -71,6 +71,33 @@ impl MarmotApp {
             #[cfg(not(test))]
             test_clock: None,
         }
+    }
+
+    /// The deployment's discovery indexers, or none when the app reads a
+    /// loopback relay: a local development or test network keeps its
+    /// lookups off the public indexers, as onboarding does.
+    fn member_discovery_indexers(&self) -> Vec<TransportEndpoint> {
+        let loopback = self
+            .relay_endpoints()
+            .iter()
+            .map(|endpoint| endpoint.0.as_str())
+            .chain(
+                self.inner
+                    .config
+                    .directory_relay_urls
+                    .iter()
+                    .map(String::as_str),
+            )
+            .any(|endpoint| {
+                url::Url::parse(endpoint).is_ok_and(|url| {
+                    url.host()
+                        .is_some_and(cgka_traits::app_components::is_loopback_host)
+                })
+            });
+        if loopback {
+            return Vec::new();
+        }
+        self.discovery_indexer_relays()
     }
 }
 
@@ -515,7 +542,7 @@ impl MarmotApp {
                 .store(true, Ordering::Release);
             return Ok(());
         }
-        fs::create_dir_all(&self.inner.root)?;
+        fs_private::create_missing_dirs_private(&self.inner.root)?;
         remove_sqlite_file_set(&self.legacy_directory_cache_path())?;
         for account in accounts {
             remove_sqlite_file_set(&self.directory_cache_path(&account.label))?;
@@ -636,5 +663,25 @@ mod observer_tests {
                 .any(|props| props["outcome"] == "cancelled"),
             "an unfinished observation still records a cancellation: {relay_lists:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::MarmotApp;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn loopback_relays_keep_member_lookups_off_public_indexers() {
+        let root = tempfile::tempdir().unwrap();
+        let public = MarmotApp::with_relays(root.path(), vec!["wss://relay.example".into()]);
+        assert!(!public.discovery_indexer_relays().is_empty());
+        assert_eq!(
+            public.directory_config().discovery_indexers,
+            public.discovery_indexer_relays()
+        );
+
+        let root = tempfile::tempdir().unwrap();
+        let local = MarmotApp::with_relays(root.path(), vec!["ws://127.0.0.1:7777".into()]);
+        assert!(local.directory_config().discovery_indexers.is_empty());
     }
 }

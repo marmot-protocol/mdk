@@ -774,19 +774,47 @@ class ClassifierTests(unittest.TestCase):
             rc = cli_main(["poll", "--live", "--repo-dir", str(tmp), "--no-fetch"])
             self.assertEqual(rc, 2)
 
-    def test_predicate_git_trusts_only_its_own_worktree(self):
-        # The `mdk-runner` sandbox runs git in a worktree `mdk-bot` owns, and git refuses it
-        # ("detected dubious ownership"). Every `just fast-ci` replay failed in
-        # `changelog-gate`, on green commits too, so a fast-ci break read as a baseline break
-        # and was never bisected. Git must trust exactly the replay's worktree.
+    def test_isolated_predicate_runs_in_a_writable_checkout_of_the_commit(self):
+        # The `mdk-runner` sandbox cannot write the worktree `mdk-bot` owns. Gates write into
+        # the checkout (`uniffi-docs-gate` regenerates `crates/marmot-uniffi/API-REFERENCE.md`),
+        # so every `just fast-ci` replay failed on green commits too, and a fast-ci break read
+        # as a baseline break and was never bisected. The runner must work in a checkout of
+        # the commit it can write, with git trusting the bot's worktree it clones from.
         with tempfile.TemporaryDirectory() as tmp_str:
-            wt = Path(tmp_str) / "wt"
-            wt.mkdir()
-            # Hosts may already list other trusted paths (GitHub runners do); this worktree
-            # must be among them.
-            git_trusts_this_worktree = ("sh", "-c", 'git config --get-all safe.directory | grep -Fqx "$(pwd -P)"')
-            verdict, _ = default_worktree_runner(git_trusts_this_worktree)(wt)
-            self.assertEqual(verdict, RunVerdict.PASS)
+            tmp = Path(tmp_str)
+            repo, _ = _init_repo(tmp)
+            sha = _commit_at(repo, "tracked.txt", "x\n", "seed", 1000)
+            wt = tmp / "wt"
+            _git(repo, "worktree", "add", "--detach", str(wt), sha)
+            gitdir = _git(wt, "rev-parse", "--absolute-git-dir")
+            # Read-only stands in for another user's worktree.
+            for path in (wt, *(p for p in wt.rglob("*") if p.is_dir())):
+                path.chmod(0o555)
+            check = (
+                "import pathlib, subprocess, sys\n"
+                "git = lambda *a: subprocess.run(['git', *a], check=True, capture_output=True, text=True).stdout\n"
+                "assert git('rev-parse', 'HEAD').strip() == sys.argv[1]\n"
+                "git('ls-files', '--error-unmatch', 'tracked.txt')\n"
+                "trusted = git('config', '--global', '--get-all', 'safe.directory').split()\n"
+                "assert set(sys.argv[2:]) <= set(trusted), trusted\n"
+                "pathlib.Path('generated.md').write_text('ok')\n"
+            )
+            try:
+                verdict, detail = default_worktree_runner(
+                    ("python3", "-c", check, sha, str(wt.resolve()), gitdir), runner_prefix=("env",)
+                )(wt)
+            finally:
+                for path in (wt, *(p for p in wt.rglob("*") if p.is_dir())):
+                    path.chmod(0o755)
+            self.assertEqual(verdict, RunVerdict.PASS, detail)
+            self.assertFalse((wt / "generated.md").exists())
+
+    def test_isolated_predicate_without_a_checkout_is_inconclusive(self):
+        # A sandbox that cannot clone the commit has not tested it: that must never read as
+        # the commit failing.
+        with tempfile.TemporaryDirectory() as tmp_str:
+            verdict, _ = default_worktree_runner(("true",), runner_prefix=("env",))(Path(tmp_str))
+            self.assertEqual(verdict, RunVerdict.INCONCLUSIVE)
 
     def test_isolated_predicate_gets_a_private_tmpdir_it_removes(self):
         # Gates write fixed paths under TMPDIR (`/tmp/android-elf-tests/...`). Shared with
@@ -794,8 +822,8 @@ class ClassifierTests(unittest.TestCase):
         # owned and failed `binding-build-gate` on a green commit.
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
-            wt = tmp / "wt"
-            wt.mkdir()
+            repo, _ = _init_repo(tmp)
+            _commit_at(repo, "tracked.txt", "x\n", "seed", 1000)
             record = tmp / "tmpdir.txt"
             write_under_tmpdir = (
                 "python3",
@@ -804,31 +832,11 @@ class ClassifierTests(unittest.TestCase):
                 "(d / 'android-elf-tests').mkdir(); pathlib.Path(sys.argv[1]).write_text(str(d))",
                 str(record),
             )
-            verdict, _ = default_worktree_runner(write_under_tmpdir, runner_prefix=("env",))(wt)
+            verdict, _ = default_worktree_runner(write_under_tmpdir, runner_prefix=("env",))(repo)
             self.assertEqual(verdict, RunVerdict.PASS)
             private = Path(record.read_text())
             self.assertNotEqual(private, Path(os.environ.get("TMPDIR", "/tmp")))
             self.assertFalse(private.exists())
-
-    def test_predicate_nextest_store_lands_in_the_sandbox_target_dir(self):
-        # nextest keeps its store at `<workspace>/target/nextest` whatever `CARGO_TARGET_DIR`
-        # says. The `mdk-runner` sandbox cannot write the bot-owned worktree, so every live
-        # replay exited 96 before running its test. The store must land in the target dir
-        # the sandbox owns.
-        with tempfile.TemporaryDirectory() as tmp_str:
-            tmp = Path(tmp_str)
-            wt = tmp / "wt"
-            wt.mkdir()
-            target = tmp / "target-bisect"
-            write_store = (
-                "python3",
-                "-c",
-                "import pathlib; p = pathlib.Path('target/nextest/ci'); "
-                "p.mkdir(parents=True, exist_ok=True); (p / 'probe').write_text('ok')",
-            )
-            verdict, _ = default_worktree_runner(write_store, cargo_target_dir=target)(wt)
-            self.assertEqual(verdict, RunVerdict.PASS)
-            self.assertEqual((target / "nextest" / "ci" / "probe").read_text(), "ok")
 
     def test_selftest_checks_a_test_shard_log_for_nextest_results(self):
         # Every live hosted job log came back empty and nothing noticed. `selftest` is the

@@ -10,11 +10,14 @@
 //! - Pack reads also reach the runtime's configured relays; the installed list
 //!   still publishes only to the account's relays.
 //! - Emoji set reads use the same relays as pack reads.
-// These tests read a relay's stored events with nostr-sdk's `fetch_events`,
-// which upstream deprecates in favour of `stream_events`.
-#![allow(deprecated)]
-// Test fixtures dial local relays directly; the proxy policy is crate-private.
-#![allow(clippy::disallowed_methods)]
+#![expect(
+    deprecated,
+    reason = "reads a relay's stored events with nostr-sdk's deprecated `fetch_events`"
+)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "the fixture dials local relays directly; the proxy policy is crate-private"
+)]
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -22,11 +25,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cgka_traits::TransportEndpoint;
+use futures::future::BoxFuture;
 use marmot_app::{AccountSetupRequest, MarmotApp, MarmotAppConfig, MarmotAppRuntime};
-use nostr_relay_builder::prelude::{
-    BoxedFuture, Filter as RelayFilter, Kind as RelayKind, PolicyResult, QueryPolicy,
-};
-use nostr_relay_builder::{LocalRelay, RelayBuilder};
+use nostr_sdk::local_relay::{LocalRelay, QueryPolicy, QueryPolicyResult};
 use nostr_sdk::prelude::{
     Client as NostrSdkClient, EventBuilder, Filter, FinalizeEvent, Keys, Kind, PublicKey, RelayUrl,
     ReqTarget, Tag, Timestamp as NostrTimestamp, ToBech32,
@@ -51,21 +52,21 @@ struct StallInstalledListReadsWhileArmed {
 impl QueryPolicy for StallInstalledListReadsWhileArmed {
     fn admit_query<'a>(
         &'a self,
-        query: &'a RelayFilter,
+        query: &'a mut Filter,
         _addr: &'a SocketAddr,
-    ) -> BoxedFuture<'a, PolicyResult> {
+    ) -> BoxFuture<'a, QueryPolicyResult> {
         Box::pin(async move {
             let installed_list = query
                 .kinds
                 .as_ref()
-                .is_some_and(|kinds| kinds.contains(&RelayKind::Custom(USER_STICKER_PACKS_KIND)));
+                .is_some_and(|kinds| kinds.contains(&Kind::Custom(USER_STICKER_PACKS_KIND)));
             if installed_list && self.armed.load(Ordering::SeqCst) {
                 self.stalled.fetch_add(1, Ordering::SeqCst);
                 while self.armed.load(Ordering::SeqCst) {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
             }
-            PolicyResult::Accept
+            QueryPolicyResult::Accept
         })
     }
 }
@@ -161,7 +162,7 @@ async fn failed_installed_list_refresh_blocks_stale_publication_until_rebase() {
     storage_sqlite::relax_storage_for_test_process();
     install_mock_keyring();
     let policy = StallInstalledListReadsWhileArmed::default();
-    let relay = LocalRelay::new(RelayBuilder::default().query_policy(policy.clone()));
+    let relay = LocalRelay::builder().query_policy(policy.clone()).build();
     relay.run().await.unwrap();
     let url = relay.url().await.to_string();
 
@@ -276,39 +277,9 @@ async fn failed_installed_list_refresh_blocks_stale_publication_until_rebase() {
     runtime.shutdown().await;
 }
 
-fn pack_tags(author: &Keys, identifier: &str, title: &str, shortcode: &str) -> Vec<Tag> {
-    use sonar_stickers::{PackAddress, Sticker, StickerPack, build_pack_tags};
-    let hash = "11".repeat(32);
-    let pack = StickerPack::new(
-        PackAddress::new(author.public_key().to_hex(), identifier.to_owned()).unwrap(),
-        title.to_owned(),
-        None,
-        None,
-        vec![
-            Sticker::new(
-                shortcode.to_owned(),
-                format!("https://cdn.example/{hash}.png"),
-                hash.clone(),
-                "image/png".to_owned(),
-                Some(32),
-                Some(32),
-                None,
-                None,
-            )
-            .unwrap(),
-        ],
-        None,
-    )
-    .unwrap();
-    build_pack_tags(&pack)
-        .into_iter()
-        .map(|tag| {
-            let fields: Vec<String> =
-                serde_json::from_str(&serde_json::to_string(&tag).unwrap()).unwrap();
-            Tag::parse(fields).unwrap()
-        })
-        .collect()
-}
+#[path = "../support/sticker_pack.rs"]
+mod sticker_pack;
+use sticker_pack::pack_tags;
 
 fn pack_naddr(author: &Keys, identifier: &str, hint: &str) -> String {
     let mut coordinate = nostr::nips::nip01::Coordinate::new(
@@ -325,10 +296,10 @@ fn pack_naddr(author: &Keys, identifier: &str, hint: &str) -> String {
 async fn relay_hint_cannot_hide_a_newer_pack_on_account_relays() {
     storage_sqlite::relax_storage_for_test_process();
     install_mock_keyring();
-    let account_relay = LocalRelay::new(RelayBuilder::default());
+    let account_relay = LocalRelay::new();
     account_relay.run().await.unwrap();
     let account_url = account_relay.url().await.to_string();
-    let hint_relay = LocalRelay::new(RelayBuilder::default());
+    let hint_relay = LocalRelay::new();
     hint_relay.run().await.unwrap();
     let hint_url = hint_relay.url().await.to_string();
 
@@ -352,7 +323,7 @@ async fn relay_hint_cannot_hide_a_newer_pack_on_account_relays() {
         &hint_url,
         &author,
         pack_kind,
-        pack_tags(&author, "cats", "Old", "wave"),
+        pack_tags("cats", "Old", "wave"),
         now - 100,
     )
     .await;
@@ -360,7 +331,7 @@ async fn relay_hint_cannot_hide_a_newer_pack_on_account_relays() {
         &account_url,
         &author,
         pack_kind,
-        pack_tags(&author, "cats", "New", "wave"),
+        pack_tags("cats", "New", "wave"),
         now - 50,
     )
     .await;
@@ -368,7 +339,7 @@ async fn relay_hint_cannot_hide_a_newer_pack_on_account_relays() {
         &hint_url,
         &author,
         pack_kind,
-        pack_tags(&author, "dogs", "Hinted", "wave"),
+        pack_tags("dogs", "Hinted", "wave"),
         now - 50,
     )
     .await;
@@ -376,7 +347,7 @@ async fn relay_hint_cannot_hide_a_newer_pack_on_account_relays() {
         &account_url,
         &author,
         pack_kind,
-        pack_tags(&author, "birds", "Old", "wave"),
+        pack_tags("birds", "Old", "wave"),
         now - 100,
     )
     .await;
@@ -384,7 +355,7 @@ async fn relay_hint_cannot_hide_a_newer_pack_on_account_relays() {
         &hint_url,
         &author,
         pack_kind,
-        pack_tags(&author, "birds", "New", "wave"),
+        pack_tags("birds", "New", "wave"),
         now - 50,
     )
     .await;
@@ -464,7 +435,7 @@ async fn relay_hint_cannot_hide_a_newer_pack_on_account_relays() {
         &account_url,
         &author,
         pack_kind,
-        pack_tags(&author, "birds", "Newest", "wave"),
+        pack_tags("birds", "Newest", "wave"),
         now - 10,
     )
     .await;
@@ -487,7 +458,7 @@ async fn sync_refreshes_installed_packs() {
     storage_sqlite::relax_storage_for_test_process();
     install_mock_keyring();
     let policy = StallInstalledListReadsWhileArmed::default();
-    let relay = LocalRelay::new(RelayBuilder::default().query_policy(policy.clone()));
+    let relay = LocalRelay::builder().query_policy(policy.clone()).build();
     relay.run().await.unwrap();
     let url = relay.url().await.to_string();
     let keys = Keys::generate();
@@ -505,7 +476,7 @@ async fn sync_refreshes_installed_packs() {
         &url,
         &author,
         pack_kind,
-        pack_tags(&author, "installed", "Original", "wave"),
+        pack_tags("installed", "Original", "wave"),
         now - 300,
     )
     .await;
@@ -546,7 +517,7 @@ async fn sync_refreshes_installed_packs() {
         &url,
         &author,
         pack_kind,
-        pack_tags(&author, "installed", "Replacement", "dance"),
+        pack_tags("installed", "Replacement", "dance"),
         now - 200,
     )
     .await;
@@ -557,7 +528,7 @@ async fn sync_refreshes_installed_packs() {
             &url,
             &author,
             pack_kind,
-            pack_tags(&author, &format!("filler-{index}"), "Filler", "wave"),
+            pack_tags(&format!("filler-{index}"), "Filler", "wave"),
             now - 100 + index,
         )
         .await;
@@ -699,12 +670,12 @@ async fn configured_relays_serve_pack_reads_but_not_the_installed_list() {
     let mut account_relays = Vec::new();
     let mut account_urls = Vec::new();
     for _ in 0..8 {
-        let relay = LocalRelay::new(RelayBuilder::default());
+        let relay = LocalRelay::new();
         relay.run().await.unwrap();
         account_urls.push(relay.url().await.to_string());
         account_relays.push(relay);
     }
-    let configured_relay = LocalRelay::new(RelayBuilder::default());
+    let configured_relay = LocalRelay::new();
     configured_relay.run().await.unwrap();
     let configured_url = configured_relay.url().await.to_string();
 
@@ -716,7 +687,7 @@ async fn configured_relays_serve_pack_reads_but_not_the_installed_list() {
             &configured_url,
             &author,
             pack_kind,
-            pack_tags(&author, identifier, identifier, "wave"),
+            pack_tags(identifier, identifier, "wave"),
             now - 100,
         )
         .await;
@@ -725,7 +696,7 @@ async fn configured_relays_serve_pack_reads_but_not_the_installed_list() {
         &account_urls[7],
         &author,
         pack_kind,
-        pack_tags(&author, "eighth", "eighth", "wave"),
+        pack_tags("eighth", "eighth", "wave"),
         now - 100,
     )
     .await;
@@ -784,10 +755,10 @@ async fn configured_relays_serve_pack_reads_but_not_the_installed_list() {
 async fn newest_pack_version_wins_across_account_and_configured_relays() {
     storage_sqlite::relax_storage_for_test_process();
     install_mock_keyring();
-    let account_relay = LocalRelay::new(RelayBuilder::default());
+    let account_relay = LocalRelay::new();
     account_relay.run().await.unwrap();
     let account_url = account_relay.url().await.to_string();
-    let configured_relay = LocalRelay::new(RelayBuilder::default());
+    let configured_relay = LocalRelay::new();
     configured_relay.run().await.unwrap();
     let configured_url = configured_relay.url().await.to_string();
 
@@ -803,7 +774,7 @@ async fn newest_pack_version_wins_across_account_and_configured_relays() {
             older_url,
             &author,
             pack_kind,
-            pack_tags(&author, identifier, "Old", "wave"),
+            pack_tags(identifier, "Old", "wave"),
             now - 100,
         )
         .await;
@@ -811,7 +782,7 @@ async fn newest_pack_version_wins_across_account_and_configured_relays() {
             newer_url,
             &author,
             pack_kind,
-            pack_tags(&author, identifier, "New", "wave"),
+            pack_tags(identifier, "New", "wave"),
             now - 50,
         )
         .await;
@@ -851,10 +822,10 @@ async fn emoji_set_reads_reach_configured_relays() {
 
     storage_sqlite::relax_storage_for_test_process();
     install_mock_keyring();
-    let account_relay = LocalRelay::new(RelayBuilder::default());
+    let account_relay = LocalRelay::new();
     account_relay.run().await.unwrap();
     let account_url = account_relay.url().await.to_string();
-    let configured_relay = LocalRelay::new(RelayBuilder::default());
+    let configured_relay = LocalRelay::new();
     configured_relay.run().await.unwrap();
     let configured_url = configured_relay.url().await.to_string();
 

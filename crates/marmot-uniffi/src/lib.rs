@@ -34,8 +34,8 @@ mod commands;
 mod deployment;
 pub use commands::user_blocks::{BlockListSnapshotFfi, BlockListSubscription, BlockedUserFfi};
 pub use deployment::{
-    MarmotDeploymentFfi, OpenRankingProviderFfi, RelayEventLimitFfi, marmot_deployment_neutral,
-    marmot_deployment_white_noise,
+    MarmotDeploymentFfi, OpenRankingProviderFfi, PushServerKemFfi, RelayEventLimitFfi,
+    marmot_deployment_neutral, marmot_deployment_white_noise,
 };
 // Public: `marmot-c` builds its `#[repr(C)]` mirrors from these modules so
 // the C ABI can never drift from the Swift/Kotlin surface.
@@ -60,9 +60,10 @@ pub use errors::{
 pub use external_signer::ExternalAccountSignerFfi;
 pub use markdown::{
     MarkdownAlignmentFfi, MarkdownAutolinkKindFfi, MarkdownBlockFfi, MarkdownCodeBlockKindFfi,
-    MarkdownDocumentFfi, MarkdownInlineFfi, MarkdownLinkDestinationKindFfi, MarkdownListItemFfi,
-    MarkdownListKindFfi, MarkdownNostrEntityFfi, MarkdownNostrHrpFfi, MarkdownTableCellFfi,
-    MarkdownTimestampStyleFfi,
+    MarkdownDocumentFfi, MarkdownInlineFfi, MarkdownLinkConfirmationReasonFfi,
+    MarkdownLinkDestinationKindFfi, MarkdownLinkDisplayHostFfi, MarkdownLinkVerdictFfi,
+    MarkdownListItemFfi, MarkdownListKindFfi, MarkdownNostrEntityFfi, MarkdownNostrHrpFfi,
+    MarkdownTableCellFfi, MarkdownTimestampStyleFfi,
 };
 pub use nip46::{
     Nip46ErrorFfi, Nip46PermissionsFfi, Nip46SessionFfi, Nip46StateFfi, Nip46StatusFfi,
@@ -87,21 +88,22 @@ pub use commands::{
     LocalSendAcceptanceFfi, LocalSendStatusFfi, MediaUploadSubmissionFfi,
     MemberKeyPackagePrewarmSummaryFfi, OnboardingSubscription, PreparedGroupImageUploadFfi,
     PreparedGroupImageUploadStateFfi, PublicEventPreviewFfi, PublicEventPreviewStateFfi,
-    parse_media_imeta_tag, verify_public_nostr_event_json,
+    decode_reference, parse_media_imeta_tag, verify_public_nostr_event_json,
 };
 pub use conversions::{
     AccountDevicesActivationFfi, AccountDevicesBlockFfi, AccountDevicesBlockerFfi,
-    AccountDevicesReadinessFfi, AppBlobEndpointFfi, AppGroupEncryptedMediaComponentFfi,
-    AppGroupMemberIdsFfi, AppInvitePlanBatchFfi, AppInvitePlanFfi, AppInvitePlanHoldReasonFfi,
-    AppInvitePlanInFlightFfi, AppInvitePlanInFlightStateFfi, AppInvitePlanMemberFailureFfi,
-    AppInvitePlanMemberFfi, AppInvitePlanMemberStatusFfi, AppInvitePlanSourceFfi,
-    AppInvitePlanStatusFfi, AppInviteTreeModeFfi, AppPerformanceOperationSnapshotFfi,
-    AppPerformanceSnapshotFfi, AuditDeliveryBacklogV5Ffi, AuditDeliveryFailureKindV5Ffi,
-    AuditDeliveryFailureV5Ffi, AuditDeliveryStatusV5Ffi, AuditLogDeleteResultFfi, AuditLogFileFfi,
-    AuditLogRetentionFfi, AuditLogSettingsFfi, AuditLogSourceFfi, AuditLogTrackerUpdateResultV5Ffi,
-    AuditOtlpConfigV5Ffi, AuditOtlpTrackerResultV5Ffi, BackgroundNotificationCollectionFfi,
-    CachedIdentityProjectionFfi, ChatConversationKindFfi, ChatListAttachmentKindFfi,
-    ChatListAvatarFfi, ChatListMessageDeliveryStateFfi, ChatListMessagePreviewFfi, ChatListRowFfi,
+    AccountDevicesReadinessFfi, AppBlobEndpointFfi, AppExpiredInvitationFfi,
+    AppGroupEncryptedMediaComponentFfi, AppGroupMemberIdsFfi, AppInvitePlanBatchFfi,
+    AppInvitePlanFfi, AppInvitePlanHoldReasonFfi, AppInvitePlanInFlightFfi,
+    AppInvitePlanInFlightStateFfi, AppInvitePlanMemberFailureFfi, AppInvitePlanMemberFfi,
+    AppInvitePlanMemberStatusFfi, AppInvitePlanSourceFfi, AppInvitePlanStatusFfi,
+    AppInviteTreeModeFfi, AppPerformanceOperationSnapshotFfi, AppPerformanceSnapshotFfi,
+    AuditDeliveryBacklogV5Ffi, AuditDeliveryFailureKindV5Ffi, AuditDeliveryFailureV5Ffi,
+    AuditDeliveryStatusV5Ffi, AuditLogDeleteResultFfi, AuditLogFileFfi, AuditLogRetentionFfi,
+    AuditLogSettingsFfi, AuditLogSourceFfi, AuditLogTrackerUpdateResultV5Ffi, AuditOtlpConfigV5Ffi,
+    AuditOtlpTrackerResultV5Ffi, BackgroundNotificationCollectionFfi, CachedIdentityProjectionFfi,
+    ChatConversationKindFfi, ChatListAttachmentKindFfi, ChatListAvatarFfi,
+    ChatListMessageDeliveryStateFfi, ChatListMessagePreviewFfi, ChatListRowFfi,
     ChatListSubscriptionUpdateFfi, ChatListUpdateTriggerFfi, ChatNotificationSettingsFfi,
     ChatPinStateFfi, CreatedGroupFfi, CursorPersistenceFfi, DiagnosticsExporterStatusFfi,
     DiscardFailedSendOutcomeFfi, DiscardFailedSendResultFfi, DurationHistogramBucketFfi,
@@ -137,16 +139,17 @@ pub use conversions::{
     ProductEventFfi, ProductEventModeFfi, ProductEventPropertyFfi, ProductEventSchemaFfi,
     ProductPropertyKindFfi, ProductPropertySchemaFfi, ProductRecordResultFfi, PushPlatformFfi,
     PushRegistrationFfi, PushRegistrationShareOutcomeFfi, PushRegistrationShareStatusFfi,
-    PushRegistrationSyncResultFfi, RelayEndpointClassificationFfi, RelayEndpointPolicyFfi,
-    RelayTelemetryResourceFfi, RelayTelemetryRuntimeConfigFfi, RelayTelemetrySettingsFfi,
-    RetentionSweepGroupOutcomeFfi, RetentionSweepReportFfi, RetentionSweepStatusFfi,
-    RuntimeProjectionUpdateFfi, SecureDeleteExpiredResultFfi, StickerAssetFfi, StickerFfi,
-    StickerImportResultFfi, StickerPackFfi, StickerRefFfi, StickerSyncResultFfi,
-    TimelineMessageChangeFfi, TimelineMessageQueryFfi, TimelineMessageRecordFfi, TimelinePageFfi,
-    TimelineProjectionUpdateFfi, TimelineReactionEmojiFfi, TimelineReactionSummaryFfi,
-    TimelineRemoveReasonFfi, TimelineSubscriptionUpdateFfi, TimelineUpdateTriggerFfi,
-    TimelineUserReactionFfi, TransportFanoutStatusFfi, UsageDiagnosticsDecisionFfi,
-    UsageDiagnosticsSettingsFfi, UsageDiagnosticsStatusFfi, UserEmojiListFfi,
+    PushRegistrationSyncResultFfi, PushServerKemConfigFfi, RelayEndpointClassificationFfi,
+    RelayEndpointPolicyFfi, RelayTelemetryResourceFfi, RelayTelemetryRuntimeConfigFfi,
+    RelayTelemetrySettingsFfi, RetentionSweepGroupOutcomeFfi, RetentionSweepReportFfi,
+    RetentionSweepStatusFfi, RuntimeProjectionUpdateFfi, SecureDeleteExpiredResultFfi,
+    StickerAssetFfi, StickerFfi, StickerImportResultFfi, StickerPackFfi, StickerRefFfi,
+    StickerSyncResultFfi, TimelineMessageChangeFfi, TimelineMessageQueryFfi,
+    TimelineMessageRecordFfi, TimelinePageFfi, TimelineProjectionUpdateFfi,
+    TimelineReactionEmojiFfi, TimelineReactionSummaryFfi, TimelineRemoveReasonFfi,
+    TimelineSubscriptionUpdateFfi, TimelineUpdateTriggerFfi, TimelineUserReactionFfi,
+    TransportFanoutStatusFfi, UsageDiagnosticsDecisionFfi, UsageDiagnosticsSettingsFfi,
+    UsageDiagnosticsStatusFfi, UserEmojiListFfi,
 };
 
 /// Convenience: turn an FFI string list of relay URLs into the engine's
@@ -880,12 +883,3 @@ mod tests {
         );
     }
 }
-
-// The `uniffi-bindgen` binary's unit tests run in this library's test binary
-// (with the `cli` feature the binary requires), so it needs no test harness of
-// its own (`test = false` in Cargo.toml).
-#[cfg(all(test, feature = "cli"))]
-// The binary loads `swift_awaits_completion.rs` itself, a second copy here.
-#[allow(dead_code, clippy::duplicate_mod)]
-#[path = "bin/uniffi-bindgen.rs"]
-mod uniffi_bindgen_bin;

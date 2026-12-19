@@ -83,15 +83,31 @@ pub enum TargetId {
     MlsIngest,
     MarmotMediaEvents,
     UniffiMedia,
+    MarmotMarkdown,
+    ImageHeaders,
+    Nip19References,
+    AttachmentSniff,
+    PqWelcome,
+    MarmotPairing,
+    AppComponents,
+    PqAppWire,
 }
 
 impl TargetId {
-    /// All four fuzz targets in canonical sequential order.
-    pub const ALL: [Self; 4] = [
+    /// All fuzz targets in canonical sequential order.
+    pub const ALL: [Self; 12] = [
         Self::NostrPeeler,
         Self::MlsIngest,
         Self::MarmotMediaEvents,
         Self::UniffiMedia,
+        Self::MarmotMarkdown,
+        Self::ImageHeaders,
+        Self::Nip19References,
+        Self::AttachmentSniff,
+        Self::PqWelcome,
+        Self::MarmotPairing,
+        Self::AppComponents,
+        Self::PqAppWire,
     ];
 
     /// Canonical CLI and directory identifier for this target.
@@ -102,6 +118,14 @@ impl TargetId {
             Self::MlsIngest => "mls_ingest",
             Self::MarmotMediaEvents => "marmot_media_events",
             Self::UniffiMedia => "uniffi_media",
+            Self::MarmotMarkdown => "marmot_markdown",
+            Self::ImageHeaders => "image_headers",
+            Self::Nip19References => "nip19_references",
+            Self::AttachmentSniff => "attachment_sniff",
+            Self::PqWelcome => "pq_welcome",
+            Self::MarmotPairing => "marmot_pairing",
+            Self::AppComponents => "app_components",
+            Self::PqAppWire => "pq_app_wire",
         }
     }
 
@@ -112,6 +136,14 @@ impl TargetId {
             Self::MlsIngest => targets::fuzz_mls_ingest(data),
             Self::MarmotMediaEvents => targets::fuzz_marmot_media_events(data),
             Self::UniffiMedia => targets::fuzz_uniffi_media(data),
+            Self::MarmotMarkdown => targets::fuzz_marmot_markdown(data),
+            Self::ImageHeaders => targets::fuzz_image_headers(data),
+            Self::Nip19References => targets::fuzz_nip19_references(data),
+            Self::AttachmentSniff => targets::fuzz_attachment_sniff(data),
+            Self::PqWelcome => targets::fuzz_pq_welcome(data),
+            Self::MarmotPairing => targets::fuzz_marmot_pairing(data),
+            Self::AppComponents => targets::fuzz_app_components(data),
+            Self::PqAppWire => targets::fuzz_pq_app_wire(data),
         }
     }
 
@@ -149,8 +181,16 @@ impl FromStr for TargetId {
             "mls_ingest" | "mls-ingest" => Ok(Self::MlsIngest),
             "marmot_media_events" | "marmot-media-events" => Ok(Self::MarmotMediaEvents),
             "uniffi_media" | "uniffi-media" => Ok(Self::UniffiMedia),
+            "marmot_markdown" | "marmot-markdown" => Ok(Self::MarmotMarkdown),
+            "image_headers" | "image-headers" => Ok(Self::ImageHeaders),
+            "nip19_references" | "nip19-references" => Ok(Self::Nip19References),
+            "attachment_sniff" | "attachment-sniff" => Ok(Self::AttachmentSniff),
+            "pq_welcome" | "pq-welcome" => Ok(Self::PqWelcome),
+            "marmot_pairing" | "marmot-pairing" => Ok(Self::MarmotPairing),
+            "app_components" | "app-components" => Ok(Self::AppComponents),
+            "pq_app_wire" | "pq-app-wire" => Ok(Self::PqAppWire),
             other => Err(format!(
-                "unknown fuzz target '{other}' (expected nostr_peeler, mls_ingest, marmot_media_events, or uniffi_media)"
+                "unknown fuzz target '{other}' (expected nostr_peeler, mls_ingest, marmot_media_events, uniffi_media, marmot_markdown, image_headers, nip19_references, attachment_sniff, pq_welcome, marmot_pairing, app_components, or pq_app_wire)"
             )),
         }
     }

@@ -2,6 +2,66 @@
 
 Unreleased entries wait as fragment files in `changelog.d/` until a release folds them in here.
 
+## 0.24.0 - 2026-12-17
+
+### Breaking changes
+
+- Added `ConversationMessageReferencesFfi.mentions_viewer` (Swift/Kotlin `mentionsViewer`) to expose MDK's authoritative active-account mention classification on prepared conversation rows independently of bounded display references (#3866). Regenerate Swift/Kotlin bindings and pair them with the matching native library.
+- Added `AppGroupRecordFfi.reinitialized: bool` and `GroupLifecycleStateFfi::Reinitialized` (`Part of #3976`).
+- New `MarmotKitError::ExternalSignerUnanswered { account }`: the registered signer did not answer a Blossom upload or delete authorization in time (its three-minute limit passed, its NIP-46 request timed out, the adapter refused the signature, or the host callback returned `ExternalSignerUnanswered`). The signer is still registered, so check it and retry later instead of asking the user to register it again. Other signing paths report a signer that does not answer as before. Exhaustive matches on `MarmotKitError` must handle the new variant (`#4141`).
+- Added `AppGroupRecordFfi.successor_group_id_hex` and `AppGroupRecordFfi.successor_status` (`ReInitSuccessorStatusFfi`: `Awaiting`, `NotReceived`, `Dismissed`) for a reinitialized group whose successor has not joined, so hosts can re-key their own per-chat state and show the "successor group not received" notice (#4185).
+- Added required `AttachmentLocalAssetFfi.verification` (`Option<AttachmentVerificationFfi>`), `AttachmentHandoffFfi.verification`, and `MediaDownloadResultFfi.verification` (`AttachmentVerificationFfi`: `kind`, `declared_media_type`, `declared_match`, `open_class`, `file_name`), with the enums `AttachmentKindFfi`, `AttachmentDeclaredMatchFfi` and `AttachmentOpenClassFfi`. On `AttachmentLocalAssetFfi`, `verification` is `None` alongside `reference` when no retained bytes are readable; check for presence before reading `kind` or `file_name`. Decode and present received attachments by `kind` and name written files from `file_name`, never from the declared type or the sender's name (#4223).
+- `MarmotEventFfi` gains `DeviceLinkActivityChanged { account_id_hex, account_label }`; update exhaustive event switches and regenerate bindings alongside the native library.
+
+### Added
+
+- `Marmot::send_custom_event_to_members_with_client_token` exposes durable token-bound custom event sends restricted to an allowed list of member account public keys, settling to `LocalSendStatusFfi::RefusedNewMembers` if an unlisted account is present in the selected encryption epoch right before encryption (`#3913`).
+- `Marmot::next_retention_sweep_due` returns `RetentionSweepDueFfi`, whose `due_at_ms` is when `sweep_expired_retention` next has work to do for an account, or `None` when nothing will expire, so a host can schedule its background sweep instead of waking on a fixed timer (`#3986`).
+- Added additive UniFFI `marmot-push-v2` bindings: `PushServerKemConfigFfi`, `Marmot::push_server_kem_config`, `Marmot::set_push_server_kem_public_key`, and `Marmot::upsert_push_registration_v2`, while keeping existing `upsert_push_registration` backwards-compatible (`#4159`).
+- Added `Marmot::dismiss_reinit_successor_notice` to dismiss that notice (#4185).
+- Added `MediaAttachmentReferenceFfi.display_name` (defaults to empty on input, ignored there): the sender's file name made safe to show (#4223).
+- `device_security_status` returns a `DeviceSecurityStatusFfi` for a device-group security screen: the trusted device group's id, ciphersuite and required app components, the account post-quantum key each roster device's leaf carries, this device's own key, and each KeyPackage slot (primary first) with whether it is published. Keys are SHA-256 hashes, as `peer_pq_key_alerts` shows them (`marmot#562`).
+- `Marmot::begin_nip46_onboarding(session, options)` exports interactive multi-step onboarding for MDK-owned NIP-46 sessions (`Nip46SessionFfi` -> `OnboardingSnapshotFfi`), checking session ownership and keeping `nip46_login` available for compatibility.
+- Read published incoming device-link activity without starting pairing work or asking an external signer to sign. Refresh it on the new `DeviceLinkActivityChanged` event, which fires before the worker waits on the signer; `DeviceLinkChanged` keeps its timing.
+- `decode_reference(reference, context)` decodes a Nostr reference token (`npub`, `nprofile`, `note`, `nevent` or
+  `naddr`, bare or `nostr:`-wrapped, plus bare hex where the context admits it) into its typed target plus untrusted
+  relay, author and kind hints, failing with bounded `Malformed` / `UnsupportedFamily` / `SecretRejected` reasons and
+  no network I/O (mdk#2362).
+
+### Changed
+
+- Byte uploads (`upload_media` and its client-token form) allow up to 48 minutes for the outer worker-response wait so epoch-change re-uploads fit within the deadline (`#2158`).
+
+### Fixed
+
+- When a group commit lands while an upload is on the network and is visible when it finishes, `upload_media`, `upload_media_files` and their client-token forms encrypt the staged bodies again at the current epoch and upload them again, up to twice, before replying instead of failing with `MediaReferenceStaleEpoch` (`#2158`). `MediaReferenceStaleEpoch` still applies if the group keeps moving through both re-uploads or if admission applies a commit the upload did not see (`#4140`). When a ReInit replaced the group mid-upload and this device has joined the successor, the upload is encrypted again for the successor at its current epoch, and the returned references and a sent message belong to the successor (`#4194`).
+- A file upload that returns an error no longer cancels its `MediaFileTransferControlFfi`; dropping an upload in flight (such as worker shutdown) still cancels it and returns `TransportClosed` (`#2158`).
+- A Blossom upload or delete whose registered signer never answers the authorization now fails with `ExternalSignerUnanswered` after three minutes, longer than a signer's own approval prompt, instead of waiting forever. A host callback that returns `ExternalSignerUnanswered` ends the authorization the same way, without asking the next server (`#4141`).
+- A callback MDK stopped waiting for while it still waited for a thread no longer reaches the host, so a busy blocking pool cannot prompt the user for an upload that already failed (`#4141`).
+- A callback MDK stopped waiting for keeps running until the host returns, so once one registered `ExternalAccountSignerFfi` owes eight of them, further Blossom authorization signatures (kind 24242) fail at once without reaching the host until that count falls below eight. Other signatures, decryption and the other callbacks are never refused, so a sticker, a KeyPackage or an incoming Welcome is never refused for it, and no call waits for a slot behind a pending prompt. Every callback still needs a thread from Tokio's shared blocking pool, so while that pool is saturated any callback can wait for a thread. Calls already running when the cap is reached can still leave more than eight threads waiting on a host that never answers (`#4141`).
+- `AttachmentHandoffFfi.file_name` takes the extension of the kind the bytes are, never the sender's alone (#4223).
+
+## 0.23.0 - 2026-12-09
+
+### Breaking changes
+
+- Extended `AppInvitePlanSourceFfi` with `FoundingCreate`, `AppInviteTreeModeFfi` with `Reference`, `AppInvitePlanMemberFailureFfi` with `MissingRequiredCapabilities` / `BlobUploadFailed`, and `MarmotKitError` with `RatchetTreeBlobUploadFailed` (`#3516`).
+- `AppGroupHydrationQuarantineReasonFfi` adds `UnsupportedCiphersuite` (Swift `.unsupportedCiphersuite`, Kotlin `UNSUPPORTED_CIPHERSUITE`); exhaustive `switch` / `when` matches must handle it (`#3974`).
+- `InviteDeliveryProblemFfi` adds `ProofOfWorkRequired` (Swift `.proofOfWorkRequired`, Kotlin `PROOF_OF_WORK_REQUIRED`) for Welcomes refused by all answering inbox relays for NIP-13 proof of work even after MDK's bounded PoW pre-check and retry; exhaustive `switch` / `when` matches must handle it.
+
+### Added
+
+- `Marmot::abandon_uploaded_media` releases the staging of uploaded references a host will not admit after a Cancel or a terminal refusal. Without it, about 256 such uploads within a week blocked every media upload on the account until they expired (`#4102`).
+- `Marmot::send_prepared_media_reply_with_client_token` admits uploaded media as a reply to `target_message_id` with a stable client token and an optional captured draft revision, so a media reply and its retries no longer depend on `send_message_draft_with_client_token` and fail with `MessageDraftRevisionConflict` once the composer moves on (`#4103`).
+- `Marmot::submit_tagged_media` durably admits a kind-9 message with uploaded
+  attachments and application tags. Reusing the original client token and
+  payload recovers the same local send identity.
+- Added `AppExpiredInvitationFfi` and `Marmot::expired_invitations` / `Marmot::dismiss_expired_invitation` (`#3516`).
+
+### Changed
+
+- `begin_recovery_words` now returns 24 BIP-39 words (`RecoveryKeyVersion::V2`, `MLKEM768-X25519` / `HKDF-SHA384` / `ChaCha20Poly1305`), `begin_backup_restore` accepts both 24-word v2 and legacy 12-word v1 phrases, and `recovery_public_key_hex` carries variable-length hex (`2,446` chars for v2 `tagged_pk`, `64` chars for legacy v1) (`#3975`).
+
 ## 0.22.0 - 2026-12-06
 
 ### Breaking changes

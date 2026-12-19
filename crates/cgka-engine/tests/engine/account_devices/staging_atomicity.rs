@@ -161,11 +161,10 @@ fn late_staging_failure(kind: StagingKind) {
     observer
         .execute_batch(&format!(
             "CREATE TRIGGER fail_device_staging_projection BEFORE UPDATE ON cgka_groups
-         WHEN NEW.id = X'{}' AND json_array_length(json_extract(NEW.record, '$.members')) = {}
+         WHEN NEW.id = X'{}' AND NEW.record != OLD.record
           AND (SELECT COUNT(*) FROM cgka_messages WHERE group_id = NEW.id) = {}
          BEGIN SELECT RAISE(ABORT, 'device-staging-projection-fault'); END;",
             hex::encode(group_id.as_slice()),
-            projected_members,
             before_messages.len() + outgoing_rows
         ))
         .unwrap();

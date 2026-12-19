@@ -23,7 +23,11 @@ use crate::backup_archive::{
 };
 use crate::client::backup_writer::KIND_BACKUP_POINTER;
 use crate::history_bundle::HISTORY_BUNDLE_MAX_PLAINTEXT;
-use cgka_engine::recovery_key::{RECOVERY_ENTROPY_LEN, open_with_recovery_key};
+use cgka_engine::recovery_key::{
+    RECOVERY_V1_ENTROPY_LEN, RECOVERY_V2_ENTROPY_LEN, RecoveryKeyHpkeSuite, RecoveryKeyVersion,
+    derive_recovery_key_pair_v1, open_with_recovery_key_v1, open_with_recovery_key_v2,
+    recovery_key_version, recovery_v2_tagged_public_key,
+};
 use cgka_traits::app_components::AccountEntryV1;
 use openmls_rust_crypto::RustCrypto;
 use sha2::{Digest as _, Sha256};
@@ -36,8 +40,9 @@ const ANY_TIME: u64 = i64::MAX as u64;
 /// Confirmed recovery words: their public half, entropy, private half and
 /// phrase.
 struct Words {
+    version: RecoveryKeyVersion,
     public: Vec<u8>,
-    entropy: [u8; RECOVERY_ENTROPY_LEN],
+    entropy: Vec<u8>,
     private: Vec<u8>,
     phrase: String,
 }
@@ -50,10 +55,23 @@ async fn confirm_words(device: &mut AppClient) -> Words {
         .unwrap();
     let (public, private) = key_pair_of(&shown);
     Words {
+        version: RecoveryKeyVersion::V2,
         public,
-        entropy: entropy_of(&shown),
+        entropy: entropy_of(&shown).to_vec(),
         private,
         phrase: shown.words.join(" "),
+    }
+}
+
+fn legacy_v1_words(entropy: [u8; RECOVERY_V1_ENTROPY_LEN]) -> Words {
+    let pair = derive_recovery_key_pair_v1(&RustCrypto::default(), &entropy).unwrap();
+    let mnemonic = bip39::Mnemonic::from_entropy(&entropy).unwrap();
+    Words {
+        version: RecoveryKeyVersion::V1,
+        public: pair.public,
+        entropy: entropy.to_vec(),
+        private: pair.private.to_vec(),
+        phrase: mnemonic.words().collect::<Vec<_>>().join(" "),
     }
 }
 
@@ -101,7 +119,7 @@ async fn linked_writer(blossom: &LocalBlossom) -> (Devices, GroupId, GroupId, Wo
 
 /// The newest backup pointer the relay holds under `key`.
 fn pointer_event(relay: &ScriptedPushRelayClient, key: &[u8]) -> Option<NostrTransportEvent> {
-    let address = backup_address(key);
+    let address = backup_address(key).unwrap();
     relay
         .published_events
         .lock()
@@ -165,8 +183,10 @@ async fn publish_pointer_at(
     let unsigned = NostrTransportEvent::new_unsigned_at(
         summary.account_id_hex,
         KIND_BACKUP_POINTER,
-        vec![vec!["d".to_owned(), backup_address(key)]],
-        BackupPointer::new(backups).seal(key).unwrap(),
+        vec![vec!["d".to_owned(), backup_address(key).unwrap()]],
+        BackupPointer::new(recovery_key_version(key).unwrap(), backups)
+            .seal(key)
+            .unwrap(),
         at,
     );
     let event = device
@@ -249,7 +269,24 @@ fn blobs_of(blossom: &LocalBlossom, entry: &PointerEntry, key: &[u8]) -> BTreeSe
 
 fn opened_archive_key(head: &BackupHead, words: &Words) -> Vec<u8> {
     let (context, sealed) = head.sealed_archive_key();
-    open_with_recovery_key(&RustCrypto::default(), &words.entropy, &context, sealed)
+    let crypto = RustCrypto::default();
+    let opened = match words.version {
+        RecoveryKeyVersion::V1 => {
+            let entropy: [u8; RECOVERY_V1_ENTROPY_LEN] = words.entropy.clone().try_into().unwrap();
+            open_with_recovery_key_v1(&crypto, &entropy, &context, sealed)
+        }
+        RecoveryKeyVersion::V2 => {
+            let entropy: [u8; RECOVERY_V2_ENTROPY_LEN] = words.entropy.clone().try_into().unwrap();
+            open_with_recovery_key_v2(
+                &crypto,
+                &entropy,
+                RecoveryKeyHpkeSuite::DEFAULT_V2,
+                &context,
+                sealed,
+            )
+        }
+    };
+    opened
         .unwrap()
         .expect("the words open the archive key")
         .to_vec()
@@ -296,7 +333,9 @@ async fn the_writer_lists_its_backup_once_a_relay_accepts_the_pointer() {
         blobs_of(&blossom, &listed[0], &words.public)
     );
 
-    let archive_key = ArchiveKey::from_opened(&opened_archive_key(&head, &words)).unwrap();
+    assert_eq!(head.version, words.version);
+    let archive_key =
+        ArchiveKey::from_opened(head.version, &opened_archive_key(&head, &words)).unwrap();
     let blobs = blossom.blobs.lock().unwrap().clone();
     let bundles = index
         .blobs()
@@ -481,6 +520,225 @@ async fn a_run_that_never_counts_is_deleted_later() {
         &first_blobs | &blobs_of(&blossom, &listed[0], &key)
     );
     assert!(condemned(&phone, &key).is_empty());
+}
+
+/// Condemn two blobs under `key` on `blossom` at `condemned_at`, due at
+/// once, and return their hashes in delete order.
+fn condemn_two(
+    device: &AppClient,
+    blossom: &LocalBlossom,
+    key: &[u8],
+    condemned_at: u64,
+) -> (String, String) {
+    let (first, second) = ("aa".repeat(32), "bb".repeat(32));
+    storage(&device.app)
+        .condemn_backup_blobs(
+            key,
+            &[0xc5; 16],
+            &[
+                (first.clone(), blossom.url.clone()),
+                (second.clone(), blossom.url.clone()),
+            ],
+            condemned_at,
+            0,
+        )
+        .unwrap();
+    (first, second)
+}
+
+/// The account's signer, except that it declines every Blossom delete
+/// authorization, as a user who approves uploads but not deletes would.
+#[derive(Debug)]
+struct DeclinesDeletes {
+    signer: std::sync::Arc<dyn transport_nostr_peeler::MarmotNostrSigner>,
+    declined: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl transport_nostr_peeler::MarmotNostrSigner for DeclinesDeletes {
+    fn get_public_key(
+        &self,
+    ) -> transport_nostr_peeler::SignerFuture<
+        '_,
+        Result<nostr::prelude::PublicKey, transport_nostr_peeler::MarmotSignerError>,
+    > {
+        self.signer.get_public_key()
+    }
+
+    fn sign_event(
+        &self,
+        unsigned: nostr::prelude::UnsignedEvent,
+    ) -> transport_nostr_peeler::SignerFuture<
+        '_,
+        Result<nostr::prelude::Event, transport_nostr_peeler::MarmotSignerError>,
+    > {
+        let delete = unsigned.kind == nostr::prelude::Kind::Custom(24242)
+            && unsigned.tags.iter().any(
+                |tag| matches!(tag.as_slice(), [name, verb] if name == "t" && verb == "delete"),
+            );
+        if delete {
+            self.declined.fetch_add(1, Ordering::SeqCst);
+            return Box::pin(async {
+                Err(transport_nostr_peeler::MarmotSignerError::from(
+                    crate::EXTERNAL_SIGNER_REJECTED,
+                ))
+            });
+        }
+        self.signer.sign_event(unsigned)
+    }
+
+    fn nip04_encrypt<'a>(
+        &'a self,
+        public_key: &'a nostr::prelude::PublicKey,
+        content: &'a str,
+    ) -> transport_nostr_peeler::SignerFuture<
+        'a,
+        Result<String, transport_nostr_peeler::MarmotSignerError>,
+    > {
+        self.signer.nip04_encrypt(public_key, content)
+    }
+
+    fn nip04_decrypt<'a>(
+        &'a self,
+        public_key: &'a nostr::prelude::PublicKey,
+        payload: &'a str,
+    ) -> transport_nostr_peeler::SignerFuture<
+        'a,
+        Result<String, transport_nostr_peeler::MarmotSignerError>,
+    > {
+        self.signer.nip04_decrypt(public_key, payload)
+    }
+
+    fn nip44_encrypt<'a>(
+        &'a self,
+        public_key: &'a nostr::prelude::PublicKey,
+        content: &'a str,
+    ) -> transport_nostr_peeler::SignerFuture<
+        'a,
+        Result<String, transport_nostr_peeler::MarmotSignerError>,
+    > {
+        self.signer.nip44_encrypt(public_key, content)
+    }
+
+    fn nip44_decrypt<'a>(
+        &'a self,
+        public_key: &'a nostr::prelude::PublicKey,
+        payload: &'a str,
+    ) -> transport_nostr_peeler::SignerFuture<
+        'a,
+        Result<String, transport_nostr_peeler::MarmotSignerError>,
+    > {
+        self.signer.nip44_decrypt(public_key, payload)
+    }
+}
+
+/// A signer that does not answer a condemned blob's delete is not asked again
+/// that pass: the rest of the due deletes back off with it, so no pass wakes
+/// early to ask again, and the pass still settles (mdk#4141).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unanswered_signer_stops_the_deletes_of_a_pass() {
+    let blossom = local_blossom();
+    let (devices, _chat, words) = lone_writer(&blossom).await;
+    let (mut phone, key) = (devices.phone, words.public);
+    // The day's backup is written, so the next pass wakes only for deletes.
+    assert_eq!(phone.drive_backup_pass().await, None);
+    let (first, second) = condemn_two(&phone, &blossom, &key, crate::unix_now_seconds());
+    let signer = std::sync::Arc::new(crate::media::outgoing::tests::StubSigner::new(
+        &nostr::prelude::Keys::generate(),
+        Some(format!(
+            "remote signer request timed out: {}",
+            crate::EXTERNAL_SIGNER_UNANSWERED
+        )),
+    ));
+    let stub = || {
+        let signer = signer.clone();
+        move |_| signer as std::sync::Arc<dyn transport_nostr_peeler::MarmotNostrSigner>
+    };
+    assert_eq!(phone.drive_backup_pass_signed_by(stub()).await, None);
+    assert_eq!(signer.signs.load(Ordering::SeqCst), 1);
+    let ledger = storage(&devices.phone_app);
+    assert_eq!(ledger.backup_schedule().unwrap().failed_passes, 0);
+    assert!(
+        ledger
+            .next_condemned_backup_try(&key)
+            .unwrap()
+            .is_some_and(|at| at > crate::unix_now_seconds()),
+        "both deletes back off"
+    );
+    assert_eq!(phone.drive_backup_pass_signed_by(stub()).await, None);
+    assert_eq!(
+        signer.signs.load(Ordering::SeqCst),
+        1,
+        "no pass asks the signer again before the deletes are due"
+    );
+    assert_eq!(condemned(&phone, &key), BTreeSet::from([first, second]));
+}
+
+/// A delete skipped after the signer stopped is kept for a later try even past
+/// its week of tries: only a delete that was tried is given up (mdk#4141).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_skipped_delete_is_kept_past_its_week() {
+    let blossom = local_blossom();
+    let (devices, _chat, words) = lone_writer(&blossom).await;
+    let (mut phone, key) = (devices.phone, words.public);
+    assert_eq!(phone.drive_backup_pass().await, None);
+    let week_ago = crate::unix_now_seconds() - 8 * DAY;
+    let (_first, second) = condemn_two(&phone, &blossom, &key, week_ago);
+    let signer = std::sync::Arc::new(crate::media::outgoing::tests::StubSigner::new(
+        &nostr::prelude::Keys::generate(),
+        Some(format!(
+            "remote signer request timed out: {}",
+            crate::EXTERNAL_SIGNER_UNANSWERED
+        )),
+    ));
+    let stub = signer.clone();
+    assert_eq!(
+        phone
+            .drive_backup_pass_signed_by(move |_| {
+                stub as std::sync::Arc<dyn transport_nostr_peeler::MarmotNostrSigner>
+            })
+            .await,
+        None
+    );
+    assert_eq!(signer.signs.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        condemned(&phone, &key),
+        BTreeSet::from([second]),
+        "the tried delete is given up, the skipped one kept"
+    );
+}
+
+/// A signer that declines old blobs' deletes but signs uploads still gets the
+/// due backup written and listed: cleanup backs off without asking it again
+/// and never holds up the backup (mdk#4141).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_declined_delete_neither_blocks_the_backup_nor_asks_again() {
+    let blossom = local_blossom();
+    let (devices, _chat, words) = lone_writer(&blossom).await;
+    let (mut phone, relay, key) = (devices.phone, devices.relay, words.public);
+    let (first, second) = condemn_two(&phone, &blossom, &key, crate::unix_now_seconds());
+    let declined = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let wrap = {
+        let declined = declined.clone();
+        move |signer| {
+            std::sync::Arc::new(DeclinesDeletes { signer, declined })
+                as std::sync::Arc<dyn transport_nostr_peeler::MarmotNostrSigner>
+        }
+    };
+    assert_eq!(phone.drive_backup_pass_signed_by(wrap).await, None);
+    assert_eq!(
+        pointer(&relay, &key).len(),
+        1,
+        "the backup was written and listed"
+    );
+    assert_eq!(declined.load(Ordering::SeqCst), 1);
+    assert!(
+        storage(&devices.phone_app)
+            .due_condemned_backup_blobs(&key, crate::unix_now_seconds())
+            .unwrap()
+            .is_empty(),
+        "both deletes back off"
+    );
+    assert_eq!(condemned(&phone, &key), BTreeSet::from([first, second]));
 }
 
 /// Retention drops a backup newer ones cover and condemns its blobs before
@@ -773,7 +1031,10 @@ async fn far_future_floor_blocks_rotated_recovery_key_without_upload_sign_or_adv
     let unsigned = NostrTransportEvent::new_unsigned_at(
         summary.account_id_hex.clone(),
         KIND_BACKUP_POINTER,
-        vec![vec!["d".to_owned(), backup_address(&rotated.public)]],
+        vec![vec![
+            "d".to_owned(),
+            backup_address(&rotated.public).unwrap(),
+        ]],
         "ciphertext".to_owned(),
         now,
     );
@@ -827,12 +1088,12 @@ async fn unauthenticated_backup_index_never_condemns_or_deletes_blobs() {
         .lock()
         .unwrap()
         .insert(victim_hash.clone(), victim_bytes.clone());
-    let wrong_public = cgka_engine::recovery_key::derive_recovery_key_pair(
+    let wrong_public = recovery_v2_tagged_public_key(
         &RustCrypto::default(),
-        &[0x99; RECOVERY_ENTROPY_LEN],
+        &[0x99; RECOVERY_V2_ENTROPY_LEN],
+        RecoveryKeyHpkeSuite::DEFAULT_V2,
     )
-    .unwrap()
-    .public;
+    .unwrap();
     let mut unauth_index = BackupIndex::new(100, &slot_of(&phone));
     unauth_index.small_state = Some(BlobLocator {
         sha256: victim_hash.clone(),
@@ -842,7 +1103,7 @@ async fn unauthenticated_backup_index_never_condemns_or_deletes_blobs() {
     let unauth_id = [0xee; 16];
     let unauth_head = BackupHead::seal(
         unauth_id,
-        &ArchiveKey::generate(),
+        &ArchiveKey::generate(RecoveryKeyVersion::V2),
         &wrong_public,
         &unauth_index,
     )
@@ -860,7 +1121,7 @@ async fn unauthenticated_backup_index_never_condemns_or_deletes_blobs() {
         let id = [index; 16];
         let head = BackupHead::seal(
             id,
-            &ArchiveKey::generate(),
+            &ArchiveKey::generate(RecoveryKeyVersion::V2),
             &key,
             &BackupIndex::new(1_000 + u64::from(index), &slot_of(&phone)),
         )
@@ -1457,7 +1718,7 @@ async fn the_archive_key_never_reaches_storage() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_due_backup_request_waits_through_startup() {
     let blossom = local_blossom();
-    let (devices, _chat, words) = lone_writer(&blossom).await;
+    let (devices, chat, words) = lone_writer(&blossom).await;
     let Devices {
         _dirs,
         phone_app,
@@ -1466,10 +1727,23 @@ async fn a_due_backup_request_waits_through_startup() {
         ..
     } = devices;
     drop(phone);
-    let runtime = MarmotAppRuntime::new(phone_app);
-    runtime
-        .set_runtime_backup_background_conditions(true, true)
+    let ledger = storage(&phone_app);
+    let unfinished_run = [0xe1; 16];
+    ledger
+        .begin_backup_run(&unfinished_run, &words.public, 1)
         .unwrap();
+    relay.hold_replies(Some(|_, _| true));
+    let delivery = relay
+        .published_events
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|event| event.kind == transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE)
+        .unwrap()
+        .clone();
+    let previous_subscriptions = relay.subscription_count();
+    let runtime = MarmotAppRuntime::new(phone_app);
     let startup = Arc::new(tokio::sync::Barrier::new(2));
     runtime
         .shared_services()
@@ -1489,12 +1763,63 @@ async fn a_due_backup_request_waits_through_startup() {
     tokio::time::advance(crate::APP_RUNTIME_LOCAL_WORKER_RESPONSE_WAIT + Duration::from_millis(1))
         .await;
     let after_admission_bound = futures::poll!(&mut completion);
-    tokio::time::resume();
+    // A blocking task stops Tokio auto-advancing the relay's idle timer
+    // while the worker handles the foreground commands.
+    let (resume_clock, held_clock) = std::sync::mpsc::channel::<()>();
+    let clock =
+        tokio::task::spawn_blocking(move || held_clock.recv_timeout(Duration::from_secs(10)));
+    let mut catch_up = Box::pin(runtime.catch_up_accounts());
+    assert!(futures::poll!(&mut catch_up).is_pending());
+    // Start this command's normal response budget after advancing the clock.
+    let accounts = runtime.accounts();
+    let mut first = Box::pin(accounts.set_group_archived("alice", &chat, true));
+    assert!(futures::poll!(&mut first).is_pending());
     startup.wait().await;
     if after_admission_bound.is_ready() {
+        tokio::time::resume();
+        drop(resume_clock);
         upload.release();
         runtime.shutdown().await;
         panic!("backup request must keep waiting through held startup: {after_admission_bound:?}");
+    }
+    first.await.unwrap();
+    let admission_pending = futures::poll!(&mut completion).is_pending();
+    runtime
+        .set_runtime_backup_background_conditions(true, true)
+        .unwrap();
+    let mut later = Box::pin(accounts.set_group_archived("alice", &chat, false));
+    assert!(futures::poll!(&mut later).is_pending());
+    let route = relay
+        .accepted_subscriptions()
+        .into_iter()
+        .skip(previous_subscriptions)
+        .find(|sub| sub.carries_group(&chat))
+        .expect("startup installed the chat route");
+    relay.deliver_relay_event(&route.endpoints()[0], &route.subscription_id(), &delivery);
+    later.await.unwrap();
+    let run_present_before_settlement = ledger
+        .backup_runs()
+        .unwrap()
+        .iter()
+        .any(|run| run.backup_id == unfinished_run);
+    let still_draining = futures::poll!(&mut catch_up).is_pending();
+    tokio::time::resume();
+    resume_clock.send(()).unwrap();
+    clock.await.unwrap().unwrap();
+    relay.hold_replies(None);
+    relay.answer_held_replies().await;
+    if !still_draining || !admission_pending || !run_present_before_settlement {
+        upload.release();
+        runtime.shutdown().await;
+        assert!(
+            still_draining,
+            "the held relay must keep the initial drain active"
+        );
+        assert!(
+            admission_pending,
+            "the due backup request answered during the initial drain"
+        );
+        panic!("platform readiness admitted a backup during the initial drain");
     }
     tokio::time::timeout(Duration::from_secs(10), upload.entered())
         .await
@@ -1510,6 +1835,13 @@ async fn a_due_backup_request_waits_through_startup() {
         crate::BackgroundBackupOutcome::FinishedAttempt
     );
     assert_eq!(pointer(&relay, &words.public).len(), 1);
+    assert!(
+        !ledger
+            .backup_runs()
+            .unwrap()
+            .iter()
+            .any(|run| run.backup_id == unfinished_run)
+    );
 }
 
 /// Through the runtime, the account worker's maintenance pass runs a due
@@ -1776,6 +2108,103 @@ async fn the_runtime_writes_a_due_backup() {
     assert_eq!(ledger.backup_runs().unwrap(), after_stop);
     assert_eq!(pointers_published(&relay), 1);
     replacement.shutdown().await;
+}
+
+/// An account whose roster still holds an unreplaced 32-byte legacy v1
+/// `recovery_public_key` keeps writing v1 backups (`"v": 1` head and pointer)
+/// until recovery words are replaced, after which the writer writes v2
+/// (`"v": 2` head and pointer, 1,223-byte `tagged_pk`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreplaced_v1_roster_key_keeps_writing_v1_until_replaced_with_v2_words() {
+    let blossom = local_blossom();
+    let mut devices = phone_and_laptop_on(MarmotDeployment {
+        new_group_media_endpoints: vec![blossom.url.clone()],
+        ..MarmotDeployment::white_noise()
+    })
+    .await;
+    let v1_words = legacy_v1_words([0x12; RECOVERY_V1_ENTROPY_LEN]);
+    storage(&devices.phone_app)
+        .keep_recovery_key(&v1_words.public)
+        .unwrap();
+    let chat = devices
+        .phone
+        .create_group("v1-then-v2", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    send_text(&mut devices.phone, &chat, "under v1 key").await;
+    devices
+        .laptop
+        .dev_record_confirmed_device_link(devices.link.clone())
+        .unwrap();
+    let group = devices
+        .phone
+        .dev_create_device_group(devices.link.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        roster(&devices.phone, &group).account.recovery_public_key,
+        Some(v1_words.public.clone())
+    );
+
+    due_now(&devices.phone);
+    devices.phone.drive_backup_pass().await;
+    let v1_event = pointer_event(&devices.relay, &v1_words.public).expect("v1 pointer published");
+    let v1_pointer = BackupPointer::open(&v1_event.content, &v1_words.public).unwrap();
+    assert_eq!(v1_pointer.v, 1);
+    assert_eq!(v1_pointer.backups.len(), 1);
+    let (v1_head, v1_index) = read_backup(&blossom, &v1_pointer.backups[0], &v1_words.public);
+    assert_eq!(v1_head.version, RecoveryKeyVersion::V1);
+    assert!(v1_head.encode().starts_with(br#"{"v":1,"#));
+    let v1_archive_key = ArchiveKey::from_opened(
+        RecoveryKeyVersion::V1,
+        &opened_archive_key(&v1_head, &v1_words),
+    )
+    .unwrap();
+    let blobs = blossom.blobs.lock().unwrap().clone();
+    let (_, v1_chat, v1_blob) = v1_index.blobs().next().unwrap();
+    assert_eq!(
+        open_backup_bundle(
+            &v1_archive_key,
+            0,
+            v1_chat,
+            v1_blob,
+            &blobs[&v1_blob.sha256]
+        )
+        .unwrap()
+        .events[0]
+            .event
+            .content,
+        "under v1 key"
+    );
+
+    // Replacing words upgrades to 24-word v2 while keeping writer and writing v2 archives.
+    let v2_words = confirm_words(&mut devices.phone).await;
+    assert_eq!(
+        v2_words.public.len(),
+        cgka_engine::recovery_key::RECOVERY_KEY_V2_DEFAULT_TAGGED_LEN
+    );
+    assert_eq!(
+        roster(&devices.phone, &group).account.recovery_public_key,
+        Some(v2_words.public.clone())
+    );
+    due_now(&devices.phone);
+    devices.phone.drive_backup_pass().await;
+    let v2_event = pointer_event(&devices.relay, &v2_words.public).expect("v2 pointer published");
+    let v2_pointer = BackupPointer::open(&v2_event.content, &v2_words.public).unwrap();
+    assert_eq!(v2_pointer.v, 2);
+    assert_eq!(v2_pointer.backups.len(), 1);
+    let (v2_head, _) = read_backup(&blossom, &v2_pointer.backups[0], &v2_words.public);
+    assert_eq!(v2_head.version, RecoveryKeyVersion::V2);
+    assert!(v2_head.encode().starts_with(br#"{"v":2,"#));
+    assert!(
+        ArchiveKey::from_opened(
+            RecoveryKeyVersion::V2,
+            &opened_archive_key(&v2_head, &v2_words)
+        )
+        .is_some()
+    );
 }
 
 #[path = "backup_restore.rs"]

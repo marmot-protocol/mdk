@@ -27,8 +27,7 @@ pub struct SystemConvergenceClock {
     started_at: Instant,
 }
 
-// The system clock itself (see clippy.toml).
-#[allow(clippy::disallowed_methods)]
+#[expect(clippy::disallowed_methods, reason = "the system clock implementation")]
 impl Default for SystemConvergenceClock {
     fn default() -> Self {
         Self {
@@ -37,8 +36,7 @@ impl Default for SystemConvergenceClock {
     }
 }
 
-// The system clock itself (see clippy.toml).
-#[allow(clippy::disallowed_methods)]
+#[expect(clippy::disallowed_methods, reason = "the system clock implementation")]
 impl ConvergenceClock for SystemConvergenceClock {
     fn now(&self) -> ConvergenceTime {
         ConvergenceTime {

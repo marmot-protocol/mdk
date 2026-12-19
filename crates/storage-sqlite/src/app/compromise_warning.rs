@@ -119,24 +119,22 @@ impl SqliteAppStorage {
         gather: &CompromiseWarningGather<'_>,
     ) -> StorageResult<bool> {
         let now = u64_to_i64(gather.now)?;
-        let mut conn = self.lock()?;
-        let tx = conn.transaction().storage()?;
-        let baseline = match gather.device_group_id_hex {
-            Some(group) => {
-                let taken: bool = tx
-                    .query_row_cached(
-                        "SELECT EXISTS(SELECT 1 FROM account_compromise_warning_baseline)",
-                        [],
-                        |row| row.get(0),
-                    )
-                    .storage()?;
-                (!taken).then_some(group)
-            }
-            None => None,
-        };
-        let changed = record_gather(&tx, gather.own, gather.roster, baseline, now)?;
-        tx.commit().storage()?;
-        Ok(changed)
+        self.with_write_tx(|tx| {
+            let baseline = match gather.device_group_id_hex {
+                Some(group) => {
+                    let taken: bool = tx
+                        .query_row_cached(
+                            "SELECT EXISTS(SELECT 1 FROM account_compromise_warning_baseline)",
+                            [],
+                            |row| row.get(0),
+                        )
+                        .storage()?;
+                    (!taken).then_some(group)
+                }
+                None => None,
+            };
+            record_gather(tx, gather.own, gather.roster, baseline, now)
+        })
     }
 
     /// Record the KeyPackages, by lowercase hex `KeyPackageRef`, that this
@@ -150,21 +148,20 @@ impl SqliteAppStorage {
         now: u64,
     ) -> StorageResult<bool> {
         let now_i64 = u64_to_i64(now)?;
-        let mut conn = self.lock()?;
-        let tx = conn.transaction().storage()?;
-        let mut changed = false;
-        for key_package_ref_hex in key_package_refs_hex {
-            let item = ObservedWarningItem {
-                reason: CompromiseWarningReason::ForeignOwnSlotKeyPackage,
-                subject: key_package_ref_hex.clone(),
-                slot_id_hex: slot_id_hex.to_owned(),
-                occurred_at: now,
-            };
-            changed |= insert_item(&tx, &item, now_i64, None)?;
-        }
-        changed |= prune(&tx, now_i64)?;
-        tx.commit().storage()?;
-        Ok(changed)
+        self.with_write_tx(|tx| {
+            let mut changed = false;
+            for key_package_ref_hex in key_package_refs_hex {
+                let item = ObservedWarningItem {
+                    reason: CompromiseWarningReason::ForeignOwnSlotKeyPackage,
+                    subject: key_package_ref_hex.clone(),
+                    slot_id_hex: slot_id_hex.to_owned(),
+                    occurred_at: now,
+                };
+                changed |= insert_item(tx, &item, now_i64, None)?;
+            }
+            changed |= prune(tx, now_i64)?;
+            Ok(changed)
+        })
     }
 
     /// The items the open warning gathers, the earliest recorded first. Empty

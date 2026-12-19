@@ -473,6 +473,9 @@ async fn sends_behind_a_quorum_met_send_publish_while_another_relay_stays_down()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn connectivity_wake_reaches_retained_sends_of_an_unhydrated_group() {
     let mut queue = OfflineQueue::online().await;
+    // Make both failed attempts after startup's own retry-clock wake. This
+    // test checks the next open, not which clocks the first startup cleared.
+    queue.runtime.catch_up_accounts().await.unwrap();
     for _ in 0..2 {
         queue.send_offline(OfflineFailure::PossiblyExposed).await;
     }
@@ -576,70 +579,86 @@ async fn retry_cutoff_skips_a_send_that_only_owes_secondary_replication() {
 /// (mdk#3367). The sends wait for the transport and go out once it is active.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn startup_hydration_retries_no_retained_send_before_transport_activation() {
-    let mut queue = OfflineQueue::online().await;
-    let published = queue.relay.published_event_ids();
-    queue.send_offline(OfflineFailure::Unavailable).await;
-    queue.runtime.shutdown().await;
-    let retained: std::collections::HashSet<String> = queue
-        .relay
-        .attempted_event_ids()
-        .into_iter()
-        .filter(|id| !published.contains(id))
-        .collect();
-    assert!(
-        !retained.is_empty(),
-        "the offline send must have been tried"
-    );
-    let retained_attempts = |queue: &OfflineQueue| {
-        queue
-            .relay
-            .attempted_event_ids()
-            .iter()
-            .filter(|id| retained.contains(*id))
-            .count()
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("sender")
+        .unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = MarmotApp::with_relay(dir.path(), "wss://offline-queue.example")
+        .with_test_relay_client(relay.clone());
+    // Await the failed publish itself. A background worker may already be
+    // retrying when shutdown races the observation of a relay attempt.
+    let mut setup = app.client("sender").await.unwrap();
+    let group = setup
+        .create_group("cold retry", &[])
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    relay.fail_publishes_as_unavailable();
+    let attempts = relay.attempted_event_ids().len();
+    let sent = setup.send(&group, b"offline").await.unwrap();
+    let attempted = relay.attempted_event_ids();
+    let [retained] = &attempted[attempts..] else {
+        panic!("one signed event must reach the unavailable relay");
     };
-    // Make the retained send due at once, as a long gap since its last attempt does.
-    {
-        let client = queue.app.client("sender").await.unwrap();
-        for mut fanout in client
-            .runtime
-            .session()
-            .outbound_fanouts_for_group(&queue.group_id)
-            .unwrap()
-        {
-            assert!(fanout.wake_targets_for_restored_connectivity() > 0);
-            client
-                .runtime
-                .session()
-                .put_outbound_fanout(&fanout)
-                .unwrap();
-        }
-    }
+    let mut fanouts = setup
+        .runtime
+        .session()
+        .outbound_fanouts_for_group(&group)
+        .unwrap();
+    let [fanout] = fanouts.as_mut_slice() else {
+        panic!("one failed send must be retained for restart");
+    };
+    assert_eq!(fanout.wake_targets_for_restored_connectivity(), 1);
+    setup.runtime.session().put_outbound_fanout(fanout).unwrap();
+    drop(setup);
 
-    // Hold the startup activation's first subscribe: hydration has finished by then.
-    queue.relay.block_next_subscribe();
-    let attempts_before = retained_attempts(&queue);
-    let runtime = MarmotAppRuntime::new(queue.app.clone());
+    relay.block_next_subscribe();
+    let runtime = MarmotAppRuntime::new(app.clone());
+    let mut events = runtime.subscribe_events();
     let (reconciled, blocked) = tokio::join!(
         runtime.reconcile_accounts(),
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            queue.relay.wait_for_blocked_subscribe()
-        ),
+        tokio::time::timeout(Duration::from_secs(10), relay.wait_for_blocked_subscribe()),
     );
     reconciled.unwrap();
     blocked.expect("startup must reach transport activation");
     assert_eq!(
-        retained_attempts(&queue),
-        attempts_before,
+        relay
+            .attempted_event_ids()
+            .iter()
+            .filter(|id| *id == retained)
+            .count(),
+        1,
         "startup hydration must not retry a retained send before transport activation"
     );
 
-    queue.relay.allow_publishes();
-    queue.relay.release_subscribe();
-    queue.runtime = runtime;
-    queue
-        .assert_all_published_once_in_order(Duration::from_secs(8), "after activation")
-        .await;
-    queue.runtime.shutdown().await;
+    relay.allow_publishes();
+    relay.release_subscribe();
+    let group_hex = hex::encode(group.as_slice());
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if app
+                .timeline_message("sender", &group_hex, &sent.message_ids[0])
+                .unwrap()
+                .and_then(|row| row.source_message_id_hex)
+                .as_ref()
+                == Some(retained)
+            {
+                break;
+            }
+            events.recv().await.expect("runtime event stream closed");
+        }
+    })
+    .await
+    .expect("the retained event must be projected after activation");
+    runtime.shutdown_and_close().await.unwrap();
+    assert_eq!(
+        relay
+            .published_event_ids()
+            .iter()
+            .filter(|id| *id == retained)
+            .count(),
+        1
+    );
 }

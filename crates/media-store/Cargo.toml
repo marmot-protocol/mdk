@@ -21,7 +21,7 @@ zeroize.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
-flate2.workspace = true
+miniz_oxide.workspace = true
 tempfile.workspace = true
 workspace-hack.workspace = true
 
@@ -29,6 +29,8 @@ workspace-hack.workspace = true
 # Exports the catalog conformance suite so a `MediaCatalog` implementation in
 # another crate (storage-sqlite) can run it against its real database.
 catalog-conformance = []
-# Inert test hooks for dependents' tests (a simulated full disk). Nothing
-# happens unless a test calls one; release builds never enable it.
+# The in-memory catalog and a simulated full disk for dependent crates’ tests.
 test-support = []
+
+[lints]
+workspace = true

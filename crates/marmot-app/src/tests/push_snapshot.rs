@@ -22,13 +22,16 @@ fn bob_record(fx: &Fixture, server_index: usize, relay_hint: String) -> GroupPus
     let (member_id_hex, leaf_index) = fx.bob.leaf(&fx.group);
     let mut record = GroupPushTokenRecord {
         group_id_hex: fx.group_hex(),
-        member_id_hex,
+        member_id_hex: member_id_hex.clone(),
         leaf_index,
         platform: PushPlatform::Fcm,
         token_fingerprint: notifications::push_token_fingerprint(
+            fx.group.as_slice(),
+            &member_id_hex,
             PushPlatform::Fcm,
             &server_index.to_be_bytes(),
-        ),
+        )
+        .unwrap(),
         server_pubkey_hex: format!("{:064x}", server_index + 1),
         relay_hint: Some(relay_hint),
         encrypted_token: vec![0x5A; notifications::PUSH_ENCRYPTED_TOKEN_LEN],
@@ -43,10 +46,16 @@ fn bob_record(fx: &Fixture, server_index: usize, relay_hint: String) -> GroupPus
 fn bob_removal(fx: &Fixture, server_index: usize) -> notifications::PushTokenRemovalRecord {
     let (member_id_hex, leaf_index) = fx.bob.leaf(&fx.group);
     let mut removal = notifications::PushTokenRemovalRecord {
-        member_id_hex,
+        member_id_hex: member_id_hex.clone(),
         leaf_index,
         platform: PushPlatform::Fcm,
-        token_fingerprint: notifications::push_token_fingerprint(PushPlatform::Fcm, &[9]),
+        token_fingerprint: notifications::push_token_fingerprint(
+            fx.group.as_slice(),
+            &member_id_hex,
+            PushPlatform::Fcm,
+            &[9],
+        )
+        .unwrap(),
         server_pubkey_hex: format!("{:064x}", server_index + 1),
         owner_ts: notifications::unix_now_ms(),
         owner_sig: String::new(),
@@ -534,6 +543,7 @@ async fn unhydrated_group_keeps_its_owed_snapshot() {
         .local_client_with_relay_plane_and_hydration(&label, &plane, None, true, None)
         .await
         .unwrap();
+    alice.push_announce_timing.snapshot_jitter_max = std::time::Duration::ZERO;
     assert!(alice.runtime.epoch_state(&group).is_none());
     let before = group_message_count(&relay);
     assert!(!alice.send_owed_push_snapshots().await);
@@ -594,4 +604,79 @@ async fn disband_in_progress_keeps_the_owed_snapshot() {
     assert!(!fx.alice.client.has_pending_push_registration_work());
     assert_eq!(group_message_count(&relay), before);
     assert!(owed(&fx.alice, &group_hex).is_some());
+}
+
+/// An inviter's post-add push snapshot waits for a randomized [2 s, 20 s]
+/// jitter window after the adding Commit merges instead of echoing at 0 ms.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inviter_push_snapshot_waits_for_randomized_jitter_before_sending() {
+    let mut fx = Fixture::new().await;
+    let relay = fx.relay.clone();
+    let group = fx.group.clone();
+    let group_hex = fx.group_hex();
+    let now_ms = notifications::unix_now_ms();
+    fx.alice.client.push_announce_timing = crate::client::push::PushAnnounceTiming::default();
+    fx.alice.client.test_push_now_ms = Some(now_ms);
+    fx.alice
+        .client
+        .invite_members(&group, &[fx.carol.account_id_hex.as_str()])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    assert!(owed(&fx.alice, &group_hex).is_some());
+
+    // At 0 ms after merge: jitter holds the snapshot back while push_timing_owed stays true.
+    let before = group_message_count(&relay);
+    assert!(
+        !fx.alice.client.has_due_push_snapshot(),
+        "inviter push snapshot must not be due at exact 0 ms"
+    );
+    assert!(
+        fx.alice.client.push_timing_owed(),
+        "worker push timer must stay armed while snapshot jitter is pending"
+    );
+    let tick_now = tokio::time::Instant::now();
+    let long_fallback = tick_now + Duration::from_secs(30);
+    let early_deadline = fx
+        .alice
+        .client
+        .next_push_job_deadline(tick_now, Some(long_fallback))
+        .expect("pending snapshot jitter must arm Job::Push");
+    assert!(
+        early_deadline > tick_now && early_deadline < long_fallback,
+        "expected early snapshot wake in (now, 30s), got +{:?}",
+        early_deadline.saturating_duration_since(tick_now)
+    );
+    assert!(!fx.alice.client.send_owed_push_snapshots().await);
+    assert_eq!(group_message_count(&relay), before);
+    assert!(owed(&fx.alice, &group_hex).is_some());
+
+    // Still inside the 2 s floor.
+    fx.alice.client.test_push_now_ms = Some(now_ms + 1_999);
+    assert!(!fx.alice.client.has_due_push_snapshot());
+    assert!(!fx.alice.client.send_owed_push_snapshots().await);
+    assert_eq!(group_message_count(&relay), before);
+
+    // At the 20 s ceiling, an overdue snapshot exposes no zero-duration jitter
+    // wait and lets `Job::Push` rest (or fall back to the retry timer) instead
+    // of spinning at `tick_now`, then sends cleanly once invoked.
+    fx.alice.client.test_push_now_ms = Some(now_ms + 20_000);
+    assert!(fx.alice.client.has_due_push_snapshot());
+    assert_eq!(
+        fx.alice.client.next_push_jitter_wait(),
+        None,
+        "overdue snapshot must not produce a zero-duration jitter wake"
+    );
+    let fallback = tick_now + Duration::from_secs(15);
+    assert_eq!(
+        fx.alice
+            .client
+            .next_push_job_deadline(tick_now, Some(fallback)),
+        None,
+        "overdue snapshot with no other push timing owed must let Job::Push rest"
+    );
+    assert!(!fx.alice.client.send_owed_push_snapshots().await);
+    assert!(group_message_count(&relay) > before);
+    assert_eq!(owed(&fx.alice, &group_hex), None);
 }

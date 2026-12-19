@@ -608,17 +608,45 @@ impl AppClient {
     /// Add leaves whose KeyPackages expired, while the sibling has been
     /// active since ([`SiblingChatGaps::unused_add_expired`]), holds a copy
     /// the sibling can never open: those leaves are retired (mdk#3042).
-    fn gap_repair(&mut self, exchange: &Exchange, gap: &Gap) -> Result<GapRepair, AppError> {
+    ///
+    /// A leaf with no readable tag under the sibling's key in another suite
+    /// than the device group's, such as one in a classical chat from before
+    /// a post-quantum link, holds it too: its handed-over private
+    /// KeyPackages carry that key (mdk#3973).
+    fn gap_repair(
+        &mut self,
+        exchange: &Exchange,
+        gap: &Gap,
+        selection: &mut PrivateKeyPackageSelection,
+    ) -> Result<GapRepair, AppError> {
         let (chat, slot) = gap;
         let refusal = self.runtime.chat_sibling_add_refusal(chat)?;
         let entry = exchange.roster.devices.get(slot);
+        let tag_signature_key = entry.and_then(|entry| entry.tag_signature_key.as_deref());
         let leaves = if refusal.is_none_or(|refusal| refusal == SiblingAddRefusal::AccountLeaves) {
-            self.runtime.own_device_leaves(
-                chat,
-                &exchange.roster,
-                slot,
-                entry.and_then(|entry| entry.tag_signature_key.as_deref()),
-            )?
+            let mut leaves =
+                self.runtime
+                    .own_device_leaves(chat, &exchange.roster, slot, tag_signature_key)?;
+            if leaves.is_empty() {
+                // Unreadable stock names no key here: the Add takes that
+                // stock too, and fails for this gap alone, not the pass.
+                let keys = self
+                    .prepared_private_key_packages(slot, exchange, unix_now_seconds(), selection)
+                    .map(|stock| stock.leaf_signature_keys())
+                    .unwrap_or_default();
+                for key in keys
+                    .iter()
+                    .filter(|key| Some(key.as_slice()) != tag_signature_key)
+                {
+                    leaves =
+                        self.runtime
+                            .own_device_leaves(chat, &exchange.roster, slot, Some(key))?;
+                    if !leaves.is_empty() {
+                        break;
+                    }
+                }
+            }
+            leaves
         } else {
             Vec::new()
         };
@@ -991,7 +1019,7 @@ impl AppClient {
                     .hold_for_approver(chat, *slot, *until);
                 continue;
             }
-            let repair = self.gap_repair(exchange, &gap)?;
+            let repair = self.gap_repair(exchange, &gap, selection)?;
             let retire = match &repair {
                 GapRepair::Present | GapRepair::Waiting => continue,
                 GapRepair::Add => Vec::new(),
@@ -1084,7 +1112,7 @@ impl AppClient {
                 || !self.group_quiet(&current.group_id)?
                 || !self.invitation_allows_sibling_add(chat)?
                 || !self.group_quiet(chat)?
-                || self.gap_repair(&current, &gap)? != repair
+                || self.gap_repair(&current, &gap, selection)? != repair
             {
                 continue;
             }

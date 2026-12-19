@@ -195,6 +195,9 @@ pub struct ConversationMessageReferencesFfi {
     pub reply_author: Option<String>,
     pub mentions: Vec<String>,
     pub mentions_truncated: bool,
+    /// Authoritative mention classification for the viewing account; independent
+    /// of the bounded `mentions` display list and scan limit.
+    pub mentions_viewer: bool,
     pub reply_mentions: Vec<String>,
     pub reply_mentions_truncated: bool,
     pub system: Option<ConversationSystemReferencesFfi>,
@@ -210,6 +213,7 @@ impl From<app::conversation_presentation::ConversationMessageReferences>
             reply_author: v.reply_author,
             mentions: v.mentions,
             mentions_truncated: v.mentions_truncated,
+            mentions_viewer: v.mentions_viewer,
             reply_mentions: v.reply_mentions,
             reply_mentions_truncated: v.reply_mentions_truncated,
             system: v.system.map(Into::into),
@@ -637,6 +641,7 @@ impl ConversationConversionCache {
             agent_item: row.agent_item.clone(),
             agent_item_first_event_missing: row.agent_item_first_event_missing,
             timeline_order_seq: row.timeline_order_seq,
+            lineage_hop_index: row.lineage_hop_index,
         };
         let tokens = match cached.filter(|cached| {
             cached.source.kind == row.kind && cached.source.plaintext == row.plaintext
@@ -706,6 +711,7 @@ fn visible_row_key(row: &app::TimelineMessageRecord, trusted: bool) -> impl Part
         agent_item,
         agent_item_first_event_missing,
         timeline_order_seq: _,
+        lineage_hop_index: _,
     } = row;
     (
         (
@@ -897,6 +903,7 @@ mod tests {
             history_import_provenance: None,
             agent_item: None,
             timeline_order_seq: 0,
+            lineage_hop_index: 0,
             agent_item_first_event_missing: false,
         };
 

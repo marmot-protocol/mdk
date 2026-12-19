@@ -38,7 +38,7 @@ pub(crate) async fn identity_create_command(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "one argument per login CLI flag")]
 pub(crate) async fn identity_login_command(
     app: &MarmotApp,
     runtime_info: CliRuntimeInfo,
@@ -163,7 +163,10 @@ pub(crate) fn export_nsec_command(_pubkey: String) -> Result<CommandOutput, WnEr
     Err(WnError::PrivateKeyExportDisabled)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one argument per create or import CLI flag"
+)]
 pub(crate) async fn create_or_import_account_command(
     app: &MarmotApp,
     identity: Option<String>,
@@ -280,7 +283,10 @@ fn missing_relay_list_status(missing: Vec<MissingRelayListKind>) -> AccountRelay
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one argument per account CLI flag and daemon default"
+)]
 pub(crate) async fn account_command(
     account_home: &AccountHome,
     app: &MarmotApp,

@@ -58,8 +58,14 @@ drop: storage imports loss by count, so a token's count must cover every drop un
   relay's reply keeps its own end (EOSE, CLOSED reason, cut, deadline) and exact per-REQ raw-vs-admitted EVENT counts
   (`raw_items == received_items` replaces the retired `DirectoryWireTransport` prefilter counter for strict absence
   proofs), and a relay that requires NIP-42 is asked once
-  more after the signer authenticates. `NostrSdkDirectoryRelayFetcher` holds no idle `Client`; every read builds and
-  tears down a `ScopedDirectoryClient`. `DirectoryRelayPlane` coalesces
+  more after the signer authenticates. `NostrSdkDirectoryRelayFetcher` holds no idle `Client`; plain directory reads
+  (both standalone and plane-managed) run through one shared implementation that returns an unresolved error when no
+  relay sends bytes, `EOSE`, or `CLOSED` during read. Outside a plane, every read dials fresh and shuts down on exit;
+  inside `DirectoryRelayPlane::fetch_events`, healthy anonymous per-relay sockets are reused through a bounded,
+  TTL-evicted idle pool (`MAX_IDLE_PLAIN_CONNECTIONS`, `PLAIN_CONNECTION_IDLE_TTL`, `reconnect(false)`, redials once
+  when a reused socket closes with zero bytes received, shared `FiniteSharedBudget` per query) whose idle reaper and
+  sockets tear down on `DirectoryRelayPlane::shutdown()` and on drop; plain reads are public and not unlinkable across
+  accounts within that idle window. `DirectoryRelayPlane` coalesces
   identical in-flight plain and strict fetches with waiter-counted ownership and a `CancellationToken`: cancelling one
   waiter leaves shared work running for remaining waiters, losing the final waiter cancels and tears down the shared
   fetch, and `MarmotRelayPlane::shutdown()` cancels and joins active coalesced fetches within
@@ -84,7 +90,9 @@ drop: storage imports loss by count, so a token's count must cover every drop un
   on `more` or `auth` is incomplete; a plain directory read cut by its byte budget or stopped at an unreadable frame fails, since
   it cannot say it is partial and a record past the cut would read as absent. A settling strict read
   (`DirectoryFetchRequest::settling`, member KeyPackage lookups only) aborts the relays still reading
-  `DIRECTORY_SETTLE_GRACE` after one finished with records; it is incomplete and coalesces apart from a full read.
+  `DIRECTORY_SETTLE_GRACE` after one finished with records. A brief strict read (`fetch_directory_events_briefly`)
+  applies that budget to connect and read together and keeps verified partial records. Both report unfinished relays
+  as incomplete and coalesce separately from each other and from a full read.
 - Recovery debt, retry selection and native input qualification belong to the app's recovery runner.
   Bridge the runner's fence plans and borrowed source guards; never fetch history of the plane's own or schedule quiet-period
   repair here. Import actual loss before cursor authorization and retain placement/spill locking through the owner's
@@ -101,10 +109,12 @@ drop: storage imports loss by count, so a token's count must cover every drop un
   forwarders, drains in-flight `delivery_spill.rs` writers (rejecting new spill spawns once shutdown begins and
   transferring any unfinished in-flight/queued spill items into durable queue loss before aborting a timed-out writer),
   and awaits `loss_marker_tasks` and evicted/dropped publish-client shutdowns up to `RELAY_PLANE_SHUTDOWN_WAIT`.
-  Adapter-owned `anonymous_publish_clients` stay live across receive-plane `shutdown()` while an adapter is still held
-  (so group writes and push triggers survive receive shutdown) and tear down when the last adapter clone drops or when
-  `deactivate_account_context` runs (which also tears down that account's cached and retired signer-bound publish
-  clients). Unfinished `loss_marker_tasks` are never aborted on
+  Adapter-owned `anonymous_publish_clients` (one anonymous group-write / read-back pool and one isolated anonymous
+  inbox/gift-wrap write pool per account adapter) stay live across receive-plane `shutdown()` while an adapter is still
+  held (so group writes, Welcomes, group recovery, push triggers, and device pairing survive receive shutdown without
+  ever answering NIP-42 `AUTH` challenges with the account key or letting blocked inbox writes stall group publishes)
+  and tear down when the last adapter clone drops or when `deactivate_account_context` runs (which also tears down that
+  account's cached and retired signer-bound publish clients). Unfinished `loss_marker_tasks` are never aborted on
   timeout; bounded shutdown still cannot guarantee marker persistence if storage stays `Retryable` until the host
   closes SQLite (write-ahead cursor fencing for that case is tracked in `#3813`). Active coalesced directory fetch
   tasks are cancelled and joined within `RELAY_PLANE_SHUTDOWN_WAIT` (`DirectoryRelayPlane::shutdown`). The plane

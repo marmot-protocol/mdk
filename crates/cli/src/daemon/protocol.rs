@@ -73,7 +73,7 @@ pub enum DaemonClientError {
 /// the client can safely retry locally (for example connect refused).
 pub(crate) struct RecoverableDaemonExecute {
     pub err: DaemonClientError,
-    pub cli: Cli,
+    pub cli: Box<Cli>,
     pub import_nsec: Option<crate::secret::ImportNsec>,
     pub import_bunker: Option<crate::secret::ImportBunkerUri>,
 }
@@ -260,7 +260,7 @@ pub(crate) async fn send_execute(
             };
             Err(RecoverableDaemonExecute {
                 err,
-                cli: *cli,
+                cli,
                 import_nsec,
                 import_bunker,
             })
@@ -282,7 +282,7 @@ pub(crate) async fn send_nip46_pair(
             };
             return Err(RecoverableDaemonExecute {
                 err,
-                cli: *cli,
+                cli,
                 import_nsec: None,
                 import_bunker: None,
             });
@@ -299,7 +299,7 @@ pub(crate) async fn send_nip46_pair(
                     socket: socket.to_owned(),
                     source,
                 },
-                cli: *cli,
+                cli,
                 import_nsec: None,
                 import_bunker: None,
             });
@@ -373,7 +373,7 @@ pub(crate) async fn send_nip46_pair(
             };
             Err(RecoverableDaemonExecute {
                 err,
-                cli: *cli,
+                cli,
                 import_nsec: None,
                 import_bunker: None,
             })
@@ -528,7 +528,7 @@ pub(crate) async fn read_daemon_request(
     // one per byte. Cap the read at one byte past the limit so a client that
     // never sends a newline cannot make us buffer unbounded memory before the
     // size check runs (read_until on a Take adapter stops silently at the limit
-    // instead of erroring). Mirrors agent-control's `read_frame`.
+    // instead of erroring).
     //
     // `BufReader` may retain read-ahead bytes outside this `Zeroizing` buffer;
     // only the assembled frame payload is wiped on drop.

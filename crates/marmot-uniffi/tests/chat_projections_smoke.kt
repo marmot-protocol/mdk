@@ -46,7 +46,9 @@ fun main() {
     check(FfiConverterTypeAttachmentTransferSnapshotFfi.lift(FfiConverterTypeAttachmentTransferSnapshotFfi.lower(transferFrame)) == transferFrame)
     val localTarget = AttachmentLocalTargetFfi("message", "source", UInt.MAX_VALUE)
     check(FfiConverterTypeAttachmentLocalTargetFfi.lift(FfiConverterTypeAttachmentLocalTargetFfi.lower(localTarget)) == localTarget)
-    for (asset in listOf(AttachmentLocalAssetFfi(null, 0uL), AttachmentLocalAssetFfi("opaque", ULong.MAX_VALUE))) {
+    val verification = AttachmentVerificationFfi(AttachmentKindFfi.APK, "image/jpeg",
+        AttachmentDeclaredMatchFfi.DIFFERS, AttachmentOpenClassFfi.RUNS_CODE, "cat.apk")
+    for (asset in listOf(AttachmentLocalAssetFfi(null, 0uL, null), AttachmentLocalAssetFfi("opaque", ULong.MAX_VALUE, verification))) {
         check(FfiConverterTypeAttachmentLocalAssetFfi.lift(FfiConverterTypeAttachmentLocalAssetFfi.lower(asset)) == asset)
     }
     for (chunk in listOf(AttachmentLocalBytesFfi(false, byteArrayOf()), AttachmentLocalBytesFfi(true, byteArrayOf()), AttachmentLocalBytesFfi(true, byteArrayOf(0,-1,0,42)))) {
@@ -84,10 +86,31 @@ fun main() {
         }
     }
     for (source in DeletionSourceFfi.entries) {
-        val preview = TimelineReplyPreviewFfi("deleted", "author", "", MarkdownDocumentFfi(emptyList(), false, byteArrayOf()),
-            9u, null, null, emptyList(), null, true, source, null)
+        val preview = TimelineReplyPreviewFfi(
+            messageIdHex = "deleted",
+            replyToMessageIdHex = "parent",
+            sender = "author",
+            plaintext = "",
+            contentTokens = MarkdownDocumentFfi(emptyList(), false, byteArrayOf()),
+            kind = 9u,
+            sticker = null,
+            mediaJson = null,
+            media = emptyList(),
+            deleted = true,
+            deletionSource = source,
+            invalidationStatus = null,
+            thread = TimelineThreadRefFfi("root", "parent"),
+            retentionSeconds = 300uL,
+            retentionExpiresAt = 350uL,
+        )
         val copy = FfiConverterTypeTimelineReplyPreviewFfi.lift(FfiConverterTypeTimelineReplyPreviewFfi.lower(preview))
-        check(copy.deletionSource == source && copy.deleted && copy.plaintext.isEmpty())
+        check(
+            copy.deletionSource == source && copy.deleted && copy.plaintext.isEmpty() &&
+                copy.replyToMessageIdHex == preview.replyToMessageIdHex &&
+                copy.thread == preview.thread &&
+                copy.retentionSeconds == preview.retentionSeconds &&
+                copy.retentionExpiresAt == preview.retentionExpiresAt,
+        )
     }
     val edit = TimelineEditSummaryFfi(3u, "edit", 17u)
     check(FfiConverterTypeTimelineEditSummaryFfi.lift(FfiConverterTypeTimelineEditSummaryFfi.lower(edit)) == edit)
@@ -151,9 +174,12 @@ fun conversationRoundTrips() {
     }
     val reactions = ConversationReactionsFfi(ULong.MAX_VALUE, 10u,
         listOf(ConversationReactionFfi("👍", ULong.MAX_VALUE, listOf("author"), true, null)), 9u)
-    val refs = ConversationMessageReferencesFfi("message", "author", null, listOf("author"), true,
-        emptyList(), false, ConversationSystemReferencesFfi("member_removed", "author", null), reactions)
-    check(FfiConverterTypeConversationMessageReferencesFfi.lift(FfiConverterTypeConversationMessageReferencesFfi.lower(refs)) == refs)
+    for (mentionsViewer in listOf(false, true)) {
+        val refs = ConversationMessageReferencesFfi("message", "author", null, listOf("author"), true, mentionsViewer,
+            emptyList(), false, ConversationSystemReferencesFfi("member_removed", "author", null), reactions)
+        val copy = FfiConverterTypeConversationMessageReferencesFfi.lift(FfiConverterTypeConversationMessageReferencesFfi.lower(refs))
+        check(copy.mentionsViewer == mentionsViewer && copy == refs)
+    }
     val attachment = SelectedMessageDraftAttachmentFfi("a", "voice.ogg", "audio/ogg", ULong.MAX_VALUE,
         null, "thumb", 1.5, listOf(0.2, 0.5))
     check(!attachment.fileBacked)

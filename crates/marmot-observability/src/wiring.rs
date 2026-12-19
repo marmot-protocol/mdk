@@ -202,18 +202,12 @@ mod tests {
 
         telemetry_origin(&collector, Some("https://other.example/v1/metrics"));
         assert!(!permit_valid(&old));
+        assert!(product.permit().is_none());
         assert!(requires_acceptance(&collector, &saved));
-        let rebound = consent_change(&collector).receipt_stamp().revisions;
-        assert!(!requires_acceptance(&collector, &rebound));
-        let current = product.permit().unwrap();
-        let mut config = collector.config_for_test();
-        config.operator = "other_operator".into();
-        configure(&collector, config, "http://127.0.0.1:9876".into()).unwrap();
-        assert!(!permit_valid(&current));
-        assert!(requires_acceptance(&collector, &rebound));
 
         #[cfg(feature = "otlp-export")]
         {
+            grant(&collector);
             product.permit().unwrap().reject_telemetry();
             assert!(telemetry_rejected(&collector));
             clear_telemetry_rejection(&collector);

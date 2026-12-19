@@ -229,6 +229,8 @@ pub struct AttachmentAcquisitionSource {
     pub group_id_hex: String,
     /// The app event carrying the attachment.
     pub message_id_hex: String,
+    /// Authenticated sender pubkey from `attachment_history` (empty if unresolved).
+    pub sender: String,
     pub source_epoch: u64,
     pub slot: serde_json::Value,
 }
@@ -481,16 +483,20 @@ impl SqliteAppStorage {
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
             if !matches_store(&conn, reference)? { return Ok(None); }
-            let row = conn.query_row(&format!("SELECT group_id_hex,message_id_hex,source_epoch,slot_json
+            let row = conn.query_row(&format!("SELECT q.group_id_hex,q.message_id_hex,q.source_epoch,q.slot_json,
+                COALESCE((SELECT h.sender FROM attachment_history h
+                    WHERE h.group_id_hex=q.group_id_hex AND h.message_id_hex=q.message_id_hex
+                      AND h.source_message_id_hex=q.source_message_id_hex
+                      AND h.attachment_index=q.attachment_index AND h.visible=1), '')
                 FROM attachment_acquisition q WHERE token=?1 AND due<=?2 AND cancelled=0 AND permission_paused=0 AND {SOURCE_MATCH} AND {ACCEPTED}
                 AND (expires_at IS NULL OR expires_at>?2)"), params![reference.token,now], |r|
-                Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,nonnegative(r,2)?,r.get::<_,String>(3)?))).optional().storage()?;
-            let Some((group_id_hex,message_id_hex,source_epoch,slot)) = row else {
+                Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,nonnegative(r,2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?))).optional().storage()?;
+            let Some((group_id_hex,message_id_hex,source_epoch,slot,sender)) = row else {
                 conn.execute("UPDATE attachment_acquisition SET state=5,due=NULL,attempt=NULL
                     WHERE token=?1 AND due<=?2",params![reference.token,now]).storage()?;
                 return Ok(None);
             };
-            Ok(Some(AttachmentAcquisitionSource { group_id_hex,message_id_hex,source_epoch,
+            Ok(Some(AttachmentAcquisitionSource { group_id_hex,message_id_hex,sender,source_epoch,
                 slot: serde_json::from_str(&slot).map_err(|_| invalid("invalid stored attachment slot"))? }))
         })
     }
@@ -845,6 +851,9 @@ impl SqliteAppStorage {
         let index = u32::try_from(selected.attachment_index)
             .map_err(|_| invalid("invalid attachment index"))?;
         self.connection.with_transaction(|| {
+            // Rows stay keyed by the ReInit hop the message was sent in.
+            let group = self.attachment_message_hop(group, &selected.message_id_hex)?;
+            let group = group.as_str();
             let current = self.attachment_control_entry(
                 group,
                 &selected.message_id_hex,
@@ -1146,6 +1155,8 @@ pub enum RetainedAttachmentRead {
     MediaFile(media_store::FileId),
 }
 
+#[cfg(test)]
+mod lineage_tests;
 #[cfg(test)]
 mod tests;
 

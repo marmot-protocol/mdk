@@ -1,15 +1,22 @@
 //! Cross-provider post-quantum KATs (`openmls_libcrux_crypto` vs
 //! `openmls_rust_crypto`), ML-DSA interop, the `0x0001` non-strict Ed25519
-//! divergence guard explaining Config A retention, and the strict production
-//! `0x0001` outbound/inbound ciphersuite gate (#3972, #3973 Option A).
+//! divergence guard explaining Config A retention, and the strict classical
+//! (`0x0001`-only) engine gate (#3972, #3973 Option A).
 //!
 //! Note: `crates/workspace-hack` unifies `draft-ietf-mls-pq-ciphersuites`
-//! across workspace `[dev-dependencies]` test builds, whereas normal production
-//! builds of `cgka-engine` and `marmot-uniffi` exclude both
-//! `openmls_libcrux_crypto` and `draft-ietf-mls-pq-ciphersuites`.
+//! across workspace `[dev-dependencies]` test builds. Shipped production
+//! builds (`cgka-engine`'s `pq-ciphersuites-experimental` default, #4310) enable
+//! the PQ ciphersuite alongside `0x0001` on the RustCrypto provider; the
+//! separate `openmls_libcrux_crypto` provider stays test-only. The
+//! classical-only engine in this file is one engine configuration, not the
+//! shipped app: see the app's default group creation test
+//! (`default_config_founds_post_quantum_and_stays_classical_with_classical_peers`
+//! in `marmot-app`) for the dual-suite policy.
 
-// Inspects underlying OpenMLS state to assert group and LeafNode ciphersuites.
-#![allow(clippy::disallowed_methods)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "inspects underlying OpenMLS state to assert group and LeafNode ciphersuites"
+)]
 
 use crate::support;
 use cgka_engine::account_identity_proof::account_identity_proof_component;
@@ -467,7 +474,7 @@ fn valid_identity(seed: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn production_engine_strictly_gates_pq_ciphersuites_to_default_0x0001() {
+fn classical_only_engine_strictly_gates_pq_ciphersuites_to_default_0x0001() {
     assert_eq!(
         DEFAULT_CIPHERSUITE,
         Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519
@@ -505,7 +512,7 @@ fn production_engine_strictly_gates_pq_ciphersuites_to_default_0x0001() {
                 .capabilities()
                 .ciphersuites()
                 .contains(&VerifiableCiphersuite::from(pq_suite)),
-            "production KeyPackage must not advertise {pq_suite:?}"
+            "classical-only engine KeyPackage must not advertise {pq_suite:?}"
         );
     }
 
@@ -568,7 +575,7 @@ fn production_engine_strictly_gates_pq_ciphersuites_to_default_0x0001() {
     );
 
     // Inbound KeyPackage metadata/admission and Welcome exclusion on PQ ciphersuites.
-    // Build a second production 0x0001 KeyPackage as an exact control: everything in
+    // Build a second classical-only 0x0001 KeyPackage as an exact control: everything in
     // `admissible_pq_kp` matches it (protocol_profile, capabilities, lifetime,
     // AppDataDictionary, last-resort flag, and valid AccountIdentityProof) except
     // the ciphersuite and corresponding ML-DSA signature scheme.
@@ -649,7 +656,7 @@ fn production_engine_strictly_gates_pq_ciphersuites_to_default_0x0001() {
         .leaf_node()
         .extensions()
         .app_data_dictionary()
-        .expect("production KeyPackage must carry AppDataDictionary")
+        .expect("classical-only engine KeyPackage must carry AppDataDictionary")
         .dictionary()
         .clone();
     pq_dict.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, pq_bob_proof);
@@ -688,9 +695,9 @@ fn production_engine_strictly_gates_pq_ciphersuites_to_default_0x0001() {
         "expected ciphersuite/profile mismatch error, got {validate_err:?}"
     );
     create_req.members = vec![admissible_pq_kp];
-    let create_err = engine
-        .create_group(create_req)
-        .expect_err("production create_group must reject an otherwise admissible PQ KeyPackage");
+    let create_err = engine.create_group(create_req).expect_err(
+        "classical-only engine create_group must reject an otherwise admissible PQ KeyPackage",
+    );
     assert!(
         matches!(
             create_err,
@@ -717,14 +724,15 @@ fn production_engine_strictly_gates_pq_ciphersuites_to_default_0x0001() {
         pq_alice_cred,
     )
     .unwrap();
-    // Explicit Welcome exclusion invariant: production engines mint exclusively 0x0001
-    // KeyPackages, so a PQ sender cannot wrap a Welcome for a production KeyPackage
-    // (ciphersuite mismatch), and any unsolicited PQ Welcome has no matching local
-    // bundle in engine storage (`MissingWelcomeKeyPackage`).
+    // Explicit Welcome exclusion invariant: a classical-only engine mints exclusively
+    // 0x0001 KeyPackages, so a PQ sender cannot wrap a Welcome for its KeyPackage
+    // (ciphersuite mismatch). An unsolicited PQ Welcome is rejected the same way:
+    // the join path checks the Welcome suite before looking for a local bundle, so
+    // it fails with `UnsupportedCiphersuite` below.
     let cross_suite_add = pq_group.add_members(&pq_alice, &pq_alice_signer, &[kp_validated]);
     assert!(
         cross_suite_add.is_err(),
-        "0x0020 group cannot encrypt a Welcome for production engine's 0x0001 KeyPackage"
+        "0x0020 group cannot encrypt a Welcome for a classical-only engine's 0x0001 KeyPackage"
     );
     let (_commit, pq_welcome, _gi) = pq_group
         .add_members(

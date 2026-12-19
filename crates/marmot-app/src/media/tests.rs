@@ -19,19 +19,19 @@ use super::blossom::{
 use super::host_safety::validate_blossom_fetch_url;
 
 #[test]
-fn encrypted_media_blob_limit_supports_large_application_artifacts() {
-    assert_eq!(MAX_ENCRYPTED_MEDIA_BLOB_BYTES, 512 * 1024 * 1024);
-}
-
-#[test]
 fn media_plaintext_limit_accounts_for_the_aead_tag_without_allocating_the_boundary() {
-    let max_plaintext = MAX_ENCRYPTED_MEDIA_BLOB_BYTES - 16;
+    assert_eq!(
+        MAX_ENCRYPTED_MEDIA_BLOB_BYTES,
+        storage_sqlite::MAX_RETAINED_ATTACHMENT_BYTES as u64,
+        "media blob limit must agree with SQLite retained attachment CHECK constraints"
+    );
+    let max_plaintext = 512 * 1024 * 1024 - 16;
     assert!(validate_media_plaintext_len(max_plaintext).is_ok());
     assert!(validate_media_plaintext_len(max_plaintext + 1).is_err());
 }
 
 #[test]
-fn media_upload_batch_enforces_the_same_aggregate_bound_as_the_connector() {
+fn media_upload_batch_enforces_the_aggregate_blob_bound() {
     let max_plaintext = MAX_ENCRYPTED_MEDIA_BLOB_BYTES - 16;
     assert!(validate_media_upload_batch_lengths([max_plaintext]).is_ok());
     assert!(validate_media_upload_batch_lengths([max_plaintext - 3, 3]).is_ok());
@@ -217,6 +217,43 @@ fn retained_media_version_selects_its_historical_component_cache() {
     );
 }
 
+/// `dim` and `thumbhash` are sender-controlled render hints: a hint out of
+/// bounds is dropped before it reaches a host, and never rejects the
+/// attachment it rides on.
+#[test]
+fn render_hints_out_of_bounds_are_dropped_not_the_attachment() {
+    let parsed = |extra: &[&str]| {
+        let mut tag = valid_imeta_tag();
+        tag.extend(extra.iter().map(|field| (*field).to_owned()));
+        let reference = parse_media_attachment(&tag, Some(1), false).expect("accepted");
+        (reference.dim, reference.thumbhash)
+    };
+    let kept = "1QcSHQRnh493V4dIh4eXh1h4kJUI";
+    assert_eq!(
+        parsed(&["dim 1920x1080", &format!("thumbhash {kept}")]),
+        (Some("1920x1080".to_owned()), Some(kept.to_owned()))
+    );
+    assert_eq!(
+        parsed(&["dim 65535x1", "thumbhash ab-_+/=="]),
+        (Some("65535x1".to_owned()), Some("ab-_+/==".to_owned()))
+    );
+    for (dim, thumbhash) in [
+        ("0x10", "a b"),
+        ("65536x10", &"A".repeat(65)),
+        ("99999999999999999999x1", "abc==="),
+        ("-1x10", "=abc"),
+        ("10X10", "<script>"),
+        ("10x10x10", "\u{202E}"),
+        ("1e3x10", "==="),
+    ] {
+        assert_eq!(
+            parsed(&[&format!("dim {dim}"), &format!("thumbhash {thumbhash}")]),
+            (None, None),
+            "{dim:?} {thumbhash:?}"
+        );
+    }
+}
+
 #[test]
 fn checked_imeta_builder_preserves_version_and_present_empty_optional_fields() {
     let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
@@ -228,18 +265,18 @@ fn checked_imeta_builder_preserves_version_and_present_empty_optional_fields() {
 
     let mut v2 = media_attachment_from_imeta_tag(&valid_v2_imeta_tag(), Some(2), false).unwrap();
     v2.dim = Some(String::new());
-    v2.thumbhash = Some(" ".to_owned());
+    v2.thumbhash = Some(String::new());
     let v2_tag = v2
         .build_imeta_tag(EncryptedMediaVersion::V2, &allowed, false)
         .unwrap();
     assert!(v2_tag.iter().any(|field| field == "v encrypted-media-v2"));
     assert!(v2_tag.iter().any(|field| field == "dim "));
-    assert!(v2_tag.iter().any(|field| field == "thumbhash  "));
+    assert!(v2_tag.iter().any(|field| field == "thumbhash "));
 
     let round_trip = media_attachment_from_imeta_tag(&v2_tag, Some(2), false).unwrap();
     assert_eq!(round_trip.version, ENCRYPTED_MEDIA_FORMAT_V2);
     assert_eq!(round_trip.dim.as_deref(), Some(""));
-    assert_eq!(round_trip.thumbhash.as_deref(), Some(" "));
+    assert_eq!(round_trip.thumbhash.as_deref(), Some(""));
 }
 
 #[test]
@@ -415,7 +452,22 @@ async fn spawn_stalled_http_server() -> (String, tokio::task::JoinHandle<()>) {
 }
 
 /// Observe a complete real HTTP request, then hold its response until released.
-async fn spawn_observed_http_response(
+pub(crate) async fn spawn_observed_http_response(
+    response: Vec<u8>,
+) -> (
+    String,
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    spawn_observed_http_response_on(listener, response)
+}
+
+/// Observe a complete real HTTP request on a pre-bound listener, then hold its
+/// response until released.
+pub(crate) fn spawn_observed_http_response_on(
+    listener: tokio::net::TcpListener,
     response: Vec<u8>,
 ) -> (
     String,
@@ -425,7 +477,6 @@ async fn spawn_observed_http_response(
 ) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let (seen, request_seen) = tokio::sync::oneshot::channel();
     let (release, released) = tokio::sync::oneshot::channel();
@@ -621,14 +672,58 @@ fn spawn_roundtrip_blob_server() -> (String, mpsc::Receiver<(u64, String)>) {
     (format!("http://{addr}"), rx)
 }
 
-fn spawn_hashing_upload_response(response: Vec<u8>) -> (String, mpsc::Receiver<(u64, String)>) {
+pub(crate) fn blossom_upload_author(
+    headers: &str,
+    server: &str,
+    hash: &str,
+) -> nostr::prelude::PublicKey {
+    use base64::Engine as _;
+    let token = headers
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+        .and_then(|(_, value)| value.trim().strip_prefix("Nostr "))
+        .expect("signed Blossom authorization");
+    let json = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(token)
+        .unwrap();
+    let event: nostr::prelude::Event = serde_json::from_slice(&json).unwrap();
+    event.verify().unwrap();
+    assert_eq!(event.kind.as_u16(), 24242);
+    let server = url::Url::parse(server).unwrap();
+    for (tag, expected) in [
+        ("t", "upload"),
+        ("x", hash),
+        ("server", server.host_str().unwrap()),
+    ] {
+        assert!(
+            event
+                .tags
+                .iter()
+                .any(|item| item.as_slice() == [tag, expected]),
+            "missing signed {tag} scope"
+        );
+    }
+    event.pubkey
+}
+
+fn spawn_hashing_upload_response(
+    host: &str,
+    response: Vec<u8>,
+) -> (
+    String,
+    mpsc::Receiver<(u64, String, nostr::prelude::PublicKey)>,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind upload test server");
     let addr = listener.local_addr().expect("upload test server addr");
+    let url = format!("http://{host}:{}", addr.port());
+    let server_url = url.clone();
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let (stream, _) = listener.accept().expect("accept upload");
         let mut stream = BufReader::new(stream);
         let mut content_length = None;
+        let mut headers = String::new();
         loop {
             let mut line = String::new();
             stream.read_line(&mut line).expect("read upload header");
@@ -641,6 +736,7 @@ fn spawn_hashing_upload_response(response: Vec<u8>) -> (String, mpsc::Receiver<(
             {
                 content_length = Some(value.trim().parse::<u64>().expect("content length"));
             }
+            headers.push_str(&line);
         }
         let content_length = content_length.expect("upload content length header");
         let mut remaining = content_length;
@@ -658,10 +754,12 @@ fn spawn_hashing_upload_response(response: Vec<u8>) -> (String, mpsc::Receiver<(
             .get_mut()
             .write_all(&response)
             .expect("write upload response");
-        tx.send((content_length, hex::encode(hash.finalize())))
+        let hash = hex::encode(hash.finalize());
+        let author = blossom_upload_author(&headers, &server_url, &hash);
+        tx.send((content_length, hash, author))
             .expect("report upload body");
     });
-    (format!("http://{addr}"), rx)
+    (url, rx)
 }
 
 #[derive(Clone, Copy)]
@@ -729,7 +827,7 @@ pub(super) fn http_redirect_response(location: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-pub(super) fn http_ok_response(body: &[u8]) -> Vec<u8> {
+pub(crate) fn http_ok_response(body: &[u8]) -> Vec<u8> {
     let mut response = format!(
         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
@@ -824,13 +922,11 @@ async fn upload_encrypted_media_falls_back_to_second_blossom_endpoint() {
     ];
     let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
     let secret = media_secret();
-    let keys = signing_keys();
 
     let result = upload_encrypted_media(
         media_upload_request(None),
         42,
         &secret,
-        &keys,
         operation_policy(EncryptedMediaVersion::V1, &endpoints, &allowed, true),
         &BlossomHttpTransport::new(true),
     )
@@ -850,28 +946,156 @@ async fn upload_encrypted_media_falls_back_to_second_blossom_endpoint() {
     );
 }
 
+/// Account-signed Blossom paths (public profile images and backups) still use
+/// the account's signer. A refusal, signer timeout, or expired 180-second
+/// signing deadline must surface `ExternalSignerUnanswered` (stopping fallback
+/// on the first refusal) with `SyncErrorClass::Timeout`.
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_signer_fails_account_signed_blossom_auth() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    let keys = nostr::prelude::Keys::generate();
+    let refusals = [
+        None,
+        Some(crate::nip46::Nip46Error::Timeout.signer_error().to_string()),
+        Some(format!(
+            "host refused Blossom authorization: {}",
+            crate::EXTERNAL_SIGNER_UNANSWERED
+        )),
+    ];
+    let hash_hex = hex::encode([7u8; 32]);
+    let transport = BlossomHttpTransport::new(true);
+    for refusal in refusals {
+        let never_answered = refusal.is_none();
+
+        let upload_signer = crate::media::outgoing::tests::StubSigner::new(&keys, refusal.clone());
+        let started = tokio::time::Instant::now();
+        let upload_err = tokio::time::timeout(
+            Duration::from_secs(400),
+            upload_blossom_blob(
+                &server,
+                bytes::Bytes::from_static(b"backup"),
+                &hash_hex,
+                &upload_signer,
+                &transport,
+            ),
+        )
+        .await
+        .expect("the signing deadline ends the upload")
+        .unwrap_err();
+        assert!(
+            matches!(&upload_err, AppError::ExternalSignerUnanswered(account) if *account == keys.public_key().to_hex()),
+            "{upload_err:?}"
+        );
+        if never_answered {
+            assert_eq!(started.elapsed(), Duration::from_secs(180));
+        }
+        assert_eq!(
+            upload_err.sync_error_class(),
+            crate::SyncErrorClass::Timeout
+        );
+        assert!(upload_err.stops_server_fallback());
+        assert_eq!(upload_signer.signs.load(Ordering::SeqCst), 1);
+
+        let delete_signer = crate::media::outgoing::tests::StubSigner::new(&keys, refusal);
+        let started = tokio::time::Instant::now();
+        let delete_err = tokio::time::timeout(
+            Duration::from_secs(400),
+            delete_blossom_blob(&server, &hash_hex, &delete_signer, &transport),
+        )
+        .await
+        .expect("the signing deadline ends the delete")
+        .unwrap_err();
+        assert!(
+            matches!(&delete_err, AppError::ExternalSignerUnanswered(account) if *account == keys.public_key().to_hex()),
+            "{delete_err:?}"
+        );
+        if never_answered {
+            assert_eq!(started.elapsed(), Duration::from_secs(180));
+        }
+        assert_eq!(
+            delete_err.sync_error_class(),
+            crate::SyncErrorClass::Timeout
+        );
+        assert!(delete_err.stops_server_fallback());
+        assert_eq!(delete_signer.signs.load(Ordering::SeqCst), 1);
+    }
+}
+
+/// History bundle uploads use a fresh ephemeral Blossom key per ciphertext
+/// bundle (reused across fallback servers for the same bundle) and do not stop
+/// server fallback on HTTP auth rejections.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_upload_uses_fresh_ephemeral_key_per_bundle_and_falls_back_on_auth_rejection() {
+    let transport = BlossomHttpTransport::new(true);
+
+    let (first_reject, first_reject_seen) =
+        spawn_hashing_upload_response("127.0.0.1", http_status_response(401, "Unauthorized"));
+    let (first_ok, first_ok_seen) =
+        spawn_hashing_upload_response("localhost", http_json_response("{}"));
+    let body_a = bytes::Bytes::from_static(b"history bundle a");
+    let hash_a = hex::encode(Sha256::digest(&body_a));
+    let chosen_a = upload_history_blob(
+        &[first_reject, first_ok.clone()],
+        body_a,
+        &hash_a,
+        &transport,
+    )
+    .await
+    .expect("401 on first server must fall back to the second server");
+    assert_eq!(chosen_a, first_ok);
+    let (_, _, first_reject_key) = first_reject_seen.recv().unwrap();
+    let (_, _, first_ok_key) = first_ok_seen.recv().unwrap();
+    assert_eq!(
+        first_reject_key, first_ok_key,
+        "fallback for one history bundle reuses the same ephemeral upload key"
+    );
+
+    let (second_ok, second_ok_seen) =
+        spawn_hashing_upload_response("127.0.0.1", http_json_response("{}"));
+    let body_b = bytes::Bytes::from_static(b"history bundle b");
+    let hash_b = hex::encode(Sha256::digest(&body_b));
+    let chosen_b = upload_history_blob(
+        std::slice::from_ref(&second_ok),
+        body_b,
+        &hash_b,
+        &transport,
+    )
+    .await
+    .expect("second history bundle upload succeeds");
+    assert_eq!(chosen_b, second_ok);
+    let (_, _, second_key) = second_ok_seen.recv().unwrap();
+    assert_ne!(
+        first_ok_key, second_key,
+        "each history bundle must authenticate with a distinct ephemeral upload key"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn blossom_fallback_reuses_the_identical_encrypted_body() {
     let (failing, first_body) =
-        spawn_hashing_upload_response(http_status_response(500, "Internal Server Error"));
-    let (succeeding, second_body) = spawn_hashing_upload_response(http_json_response("{}"));
+        spawn_hashing_upload_response("127.0.0.1", http_status_response(401, "Unauthorized"));
+    let (succeeding, second_body) =
+        spawn_hashing_upload_response("localhost", http_json_response("{}"));
     let endpoints = [blossom_endpoint(failing), blossom_endpoint(succeeding)];
     let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
     let secret = media_secret();
-    let keys = signing_keys();
 
     upload_encrypted_media(
         media_upload_request(None),
         42,
         &secret,
-        &keys,
         operation_policy(EncryptedMediaVersion::V1, &endpoints, &allowed, true),
         &BlossomHttpTransport::new(true),
     )
     .await
     .expect("second Blossom endpoint should accept the retry body");
 
-    assert_eq!(first_body.recv().unwrap(), second_body.recv().unwrap());
+    assert_eq!(
+        first_body.recv().unwrap(),
+        second_body.recv().unwrap(),
+        "an auth rejection tries the next server with the same ciphertext and upload key"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -922,7 +1146,6 @@ async fn encrypted_media_round_trip_crosses_the_previous_64_mib_limit() {
     let endpoints = [blossom_endpoint(server)];
     let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
     let secret = media_secret();
-    let keys = signing_keys();
     let plaintext_len = 64 * 1024 * 1024 + 1;
     let request = MediaUploadRequest {
         message_tags: Vec::new(),
@@ -942,7 +1165,6 @@ async fn encrypted_media_round_trip_crosses_the_previous_64_mib_limit() {
         request,
         42,
         &secret,
-        &keys,
         operation_policy(EncryptedMediaVersion::V2, &endpoints, &allowed, true),
         &BlossomHttpTransport::new(true),
     )
@@ -978,7 +1200,6 @@ async fn encrypted_media_download_records_network_integrity_and_crypto_phases() 
         media_upload_request(None),
         42,
         &secret,
-        &signing_keys(),
         operation_policy(EncryptedMediaVersion::V2, &endpoints, &allowed, true),
         &BlossomHttpTransport::new(true),
     )
@@ -1029,7 +1250,6 @@ async fn an_imported_file_key_opens_the_download_without_the_epoch_secret() {
         media_upload_request(None),
         42,
         &secret,
-        &signing_keys(),
         operation_policy(EncryptedMediaVersion::V2, &endpoints, &allowed, true),
         &BlossomHttpTransport::new(true),
     )
@@ -1073,7 +1293,6 @@ async fn encrypted_media_v2_upload_emits_v2_and_fresh_nonces() {
     let endpoints = [blossom_endpoint(server)];
     let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
     let secret = media_secret();
-    let keys = signing_keys();
     let mut request = media_upload_request(None);
     request.attachments[0].file_name = " Diagram.PNG ".to_owned();
     request.attachments[0].media_type = " IMAGE/JPG ; charset=utf-8".to_owned();
@@ -1082,7 +1301,6 @@ async fn encrypted_media_v2_upload_emits_v2_and_fresh_nonces() {
         request.clone(),
         42,
         &secret,
-        &keys,
         operation_policy(EncryptedMediaVersion::V2, &endpoints, &allowed, true),
         &BlossomHttpTransport::new(true),
     )
@@ -1092,7 +1310,6 @@ async fn encrypted_media_v2_upload_emits_v2_and_fresh_nonces() {
         request,
         42,
         &secret,
-        &keys,
         operation_policy(EncryptedMediaVersion::V2, &endpoints, &allowed, true),
         &BlossomHttpTransport::new(true),
     )
@@ -1338,10 +1555,10 @@ async fn profile_image_upload_rejects_mismatched_raster_bytes_before_network() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn profile_image_upload_uses_media_extension_and_accepts_test_loopback_policy() {
-    let png_header = b"\x89PNG\r\n\x1a\n";
+    let png = test_png_bytes();
     let server = spawn_http_response(http_json_response("{}"));
     let url = upload_profile_image_with_policy(
-        png_header,
+        &png,
         " IMAGE/PNG ; charset=binary",
         &server,
         &signing_keys(),
@@ -1356,22 +1573,325 @@ async fn profile_image_upload_uses_media_extension_and_accepts_test_loopback_pol
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn profile_image_upload_rejects_cross_site_descriptor_url() {
-    let png_header = b"\x89PNG\r\n\x1a\n";
-    let hash = hex::encode(Sha256::digest(png_header));
+    let png = test_png_bytes();
+    let hash = hex::encode(Sha256::digest(&png));
     let descriptor = serde_json::json!({
         "url": format!("https://attacker.example/{hash}.png"),
         "sha256": hash,
     });
     let server = spawn_http_response(http_json_response(&descriptor.to_string()));
-    let error =
-        upload_profile_image_with_policy(png_header, "image/png", &server, &signing_keys(), true)
-            .await
-            .unwrap_err();
+    let error = upload_profile_image_with_policy(&png, "image/png", &server, &signing_keys(), true)
+        .await
+        .unwrap_err();
 
     assert!(
         error.to_string().contains("unsafe upload descriptor host"),
         "unexpected error: {error}"
     );
+}
+
+fn test_png_bytes() -> Vec<u8> {
+    include_bytes!("../../tests/fixtures/images/1x1.png").to_vec()
+}
+
+pub(crate) fn test_jpeg_with_exif_secret(orientation: u8, secret: &[u8]) -> Vec<u8> {
+    let base = include_bytes!("../../tests/fixtures/images/2x1.jpg");
+    let mut out = vec![0xFF, 0xD8];
+    // Big-endian TIFF IFD0 with Orientation + trailing secret ASCII tag payload.
+    let mut exif = b"Exif\0\0MM\0*\0\0\0\x08\0\x02".to_vec();
+    exif.extend_from_slice(&[
+        0x01,
+        0x12,
+        0x00,
+        0x03,
+        0x00,
+        0x00,
+        0x00,
+        0x01,
+        0x00,
+        orientation,
+        0x00,
+        0x00,
+    ]);
+    exif.extend_from_slice(&[0x01, 0x0F, 0x00, 0x02]);
+    exif.extend_from_slice(&(secret.len() as u32).to_be_bytes());
+    exif.extend_from_slice(&38_u32.to_be_bytes());
+    exif.extend_from_slice(&0_u32.to_be_bytes());
+    exif.extend_from_slice(secret);
+    out.extend_from_slice(&[0xFF, 0xE1]);
+    out.extend_from_slice(&((exif.len() + 2) as u16).to_be_bytes());
+    out.extend_from_slice(&exif);
+    let com = b"SecretJpegComment";
+    out.extend_from_slice(&[0xFF, 0xFE]);
+    out.extend_from_slice(&((com.len() + 2) as u16).to_be_bytes());
+    out.extend_from_slice(com);
+    out.extend_from_slice(&base[2..]);
+    out.extend_from_slice(b"TrailingMotionSecret");
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn profile_image_upload_strips_exif_metadata_and_rejects_malformed_containers() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Truncated PNG must be rejected before any network call.
+    let err = upload_profile_image(
+        b"\x89PNG\r\n\x1a\n",
+        "image/png",
+        "https://blossom.example",
+        &signing_keys(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("profile image is invalid"),
+        "unexpected error: {err}"
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    let capture = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = Vec::new();
+        let mut tmp = [0_u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut tmp).await.unwrap();
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&buf[..header_end]);
+        let content_len = headers
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap();
+        while buf.len() < header_end + content_len {
+            let n = stream.read(&mut tmp).await.unwrap();
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let body = buf[header_end..header_end + content_len].to_vec();
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+            .await
+            .unwrap();
+        body
+    });
+
+    let jpeg = test_jpeg_with_exif_secret(6, b"GPS:37.7749,-122.4194;ProfileCam\0");
+    let url = upload_profile_image_with_policy(&jpeg, "image/jpeg", &server, &signing_keys(), true)
+        .await
+        .expect("EXIF-bearing profile JPEG should upload after stripping");
+    let uploaded = capture.await.unwrap();
+
+    for secret in [
+        b"GPS:37.7749" as &[u8],
+        b"ProfileCam",
+        b"SecretJpegComment",
+        b"TrailingMotionSecret",
+    ] {
+        assert!(!uploaded.windows(secret.len()).any(|w| w == secret));
+    }
+    assert!(url.contains(&hex::encode(Sha256::digest(&uploaded))));
+    let canonical_orient6 =
+        b"\xFF\xE1\x00\x22Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+    assert!(
+        uploaded
+            .windows(canonical_orient6.len())
+            .any(|w| w == canonical_orient6),
+        "sanitized profile JPEG must retain canonical Orientation=6 APP1"
+    );
+    let inspected = crate::image_inspect::inspect_image(&uploaded).unwrap();
+    assert_eq!(inspected.mime, "image/jpeg");
+    assert_eq!((inspected.width, inspected.height), (2, 1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upload_encrypted_media_strips_exif_from_images_and_rejects_malformed_images() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
+    let secret = media_secret();
+
+    // Malformed JPEG fails closed before any network call.
+    let bad_request = MediaUploadRequest {
+        attachments: vec![MediaUploadAttachmentRequest {
+            file_name: "broken.jpg".into(),
+            media_type: "image/jpeg".into(),
+            plaintext: b"\xFF\xD8\xFF\xE1\x00\x10short".to_vec(),
+            dim: None,
+            thumbhash: None,
+        }],
+        caption: None,
+        send: false,
+        blossom_server: Some("http://127.0.0.1:9".into()),
+        message_tags: Vec::new(),
+    };
+    assert!(
+        upload_encrypted_media(
+            bad_request,
+            7,
+            &secret,
+            operation_policy(EncryptedMediaVersion::V2, &[], &allowed, true),
+            &BlossomHttpTransport::new(true),
+        )
+        .await
+        .is_err()
+    );
+
+    // Upload one EXIF-bearing JPEG (even declared as application/octet-stream)
+    // and one plain non-raster payload, then download and verify both.
+    let blobs = Arc::new(std::sync::Mutex::new(std::collections::HashMap::<
+        String,
+        Vec<u8>,
+    >::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_url = format!("http://{}", listener.local_addr().unwrap());
+    let server_blobs = blobs.clone();
+    let server_base = server_url.clone();
+    let server = tokio::spawn(async move {
+        for _ in 0..4 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = Vec::new();
+            let mut tmp = [0_u8; 4096];
+            let header_end = loop {
+                let n = stream.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break buf.len();
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+            let first_line = headers.lines().next().unwrap_or_default().to_owned();
+            if first_line.starts_with("PUT ") {
+                let content_len = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while buf.len() < header_end + content_len {
+                    let n = stream.read(&mut tmp).await.unwrap();
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let body = buf[header_end..header_end + content_len].to_vec();
+                let hash = hex::encode(Sha256::digest(&body));
+                server_blobs.lock().unwrap().insert(hash.clone(), body);
+                let desc = serde_json::json!({
+                    "url": format!("{server_base}/{hash}.bin"),
+                    "sha256": hash,
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{desc}",
+                    desc.len()
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            } else if first_line.starts_with("GET ") {
+                let path = first_line.split_whitespace().nth(1).unwrap_or_default();
+                let hash = path
+                    .trim_start_matches('/')
+                    .strip_suffix(".bin")
+                    .unwrap_or_default();
+                let body = server_blobs.lock().unwrap().get(hash).cloned().unwrap();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+                stream.write_all(&body).await.unwrap();
+            }
+        }
+    });
+
+    let jpeg = test_jpeg_with_exif_secret(1, b"GPS:48.8566,2.3522;ChatCam\0");
+    let raw_doc = b"%PDF-1.7\nhello world".to_vec();
+    let upload = upload_encrypted_media(
+        MediaUploadRequest {
+            attachments: vec![
+                MediaUploadAttachmentRequest {
+                    file_name: "photo.jpg".into(),
+                    media_type: "application/octet-stream".into(),
+                    plaintext: jpeg.clone(),
+                    dim: Some("4x3".into()),
+                    thumbhash: None,
+                },
+                MediaUploadAttachmentRequest {
+                    file_name: "doc.pdf".into(),
+                    media_type: "application/pdf".into(),
+                    plaintext: raw_doc.clone(),
+                    dim: None,
+                    thumbhash: None,
+                },
+            ],
+            caption: None,
+            send: false,
+            blossom_server: Some(server_url),
+            message_tags: Vec::new(),
+        },
+        7,
+        &secret,
+        operation_policy(EncryptedMediaVersion::V2, &[], &allowed, true),
+        &BlossomHttpTransport::new(true),
+    )
+    .await
+    .unwrap();
+
+    let downloaded_jpeg = download_encrypted_media(
+        upload.attachments[0].reference.clone(),
+        &secret,
+        &[],
+        &allowed,
+        true,
+    )
+    .await
+    .unwrap();
+    for secret_bytes in [
+        b"GPS:48.8566" as &[u8],
+        b"ChatCam",
+        b"SecretJpegComment",
+        b"TrailingMotionSecret",
+        b"Exif\0\0",
+    ] {
+        assert!(
+            !downloaded_jpeg
+                .plaintext
+                .windows(secret_bytes.len())
+                .any(|w| w == secret_bytes)
+        );
+    }
+    assert_eq!(
+        upload.attachments[0].reference.plaintext_sha256,
+        hex::encode(Sha256::digest(&downloaded_jpeg.plaintext))
+    );
+    let inspected = crate::image_inspect::inspect_image(&downloaded_jpeg.plaintext).unwrap();
+    assert_eq!(inspected.mime, "image/jpeg");
+    assert_eq!((inspected.width, inspected.height), (2, 1));
+
+    let downloaded_doc = download_encrypted_media(
+        upload.attachments[1].reference.clone(),
+        &secret,
+        &[],
+        &allowed,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(downloaded_doc.plaintext, raw_doc);
+    server.await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1383,13 +1903,11 @@ async fn upload_encrypted_media_reports_all_blossom_endpoint_failures() {
         blossom_endpoint(second.clone()),
     ];
     let secret = media_secret();
-    let keys = signing_keys();
 
     let err = upload_encrypted_media(
         media_upload_request(None),
         42,
         &secret,
-        &keys,
         operation_policy(EncryptedMediaVersion::V1, &endpoints, &[], true),
         &BlossomHttpTransport::new(true),
     )
@@ -1421,13 +1939,11 @@ async fn upload_encrypted_media_preserves_privacy_safe_blossom_rejection_reason(
     ));
     let endpoints = [blossom_endpoint(rejecting)];
     let secret = media_secret();
-    let keys = signing_keys();
 
     let error = upload_encrypted_media(
         media_upload_request(None),
         42,
         &secret,
-        &keys,
         operation_policy(EncryptedMediaVersion::V1, &endpoints, &[], true),
         &BlossomHttpTransport::new(true),
     )
@@ -1454,13 +1970,11 @@ async fn upload_encrypted_media_drops_sensitive_blossom_rejection_reason() {
     ));
     let endpoints = [blossom_endpoint(rejecting)];
     let secret = media_secret();
-    let keys = signing_keys();
 
     let error = upload_encrypted_media(
         media_upload_request(None),
         42,
         &secret,
-        &keys,
         operation_policy(EncryptedMediaVersion::V1, &endpoints, &[], true),
         &BlossomHttpTransport::new(true),
     )
@@ -1487,13 +2001,11 @@ async fn upload_encrypted_media_drops_punctuated_hash_rejection_reason() {
     ));
     let endpoints = [blossom_endpoint(rejecting)];
     let secret = media_secret();
-    let keys = signing_keys();
 
     let error = upload_encrypted_media(
         media_upload_request(None),
         42,
         &secret,
-        &keys,
         operation_policy(EncryptedMediaVersion::V1, &endpoints, &[], true),
         &BlossomHttpTransport::new(true),
     )
@@ -1518,13 +2030,11 @@ async fn upload_encrypted_media_drops_uuid_rejection_reason() {
     ));
     let endpoints = [blossom_endpoint(rejecting)];
     let secret = media_secret();
-    let keys = signing_keys();
 
     let error = upload_encrypted_media(
         media_upload_request(None),
         42,
         &secret,
-        &keys,
         operation_policy(EncryptedMediaVersion::V1, &endpoints, &[], true),
         &BlossomHttpTransport::new(true),
     )
@@ -1546,13 +2056,11 @@ async fn upload_encrypted_media_drops_non_http_url_scheme_rejection_reason() {
     ));
     let endpoints = [blossom_endpoint(rejecting)];
     let secret = media_secret();
-    let keys = signing_keys();
 
     let error = upload_encrypted_media(
         media_upload_request(None),
         42,
         &secret,
-        &keys,
         operation_policy(EncryptedMediaVersion::V1, &endpoints, &[], true),
         &BlossomHttpTransport::new(true),
     )
@@ -1590,13 +2098,11 @@ async fn explicit_blossom_server_override_skips_default_endpoint_failover() {
     let default_server = spawn_http_response(http_json_response("{}"));
     let endpoints = [blossom_endpoint(default_server.clone())];
     let secret = media_secret();
-    let keys = signing_keys();
 
     let err = upload_encrypted_media(
         media_upload_request(Some(override_server.clone())),
         42,
         &secret,
-        &keys,
         operation_policy(EncryptedMediaVersion::V1, &endpoints, &[], true),
         &BlossomHttpTransport::new(true),
     )
@@ -1722,6 +2228,113 @@ fn media_fetch_candidates_deduplicate_non_adjacent_fallback_urls() {
 
     assert_eq!(candidates.len(), 2);
     assert_eq!(candidates[0], duplicate_url);
+}
+
+#[test]
+fn encrypted_media_fetch_candidates_with_policy_enforces_trusted_servers_only_and_explicit_order() {
+    let mut reference = blossom_reference();
+    let sender_url = format!("https://sender.example/{}.bin", reference.ciphertext_sha256);
+    reference.locators = vec![MediaLocator {
+        kind: BLOSSOM_LOCATOR_KIND_V1.to_owned(),
+        value: sender_url.clone(),
+    }];
+    let trusted = [crate::AppBlobEndpoint {
+        locator_kind: BLOSSOM_LOCATOR_KIND_V1.to_owned(),
+        base_url: "https://trusted.example".to_owned(),
+    }];
+    let group_fallback = [crate::AppBlobEndpoint {
+        locator_kind: BLOSSOM_LOCATOR_KIND_V1.to_owned(),
+        base_url: "https://group.example".to_owned(),
+    }];
+
+    // Automatic under TrustedServersOnly (allow_untrusted_locators = false):
+    // ONLY deployment-trusted endpoints by hash; zero group or sender locators.
+    let auto_candidates =
+        encrypted_media_fetch_candidates_with_policy(&reference, &trusted, &group_fallback, false);
+    assert_eq!(
+        auto_candidates,
+        vec![format!(
+            "https://trusted.example/{}.bin",
+            reference.ciphertext_sha256
+        )]
+    );
+
+    // Explicit tap or AllowSenderLocators (allow_untrusted_locators = true):
+    // trusted first, then group fallback, then sender imeta locator last.
+    let explicit_candidates =
+        encrypted_media_fetch_candidates_with_policy(&reference, &trusted, &group_fallback, true);
+    assert_eq!(
+        explicit_candidates,
+        vec![
+            format!(
+                "https://trusted.example/{}.bin",
+                reference.ciphertext_sha256
+            ),
+            format!("https://group.example/{}.bin", reference.ciphertext_sha256),
+            sender_url,
+        ]
+    );
+}
+
+/// Regression for review-local R3 (`codex #1`): under `TrustedServersOnly`,
+/// an HTTP redirect from a trusted deployment server to an origin absent from
+/// `new_group_media_endpoints` (even on a different port of the same host)
+/// must be refused before dialing the redirect destination.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attachment_redirect_outside_trusted_origins_never_dials_target() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let untrusted = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let untrusted_port = untrusted.local_addr().unwrap().port();
+    let untrusted_hits = Arc::new(AtomicUsize::new(0));
+    let untrusted_hits_task = Arc::clone(&untrusted_hits);
+    let untrusted_server = tokio::spawn(async move {
+        if let Ok((mut socket, _)) = untrusted.accept().await {
+            untrusted_hits_task.fetch_add(1, Ordering::SeqCst);
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await;
+        }
+    });
+
+    let trusted = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let trusted_port = trusted.local_addr().unwrap().port();
+    let hash = "aa".repeat(32);
+    let redirect_target = format!("http://127.0.0.1:{untrusted_port}/{hash}.bin");
+    let trusted_server = tokio::spawn(async move {
+        if let Ok((mut socket, _)) = trusted.accept().await {
+            let mut buf = [0u8; 512];
+            let _ = socket.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {redirect_target}\r\nContent-Length: 0\r\n\r\n"
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let trusted_origin = format!("http://127.0.0.1:{trusted_port}");
+    let url = format!("{trusted_origin}/{hash}.bin");
+    let transport = blossom::BlossomHttpTransport::new(true);
+    let result = blossom::fetch_blossom_blob_classified_until_with_origins(
+        &url,
+        &transport,
+        None,
+        tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+        Some(vec![trusted_origin]),
+    )
+    .await;
+    assert!(result.is_err(), "out-of-origin redirect must be rejected");
+    let _ = trusted_server.await;
+    untrusted_server.abort();
+    assert_eq!(
+        untrusted_hits.load(Ordering::SeqCst),
+        0,
+        "untrusted redirect target must receive zero connections"
+    );
 }
 
 #[test]
@@ -2752,7 +3365,10 @@ async fn empty_response_records_first_byte_failure_without_body_transfer_timing(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[allow(clippy::disallowed_methods)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test builds a raw reqwest client against a local server"
+)]
 async fn limited_body_reader_rejects_chunked_body_over_cap() {
     let server = spawn_http_response(
         b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n6\r\nabcdef\r\n0\r\n\r\n"
@@ -3252,7 +3868,6 @@ async fn decryption_failure_is_a_download_failure_not_a_reference_error() {
         media_upload_request(None),
         42,
         &secret,
-        &signing_keys(),
         operation_policy(EncryptedMediaVersion::V2, &endpoints, &allowed, true),
         &BlossomHttpTransport::new(true),
     )
@@ -3418,7 +4033,10 @@ async fn policy_refused_and_attempted_candidates_classify_as_a_download_failure(
 
 /// Drive the bounded-redirect loop with a client factory that refuses the
 /// hop at `refused_hop` the way DNS destination-policy validation does.
-#[allow(clippy::disallowed_methods)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test client factory builds raw reqwest clients against local servers"
+)]
 async fn redirect_loop_with_policy_refusal_at(refused_hop: usize) -> AppError {
     let hash = valid_hash();
     let redirecting = spawn_http_response(http_redirect_response(&format!(
@@ -3664,6 +4282,61 @@ fn large_file_upload_deadline_allows_progress_at_mobile_upload_rates() {
     assert!(super::blossom::file_upload_timeout(900 * 1024 * 1024) >= Duration::from_secs(3600));
 }
 
+/// mdk#4199: a ratchet-tree upload holds its account's worker, so an
+/// endpoint that takes the request and never answers fails it after a
+/// minute, not the 15 minutes a media file may take.
+#[tokio::test(start_paused = true)]
+async fn a_ratchet_tree_upload_to_a_stalled_endpoint_gives_up_after_a_minute() {
+    let (server, request_seen, release, stalled) = spawn_observed_http_response(Vec::new()).await;
+    let ciphertext = bytes::Bytes::from_static(b"ratchet tree ciphertext");
+    let blob_sha256: [u8; 32] = Sha256::digest(&ciphertext).into();
+    let transport = BlossomHttpTransport::new(true);
+    let started = tokio::time::Instant::now();
+
+    let upload = super::blossom::upload_ratchet_tree_blob(
+        &server,
+        ciphertext,
+        &blob_sha256,
+        &[7; 32],
+        &transport,
+    );
+    tokio::pin!(upload);
+    // Keep virtual time frozen while the loopback TCP connect and HTTP request
+    // headers finish so an idle paused runtime cannot auto-advance straight
+    // into `MEDIA_HTTP_CONNECT_TIMEOUT` (5 s) before the endpoint accepts.
+    drive_with_manual_time(async {
+        tokio::select! {
+            biased;
+            result = &mut upload => panic!(
+                "upload ended before the endpoint observed the request: {result:?}"
+            ),
+            seen = request_seen => seen.expect(
+                "stalled endpoint task exited before observing the request"
+            ),
+        }
+    })
+    .await;
+    assert_eq!(
+        started.elapsed(),
+        Duration::ZERO,
+        "loopback connect and request headers must not advance virtual time"
+    );
+
+    let result = upload.await;
+    stalled.abort();
+    drop(release);
+
+    assert!(
+        matches!(result, Err(AppError::MediaUploadTimedOut)),
+        "{result:?}"
+    );
+    let waited = started.elapsed();
+    assert!(
+        (Duration::from_secs(60)..Duration::from_secs(62)).contains(&waited),
+        "{waited:?}"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn file_upload_idle_watchdog_allows_setup_then_rejects_a_stalled_body() {
     let (progress, observer) = tokio::sync::watch::channel(());
@@ -3773,4 +4446,414 @@ async fn limited_fetch_enforces_the_transport_download_limit() {
         result.is_err(),
         "a body above the transport limit must be refused"
     );
+}
+
+// Paused clock advances straight through the startup DNS bound without wall-clock waits.
+#[tokio::test(start_paused = true)]
+async fn blossom_upload_dns_lookup_times_out_at_startup_bound() {
+    let never: super::blossom::DnsResolver = Arc::new(|_, _| Box::pin(std::future::pending()));
+    let bound = super::blossom::BLOSSOM_CANDIDATE_STARTUP_TIMEOUT;
+    let transport =
+        BlossomHttpTransport::for_test_with_resolver(true, Duration::from_secs(60), bound, never);
+    let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
+    let secret = media_secret();
+
+    let started = tokio::time::Instant::now();
+    let error = upload_encrypted_media(
+        media_upload_request(Some("http://localhost:9".to_owned())),
+        42,
+        &secret,
+        operation_policy(EncryptedMediaVersion::V1, &[], &allowed, true),
+        &transport,
+    )
+    .await
+    .expect_err("a stalled DNS lookup must fail at the startup bound");
+
+    assert!(
+        error.to_string().contains("media host DNS lookup failed"),
+        "{error:?}"
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= bound && elapsed < bound + Duration::from_secs(1),
+        "elapsed={elapsed:?}"
+    );
+}
+
+// Paused clock advances straight through one shared startup bound without wall-clock waits.
+#[tokio::test(start_paused = true)]
+async fn blossom_concurrent_same_origin_uploads_all_fail_within_one_startup_bound() {
+    let lookups = Arc::new(AtomicUsize::new(0));
+    let resolver_lookups = Arc::clone(&lookups);
+    let never: super::blossom::DnsResolver = Arc::new(move |_, _| {
+        resolver_lookups.fetch_add(1, Ordering::SeqCst);
+        Box::pin(std::future::pending())
+    });
+    let bound = super::blossom::BLOSSOM_CANDIDATE_STARTUP_TIMEOUT;
+    let transport =
+        BlossomHttpTransport::for_test_with_resolver(true, Duration::from_secs(60), bound, never);
+    let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
+    let secret = media_secret();
+
+    let started = tokio::time::Instant::now();
+    let results = futures::future::join_all((0..4).map(|_| {
+        upload_encrypted_media(
+            media_upload_request(Some("http://localhost:9".to_owned())),
+            42,
+            &secret,
+            operation_policy(EncryptedMediaVersion::V1, &[], &allowed, true),
+            &transport,
+        )
+    }))
+    .await;
+
+    for result in results {
+        let error = result.expect_err("each concurrent stalled DNS upload must fail at the bound");
+        assert!(
+            error.to_string().contains("media host DNS lookup failed"),
+            "{error:?}"
+        );
+    }
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= bound && elapsed < bound + Duration::from_secs(1),
+        "concurrent same-origin uploads serialized past one startup bound: elapsed={elapsed:?}"
+    );
+    assert_eq!(
+        lookups.load(Ordering::SeqCst),
+        1,
+        "expired lock waiters must not launch redundant DNS lookups"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blossom_upload_fails_over_past_stalled_dns_host() {
+    let (succeeding, _body) = spawn_hashing_upload_response("127.0.0.1", http_json_response("{}"));
+    let stalled_lookups = Arc::new(AtomicUsize::new(0));
+    let resolver_lookups = Arc::clone(&stalled_lookups);
+    let resolver: super::blossom::DnsResolver = Arc::new(move |domain, _port| {
+        assert_eq!(domain, "localhost", "only the stalled host should use DNS");
+        resolver_lookups.fetch_add(1, Ordering::SeqCst);
+        Box::pin(std::future::pending())
+    });
+    let transport = BlossomHttpTransport::for_test_with_resolver(
+        true,
+        Duration::from_secs(60),
+        Duration::from_millis(50),
+        resolver,
+    );
+    let endpoints = [
+        blossom_endpoint("http://localhost:9".to_owned()),
+        blossom_endpoint(succeeding.clone()),
+    ];
+    let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
+    let secret = media_secret();
+
+    let result = upload_encrypted_media(
+        media_upload_request(None),
+        42,
+        &secret,
+        operation_policy(EncryptedMediaVersion::V1, &endpoints, &allowed, true),
+        &transport,
+    )
+    .await
+    .expect("upload should fail over past the stalled DNS host");
+
+    assert_eq!(
+        stalled_lookups.load(Ordering::SeqCst),
+        1,
+        "upload must attempt DNS resolution for the stalled primary before failing over"
+    );
+    assert_eq!(result.attachments.len(), 1);
+    assert!(
+        result.attachments[0].reference.locators[0]
+            .value
+            .starts_with(&succeeding),
+        "{}",
+        result.attachments[0].reference.locators[0].value
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blossom_concurrent_same_origin_uploads_both_fall_back_within_one_startup_bound() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind fallback upload server");
+    let succeeding = format!("http://{}", listener.local_addr().expect("server addr"));
+    thread::spawn(move || {
+        for _ in 0..2 {
+            let Ok((stream, _)) = listener.accept() else {
+                break;
+            };
+            thread::spawn(move || {
+                let mut stream = BufReader::new(stream);
+                let mut content_length = 0_u64;
+                loop {
+                    let mut line = String::new();
+                    if stream.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line
+                        .strip_prefix("content-length:")
+                        .or_else(|| line.strip_prefix("Content-Length:"))
+                    {
+                        content_length = value.trim().parse::<u64>().unwrap_or(0);
+                    }
+                }
+                let mut remaining = content_length;
+                let mut buffer = [0_u8; 8 * 1024];
+                while remaining > 0 {
+                    let take = remaining.min(buffer.len() as u64) as usize;
+                    if stream.read_exact(&mut buffer[..take]).is_err() {
+                        return;
+                    }
+                    remaining -= take as u64;
+                }
+                let _ = stream.get_mut().write_all(&http_json_response("{}"));
+            });
+        }
+    });
+    let stalled_lookups = Arc::new(AtomicUsize::new(0));
+    let resolver_lookups = Arc::clone(&stalled_lookups);
+    let resolver: super::blossom::DnsResolver = Arc::new(move |domain, _port| {
+        assert_eq!(domain, "localhost", "only the stalled host should use DNS");
+        resolver_lookups.fetch_add(1, Ordering::SeqCst);
+        Box::pin(std::future::pending())
+    });
+    let bound = Duration::from_secs(1);
+    let transport = BlossomHttpTransport::for_test_with_resolver(
+        true,
+        Duration::from_secs(60),
+        bound,
+        resolver,
+    );
+    let endpoints = [
+        blossom_endpoint("http://localhost:9".to_owned()),
+        blossom_endpoint(succeeding.clone()),
+    ];
+    let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
+    let secret = media_secret();
+
+    let started = tokio::time::Instant::now();
+    let (first, second) = tokio::join!(
+        upload_encrypted_media(
+            media_upload_request(None),
+            42,
+            &secret,
+            operation_policy(EncryptedMediaVersion::V1, &endpoints, &allowed, true),
+            &transport,
+        ),
+        upload_encrypted_media(
+            media_upload_request(None),
+            42,
+            &secret,
+            operation_policy(EncryptedMediaVersion::V1, &endpoints, &allowed, true),
+            &transport,
+        ),
+    );
+    let elapsed = started.elapsed();
+
+    for result in [first, second] {
+        let uploaded = result.expect("concurrent upload should fail over to fallback server");
+        assert_eq!(uploaded.attachments.len(), 1);
+        assert!(
+            uploaded.attachments[0].reference.locators[0]
+                .value
+                .starts_with(&succeeding),
+            "{}",
+            uploaded.attachments[0].reference.locators[0].value
+        );
+    }
+    // On a real clock two joined tasks can straddle a millisecond timer tick
+    // and start a second lookup just before the second deadline expires; the
+    // paused-clock test above asserts the exact single-lookup invariant.
+    let lookup_count = stalled_lookups.load(Ordering::SeqCst);
+    assert!(
+        (1..=2).contains(&lookup_count),
+        "expected at least one stalled lookup and no unbounded retry loop, got {lookup_count}"
+    );
+    assert!(
+        elapsed >= bound && elapsed < bound * 2,
+        "both concurrent uploads must fall back within one startup budget: elapsed={elapsed:?}"
+    );
+}
+
+// Current-thread runtime allows pausing and advancing the clock after the OS lookup thread enters.
+#[tokio::test(flavor = "current_thread")]
+async fn blossom_dns_pool_bounds_stalled_lookups_and_skips_expired_waiters() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let entered_tx = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+    let lookup_calls = Arc::clone(&calls);
+    let pool = super::BoundedDnsLookupPool::new_with_lookup(
+        1,
+        Arc::new(move |_domain, port| {
+            let call = lookup_calls.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = release_rx.lock().unwrap().recv();
+            }
+            Ok(vec![std::net::SocketAddr::from(([127, 0, 0, 1], port))])
+        }),
+    );
+
+    // Wait for the OS thread to enter the injected lookup before advancing the
+    // deadline so a slow scheduler cannot drop the caller before entry.
+    let lookup_bound = Duration::from_secs(10);
+    let pool1 = pool.clone();
+    let task1 = tokio::spawn(async move {
+        pool1
+            .lookup(
+                "stalled.example".into(),
+                443,
+                tokio::time::Instant::now() + lookup_bound,
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("first lookup entered its OS thread")
+        .expect("entry channel did not drop");
+
+    tokio::time::pause();
+    tokio::time::advance(lookup_bound + Duration::from_secs(1)).await;
+    tokio::time::resume();
+
+    let err1 = tokio::time::timeout(Duration::from_secs(5), task1)
+        .await
+        .expect("held lookup timed out after deadline advance")
+        .expect("lookup1 task joined")
+        .expect_err("held lookup must time out");
+    assert!(
+        err1.to_string().contains("media host DNS lookup failed"),
+        "{err1:?}"
+    );
+
+    // While lookup 1 is still stuck in the OS thread, the single permit stays
+    // occupied and lookup 2 expires in the queue without starting.
+    let pool2 = pool.clone();
+    let task2 = tokio::spawn(async move {
+        pool2
+            .lookup(
+                "queued-expired.example".into(),
+                443,
+                tokio::time::Instant::now() + lookup_bound,
+            )
+            .await
+    });
+    tokio::task::yield_now().await;
+    tokio::time::pause();
+    tokio::time::advance(lookup_bound + Duration::from_secs(1)).await;
+    tokio::time::resume();
+
+    let err2 = tokio::time::timeout(Duration::from_secs(5), task2)
+        .await
+        .expect("queued lookup timed out after deadline advance")
+        .expect("lookup2 task joined")
+        .expect_err("queued lookup must time out while pool permit is held");
+    assert!(
+        err2.to_string().contains("media host DNS lookup failed"),
+        "{err2:?}"
+    );
+
+    // Release lookup 1: expired lookup 2 must never run, and a fresh lookup 3
+    // must acquire the freed permit and succeed.
+    release_tx.send(()).unwrap();
+    let addrs = pool
+        .lookup(
+            "fresh.example".into(),
+            443,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .expect("fresh lookup succeeds once held lookup exits");
+    assert_eq!(
+        addrs,
+        vec![std::net::SocketAddr::from(([127, 0, 0, 1], 443))]
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "only the first and fresh lookups may run; the expired waiter must never start"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn profile_dns_pool_exhaustion_does_not_block_blossom_lookups() {
+    assert!(
+        super::BoundedDnsLookupPool::blossom_and_profile_pools_are_distinct(),
+        "production Blossom and profile-image DNS lookups must use separate bounded pools"
+    );
+    let (succeeding, _body) = spawn_hashing_upload_response("localhost", http_json_response("{}"));
+
+    let (profile_entered_tx, profile_entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let profile_entered_tx = Arc::new(std::sync::Mutex::new(Some(profile_entered_tx)));
+    let (profile_release_tx, profile_release_rx) = std::sync::mpsc::channel::<()>();
+    let profile_release_rx = Arc::new(std::sync::Mutex::new(profile_release_rx));
+    let profile_pool = super::BoundedDnsLookupPool::new_with_lookup(
+        1,
+        Arc::new(move |_domain, _port| {
+            if let Some(tx) = profile_entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let _ = profile_release_rx.lock().unwrap().recv();
+            Ok(Vec::new())
+        }),
+    );
+    let blossom_pool = super::BoundedDnsLookupPool::new_with_lookup(
+        1,
+        Arc::new(move |_domain, port| Ok(vec![std::net::SocketAddr::from(([127, 0, 0, 1], port))])),
+    );
+
+    let transport = BlossomHttpTransport::for_test_with_resolvers(
+        true,
+        Duration::from_secs(60),
+        Duration::from_secs(5),
+        blossom_pool.resolver(Duration::from_secs(5)),
+        profile_pool.resolver(Duration::from_secs(30)),
+    );
+
+    // Exhaust the 1-permit profile DNS pool and confirm its OS thread is
+    // actively holding the only permit before starting the Blossom upload.
+    let profile_transport = transport.clone();
+    let profile_task = tokio::spawn(async move {
+        super::blossom::fetch_profile_image_with_transport_and_origins(
+            "https://stalled-avatar.example/pic.jpg",
+            1024,
+            &profile_transport,
+            None,
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), profile_entered_rx)
+        .await
+        .expect("profile lookup entered its OS thread")
+        .expect("profile entry channel did not drop");
+
+    // While the profile DNS pool has zero free permits, a Blossom upload that
+    // requires DNS resolution must still succeed immediately on its own pool.
+    let endpoints = [blossom_endpoint(succeeding)];
+    let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
+    let secret = media_secret();
+    let uploaded = tokio::time::timeout(
+        Duration::from_secs(5),
+        upload_encrypted_media(
+            media_upload_request(None),
+            42,
+            &secret,
+            operation_policy(EncryptedMediaVersion::V1, &endpoints, &allowed, true),
+            &transport,
+        ),
+    )
+    .await
+    .expect("Blossom DNS resolution must not wait behind an exhausted profile DNS pool")
+    .expect("Blossom upload should succeed on its own DNS pool");
+    assert_eq!(uploaded.attachments.len(), 1);
+
+    let _ = profile_release_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(5), profile_task)
+        .await
+        .expect("profile task exited after release");
 }

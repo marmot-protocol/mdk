@@ -1,7 +1,7 @@
 ---
 title: "Conversation readiness and runtime latency telemetry"
 created: 2026-09-18
-updated: 2026-11-30
+updated: 2026-12-08
 status: implementation
 tags: [marmot, runtime, telemetry, performance]
 ---
@@ -108,7 +108,8 @@ Names below omit `app_runtime_` and the suffix. Durations nest and overlap: **do
 | `ingest_engine`, `ingest_effect_publish` | Completed session ingest and completed publication of its returned effects, separately; publication can have no effects |
 | `projection_checkpoint` | App state checkpoint and associated chat-list projection persistence. A checkpoint skipped because nothing is pending records no span here; it counts as one of the two below (mdk#2923) |
 | `projection_checkpoint_skipped`, `projection_checkpoint_skipped_invalidated` | Zero-duration counts of skipped checkpoints: one that wrote nothing and left the chat list alone, and one that marked the chat list stale and woke presentation. A skip invalidates when another connection committed since the last checkpoint, or when no previous version is known: the first skip after open, or one after a failed version read. This process's engine connection also counts as another connection. Beyond about one invalidated skip per open, a high invalidated share on an idle account suggests something commits on idle ticks (mdk#2923) |
-| `storage_connection_wait` | Shared account connection acquisition, including transaction-owner wait |
+| `storage_connection_wait` | Shared read-write account connection acquisition, including transaction-owner wait (and read-only fallbacks when no WAL read-only companion is used) |
+| `storage_read_only_connection_wait` | Dedicated WAL read-only companion connection acquisition for pure UI, conversation-open, and group-state reads, tracked separately from read-write `storage_connection_wait` |
 | `storage_transaction` | Entire account transaction including ownership wait, begin, closure, commit/rollback; nested transactions also report |
 | `storage_write_begin` | SQLite `BEGIN IMMEDIATE`, including existing busy retries |
 | `storage_session_write_begin` | The same, on the engine's own connection to the session database. Only its writer begins are recorded; an idle maintenance tick should take none (mdk#2923) |
@@ -189,10 +190,10 @@ records that wait in R1.
 | --- | --- |
 | R1, prepared group images | from A: `prepared_group_image_status`, `prepared_group_images` |
 | R2, device-group history | `history_import_provenance`; from A: `chat_history_imports`, `started_fresh` |
-| R3, durable engine facts | `pending_welcome_deliveries`, `group_changes_not_delivered`, `group_pending_commit`; from A: `group_members`, `group_member_ids_page`, `group_conversation_snapshot` (and `group_roster`, built from it), `group_co_members`, `quarantined_groups`, `group_commit_delivery`, `key_package_maintenance_status` and its diagnostic form, `durably_owned_key_packages`, `maintenance_status`, `periodic_maintenance_policy` |
+| R3, durable engine facts | `pending_welcome_deliveries`, `group_changes_not_delivered`, `group_pending_commit`, `expired_invitations`, `next_retention_sweep_due`; from A: `group_members`, `group_member_ids_page`, `group_conversation_snapshot` (and `group_roster`, built from it), `group_co_members`, `quarantined_groups`, `group_commit_delivery`, `key_package_maintenance_status` and its diagnostic form, `durably_owned_key_packages`, `maintenance_status`, `periodic_maintenance_policy` |
 | R4, facts that need a hydrated group | `account_devices_activation`, `group_push_debug_info`, the conversation window's authority capture; from A: `group_mls_state` and its diagnostic form, `group_app_component` |
 | R5, exporter secrets | `exporter_secret`, `safe_export_secret` |
-| R6, device roster | `linked_devices`, `key_package_refresh_overdue`, `unrecognized_sign_ins`, `compromise_warning`, `removed_device_leftover_chats`, `chats_closed_to_linked_devices`, `backup_history_availability`, `backup_settings` |
+| R6, device roster | `linked_devices`, `key_package_refresh_overdue`, `unrecognized_sign_ins`, `compromise_warning`, `peer_pq_key_alerts`, `removed_device_leftover_chats`, `chats_closed_to_linked_devices`, `device_security_status`, `backup_history_availability`, `backup_settings` |
 | R7, backup restore | from A: `backup_restore_status`, `watch_backup_restore` |
 | R8, media imeta tag | `build_media_imeta_tag` |
 | R9, recovery state | from A: `group_recovery_status`, `history_notices`, `account_recovery_status` |

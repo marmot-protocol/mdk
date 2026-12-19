@@ -41,3 +41,6 @@ workspace-hack.workspace = true
 # marmot-app's directory tests read. Nothing happens unless a test calls one;
 # release builds never enable it.
 test-support = []
+
+[lints]
+workspace = true

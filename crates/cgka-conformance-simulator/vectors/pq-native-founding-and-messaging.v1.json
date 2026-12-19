@@ -1,0 +1,259 @@
+{
+  "scenario_name": "pq-native-founding-and-messaging/v1",
+  "vector_version": "1",
+  "conformance_version": "0.25.0-dev",
+  "seed": null,
+  "application_profile": {
+    "name": "current",
+    "required_group_context_extensions": [
+      "0x0006"
+    ],
+    "required_proposals": [
+      "0x0008"
+    ],
+    "required_app_components": [
+      "0x8003",
+      "0x8011"
+    ],
+    "required_group_context_state_components": [
+      "0x8003"
+    ],
+    "leaf_only_app_components": [
+      "0x8011"
+    ]
+  },
+  "scenario": {
+    "name": "pq-native-founding-and-messaging/v1",
+    "spec_version": "3",
+    "clients": [
+      "alice",
+      "bob",
+      "carol"
+    ],
+    "steps": [
+      {
+        "type": "configure_client_capabilities",
+        "client": "alice",
+        "ciphersuite": 32,
+        "supported_ciphersuites": [1, 32],
+        "reinit_supported": true,
+        "welcome_wrap_key_supported": true,
+        "account_identity_proof_v3_supported": true
+      },
+      {
+        "type": "configure_client_capabilities",
+        "client": "bob",
+        "ciphersuite": 32,
+        "supported_ciphersuites": [1, 32],
+        "reinit_supported": true,
+        "welcome_wrap_key_supported": true,
+        "account_identity_proof_v3_supported": true
+      },
+      {
+        "type": "configure_client_capabilities",
+        "client": "carol",
+        "ciphersuite": 32,
+        "supported_ciphersuites": [1, 32],
+        "reinit_supported": true,
+        "welcome_wrap_key_supported": true,
+        "account_identity_proof_v3_supported": true
+      },
+      {
+        "type": "create_group",
+        "creator": "alice",
+        "name": "pq-native-group",
+        "invitees": [
+          "bob",
+          "carol"
+        ],
+        "required_features": [],
+        "initial_admins": [
+          "alice"
+        ],
+        "pending": "create"
+      },
+      {
+        "type": "acknowledge_outbound",
+        "client": "alice",
+        "selection": "welcome",
+        "outcome": "accepted"
+      },
+      {
+        "type": "deliver_all"
+      },
+      {
+        "type": "tick",
+        "clients": [
+          "bob",
+          "carol"
+        ]
+      },
+      {
+        "type": "send_app_message",
+        "sender": "alice",
+        "payload": "alice:pq-founding-msg"
+      },
+      {
+        "type": "send_app_message",
+        "sender": "bob",
+        "payload": "bob:pq-founding-msg"
+      },
+      {
+        "type": "deliver_all"
+      },
+      {
+        "type": "tick",
+        "clients": [
+          "alice",
+          "bob",
+          "carol"
+        ]
+      },
+      {
+        "type": "self_update",
+        "client": "bob",
+        "pending": "bob-pq-rotate"
+      },
+      {
+        "type": "acknowledge_outbound",
+        "client": "bob",
+        "publication": "bob-pq-rotate",
+        "outcome": "accepted"
+      },
+      {
+        "type": "deliver_all"
+      },
+      {
+        "type": "tick",
+        "clients": [
+          "alice",
+          "bob",
+          "carol"
+        ]
+      },
+      {
+        "type": "send_app_message",
+        "sender": "carol",
+        "payload": "carol:post-rotate-pq-msg"
+      },
+      {
+        "type": "deliver_all"
+      },
+      {
+        "type": "tick",
+        "clients": [
+          "alice",
+          "bob",
+          "carol"
+        ]
+      },
+      {
+        "type": "observe_exact",
+        "clients": [
+          "alice",
+          "bob",
+          "carol"
+        ]
+      },
+      {
+        "type": "observe_group_ciphersuite",
+        "clients": [
+          "alice",
+          "bob",
+          "carol"
+        ]
+      },
+      {
+        "type": "probe_bidirectional_decryptability",
+        "clients": [
+          "alice",
+          "bob",
+          "carol"
+        ]
+      }
+    ]
+  },
+  "expected_outcomes": [
+    {
+      "type": "pending_resolution",
+      "step_index": 12,
+      "client": "bob",
+      "pending": "bob-pq-rotate",
+      "resolution": "confirmed"
+    },
+    {
+      "type": "client_state",
+      "client": "alice",
+      "epoch": 2,
+      "member_count": 3
+    },
+    {
+      "type": "client_state",
+      "client": "bob",
+      "epoch": 2,
+      "member_count": 3
+    },
+    {
+      "type": "client_state",
+      "client": "carol",
+      "epoch": 2,
+      "member_count": 3
+    },
+    {
+      "type": "application_payload_multiset",
+      "client": "carol",
+      "payloads": [
+        "alice:pq-founding-msg",
+        "bob:pq-founding-msg"
+      ]
+    },
+    {
+      "type": "clients_exactly_equivalent",
+      "clients": [
+        "alice",
+        "bob",
+        "carol"
+      ]
+    },
+    {
+      "type": "group_ciphersuite",
+      "client": "alice",
+      "ciphersuite": 32,
+      "is_post_quantum": true,
+      "required_app_components": [32785],
+      "leaf_advertised_app_components": [32784, 32785, 32788]
+    },
+    {
+      "type": "group_ciphersuite",
+      "client": "bob",
+      "ciphersuite": 32,
+      "is_post_quantum": true,
+      "required_app_components": [32785],
+      "leaf_advertised_app_components": [32784, 32785, 32788]
+    },
+    {
+      "type": "group_ciphersuite",
+      "client": "carol",
+      "ciphersuite": 32,
+      "is_post_quantum": true,
+      "required_app_components": [32785],
+      "leaf_advertised_app_components": [32784, 32785, 32788]
+    },
+    {
+      "type": "clients_bidirectionally_decryptable",
+      "clients": [
+        "alice",
+        "bob",
+        "carol"
+      ]
+    },
+    {
+      "type": "no_pending_work",
+      "clients": [
+        "alice",
+        "bob",
+        "carol"
+      ]
+    }
+  ]
+}

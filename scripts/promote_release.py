@@ -5,8 +5,8 @@ Used by `.github/workflows/promote-release.yml` and `just promote-rc`.
 Verifies that the named RC (`X.Y.Z-rc.N`) was published atomically from an
 exact `source_sha` reachable from `origin/master`, stamps ONLY release metadata
 onto `source_sha` (enforcing a fail-closed metadata-only diff guard with zero
-code edits and zero test re-runs), publishes all four tracks (`vX.Y.Z`,
-`marmotkit-vX.Y.Z`, `marmotc-vX.Y.Z`, `wn-agent-vX.Y.Z`), records
+code edits and zero test re-runs), publishes all three tracks (`vX.Y.Z`,
+`marmotkit-vX.Y.Z`, `marmotc-vX.Y.Z`), records
 `stable/latest.json` on `rc-meta`, and opens a signed docs/next-dev sync PR
 back to `master`.
 """
@@ -30,35 +30,19 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import changelog  # noqa: E402
+from check_pr_trailers import (  # noqa: E402
+    VECTOR_PATH_RE,
+    is_allowed_metadata_path,
+    stamp_cargo_lock_text,
+    stamp_cargo_toml_text,
+    stamp_vector_text,
+)
 import classify_release_impact as impact_classifier  # noqa: E402
 import rc_release  # noqa: E402
+import rust_line_counts  # noqa: E402
 
 STABLE_VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
-VECTOR_PATH_RE = re.compile(r"^crates/cgka-conformance-simulator/vectors/.*\.json$")
-CHANGELOG_PATH_RE = re.compile(r"^(?:.*/)?CHANGELOG\.md$")
-FRAGMENT_PATH_RE = re.compile(r"^(?:.*/)?changelog\.d/[^/]+\.md$")
-RELEASE_DOC_RE = re.compile(r"^docs/(?:release|integration)/\d+\.\d+\.\d+\.md$")
-INSTALL_PIN_READMES = frozenset({
-    "README.md",
-    "release.md",
-    "docs/integration/README.md",
-    "integrations/README.md",
-    "integrations/claude/marmot/README.md",
-    "integrations/codex/marmot/README.md",
-    "integrations/goose/marmot/README.md",
-    "integrations/hermes/marmot/README.md",
-    "integrations/openclaw/marmot/README.md",
-    "integrations/opencode/marmot/README.md",
-    "integrations/pi/marmot/README.md",
-})
-INSTALLER_HELP_PIN_FILES = frozenset({
-    "scripts/install-hermes-marmot.sh",
-    "scripts/install-openclaw-marmot.sh",
-})
-INSTALLER_PIN_LINE_RE = re.compile(
-    r"^[+-]  base_url=https://github\.com/marmot-protocol/mdk/releases/download/wn-agent-v\d+\.\d+\.\d+$"
-)
-EXACT_METADATA_PATHS = frozenset({"Cargo.toml", "Cargo.lock"}) | INSTALL_PIN_READMES | INSTALLER_HELP_PIN_FILES
+GITHUB_RELEASE_BODY_MAX_CHARS = 125_000
 
 
 class PromoteError(RuntimeError):
@@ -91,18 +75,8 @@ def next_dev_version_after(stable_version: str, current_master_workspace_version
     return f"{candidate[0]}.{candidate[1]}.{candidate[2]}-dev"
 
 
-def is_allowed_metadata_path(rel_path: str) -> bool:
-    return (
-        rel_path in EXACT_METADATA_PATHS
-        or bool(VECTOR_PATH_RE.fullmatch(rel_path))
-        or bool(CHANGELOG_PATH_RE.fullmatch(rel_path))
-        or bool(FRAGMENT_PATH_RE.fullmatch(rel_path))
-        or bool(RELEASE_DOC_RE.fullmatch(rel_path))
-    )
-
-
 def verify_metadata_only_diff(root: Path, base_ref: str, head_ref: str | None = None) -> list[str]:
-    """Fail closed if any changed path or installer script line falls outside release metadata."""
+    """Fail closed if any changed path falls outside release metadata."""
     diff_range = [base_ref] if head_ref is None else [base_ref, head_ref]
     raw_names = _git(root, "diff", "--no-renames", "--name-only", "-z", *diff_range)
     changed = [p for p in raw_names.split("\0") if p]
@@ -114,20 +88,6 @@ def verify_metadata_only_diff(root: Path, base_ref: str, head_ref: str | None = 
     for rel_path in changed:
         if not is_allowed_metadata_path(rel_path):
             errors.append(f"disallowed non-metadata file modified: {rel_path}")
-            continue
-        if rel_path in INSTALLER_HELP_PIN_FILES:
-            patch = _git(root, "diff", "--unified=0", *diff_range, "--", rel_path)
-            content_changes = [
-                line
-                for line in patch.splitlines()
-                if (line.startswith("+") or line.startswith("-"))
-                and not line.startswith("+++")
-                and not line.startswith("---")
-            ]
-            if not content_changes or any(not INSTALLER_PIN_LINE_RE.fullmatch(line) for line in content_changes):
-                errors.append(
-                    f"{rel_path}: only the pinned release base_url help comment may change during promotion"
-                )
     return errors
 
 
@@ -148,55 +108,39 @@ def _workspace_package_names(root: Path) -> set[str]:
 def stamp_workspace_version(root: Path, new_version: str) -> None:
     """Update workspace version in `Cargo.toml`, workspace entries in `Cargo.lock`, and vectors."""
     cargo_path = root / "Cargo.toml"
-    cargo_text = cargo_path.read_text(encoding="utf-8")
-    updated_cargo, count = re.subn(
-        r'(?m)^(\[workspace\.package\]\n(?:[^\[]*\n)*?version = ")([^"]+)(")',
-        lambda m: f"{m.group(1)}{new_version}{m.group(3)}",
-        cargo_text,
-        count=1,
-    )
-    if count != 1:
-        raise PromoteError("could not locate [workspace.package] version in Cargo.toml")
+    try:
+        updated_cargo = stamp_cargo_toml_text(cargo_path.read_text(encoding="utf-8"), new_version)
+    except ValueError as exc:
+        raise PromoteError(str(exc)) from exc
     cargo_path.write_text(updated_cargo, encoding="utf-8")
 
     ws_names = _workspace_package_names(root)
     lock_path = root / "Cargo.lock"
     if lock_path.is_file() and ws_names:
-        blocks = lock_path.read_text(encoding="utf-8").split("\n[[package]]\n")
-        for idx in range(1, len(blocks)):
-            block = blocks[idx]
-            name_match = re.search(r'(?m)^name = "([^"]+)"$', block)
-            if name_match and name_match.group(1) in ws_names:
-                blocks[idx] = re.sub(
-                    r'(?m)^version = "[^"]+"$',
-                    f'version = "{new_version}"',
-                    block,
-                    count=1,
-                )
-        lock_path.write_text("\n[[package]]\n".join(blocks), encoding="utf-8")
+        lock_path.write_text(
+            stamp_cargo_lock_text(lock_path.read_text(encoding="utf-8"), ws_names, new_version),
+            encoding="utf-8",
+        )
 
     vectors_root = root / "crates/cgka-conformance-simulator/vectors"
     if vectors_root.is_dir():
         for vec_path in sorted(vectors_root.rglob("*.json")):
             raw = vec_path.read_text(encoding="utf-8")
-            updated = re.sub(
-                r'("conformance_version"\s*:\s*")[^"]+(")',
-                lambda m: f"{m.group(1)}{new_version}{m.group(2)}",
-                raw,
-            )
+            updated = stamp_vector_text(raw, new_version)
             if updated != raw:
                 vec_path.write_text(updated, encoding="utf-8")
 
 
-def stamp_install_pins_and_docs(
+def stamp_release_docs(
     root: Path,
     *,
     stable_version: str,
     baseline_version: str,
     report: dict[str, Any],
     delta: dict[str, Any],
+    rust_lines_report: str,
 ) -> None:
-    """Write `docs/release/<v>.md`, `docs/integration/<v>.md`, index links, and installer pins."""
+    """Write `docs/release/<v>.md`, `docs/integration/<v>.md`, and index links."""
     release_doc = root / "docs/release" / f"{stable_version}.md"
     integration_doc = root / "docs/integration" / f"{stable_version}.md"
     release_doc.parent.mkdir(parents=True, exist_ok=True)
@@ -208,7 +152,7 @@ def stamp_install_pins_and_docs(
             delta,
             version=stable_version,
             integration_guide_link=f"../integration/{stable_version}.md",
-        ),
+        ) + "\n" + rust_lines_report + "\n",
         encoding="utf-8",
     )
     prev_guide_link = f"{baseline_version}.md" if (root / "docs/integration" / f"{baseline_version}.md").is_file() else None
@@ -249,25 +193,9 @@ def stamp_install_pins_and_docs(
         )
         readme_path.write_text(updated_readme, encoding="utf-8")
 
-    # Update immutable wn-agent-v<version> base_url pins in release.md, integrations/**/README.md,
-    # and the two verified-download comments in install-{hermes,openclaw}-marmot.sh.
-    pin_re = re.compile(
-        r"(https://github\.com/marmot-protocol/mdk/releases/download/wn-agent-v)\d+\.\d+\.\d+"
-    )
-    for rel in sorted(INSTALL_PIN_READMES | INSTALLER_HELP_PIN_FILES):
-        if rel in {"README.md", "docs/integration/README.md"}:
-            continue
-        path = root / rel
-        if not path.is_file():
-            continue
-        text = path.read_text(encoding="utf-8")
-        updated = pin_re.sub(lambda m: f"{m.group(1)}{stable_version}", text)
-        if updated != text:
-            path.write_text(updated, encoding="utf-8")
-
 
 def verify_rc_evidence(gh: rc_release.GitHub, rc_version: str) -> dict[str, Any]:
-    """Load RC metadata from `rc-meta` and verify all three published immutable RC tracks."""
+    """Load RC metadata from `rc-meta` and verify both published immutable RC tracks."""
     if rc_release.RC_VERSION.fullmatch(rc_version) is None:
         raise PromoteError(f"invalid rc_version {rc_version!r}; expected X.Y.Z-rc.N")
 
@@ -363,6 +291,9 @@ def command_stamp(args: argparse.Namespace) -> int:
         baseline_ref=args.baseline_ref or None,
         target_ref="HEAD",
     )
+    rust_lines_report = rust_line_counts.render_report(
+        root, report["target_sha"], report["baseline_sha"]
+    )
 
     # Fold changelog.d/ fragments before mutating Cargo.toml (changelog.release reads HEAD).
     cl_errors = changelog.release(root, version, day)
@@ -370,12 +301,13 @@ def command_stamp(args: argparse.Namespace) -> int:
         raise PromoteError("changelog fold failed: " + "; ".join(cl_errors))
 
     stamp_workspace_version(root, version)
-    stamp_install_pins_and_docs(
+    stamp_release_docs(
         root,
         stable_version=version,
         baseline_version=report["baseline_version"],
         report=report,
         delta=delta,
+        rust_lines_report=rust_lines_report,
     )
 
     diff_errors = verify_metadata_only_diff(root, "HEAD")
@@ -396,6 +328,74 @@ def command_verify_metadata_diff(args: argparse.Namespace) -> int:
     return 0
 
 
+def _github_with_optional_env(gh: rc_release.GitHub, env_var: str) -> rc_release.GitHub:
+    token = os.environ.get(env_var)
+    return rc_release.GitHub(gh.repository, token, gh.api_url) if token else gh
+
+
+def format_release_body(
+    notes: str,
+    *,
+    repository: str,
+    version: str,
+    max_chars: int = GITHUB_RELEASE_BODY_MAX_CHARS,
+) -> str:
+    """Resolve relative release-doc links to `v<version>` and fit within GitHub's body limit."""
+    base = f"https://github.com/{repository}/blob/v{version}"
+    notes_url = f"{base}/docs/release/{version}.md"
+    guide_url = f"{base}/docs/integration/{version}.md"
+    body = notes.replace(f"](../integration/{version}.md)", f"]({guide_url})")
+    body = body.replace(
+        "](../../crates/marmot-uniffi/DISTRIBUTION.md)",
+        f"]({base}/crates/marmot-uniffi/DISTRIBUTION.md)",
+    )
+    pointer = f"> **Full release documentation:** [`docs/release/{version}.md`]({notes_url}) | [`docs/integration/{version}.md`]({guide_url})\n\n"
+    heading = f"# MDK {version}\n\n"
+    if notes_url not in body and heading in body:
+        body = body.replace(heading, heading + pointer, 1)
+
+    if len(body) <= max_chars:
+        return body
+
+    total_chars = len(body)
+    parts = re.split(r"(?m)^(?=## )", body)
+    non_breaking = frozenset(s for s in changelog.SECTIONS if s != "Breaking changes")
+    for group in (non_breaking, frozenset({"Breaking changes"})):
+        if len("".join(parts)) <= max_chars:
+            break
+        candidates: list[tuple[int, int, str]] = []
+        for idx, part in enumerate(parts):
+            first_line = part.splitlines()[0] if part else ""
+            if not first_line.startswith("## "):
+                continue
+            section_name = first_line[3:].strip()
+            if section_name not in group:
+                continue
+            anchor = section_name.lower().replace(" ", "-")
+            bullets = sum(1 for line in part.splitlines() if line.startswith("- "))
+            stub = (
+                f"## {section_name}\n\n"
+                f"> Omitted from this GitHub Release body ({bullets} entries) because the full notes "
+                f"exceed GitHub's {max_chars:,}-character limit ({total_chars:,} characters). "
+                f"See [`docs/release/{version}.md`]({notes_url}#{anchor}).\n\n"
+            )
+            savings = len(part) - len(stub)
+            if savings > 0:
+                candidates.append((savings, idx, stub))
+        for _, idx, stub in sorted(candidates, key=lambda item: (-item[0], item[1])):
+            if len("".join(parts)) <= max_chars:
+                break
+            parts[idx] = stub
+
+    body = "".join(parts)
+    if len(body) <= max_chars:
+        return body
+
+    suffix = f"\n\n… Truncated. Full notes: {notes_url}\n"
+    keep = max(0, max_chars - len(suffix))
+    return (body[:keep].rstrip() + suffix)[:max_chars]
+
+
 def create_signed_commit_from_worktree(
     gh: rc_release.GitHub,
     root: Path,
@@ -403,6 +403,7 @@ def create_signed_commit_from_worktree(
     parent_sha: str,
     branch: str,
     message: str,
+    ref_gh: rc_release.GitHub | None = None,
 ) -> str:
     """Create a GitHub-API-signed commit on `branch` reflecting the worktree diff over `parent_sha`."""
     head_sha = _git(root, "rev-parse", "HEAD").strip()
@@ -460,16 +461,21 @@ def create_signed_commit_from_worktree(
     if verification.get("verified") is not True:
         raise PromoteError(f"GitHub-signed commit {commit['sha']} failed verification: {verification}")
 
-    ref = gh.get(gh.repo(f"git/ref/heads/{branch}"), allow_404=True)
+    # Ref creation can fail with 403 under GITHUB_TOKEN when `.github/workflows/`
+    # changed on master after `parent_sha`; allow a separate token for git/refs
+    # while keeping `gh` for the GitHub-signed commit itself.
+    ref_client = ref_gh or gh
+    ref = ref_client.get(ref_client.repo(f"git/ref/heads/{branch}"), allow_404=True)
     if ref is None:
-        gh.request("POST", gh.repo("git/refs"), {"ref": f"refs/heads/{branch}", "sha": commit["sha"]})
+        ref_client.request("POST", ref_client.repo("git/refs"), {"ref": f"refs/heads/{branch}", "sha": commit["sha"]})
     else:
-        gh.request("PATCH", gh.repo(f"git/refs/heads/{branch}"), {"sha": commit["sha"], "force": True})
+        ref_client.request("PATCH", ref_client.repo(f"git/refs/heads/{branch}"), {"sha": commit["sha"], "force": True})
     return commit["sha"]
 
 
 def command_commit_branch(args: argparse.Namespace) -> int:
     gh = rc_release.github_from_env()
+    ref_gh = _github_with_optional_env(gh, "REF_GH_TOKEN")
     root = Path(args.root).resolve()
     errors = verify_metadata_only_diff(root, args.parent_sha)
     if errors:
@@ -480,6 +486,7 @@ def command_commit_branch(args: argparse.Namespace) -> int:
         parent_sha=args.parent_sha,
         branch=args.branch,
         message=args.message,
+        ref_gh=ref_gh,
     )
     rc_release.write_outputs({"release_commit_sha": sha})
     print(f"created signed release commit {sha} on {args.branch}")
@@ -505,11 +512,15 @@ def command_publish_stable(args: argparse.Namespace) -> int:
             tag,
             f"v{version} - {titles[prefix]}",
             release_sha,
-            expect_prerelease=(prefix == "wn-agent"),
+            expect_prerelease=False,
         )
 
     mdk_tag = f"v{version}"
-    mdk_notes = Path(args.notes_file).read_text(encoding="utf-8")
+    mdk_notes = format_release_body(
+        Path(args.notes_file).read_text(encoding="utf-8"),
+        repository=gh.repository,
+        version=version,
+    )
     existing_mdk = gh.release_for_tag(mdk_tag)
     if existing_mdk is not None:
         if existing_mdk["draft"]:
@@ -524,7 +535,7 @@ def command_publish_stable(args: argparse.Namespace) -> int:
         if existing_mdk_tag_sha is not None and existing_mdk_tag_sha != release_sha:
             raise PromoteError(f"{mdk_tag} tag already exists on {existing_mdk_tag_sha}, expected {release_sha}")
 
-    # Publish all three artifact tracks first, then publish the whole-workspace `v<version>` as Latest.
+    # Publish both artifact tracks first, then publish the whole-workspace `v<version>` as Latest.
     releases: dict[str, dict[str, Any]] = {}
     for prefix, tag in tags.items():
         releases[prefix] = rc_release.publish_release(
@@ -532,7 +543,7 @@ def command_publish_stable(args: argparse.Namespace) -> int:
             staged[prefix],
             tag,
             release_sha,
-            prerelease=(prefix == "wn-agent"),
+            prerelease=False,
             make_latest="false",
         )
 
@@ -698,16 +709,18 @@ def command_open_sync_pr(args: argparse.Namespace) -> int:
     msg = (
         f"Sync release metadata for v{version} and advance to {next_dev}\n\n"
         f"Promoted from verified RC `{args.rc_version}` (`{args.rc_source_sha[:9]}`).\n\n"
-        f"Local-Checks: check_binding_docs --release-version {version}, changelog check, check_agent_install_docs, check_install_example_sha256\n"
+        f"Local-Checks: check_binding_docs --release-version {version}, changelog check, check_install_example_sha256\n"
         f"Local-Review: exempt (automated promotion from verified RC {args.rc_version})\n"
         f"Release-Impact: none\n"
     )
+    ref_gh = _github_with_optional_env(gh, "REF_GH_TOKEN")
     commit_sha = create_signed_commit_from_worktree(
         gh,
         root,
         parent_sha=master_sha,
         branch=sync_branch,
         message=msg,
+        ref_gh=ref_gh,
     )
     # Use PR_GH_TOKEN (e.g. RELEASE_TOKEN) when set so GitHub triggers pull_request CI checks
     # on the opened sync PR (PRs opened with GITHUB_TOKEN never start workflow runs).
@@ -720,7 +733,7 @@ def command_open_sync_pr(args: argparse.Namespace) -> int:
         "body": (
             f"## Problem\n\n"
             f"`v{version}` was promoted from verified RC `{args.rc_version}` (`{args.rc_source_sha}`). "
-            f"`master` needs the finalized release/integration docs, folded changelogs, updated install pins, "
+            f"`master` needs the finalized release/integration docs, folded changelogs, "
             f"and `{next_dev}` development version.\n\n"
             f"## Fix\n\n"
             f"Automated metadata-only sync from release commit `{release_sha}`.\n"

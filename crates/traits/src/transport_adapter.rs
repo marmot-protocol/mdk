@@ -262,6 +262,7 @@ pub enum FanoutPendingKind {
     GroupEvolution,
     CreateGroup,
     Disband,
+    ReInit,
 }
 
 /// The sender's immutable local time of a carrier's first actual accepted
@@ -540,7 +541,14 @@ impl OutboundFanout {
             ));
         }
         match (pending_kind, pending_origin_message_id.as_ref()) {
-            (Some(FanoutPendingKind::GroupEvolution | FanoutPendingKind::Disband), None) => {
+            (
+                Some(
+                    FanoutPendingKind::GroupEvolution
+                    | FanoutPendingKind::Disband
+                    | FanoutPendingKind::ReInit,
+                ),
+                None,
+            ) => {
                 return Err(TransportAdapterError::Other(
                     "group evolution fanout requires its stored origin commit".into(),
                 ));
@@ -2073,6 +2081,10 @@ pub struct TransportEndpointFailure {
     /// Absent on old persisted failures and when the size cannot be established.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size_class: Option<EventSizeClass>,
+    /// Minimum proof-of-work difficulty named by a relay's `pow:` rejection,
+    /// when parseable from the relay's refusal message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_pow_difficulty: Option<u8>,
     /// The adapter proved that no frame of this attempt left the device: the
     /// connection was never made (a dial refusal, a DNS failure, a socket that
     /// never opened) or the adapter refused the event itself. Only a
@@ -2131,6 +2143,7 @@ impl TransportEndpointFailure {
             kind: TransportEndpointFailureKind::NotExposed,
             rejection_category: Some(TransportEndpointRejectionCategory::TooLarge),
             size_class: Some(EventSizeClass::of_bytes(event_bytes)),
+            required_pow_difficulty: None,
             pre_send: false,
         }
     }
@@ -2419,6 +2432,17 @@ pub trait TransportAdapter: Send + Sync {
         Arc::new(UnknownEventSizeLimits)
     }
 
+    /// Cached minimum proof-of-work difficulty known for `endpoint` (from its
+    /// relay information document or a prior `pow:` refusal), read without I/O.
+    /// `None` when unknown or zero.
+    fn cached_relay_pow_difficulty(&self, _endpoint: &TransportEndpoint) -> Option<u8> {
+        None
+    }
+
+    /// Record a proof-of-work difficulty learned from a relay's `pow:` refusal
+    /// so later outbound Welcomes to `endpoint` can satisfy it up front.
+    fn note_relay_pow_difficulty(&self, _endpoint: &TransportEndpoint, _difficulty: u8) {}
+
     /// The endpoints of `target` that [`Self::publish_commit`] would refuse
     /// `commit` on, unsent, for its size: over the endpoint's known limit or,
     /// where the limit is unknown, over the adapter's commit size floor
@@ -2660,6 +2684,7 @@ mod tests {
                 TransportEndpointFailure {
                     pre_send: false,
                     size_class: None,
+                    required_pow_difficulty: None,
                     endpoint: TransportEndpoint("wss://one.example".into()),
                     reason: "publish acknowledgement unknown".into(),
                     kind: TransportEndpointFailureKind::PossiblyExposed,
@@ -2704,6 +2729,7 @@ mod tests {
                     TransportEndpointFailure {
                         pre_send: kind == TransportEndpointFailureKind::RetryableUnavailable,
                         size_class: None,
+                        required_pow_difficulty: None,
                         endpoint: fanout.request().target.endpoints()[index].clone(),
                         reason: "scripted failure".into(),
                         kind,
@@ -2750,6 +2776,7 @@ mod tests {
                     TransportEndpointFailure {
                         pre_send: false,
                         size_class: None,
+                        required_pow_difficulty: None,
                         endpoint: fanout.request().target.endpoints()[index].clone(),
                         reason: "scripted failure".into(),
                         kind,
@@ -2796,6 +2823,7 @@ mod tests {
                 TransportEndpointFailure {
                     pre_send: false,
                     size_class: None,
+                    required_pow_difficulty: None,
                     endpoint: TransportEndpoint("wss://one.example".into()),
                     reason: "acknowledgement unknown".into(),
                     kind: TransportEndpointFailureKind::PossiblyExposed,
@@ -2810,6 +2838,7 @@ mod tests {
                 TransportEndpointFailure {
                     pre_send: false,
                     size_class: None,
+                    required_pow_difficulty: None,
                     endpoint: TransportEndpoint("wss://one.example".into()),
                     reason: "later explicit rejection".into(),
                     kind: TransportEndpointFailureKind::TerminalRejected,
@@ -2854,6 +2883,7 @@ mod tests {
             rejection_category: category,
             size_class,
             pre_send: false,
+            required_pow_difficulty: None,
         };
         let class = Some(EventSizeClass::From64To128Kib);
         let too_large = answer(Kind::TerminalRejected, Some(Category::TooLarge), class);
@@ -3078,6 +3108,7 @@ mod tests {
             kind,
             rejection_category: category,
             size_class: None,
+            required_pow_difficulty: None,
             pre_send,
         };
         let stored = |state: Stored, bit: bool| {
@@ -3327,6 +3358,7 @@ mod tests {
             kind,
             rejection_category: None,
             size_class: None,
+            required_pow_difficulty: None,
             pre_send,
         };
         let pending = || {
@@ -3488,6 +3520,7 @@ mod tests {
             kind,
             rejection_category: None,
             size_class: None,
+            required_pow_difficulty: None,
             pre_send,
         };
         let stage = |pending: bool| {
@@ -3822,6 +3855,7 @@ mod tests {
             kind,
             rejection_category: None,
             size_class: None,
+            required_pow_difficulty: None,
             pre_send,
         };
         assert_eq!(fanout.first_attempt_at_ms(), None);
@@ -3898,6 +3932,7 @@ mod tests {
                 TransportEndpointFailure {
                     pre_send: false,
                     size_class: None,
+                    required_pow_difficulty: None,
                     endpoint: TransportEndpoint("wss://one.example".into()),
                     reason: "connection failed before send".into(),
                     kind: TransportEndpointFailureKind::NotExposed,
@@ -3914,6 +3949,7 @@ mod tests {
                     TransportEndpointFailure {
                         pre_send: false,
                         size_class: None,
+                        required_pow_difficulty: None,
                         endpoint: TransportEndpoint("wss://one.example".into()),
                         reason: "late acknowledgement unknown".into(),
                         kind: TransportEndpointFailureKind::PossiblyExposed,
@@ -3946,6 +3982,7 @@ mod tests {
             kind: TransportEndpointFailureKind::TerminalRejected,
             rejection_category: Some(category),
             size_class: Some(EventSizeClass::From64To128Kib),
+            required_pow_difficulty: None,
         };
         let prohibited = |endpoint: &TransportEndpoint| TransportEndpointFailure {
             pre_send: false,
@@ -3954,6 +3991,7 @@ mod tests {
             kind: TransportEndpointFailureKind::NotExposed,
             rejection_category: None,
             size_class: None,
+            required_pow_difficulty: None,
         };
         assert_eq!(
             EventSizeClass::from_rejected_targets(&targets, &[local(&a), local(&b)]),
@@ -4179,6 +4217,7 @@ mod tests {
                 .map(|i| TransportEndpointFailure {
                     pre_send: false,
                     size_class: None,
+                    required_pow_difficulty: None,
                     endpoint: TransportEndpoint(format!("wss://failed-{i}.example")),
                     reason: "unreachable".into(),
                     kind: TransportEndpointFailureKind::RetryableUnavailable,
@@ -4347,6 +4386,7 @@ mod tests {
             rejection_category: None,
             pre_send: false,
             size_class: None,
+            required_pow_difficulty: None,
         };
         reloaded.record_target_failure(1, rejected.clone()).unwrap();
         assert_eq!(reloaded.target_status(1), Some(FanoutTargetStatus::Failed));
@@ -4392,6 +4432,7 @@ mod tests {
                     rejection_category: None,
                     pre_send: false,
                     size_class: None,
+                    required_pow_difficulty: None,
                 },
             )
             .unwrap();
@@ -4430,6 +4471,7 @@ mod tests {
                     rejection_category: None,
                     pre_send: false,
                     size_class: None,
+                    required_pow_difficulty: None,
                 },
             )
             .unwrap();
@@ -4580,6 +4622,7 @@ mod tests {
             rejection_category: None,
             pre_send: true,
             size_class: None,
+            required_pow_difficulty: None,
         };
         assert!(
             fanout
@@ -4603,6 +4646,7 @@ mod tests {
             rejection_category: Some(TransportEndpointRejectionCategory::Invalid),
             pre_send: false,
             size_class: None,
+            required_pow_difficulty: None,
         };
         assert!(
             fanout

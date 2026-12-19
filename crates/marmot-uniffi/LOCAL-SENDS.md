@@ -11,6 +11,13 @@ Use `submit_tagged_text` and `submit_tagged_reply` for kind-9 messages with
 application tags. `submit_tagged_reply` builds the `e` and `q` tags. Neither
 accepts a caller-supplied `imeta` tag.
 
+Use `submit_tagged_media` for a kind-9 message that carries both uploaded
+attachments and app tags, such as an inline reply with custom emoji. Pass
+the references in display order with their upload epoch identities. Supply
+any reply references as application tags, as with `send_tagged_media`. MDK
+generates the `imeta` tags from the references. Replay a token through the same
+command with the original payload. This call leaves the composer draft alone.
+
 Use `submit_thread_message` for a NIP-22 comment. Pass the parent message ID,
 text, already-uploaded attachment references in display order, and application
 tags. MDK resolves the root from the parent's timeline row and builds the
@@ -27,6 +34,22 @@ a restart does not send an interrupt twice. A 1202 has no timeline row, so it ge
 no optimistic bubble and steps 3 and 4 below do not apply to it. Allocate its token
 as in step 1. `local_send_status` reports its admission and send attempt, not a later
 delivery confirmation.
+
+`send_custom_event_to_members_with_client_token` adds an audience check for an
+app-defined event that must not reach unlisted accounts, such as a secret answer
+(kind 1202) to an agent question. Pass the allowed member accounts as 64-character hex
+account public keys, including the sending account's. The list limits accounts, not
+individual devices, and history delivery to a device linked later is governed separately.
+Case, order, and duplicates are ignored.
+Admission checks that the list is non-empty and valid hex; the engine checks the member
+accounts present in the selected encryption epoch right before encrypting. If an unlisted
+account is present in that epoch, the event is not sent and `local_send_status` settles to
+`RefusedNewMembers` (C state `4`) rather than failing admission synchronously (an account
+that joined and left before encryption does not cause refusal). The normalized member list
+is part of the request bound to
+`client_token`: retrying with the same accounts (regardless of case or order) returns the
+original acceptance, a different list with the same token is rejected, and retrying after
+`RefusedNewMembers` requires re-checking the group roster and using a fresh token.
 
 ## Host integration
 
@@ -153,6 +176,26 @@ token-bound request. Upload completion must precede message acceptance;
 does not abandon the owned upload task, but process restart before admission does
 not resume an upload.
 
+An attachment's key comes from the group's epoch at upload time. When the group
+has moved to another epoch or branch by the time the upload finishes, MDK
+encrypts the staged bodies again at the current epoch and uploads them again,
+up to twice, before it replies or sends, under the same server rules as the first
+upload. The returned references, and a `send` message, then use the epoch current
+when the upload finished. When a ReInit replaced the group meanwhile and this
+device has joined the successor, that is the successor's current epoch, and the
+references and the message belong to the successor. Each re-upload uses a fresh
+Blossom upload key for each new ciphertext, and `processed_bytes` keeps its
+maximum meanwhile. A commit still held in convergence when the upload finishes
+is not seen then; admission can apply it and reject the references in the same call.
+
+Each uploaded attachment holds a staging row until a message admits it or the
+row expires after seven days, and an account with 256 such rows refuses further
+uploads. A host that uploads with `send=false` and then decides not to admit the
+references, after a Cancel or a refusal it will not retry, releases them with
+`abandon_uploaded_media`. References a pending or engine-owned message already
+owns keep their staging, so the call is safe for references a send may have
+admitted. Keep the references of a refusal you will retry.
+
 While the submission and its upload receipt are retained, retrying with the
 same caption, reply, application tags, upload endpoint, and ordered attachment
 metadata and bytes returns the original references and acceptance without
@@ -163,18 +206,27 @@ A changed request conflicts with a retained token. File-backed retries still
 require the original bytes. Use
 `local_send_status` to check admission without reopening the attachment sources
 or to reconcile tokens admitted by versions that did not store an upload receipt.
-Media references remain epoch-bound and
-can be rejected if the group changes before engine acceptance: the send fails
-with `MediaReferenceStaleEpoch` (upload the file again; a rejected submission
-needs freshly prepared references and a new token) or, while the group's epoch
-is unsettled, `MediaReferenceEpochUnsettled` (sync and send again).
+Media references remain epoch-bound. When the group keeps changing through both
+re-uploads, the upload itself fails with `MediaReferenceStaleEpoch`, with or
+without `send`, before any submission is recorded, so its token stays unused.
+When the group changes after the upload finished and before engine acceptance,
+including a commit still held in convergence at that moment, admission rejects
+the references with `MediaReferenceStaleEpoch` (upload the file again; a
+rejected submission needs freshly prepared references and a new token).
+Admission compares each reference with the group's stored epoch number; the
+epoch-pinned engine send runs after it, so a refusal there, for an unsettled
+epoch or a branch change at the same number, is reported by
+`local_send_status` as `Rejected`, which does not say why, rather than returned
+by the call.
 
 ## Captured ordinary-media drafts
 
 Use `send_prepared_media_with_client_token` for an uploaded ordinary-media
 snapshot. Pass its captured caption, ordered references, stable client token and
-optional original draft revision. The method has no reply target; use revisioned
-draft admission for replied media.
+optional original draft revision. For replied media, use
+`send_prepared_media_reply_with_client_token` with the captured reply target: it
+adds the `e` and `q` tags of `reply_to_message_with_client_token` and, like that
+method, refuses only a blank target.
 
 If that revision is still current, admission validates the caption, reply,
 ordered name/type descriptors and each attachment's plaintext SHA-256, then
@@ -200,7 +252,9 @@ that already completed is left unreferenced on the server. Dropping the host's
 wait is not cancellation. Once admission starts it is not interruptible, even
 before durable acceptance returns; use `local_send_status` and timeline delivery
 as for any token-bound send. File-backed uploads have no fixed worker-response
-timeout; per-endpoint network deadlines still apply.
+timeout; per-endpoint network deadlines still apply. Byte uploads allow up to
+48 minutes for the outer worker-response wait so epoch-change re-uploads fit
+within the deadline.
 
 ## Conversation windows and draft cost
 

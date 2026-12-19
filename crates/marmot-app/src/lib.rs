@@ -18,10 +18,15 @@ use cgka_traits::agent_text_stream::{
     AGENT_TEXT_STREAM_QUIC_RECEIVE_CAPABILITY, AGENT_TEXT_STREAM_QUIC_RECEIVE_FEATURE,
 };
 use cgka_traits::app_components::{
-    ACCOUNT_DEVICES_COMPONENT_ID, AGENT_TEXT_STREAM_QUIC_COMPONENT_ID, DEVICE_ROSTER_COMPONENT_ID,
-    NostrRoutingV1, default_group_components,
+    ACCOUNT_DEVICES_COMPONENT_ID, ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
+    AGENT_TEXT_STREAM_QUIC_COMPONENT_ID, DEVICE_ROSTER_COMPONENT_ID, GROUP_REINIT_COMPONENT_ID,
+    LEAF_INSTANCE_COMPONENT_ID, NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID, NostrRoutingV1,
+    default_group_components,
 };
-#[allow(deprecated)]
+#[expect(
+    deprecated,
+    reason = "re-exports the deprecated component ids so hosts keep compiling"
+)]
 pub use cgka_traits::app_components::{
     GROUP_ADMIN_POLICY_COMPONENT, GROUP_ADMIN_POLICY_COMPONENT_ID, GROUP_AVATAR_URL_COMPONENT_ID,
     GROUP_BLOSSOM_IMAGE_COMPONENT, GROUP_BLOSSOM_IMAGE_COMPONENT_ID,
@@ -37,9 +42,10 @@ use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MARMOT_APP_EVENT_KIND_G
 use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, RequirementLevel};
 use cgka_traits::engine::{GroupEvent, KeyPackage};
 use cgka_traits::storage::{
-    DisbandRequestStatus, DisbandRequestStorage, DisbandTombstoneStorage, KeyPackageBundleStorage,
-    LeaveRequestStorage, MaintenanceStorage,
+    DisbandRequestStatus, DisbandTombstoneStorage, KeyPackageBundleStorage, MaintenanceStorage,
 };
+#[cfg(test)]
+use cgka_traits::storage::{DisbandRequestStorage, LeaveRequestStorage};
 use cgka_traits::transport::{TransportEnvelope, TransportMessage};
 use cgka_traits::{
     GroupId, MemberId, MessageId, TransportEndpoint, TransportGroupSubscription,
@@ -87,7 +93,8 @@ mod client;
 mod config;
 mod deployment;
 pub use deployment::{
-    MarmotDeployment, NEUTRAL_KEYCHAIN_SERVICE_NAME, OpenRankingProvider, RelayEventLimit,
+    MarmotDeployment, NEUTRAL_KEYCHAIN_SERVICE_NAME, OpenRankingProvider, PushServerKem,
+    RelayEventLimit,
 };
 pub mod conversation_presentation;
 mod conversions;
@@ -114,6 +121,11 @@ mod image_inspect;
 mod invite_deliveries;
 mod invite_plans;
 mod key_package_records;
+mod link_safety;
+pub use link_safety::{
+    LinkConfirmationReason, LinkDisplayHost, LinkVerdict, markdown_autolink_verdict,
+    markdown_link_verdict,
+};
 #[cfg(test)]
 mod local_open_test_gate;
 mod media;
@@ -142,6 +154,7 @@ mod projection;
 mod relay_caps;
 mod relay_event_limits;
 mod relay_health;
+mod relay_list_replication;
 mod root_closers;
 mod root_runtime_lease;
 mod runtime;
@@ -165,6 +178,11 @@ pub use cgka_traits::EventSizeClass;
 pub use cgka_traits::engine::{
     SupersededIntentKind, SupersededIntentOutcome, SupersededIntentReport,
 };
+pub use cgka_traits::peeler::WelcomeReceivePolicy;
+pub use cgka_traits::push_notifications::{
+    PUSH_ENCRYPTED_TOKEN_V2_LEN, PUSH_NOTIFICATIONS_V2_CAPABILITY,
+    PUSH_NOTIFICATIONS_V2_EXTENSION_TYPE, PUSH_NOTIFICATIONS_V2_FEATURE, PUSH_V2_KEM_ID,
+};
 pub use emoji_sets::{
     AppEmojiSet, AppEmojiSetAsset, AppEmojiSetCover, AppEmojiSetEmoji, AppEmojiSetInstallResult,
     AppEmojiSetSyncResult, AppEmojiSkip, AppEmojiSkipReason, AppInstalledCustomEmoji,
@@ -175,11 +193,15 @@ pub use emoji_sets::{
     parse_emoji_set_input,
 };
 use external_signer::{AccountSigner, RegisteredExternalSigner};
-pub use external_signer::{EXTERNAL_SIGNER_REJECTED, ExternalAccountSigner};
+pub use external_signer::{
+    EXTERNAL_SIGNER_REJECTED, EXTERNAL_SIGNER_UNANSWERED, ExternalAccountSigner,
+};
 pub(crate) use groups::AppGroupImageInput;
 pub use marmot_session::{
-    AccountError, AccountIdentityProofRequest, AccountIdentityProofSigner, MaintenanceTiming,
-    OversizedArtifact, OversizedEvent, SessionError,
+    AccountError, AccountIdentityProofRequest, AccountIdentityProofSigner,
+    AccountIdentityProofV3ClassicalSigner, AccountIdentityProofV3Request,
+    AccountIdentityProofV3Signer, MaintenanceTiming, MlDsa44ProofKeyPair, OversizedArtifact,
+    OversizedEvent, ReInitAutoUpgradeTiers, SessionError,
 };
 pub use root_runtime_lease::{MARMOT_ROOT_RUNTIME_LOCK_FILE, MarmotRootRuntimeLease};
 use runtime::account_worker::{AccountOpenProgress, AccountStartupProgress, AccountStartupStage};
@@ -251,10 +273,45 @@ pub use cgka_traits::{
 pub use client::AppClient;
 #[cfg(not(any(test, feature = "test-support")))]
 pub(crate) use client::AppClient;
+pub use client::{
+    ExternalTreeInviteAcceptOutcome, ExternalTreeInviteHost, PendingExternalTreeInvite,
+};
 
+/// Post-quantum app wire parsers (`marmot-push-v2`, kind `478` PQ seed, and
+/// kind `473` `HistoryDelivery`). Exposed for `test-support` harnesses.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use client::account_pq_seed::{
+    SeedMessage as AccountPqSeedMessage, decode as decode_account_pq_seed,
+    encode as encode_account_pq_seed,
+};
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub use groups::decode_received_event;
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use history_delivery::{DeliveredBundle, HistoryDelivery, MAX_HISTORY_DELIVERY_CONTENT_BYTES};
+/// Header checks that run on fetched image bytes before any tap: sticker and
+/// custom-emoji assets, and avatars. Exposed for the fuzz harness (mdk#4221).
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use image_inspect::{ImageRejection, InspectedImage, inspect_image};
+/// The attachment-type sniffer that judges every received attachment's bytes,
+/// in memory and through a reader. Exposed for the fuzz harness (mdk#4221).
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use media::attachment_type::{Sniffed, sniff, sniff_bytes};
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use media::avatar::validate as validate_avatar_image;
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use notifications::push_v2::{
+    GroupPushTokenRecordV2, PUSH_V2_MAX_NOTIFICATION_TRIGGER_B64_LEN,
+    PUSH_V2_MAX_NOTIFICATION_TRIGGER_BYTES, PushGossipActionV2, PushTokenRemovalRecordV2,
+    parse_encrypted_token_v2_header, parse_notification_trigger_parts_v2,
+    parse_notification_trigger_rumor_v2, parse_push_gossip_v2, parse_push_repair_ask_v2,
+};
 
 /// How many account read-state publishes the test oracle checked in this
 /// process (mdk#3273). The oracle runs only in marmot-app's own tests, so a
@@ -283,11 +340,15 @@ pub use client::device_group::ConfirmedDeviceLink;
 pub use client::device_group::{LinkedDevice, LinkedDeviceStatus};
 pub use client::device_pairing::{
     ChatClosedToLinkedDevices, ChatClosedToLinkedDevicesReason, DeviceGroupMoveSibling,
-    DeviceGroupMoveState, DeviceGroupMoveView, DeviceLinkChoices, DeviceLinkEmoji,
-    DeviceLinkEndReason, DeviceLinkOp, DeviceLinkPrompt, DeviceLinkPromptState, DeviceLinkSnapshot,
-    LinkChatProgress, NewDeviceLinkState,
+    DeviceGroupMoveState, DeviceGroupMoveView, DeviceLinkAttempt, DeviceLinkAttemptState,
+    DeviceLinkChoices, DeviceLinkEmoji, DeviceLinkEndReason, DeviceLinkOp, DeviceLinkPrompt,
+    DeviceLinkPromptState, DeviceLinkSnapshot, LinkChatProgress, NewDeviceLinkState,
+};
+pub use client::device_security::{
+    DeviceGroupDeviceKey, DeviceGroupSecurity, DeviceSecurityStatus, KeyPackageSlotStatus,
 };
 pub use client::history_imports::{ChatHistoryImport, ChatHistoryImportState};
+pub use client::peer_pq_keys::{PeerPqKeyAlert, PeerPqKeyAlertSource};
 pub use client::sign_ins::{SignInResponse, UnrecognizedSignIn, UnrecognizedSignInState};
 pub(crate) use client::{ConvergenceScheduleState, EpochBackfillRunOutcome};
 pub use config::{
@@ -307,15 +368,16 @@ pub use groups::{
     AppAccountDevicesActivation, AppAccountDevicesBlock, AppAccountDevicesBlocker,
     AppAccountDevicesReadiness, AppBlobEndpoint, AppCreateGroupOptions, AppDisbandFailureReason,
     AppDisbandRequest, AppGroupAdminPolicyComponent, AppGroupAvatarUrlComponent,
-    AppGroupConversationSnapshot, AppGroupEncryptedMediaComponent,
+    AppGroupConversationSnapshot, AppGroupEncryptedMediaComponent, AppGroupEncryptionStatus,
     AppGroupHydrationQuarantineReason, AppGroupImageComponent, AppGroupLifecycleState,
     AppGroupMemberIds, AppGroupMemberRecord, AppGroupMessageRetentionComponent, AppGroupMlsState,
     AppGroupNostrRoutingComponent, AppGroupOpaqueComponent, AppGroupProfileComponent,
     AppGroupRecord, AppGroupRoster, AppGroupRosterMember, AppGroupSystemEvent,
     AppInitialGroupImage, AppPreparedGroupImageUpload, AppPreparedGroupImageUploadState,
-    AppPriorNostrRoute, AppProtocolProfile, AppQuarantinedGroup, DirectConversationOptions,
-    GroupRecoveryStatus, GroupRejoinInvitation, GroupSystemEventProvenance,
-    MAX_GROUP_MEMBER_IDS_PAGE_SIZE, PendingGroupInvite, group_system_event_from_message,
+    AppPriorNostrRoute, AppProtocolProfile, AppQuarantinedGroup, AppReInitSuccessorStatus,
+    DirectConversationOptions, GroupRecoveryStatus, GroupRejoinInvitation,
+    GroupSystemEventProvenance, MAX_GROUP_MEMBER_IDS_PAGE_SIZE, PendingGroupInvite,
+    REINIT_SUCCESSOR_NOTICE_DELAY_SECS, group_system_event_from_message,
 };
 pub use ids::{
     account_id_hex_from_ref, nprofile_for_account_id, npub_for_account_id, validate_relay_urls,
@@ -325,10 +387,10 @@ pub use invite_deliveries::{
     WelcomeDeliveryState, WelcomeRelayCounts,
 };
 pub use invite_plans::{
-    AppInviteMembersOutcome, AppInvitePlan, AppInvitePlanBatch, AppInvitePlanHoldReason,
-    AppInvitePlanInFlight, AppInvitePlanInFlightState, AppInvitePlanMember,
-    AppInvitePlanMemberFailure, AppInvitePlanMemberStatus, AppInvitePlanSource,
-    AppInvitePlanStatus, AppInviteTreeMode,
+    AppExpiredInvitation, AppInviteMembersOutcome, AppInvitePlan, AppInvitePlanBatch,
+    AppInvitePlanHoldReason, AppInvitePlanInFlight, AppInvitePlanInFlightState,
+    AppInvitePlanMember, AppInvitePlanMemberFailure, AppInvitePlanMemberStatus,
+    AppInvitePlanSource, AppInvitePlanStatus, AppInviteTreeMode,
 };
 pub use marmot_observability::{
     AppPerformanceOperationSnapshot, AppPerformanceSnapshot, AppPerformanceTelemetry,
@@ -347,6 +409,10 @@ pub use marmot_observability::{
     audit_otlp_sender, build_export_batch, build_export_batch_with_app_performance, metric_names,
     product_analytics, product_count_bucket, product_duration_bucket,
 };
+pub use media::attachment_type::{
+    AttachmentDeclaredMatch, AttachmentKind, AttachmentOpenClass, AttachmentVerification,
+    display_file_name,
+};
 pub use media::file_transfer::{
     MAX_FILE_MEDIA_CIPHERTEXT_BYTES, MediaFileTransferControl, MediaFileUploadAttachmentRequest,
     MediaFileUploadRequest,
@@ -357,7 +423,7 @@ pub use media::{
     MAX_GROUP_IMAGE_BYTES, MAX_GROUP_IMAGE_DIMENSION, MAX_GROUP_IMAGE_PIXELS,
     MediaAttachmentOutcome, MediaAttachmentReference, MediaAttachmentRejection,
     MediaAttachmentRejectionKind, MediaDownloadResult, MediaLocator, MediaUploadAttachmentRequest,
-    MediaUploadAttachmentResult, MediaUploadRequest, MediaUploadResult, download_profile_image,
+    MediaUploadAttachmentResult, MediaUploadRequest, MediaUploadResult,
     media_attachment_from_imeta_tag, media_attachment_outcomes_from_media_json,
     media_attachment_outcomes_from_tags, parse_media_attachment,
 };
@@ -382,6 +448,9 @@ pub use nostr_directory::{
     UserDirectorySearchResult, UserProfileMetadata, UserSearchParams, UserSearchSubscription,
     UserSearchUpdate, sort_user_search_results,
 };
+pub use nostr_directory::{
+    DecodedReference, ReferenceContext, ReferenceDecodeError, ReferenceTarget, decode_reference,
+};
 pub(crate) use nostr_directory::{KIND_NOSTR_CONTACT_LIST, KIND_NOSTR_METADATA};
 pub use nostr_directory::{
     MAX_PUBLIC_EVENT_REFERENCES, PublicEventPreview, PublicEventPreviewRead,
@@ -391,6 +460,11 @@ pub(crate) use nostr_directory::{
 };
 pub use nostr_secret::is_nostr_secret;
 pub use nostr_verification::verify_public_nostr_event_json;
+pub use notifications::push_v2::{
+    PUSH_V2_SERVER_KEM_PK_LEN, PUSH_V2_SERVER_KEY_ID_LEN, PUSH_VERSION_V2,
+    build_notification_gift_wrap_v2, build_notification_rumor_content_v2, encrypted_push_token_v2,
+    push_v2_server_key_id,
+};
 pub use notifications::{
     BackgroundNotificationCollection, ChatNotificationSettings, GroupPushDebugInfo,
     GroupPushTokenDebugEntry, GroupPushTokenRecord, KIND_MARMOT_NOTIFICATION_RUMOR,
@@ -400,8 +474,9 @@ pub use notifications::{
     NotificationTrafficClass, NotificationTrigger, NotificationUpdate, NotificationUser,
     NotificationWakeSource, PUSH_ENCRYPTED_TOKEN_LEN, PUSH_VERSION, PushPlatform, PushRegistration,
     PushRegistrationShareOutcome, PushRegistrationShareStatus, PushRegistrationSyncResult,
-    build_notification_gift_wrap, build_notification_rumor_content, encrypted_push_token,
-    parse_provider_token, push_token_fingerprint,
+    PushServerKemConfig, build_notification_gift_wrap, build_notification_rumor_content,
+    encrypted_push_token, local_push_token_fingerprint, parse_provider_token,
+    push_token_fingerprint,
 };
 pub use profile_pseudonyms::{default_profile_pseudonym, random_profile_pseudonym};
 pub use relay_health::{
@@ -487,14 +562,17 @@ fn chat_pin_error_from_storage(error: storage_sqlite::ChatPinError) -> AppError 
 }
 
 use conversions::{
-    account_group_push_token_from_app, account_push_registration_from_app,
-    account_state_from_stored, app_group_from_stored_group, app_message_record_from_stored,
+    account_group_push_token_from_app, account_group_push_token_v2_from_app,
+    account_push_registration_from_app, account_push_server_kem_config_from_app,
+    account_push_token_tombstone_v2_from_app, account_state_from_stored,
+    app_group_from_stored_group, app_message_record_from_stored,
     chat_notification_settings_from_account, group_push_token_from_account,
     normalize_relay_telemetry_settings, notification_settings_from_account,
-    pending_push_registration_removal_from_account, relay_telemetry_settings_from_storage,
-    relay_telemetry_settings_to_storage, stored_app_event_from_message_record,
-    stored_app_event_from_projection, stored_push_registration_from_account,
-    stored_state_from_account_state,
+    pending_push_registration_removal_from_account, push_server_kem_config_from_account,
+    relay_telemetry_settings_from_storage, relay_telemetry_settings_to_storage,
+    stored_app_event_from_message_record, stored_app_event_from_projection,
+    stored_group_push_token_v2_from_account, stored_push_registration_from_account,
+    stored_push_token_tombstone_v2_from_account, stored_state_from_account_state,
 };
 use ids::parse_account_id_hex;
 use key_package_records::{
@@ -627,9 +705,10 @@ impl Nip46Adoption {
 }
 
 #[derive(Default)]
-struct Nip46Adoptions {
+pub(crate) struct Nip46Adoptions {
     closed: bool,
     active: Vec<Nip46Adoption>,
+    removing: HashMap<String, usize>,
 }
 
 #[derive(Clone)]
@@ -642,15 +721,105 @@ impl MarmotApp {
     pub(crate) fn inner_mut(&mut self) -> &mut MarmotAppInner {
         Arc::make_mut(&mut self.inner)
     }
+
+    /// Send ratchet trees by reference above `bytes`, so a test reaches an
+    /// external tree without a 1 MiB Welcome.
+    #[cfg(test)]
+    pub(crate) fn with_ratchet_tree_inline_threshold_for_test(mut self, bytes: usize) -> Self {
+        self.inner_mut().test_ratchet_tree_inline_threshold_bytes = Some(bytes);
+        self
+    }
+
+    /// The serialized Welcome size above which an invite whose invitees all
+    /// support `0xf2e1` sends its ratchet tree by reference.
+    pub(crate) fn ratchet_tree_inline_threshold_bytes(&self) -> usize {
+        #[cfg(test)]
+        if let Some(bytes) = self.inner.test_ratchet_tree_inline_threshold_bytes {
+            return bytes;
+        }
+        cgka_traits::ratchet_tree_reference::RATCHET_TREE_INLINE_THRESHOLD_BYTES
+    }
 }
 
 const _: () = assert!(std::mem::size_of::<MarmotApp>() == std::mem::size_of::<usize>());
 
+type AccountStorages = HashMap<String, SqliteAccountStorage>;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TimelineReadRevision {
+    prune: u64,
+    lineage: u64,
+}
+
+struct TimelineReadPolicy {
+    block_commit: Arc<tokio::sync::Mutex<()>>,
+    prune_commit: RwLock<()>,
+    prune_done: tokio::sync::Notify,
+    revision: tokio::sync::watch::Sender<TimelineReadRevision>,
+}
+
+impl Default for TimelineReadPolicy {
+    fn default() -> Self {
+        Self {
+            block_commit: Default::default(),
+            prune_commit: Default::default(),
+            prune_done: Default::default(),
+            revision: tokio::sync::watch::Sender::new(TimelineReadRevision::default()),
+        }
+    }
+}
+
+impl TimelineReadPolicy {
+    fn revision(&self) -> TimelineReadRevision {
+        *self.revision.borrow()
+    }
+
+    fn subscribe(&self) -> tokio::sync::watch::Receiver<TimelineReadRevision> {
+        self.revision.subscribe()
+    }
+
+    fn pin_before_pruning(&self) -> std::sync::RwLockReadGuard<'_, ()> {
+        self.prune_commit
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    async fn pin_for_publication(&self) -> std::sync::RwLockReadGuard<'_, ()> {
+        loop {
+            let done = self.prune_done.notified();
+            match self.prune_commit.try_read() {
+                Ok(guard) => return guard,
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => return poisoned.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+            done.await;
+        }
+    }
+
+    fn commit_timeline_change<T>(&self, apply: impl FnOnce() -> T) -> T {
+        struct WakeOnDrop<'a>(&'a tokio::sync::Notify);
+        impl Drop for WakeOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.notify_waiters();
+            }
+        }
+
+        // Drop the lock before waking publishers, even on an error.
+        let _wake = WakeOnDrop(&self.prune_done);
+        let _commit = self
+            .prune_commit
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        apply()
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct MarmotAppInner {
     pub(crate) block_list_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    timeline_read_policies: Arc<Mutex<HashMap<String, Arc<TimelineReadPolicy>>>>,
     pub(crate) moderation_reports: Arc<moderation_reports::ModerationReportState>,
-    pub(crate) block_list_updates: Arc<tokio::sync::watch::Sender<u64>>,
+    pub(crate) block_list_updates: Arc<tokio::sync::watch::Sender<HashMap<Vec<u8>, u64>>>,
     /// The Welcome waves whose relay tasks run, across this app's clients:
     /// runtime shutdown keeps the relay plane up for them (mdk#3466 L3).
     pub(crate) welcome_waves_in_flight: client::welcome_waves::WelcomeWavesInFlight,
@@ -668,6 +837,8 @@ pub(crate) struct MarmotAppInner {
     /// Account setup and signer handoff share one guard across runtime handles.
     pub(crate) onboarding_transactions:
         Arc<Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>>,
+    /// Bound blocking wipes per app without making one account wait behind another.
+    pub(crate) forget_slots: Arc<tokio::sync::Semaphore>,
     /// Latched as soon as [`MarmotApp::close_storage`] starts. Every database
     /// accessor checks it so a late call cannot silently reopen a database
     /// while terminal close is in progress or after it completes.
@@ -695,7 +866,7 @@ pub(crate) struct MarmotAppInner {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) unvouched_relay_replies: bool,
     pub(crate) config: MarmotAppConfig,
-    pub(crate) account_storages: Arc<Mutex<HashMap<String, SqliteAccountStorage>>>,
+    pub(crate) account_storages: Arc<Mutex<AccountStorages>>,
     /// Per account, when an open of its database last applied a migration;
     /// see [`MarmotApp::account_open_progress`].
     pub(crate) account_open_progress: Arc<Mutex<HashMap<String, Arc<AccountOpenProgress>>>>,
@@ -737,6 +908,8 @@ pub(crate) struct MarmotAppInner {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) test_relay_client: Option<Arc<dyn NostrRelayClient>>,
     #[cfg(test)]
+    pub(crate) test_blossom_transport: Option<crate::media::BlossomHttpTransport>,
+    #[cfg(test)]
     pub(crate) audit_v5_peel_slot: Option<(String, Arc<Mutex<client::audit_v5_probe::PeelSlot>>)>,
     /// Fail every client's durable unlink mark, as a full or read-only disk
     /// would. The runtime's own mark as it deactivates still lands.
@@ -748,11 +921,22 @@ pub(crate) struct MarmotAppInner {
     /// place of about 30 seconds.
     #[cfg(test)]
     pub(crate) test_sign_out_leaving_wait: Arc<Mutex<Option<Duration>>>,
+    #[cfg(test)]
+    pub(crate) extra_supported_app_components: Vec<u16>,
+    /// In place of
+    /// [`cgka_traits::ratchet_tree_reference::RATCHET_TREE_INLINE_THRESHOLD_BYTES`],
+    /// so a test reaches
+    /// an external ratchet tree with a small group.
+    #[cfg(test)]
+    pub(crate) test_ratchet_tree_inline_threshold_bytes: Option<usize>,
     pub(crate) shared_storage: Arc<Mutex<Option<SqliteSharedStorage>>>,
     pub(crate) presentation_signals: Arc<chat_presentation::signals::PresentationSignals>,
     /// Live KeyPackages of this app's accounts that their clients have not
     /// checked for new sign-ins yet (mdk#2628 3.2).
     pub(crate) sign_in_nudges: Arc<client::sign_ins::SignInNudges>,
+    /// Bumped when stitched app `ReInit` continuity advances or resets so
+    /// filtered runtime subscriptions avoid checking SQLite on unrelated traffic.
+    pub(crate) reinit_lineage_generation: Arc<std::sync::atomic::AtomicU64>,
     /// Changes the account workers do not otherwise see that can make
     /// device-group maintenance owed: a sign-in nudge or a small-state edit
     /// (mdk#3265).
@@ -782,6 +966,10 @@ pub(crate) struct MarmotAppInner {
     /// In-memory view of the persisted per-kind authoring floors; see
     /// `sign_replaceable_identity_event`.
     pub(crate) replaceable_identity_created_at: Arc<Mutex<HashMap<(String, u64), u64>>>,
+    /// Relay-list replication's pass backoff, in memory so every start reads
+    /// back once. Its lock serializes every change to the replication record.
+    pub(crate) relay_list_replication:
+        Arc<Mutex<relay_list_replication::RelayListReplicationState>>,
     /// Per-account serialization for public sticker-pack/install mutations.
     /// The mutex values are lifecycle-only; protocol truth and pending intent
     /// remain in the account SQLCipher database.
@@ -1081,7 +1269,7 @@ impl From<AppError> for SyncFailure {
 /// two-field struct remains constructible by downstream callers.
 #[derive(Debug)]
 pub(crate) struct ClassifiedSyncFailure {
-    pub(crate) partial_summary: SyncSummary,
+    pub(crate) partial_summary: Box<SyncSummary>,
     pub(crate) source: AppError,
     classification: marmot_observability::SyncFailureClassification,
 }
@@ -1094,7 +1282,7 @@ impl ClassifiedSyncFailure {
     ) -> Self {
         let error_class = source.sync_error_class();
         Self {
-            partial_summary,
+            partial_summary: Box::new(partial_summary),
             source,
             classification: marmot_observability::SyncFailureClassification::new(
                 failure_stage,
@@ -1111,7 +1299,7 @@ impl ClassifiedSyncFailure {
 impl From<ClassifiedSyncFailure> for SyncFailure {
     fn from(failure: ClassifiedSyncFailure) -> Self {
         Self {
-            partial_summary: failure.partial_summary,
+            partial_summary: *failure.partial_summary,
             source: failure.source,
         }
     }
@@ -1831,9 +2019,13 @@ impl MarmotApp {
     /// caller sees a change by comparing a known read with the caps it
     /// planned with. An unknown read means no information, not a change: a
     /// failed fetch reads as unknown until a later one succeeds.
-    // The recovery runner reads the cache through its host; this is the
-    // app-level read the dial-gate tests pin.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the recovery runner reads the cache through its host; only dial-gate tests read it here"
+        )
+    )]
     pub(crate) async fn relay_caps(
         &self,
         endpoint: &str,
@@ -1945,10 +2137,13 @@ impl MarmotApp {
     /// fixtures that opt out.
     pub(crate) fn vouches_for_relay_replies(&self) -> bool {
         #[cfg(any(test, feature = "test-support"))]
-        if self.inner.unvouched_relay_replies {
-            return false;
+        {
+            !self.inner.unvouched_relay_replies
         }
-        true
+        #[cfg(not(any(test, feature = "test-support")))]
+        {
+            true
+        }
     }
 
     pub fn telemetry_install_id(&self) -> Result<String, AppError> {
@@ -1995,11 +2190,6 @@ impl MarmotApp {
         relay_urls: Vec<String>,
         mut config: MarmotAppConfig,
     ) -> Self {
-        // Unit tests skip SQLCipher's memory security and full fsync, which
-        // made up most of their run time. They change nothing a test here
-        // observes; storage-sqlite's own tests pin the production settings.
-        #[cfg(test)]
-        storage_sqlite::relax_storage_for_test_process();
         // These relay-only constructors are dev/test entry points (production
         // opens through `with_relays_and_account_home*`). Explicit test-policy
         // builds default them to instant settlement so multi-client tests are
@@ -2008,103 +2198,13 @@ impl MarmotApp {
         {
             config.dev_settlement_quiescence_ms = Some(0);
         }
-        // `deployment` is a public field, so a struct literal can skip
-        // `with_deployment`; normalize once where the app keeps it.
-        config.deployment = config.deployment.normalize();
-        let root = root.as_ref().to_path_buf();
-        let relay_plane = MarmotRelayPlane::runtime_default_with_relay_safety(
-            APP_RUNTIME_RELAY_REBUILD_LOOKBACK,
-            config.relay_safety_policy(),
-        );
-        marmot_observability::hand_in_http_builder(network_proxy::http_builder);
-        let product_analytics = marmot_observability::ProductRecorder::default();
-        marmot_observability::wiring::silence(
-            &product_analytics,
-            config.usage_diagnostics_silent
-                || config.cursor_persistence == CursorPersistence::Frozen,
-        );
-        Self {
-            inner: Arc::new(MarmotAppInner {
-                #[cfg(test)]
-                notification_dispatches: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                account_home: AccountHome::open(&root),
-                root,
-                root_runtime_lease: Arc::new(Mutex::new(None)),
-                onboarding_transactions: Arc::default(),
-                storage_closed: Arc::new(AtomicBool::new(false)),
-                storage_close_completed: Arc::new(AtomicBool::new(false)),
-                storage_lifecycle: Arc::new(RwLock::new(())),
-                root_closers: root_closers::RootClosers::default(),
-                audit_export_lifecycle: audit_export_lifecycle::AuditExportLifecycle::default(),
-                relay_urls,
-                relay_plane,
-                relay_caps: relay_caps::RelayCapsCache::default(),
-                #[cfg(any(test, feature = "test-support"))]
-                unvouched_relay_replies: false,
-                config,
-                block_list_locks: Arc::default(),
-                moderation_reports: Arc::default(),
-                block_list_updates: Arc::new(tokio::sync::watch::channel(0).0),
-                welcome_waves_in_flight: Default::default(),
-                account_storages: Arc::new(Mutex::new(HashMap::new())),
-                account_open_progress: Arc::default(),
-                account_media_stores: Arc::new(Mutex::new(HashMap::new())),
-                legacy_media_migrations: Arc::default(),
-                close_registry: Default::default(),
-                account_session_owners: Arc::new(Mutex::new(HashSet::new())),
-                directory_caches: Arc::new(Mutex::new(HashMap::new())),
-                directory_state: nostr_directory::DirectoryState::default(),
-                future_dated_directory_cache_cleaned: Arc::new(AtomicBool::new(false)),
-                legacy_directory_cache_checked: Arc::new(AtomicBool::new(false)),
-                legacy_directory_cache_migration_lock: Arc::new(Mutex::new(())),
-                #[cfg(test)]
-                directory_test_clock: None,
-                #[cfg(test)]
-                chat_list_virtual_clock: None,
-                #[cfg(test)]
-                directory_cache_open_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                #[cfg(test)]
-                directory_handle_acquire_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                #[cfg(test)]
-                local_open_gates: local_open_test_gate::LocalOpenGates::default(),
-                #[cfg(test)]
-                legacy_projection_open_hook: Arc::new(Mutex::new(None)),
-                #[cfg(test)]
-                inventory_snapshot_between_reads: Arc::new(Mutex::new(None)),
-                #[cfg(any(test, feature = "test-support"))]
-                test_relay_client: None,
-                #[cfg(test)]
-                audit_v5_peel_slot: None,
-                #[cfg(test)]
-                test_fail_unlink_mark: Arc::default(),
-                #[cfg(test)]
-                test_fail_runner_preparation: Arc::default(),
-                #[cfg(test)]
-                test_sign_out_leaving_wait: Arc::default(),
-                shared_storage: Arc::new(Mutex::new(None)),
-                presentation_signals: Arc::new(Default::default()),
-                sign_in_nudges: Arc::new(Default::default()),
-                device_group_wakes: Arc::new(Default::default()),
-                unlinked_publish_stops: Arc::default(),
-                signing_out_accounts: Arc::default(),
-                account_state_ready: Arc::new(Mutex::new(HashSet::new())),
-                chat_list_projection_warmed: Arc::new(Mutex::new(HashSet::new())),
-                chat_list_projection_stale: Arc::default(),
-                audit_log_source: Arc::default(),
-                audit_recorders: Arc::default(),
-                product_analytics,
-                startup_diagnostics: Default::default(),
-                external_signers: Arc::new(Mutex::new(HashMap::new())),
-                nip46_owner: Arc::new(()),
-                nip46_sessions: Arc::default(),
-                nip46_adoptions: Arc::default(),
-                public_indexer_copy_tasks: Arc::new(Mutex::new(PublicIndexerCopyTasks::default())),
-                replaceable_identity_created_at: Arc::new(Mutex::new(HashMap::new())),
-                sticker_mutation_locks: Arc::new(Mutex::new(HashMap::new())),
-                emoji_set_mutation_locks: Arc::new(Mutex::new(HashMap::new())),
-                emoji_install_stop: tokio_util::sync::CancellationToken::new(),
-            }),
-        }
+        let root = root.as_ref();
+        Self::with_relays_and_account_home_and_config(
+            root,
+            relay_urls,
+            AccountHome::open(root),
+            config,
+        )
     }
 
     /// Constructor for tests and embeddings that coordinate root ownership
@@ -2139,7 +2239,9 @@ impl MarmotApp {
         account_home: AccountHome,
         mut config: MarmotAppConfig,
     ) -> Self {
-        // As in `with_relays_and_config`.
+        // Unit tests skip SQLCipher's memory security and full fsync, which
+        // made up most of their run time. They change nothing a test here
+        // observes; storage-sqlite's own tests pin the production settings.
         #[cfg(test)]
         storage_sqlite::relax_storage_for_test_process();
         // `deployment` is a public field, so a struct literal can skip
@@ -2163,6 +2265,7 @@ impl MarmotApp {
                 root: root.as_ref().to_path_buf(),
                 root_runtime_lease: Arc::new(Mutex::new(None)),
                 onboarding_transactions: Arc::default(),
+                forget_slots: Arc::new(tokio::sync::Semaphore::new(2)),
                 storage_closed: Arc::new(AtomicBool::new(false)),
                 storage_close_completed: Arc::new(AtomicBool::new(false)),
                 storage_lifecycle: Arc::new(RwLock::new(())),
@@ -2176,8 +2279,9 @@ impl MarmotApp {
                 unvouched_relay_replies: false,
                 config,
                 block_list_locks: Arc::default(),
+                timeline_read_policies: Arc::default(),
                 moderation_reports: Arc::default(),
-                block_list_updates: Arc::new(tokio::sync::watch::channel(0).0),
+                block_list_updates: Arc::new(tokio::sync::watch::channel(HashMap::new()).0),
                 welcome_waves_in_flight: Default::default(),
                 account_storages: Arc::new(Mutex::new(HashMap::new())),
                 account_open_progress: Arc::default(),
@@ -2207,6 +2311,8 @@ impl MarmotApp {
                 #[cfg(any(test, feature = "test-support"))]
                 test_relay_client: None,
                 #[cfg(test)]
+                test_blossom_transport: None,
+                #[cfg(test)]
                 audit_v5_peel_slot: None,
                 #[cfg(test)]
                 test_fail_unlink_mark: Arc::default(),
@@ -2214,9 +2320,14 @@ impl MarmotApp {
                 test_fail_runner_preparation: Arc::default(),
                 #[cfg(test)]
                 test_sign_out_leaving_wait: Arc::default(),
+                #[cfg(test)]
+                extra_supported_app_components: Vec::new(),
+                #[cfg(test)]
+                test_ratchet_tree_inline_threshold_bytes: None,
                 shared_storage: Arc::new(Mutex::new(None)),
                 presentation_signals: Arc::new(Default::default()),
                 sign_in_nudges: Arc::new(Default::default()),
+                reinit_lineage_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 device_group_wakes: Arc::new(Default::default()),
                 unlinked_publish_stops: Arc::default(),
                 signing_out_accounts: Arc::default(),
@@ -2233,6 +2344,7 @@ impl MarmotApp {
                 nip46_adoptions: Arc::default(),
                 public_indexer_copy_tasks: Arc::new(Mutex::new(PublicIndexerCopyTasks::default())),
                 replaceable_identity_created_at: Arc::new(Mutex::new(HashMap::new())),
+                relay_list_replication: Arc::default(),
                 sticker_mutation_locks: Arc::new(Mutex::new(HashMap::new())),
                 emoji_set_mutation_locks: Arc::new(Mutex::new(HashMap::new())),
                 emoji_install_stop: tokio_util::sync::CancellationToken::new(),
@@ -2556,6 +2668,11 @@ impl MarmotApp {
         let cursor_audit_placements = open.adapter.delivery_placement_counts();
         let audit = open.runtime.audit_recorder().clone();
         let audit_v5_enabled = marmot_forensics::ForensicRecorder::records_v5(&audit);
+        let sign_in_jitter = !open
+            .runtime
+            .maintenance_timing()
+            .contention_jitter_max
+            .is_zero();
         let mut client = AppClient {
             #[cfg(test)]
             test_after_checkpoint_save: None,
@@ -2612,6 +2729,7 @@ impl MarmotApp {
             invitation_work_held: false,
             invitations_settled: Vec::new(),
             device_group_work_changed: true,
+            open_network_maintenance_deferred: false,
             small_state_edited: false,
             device_group_retry_at: None,
             runtime: open.runtime,
@@ -2621,9 +2739,23 @@ impl MarmotApp {
             routing: open.routing,
             relay_plane: relay_plane.clone(),
             transport_signer: open.signer,
-            blossom_http_transport: crate::media::BlossomHttpTransport::new(
-                self.allow_loopback_blob_endpoints(),
-            ),
+            blossom_http_transport: {
+                #[cfg(test)]
+                {
+                    self.inner
+                        .test_blossom_transport
+                        .clone()
+                        .unwrap_or_else(|| {
+                            crate::media::BlossomHttpTransport::new(
+                                self.allow_loopback_blob_endpoints(),
+                            )
+                        })
+                }
+                #[cfg(not(test))]
+                {
+                    crate::media::BlossomHttpTransport::new(self.allow_loopback_blob_endpoints())
+                }
+            },
             state: open.state,
             seen_events_index,
             inbox_relay_checks: Default::default(),
@@ -2642,24 +2774,40 @@ impl MarmotApp {
             backup_restore: Box::default(),
             key_package_refresh_overdue: None,
             key_package_refresh_overdue_changed: true,
-            sign_in_schedule: Default::default(),
+            sign_in_schedule: client::sign_ins::SignInSchedule::new_startup(sign_in_jitter),
+            device_heartbeat_jitter: std::sync::Mutex::new(None),
             unrecognized_sign_ins_changed: true,
             observed_account_slot_ciphersuites: Default::default(),
             compromise_warning_changed: true,
+            peer_pq_key_alerts_changed: false,
+            pending_external_tree_invites_changed: false,
+            ended_pq_key_groups_swept: false,
             compromise_warning_gather_due: true,
             device_link_changed: true,
+            device_link_activity_changed: true,
             link_chat_progress: Box::default(),
+            link_chat_add_due_at: None,
+            link_chat_add_failed_until: HashMap::new(),
+            account_pq_seed: Box::default(),
             chat_history_imports_changed: true,
             history_imports_inputs: None,
             listed_history_imports: Vec::new(),
             device_unlinked: false,
             cursor_audit_placements,
             pending_projection_updates: Vec::new(),
+            pending_stitch_projection_updates: Vec::new(),
+            pending_stitch_retire_hops: Vec::new(),
+            pending_stitch_head_syncs: Vec::new(),
+            reinit_lineage_revision: 0,
             pending_applied_sync_summary: SyncSummary::default(),
             pending_applied_effects: Default::default(),
+            pending_settled_scrub_groups: Vec::new(),
+            pending_retention_prune_groups: Vec::new(),
+            pending_reinit_stitch_after_commit: false,
             retained_projection_failures: 0,
             pending_resumed_message_notifications: Default::default(),
             pending_push_leaf_reconciliations: Default::default(),
+            pending_push_v2_leaf_reconciliations: Default::default(),
             push_registration_share_queued: false,
             pending_member_add_push_shares: Default::default(),
             pending_own_add_push_snapshots: Default::default(),
@@ -2667,6 +2815,8 @@ impl MarmotApp {
             push_fetch_clock: client::PushFetchClock::new(notifications::unix_now_ms()),
             accepted_push_announces: Default::default(),
             push_repairs: Box::default(),
+            push_join_window_jitter: std::sync::Mutex::new(HashMap::new()),
+            push_snapshot_due_at_ms: std::sync::Mutex::new(HashMap::new()),
             pending_failed_sync_summary: SyncSummary::default(),
             unannounced_summaries: Vec::new(),
             pending_native_sync_summary: SyncSummary::default(),
@@ -2733,6 +2883,10 @@ impl MarmotApp {
             #[cfg(test)]
             fail_next_convergence_retry_advance: false,
             #[cfg(test)]
+            fail_next_founding_invite_plan_persist: false,
+            #[cfg(test)]
+            fail_next_founding_sibling_claim: false,
+            #[cfg(test)]
             test_fail_invite_plan_pre_batch_at_confirmed: None,
             #[cfg(test)]
             test_fail_invite_plan_stage_for_account_hex: None,
@@ -2742,6 +2896,9 @@ impl MarmotApp {
             history_dispatch_changed: Default::default(),
             ratchet_tree_fetch_changed: Default::default(),
             ratchet_tree_receive: Box::default(),
+            ratchet_tree_custody_changed: Default::default(),
+            ratchet_tree_custody_in_flight: HashSet::new(),
+            ratchet_tree_repair_failed_locators: HashMap::new(),
             backups_configured: None,
             encrypted_media_not_required_epochs: HashMap::new(),
             checkpoint_route_refresh_recomputes: 0,
@@ -2803,6 +2960,8 @@ impl MarmotApp {
         if runtime::onboarding_defers_key_package_maintenance(self, &client.state.label) {
             return;
         }
+        let paused = client.runtime.maintenance_is_paused();
+        let mut deferred = false;
         if client
             .app
             .key_package_cutover_replacement_pending(&client.state.label)
@@ -2823,7 +2982,7 @@ impl MarmotApp {
                 client
                     .app
                     .clear_key_package_cutover_replacement_pending(&client.state.label);
-            } else {
+            } else if !paused {
                 match client.publish_fresh_key_package_announced().await {
                     Ok(_) => tracing::info!(
                         target: "marmot_app::key_packages",
@@ -2837,45 +2996,103 @@ impl MarmotApp {
                         "deferred current key package replacement after strict cutover"
                     ),
                 }
-                if client
-                    .runtime
-                    .key_package_maintenance_status()
-                    .ok()
-                    .flatten()
-                    .and_then(|lifecycle| lifecycle.current_key_package)
-                    .and_then(|key_package| key_package_metadata(&key_package).ok())
-                    .is_some_and(|metadata| {
-                        client
-                            .app
-                            .key_package_metadata_matches_current_support(&metadata)
-                    })
-                {
+            } else {
+                // Retry only an already-prepared, non-obsolete replacement
+                // without authoring a new device-group announcement commit or
+                // staging fresh private material while maintenance is paused.
+                match client.runtime.publish_prepared_key_package().await {
+                    Ok(Some(_)) => tracing::info!(
+                        target: "marmot_app::key_packages",
+                        method = "finish_client_open_network_maintenance",
+                        "retried prepared key package replacement after strict cutover while paused"
+                    ),
+                    Ok(None) => {
+                        deferred = true;
+                    }
+                    Err(marmot_session::AccountError::KeyPackageAnnouncementPending) => {
+                        deferred = true;
+                        tracing::debug!(
+                            target: "marmot_app::key_packages",
+                            method = "finish_client_open_network_maintenance",
+                            "deferred unannounced prepared key package replacement until resume"
+                        );
+                    }
+                    Err(error) => {
+                        let error = AppError::from(error);
+                        tracing::warn!(
+                            target: "marmot_app::key_packages",
+                            method = "finish_client_open_network_maintenance",
+                            error_kind = error.privacy_safe_kind(),
+                            "deferred current key package replacement after strict cutover"
+                        );
+                    }
+                }
+            }
+            if client
+                .runtime
+                .key_package_maintenance_status()
+                .ok()
+                .flatten()
+                .and_then(|lifecycle| lifecycle.current_key_package)
+                .and_then(|key_package| key_package_metadata(&key_package).ok())
+                .is_some_and(|metadata| {
                     client
                         .app
-                        .clear_key_package_cutover_replacement_pending(&client.state.label);
-                }
+                        .key_package_metadata_matches_current_support(&metadata)
+                })
+            {
+                client
+                    .app
+                    .clear_key_package_cutover_replacement_pending(&client.state.label);
+            } else if paused {
+                deferred = true;
             }
         }
         // A generator revision is account-device state, independent of the
-        // strict protocol-profile cutover markers. Local-only/frozen opens
-        // must not start network maintenance.
+        // strict protocol-profile cutover markers, and so is a primary that
+        // leaves out a suite the device now operates. Local-only/frozen opens
+        // must not start network maintenance. Paused opens defer fresh
+        // automatic KeyPackage preparation until maintenance resumes while
+        // still allowing already-prepared publication retries.
         if self.cursor_persistence() == CursorPersistence::Advance {
-            let result = async {
-                if client.runtime.key_package_generation_upgrade_due()? {
-                    client.publish_fresh_key_package_announced().await?;
+            if !paused {
+                let result = async {
+                    if client.runtime.key_package_generation_upgrade_due()?
+                        || client.runtime.primary_key_package_refresh_due_on_open()?
+                    {
+                        client.publish_fresh_key_package_announced().await?;
+                    }
+                    Ok::<_, AppError>(())
                 }
-                Ok::<_, AppError>(())
+                .await;
+                if let Err(error) = result {
+                    tracing::warn!(
+                        target: "marmot_app::key_packages",
+                        method = "finish_client_open_network_maintenance",
+                        error_kind = error.privacy_safe_kind(),
+                        "key package generator upgrade remains retryable"
+                    );
+                }
+            } else if client
+                .runtime
+                .key_package_generation_upgrade_due()
+                .unwrap_or(false)
+                || client
+                    .runtime
+                    .primary_key_package_refresh_due_on_open()
+                    .unwrap_or(false)
+            {
+                deferred = true;
             }
-            .await;
-            if let Err(error) = result {
-                tracing::warn!(
-                    target: "marmot_app::key_packages",
-                    method = "finish_client_open_network_maintenance",
-                    error_kind = error.privacy_safe_kind(),
-                    "key package generator upgrade remains retryable"
-                );
-            }
+            // The secondary-suite KeyPackages go out with the primary rather
+            // than on a later maintenance pass, so the device is reachable in
+            // every suite it operates once its open returns. While paused, this
+            // retries only already-prepared secondary replacements.
+            deferred |= client
+                .publish_missing_secondary_key_packages_for_open()
+                .await;
         }
+        client.open_network_maintenance_deferred = deferred;
     }
 
     pub fn status(&self, label: &str) -> Result<AppStatus, AppError> {
@@ -3029,6 +3246,18 @@ impl MarmotApp {
                 .sign_replaceable_identity_event(label, nostr_signer.clone(), &request.event)
                 .await?;
         }
+        // Owe these exact lists to the route and to the relays the NIP-65
+        // list advertises before any relay sees them; setup finishes only
+        // once one advertised relay is seen serving both (mdk#4202).
+        self.begin_relay_list_replication(
+            label,
+            requests[..2]
+                .iter()
+                .map(|request| request.event.clone())
+                .collect(),
+            &endpoints,
+            &bootstrap.default_relays,
+        )?;
         let relay_client = self.relay_client_for_account_id(&account.account_id_hex, nostr_signer);
         let record_kinds = [
             "NIP-65 relay list",
@@ -3206,33 +3435,40 @@ impl MarmotApp {
         let nostr_signer = signer.as_nostr_signer();
         let account_id = MemberId::new(hex::decode(&account.account_id_hex)?);
         let mut events = Vec::with_capacity(3);
-        let nip65_event = NostrNip65RelayListPublication {
-            account_id: account_id.clone(),
-            relays: nip65_relay_set_from_state(&status.nip65),
-            publish_endpoints: operational.clone(),
+        // Copy the exact lists generated setup recorded (mdk#4202): lists
+        // signed again from the cache could supersede a newer declaration.
+        // Without a record (a setup from before it), sign them as before.
+        if let Some(recorded) = self.recorded_relay_lists(label)? {
+            events.extend(recorded);
+        } else {
+            let nip65_event = NostrNip65RelayListPublication {
+                account_id: account_id.clone(),
+                relays: nip65_relay_set_from_state(&status.nip65),
+                publish_endpoints: operational.clone(),
+            }
+            .to_event()?;
+            events.push(
+                self.sign_replaceable_identity_event(label, nostr_signer.clone(), &nip65_event)
+                    .await?,
+            );
+            let inbox_event = NostrAccountRelayListPublication {
+                account_id: account_id.clone(),
+                list_kind: NostrAccountRelayListKind::Inbox,
+                relays: status
+                    .inbox
+                    .relays
+                    .iter()
+                    .cloned()
+                    .map(TransportEndpoint)
+                    .collect(),
+                publish_endpoints: operational,
+            }
+            .to_event()?;
+            events.push(
+                self.sign_replaceable_identity_event(label, nostr_signer.clone(), &inbox_event)
+                    .await?,
+            );
         }
-        .to_event()?;
-        events.push(
-            self.sign_replaceable_identity_event(label, nostr_signer.clone(), &nip65_event)
-                .await?,
-        );
-        let inbox_event = NostrAccountRelayListPublication {
-            account_id: account_id.clone(),
-            list_kind: NostrAccountRelayListKind::Inbox,
-            relays: status
-                .inbox
-                .relays
-                .iter()
-                .cloned()
-                .map(TransportEndpoint)
-                .collect(),
-            publish_endpoints: operational,
-        }
-        .to_event()?;
-        events.push(
-            self.sign_replaceable_identity_event(label, nostr_signer.clone(), &inbox_event)
-                .await?,
-        );
         let profile_event = NostrTransportEvent::new_unsigned(
             account.account_id_hex.clone(),
             KIND_NOSTR_METADATA,
@@ -3887,7 +4123,9 @@ impl MarmotApp {
         )? {
             Ok(created_at) | Err(created_at) => created_at,
         };
-        sign_replaceable_identity_event_at(signer, event, created_at).await
+        let signed = sign_replaceable_identity_event_at(signer, event, created_at).await?;
+        self.adopt_relay_list_replication_event(account_ref, &signed)?;
+        Ok(signed)
     }
 
     /// Sign a replaceable identity event only if the effective timestamp
@@ -3905,7 +4143,9 @@ impl MarmotApp {
         let created_at = self
             .reserve_replaceable_identity_created_at_within(account_ref, event, max_created_at)?
             .map_err(on_exceeded)?;
-        sign_replaceable_identity_event_at(signer, event, created_at).await
+        let signed = sign_replaceable_identity_event_at(signer, event, created_at).await?;
+        self.adopt_relay_list_replication_event(account_ref, &signed)?;
+        Ok(signed)
     }
 
     fn read_replaceable_identity_floor_locked(
@@ -4083,6 +4323,68 @@ impl MarmotApp {
             .collect())
     }
 
+    pub(crate) fn resolve_reinit_lineage_head_hex(
+        &self,
+        label: &str,
+        group_id_hex: &str,
+    ) -> Result<String, AppError> {
+        let storage = self.account_storage(label)?;
+        Ok(storage
+            .app_storage()
+            .resolve_reinit_lineage_head_hex(group_id_hex)?)
+    }
+
+    pub(crate) fn resolve_reinit_lineage_head_hex_rw(
+        &self,
+        label: &str,
+        group_id_hex: &str,
+    ) -> Result<String, AppError> {
+        let storage = self.account_storage(label)?;
+        Ok(storage
+            .app_storage()
+            .resolve_reinit_lineage_head_hex_rw(group_id_hex)?)
+    }
+
+    pub(crate) fn resolve_reinit_lineage_head_group_id(
+        &self,
+        label: &str,
+        group_id: &GroupId,
+    ) -> Result<GroupId, AppError> {
+        self.resolve_reinit_lineage_head_group_id_with(label, group_id, false)
+    }
+
+    pub(crate) fn resolve_reinit_lineage_head_group_id_rw(
+        &self,
+        label: &str,
+        group_id: &GroupId,
+    ) -> Result<GroupId, AppError> {
+        self.resolve_reinit_lineage_head_group_id_with(label, group_id, true)
+    }
+
+    fn resolve_reinit_lineage_head_group_id_with(
+        &self,
+        label: &str,
+        group_id: &GroupId,
+        rw: bool,
+    ) -> Result<GroupId, AppError> {
+        let storage = self.account_storage(label)?;
+        let requested_hex = hex::encode(group_id.as_slice());
+        let head_hex = if rw {
+            storage
+                .app_storage()
+                .resolve_reinit_lineage_head_hex_rw(&requested_hex)?
+        } else {
+            storage
+                .app_storage()
+                .resolve_reinit_lineage_head_hex(&requested_hex)?
+        };
+        if head_hex == requested_hex {
+            Ok(group_id.clone())
+        } else {
+            Ok(GroupId::new(hex::decode(&head_hex)?))
+        }
+    }
+
     /// Resolve one app-visible event by group/message id, applying block policy.
     pub fn message_by_id(
         &self,
@@ -4092,10 +4394,29 @@ impl MarmotApp {
     ) -> Result<Option<AppMessageRecord>, AppError> {
         self.ensure_account_state(label)?;
         let storage = self.account_storage(label)?.app_storage();
-        let Some(record) = storage.app_message(group_id_hex, message_id_hex)? else {
+        let head_hex = storage.resolve_reinit_lineage_head_hex(group_id_hex)?;
+        let record = if let Some(origin_hex) =
+            storage.message_origin_group_id_hex(&head_hex, message_id_hex)?
+        {
+            storage.app_message(&origin_hex, message_id_hex)?
+        } else {
+            let mut found = None;
+            for hop_hex in storage
+                .reinit_lineage_chain_hex(&head_hex)?
+                .into_iter()
+                .rev()
+            {
+                if let Some(candidate) = storage.app_message(&hop_hex, message_id_hex)? {
+                    found = Some(candidate);
+                    break;
+                }
+            }
+            found
+        };
+        let Some(record) = record else {
             return Ok(None);
         };
-        if !storage.is_app_author_visible(&record.sender, group_id_hex)? {
+        if !storage.is_app_author_visible(&record.sender, &head_hex)? {
             return Ok(None);
         }
         Ok(Some(app_message_record_from_stored(record)))
@@ -4170,6 +4491,19 @@ impl MarmotApp {
             .account_storage(&account.label)?
             .app_storage()
             .groups_with_expiring_app_events(now_seconds)?)
+    }
+
+    pub(crate) fn earliest_retention_expiry_after(
+        &self,
+        label: &str,
+        after_seconds: u64,
+    ) -> Result<Option<u64>, AppError> {
+        let account = self.account_home().account(label)?;
+        self.ensure_account_state(&account.label)?;
+        Ok(self
+            .account_storage(&account.label)?
+            .app_storage()
+            .earliest_retention_expiry_after(after_seconds)?)
     }
 
     pub fn message_edit_history(
@@ -4289,10 +4623,9 @@ impl MarmotApp {
         let account = self.account_home().account(label)?;
         self.ensure_account_state(&account.label)?;
         self.ensure_chat_list_projection(&account)?;
-        let mut row = self
-            .account_storage(&account.label)?
-            .app_storage()
-            .chat_list_row(group_id_hex)?;
+        let app = self.account_storage(&account.label)?.app_storage();
+        let resolved_hex = app.resolve_reinit_lineage_head_hex(group_id_hex)?;
+        let mut row = app.chat_list_row(&resolved_hex)?;
         self.hydrate_chat_list_row(row.as_mut());
         Ok(row)
     }
@@ -4325,11 +4658,21 @@ impl MarmotApp {
         group_id_hex: &str,
         pinned: bool,
     ) -> Result<ChatPinState, AppError> {
+        let (state, _) = self.set_chat_pinned_resolving_head(label, group_id_hex, pinned)?;
+        Ok(state)
+    }
+
+    pub(crate) fn set_chat_pinned_resolving_head(
+        &self,
+        label: &str,
+        group_id_hex: &str,
+        pinned: bool,
+    ) -> Result<(ChatPinState, String), AppError> {
         self.ensure_account_state(label)?;
-        let state = self
+        let (state, resolved_hex) = self
             .account_storage(label)?
             .app_storage()
-            .set_chat_pinned(group_id_hex, pinned)
+            .set_chat_pinned_at_head(group_id_hex, pinned)
             .map_err(chat_pin_error_from_storage)?;
         // The worker knows its account by label, whatever reference named it.
         // The pin is saved: a failed lookup only skips the wake.
@@ -4338,7 +4681,7 @@ impl MarmotApp {
                 .device_group_wakes
                 .small_state_edited(&account.label);
         }
-        Ok(state)
+        Ok((state, resolved_hex))
     }
 
     /// Atomically replace the order of the current pinned set.
@@ -4350,10 +4693,17 @@ impl MarmotApp {
         ordered_group_ids: &[String],
     ) -> Result<ChatPinState, AppError> {
         self.ensure_account_state(label)?;
-        let state = self
-            .account_storage(label)?
-            .app_storage()
-            .set_pinned_chat_order(ordered_group_ids)
+        let app_storage = self.account_storage(label)?.app_storage();
+        let mut resolved_ids = Vec::with_capacity(ordered_group_ids.len());
+        let mut seen = HashSet::with_capacity(ordered_group_ids.len());
+        for group_id_hex in ordered_group_ids {
+            let head_hex = app_storage.resolve_reinit_lineage_head_hex_rw(group_id_hex)?;
+            if seen.insert(head_hex.clone()) {
+                resolved_ids.push(head_hex);
+            }
+        }
+        let state = app_storage
+            .set_pinned_chat_order(&resolved_ids)
             .map_err(chat_pin_error_from_storage)?;
         // The worker knows its account by label, whatever reference named it.
         // The pin is saved: a failed lookup only skips the wake.
@@ -4545,12 +4895,13 @@ impl MarmotApp {
     ) -> Result<ChatNotificationSettings, AppError> {
         let account = self.account_home().account(account_ref)?;
         self.ensure_account_state(&account.label)?;
-        self.group(&account.label, group_id_hex)?
+        let group = self
+            .group(&account.label, group_id_hex)?
             .ok_or_else(|| AppError::UnknownGroup(group_id_hex.to_owned()))?;
         let settings = self
             .account_storage(&account.label)?
             .app_storage()
-            .chat_notification_settings(group_id_hex)?;
+            .chat_notification_settings(&group.group_id_hex)?;
         Ok(chat_notification_settings_from_account(
             account.label,
             account.account_id_hex,
@@ -4566,12 +4917,13 @@ impl MarmotApp {
     ) -> Result<ChatNotificationSettings, AppError> {
         let account = self.account_home().account(account_ref)?;
         self.ensure_account_state(&account.label)?;
-        self.group(&account.label, group_id_hex)?
+        let group = self
+            .group(&account.label, group_id_hex)?
             .ok_or_else(|| AppError::UnknownGroup(group_id_hex.to_owned()))?;
         let settings = self
             .account_storage(&account.label)?
             .app_storage()
-            .set_chat_muted(group_id_hex, muted_until_ms)?;
+            .set_chat_muted(&group.group_id_hex, muted_until_ms)?;
         self.inner
             .device_group_wakes
             .small_state_edited(&account.label);
@@ -4589,12 +4941,13 @@ impl MarmotApp {
     ) -> Result<ChatNotificationSettings, AppError> {
         let account = self.account_home().account(account_ref)?;
         self.ensure_account_state(&account.label)?;
-        self.group(&account.label, group_id_hex)?
+        let group = self
+            .group(&account.label, group_id_hex)?
             .ok_or_else(|| AppError::UnknownGroup(group_id_hex.to_owned()))?;
         let settings = self
             .account_storage(&account.label)?
             .app_storage()
-            .clear_chat_muted(group_id_hex)?;
+            .clear_chat_muted(&group.group_id_hex)?;
         self.inner
             .device_group_wakes
             .small_state_edited(&account.label);
@@ -4665,14 +5018,14 @@ impl MarmotApp {
             .transpose()
     }
 
-    pub fn upsert_push_registration(
+    fn prepare_push_registration(
         &self,
         account_ref: &str,
         platform: PushPlatform,
         raw_token: &str,
         server_pubkey_hex: &str,
         relay_hint: Option<String>,
-    ) -> Result<PushRegistration, AppError> {
+    ) -> Result<(String, PushRegistration, Vec<u8>), AppError> {
         let account = self.account_home().account(account_ref)?;
         self.ensure_account_state(&account.label)?;
         let token_bytes = parse_provider_token(platform, raw_token)?;
@@ -4683,7 +5036,11 @@ impl MarmotApp {
             account_ref: account.label.clone(),
             account_id_hex: account.account_id_hex.clone(),
             platform,
-            token_fingerprint: push_token_fingerprint(platform, &token_bytes),
+            token_fingerprint: local_push_token_fingerprint(
+                &account.account_id_hex,
+                platform,
+                &token_bytes,
+            )?,
             server_pubkey_hex: server_pubkey.to_hex(),
             relay_hint: relay_hint.and_then(|relay| {
                 let relay = relay.trim().to_owned();
@@ -4693,14 +5050,123 @@ impl MarmotApp {
             updated_at_ms: now,
             last_shared_at_ms: None,
         };
+        Ok((account.label, registration, token_bytes))
+    }
+
+    pub fn upsert_push_registration(
+        &self,
+        account_ref: &str,
+        platform: PushPlatform,
+        raw_token: &str,
+        server_pubkey_hex: &str,
+        relay_hint: Option<String>,
+    ) -> Result<PushRegistration, AppError> {
+        let (label, registration, token_bytes) = self.prepare_push_registration(
+            account_ref,
+            platform,
+            raw_token,
+            server_pubkey_hex,
+            relay_hint,
+        )?;
         let stored = self
-            .account_storage(&account.label)?
+            .account_storage(&label)?
             .app_storage()
             .upsert_push_registration(
                 account_push_registration_from_app(registration),
                 token_bytes,
             )?;
         Ok(stored_push_registration_from_account(stored)?.registration)
+    }
+
+    pub fn upsert_push_registration_v2(
+        &self,
+        account_ref: &str,
+        platform: PushPlatform,
+        raw_token: &str,
+        server_pubkey_hex: &str,
+        server_kem_pk: Option<&[u8]>,
+        relay_hint: Option<String>,
+    ) -> Result<PushRegistration, AppError> {
+        let (label, registration, token_bytes) = self.prepare_push_registration(
+            account_ref,
+            platform,
+            raw_token,
+            server_pubkey_hex,
+            relay_hint,
+        )?;
+        let kem_config = match server_kem_pk {
+            Some(pk) => {
+                let (normalized_server, key_id) =
+                    notifications::push_v2::validate_server_kem_public_key(
+                        &registration.server_pubkey_hex,
+                        pk,
+                    )?;
+                Some(storage_sqlite::AccountPushServerKemConfig {
+                    server_pubkey_hex: normalized_server,
+                    server_kem_pk: pk.to_vec(),
+                    server_key_id_hex: hex::encode(key_id),
+                    updated_at_ms: registration.updated_at_ms,
+                })
+            }
+            None => None,
+        };
+        let stored = self
+            .account_storage(&label)?
+            .app_storage()
+            .upsert_push_registration_with_kem(
+                account_push_registration_from_app(registration),
+                token_bytes,
+                kem_config.as_ref(),
+            )?;
+        Ok(stored_push_registration_from_account(stored)?.registration)
+    }
+
+    /// The `marmot-push-v2` key this account encrypts its token to for
+    /// `server_pubkey_hex`: the one the host pinned, else the deployment's
+    /// ([`MarmotDeployment::push_server_kems`]).
+    pub fn push_server_kem_config(
+        &self,
+        account_ref: &str,
+        server_pubkey_hex: &str,
+    ) -> Result<Option<PushServerKemConfig>, AppError> {
+        let account = self.account_home().account(account_ref)?;
+        self.ensure_account_state(&account.label)?;
+        let normalized = PublicKey::parse(server_pubkey_hex)
+            .map_err(|_| AppError::InvalidPushServer("server pubkey must be valid".into()))?
+            .to_hex();
+        let pinned = self
+            .account_storage(&account.label)?
+            .app_storage()
+            .push_server_kem_config(&normalized)?;
+        Ok(match pinned {
+            Some(pinned) => Some(push_server_kem_config_from_account(pinned)),
+            None => self.inner.config.deployment.push_server_kem(&normalized),
+        })
+    }
+
+    pub fn set_push_server_kem_public_key(
+        &self,
+        account_ref: &str,
+        server_pubkey_hex: &str,
+        server_kem_pk: &[u8],
+    ) -> Result<PushServerKemConfig, AppError> {
+        let account = self.account_home().account(account_ref)?;
+        self.ensure_account_state(&account.label)?;
+        let (normalized_server, key_id) = notifications::push_v2::validate_server_kem_public_key(
+            server_pubkey_hex,
+            server_kem_pk,
+        )?;
+        let config = PushServerKemConfig {
+            server_pubkey_hex: normalized_server,
+            server_kem_pk: server_kem_pk.to_vec(),
+            server_key_id_hex: hex::encode(key_id),
+            updated_at_ms: notifications::unix_now_ms(),
+        };
+        let (stored, _changed) = self
+            .account_storage(&account.label)?
+            .app_storage()
+            .upsert_push_server_kem_config(&account_push_server_kem_config_from_app(&config))?;
+        Ok(push_server_kem_config_from_account(stored))
     }
 
     pub fn clear_push_registration(&self, account_ref: &str) -> Result<(), AppError> {
@@ -5271,6 +5737,111 @@ impl MarmotApp {
         Ok(())
     }
 
+    pub(crate) fn active_group_push_tokens_v2(
+        &self,
+        account_ref: &str,
+        group_id_hex: &str,
+    ) -> Result<Vec<notifications::StoredGroupPushTokenV2>, AppError> {
+        let account = self.account_home().account(account_ref)?;
+        self.ensure_account_state(&account.label)?;
+        self.account_storage(&account.label)?
+            .app_storage()
+            .active_group_push_tokens_v2(group_id_hex)?
+            .into_iter()
+            .map(stored_group_push_token_v2_from_account)
+            .collect()
+    }
+
+    pub(crate) fn active_group_push_token_tombstones_v2(
+        &self,
+        account_ref: &str,
+        group_id_hex: &str,
+    ) -> Result<Vec<notifications::StoredPushTokenTombstoneV2>, AppError> {
+        let account = self.account_home().account(account_ref)?;
+        self.ensure_account_state(&account.label)?;
+        self.account_storage(&account.label)?
+            .app_storage()
+            .active_group_push_token_tombstones_v2(group_id_hex)?
+            .into_iter()
+            .map(stored_push_token_tombstone_v2_from_account)
+            .collect()
+    }
+
+    pub(crate) fn apply_group_push_token_v2(
+        &self,
+        account_ref: &str,
+        token: &notifications::StoredGroupPushTokenV2,
+    ) -> Result<bool, AppError> {
+        let account = self.account_home().account(account_ref)?;
+        self.ensure_account_state(&account.label)?;
+        let row = account_group_push_token_v2_from_app(token, notifications::unix_now_ms());
+        Ok(self
+            .account_storage(&account.label)?
+            .app_storage()
+            .apply_group_push_token_v2(&row)?)
+    }
+
+    pub(crate) fn apply_group_push_token_v2_tombstone(
+        &self,
+        account_ref: &str,
+        group_id_hex: &str,
+        tombstone: &notifications::StoredPushTokenTombstoneV2,
+    ) -> Result<bool, AppError> {
+        let account = self.account_home().account(account_ref)?;
+        self.ensure_account_state(&account.label)?;
+        let row = account_push_token_tombstone_v2_from_app(
+            group_id_hex,
+            tombstone,
+            notifications::unix_now_ms(),
+        );
+        Ok(self
+            .account_storage(&account.label)?
+            .app_storage()
+            .apply_group_push_token_v2_tombstone(&row)?)
+    }
+
+    pub(crate) fn max_own_push_v2_owner_ts(
+        &self,
+        account_ref: &str,
+        group_id_hex: &str,
+        binding: &storage_sqlite::AccountPushLeafBindingV2,
+        platform: PushPlatform,
+        server_pubkey_hex: &str,
+    ) -> Result<Option<u64>, AppError> {
+        let account = self.account_home().account(account_ref)?;
+        self.ensure_account_state(&account.label)?;
+        Ok(self
+            .account_storage(&account.label)?
+            .app_storage()
+            .max_own_push_v2_owner_ts(
+                group_id_hex,
+                binding,
+                platform.platform_byte(),
+                server_pubkey_hex,
+            )?)
+    }
+
+    pub(crate) fn reconcile_group_push_v2_leaves(
+        &self,
+        account_ref: &str,
+        group_id_hex: &str,
+        active_bindings: &[storage_sqlite::AccountPushLeafBindingV2],
+        current_epoch: u64,
+        max_rewind_commits: u64,
+    ) -> Result<storage_sqlite::PushV2ReconcileOutcome, AppError> {
+        let account = self.account_home().account(account_ref)?;
+        self.ensure_account_state(&account.label)?;
+        Ok(self
+            .account_storage(&account.label)?
+            .app_storage()
+            .reconcile_group_push_v2_leaves(
+                group_id_hex,
+                active_bindings,
+                current_epoch,
+                max_rewind_commits,
+            )?)
+    }
+
     pub(crate) fn set_group_self_membership(
         &self,
         account_ref: &str,
@@ -5461,11 +6032,51 @@ impl MarmotApp {
             .push_registration(&account.label)?
             .map(stored_push_registration_from_account)
             .transpose()?;
-        let tokens = storage
+        let v1_tokens = storage
             .group_push_tokens(group_id_hex)?
             .into_iter()
             .map(|token| group_push_token_from_account(token).map(|stored| stored.record))
             .collect::<Result<Vec<_>, _>>()?;
+        let v2_tokens = storage
+            .active_group_push_tokens_v2(group_id_hex)?
+            .into_iter()
+            .map(stored_group_push_token_v2_from_account)
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut tokens = Vec::with_capacity(v2_tokens.len() + v1_tokens.len());
+        let mut covered = std::collections::HashSet::with_capacity(v2_tokens.len());
+        for stored in v2_tokens {
+            let record = stored.record;
+            covered.insert((
+                record.member_id_hex.clone(),
+                record.leaf_index,
+                record.platform,
+                record.server_pubkey_hex.clone(),
+            ));
+            tokens.push(GroupPushTokenRecord {
+                group_id_hex: record.group_id_hex,
+                member_id_hex: record.member_id_hex,
+                leaf_index: record.leaf_index,
+                platform: record.platform,
+                token_fingerprint: record.token_fingerprint,
+                server_pubkey_hex: record.server_pubkey_hex,
+                relay_hint: record.relay_hint,
+                encrypted_token: Vec::new(),
+                owner_ts: i64::try_from(record.owner_ts).unwrap_or(i64::MAX),
+                owner_sig: String::new(),
+                updated_at_ms: i64::try_from(record.owner_ts).unwrap_or(i64::MAX),
+            });
+        }
+        for token in v1_tokens {
+            let key = (
+                token.member_id_hex.clone(),
+                token.leaf_index,
+                token.platform,
+                token.server_pubkey_hex.clone(),
+            );
+            if !covered.contains(&key) {
+                tokens.push(token);
+            }
+        }
         let member_leaves = member_leaves
             .iter()
             .map(|leaf| (hex::encode(leaf.member.as_slice()), leaf.leaf_index))
@@ -5484,10 +6095,17 @@ impl MarmotApp {
         // Keep overlays aligned with group(); keyed_group_matches_list checks parity.
         self.ensure_account_state(label)?;
         let storage = self.account_storage(label)?;
+        let superseded = storage
+            .app_storage()
+            .list_reinit_continuity_edges()?
+            .into_iter()
+            .map(|edge| edge.predecessor_group_id_hex)
+            .collect::<HashSet<_>>();
         let mut groups = storage
             .app_storage()
             .account_groups(None)?
             .into_iter()
+            .filter(|group| !superseded.contains(&group.group_id_hex))
             .map(app_group_from_stored_group)
             .collect::<Result<Vec<_>, _>>()?;
         // Engine-owned leave and disband state can change without an app projection write.
@@ -5504,10 +6122,17 @@ impl MarmotApp {
             .into_iter()
             .map(|(group_id, _)| hex::encode(group_id.as_slice()))
             .collect::<HashSet<_>>();
+        let now_secs = unix_now_seconds();
         for group in &mut groups {
             group.disbanding = disbanding.contains(&group.group_id_hex);
             group.disband_request = requests.get(&group.group_id_hex).cloned().map(Into::into);
             group.disbanded = disbanded.contains(&group.group_id_hex);
+            if group.reinitialized {
+                let wait = storage
+                    .app_storage()
+                    .reinit_successor_wait(&group.group_id_hex)?;
+                group.stamp_reinit_successor_wait(wait.as_ref(), now_secs);
+            }
         }
         Ok(groups)
     }
@@ -5625,31 +6250,39 @@ impl MarmotApp {
         // Keep overlays aligned with groups(); keyed_group_matches_list checks parity.
         self.ensure_account_state(label)?;
         let storage = self.account_storage(label)?;
-        let Some(stored) = storage
+        let resolved_hex = storage
             .app_storage()
-            .account_groups(Some(group_id_hex))?
-            .pop()
-        else {
+            .resolve_reinit_lineage_head_hex(group_id_hex)?;
+        Self::exact_group_in_storage(&storage, &resolved_hex)
+    }
+
+    pub(crate) fn exact_group(
+        &self,
+        label: &str,
+        group_id_hex: &str,
+    ) -> Result<Option<AppGroupRecord>, AppError> {
+        self.ensure_account_state(label)?;
+        let storage = self.account_storage(label)?;
+        Self::exact_group_in_storage(&storage, group_id_hex)
+    }
+
+    fn exact_group_in_storage(
+        storage: &storage_sqlite::SqliteAccountStorage,
+        group_id_hex: &str,
+    ) -> Result<Option<AppGroupRecord>, AppError> {
+        let Some(state) = storage.app_storage().account_group_state(group_id_hex)? else {
             return Ok(None);
         };
-        let mut group = app_group_from_stored_group(stored)?;
-        // Defend parity for noncanonical persisted ids: list overlays only match
-        // lowercase hex keys, even when the projection row itself matches exactly.
-        let Ok(group_id) = hex::decode(group_id_hex) else {
-            return Ok(Some(group));
-        };
-        if hex::encode(&group_id) != group_id_hex {
-            return Ok(Some(group));
-        }
-        let group_id = GroupId::new(group_id);
-        group.stamp_leave_request(storage.leave_request(&group_id)?.as_ref());
-        let request = storage.disband_request(&group_id)?;
-        group.disbanding = request
+        let mut group = app_group_from_stored_group(state.group)?;
+        group.stamp_leave_request(state.leave_request.as_ref());
+        group.stamp_reinit_successor_wait(state.reinit_successor_wait.as_ref(), unix_now_seconds());
+        group.disbanding = state
+            .disband_request
             .as_ref()
             .is_some_and(|request| request.status == DisbandRequestStatus::Pending)
-            || storage.has_disband_candidates(&group_id)?;
-        group.disband_request = request.map(Into::into);
-        group.disbanded = storage.disband_tombstone(&group_id)?.is_some();
+            || state.has_disband_candidates;
+        group.disband_request = state.disband_request.map(Into::into);
+        group.disbanded = state.disbanded;
         Ok(Some(group))
     }
 
@@ -5664,10 +6297,11 @@ impl MarmotApp {
         archived: bool,
     ) -> Result<AppGroupRecord, AppError> {
         self.ensure_account_state(label)?;
+        let resolved_hex = self.resolve_reinit_lineage_head_hex_rw(label, group_id_hex)?;
         let mut state = self.load_state(label)?;
         let group = state
             .groups
-            .get_hex_mut(group_id_hex)
+            .get_hex_mut(&resolved_hex)
             .ok_or_else(|| AppError::UnknownGroup(group_id_hex.to_owned()))?;
         group.archived = archived;
         let group = group.clone();
@@ -5756,6 +6390,9 @@ impl MarmotApp {
                     .is_empty()
         };
         let signer = self.account_signer_for_summary(&account)?;
+        let pq_seed = self
+            .account_home()
+            .ensure_pq_identity_seed(&account.label)?;
         let account_id = MemberId::new(hex::decode(&account.account_id_hex)?);
         let nostr_signer = signer.as_nostr_signer();
         let entropy = Arc::new(cgka_traits::OsEntropy);
@@ -5780,13 +6417,7 @@ impl MarmotApp {
         } else {
             None
         };
-        let sealer: Arc<dyn cgka_traits::peeler::InboxSealer> =
-            Arc::new(client::audit_v5_probe::ProbeSealer {
-                inner: NostrInboxSealer::new(nostr_signer.clone(), clock.clone()),
-                slot: audit_v5_peel_slot.clone(),
-                storage: self.account_storage(label)?.app_storage(),
-                pairing: pairing_inbox.clone(),
-            });
+        let app_storage = self.account_storage(label)?.app_storage();
         let session_path = self.account_dir(label).join(SESSION_DB_FILE);
         // The engine gets its own connection to `session.sqlite`, which no
         // cache holds. Open and register it under storage-open admission so
@@ -5816,6 +6447,16 @@ impl MarmotApp {
                 .register(&lifecycle, storage.closer());
             (storage, started.elapsed())
         };
+        let sealer: Arc<dyn cgka_traits::peeler::InboxSealer> =
+            Arc::new(client::audit_v5_probe::ProbeSealer {
+                inner: NostrInboxSealer::new(nostr_signer.clone(), clock.clone())
+                    .with_welcome_wrap_key_source(Arc::new(engine_storage.clone()))
+                    .with_welcome_receive_policy(self.inner.config.welcome_receive_policy),
+                slot: audit_v5_peel_slot.clone(),
+                storage: app_storage.clone(),
+                account_storage: Some(engine_storage.clone()),
+                pairing: pairing_inbox.clone(),
+            });
         // Optional forensic audit log. Enable `AuditLogSettings` before opening
         // an account session to record per-account/device JSONL at
         // `<account_dir>/audit-<engine_id>-v5.jsonl`. The v5 schema contains
@@ -5829,6 +6470,8 @@ impl MarmotApp {
             sealer,
         )
         .account_identity_proof_signer(signer.as_proof_signer())
+        .account_identity_proof_v3_signer(signer.as_v3_proof_signer(*pq_seed, entropy.clone()))
+        .welcome_author_block_checker(Arc::new(app_storage))
         .maintenance_sources(clock, entropy)
         .feature_registry(app_feature_registry())
         .supported_app_components(self.supported_app_component_ids());
@@ -5940,7 +6583,8 @@ impl MarmotApp {
                     Some(recovery_marker),
                     Some(spill_store),
                 )
-                .with_event_limits(self.relay_event_limits());
+                .with_event_limits(self.relay_event_limits())
+                .with_publish_gate(self.account_publish_gate(&account.account_id_hex));
             // The router spills what a raised cursor alone stopped a restart from
             // fetching again, measured from this persisted floor.
             adapter.open_transport_cursor(state.last_transport_timestamp);
@@ -5964,6 +6608,21 @@ impl MarmotApp {
         // take it, unasked, while this device uses several devices per account
         // (account-devices-v1.md, "Activation in an existing group").
         runtime.set_account_devices_auto_activation(self.device_groups_enabled());
+        // An admin's device upgrades the groups of the configured tiers to the
+        // strongest configured ciphersuite (mdk#3976); with only `0x0001`
+        // configured there is nothing to upgrade to.
+        runtime.set_reinit_auto_upgrade_tiers(self.inner.config.reinit_auto_upgrade_tiers);
+        // Phase 2 of a `ReInit` this device won runs in the app's maintenance
+        // pass, which can put a large successor's ratchet tree on Blossom
+        // (mdk#4191).
+        runtime.set_reinit_phase2_by_host(true);
+        // With a deployment Blossom endpoint every group has one to put that
+        // tree on, so an automatic `ReInit` may commit a group whose inline
+        // Phase 2 Welcome would not fit its relays (mdk#4199).
+        runtime.set_reinit_phase2_tree_by_reference(
+            !crate::client::ratchet_tree_custody::deployment_ratchet_tree_upload_endpoints(self)
+                .is_empty(),
+        );
         Ok(OpenAppAccount {
             runtime: Box::new(runtime),
             engine_storage,
@@ -6038,7 +6697,9 @@ impl MarmotApp {
             // (mdk#1161) every engine group record answers `GroupNotHydrated`.
             // Departures are reconciled against the engine record instead, in
             // `reconcile_hydrated_account_state`.
-            if disbanded_group_ids.contains(&hex::encode(group_id.as_slice())) {
+            if group.reinitialized
+                || disbanded_group_ids.contains(&hex::encode(group_id.as_slice()))
+            {
                 continue;
             }
             match group.transport_subscriptions(&group_id) {
@@ -6495,7 +7156,6 @@ impl MarmotApp {
     /// inviter's rules, and `own_slot` on its own (3.4). A read of the
     /// configured directory relays, when the account lists none, is never
     /// complete: they need not be where its KeyPackages are.
-    #[cfg(all(test, feature = "test-policy-overrides"))]
     pub(crate) async fn read_account_key_package_slots(
         &self,
         label: &str,
@@ -6511,6 +7171,31 @@ impl MarmotApp {
         )
         .await
         .expect("an uncancelled read returns its result")
+    }
+
+    /// Like [`Self::read_account_key_package_slots`], also returning the raw
+    /// fetched kind-30443 and kind-5 records so device pairing can refuse
+    /// unsupported-ciphersuite requests immediately.
+    pub(crate) async fn read_account_key_package_slots_with_records(
+        &self,
+        label: &str,
+    ) -> Result<
+        (
+            nostr_directory::AccountKeyPackageSlots,
+            Vec<transport_nostr::DirectoryRelayEventRecord>,
+        ),
+        AppError,
+    > {
+        let (account_id_hex, source_relays, listed) = self
+            .account_key_package_source_relays(label, Vec::new())
+            .await?;
+        let (mut slots, mut records) = self
+            .directory()
+            .read_account_key_package_slots_with_records(&account_id_hex, &source_relays)
+            .await?;
+        slots.complete &= listed;
+        sort_directory_records(&mut records);
+        Ok((slots, records))
     }
 
     /// The account id, the relays its KeyPackages are listed from, and
@@ -7269,7 +7954,21 @@ impl MarmotApp {
         {
             return Err(AppError::GroupDisbanding(group_id_hex.to_owned()));
         }
-        let deleted = storage.delete_local_group_data(group_id_hex)?.did_delete();
+        let policy = self.timeline_read_policy(label);
+        let deleted = policy.commit_timeline_change(|| {
+            let stitched = storage
+                .app_storage()
+                .reinit_lineage_chain_hex(&normalized_group_id_hex)?
+                .len()
+                > 1;
+            let result = storage.delete_local_group_data(group_id_hex);
+            if stitched && !matches!(&result, Ok(outcome) if !outcome.did_delete()) {
+                policy
+                    .revision
+                    .send_modify(|revision| revision.lineage = revision.lineage.wrapping_add(1));
+            }
+            Ok::<_, AppError>(result?.did_delete())
+        })?;
         self.inner.presentation_signals.wake_account(label);
         self.inner
             .chat_list_projection_stale
@@ -8120,26 +8819,68 @@ impl MarmotApp {
     /// Import a sibling's history for one chat (mdk#2628 4.2a), with the
     /// chat-list refresh in the same transaction. `None` when every event was
     /// already held or skipped.
+    ///
+    /// First links each predecessor of `links` into its successor's
+    /// conversation as a hidden group, newest link first so each successor
+    /// exists before its predecessor links to it, and the rows land in the
+    /// conversation they belong to (mdk#3976); a link that conflicts with one
+    /// already held refuses the whole import. Returns whether any link was
+    /// new.
     pub(crate) fn import_account_app_events(
         &self,
         label: &str,
         group_id_hex: &str,
         source: &storage_sqlite::HistoryImportProvenance,
         events: &[storage_sqlite::ImportedAppEvent],
-    ) -> Result<(usize, Option<AppProjectionUpdate>), AppError> {
+        links: &[history_bundle::ReInitLink],
+    ) -> Result<(usize, Option<AppProjectionUpdate>, bool), AppError> {
         let storage = self.account_storage(label)?;
-        cgka_traits::StorageProvider::with_transaction(&storage, |storage| {
-            let import = storage.app_storage().import_app_events_with_provenance(
-                group_id_hex,
-                source,
-                events,
-                unix_now_seconds(),
-            )?;
-            if import.update.changes.is_empty() {
-                return Ok((import.imported, None));
+        let import = || {
+            cgka_traits::StorageProvider::with_transaction(&storage, |storage| {
+                let stitched_at = i64::try_from(unix_now_seconds()).unwrap_or(i64::MAX);
+                let mut linked = false;
+                for link in links.iter().rev() {
+                    linked |= storage.ensure_hidden_reinit_predecessor_for_import(
+                        &link.predecessor,
+                        &link.successor,
+                        link.old_epoch,
+                        link.ciphersuite,
+                        stitched_at,
+                    )?;
+                }
+                let import = storage.app_storage().import_app_events_with_provenance(
+                    group_id_hex,
+                    source,
+                    events,
+                    unix_now_seconds(),
+                )?;
+                if import.update.changes.is_empty() {
+                    return Ok((import.imported, None, linked));
+                }
+                let head_hex = storage
+                    .app_storage()
+                    .resolve_reinit_lineage_head_hex_rw(&import.update.group_id_hex)?;
+                let mut storage_update = import.update;
+                if head_hex != storage_update.group_id_hex {
+                    storage_update.group_id_hex = head_hex;
+                }
+                self.app_projection_update(label, storage_update)
+                    .map(|update| (import.imported, Some(update), linked))
+            })
+        };
+        if links.is_empty() {
+            return import();
+        }
+        // A prepended history hop shifts the display coordinates of existing rows.
+        let policy = self.timeline_read_policy(label);
+        policy.commit_timeline_change(|| {
+            let result = import()?;
+            if result.2 {
+                policy
+                    .revision
+                    .send_modify(|revision| revision.lineage = revision.lineage.wrapping_add(1));
             }
-            self.app_projection_update(label, import.update)
-                .map(|update| (import.imported, Some(update)))
+            Ok(result)
         })
     }
 
@@ -8180,7 +8921,10 @@ impl MarmotApp {
 
     /// Finalize accepted source authority and retry outgoing byte promotion even
     /// when retention metadata was already committed by an earlier fanout pass.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "source authority, retention metadata and promotion inputs come from separate fanout steps"
+    )]
     pub(crate) fn finalize_account_app_event_source_retention(
         &self,
         label: &str,
@@ -8464,13 +9208,30 @@ impl MarmotApp {
             } else {
                 chat_list_trigger
             };
+        let group_id_hex = chat_list_row
+            .as_ref()
+            .map_or(storage_update.group_id_hex, |row| row.group_id_hex.clone());
         Ok(AppProjectionUpdate {
-            group_id_hex: storage_update.group_id_hex,
+            group_id_hex,
             timeline_messages: storage_update.messages,
             timeline_changes: storage_update.changes,
             chat_list_row,
             chat_list_trigger,
         })
+    }
+
+    fn timeline_read_policy(&self, label: &str) -> Arc<TimelineReadPolicy> {
+        let mut policies = self
+            .inner
+            .timeline_read_policies
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(policy) = policies.get(label) {
+            return policy.clone();
+        }
+        let policy = Arc::new(TimelineReadPolicy::default());
+        policies.insert(label.to_owned(), policy.clone());
+        policy
     }
 
     pub(crate) fn secure_prune_expired_account_app_events(
@@ -8479,18 +9240,90 @@ impl MarmotApp {
         group_id_hex: &str,
         now: u64,
     ) -> Result<SecureDeleteExpiredResult, AppError> {
+        self.secure_prune_account_app_events_impl(label, group_id_hex, now, false)
+    }
+
+    pub(crate) fn secure_prune_read_expired_account_app_events(
+        &self,
+        label: &str,
+        group_id_hex: &str,
+        now: u64,
+    ) -> Result<SecureDeleteExpiredResult, AppError> {
+        self.secure_prune_account_app_events_impl(label, group_id_hex, now, true)
+    }
+
+    fn secure_prune_account_app_events_impl(
+        &self,
+        label: &str,
+        group_id_hex: &str,
+        now: u64,
+        read_only: bool,
+    ) -> Result<SecureDeleteExpiredResult, AppError> {
         let account = self.account_home().account(label)?;
         let classifier = Self::chat_list_mention_classifier(&account.account_id_hex);
-        Ok(self
-            .account_storage(&account.label)?
-            .app_storage()
-            .secure_prune_expired_app_events(
-                group_id_hex,
-                now,
-                &account.account_id_hex,
-                &classifier,
-            )?
-            .into())
+        let storage = self.account_storage(&account.label)?.app_storage();
+        let policy = self.timeline_read_policy(&account.label);
+        policy.commit_timeline_change(|| {
+            let bump_revision = || {
+                policy
+                    .revision
+                    .send_modify(|revision| revision.prune = revision.prune.wrapping_add(1));
+            };
+            let result = if read_only {
+                storage.secure_prune_read_expired_app_events_with_commit(
+                    group_id_hex,
+                    now,
+                    &account.account_id_hex,
+                    &classifier,
+                    bump_revision,
+                )?
+            } else {
+                storage.secure_prune_expired_app_events_with_commit(
+                    group_id_hex,
+                    now,
+                    &account.account_id_hex,
+                    &classifier,
+                    bump_revision,
+                )?
+            };
+            Ok(result.into())
+        })
+    }
+
+    pub(crate) fn scrub_settled_deleted_account_app_events(
+        &self,
+        label: &str,
+        group_id_hex: &str,
+        settled_before_epoch: Option<u64>,
+        retire_media_before_epoch: Option<u64>,
+    ) -> Result<storage_sqlite::ScrubDeletedAppEventsResult, AppError> {
+        let account = self.account_home().account(label)?;
+        let storage = self.account_storage(&account.label)?;
+        let result = storage.app_storage().scrub_settled_deleted_app_events(
+            group_id_hex,
+            settled_before_epoch,
+            retire_media_before_epoch,
+        )?;
+        self.unlink_released_media_files(&account.label, &storage, &result.released_media_files);
+        Ok(result)
+    }
+
+    pub(crate) fn scrub_deleted_account_app_events_by_control(
+        &self,
+        label: &str,
+        group_id_hex: &str,
+        control_message_id_hex: &str,
+        retire_media_before_epoch: Option<u64>,
+    ) -> Result<storage_sqlite::ScrubDeletedAppEventsResult, AppError> {
+        let account = self.account_home().account(label)?;
+        let storage = self.account_storage(&account.label)?;
+        let result = storage.app_storage().scrub_deleted_app_events_by_control(
+            group_id_hex,
+            control_message_id_hex,
+            retire_media_before_epoch,
+        )?;
+        self.unlink_released_media_files(&account.label, &storage, &result.released_media_files);
+        Ok(result)
     }
 
     /// Drop one failed own send from storage; see
@@ -8565,7 +9398,14 @@ impl MarmotApp {
                 settings.native_push_enabled,
             )?;
         }
-        if let Some(registration) = legacy.push_registration(label)? {
+        if let Some(mut registration) = legacy.push_registration(label)? {
+            if let Ok(salted_fp) = local_push_token_fingerprint(
+                &registration.registration.account_id_hex,
+                registration.registration.platform,
+                &registration.token_bytes,
+            ) {
+                registration.registration.token_fingerprint = salted_fp;
+            }
             app.upsert_push_registration(
                 account_push_registration_from_app(registration.registration),
                 registration.token_bytes,
@@ -8731,12 +9571,54 @@ impl MarmotApp {
         label: &str,
         storage: &SqliteAccountStorage,
     ) -> bool {
-        self.inner
-            .account_storages
+        Self::lock_current_account_storage(&self.inner.account_storages, label, storage).is_some()
+    }
+
+    /// Hold the cache entry stable until the caller publishes its result.
+    fn lock_current_account_storage<'a>(
+        storages: &'a Mutex<AccountStorages>,
+        label: &str,
+        storage: &SqliteAccountStorage,
+    ) -> Option<std::sync::MutexGuard<'a, AccountStorages>> {
+        let storages = storages
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        storages
             .get(label)
             .is_some_and(|cached| cached.shares_connection_with(storage))
+            .then_some(storages)
+    }
+
+    fn rollback_unpublished_account_setup(&self, account: &AccountSummary) -> Result<(), AppError> {
+        // Readiness and DB openers can take AccountHome's mutation lock to
+        // load an external signer's secret. Lock them before entering rollback.
+        let mut ready = self.lock_account_state_for_cache_eviction();
+        let label = &account.label;
+
+        // A cache miss must not reopen either database between eviction and
+        // removal. The per-file guards cover openers that don't go through
+        // ensure_account_state.
+        let storage = sqlcipher::database_open_lock(&self.account_storage_path(label));
+        let _storage = storage.lock();
+        let directory = sqlcipher::database_open_lock(&self.directory_cache_path(label));
+        let _directory = directory.lock();
+        self.account_home().rollback_account_setup(account, || {
+            self.drop_account_caches_with_ready(label, &mut ready);
+            self.remove_account_key_package_artifacts(label)
+        })
+    }
+
+    fn lock_account_state_for_cache_eviction(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        #[cfg(test)]
+        ACCOUNT_CACHE_EVICTION_LOCK_REQUESTED.with(|signal| {
+            if let Some(signal) = signal.take() {
+                let _ = signal.send(());
+            }
+        });
+        self.inner
+            .account_state_ready
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Evict every in-memory handle and warm flag bound to `label`.
@@ -8750,6 +9632,13 @@ impl MarmotApp {
     /// the warm/stale/ready flags forces the rebuilt account to re-warm its
     /// projections from the fresh database.
     fn drop_account_caches(&self, label: &str) {
+        self.drop_account_caches_with_ready(
+            label,
+            &mut self.lock_account_state_for_cache_eviction(),
+        );
+    }
+
+    fn drop_account_caches_with_ready(&self, label: &str, ready: &mut HashSet<String>) {
         // Close live bounded windows before a label can bind to another store.
         let _ = self
             .inner
@@ -8788,11 +9677,7 @@ impl MarmotApp {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(label);
-        self.inner
-            .account_state_ready
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(label);
+        ready.remove(label);
         self.inner
             .chat_list_projection_warmed
             .lock()
@@ -8866,8 +9751,10 @@ impl MarmotApp {
         if let Some(client) = &self.inner.test_relay_client {
             return guard(client.clone());
         }
-        // The one place an account publisher is built (see clippy.toml).
-        #[allow(clippy::disallowed_methods)]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the one place an account publisher is built, after the unlink check"
+        )]
         let client = self
             .inner
             .relay_plane
@@ -8904,6 +9791,15 @@ impl MarmotApp {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_test_blossom_transport(
+        mut self,
+        transport: crate::media::BlossomHttpTransport,
+    ) -> Self {
+        self.inner_mut().test_blossom_transport = Some(transport);
+        self
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     fn with_test_relay_client<C>(mut self, client: Arc<C>) -> Self
     where
@@ -8918,6 +9814,17 @@ impl MarmotApp {
             allow_loopback,
         );
         inner.test_relay_client = Some(client);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_extra_supported_app_components_for_test(
+        mut self,
+        components: impl IntoIterator<Item = u16>,
+    ) -> Self {
+        self.inner_mut()
+            .extra_supported_app_components
+            .extend(components);
         self
     }
 
@@ -9051,10 +9958,37 @@ impl MarmotApp {
         // through an admin's activation (item 2.4). Advertising it makes
         // leaves eligible and lets this device join groups that require it.
         components.insert(ACCOUNT_DEVICES_COMPONENT_ID);
+        components.insert(NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID);
+        components.insert(LEAF_INSTANCE_COMPONENT_ID);
+        // Advertise 0x8010 so leaves are eligible for ReInit upgrades, only
+        // behind the post-quantum gate: a device with nothing to upgrade to
+        // advertises nothing new. Founding 0x0001 groups do not require 0x8010
+        // until an upgrade commits it.
+        if self.reinit_upgrades_configured() {
+            components.insert(GROUP_REINIT_COMPONENT_ID);
+        }
+        components.insert(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID);
         if self.device_groups_enabled() {
             components.insert(DEVICE_ROSTER_COMPONENT_ID);
         }
+        #[cfg(test)]
+        components.extend(self.inner.extra_supported_app_components.iter().copied());
         components.into_iter().collect()
+    }
+
+    /// Whether this device is configured for a ciphersuite a `ReInit` can
+    /// upgrade the classical default to: the post-quantum rollout gate
+    /// (#3973), off by default.
+    fn reinit_upgrades_configured(&self) -> bool {
+        marmot_session::reinit_upgrade_target(
+            cgka_traits::DEFAULT_CIPHERSUITE_ID,
+            &self.inner.config.supported_ciphersuites,
+        )
+        .is_some()
+    }
+
+    pub(crate) fn require_push_v2_only(&self) -> bool {
+        self.inner.config.require_push_v2_only
     }
 
     /// Whether this device advertises the device roster and so can create and
@@ -9093,6 +10027,7 @@ impl MarmotApp {
         metadata: &marmot_session::KeyPackageMetadata,
     ) -> bool {
         metadata.protocol_profile == cgka_traits::group::ProtocolProfile::Current
+            && metadata.welcome_wrap_key.is_some()
             && self
                 .supported_app_component_ids()
                 .iter()
@@ -9273,6 +10208,34 @@ fn app_feature_registry() -> FeatureRegistry {
             description: "external ratchet-tree reference receive support",
         },
     );
+    registry.register(
+        PUSH_NOTIFICATIONS_V2_FEATURE,
+        CapabilityRequirement {
+            requires: PUSH_NOTIFICATIONS_V2_CAPABILITY,
+            level: RequirementLevel::Optional,
+            description: "marmot-push-v2 leaf-authenticated PQ notification gossip",
+        },
+    );
+    // Optional, so a group requires neither unless a create asks for it: the
+    // push-v2 readiness check pins `0x8009` (client/push_v2_readiness.rs).
+    registry.register(
+        client::push_v2_readiness::ACCOUNT_IDENTITY_PROOF_V2_FEATURE,
+        CapabilityRequirement {
+            requires: Capability::AppComponent(
+                cgka_traits::app_components::ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
+            ),
+            level: RequirementLevel::Optional,
+            description: "account identity proof v2 (0x8009) group requirement",
+        },
+    );
+    registry.register(
+        client::push_v2_readiness::ACCOUNT_IDENTITY_PROOF_V3_FEATURE,
+        CapabilityRequirement {
+            requires: Capability::AppComponent(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID),
+            level: RequirementLevel::Optional,
+            description: "account identity proof v3 (0x8011) group requirement",
+        },
+    );
     registry
 }
 
@@ -9282,6 +10245,8 @@ thread_local! {
     /// generation snapshot and before it records the rebuild.
     static CHAT_LIST_REFRESH_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    static ACCOUNT_CACHE_EVICTION_LOCK_REQUESTED: std::cell::Cell<Option<std::sync::mpsc::Sender<()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Per-account chat-list invalidation, as generations rather than a flag.
@@ -10317,6 +11282,10 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: impl AsRef<Path>) -> Result<T, 
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
 fn write_json<T: Serialize>(path: impl AsRef<Path>, value: &T) -> Result<(), AppError> {
     let path = path.as_ref();
     if let Some(parent) = path.parent() {
@@ -10333,8 +11302,9 @@ mod tests;
 pub use cgka_traits::reporting::ReportReason;
 pub use runtime::{LocalAvatarRead, MAX_AVATAR_BATCH_BYTES, MAX_AVATAR_BATCH_ITEMS};
 pub use storage_sqlite::{
+    AutoFetchHostPolicy, AutoFetchNetworkRule, AutoFetchSenderAudience, AutomaticFetchPolicy,
     AvatarAcquisitionState, AvatarAssetPresentation, AvatarAssetRef, AvatarAssetStatus,
-    AvatarAssetTarget, AvatarAvailability,
+    AvatarAssetTarget, AvatarAvailability, PolicyBlockReason, RuntimeNetworkClass,
 };
 pub use storage_sqlite::{ContentReport, ContentReportPage, ReportDismissal, ReportDismissalPage};
 
@@ -10342,8 +11312,8 @@ pub use runtime::{
     AttachmentAssetRef, AttachmentAutomaticPermission, AttachmentBodyRemoval,
     AttachmentBodyRemovalPage, AttachmentBodyRemovalState, AttachmentCategory, AttachmentControl,
     AttachmentDownloadPolicy, AttachmentEntry, AttachmentHistoryCursor, AttachmentHistoryVersion,
-    AttachmentLocalTarget, AttachmentPage, AttachmentPageRead, AttachmentRole,
-    AttachmentTransferState, AttachmentTransferStatus, AutomaticAttachmentRequest,
+    AttachmentLocalAsset, AttachmentLocalTarget, AttachmentPage, AttachmentPageRead,
+    AttachmentRole, AttachmentTransferState, AttachmentTransferStatus, AutomaticAttachmentRequest,
     MAX_ATTACHMENT_ASSET_LOOKUPS, MAX_ATTACHMENT_HISTORY_PAGE, MAX_ATTACHMENT_LOCAL_READ_BYTES,
     RetainedAttachmentAsset, RuntimeAttachmentTransferSubscription,
 };
@@ -10363,7 +11333,6 @@ pub use runtime::{
 /// and returns `None`: before each stage starts, and during the slot fetch,
 /// which writes nothing. A relay-list discovery fetch, which writes the
 /// directory's store, runs to its end once it has started (mdk#3466).
-#[cfg(all(test, feature = "test-policy-overrides"))]
 pub(crate) async fn read_account_key_package_slots(
     directory: &nostr_directory::Directory<MarmotApp>,
     relay_plane: &MarmotRelayPlane,

@@ -13,6 +13,7 @@ mod backups;
 mod chat_list;
 mod compromise_warning;
 mod device_link;
+mod device_security;
 mod directory;
 mod draft;
 mod emoji_set;
@@ -24,10 +25,12 @@ mod local_submissions;
 mod media;
 mod message;
 mod nostr_verification;
+mod peer_pq_keys;
 pub use local_submissions::{LocalSendAcceptanceFfi, LocalSendStatusFfi, MediaUploadSubmissionFfi};
 mod notification;
 mod onboarding;
 mod push;
+mod reference;
 mod relay;
 mod sign_in;
 mod sticker;
@@ -43,6 +46,7 @@ pub use group::{
 pub use media::parse_media_imeta_tag;
 pub use nostr_verification::verify_public_nostr_event_json;
 pub use onboarding::OnboardingSubscription;
+pub use reference::decode_reference;
 
 mod product_analytics;
 mod public_event_preview;

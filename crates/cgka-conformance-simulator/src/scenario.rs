@@ -8,13 +8,15 @@ use crate::{
     BidirectionalDecryptabilityObservation, ClientObservation, ConvergenceFaultSubject,
     ConvergenceSubject, EngineHarnessSubject, ExpectationFailure, HarnessStorageMode,
     PendingResolutionObservation, QuiescenceObservation, QuiescencePolicy,
-    ScenarioAdminPolicyObservation, ScenarioErrorObservation, ScenarioOracleReport, ScenarioTrace,
-    SubjectCreateGroup, SubjectDescriptor, SubjectError, SubjectFailureCategory,
-    SubjectInviteMembers, SubjectOutboundArtifact, SubjectOutboundKind, SubjectOutboundOutcome,
-    SubjectRemoveMembers, SubjectRemoveOwnAccountDevices, SubjectRequireAccountDevices,
-    SubjectSelfUpdate, SubjectSendApplication, SubjectUpdateAdminPolicy, SubjectUpdateGroupData,
-    TraceExpectation, VectorFixture, build_scenario_oracle_report, compare_trace_expectations,
-    compile_scenario, drive_subject_to_quiescence, preflight_compiled_scenario,
+    ScenarioAdminPolicyObservation, ScenarioErrorObservation, ScenarioGroupCiphersuiteObservation,
+    ScenarioOracleReport, ScenarioTrace, SubjectCompleteReinit, SubjectConfigureClientCapabilities,
+    SubjectCreateGroup, SubjectDescriptor, SubjectError, SubjectExchangeReinitOffers,
+    SubjectFailureCategory, SubjectInviteMembers, SubjectOutboundArtifact, SubjectOutboundKind,
+    SubjectOutboundOutcome, SubjectPrepareReinitCommit, SubjectRemoveMembers,
+    SubjectRemoveOwnAccountDevices, SubjectRequireAccountDevices, SubjectSelfUpdate,
+    SubjectSendApplication, SubjectUpdateAdminPolicy, SubjectUpdateGroupData, TraceExpectation,
+    VectorFixture, build_scenario_oracle_report, compare_trace_expectations, compile_scenario,
+    drive_subject_to_quiescence, preflight_compiled_scenario,
 };
 use cgka_traits::group::ProtocolProfile;
 use serde::{Deserialize, Serialize};
@@ -76,6 +78,13 @@ pub enum ScenarioStep {
         inviter: String,
         invitees: Vec<String>,
         pending: String,
+    },
+    /// Attempt to invite `invitees` and record the normalized refusal.
+    /// Scenario IR v3 only.
+    ExpectInviteMembersError {
+        inviter: String,
+        invitees: Vec<String>,
+        error: String,
     },
     RemoveMembers {
         remover: String,
@@ -142,6 +151,42 @@ pub enum ScenarioStep {
         devices: Vec<String>,
         pending: String,
     },
+    /// Reconfigure per-client MLS ciphersuite and PQ/0x8010/0x8011/0x8014
+    /// capabilities and restart the client. Scenario IR v3 only.
+    ConfigureClientCapabilities {
+        client: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ciphersuite: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        supported_ciphersuites: Option<Vec<u16>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reinit_supported: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        welcome_wrap_key_supported: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account_identity_proof_v3_supported: Option<bool>,
+    },
+    /// Exchange `kind 462`/`kind 463` ReInit KeyPackage offers for
+    /// `target_ciphersuite`. Scenario IR v3 only.
+    ExchangeReinitOffers {
+        requester: String,
+        target_ciphersuite: u16,
+        peers: Vec<String>,
+    },
+    /// Stage the Phase-1 `ReInit` Commit targeting `target_ciphersuite`.
+    /// Scenario IR v3 only.
+    PrepareReinitCommit {
+        initiator: String,
+        target_ciphersuite: u16,
+        pending: String,
+    },
+    /// Complete Phase-2 `ReInit` (`G_new` creation + Welcome join).
+    /// Scenario IR v3 only.
+    CompleteReinit {
+        initiator: String,
+        inline_ratchet_tree: bool,
+        peers: Vec<String>,
+    },
     AcknowledgeOutbound {
         client: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -194,6 +239,11 @@ pub enum ScenarioStep {
         clients: Vec<String>,
     },
     ObserveAdminPolicy {
+        clients: Vec<String>,
+    },
+    /// Record each client's live MLS ciphersuite and required/advertised
+    /// app components. Scenario IR v3 only.
+    ObserveGroupCiphersuite {
         clients: Vec<String>,
     },
     ClearEvents {
@@ -291,6 +341,7 @@ impl ScenarioStep {
         "in_group",
         "create_group",
         "invite_members",
+        "expect_invite_members_error",
         "remove_members",
         "self_update",
         "update_group_data",
@@ -301,6 +352,10 @@ impl ScenarioStep {
         "require_account_devices",
         "expect_require_account_devices_error",
         "remove_own_account_devices",
+        "configure_client_capabilities",
+        "exchange_reinit_offers",
+        "prepare_reinit_commit",
+        "complete_reinit",
         "acknowledge_outbound",
         "send_app_message",
         "leave",
@@ -313,6 +368,7 @@ impl ScenarioStep {
         "observe_exact",
         "probe_bidirectional_decryptability",
         "observe_admin_policy",
+        "observe_group_ciphersuite",
         "clear_events",
         "omit_message",
         "duplicate_message",
@@ -362,6 +418,7 @@ impl ScenarioStep {
             ScenarioStep::InGroup { action, .. } => action.kind(),
             ScenarioStep::CreateGroup { .. } => "create_group",
             ScenarioStep::InviteMembers { .. } => "invite_members",
+            ScenarioStep::ExpectInviteMembersError { .. } => "expect_invite_members_error",
             ScenarioStep::RemoveMembers { .. } => "remove_members",
             ScenarioStep::SelfUpdate { .. } => "self_update",
             ScenarioStep::UpdateGroupData { .. } => "update_group_data",
@@ -374,6 +431,10 @@ impl ScenarioStep {
                 "expect_require_account_devices_error"
             }
             ScenarioStep::RemoveOwnAccountDevices { .. } => "remove_own_account_devices",
+            ScenarioStep::ConfigureClientCapabilities { .. } => "configure_client_capabilities",
+            ScenarioStep::ExchangeReinitOffers { .. } => "exchange_reinit_offers",
+            ScenarioStep::PrepareReinitCommit { .. } => "prepare_reinit_commit",
+            ScenarioStep::CompleteReinit { .. } => "complete_reinit",
             ScenarioStep::AcknowledgeOutbound { .. } => "acknowledge_outbound",
             ScenarioStep::SendAppMessage { .. } => "send_app_message",
             ScenarioStep::Leave { .. } => "leave",
@@ -388,6 +449,7 @@ impl ScenarioStep {
                 "probe_bidirectional_decryptability"
             }
             ScenarioStep::ObserveAdminPolicy { .. } => "observe_admin_policy",
+            ScenarioStep::ObserveGroupCiphersuite { .. } => "observe_group_ciphersuite",
             ScenarioStep::ClearEvents { .. } => "clear_events",
             ScenarioStep::OmitMessage { .. } => "omit_message",
             ScenarioStep::DuplicateMessage { .. } => "duplicate_message",
@@ -650,10 +712,27 @@ pub async fn run_scenario_report_with_outcomes_and_storage_mode(
     expected_outcomes: Vec<TraceExpectation>,
     storage_mode: HarnessStorageMode,
 ) -> Result<ScenarioReport, ScenarioRunError> {
+    run_scenario_report_with_outcomes_and_profile(
+        spec,
+        expected_trace,
+        expected_outcomes,
+        ProtocolProfile::Legacy,
+        storage_mode,
+    )
+    .await
+}
+
+pub(crate) async fn run_scenario_report_with_outcomes_and_profile(
+    spec: &ScenarioSpec,
+    expected_trace: Option<ScenarioTrace>,
+    expected_outcomes: Vec<TraceExpectation>,
+    protocol_profile: ProtocolProfile,
+    storage_mode: HarnessStorageMode,
+) -> Result<ScenarioReport, ScenarioRunError> {
     let mut subject = EngineHarnessSubject::new_with_topology(
         &spec.clients,
         &spec.topology,
-        ProtocolProfile::Legacy,
+        protocol_profile,
         storage_mode,
     )
     .map_err(subject_setup_error)?;
@@ -670,10 +749,29 @@ pub async fn run_scenario_report_with_outcomes_and_capture(
     storage_mode: HarnessStorageMode,
     capture_sensitive_replay: bool,
 ) -> Result<(ScenarioReport, crate::ScenarioFailureCaptureV1), ScenarioRunError> {
+    run_scenario_report_with_outcomes_and_capture_with_profile(
+        spec,
+        expected_trace,
+        expected_outcomes,
+        ProtocolProfile::Legacy,
+        storage_mode,
+        capture_sensitive_replay,
+    )
+    .await
+}
+
+pub(crate) async fn run_scenario_report_with_outcomes_and_capture_with_profile(
+    spec: &ScenarioSpec,
+    expected_trace: Option<ScenarioTrace>,
+    expected_outcomes: Vec<TraceExpectation>,
+    protocol_profile: ProtocolProfile,
+    storage_mode: HarnessStorageMode,
+    capture_sensitive_replay: bool,
+) -> Result<(ScenarioReport, crate::ScenarioFailureCaptureV1), ScenarioRunError> {
     let mut subject = EngineHarnessSubject::new_with_topology(
         &spec.clients,
         &spec.topology,
-        ProtocolProfile::Legacy,
+        protocol_profile,
         storage_mode,
     )
     .map_err(subject_setup_error)?;
@@ -817,6 +915,7 @@ struct ScenarioStepOutputs {
     observations: Vec<ClientObservation>,
     decryptability_probes: Vec<BidirectionalDecryptabilityObservation>,
     admin_policy_observations: Vec<ScenarioAdminPolicyObservation>,
+    group_ciphersuite_observations: Vec<ScenarioGroupCiphersuiteObservation>,
     error_observations: Vec<ScenarioErrorObservation>,
     quiescence_observations: Vec<QuiescenceObservation>,
     assertion_observations: Vec<crate::ScenarioAssertionObservationV2>,
@@ -835,6 +934,7 @@ async fn execute_scenario_step(
         observations,
         decryptability_probes,
         admin_policy_observations,
+        group_ciphersuite_observations,
         error_observations,
         quiescence_observations,
         assertion_observations,
@@ -881,6 +981,46 @@ async fn execute_scenario_step(
                 })
                 .await
                 .map_err(|error| subject_step_error(step_index, error))?;
+        }
+        ScenarioStep::ExpectInviteMembersError {
+            inviter,
+            invitees,
+            error,
+        } => {
+            let client_label = inviter.clone();
+            match subject
+                .invite_members(SubjectInviteMembers {
+                    action_id,
+                    inviter,
+                    invitees,
+                    pending: "__expected_invite_error__",
+                })
+                .await
+            {
+                Ok(()) => {
+                    return Err(err(
+                        step_index,
+                        format!("invite_members unexpectedly succeeded; expected {error}"),
+                    ));
+                }
+                Err(actual) => {
+                    if &actual.code != error {
+                        return Err(err(
+                            step_index,
+                            format!(
+                                "invite_members failed with {}; expected {error}",
+                                actual.code
+                            ),
+                        ));
+                    }
+                    error_observations.push(ScenarioErrorObservation {
+                        step_index,
+                        client: client_label,
+                        operation: "invite_members".into(),
+                        error: actual.code,
+                    });
+                }
+            }
         }
         ScenarioStep::RemoveMembers {
             remover,
@@ -1033,6 +1173,70 @@ async fn execute_scenario_step(
                     client,
                     devices,
                     pending,
+                })
+                .await
+                .map_err(|error| subject_step_error(step_index, error))?;
+        }
+        ScenarioStep::ConfigureClientCapabilities {
+            client,
+            ciphersuite,
+            supported_ciphersuites,
+            reinit_supported,
+            welcome_wrap_key_supported,
+            account_identity_proof_v3_supported,
+        } => {
+            subject
+                .configure_client_capabilities(SubjectConfigureClientCapabilities {
+                    client,
+                    ciphersuite: *ciphersuite,
+                    supported_ciphersuites: supported_ciphersuites.as_deref(),
+                    reinit_supported: *reinit_supported,
+                    welcome_wrap_key_supported: *welcome_wrap_key_supported,
+                    account_identity_proof_v3_supported: *account_identity_proof_v3_supported,
+                })
+                .map_err(|error| subject_step_error(step_index, error))?;
+        }
+        ScenarioStep::ExchangeReinitOffers {
+            requester,
+            target_ciphersuite,
+            peers,
+        } => {
+            subject
+                .exchange_reinit_offers(SubjectExchangeReinitOffers {
+                    action_id,
+                    requester,
+                    target_ciphersuite: *target_ciphersuite,
+                    peers,
+                })
+                .await
+                .map_err(|error| subject_step_error(step_index, error))?;
+        }
+        ScenarioStep::PrepareReinitCommit {
+            initiator,
+            target_ciphersuite,
+            pending,
+        } => {
+            subject
+                .prepare_reinit_commit(SubjectPrepareReinitCommit {
+                    action_id,
+                    initiator,
+                    target_ciphersuite: *target_ciphersuite,
+                    pending,
+                })
+                .await
+                .map_err(|error| subject_step_error(step_index, error))?;
+        }
+        ScenarioStep::CompleteReinit {
+            initiator,
+            inline_ratchet_tree,
+            peers,
+        } => {
+            subject
+                .complete_reinit(SubjectCompleteReinit {
+                    action_id,
+                    initiator,
+                    inline_ratchet_tree: *inline_ratchet_tree,
+                    peers,
                 })
                 .await
                 .map_err(|error| subject_step_error(step_index, error))?;
@@ -1229,6 +1433,13 @@ async fn execute_scenario_step(
             admin_policy_observations.extend(
                 subject
                     .observe_admin_policy(labels)
+                    .map_err(|error| subject_step_error(step_index, error))?,
+            );
+        }
+        ScenarioStep::ObserveGroupCiphersuite { clients: labels } => {
+            group_ciphersuite_observations.extend(
+                subject
+                    .observe_group_ciphersuite(labels)
                     .map_err(|error| subject_step_error(step_index, error))?,
             );
         }
@@ -1571,6 +1782,7 @@ async fn run_scenario_report_inner(
         observations,
         decryptability_probes,
         admin_policy_observations,
+        group_ciphersuite_observations,
         error_observations,
         quiescence_observations,
         assertion_observations,
@@ -1582,6 +1794,7 @@ async fn run_scenario_report_inner(
         pending_resolutions,
         errors: error_observations,
         admin_policies: admin_policy_observations,
+        group_ciphersuites: group_ciphersuite_observations,
         decryptability_probes,
         observations,
     };
@@ -2487,8 +2700,9 @@ mod tests {
                 snapshot.protocol_lifecycle,
                 snapshot.protocol_profile,
             ),
-            crate::ConformanceCanonicalStateSnapshot::Disbanded(_) => {
-                panic!("metamorphic branch race unexpectedly disbanded")
+            crate::ConformanceCanonicalStateSnapshot::Disbanded(_)
+            | crate::ConformanceCanonicalStateSnapshot::Reinitialized(_) => {
+                panic!("metamorphic branch race unexpectedly terminated")
             }
         };
         assert_eq!(

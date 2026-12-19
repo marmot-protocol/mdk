@@ -104,11 +104,11 @@ for reconnect/backoff and relay status mechanics.
   than that. The relay leaving `Connected` (`NostrSdkNotification::Disconnected`, which a client shutdown sends for
   every connection still open before it aborts the monitors) or a relay `CLOSED` ends the count as
   `ReplayEndedCount`, only if its boundary was admitted, and an EOSE still in flight for that serial installs none
-  (`ReplayEndpoint::stopped`). A `CLOSED` the SDK keeps to send again (AUTH, a rate limit) ends the count without
+  (`ReplayEndpoint::reply_source` is `ReplayReplySource::Stopped`). A `CLOSED` the SDK keeps to send again (AUTH, a rate limit) ends the count without
   stopping the serial: the restored REQ's EOSE counts only its own reply (after the serial's first EOSE, through
-  `ReplayEndpoint::recount`). A count's `live_from`, where its provisional tail may start, is `requested_at` only
+  `ReplayReplySource::Recounting`). A count's `live_from`, where its provisional tail may start, is `requested_at` only
   when the adapter issued the REQ in that serial; for a REQ the SDK sent (a reconnect, a kept `CLOSED`) it is the
-  second the adapter recorded its EOSE (`ReplayEndpoint::sent_again`), because the SDK reports `Connected` before it
+  second the adapter recorded its EOSE (`ReplayReplySource::Resent`), because the SDK reports `Connected` before it
   counts the connection and records its time, so that stamp can be the previous connection's or missing. A reconnect
   without a reported disconnect and receiver loss drop it. Never carry a count
   into the next serial.
@@ -288,13 +288,18 @@ for reconnect/backoff and relay status mechanics.
   `auth-required:` refusal, or an EOSE carrying NIP-67 `auth`, is retried once under a new id after the client
   authenticates; the retry spends what the first attempt left of the budget, and the reply keeps both attempts' events and counts. Authentication still
   under way at the deadline ends the request `TimedOut` (undecided), never as the refusal. The relay plane's own
-  one-shot clients get finite requests through `FiniteRequests::install`; keep that surface to `install`, `fetch`,
-  `fetch_watching` with `watch_auth` (an authentication watch started before the dial, with opt-in
+  one-shot clients get finite requests through `FiniteRequests::install` (or `install_single_connection` for
+  `reconnect(false)` pooled sockets, where the first connection close flips `is_single_connection_disconnected` and
+  immediately ends/retires unsent requests as `Disconnected` while already-sent requests still drain their buffered
+  frames); keep that surface to `install`, `install_single_connection`, `is_single_connection_disconnected`, `fetch`,
+  `fetch_until` (when dial and requests share an outer deadline), `fetch_watching` with `watch_auth`
+  (an authentication watch started before the dial, with opt-in
   `AuthWatch::with_challenge_wait(AUTH_CHALLENGE_WAIT)` for one-shot directory inspection only so history sweeps keep
-  their full timeout contract), `sharing` (one kept-event and shared queue-budget reservation
-  for a read's relays), `shutdown` (retiring active slots to suppress unsent REQs, sending `CLOSE` for already-sent
-  active requests on live clients, ending active/waiting requests as `Disconnected`, and joining tracked
-  `send_msg(req)` / `CLOSE` cleanup tasks) and their types.
+  their full timeout contract), `sharing`, `with_shared_budget` / `FiniteSharedBudget` (sharing one kept-event and
+  queue-budget reservation across per-relay registries in one query), `shutdown` (retiring active slots to suppress
+  unsent REQs, sending `CLOSE` for already-sent active requests on live clients, ending active/waiting requests as
+  `Disconnected`, and joining tracked `send_msg(req)` / `CLOSE` cleanup tasks), and their types (including
+  `FiniteReply::req_sent`, which reflects only that request's own `Binding::Sent`).
 - The client's wire tap (`src/sweep/hint_tap.rs`) counts, per REQ, the EVENT frames its relay sends before that
   REQ's EOSE, valid or not, on the connection the REQ went out on (`ReplyCounts`). `dispatch_sdk_notification` asks
   `NostrRelayClient::reply_sent_nothing` once as it dispatches each EOSE, and each ask answers only the oldest EOSE

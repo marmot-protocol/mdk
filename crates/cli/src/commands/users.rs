@@ -225,7 +225,7 @@ mod tests {
     /// radius 255, whereas a radius-1 seed would move him into the window.
     #[tokio::test]
     async fn an_account_that_cannot_sign_is_never_asked_for_co_members() {
-        let relay = nostr_relay_builder::MockRelay::run().await.unwrap();
+        let relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
         let url = relay.url().await.to_string();
         let alice_dir = tempfile::tempdir().unwrap();
         let bob_dir = tempfile::tempdir().unwrap();

@@ -3,7 +3,7 @@ use super::{blossom::BlossomHttpTransport, group_image};
 use crate::AppError;
 use storage_sqlite::{AvatarImage, AvatarImageFormat, MAX_AVATAR_BYTES, SelectedAvatar};
 
-pub(crate) fn validate(bytes: Vec<u8>, declared: Option<&str>) -> Result<AvatarImage, AppError> {
+pub fn validate(bytes: Vec<u8>, declared: Option<&str>) -> Result<AvatarImage, AppError> {
     let mut bytes = zeroize::Zeroizing::new(bytes);
     let (media_type, width, height) = group_image::inspect_group_image_input(&bytes, declared)?;
     let format = match media_type.as_str() {
@@ -27,17 +27,28 @@ pub(crate) fn validate(bytes: Vec<u8>, declared: Option<&str>) -> Result<AvatarI
     )?)
 }
 
-/// `group_image_server` serves encrypted group images, which can't load when
-/// the deployment sets none; a profile picture loads from the URL its signed
-/// kind-0 metadata names.
+#[cfg(test)]
 pub(crate) async fn fetch(
     selected: &SelectedAvatar,
     group_image_server: Option<&str>,
     transport: &BlossomHttpTransport,
 ) -> Result<AvatarImage, AppError> {
+    fetch_with_origins(selected, group_image_server, transport, None).await
+}
+
+/// `group_image_server` serves encrypted group images, which can't load when
+/// the deployment sets none; a profile picture loads from the URL its signed
+/// kind-0 metadata names. When `trusted_origins` is `Some`, every initial URL
+/// and redirect target for a `RemoteImage` must stay within those origins.
+pub(crate) async fn fetch_with_origins(
+    selected: &SelectedAvatar,
+    group_image_server: Option<&str>,
+    transport: &BlossomHttpTransport,
+    trusted_origins: Option<Vec<String>>,
+) -> Result<AvatarImage, AppError> {
     tokio::time::timeout(
         std::time::Duration::from_secs(60),
-        fetch_inner(selected, group_image_server, transport),
+        fetch_inner(selected, group_image_server, transport, trusted_origins),
     )
     .await
     .map_err(|_| AppError::BlobStore("avatar acquisition timed out".into()))?
@@ -47,15 +58,17 @@ async fn fetch_inner(
     selected: &SelectedAvatar,
     group_image_server: Option<&str>,
     transport: &BlossomHttpTransport,
+    trusted_origins: Option<Vec<String>>,
 ) -> Result<AvatarImage, AppError> {
     match selected {
         SelectedAvatar::RemoteImage { url, .. } => {
             // The account's transport: two accounts' avatar fetches never
             // share a connection or a TLS session (mdk#3805).
-            let bytes = super::blossom::fetch_profile_image_with_transport(
+            let bytes = super::blossom::fetch_profile_image_with_transport_and_origins(
                 url,
                 MAX_AVATAR_BYTES as u64,
                 transport,
+                trusted_origins,
             )
             .await?;
             validate(bytes, None)
@@ -91,13 +104,61 @@ pub(crate) fn retryable(error: &AppError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Cursor;
+    const PNG: &[u8] = include_bytes!("../../tests/fixtures/images/2x1.png");
+    #[test]
+    fn avatar_download_accepts_long_animations_without_relaxing_sticker_limits() {
+        for bytes in [
+            include_bytes!("../../tests/fixtures/images/201-frames.png").as_slice(),
+            include_bytes!("../../tests/fixtures/images/201-frames.gif").as_slice(),
+            include_bytes!("../../tests/fixtures/images/201-frames.webp").as_slice(),
+        ] {
+            assert!(matches!(
+                crate::image_inspect::inspect_image(bytes),
+                Err(crate::image_inspect::ImageRejection::ExceedsLimits(_))
+            ));
+            validate(bytes.to_vec(), None).unwrap();
+        }
+    }
 
-    fn encoded(format: image::ImageFormat, width: u32) -> Vec<u8> {
-        let image = image::DynamicImage::new_rgb8(width, 1);
-        let mut out = Cursor::new(Vec::new());
-        image.write_to(&mut out, format).unwrap();
-        out.into_inner()
+    #[test]
+    fn avatar_download_requires_image_data_and_valid_headers() {
+        let mut bad_crc = PNG.to_vec();
+        bad_crc[29] ^= 1;
+        assert!(validate(bad_crc, None).is_err());
+        let mut bad_frame = include_bytes!("../../tests/fixtures/images/apng.png").to_vec();
+        let control = bad_frame.windows(4).position(|w| w == b"fcTL").unwrap();
+        bad_frame[control + 11] = 3;
+        let crc = crc32fast::hash(&bad_frame[control..control + 30]);
+        bad_frame[control + 30..control + 34].copy_from_slice(&crc.to_be_bytes());
+        assert!(validate(bad_frame, None).is_err());
+        let jpeg = include_bytes!("../../tests/fixtures/images/2x1.jpg");
+        let scan = jpeg.windows(2).position(|w| w == [0xff, 0xda]).unwrap();
+        assert!(validate(jpeg[..scan].to_vec(), None).is_err());
+        let mut extended = jpeg.to_vec();
+        let sof = extended.windows(2).position(|w| w == [0xff, 0xc0]).unwrap();
+        extended[sof + 1] = 0xc1;
+        validate(extended.clone(), None).unwrap();
+        extended[sof + 4] = 12;
+        assert!(validate(extended, None).is_err());
+        let mut webp = include_bytes!("../../tests/fixtures/images/animated.webp")[..30].to_vec();
+        webp[4..8].copy_from_slice(&22u32.to_le_bytes());
+        assert!(validate(webp, None).is_err());
+        assert!(validate(PNG[..33].to_vec(), None).is_err());
+        let mut gif = include_bytes!("../../tests/fixtures/images/2x1.gif").to_vec();
+        gif[10] = 0xff;
+        assert!(validate(gif, None).is_err());
+    }
+
+    #[test]
+    fn avatar_download_accepts_canonicalized_mime_and_maximum_canvas() {
+        let bytes = include_bytes!("../../tests/fixtures/images/4096x4096.png");
+        let image = validate(bytes.to_vec(), Some("IMAGE/PNG")).unwrap();
+        assert_eq!((image.width(), image.height()), (4096, 4096));
+        validate(
+            include_bytes!("../../tests/fixtures/images/cmyk.jpg").to_vec(),
+            Some("image/jpeg"),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -107,21 +168,76 @@ mod tests {
             retryable(&malformed),
             "a corrected response at the same source must be retryable"
         );
-        assert!(validate(encoded(image::ImageFormat::Png, 1), Some("image/jpeg")).is_err());
-        assert!(validate(encoded(image::ImageFormat::Png, 4097), None).is_err());
-        let mut huge = encoded(image::ImageFormat::Png, 1);
+        assert!(validate(PNG.to_vec(), Some("image/jpeg")).is_err());
+        assert!(
+            validate(
+                include_bytes!("../../tests/fixtures/images/4097x1.png").to_vec(),
+                None
+            )
+            .is_err()
+        );
+        let mut huge = PNG.to_vec();
         huge.resize(MAX_AVATAR_BYTES + 1, 0);
         assert!(validate(huge, None).is_err());
-        for format in [
-            image::ImageFormat::Png,
-            image::ImageFormat::Jpeg,
-            image::ImageFormat::Gif,
-            image::ImageFormat::WebP,
+        for (bytes, mime, size) in [
+            (PNG, "image/png", (2, 1)),
+            (
+                include_bytes!("../../tests/fixtures/images/2x1.jpg").as_slice(),
+                "image/jpeg",
+                (2, 1),
+            ),
+            (
+                include_bytes!("../../tests/fixtures/images/2x1.gif").as_slice(),
+                "image/gif",
+                (2, 1),
+            ),
+            (
+                include_bytes!("../../tests/fixtures/images/2x1.webp").as_slice(),
+                "image/webp",
+                (2, 1),
+            ),
+            (
+                include_bytes!("../../tests/fixtures/images/4096x1.png").as_slice(),
+                "image/png",
+                (4096, 1),
+            ),
+            (
+                include_bytes!("../../tests/fixtures/images/apng.png").as_slice(),
+                "image/png",
+                (2, 2),
+            ),
+            (
+                include_bytes!("../../tests/fixtures/images/animated.gif").as_slice(),
+                "image/gif",
+                (2, 2),
+            ),
+            (
+                include_bytes!("../../tests/fixtures/images/animated.webp").as_slice(),
+                "image/webp",
+                (4, 4),
+            ),
+            (
+                include_bytes!("../../tests/fixtures/images/lossy.webp").as_slice(),
+                "image/webp",
+                (4, 4),
+            ),
+            (
+                include_bytes!("../../tests/fixtures/images/progressive.jpg").as_slice(),
+                "image/jpeg",
+                (16, 16),
+            ),
+            (
+                include_bytes!("../../tests/fixtures/images/over-frame-limit.png").as_slice(),
+                "image/png",
+                (1, 1),
+            ),
         ] {
-            let bytes = encoded(format, 2);
-            let admitted = validate(bytes.clone(), None).unwrap();
-            assert_eq!(admitted.bytes(), bytes);
-            assert_eq!((admitted.width(), admitted.height()), (2, 1));
+            for declared in [None, Some(mime)] {
+                let admitted = validate(bytes.to_vec(), declared).unwrap();
+                assert_eq!(admitted.bytes(), bytes);
+                assert_eq!((admitted.width(), admitted.height()), size);
+            }
+            assert!(validate(bytes[..12].to_vec(), Some(mime)).is_err());
         }
     }
 
@@ -140,5 +256,96 @@ mod tests {
         .unwrap_err();
         assert!(!retryable(&error));
         assert!(matches!(error, AppError::UnsafeMediaFetch(_)));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn avatar_trusted_origins_rejects_untrusted_initial_and_redirect_hosts() {
+        let selected = SelectedAvatar::RemoteImage {
+            url: "https://untrusted.example/avatar.png".into(),
+            cache_key: "test-untrusted".into(),
+        };
+        let error = fetch_with_origins(
+            &selected,
+            None,
+            &BlossomHttpTransport::new(false),
+            Some(vec!["https://trusted.example".into()]),
+        )
+        .await
+        .unwrap_err();
+        assert!(!retryable(&error));
+        assert!(matches!(error, AppError::UnsafeMediaFetch(_)));
+        assert!(storage_sqlite::url_matches_trusted_origins(
+            "https://trusted.example/a.png",
+            &["https://trusted.example".into()]
+        ));
+        assert!(!storage_sqlite::url_matches_trusted_origins(
+            "https://attacker.example/a.png",
+            &["https://trusted.example".into()]
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn white_noise_avatar_trusted_origins_rejects_unrelated_hosts_and_cross_origin_redirects()
+    {
+        let origins = crate::runtime::attachment_permission::deployment_trusted_avatar_origins(
+            &crate::MarmotAppConfig::white_noise(),
+        );
+        assert!(
+            storage_sqlite::url_matches_trusted_origins(
+                "https://blossom.primal.net/avatar.png",
+                &origins,
+            ),
+            "White Noise profile image server must be in trusted avatar origins: {origins:?}"
+        );
+
+        let unrelated = SelectedAvatar::RemoteImage {
+            url: "https://third-party.example/avatar.png".into(),
+            cache_key: "test-third-party".into(),
+        };
+        let err = fetch_with_origins(
+            &unrelated,
+            None,
+            &BlossomHttpTransport::new(false),
+            Some(origins.clone()),
+        )
+        .await
+        .unwrap_err();
+        assert!(!retryable(&err));
+        assert!(matches!(err, AppError::UnsafeMediaFetch(_)));
+
+        let start = url::Url::parse("https://blossom.primal.net/avatar.png").unwrap();
+        for allowed_location in [
+            "/cdn/avatar.png",
+            "https://blossom.primal.net/other.png",
+            "https://blossom.divine.video/avatar.png",
+        ] {
+            assert!(
+                super::super::blossom::validate_profile_image_redirect_with_origins(
+                    &start,
+                    allowed_location,
+                    Some(&origins),
+                )
+                .is_ok(),
+                "trusted redirect target must be accepted: {allowed_location}"
+            );
+        }
+        for rejected_location in [
+            "https://evil.example/avatar.png",
+            "https://blossom.primal.net.evil.example/avatar.png",
+            "https://cdn.blossom.primal.net/avatar.png",
+            "https://blossom.primal.net:8443/avatar.png",
+        ] {
+            let err = super::super::blossom::validate_profile_image_redirect_with_origins(
+                &start,
+                rejected_location,
+                Some(&origins),
+            )
+            .unwrap_err();
+            assert!(!retryable(&err));
+            assert!(
+                matches!(err, AppError::UnsafeMediaFetch(_)),
+                "cross-origin redirect must fail with UnsafeMediaFetch for {rejected_location}: {err:?}"
+            );
+        }
     }
 }

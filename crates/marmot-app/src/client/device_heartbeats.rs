@@ -1,8 +1,9 @@
 //! Heartbeats, last activity and inactive siblings (mdk#2628 item 3.6, D35).
 //!
 //! - Each maintenance pass, a device sends a heartbeat (kind 457, `{"v":1}`)
-//!   in the device group it trusts when its last one there is at least an
-//!   hour old, at open or later. It sends only once its own leaf carries a
+//!   in the device group it trusts once its last one there has passed its
+//!   jittered cadence (`HEARTBEAT_INTERVAL_SECS` plus 1–15 minutes, i.e.
+//!   61–75 minutes), at open or later. It sends only once its own leaf carries a
 //!   device tag that reads as its slot (3.1d), since siblings count nothing
 //!   from an untagged leaf. When it sent its last one, and where, is kept on
 //!   disk, recorded once the send went out, so one that reached no one or
@@ -41,14 +42,25 @@ const TRACE_TARGET: &str = "marmot_app::client::device_heartbeats";
 /// What a heartbeat says. Receivers do not read it.
 const HEARTBEAT_CONTENT: &str = r#"{"v":1}"#;
 
-/// A device sends a heartbeat once its last one is this old.
+/// A device sends a heartbeat once its last one is this old, plus a
+/// randomized jitter in `[HEARTBEAT_JITTER_MIN_SECS, HEARTBEAT_JITTER_MAX_SECS]`.
 pub(crate) const HEARTBEAT_INTERVAL_SECS: u64 = 60 * 60;
+
+/// Minimum randomized jitter added past [`HEARTBEAT_INTERVAL_SECS`], breaking
+/// exact 3600 s cadence beacons while staying well below [`APPROVER_ACTIVE_SECS`].
+pub(crate) const HEARTBEAT_JITTER_MIN_SECS: u64 = 60;
+
+/// Maximum randomized jitter added past [`HEARTBEAT_INTERVAL_SECS`] (total
+/// interval 61–75 minutes, comfortably under [`APPROVER_ACTIVE_SECS`]).
+pub(crate) const HEARTBEAT_JITTER_MAX_SECS: u64 = 15 * 60;
 
 /// How long after its last activity the device that approved a link still
 /// counts as active, so its siblings leave adding the new device to chats to
-/// it (mdk#3537). Heartbeats go out every [`HEARTBEAT_INTERVAL_SECS`], so two
-/// intervals tolerate one missed or late heartbeat.
-pub(crate) const APPROVER_ACTIVE_SECS: u64 = 2 * HEARTBEAT_INTERVAL_SECS;
+/// it (mdk#3537). Heartbeats go out every `HEARTBEAT_INTERVAL_SECS` plus up to
+/// `HEARTBEAT_JITTER_MAX_SECS`, so two maximum intervals (150 minutes) still
+/// tolerate one missed or late heartbeat.
+pub(crate) const APPROVER_ACTIVE_SECS: u64 =
+    2 * (HEARTBEAT_INTERVAL_SECS + HEARTBEAT_JITTER_MAX_SECS);
 
 /// A sibling is inactive this long after the later of its last activity and
 /// when this device first found it in the roster.
@@ -72,14 +84,49 @@ fn heartbeat_time(created_at: u64, now: u64) -> u64 {
     created_at.min(now)
 }
 
-/// Whether a heartbeat sent at `sent_at` is recent enough at `now` that
-/// this device sends none. One dated after `now` means the clock went back;
-/// then it sends.
-fn heartbeat_is_recent(sent_at: u64, now: u64) -> bool {
-    sent_at <= now && now - sent_at < HEARTBEAT_INTERVAL_SECS
+/// Whether a heartbeat sent at `sent_at` is recent enough at `now` given its
+/// scheduled next deadline `due_at`. One dated after `now` means the clock
+/// went back; then it sends.
+fn heartbeat_is_recent(sent_at: u64, due_at: u64, now: u64) -> bool {
+    sent_at <= now && now < due_at
 }
 
 impl AppClient {
+    /// Earliest Unix second this device should send its next heartbeat after
+    /// `sent`, adding a cached randomized jitter in `[1 m, 15 m]` past the
+    /// 1-hour floor (zero under `MaintenanceTiming::immediate()`).
+    pub(crate) fn next_device_heartbeat_at(&self, sent: &DeviceHeartbeatSent) -> u64 {
+        let base = sent.sent_at.saturating_add(HEARTBEAT_INTERVAL_SECS);
+        if self
+            .runtime
+            .maintenance_timing()
+            .contention_jitter_max
+            .is_zero()
+        {
+            return base;
+        }
+        let mut cached = self
+            .device_heartbeat_jitter
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let jitter = match cached.as_ref() {
+            Some((group, sent_at, jitter))
+                if group == &sent.group_id_hex && *sent_at == sent.sent_at =>
+            {
+                *jitter
+            }
+            _ => {
+                let sampled = cgka_traits::EntropySource::sample_inclusive(
+                    &cgka_traits::OsEntropy,
+                    HEARTBEAT_JITTER_MIN_SECS,
+                    HEARTBEAT_JITTER_MAX_SECS,
+                );
+                *cached = Some((sent.group_id_hex.clone(), sent.sent_at, sampled));
+                sampled
+            }
+        };
+        base.saturating_add(jitter)
+    }
     /// One heartbeat pass as of `now`; a failure waits for the next one.
     pub(crate) async fn device_heartbeat_upkeep(&mut self, held: &[GroupId], now: u64) {
         if !self.app.device_groups_enabled() || self.runtime.maintenance_is_paused() {
@@ -133,7 +180,8 @@ impl AppClient {
         let group_id_hex = hex::encode(exchange.group_id.as_slice());
         let last = storage.device_heartbeat_sent()?;
         if last.as_ref().is_some_and(|last| {
-            last.group_id_hex == group_id_hex && heartbeat_is_recent(last.sent_at, now)
+            last.group_id_hex == group_id_hex
+                && heartbeat_is_recent(last.sent_at, self.next_device_heartbeat_at(last), now)
         }) {
             return Ok(());
         }
@@ -149,6 +197,10 @@ impl AppClient {
         // restart after it went out and before this write sends it twice,
         // which costs nothing: receivers enforce no rate.
         if sent {
+            *self
+                .device_heartbeat_jitter
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
             storage.put_device_heartbeat_sent(Some(&DeviceHeartbeatSent {
                 group_id_hex,
                 sent_at: now,
@@ -256,12 +308,10 @@ mod tests {
 
     #[test]
     fn a_heartbeat_is_due_an_hour_after_the_last_or_when_the_clock_went_back() {
-        assert!(heartbeat_is_recent(1_000, 1_000));
-        assert!(heartbeat_is_recent(
-            1_000,
-            1_000 + HEARTBEAT_INTERVAL_SECS - 1
-        ));
-        assert!(!heartbeat_is_recent(1_000, 1_000 + HEARTBEAT_INTERVAL_SECS));
-        assert!(!heartbeat_is_recent(1_000, 999));
+        let due = 1_000 + HEARTBEAT_INTERVAL_SECS;
+        assert!(heartbeat_is_recent(1_000, due, 1_000));
+        assert!(heartbeat_is_recent(1_000, due, due - 1));
+        assert!(!heartbeat_is_recent(1_000, due, due));
+        assert!(!heartbeat_is_recent(1_000, due, 999));
     }
 }

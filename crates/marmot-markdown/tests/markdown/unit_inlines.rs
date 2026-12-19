@@ -309,8 +309,8 @@ fn many_emphasis_pairs_stay_bounded_and_preserve_structure() {
 
     assert_eq!(inlines.len(), pairs * 2);
     let expected = [em(vec![t("a")]), t(" ")];
-    for pair in inlines.chunks_exact(2) {
-        assert_eq!(pair, expected.as_slice());
+    for pair in inlines.as_chunks::<2>().0 {
+        assert_eq!(*pair, expected);
     }
 }
 

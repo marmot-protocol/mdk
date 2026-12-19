@@ -54,20 +54,20 @@ fn parse_age_vector(path: &Path) -> AgeVector {
         .position(|w| w == b"\n\n")
         .expect("vector metadata ends with a blank line");
     let metadata = std::str::from_utf8(&raw[..split]).unwrap();
-    let mut file = raw[split + 2..].to_vec();
     let field = |name: &str| {
         metadata
             .lines()
             .find_map(|line| line.strip_prefix(&format!("{name}: ")))
             .map(str::to_owned)
     };
-    if field("compressed").as_deref() == Some("zlib") {
-        let mut inflated = Vec::new();
-        flate2::read::ZlibDecoder::new(file.as_slice())
-            .read_to_end(&mut inflated)
-            .unwrap();
-        file = inflated;
-    }
+    let encoded = &raw[split + 2..];
+    let inflated;
+    let file = if field("compressed").as_deref() == Some("zlib") {
+        inflated = miniz_oxide::inflate::decompress_to_vec_zlib(encoded).unwrap();
+        inflated.as_slice()
+    } else {
+        encoded
+    };
     // The header ends with the line "--- <mac>\n"; stanza lines never start
     // with "---", so the first such line is the MAC line.
     let mac = file

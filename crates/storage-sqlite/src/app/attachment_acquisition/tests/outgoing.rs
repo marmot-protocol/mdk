@@ -42,6 +42,23 @@ fn usage(store: &SqliteAccountStorage) -> u64 {
         .unwrap()
 }
 
+/// mdk#4181: an upload binds its staging to the chat's head, and the host may
+/// abandon it under a predecessor id of that chat. Abandoning releases staging
+/// bound to any hop of the named chat's `ReInit` chain.
+#[test]
+fn abandoning_an_upload_under_a_predecessor_id_releases_the_head_staging() {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    let predecessor = "cd".repeat(16);
+    store.stitch_reinit_chat_for_test(&predecessor, GROUP);
+    bound(&app, "upload");
+    assert_eq!(usage(&store), BODY.len() as u64);
+
+    app.abandon_bound_attachment_uploads(&predecessor, &[selected("upload").slot])
+        .unwrap();
+    assert_eq!(usage(&store), 0);
+}
+
 /// A late owner-insert failure must not commit an earlier owner's protection.
 #[test]
 fn outgoing_owner_batch_rolls_back_late_insert_failure() {
@@ -1058,4 +1075,118 @@ fn a_legacy_upload_keeps_legacy_attachment_work_owed() {
         .unwrap();
     assert!(app.has_legacy_attachment_work().unwrap());
     assert!(!app.has_file_backed_uploads().unwrap());
+}
+
+/// A rebind moves staged uploads to a newer epoch together with their
+/// descriptors, so the message sent at that epoch finds its upload. A plain
+/// bind keeps the staged epoch, and a batch with a body that does not match
+/// moves no row at all.
+#[test]
+fn outgoing_rebind_moves_the_epoch_with_the_descriptor() {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    sent(&store, "rebound");
+    let app = store.app_storage();
+    let slot = selected("rebound").slot;
+    // Staged at epoch 2, the upload a commit overtook: the message sent at
+    // epoch 3 does not match it.
+    let tokens = app
+        .stage_attachment_uploads(GROUP, 2, &[BODY, BODY], 11, 10000)
+        .unwrap();
+    let slots = [(slot.clone(), digest()), (slot.clone(), digest())];
+    app.bind_attachment_uploads(&tokens, &slots).unwrap();
+    assert!(
+        !app.attachment_source_has_upload(GROUP, "rebound", 0)
+            .unwrap()
+    );
+    assert!(
+        app.rebind_attachment_uploads(
+            &tokens,
+            GROUP,
+            3,
+            &[(slot.clone(), digest()), (slot, [0; 32])]
+        )
+        .is_err()
+    );
+    assert!(
+        !app.attachment_source_has_upload(GROUP, "rebound", 0)
+            .unwrap()
+    );
+    app.rebind_attachment_uploads(&tokens, GROUP, 3, &slots)
+        .unwrap();
+    assert!(
+        app.attachment_source_has_upload(GROUP, "rebound", 0)
+            .unwrap()
+    );
+}
+
+/// A rebind for the `ReInit` successor that replaced the staged group moves
+/// the uploads to that group, so the message sent there finds its upload,
+/// even at the epoch number the uploads were staged at (mdk#4194).
+#[test]
+fn outgoing_rebind_moves_the_upload_to_the_successor_group() {
+    const PREDECESSOR: &str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    sent(&store, "rebound");
+    sql(
+        &store,
+        &format!(
+            "INSERT INTO account_groups(group_id_hex,endpoint,updated_at) VALUES('{PREDECESSOR}','',0)"
+        ),
+    );
+    let app = store.app_storage();
+    let slots = [(selected("rebound").slot, digest())];
+    let tokens = app
+        .stage_attachment_uploads(PREDECESSOR, 3, &[BODY], 11, 10000)
+        .unwrap();
+    app.bind_attachment_uploads(&tokens, &slots).unwrap();
+    assert!(
+        !app.attachment_source_has_upload(GROUP, "rebound", 0)
+            .unwrap()
+    );
+    app.rebind_attachment_uploads(&tokens, GROUP, 3, &slots)
+        .unwrap();
+    assert!(
+        app.attachment_source_has_upload(GROUP, "rebound", 0)
+            .unwrap()
+    );
+}
+
+/// A rebind that fails on its second row inside a caller's transaction leaves
+/// the first row as it was, even when the caller goes on and commits: the
+/// batch moves together or not at all.
+#[test]
+fn a_failed_rebind_inside_a_committed_transaction_moves_no_row() {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    sent(&store, "rebound");
+    let app = store.app_storage();
+    let slot = selected("rebound").slot;
+    let tokens = app
+        .stage_attachment_uploads(GROUP, 2, &[BODY, BODY], 11, 10000)
+        .unwrap();
+    let slots = [(slot.clone(), digest()), (slot.clone(), digest())];
+    app.bind_attachment_uploads(&tokens, &slots).unwrap();
+    let committed: StorageResult<()> = app.connection.with_transaction(|| {
+        assert!(
+            app.rebind_attachment_uploads(
+                &tokens,
+                GROUP,
+                3,
+                &[(slot.clone(), digest()), (slot, [0; 32])]
+            )
+            .is_err()
+        );
+        Ok(())
+    });
+    committed.unwrap();
+    assert!(
+        !app.attachment_source_has_upload(GROUP, "rebound", 0)
+            .unwrap(),
+        "the first row kept its staged epoch"
+    );
+    app.rebind_attachment_uploads(&tokens, GROUP, 3, &slots)
+        .unwrap();
+    assert!(
+        app.attachment_source_has_upload(GROUP, "rebound", 0)
+            .unwrap()
+    );
 }

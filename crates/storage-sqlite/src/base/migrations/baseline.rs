@@ -16,18 +16,16 @@
 //! database draws its own without running a post-load `UPDATE` or firing
 //! triggers.
 //!
-//! `tests::baseline_file_matches_a_full_replay` fails if the file and a replay
-//! differ. Regenerate it after changing that range (registered migrations never
-//! change) with `MDK_WRITE_MIGRATION_BASELINE=1 cargo test -p storage-sqlite
-//! baseline_file_matches_a_full_replay`, or raise `BASELINE_VERSION` (up to
-//! `HEAD`) the same way so newer migrations join the fast path.
+//! Keep `BASELINE_VERSION` at the last registered migration. After any migration
+//! change, regenerate `baseline.sql` with `MDK_WRITE_MIGRATION_BASELINE=1 cargo
+//! test -p storage-sqlite baseline_file_matches_a_full_replay`.
 use super::Migration;
 use crate::SqliteResultExt;
 use cgka_traits::storage::{StorageError, StorageResult};
 use rusqlite::{Connection, TransactionBehavior, params};
 
 /// The last migration `baseline.sql` covers.
-pub(crate) const BASELINE_VERSION: i64 = 227;
+pub(crate) const BASELINE_VERSION: i64 = 264;
 
 /// A value a fresh database draws for itself while migrating. A migration that
 /// adds one needs an entry in [`RENEWED_PER_DATABASE`]; `cross::migrated_template`'s
@@ -131,6 +129,10 @@ pub(super) fn apply(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
 mod tests {
     use super::*;
     use crate::base::migrations::{
@@ -363,6 +365,11 @@ mod tests {
     /// database. Set `MDK_WRITE_MIGRATION_BASELINE=1` to rewrite the file.
     #[test]
     fn baseline_file_matches_a_full_replay() {
+        assert_eq!(
+            BASELINE_VERSION,
+            MIGRATIONS.last().unwrap().version,
+            "update BASELINE_VERSION and regenerate baseline.sql as described in the module docs"
+        );
         let mut conn = open_in_memory_fk();
         run_through(&mut conn, BASELINE_VERSION).unwrap();
         let changes_before = conn.total_changes();

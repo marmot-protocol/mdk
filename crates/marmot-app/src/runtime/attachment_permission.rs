@@ -1,18 +1,26 @@
-//! Runtime-only, store-incarnation-scoped permission. Never restore network
-//! approval from disk or infer it from durable demand.
+//! Runtime-only network classification and store-incarnation-scoped permission
+//! leasing, paired with the durable per-account [`AutomaticFetchPolicy`] and
+//! `trusted_fetch_senders` allowlist (mdk#4225, mdk#2512).
+//!
+//! Never restore runtime network classification or legacy host permission masks
+//! from disk or infer them from durable demand.
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, MutexGuard},
 };
 
 use cgka_traits::GroupId;
-use storage_sqlite::AttachmentTransferStatus;
+use storage_sqlite::{
+    AttachmentTransferStatus, AutoFetchHostPolicy, AutoFetchSenderAudience, AutomaticFetchPolicy,
+    AvatarWorkFilter, PolicyBlockReason, RuntimeNetworkClass, SqliteAppStorage,
+};
 
 use super::{AttachmentCategory, AttachmentLocalTarget, MarmotAppRuntime};
-use crate::{AppError, AttachmentAcquisitionMode, CursorPersistence};
+use crate::{AppError, AttachmentAcquisitionMode, CursorPersistence, MarmotAppConfig};
 
-/// Runtime-only host approval by media category; false denies network acquisition.
-/// Approval is meaningful only with the current account/store generation.
+/// Deprecated compatibility shim: runtime-only host approval by media category.
+/// New clients should persist rules via `set_automatic_fetch_policy` and report
+/// OS network state via `begin_network_class_update` / `set_runtime_network_class`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AttachmentAutomaticPermission {
     /// Permit image attachments.
@@ -46,31 +54,133 @@ pub struct AutomaticAttachmentRequest {
 
 #[derive(Clone, Default)]
 pub(super) struct Permissions(Arc<Mutex<HashMap<Vec<u8>, Permission>>>);
+
 struct Permission {
     account_id: String,
-    generation: String,
+    generation: Option<String>,
     applied: bool,
-    categories: AttachmentAutomaticPermission,
+    /// Explicitly reported OS network class, or `None` if never reported.
+    network_class: Option<RuntimeNetworkClass>,
+    /// Legacy category mask set by `set_attachment_automatic_permission`.
+    /// Cleared whenever `begin_network_class_update` or `set_runtime_network_class` runs.
+    legacy_override: Option<AttachmentAutomaticPermission>,
+    /// Monotonic counter bumped on any policy tightening, sender revocation,
+    /// or network-class update so in-flight automatic leases abort immediately.
+    revocation_epoch: u64,
 }
 
-/// An in-flight transfer is tied to one approval, not just the latest bool.
+/// An in-flight automatic transfer is tied to one runtime generation and policy
+/// revocation epoch, not just the latest boolean.
 #[derive(Clone)]
 pub(crate) struct PermissionLease {
     permissions: Permissions,
     store: Vec<u8>,
-    generation: String,
+    mode: AttachmentAcquisitionMode,
+    generation: Option<String>,
+    revocation_epoch: u64,
+    policy: AutomaticFetchPolicy,
     category: AttachmentCategory,
 }
+
 impl PermissionLease {
     /// Check the captured approval immediately before polling network work.
     /// No permission lock is held while external futures execute.
     pub(crate) fn allowed(&self) -> bool {
-        self.permissions
-            .lock()
-            .get(&self.store)
-            .is_some_and(|p| p.generation == self.generation && p.categories.allows(self.category))
+        let map = self.permissions.lock();
+        let Some(p) = map.get(&self.store) else {
+            // If no entry exists (e.g., after poison clear or account forget),
+            // a lease with a generation or non-zero revocation epoch is revoked.
+            return self.generation.is_none()
+                && self.revocation_epoch == 0
+                && self.mode == AttachmentAcquisitionMode::NativeAutomatic
+                && allows_category_with_policy(
+                    self.policy,
+                    RuntimeNetworkClass::Unmetered,
+                    None,
+                    self.category,
+                );
+        };
+        if p.generation != self.generation || p.revocation_epoch != self.revocation_epoch {
+            return false;
+        }
+        let network = effective_network_class_for(Some(p), self.mode);
+        allows_category_with_policy(self.policy, network, p.legacy_override, self.category)
     }
 }
+
+fn effective_network_class_for(
+    entry: Option<&Permission>,
+    mode: AttachmentAcquisitionMode,
+) -> RuntimeNetworkClass {
+    match entry.and_then(|p| p.network_class) {
+        Some(class) => class,
+        None => match mode {
+            AttachmentAcquisitionMode::HostManaged => RuntimeNetworkClass::Unknown,
+            AttachmentAcquisitionMode::NativeAutomatic => RuntimeNetworkClass::Unmetered,
+        },
+    }
+}
+
+fn allows_category_with_policy(
+    policy: AutomaticFetchPolicy,
+    network: RuntimeNetworkClass,
+    legacy_override: Option<AttachmentAutomaticPermission>,
+    category: AttachmentCategory,
+) -> bool {
+    if let Some(legacy) = legacy_override {
+        return legacy.allows(category);
+    }
+    match category {
+        AttachmentCategory::Image => policy.images.allows(network),
+        AttachmentCategory::Video => policy.videos.allows(network),
+        AttachmentCategory::Audio => policy.audio.allows(network),
+        AttachmentCategory::File => policy.files.allows(network),
+        AttachmentCategory::Rejected => false,
+    }
+}
+
+/// Whether `config`'s deployment has at least one usable media server endpoint
+/// for automatic `TrustedServersOnly` attachment fetches.
+pub(crate) fn deployment_has_usable_media_endpoint(config: &MarmotAppConfig) -> bool {
+    let dummy_hash = "0".repeat(64);
+    config
+        .deployment
+        .new_group_media_endpoints
+        .iter()
+        .any(|ep| {
+            let url_str = crate::media::blossom_blob_url(ep, &dummy_hash);
+            url::Url::parse(&url_str).is_ok_and(|url| {
+                crate::media::validate_blossom_fetch_url(&url, config.allow_loopback_blob_endpoints)
+                    .is_ok()
+            })
+        })
+}
+
+/// Trusted origin strings for `RemoteImage` avatar host-policy checks:
+/// deployment media endpoints, the deployment group-image endpoint, and the
+/// deployment profile-image endpoint.
+pub(crate) fn deployment_trusted_avatar_origins(config: &MarmotAppConfig) -> Vec<String> {
+    let mut origins = Vec::new();
+    for raw in config
+        .deployment
+        .new_group_media_endpoints
+        .iter()
+        .chain(config.deployment.group_image_endpoint.iter())
+        .chain(config.deployment.profile_image_endpoint.iter())
+    {
+        if let Ok(url) = url::Url::parse(raw)
+            && crate::media::validate_blossom_fetch_url(&url, config.allow_loopback_blob_endpoints)
+                .is_ok()
+        {
+            let origin = url.origin().ascii_serialization();
+            if !origins.contains(&origin) {
+                origins.push(origin);
+            }
+        }
+    }
+    origins
+}
+
 impl Permissions {
     /// A poisoned update revokes all approvals once; a fresh host generation can
     /// recover. Never silently disable the runtime for its remaining lifetime.
@@ -86,45 +196,285 @@ impl Permissions {
         }
     }
 
-    /// Category mask for indexed readmission of parked demand, never new demand.
-    pub(super) fn categories(&self, store: &[u8]) -> [bool; 4] {
-        self.lock().get(store).map_or([false; 4], |p| {
-            [
-                p.categories.images,
-                p.categories.videos,
-                p.categories.audio,
-                p.categories.files,
-            ]
-        })
+    /// Effective OS network class for `store` under `mode`.
+    pub(super) fn effective_network_class(
+        &self,
+        store: &[u8],
+        mode: AttachmentAcquisitionMode,
+    ) -> RuntimeNetworkClass {
+        let map = self.lock();
+        effective_network_class_for(map.get(store), mode)
     }
 
-    /// Shared category decision used by demand, observation and work admission.
-    pub(super) fn allows(&self, store: &[u8], media_type: &str) -> bool {
-        Self::allows_locked(&self.lock(), store, media_type)
+    /// Category mask `[images, videos, audio, files]` for indexed readmission
+    /// of parked demand, never new demand.
+    pub(super) fn categories(
+        &self,
+        store: &[u8],
+        mode: AttachmentAcquisitionMode,
+        policy: AutomaticFetchPolicy,
+    ) -> [bool; 4] {
+        let map = self.lock();
+        let entry = map.get(store);
+        if let Some(legacy) = entry.and_then(|p| p.legacy_override) {
+            return [legacy.images, legacy.videos, legacy.audio, legacy.files];
+        }
+        let network = effective_network_class_for(entry, mode);
+        policy.allowed_categories(network)
     }
 
-    fn allows_locked(map: &HashMap<Vec<u8>, Permission>, store: &[u8], media_type: &str) -> bool {
-        map.get(store).is_some_and(|p| {
-            p.categories
-                .allows(super::attachment_history::category(media_type))
-        })
+    /// Whether `RemoteImage` avatars may be fetched automatically on the
+    /// current runtime network class under `policy`.
+    pub(super) fn allows_remote_avatars(
+        &self,
+        store: &[u8],
+        mode: AttachmentAcquisitionMode,
+        policy: AutomaticFetchPolicy,
+    ) -> bool {
+        let network = self.effective_network_class(store, mode);
+        policy.remote_avatars.allows(network)
+    }
+
+    /// Build the [`AvatarWorkFilter`] for scheduling, claiming, or presenting
+    /// avatars under the account's current durable policy and runtime network class.
+    pub(super) fn avatar_work_filter(
+        &self,
+        store: &[u8],
+        own_account_id_hex: &str,
+        config: &MarmotAppConfig,
+        policy: AutomaticFetchPolicy,
+    ) -> AvatarWorkFilter {
+        let include_public = config.acquire_public_avatars
+            && self.allows_remote_avatars(store, config.attachment_acquisition_mode, policy);
+        AvatarWorkFilter {
+            include_public,
+            own_account_id_hex: Some(own_account_id_hex.to_owned()),
+            sender_audience: policy.sender_audience,
+            host_policy: policy.host_policy,
+            trusted_origins: if policy.host_policy == AutoFetchHostPolicy::TrustedServersOnly {
+                deployment_trusted_avatar_origins(config)
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    /// Evaluate the unified automatic attachment fetch policy. Returns `None`
+    /// when automatic fetch is allowed, or `Some(PolicyBlockReason)` explaining
+    /// why it is blocked.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "policy evaluation takes each orthogonal dimension explicitly"
+    )]
+    pub(super) fn evaluate_automatic_attachment(
+        &self,
+        storage: &SqliteAppStorage,
+        store: &[u8],
+        own_account_id_hex: &str,
+        config: &MarmotAppConfig,
+        durable_automatic: bool,
+        fetch_policy: AutomaticFetchPolicy,
+        media_type: &str,
+        sender: &str,
+    ) -> Result<Option<PolicyBlockReason>, AppError> {
+        let map = self.lock();
+        Self::evaluate_automatic_attachment_locked(
+            &map,
+            storage,
+            store,
+            own_account_id_hex,
+            config,
+            durable_automatic,
+            fetch_policy,
+            media_type,
+            sender,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "policy evaluation takes each orthogonal dimension explicitly"
+    )]
+    fn evaluate_automatic_attachment_locked(
+        map: &HashMap<Vec<u8>, Permission>,
+        storage: &SqliteAppStorage,
+        store: &[u8],
+        own_account_id_hex: &str,
+        config: &MarmotAppConfig,
+        durable_automatic: bool,
+        fetch_policy: AutomaticFetchPolicy,
+        media_type: &str,
+        sender: &str,
+    ) -> Result<Option<PolicyBlockReason>, AppError> {
+        if config.cursor_persistence == CursorPersistence::Frozen || !durable_automatic {
+            return Ok(Some(PolicyBlockReason::Disabled));
+        }
+        let entry = map.get(store);
+        let network = effective_network_class_for(entry, config.attachment_acquisition_mode);
+        let category = super::attachment_history::category(media_type);
+        if !allows_category_with_policy(
+            fetch_policy,
+            network,
+            entry.and_then(|p| p.legacy_override),
+            category,
+        ) {
+            return Ok(Some(PolicyBlockReason::NetworkOrCategory));
+        }
+        if fetch_policy.sender_audience == AutoFetchSenderAudience::TrustedOnly {
+            let is_own = !sender.is_empty() && sender.eq_ignore_ascii_case(own_account_id_hex);
+            if !is_own && !storage.is_trusted_fetch_sender(sender)? {
+                return Ok(Some(PolicyBlockReason::UntrustedSender));
+            }
+        }
+        if fetch_policy.host_policy == AutoFetchHostPolicy::TrustedServersOnly
+            && !deployment_has_usable_media_endpoint(config)
+        {
+            return Ok(Some(PolicyBlockReason::UntrustedHost));
+        }
+        Ok(None)
+    }
+
+    /// Current monotonic revocation epoch for `store`. Callers capture this
+    /// BEFORE reading durable policy from SQLite and pass it to
+    /// [`Self::lease_if_unchanged`] or [`Self::avatar_lease_if_unchanged`] so a
+    /// concurrent policy/trust/network update cannot be bypassed by a stale read.
+    pub(super) fn revocation_epoch(&self, store: &[u8]) -> u64 {
+        self.lock().get(store).map_or(0, |p| p.revocation_epoch)
+    }
+
+    /// Bump the store's revocation epoch so any in-flight automatic transfer
+    /// lease immediately observes revocation before its next network poll.
+    pub(super) fn note_policy_revocation(&self, store: &[u8], account_id: &str) {
+        let mut map = self.lock();
+        let entry = map.entry(store.to_vec()).or_insert_with(|| Permission {
+            account_id: account_id.to_owned(),
+            generation: None,
+            applied: false,
+            network_class: None,
+            legacy_override: None,
+            revocation_epoch: 0,
+        });
+        entry.revocation_epoch = entry.revocation_epoch.wrapping_add(1).max(1);
     }
 
     pub(super) fn forget_account(&self, account_id: &str) {
         self.lock().retain(|_, p| p.account_id != account_id);
     }
 
-    pub(super) fn lease(&self, store: &[u8], media_type: &str) -> Option<PermissionLease> {
+    #[cfg(test)]
+    pub(super) fn lease(
+        &self,
+        store: &[u8],
+        mode: AttachmentAcquisitionMode,
+        policy: AutomaticFetchPolicy,
+        media_type: &str,
+    ) -> Option<PermissionLease> {
+        let expected_epoch = self.revocation_epoch(store);
+        self.lease_if_unchanged(store, mode, policy, media_type, expected_epoch)
+    }
+
+    /// Acquire a revocable automatic-attachment lease only if `store`'s
+    /// revocation epoch still matches `expected_epoch` (captured before reading
+    /// `policy` from SQLite).
+    pub(super) fn lease_if_unchanged(
+        &self,
+        store: &[u8],
+        mode: AttachmentAcquisitionMode,
+        policy: AutomaticFetchPolicy,
+        media_type: &str,
+        expected_epoch: u64,
+    ) -> Option<PermissionLease> {
         let map = self.lock();
-        let p = map.get(store)?;
+        let entry = map.get(store);
+        let current_epoch = entry.map_or(0, |p| p.revocation_epoch);
+        if current_epoch != expected_epoch {
+            return None;
+        }
+        let network = effective_network_class_for(entry, mode);
         let category = super::attachment_history::category(media_type);
-        p.categories.allows(category).then(|| PermissionLease {
+        let legacy = entry.and_then(|p| p.legacy_override);
+        allows_category_with_policy(policy, network, legacy, category).then(|| PermissionLease {
             permissions: self.clone(),
             store: store.to_vec(),
-            generation: p.generation.clone(),
+            mode,
+            generation: entry.and_then(|p| p.generation.clone()),
+            revocation_epoch: current_epoch,
+            policy,
             category,
         })
     }
+
+    /// Acquire a revocable `RemoteImage` avatar fetch lease only if `store`'s
+    /// revocation epoch still matches `expected_epoch`.
+    pub(super) fn avatar_lease_if_unchanged(
+        &self,
+        store: &[u8],
+        mode: AttachmentAcquisitionMode,
+        policy: AutomaticFetchPolicy,
+        expected_epoch: u64,
+    ) -> Option<AvatarPermissionLease> {
+        let map = self.lock();
+        let entry = map.get(store);
+        let current_epoch = entry.map_or(0, |p| p.revocation_epoch);
+        if current_epoch != expected_epoch {
+            return None;
+        }
+        let network = effective_network_class_for(entry, mode);
+        policy
+            .remote_avatars
+            .allows(network)
+            .then(|| AvatarPermissionLease {
+                permissions: self.clone(),
+                store: store.to_vec(),
+                mode,
+                generation: entry.and_then(|p| p.generation.clone()),
+                revocation_epoch: current_epoch,
+                policy,
+            })
+    }
+}
+
+/// Revocable approval lease for an in-flight `RemoteImage` avatar transfer.
+#[derive(Clone)]
+pub(crate) struct AvatarPermissionLease {
+    permissions: Permissions,
+    store: Vec<u8>,
+    mode: AttachmentAcquisitionMode,
+    generation: Option<String>,
+    revocation_epoch: u64,
+    policy: AutomaticFetchPolicy,
+}
+
+impl AvatarPermissionLease {
+    pub(crate) fn allowed(&self) -> bool {
+        let map = self.permissions.lock();
+        let entry = map.get(&self.store);
+        if entry.map_or(0, |p| p.revocation_epoch) != self.revocation_epoch {
+            return false;
+        }
+        if self.generation.is_some()
+            && entry.and_then(|p| p.generation.as_deref()) != self.generation.as_deref()
+        {
+            return false;
+        }
+        let network = effective_network_class_for(entry, self.mode);
+        self.policy.remote_avatars.allows(network)
+    }
+}
+
+/// Broadcast attachment and avatar wake/cancellation signals directly from a
+/// policy/trust/network mutation's blocking completion path so dropping or
+/// cancelling the caller's outer async future can never lose the revocation wake.
+fn notify_policy_change(
+    shared: &super::RuntimeSharedServices,
+    app: &crate::MarmotApp,
+    label: String,
+) {
+    shared.attachment_updates.state_changed();
+    shared.attachment_cancellations.send_modify(|_| {});
+    app.inner.presentation_signals.wake();
+    app.inner.presentation_signals.wake_account(&label);
+    let _ = app.inner.presentation_signals.avatars.send(label);
 }
 
 impl MarmotAppRuntime {
@@ -137,9 +487,250 @@ impl MarmotAppRuntime {
         Ok(())
     }
 
-    /// Revoke current automatic permission and issue a single-use generation.
-    /// Call on each network/policy change BEFORE asynchronous policy evaluation;
-    /// callbacks must only apply the generation captured for that evaluation.
+    /// Read the account's durable [`AutomaticFetchPolicy`].
+    pub async fn automatic_fetch_policy(
+        &self,
+        account_ref: &str,
+    ) -> Result<AutomaticFetchPolicy, AppError> {
+        self.attachment_read(account_ref, move |storage, _| {
+            Ok(storage.app_storage().automatic_fetch_policy()?)
+        })
+        .await
+    }
+
+    /// Persist the account's durable [`AutomaticFetchPolicy`]. Revokes stale
+    /// in-flight automatic approvals and wakes attachment and avatar workers
+    /// inside the mutation's blocking completion path (cancellation-safe).
+    pub async fn set_automatic_fetch_policy(
+        &self,
+        account_ref: &str,
+        policy: AutomaticFetchPolicy,
+    ) -> Result<(), AppError> {
+        let shared = self.shared.clone();
+        let app = self.accounts.app.clone();
+        let account_reference = account_ref.to_owned();
+        self.attachment_read(account_ref, move |storage, _| {
+            let account = app.account_home().account(&account_reference)?;
+            let store = storage.app_storage().attachment_store_identity()?;
+            let now = crate::unix_now_seconds();
+            storage
+                .app_storage()
+                .set_automatic_fetch_policy(&policy, now)?;
+            shared
+                .attachment_permissions
+                .note_policy_revocation(&store, &account.account_id_hex);
+            storage.app_storage().pause_automatic_attachments(now)?;
+            if policy.host_policy == AutoFetchHostPolicy::AllowSenderLocators {
+                storage
+                    .app_storage()
+                    .resume_untrusted_host_attachments(now)?;
+            }
+            let avatar_filter = shared.attachment_permissions.avatar_work_filter(
+                &store,
+                &account.account_id_hex,
+                &app.inner.config,
+                policy,
+            );
+            storage
+                .app_storage()
+                .sync_avatar_policy_holds(now, &avatar_filter)?;
+            notify_policy_change(&shared, &app, account.label);
+            Ok(())
+        })
+        .await
+    }
+
+    /// Revoke current runtime network approval and issue a single-use
+    /// generation token. Call on each OS network / Lockdown Mode transition
+    /// BEFORE asynchronous evaluation; apply only with the returned generation.
+    pub async fn begin_network_class_update(&self, account_ref: &str) -> Result<String, AppError> {
+        let shared = self.shared.clone();
+        let app = self.accounts.app.clone();
+        let account_reference = account_ref.to_owned();
+        let generation = hex::encode(rand::random::<[u8; 32]>());
+        self.attachment_read(account_ref, move |storage, _| {
+            let store = storage.app_storage().attachment_store_identity()?;
+            let account = app.account_home().account(&account_reference)?;
+            if account.signed_out {
+                return Err(AppError::AttachmentAccountSignedOut);
+            }
+            {
+                let mut map = shared.attachment_permissions.lock();
+                let next_epoch = map
+                    .get(&store)
+                    .map_or(1, |p| p.revocation_epoch.wrapping_add(1).max(1));
+                map.insert(
+                    store.clone(),
+                    Permission {
+                        account_id: account.account_id_hex.clone(),
+                        generation: Some(generation.clone()),
+                        applied: false,
+                        network_class: Some(RuntimeNetworkClass::Unknown),
+                        legacy_override: None,
+                        revocation_epoch: next_epoch,
+                    },
+                );
+            }
+            let now = crate::unix_now_seconds();
+            storage.app_storage().pause_automatic_attachments(now)?;
+            let fetch_policy = storage.app_storage().automatic_fetch_policy()?;
+            let avatar_filter = shared.attachment_permissions.avatar_work_filter(
+                &store,
+                &account.account_id_hex,
+                &app.inner.config,
+                fetch_policy,
+            );
+            storage
+                .app_storage()
+                .sync_avatar_policy_holds(now, &avatar_filter)?;
+            notify_policy_change(&shared, &app, account.label);
+            Ok(generation)
+        })
+        .await
+    }
+
+    /// Apply a runtime-only OS network classification for the current, unused
+    /// generation. Stale or replayed generations return `false`. Never persisted.
+    pub async fn set_runtime_network_class(
+        &self,
+        account_ref: &str,
+        generation: String,
+        network_class: RuntimeNetworkClass,
+    ) -> Result<bool, AppError> {
+        let shared = self.shared.clone();
+        let app = self.accounts.app.clone();
+        let account_reference = account_ref.to_owned();
+        self.attachment_read(account_ref, move |storage, _| {
+            let store = storage.app_storage().attachment_store_identity()?;
+            let account = app.account_home().account(&account_reference)?;
+            if account.signed_out {
+                return Ok(false);
+            }
+            let applied = {
+                let mut map = shared.attachment_permissions.lock();
+                let Some(p) = map.get_mut(&store) else {
+                    return Ok(false);
+                };
+                if p.applied || p.generation.as_deref() != Some(generation.as_str()) {
+                    return Ok(false);
+                }
+                p.network_class = Some(network_class);
+                p.legacy_override = None;
+                p.applied = true;
+                true
+            };
+            if applied {
+                let fetch_policy = storage.app_storage().automatic_fetch_policy()?;
+                let avatar_filter = shared.attachment_permissions.avatar_work_filter(
+                    &store,
+                    &account.account_id_hex,
+                    &app.inner.config,
+                    fetch_policy,
+                );
+                storage
+                    .app_storage()
+                    .sync_avatar_policy_holds(crate::unix_now_seconds(), &avatar_filter)?;
+                notify_policy_change(&shared, &app, account.label);
+            }
+            Ok(applied)
+        })
+        .await
+    }
+
+    /// List all explicitly trusted sender public keys (lowercase 64-char hex)
+    /// for automatic fetch policy evaluation, scoped to this account.
+    pub async fn trusted_fetch_senders(&self, account_ref: &str) -> Result<Vec<String>, AppError> {
+        self.attachment_read(account_ref, move |storage, _| {
+            Ok(storage.app_storage().trusted_fetch_senders()?)
+        })
+        .await
+    }
+
+    /// Add (`trusted = true`) or remove (`trusted = false`) a sender public key
+    /// in this account's explicit trusted-sender allowlist. Removing trust
+    /// immediately revokes in-flight automatic approvals while preserving ready
+    /// local files.
+    pub async fn set_trusted_fetch_sender(
+        &self,
+        account_ref: &str,
+        public_key_hex: String,
+        trusted: bool,
+    ) -> Result<bool, AppError> {
+        let canonical =
+            storage_sqlite::canonical_fetch_sender_pubkey(&public_key_hex).map_err(|_| {
+                AppError::InvalidEncryptedMedia("invalid trusted fetch sender pubkey".into())
+            })?;
+        let shared = self.shared.clone();
+        let app = self.accounts.app.clone();
+        let account_reference = account_ref.to_owned();
+        self.attachment_read(account_ref, move |storage, _| {
+            let account = app.account_home().account(&account_reference)?;
+            let now = crate::unix_now_seconds();
+            let changed = storage
+                .app_storage()
+                .set_trusted_fetch_sender(&canonical, trusted, now)?;
+            if changed {
+                let store = storage.app_storage().attachment_store_identity()?;
+                if !trusted {
+                    shared
+                        .attachment_permissions
+                        .note_policy_revocation(&store, &account.account_id_hex);
+                    storage.app_storage().pause_automatic_attachments(now)?;
+                }
+                let fetch_policy = storage.app_storage().automatic_fetch_policy()?;
+                let avatar_filter = shared.attachment_permissions.avatar_work_filter(
+                    &store,
+                    &account.account_id_hex,
+                    &app.inner.config,
+                    fetch_policy,
+                );
+                storage
+                    .app_storage()
+                    .sync_avatar_policy_holds(now, &avatar_filter)?;
+                notify_policy_change(&shared, &app, account.label);
+            }
+            Ok(changed)
+        })
+        .await
+    }
+
+    /// Clear all explicitly trusted sender public keys for this account.
+    /// Revokes in-flight automatic approvals while preserving ready local files.
+    pub async fn clear_trusted_fetch_senders(&self, account_ref: &str) -> Result<bool, AppError> {
+        let shared = self.shared.clone();
+        let app = self.accounts.app.clone();
+        let account_reference = account_ref.to_owned();
+        self.attachment_read(account_ref, move |storage, _| {
+            let account = app.account_home().account(&account_reference)?;
+            let changed = storage.app_storage().clear_trusted_fetch_senders()?;
+            if changed {
+                let store = storage.app_storage().attachment_store_identity()?;
+                let now = crate::unix_now_seconds();
+                shared
+                    .attachment_permissions
+                    .note_policy_revocation(&store, &account.account_id_hex);
+                storage.app_storage().pause_automatic_attachments(now)?;
+                let fetch_policy = storage.app_storage().automatic_fetch_policy()?;
+                let avatar_filter = shared.attachment_permissions.avatar_work_filter(
+                    &store,
+                    &account.account_id_hex,
+                    &app.inner.config,
+                    fetch_policy,
+                );
+                storage
+                    .app_storage()
+                    .sync_avatar_policy_holds(now, &avatar_filter)?;
+                notify_policy_change(&shared, &app, account.label);
+            }
+            Ok(changed)
+        })
+        .await
+    }
+
+    /// Deprecated compatibility shim: revoke current automatic permission and
+    /// issue a single-use generation for `set_attachment_automatic_permission`.
+    /// New clients should use [`Self::begin_network_class_update`] and
+    /// [`Self::set_runtime_network_class`].
     pub async fn begin_attachment_permission_update(
         &self,
         account_ref: &str,
@@ -157,13 +748,18 @@ impl MarmotAppRuntime {
                 if account.signed_out {
                     return Err(AppError::AttachmentAccountSignedOut);
                 }
+                let next_epoch = map
+                    .get(&store)
+                    .map_or(1, |p| p.revocation_epoch.wrapping_add(1).max(1));
                 map.insert(
                     store,
                     Permission {
                         account_id: account.account_id_hex,
-                        generation: generation.clone(),
+                        generation: Some(generation.clone()),
                         applied: false,
-                        categories: AttachmentAutomaticPermission::default(),
+                        network_class: Some(RuntimeNetworkClass::Unknown),
+                        legacy_override: Some(AttachmentAutomaticPermission::default()),
+                        revocation_epoch: next_epoch,
                     },
                 );
                 storage
@@ -176,8 +772,9 @@ impl MarmotAppRuntime {
         Ok(result)
     }
 
-    /// Apply only the current, unused runtime/account generation. Stale callbacks
-    /// return false. An empty permission remains denied. Never persists approval.
+    /// Deprecated compatibility shim: apply a host-computed category mask for
+    /// the current, unused generation. Sender-audience and host-policy rules
+    /// from [`AutomaticFetchPolicy`] still apply on top.
     pub async fn set_attachment_automatic_permission(
         &self,
         account_ref: &str,
@@ -198,10 +795,10 @@ impl MarmotAppRuntime {
                 let Some(p) = map.get_mut(&store) else {
                     return Ok(false);
                 };
-                if p.applied || p.generation != generation {
+                if p.applied || p.generation.as_deref() != Some(generation.as_str()) {
                     return Ok(false);
                 }
-                p.categories = categories;
+                p.legacy_override = Some(categories);
                 p.applied = true;
                 Ok(true)
             })
@@ -226,6 +823,8 @@ impl MarmotAppRuntime {
         let group = hex::encode(group.as_slice());
         let permissions = self.shared.attachment_permissions.clone();
         let config = self.accounts.app.inner.config.clone();
+        let app = self.accounts.app.clone();
+        let account_reference = account_ref.to_owned();
         let result = self
             .attachment_read(account_ref, move |storage, loopback| {
                 let now = crate::unix_now_seconds();
@@ -238,7 +837,9 @@ impl MarmotAppRuntime {
                         false,
                     )
                 };
-                let Some(entry) = storage.app_storage().attachment_control_entry(
+                let account = app.account_home().account(&account_reference)?;
+                let app_storage = storage.app_storage();
+                let Some(entry) = app_storage.attachment_control_entry(
                     &group,
                     &target.message_id_hex,
                     &target.source_message_id_hex,
@@ -259,23 +860,32 @@ impl MarmotAppRuntime {
                     return Ok(unavailable());
                 };
                 let digest = crate::media::media_hash_from_reference(&reference)?;
-                let identity = storage.app_storage().attachment_store_identity()?;
+                let identity = app_storage.attachment_store_identity()?;
+                let download_policy_fallback = super::attachment_controls::default_policy(&config);
+                let durable_download =
+                    app_storage.attachment_download_policy(&download_policy_fallback)?;
+                let fetch_policy = app_storage.automatic_fetch_policy()?;
                 // Serialize admission with revocation; never hold this lock over asynchronous IO.
                 let map = permissions.lock();
-                let allowed = config.cursor_persistence != CursorPersistence::Frozen
-                    && (config.attachment_acquisition_mode
-                        == AttachmentAcquisitionMode::NativeAutomatic
-                        || Permissions::allows_locked(&map, &identity, &reference.media_type));
-                let (status, newly_queued, reprioritized) =
-                    storage.app_storage().request_automatic_attachment(
+                let block_reason = Permissions::evaluate_automatic_attachment_locked(
+                    &map,
+                    &app_storage,
+                    &identity,
+                    &account.account_id_hex,
+                    &config,
+                    durable_download.automatic,
+                    fetch_policy,
+                    &reference.media_type,
+                    &entry.sender,
+                )?;
+                let (status, newly_queued, reprioritized) = app_storage
+                    .request_automatic_attachment_with_reason(
                         &group,
                         &entry,
                         digest,
                         now,
-                        (
-                            &super::attachment_controls::default_policy(&config),
-                            allowed,
-                        ),
+                        &download_policy_fallback,
+                        block_reason,
                     )?;
                 Ok((
                     AutomaticAttachmentRequest {
@@ -307,15 +917,25 @@ mod tests {
         let permissions = Permissions::default();
         let make = |generation: &str| Permission {
             account_id: "test".to_owned(),
-            generation: generation.to_owned(),
+            generation: Some(generation.to_owned()),
             applied: true,
-            categories: AttachmentAutomaticPermission {
+            network_class: Some(RuntimeNetworkClass::Unmetered),
+            legacy_override: Some(AttachmentAutomaticPermission {
                 files: true,
                 ..Default::default()
-            },
+            }),
+            revocation_epoch: 1,
         };
+        let policy = AutomaticFetchPolicy::default();
         permissions.lock().insert(vec![1], make("old"));
-        let old = permissions.lease(&[1], "application/octet-stream").unwrap();
+        let old = permissions
+            .lease(
+                &[1],
+                AttachmentAcquisitionMode::HostManaged,
+                policy,
+                "application/octet-stream",
+            )
+            .unwrap();
         let _ = std::panic::catch_unwind(|| {
             let _guard = permissions.0.lock().unwrap();
             panic!("injected permission update failure");
@@ -325,7 +945,12 @@ mod tests {
         assert!(!old.allowed());
         assert!(
             permissions
-                .lease(&[1], "application/octet-stream")
+                .lease(
+                    &[1],
+                    AttachmentAcquisitionMode::HostManaged,
+                    policy,
+                    "application/octet-stream",
+                )
                 .unwrap()
                 .allowed()
         );
@@ -349,6 +974,440 @@ mod tests {
                 expected
             );
         }
-        assert!(!files.allows(AttachmentCategory::Rejected));
+    }
+
+    fn seed_dm_group(
+        group_id_hex: &str,
+        account_id_hex: &str,
+        peer_hex: &str,
+        pending_confirmation: bool,
+    ) -> storage_sqlite::StoredAccountGroup {
+        let mut group = crate::AppGroupRecord::new(
+            group_id_hex.to_owned(),
+            crate::AppGroupNostrRoutingComponent::new(
+                cgka_traits::app_components::NostrRoutingV1 {
+                    nostr_group_id: [1; 32],
+                    relays: vec!["wss://relay.example".into()],
+                },
+            )
+            .unwrap(),
+            String::new(),
+            String::new(),
+            crate::AppGroupImageInput::default(),
+            crate::AppGroupAdminPolicyComponent::new(vec![]),
+            crate::AppGroupMessageRetentionComponent::disabled(),
+        );
+        group.member_count = Some(2);
+        group.presentation_member_ids_hex =
+            Some(vec![account_id_hex.to_owned(), peer_hex.to_owned()]);
+        group.pending_confirmation = pending_confirmation;
+        crate::conversions::stored_group_from_app_group(&group)
+    }
+
+    fn seed_peer_picture(app: &crate::MarmotApp, peer_hex: &str, picture: &str) {
+        let mut record = app.directory().empty_directory_record_for_test(peer_hex);
+        record.profile = Some(crate::UserProfileMetadata {
+            picture: Some(picture.to_owned()),
+            created_at: 42,
+            ..Default::default()
+        });
+        app.directory()
+            .save_directory_entry_for_test(&record)
+            .unwrap();
+    }
+
+    /// Regression for mdk#4530: White Noise's configured profile image server
+    /// (`https://blossom.primal.net`) must be trusted for automatic `RemoteImage`
+    /// avatar acquisition under default `TrustedServersOnly` with empty
+    /// `trusted_fetch_senders`, while unrelated hosts, sender-audience,
+    /// network-class, pending-invitation, and block-list gates remain enforced.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn white_noise_deployment_trusts_profile_image_server_for_automatic_avatars() {
+        let dir = tempfile::tempdir().unwrap();
+        let alice = marmot_account::AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let config = MarmotAppConfig {
+            attachment_acquisition_mode: AttachmentAcquisitionMode::HostManaged,
+            ..MarmotAppConfig::white_noise()
+        };
+        assert_eq!(
+            deployment_trusted_avatar_origins(&config),
+            vec![
+                "https://blossom.divine.video".to_owned(),
+                "https://blossom.ditto.pub".to_owned(),
+                "https://blossom.primal.net".to_owned(),
+            ]
+        );
+
+        let app = crate::MarmotApp::with_relay_and_config(
+            dir.path(),
+            "wss://relay.example",
+            config.clone(),
+        );
+        let runtime = app.runtime();
+        let storage = app.account_storage("alice").unwrap();
+        let app_storage = storage.app_storage();
+
+        assert!(
+            runtime
+                .trusted_fetch_senders("alice")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            runtime.automatic_fetch_policy("alice").await.unwrap(),
+            AutomaticFetchPolicy::default()
+        );
+
+        let gen_unmetered = runtime.begin_network_class_update("alice").await.unwrap();
+        assert!(
+            runtime
+                .set_runtime_network_class("alice", gen_unmetered, RuntimeNetworkClass::Unmetered)
+                .await
+                .unwrap()
+        );
+
+        let accepted_primal_group = "aa".repeat(16);
+        let accepted_third_party_group = "cc".repeat(16);
+        let pending_primal_group = "ee".repeat(16);
+        let bob = "bb".repeat(32);
+        let carol = "dd".repeat(32);
+        let dave = "ff".repeat(32);
+
+        seed_peer_picture(&app, &bob, "https://blossom.primal.net/bob.png");
+        seed_peer_picture(&app, &carol, "https://third-party.example/carol.png");
+        seed_peer_picture(&app, &dave, "https://blossom.primal.net/dave.png");
+
+        app_storage
+            .save_account_projection_state(
+                &storage_sqlite::StoredAccountState {
+                    label: "alice".into(),
+                    groups: vec![
+                        seed_dm_group(&accepted_primal_group, &alice.account_id_hex, &bob, false),
+                        seed_dm_group(
+                            &accepted_third_party_group,
+                            &alice.account_id_hex,
+                            &carol,
+                            false,
+                        ),
+                        seed_dm_group(&pending_primal_group, &alice.account_id_hex, &dave, true),
+                    ],
+                    ..Default::default()
+                },
+                100,
+                120,
+            )
+            .unwrap();
+        app_storage
+            .refresh_chat_list_rows(&alice.account_id_hex, &|_, _| false)
+            .unwrap();
+
+        let now = crate::unix_now_seconds();
+        let identity_target = |group: &str, peer: &str| {
+            let input = app_storage.chat_presentation_input(group).unwrap().unwrap();
+            let (selected, _) =
+                super::super::avatar::selected_identity(&app, &input, &alice.account_id_hex, peer)
+                    .unwrap();
+            let presentation = app_storage
+                .avatar_target_presentation(group, Some(peer), &selected, now)
+                .unwrap()
+                .unwrap();
+            presentation.target
+        };
+
+        // Run real presentation maintenance so the pending invitation chat binds
+        // its avatar source without creating automatic demand.
+        let shared_storage = app.shared_storage().unwrap();
+        while crate::chat_presentation::maintenance::prepare_batch(
+            &storage,
+            &shared_storage,
+            &alice.account_id_hex,
+        )
+        .unwrap()
+        {}
+        // Confirm the pending invitation chat created no automatic avatar demand
+        // even though its peer uses blossom.primal.net.
+        assert!(
+            app_storage
+                .chat_avatar_reference(&pending_primal_group)
+                .unwrap()
+                .is_some(),
+            "pending chat should bind its avatar source"
+        );
+        // Clear any non-pending chat-level demands first by checking claims directly below.
+        let store_id = app_storage.attachment_store_identity().unwrap();
+        let default_filter = runtime.shared.attachment_permissions.avatar_work_filter(
+            &store_id,
+            &alice.account_id_hex,
+            &config,
+            AutomaticFetchPolicy::default(),
+        );
+        let claimed_chat = app_storage
+            .claim_avatar_acquisition_filtered(now, &default_filter)
+            .unwrap()
+            .expect("accepted chat avatar on blossom.primal.net must be claimable");
+        assert!(matches!(
+            claimed_chat.descriptor,
+            storage_sqlite::SelectedAvatar::RemoteImage { ref url, .. }
+                if url == "https://blossom.primal.net/bob.png"
+        ));
+        // Neither carol's third-party avatar nor dave's pending-invitation avatar is claimable.
+        assert!(
+            app_storage
+                .claim_avatar_acquisition_filtered(now, &default_filter)
+                .unwrap()
+                .is_none(),
+            "third-party avatar and pending-invitation avatar must not be claimable"
+        );
+
+        let bob_target = identity_target(&accepted_primal_group, &bob);
+        let carol_target = identity_target(&accepted_third_party_group, &carol);
+
+        // 1. Default White Noise deployment allows automatic acquisition from blossom.primal.net.
+        let bob_res = runtime
+            .request_avatar_assets("alice", vec![bob_target.clone()])
+            .await
+            .unwrap();
+        assert_eq!(
+            bob_res[0].acquisition,
+            Some(storage_sqlite::AvatarAcquisitionState::Queued),
+            "configured profile image server must not be HeldForPolicy under default TrustedServersOnly"
+        );
+        assert!(
+            app_storage
+                .avatar_remote_image_allowed(
+                    &accepted_primal_group,
+                    Some(&bob),
+                    "https://blossom.primal.net/bob.png",
+                    &default_filter,
+                )
+                .unwrap()
+        );
+        let claimed = app_storage
+            .claim_avatar_acquisition_filtered(now, &default_filter)
+            .unwrap()
+            .expect("identity avatar on blossom.primal.net must be claimable");
+        assert!(matches!(
+            claimed.descriptor,
+            storage_sqlite::SelectedAvatar::RemoteImage { ref url, .. }
+                if url == "https://blossom.primal.net/bob.png"
+        ));
+
+        // 2. Unrelated third-party host is still rejected under TrustedServersOnly.
+        let carol_res = runtime
+            .request_avatar_assets("alice", vec![carol_target])
+            .await
+            .unwrap();
+        assert_eq!(
+            carol_res[0].acquisition,
+            Some(storage_sqlite::AvatarAcquisitionState::HeldForPolicy)
+        );
+        assert!(
+            !app_storage
+                .avatar_remote_image_allowed(
+                    &accepted_third_party_group,
+                    Some(&carol),
+                    "https://third-party.example/carol.png",
+                    &default_filter,
+                )
+                .unwrap()
+        );
+        assert!(
+            app_storage
+                .claim_avatar_acquisition_filtered(now, &default_filter)
+                .unwrap()
+                .is_none()
+        );
+
+        // Release bob's in-flight leases back to queued so policy restrictions can be re-evaluated.
+        app_storage.resume_avatar_acquisition().unwrap();
+
+        // 3. Sender-audience restriction (TrustedOnly) remains intact even on blossom.primal.net.
+        let trusted_only = AutomaticFetchPolicy {
+            sender_audience: AutoFetchSenderAudience::TrustedOnly,
+            ..AutomaticFetchPolicy::default()
+        };
+        runtime
+            .set_automatic_fetch_policy("alice", trusted_only)
+            .await
+            .unwrap();
+        let bob_trusted_only = runtime
+            .request_avatar_assets("alice", vec![bob_target.clone()])
+            .await
+            .unwrap();
+        assert_eq!(
+            bob_trusted_only[0].acquisition,
+            Some(storage_sqlite::AvatarAcquisitionState::HeldForPolicy)
+        );
+        runtime
+            .set_automatic_fetch_policy("alice", AutomaticFetchPolicy::default())
+            .await
+            .unwrap();
+
+        // 4. Network-class restriction (Restricted / Lockdown Mode) remains intact.
+        let gen_restricted = runtime.begin_network_class_update("alice").await.unwrap();
+        assert!(
+            runtime
+                .set_runtime_network_class("alice", gen_restricted, RuntimeNetworkClass::Restricted)
+                .await
+                .unwrap()
+        );
+        let bob_restricted = runtime
+            .request_avatar_assets("alice", vec![bob_target.clone()])
+            .await
+            .unwrap();
+        assert_eq!(
+            bob_restricted[0].acquisition,
+            Some(storage_sqlite::AvatarAcquisitionState::HeldForPolicy)
+        );
+        let gen_unmetered2 = runtime.begin_network_class_update("alice").await.unwrap();
+        assert!(
+            runtime
+                .set_runtime_network_class("alice", gen_unmetered2, RuntimeNetworkClass::Unmetered)
+                .await
+                .unwrap()
+        );
+
+        // 5. Block-list restriction remains intact even on blossom.primal.net.
+        app_storage
+            .adopt_block_list(
+                &storage_sqlite::StoredBlockList {
+                    event_id: "11".repeat(32),
+                    event_created_at: now,
+                    ..Default::default()
+                },
+                &[(bob.clone(), true)],
+                (now as i64).saturating_mul(1000),
+                &alice.account_id_hex,
+                &|_, _| false,
+            )
+            .unwrap();
+        let bob_blocked = runtime
+            .request_avatar_assets("alice", vec![bob_target])
+            .await
+            .unwrap();
+        assert_eq!(
+            bob_blocked[0].acquisition,
+            Some(storage_sqlite::AvatarAcquisitionState::HeldForBlockedAccount)
+        );
+        assert!(
+            app_storage
+                .claim_avatar_acquisition_filtered(now, &default_filter)
+                .unwrap()
+                .is_none()
+        );
+
+        runtime.shutdown_and_close().await.unwrap();
+    }
+
+    #[test]
+    fn profile_image_endpoint_validation_and_attachment_host_policy_separation() {
+        // Custom valid profile image endpoint is normalized and trusted for avatars only.
+        let custom_config = MarmotAppConfig {
+            deployment: crate::MarmotDeployment {
+                profile_image_endpoint: Some(" https://AVATARS.CUSTOM.EXAMPLE:443/upload ".into()),
+                ..crate::MarmotDeployment::neutral()
+            },
+            ..MarmotAppConfig::default()
+        };
+        let custom_origins = deployment_trusted_avatar_origins(&custom_config);
+        assert_eq!(
+            custom_origins,
+            vec!["https://avatars.custom.example".to_owned()]
+        );
+        assert!(storage_sqlite::url_matches_trusted_origins(
+            "https://avatars.custom.example/pic.png",
+            &custom_origins,
+        ));
+        assert!(!storage_sqlite::url_matches_trusted_origins(
+            "https://blossom.primal.net/pic.png",
+            &custom_origins,
+        ));
+
+        // Attachment host policy stays completely separate from profile_image_endpoint.
+        assert!(
+            !deployment_has_usable_media_endpoint(&custom_config),
+            "profile_image_endpoint must not satisfy attachment TrustedServersOnly host policy"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let alice = marmot_account::AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let app = crate::MarmotApp::with_relay_and_config(
+            dir.path(),
+            "wss://relay.example",
+            MarmotAppConfig {
+                attachment_acquisition_mode: AttachmentAcquisitionMode::NativeAutomatic,
+                deployment: crate::MarmotDeployment {
+                    profile_image_endpoint: Some("https://blossom.primal.net".into()),
+                    ..crate::MarmotDeployment::neutral()
+                },
+                ..MarmotAppConfig::default()
+            },
+        );
+        let storage = app.account_storage("alice").unwrap();
+        let app_storage = storage.app_storage();
+        let store_id = app_storage.attachment_store_identity().unwrap();
+        let permissions = Permissions::default();
+        let block = permissions
+            .evaluate_automatic_attachment(
+                &app_storage,
+                &store_id,
+                &alice.account_id_hex,
+                &app.inner.config,
+                true,
+                AutomaticFetchPolicy::default(),
+                "image/png",
+                &"33".repeat(32),
+            )
+            .unwrap();
+        assert_eq!(
+            block,
+            Some(PolicyBlockReason::UntrustedHost),
+            "group attachment auto-fetch must remain blocked when only profile_image_endpoint is set"
+        );
+
+        // Absent or invalid profile image endpoints are ignored cleanly.
+        assert!(deployment_trusted_avatar_origins(&MarmotAppConfig::default()).is_empty());
+        for invalid in [
+            "",
+            "   ",
+            "not a url",
+            "http://avatars.custom.example",
+            "https://127.0.0.1",
+            "https://10.0.0.5",
+            "https://user:pass@avatars.custom.example",
+            "https://avatars.custom.example#frag",
+            "http://127.0.0.1:8080",
+        ] {
+            let cfg = MarmotAppConfig {
+                allow_loopback_blob_endpoints: false,
+                deployment: crate::MarmotDeployment {
+                    profile_image_endpoint: Some(invalid.into()),
+                    ..crate::MarmotDeployment::neutral()
+                },
+                ..MarmotAppConfig::default()
+            };
+            assert!(
+                deployment_trusted_avatar_origins(&cfg).is_empty(),
+                "invalid profile_image_endpoint must be ignored: {invalid:?}"
+            );
+        }
+
+        // Loopback HTTP profile_image_endpoint respects allow_loopback_blob_endpoints.
+        let loopback_cfg = MarmotAppConfig {
+            allow_loopback_blob_endpoints: true,
+            deployment: crate::MarmotDeployment {
+                profile_image_endpoint: Some("http://127.0.0.1:8080".into()),
+                ..crate::MarmotDeployment::neutral()
+            },
+            ..MarmotAppConfig::default()
+        };
+        assert_eq!(
+            deployment_trusted_avatar_origins(&loopback_cfg),
+            vec!["http://127.0.0.1:8080".to_owned()]
+        );
     }
 }

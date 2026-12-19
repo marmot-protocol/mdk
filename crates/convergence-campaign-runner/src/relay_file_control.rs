@@ -1,16 +1,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use cgka_conformance_simulator::ScenarioMessageSelectorV2;
 use cgka_conformance_simulator::process_orchestrator::{
     ProcessRelayControl, ProcessRelayControlError,
 };
-use nostr_relay_builder::prelude::{
-    Backend, BoxedFuture, DatabaseError, DatabaseEventStatus, Event, EventId, Events, Filter, Kind,
-    MemoryDatabase, MemoryDatabaseOptions, NostrDatabase, RelayBuilder, SaveEventStatus,
+use futures::future::BoxFuture;
+use nostr_database::{
+    DatabaseEventStatus, Features, NostrDatabase, SaveEventStatus, error::Error as DatabaseError,
 };
+use nostr_memory::MemoryDatabase;
+use nostr_sdk::local_relay::LocalRelayBuilder;
+use nostr_sdk::prelude::{Event, EventId, Filter, Kind};
 use rand::{RngCore, rngs::OsRng};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -55,15 +58,27 @@ impl RelayPublicationV1 {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct FileRecordingRelayDatabase {
     inner: MemoryDatabase,
     control_root: PathBuf,
     secret: [u8; 32],
-    publication_write: Arc<Mutex<()>>,
+    publication_write: Mutex<()>,
 }
 
 impl FileRecordingRelayDatabase {
+    fn open(control_root: &Path) -> io::Result<Self> {
+        fs_private::create_dir_all_private(control_root)?;
+        fs_private::create_dir_all_private(&control_root.join(HIDDEN_EVENTS))?;
+        fs_private::ensure_private_file(&control_root.join(PUBLICATION_LOG))?;
+        Ok(Self {
+            inner: MemoryDatabase::bounded(NonZeroUsize::new(75_000).unwrap()),
+            control_root: control_root.to_path_buf(),
+            secret: read_control_secret(control_root)?,
+            publication_write: Mutex::new(()),
+        })
+    }
+
     fn hidden(&self, event_id: &EventId) -> bool {
         self.control_root
             .join(HIDDEN_EVENTS)
@@ -82,20 +97,23 @@ impl FileRecordingRelayDatabase {
 }
 
 impl NostrDatabase for FileRecordingRelayDatabase {
-    fn backend(&self) -> Backend {
+    fn backend(&self) -> &'static str {
         self.inner.backend()
+    }
+
+    fn features(&self) -> Features {
+        self.inner.features()
     }
 
     fn save_event<'a>(
         &'a self,
         event: &'a Event,
-    ) -> BoxedFuture<'a, Result<SaveEventStatus, DatabaseError>> {
+    ) -> BoxFuture<'a, Result<SaveEventStatus, DatabaseError>> {
         Box::pin(async move {
+            let _guard = self.publication_write.lock().await;
             let status = self.inner.save_event(event).await?;
             if status.is_success() {
-                let _guard = self.publication_write.lock().await;
-                self.append_publication(event)
-                    .map_err(DatabaseError::backend)?;
+                self.append_publication(event)?;
             }
             Ok(status)
         })
@@ -104,7 +122,7 @@ impl NostrDatabase for FileRecordingRelayDatabase {
     fn check_id<'a>(
         &'a self,
         event_id: &'a EventId,
-    ) -> BoxedFuture<'a, Result<DatabaseEventStatus, DatabaseError>> {
+    ) -> BoxFuture<'a, Result<DatabaseEventStatus, DatabaseError>> {
         Box::pin(async move {
             if self.hidden(event_id) {
                 return Ok(DatabaseEventStatus::NotExistent);
@@ -116,7 +134,7 @@ impl NostrDatabase for FileRecordingRelayDatabase {
     fn event_by_id<'a>(
         &'a self,
         event_id: &'a EventId,
-    ) -> BoxedFuture<'a, Result<Option<Event>, DatabaseError>> {
+    ) -> BoxFuture<'a, Result<Option<Event>, DatabaseError>> {
         Box::pin(async move {
             if self.hidden(event_id) {
                 return Ok(None);
@@ -125,49 +143,35 @@ impl NostrDatabase for FileRecordingRelayDatabase {
         })
     }
 
-    fn count(&self, filter: Filter) -> BoxedFuture<'_, Result<usize, DatabaseError>> {
+    fn count(&self, filter: Filter) -> BoxFuture<'_, Result<usize, DatabaseError>> {
         Box::pin(async move { Ok(self.query(filter).await?.len()) })
     }
 
-    fn query(&self, filter: Filter) -> BoxedFuture<'_, Result<Events, DatabaseError>> {
+    fn query(&self, mut filter: Filter) -> BoxFuture<'_, Result<BTreeSet<Event>, DatabaseError>> {
         Box::pin(async move {
-            // Apply the requested limit only after hidden events are removed;
-            // otherwise one hidden newest event would incorrectly reduce the
-            // visible result below the relay client's requested page size.
-            let mut database_filter = filter.clone();
-            database_filter.limit = None;
-            let events = self.inner.query(database_filter).await?;
-            let mut visible = Events::new(&filter);
-            visible.extend(events.into_iter().filter(|event| !self.hidden(&event.id)));
-            Ok(visible)
+            // A hidden event must not use up a slot on the requested page.
+            let limit = filter.limit.take().unwrap_or(usize::MAX);
+            let events = self.inner.query(filter).await?;
+            Ok(events
+                .into_iter()
+                .filter(|event| !self.hidden(&event.id))
+                .take(limit)
+                .collect())
         })
     }
 
-    fn delete(&self, filter: Filter) -> BoxedFuture<'_, Result<(), DatabaseError>> {
+    fn delete(&self, filter: Filter) -> BoxFuture<'_, Result<(), DatabaseError>> {
         self.inner.delete(filter)
     }
 
-    fn wipe(&self) -> BoxedFuture<'_, Result<(), DatabaseError>> {
+    fn wipe(&self) -> BoxFuture<'_, Result<(), DatabaseError>> {
         self.inner.wipe()
     }
 }
 
-pub fn file_control_relay_builder(control_root: &Path) -> io::Result<RelayBuilder> {
-    fs_private::create_dir_all_private(control_root)?;
-    fs_private::create_dir_all_private(&control_root.join(HIDDEN_EVENTS))?;
-    fs_private::ensure_private_file(&control_root.join(PUBLICATION_LOG))?;
-    let secret = read_control_secret(control_root)?;
-    Ok(
-        cgka_conformance_simulator::harness_relay_builder().database(FileRecordingRelayDatabase {
-            inner: MemoryDatabase::with_opts(MemoryDatabaseOptions {
-                events: true,
-                max_events: Some(75_000),
-            }),
-            control_root: control_root.to_path_buf(),
-            secret,
-            publication_write: Arc::new(Mutex::new(())),
-        }),
-    )
+pub fn file_control_relay_builder(control_root: &Path) -> io::Result<LocalRelayBuilder> {
+    Ok(cgka_conformance_simulator::harness_relay_builder()
+        .database(FileRecordingRelayDatabase::open(control_root)?))
 }
 
 pub struct FileProcessRelayControl {
@@ -367,30 +371,35 @@ mod tests {
     async fn file_control_maps_complete_publications_and_reverses_visibility() {
         let root = tempfile::tempdir().unwrap();
         let control = FileProcessRelayControl::new(root.path()).unwrap();
-        let group_token = opaque_event_token(&control.secret, "group-event");
-        let welcome_token = opaque_event_token(&control.secret, "welcome-event");
-        let records = [
-            publication(&group_token, RelayPublicationClassV1::GroupMessage),
-            publication(&welcome_token, RelayPublicationClassV1::Welcome),
-        ];
-        let mut bytes = records
-            .iter()
-            .flat_map(|record| {
-                let mut line = serde_json::to_vec(record).unwrap();
-                line.push(b'\n');
-                line
-            })
-            .collect::<Vec<_>>();
-        bytes.extend_from_slice(br#"{"event_token":"partial""#);
-        fs_private::write_private(&root.path().join(PUBLICATION_LOG), &bytes).unwrap();
+        use nostr_sdk::prelude::{EventBuilder, FinalizeEvent, Keys, Timestamp};
+
+        let database = FileRecordingRelayDatabase::open(root.path()).unwrap();
+        let keys = Keys::generate();
+        let group = EventBuilder::new(Kind::MlsGroupMessage, "commit")
+            .custom_created_at(Timestamp::from_secs(100))
+            .finalize(&keys)
+            .unwrap();
+        let welcome = EventBuilder::new(Kind::GiftWrap, "welcome")
+            .custom_created_at(Timestamp::from_secs(200))
+            .finalize(&keys)
+            .unwrap();
+        for event in [&group, &welcome] {
+            assert!(database.save_event(event).await.unwrap().is_success());
+        }
+        assert!(!database.save_event(&group).await.unwrap().is_success());
+        fs_private::open_private_append(&root.path().join(PUBLICATION_LOG))
+            .unwrap()
+            .write_all(br#"{"event_token":"partial""#)
+            .unwrap();
+        let welcome_token = control.publication_token(&welcome.id.to_hex());
 
         assert_eq!(control.publication_cursor().await.unwrap(), 2);
         let tokens = control.action_publication_tokens(0, true).await.unwrap();
         assert_eq!(
             tokens,
             [
-                control.publication_token("group-event"),
-                control.publication_token("welcome-event"),
+                control.publication_token(&group.id.to_hex()),
+                welcome_token.clone(),
             ]
         );
         control
@@ -409,11 +418,26 @@ mod tests {
             .unwrap();
         let marker = root.path().join(HIDDEN_EVENTS).join(welcome_token);
         assert!(marker.is_file());
+        assert_eq!(
+            database.check_id(&welcome.id).await.unwrap(),
+            DatabaseEventStatus::NotExistent
+        );
+        assert!(database.event_by_id(&welcome.id).await.unwrap().is_none());
+        assert_eq!(database.count(Filter::new()).await.unwrap(), 1);
+        let page = Filter::new().limit(1);
+        assert_eq!(
+            database.query(page.clone()).await.unwrap(),
+            BTreeSet::from([group])
+        );
         control
             .set_action_event_visibility(&selector, true)
             .await
             .unwrap();
         assert!(!marker.exists());
+        assert_eq!(
+            database.query(page).await.unwrap(),
+            BTreeSet::from([welcome])
+        );
     }
 
     #[tokio::test]

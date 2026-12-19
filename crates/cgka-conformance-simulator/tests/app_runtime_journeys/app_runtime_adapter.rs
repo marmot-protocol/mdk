@@ -290,7 +290,16 @@ async fn observations_keep_pending_invites_until_an_explicit_tick() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn retained_relay_control_resolves_immediate_app_publication_action_ids() {
     let clients = vec!["alice".to_owned(), "bob".to_owned()];
+    let bob = vec!["bob".to_owned()];
+    let selector = |action_id: &str| ScenarioMessageSelectorV2 {
+        action_id: Some(action_id.into()),
+        ..ScenarioMessageSelectorV2::default()
+    };
+
     let mut subject = AppRuntimeHarness::new(&clients).await.unwrap();
+    // Keep bob offline while alice creates the group so hiding "create"
+    // demonstrably withholds the Welcome until it is restored.
+    subject.set_online("bob", false).await.unwrap();
     subject.select_scenario_group("main", true).unwrap();
     subject
         .create_group(cgka_conformance_simulator::SubjectCreateGroup {
@@ -304,7 +313,34 @@ async fn retained_relay_control_resolves_immediate_app_publication_action_ids() 
         })
         .await
         .unwrap();
-    subject.tick(&clients).await.unwrap();
+    subject.set_online("alice", false).await.unwrap();
+
+    subject
+        .set_relay_event_visibility("relay:shared", &selector("create"), &clients, false)
+        .unwrap();
+    subject.set_online("bob", true).await.unwrap();
+    subject.repair_full_history(&bob).await.unwrap();
+    subject.tick(&bob).await.unwrap();
+    let hidden_create = subject
+        .observations(&bob)
+        .await
+        .expect_err("bob must not join while the create Welcome is hidden");
+    assert_eq!(hidden_create.code, "unknown_group");
+
+    subject.set_online("bob", false).await.unwrap();
+    subject
+        .set_relay_event_visibility("relay:shared", &selector("create"), &clients, true)
+        .unwrap();
+    subject.set_online("bob", true).await.unwrap();
+    subject.repair_full_history(&bob).await.unwrap();
+    subject.tick(&bob).await.unwrap();
+    let joined = subject.observations(&bob).await.unwrap();
+    assert_eq!(joined[0].protocol.group_name, "relay action ids");
+
+    // Publish rename + application while bob is offline, then hide both and
+    // restore them one by one to prove each action_id addresses its own event.
+    subject.set_online("bob", false).await.unwrap();
+    subject.set_online("alice", true).await.unwrap();
     subject
         .update_group_data(cgka_conformance_simulator::SubjectUpdateGroupData {
             action_id: "rename",
@@ -323,21 +359,48 @@ async fn retained_relay_control_resolves_immediate_app_publication_action_ids() 
         })
         .await
         .unwrap();
-
     subject.set_online("alice", false).await.unwrap();
-    subject.set_online("bob", false).await.unwrap();
-    for action_id in ["create", "rename", "send"] {
-        let selector = ScenarioMessageSelectorV2 {
-            action_id: Some(action_id.into()),
-            ..ScenarioMessageSelectorV2::default()
-        };
+
+    for action_id in ["rename", "send"] {
         subject
-            .set_relay_event_visibility("relay:shared", &selector, &clients, false)
+            .set_relay_event_visibility("relay:shared", &selector(action_id), &clients, false)
             .unwrap_or_else(|error| panic!("{action_id}: {error}"));
-        subject
-            .set_relay_event_visibility("relay:shared", &selector, &clients, true)
-            .unwrap();
     }
+    subject.set_online("bob", true).await.unwrap();
+    subject.repair_full_history(&bob).await.unwrap();
+    let both_hidden = subject.observations(&bob).await.unwrap();
+    assert_eq!(both_hidden[0].protocol.group_name, "relay action ids");
+    assert!(both_hidden[0].application.visible_plaintexts.is_empty());
+
+    subject.set_online("bob", false).await.unwrap();
+    subject
+        .set_relay_event_visibility("relay:shared", &selector("rename"), &clients, true)
+        .unwrap();
+    subject.set_online("bob", true).await.unwrap();
+    subject.repair_full_history(&bob).await.unwrap();
+    let rename_restored = subject.observations(&bob).await.unwrap();
+    assert_eq!(rename_restored[0].protocol.group_name, "renamed");
+    assert!(rename_restored[0].application.visible_plaintexts.is_empty());
+
+    subject.set_online("bob", false).await.unwrap();
+    subject
+        .set_relay_event_visibility("relay:shared", &selector("send"), &clients, true)
+        .unwrap();
+    subject.set_online("bob", true).await.unwrap();
+    subject.repair_full_history(&bob).await.unwrap();
+    let all_restored = subject.observations(&bob).await.unwrap();
+    assert_eq!(all_restored[0].protocol.group_name, "renamed");
+    assert_eq!(
+        all_restored[0].application.visible_plaintexts,
+        ["action-addressed application"]
+    );
+
+    subject.set_online("bob", false).await.unwrap();
+    let unknown = subject
+        .set_relay_event_visibility("relay:shared", &selector("unknown-action"), &clients, false)
+        .expect_err("unknown action id must fail closed");
+    assert_eq!(unknown.code, "relay_event_not_found");
+
     subject.shutdown().await.expect("app shutdown");
 }
 
@@ -673,4 +736,160 @@ wait
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     drop(writer);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pq_external_ratchet_tree_welcome_uses_loopback_blossom_and_recovers_from_faults() {
+    let clients = vec![
+        "alice".to_owned(),
+        "bob".to_owned(),
+        "carol".to_owned(),
+        "dave".to_owned(),
+    ];
+    // 32 KiB fits PQ KeyPackages and external-reference Welcomes while forcing
+    // a multi-member PQ 0x0020 Welcome's ratchet tree onto the loopback Blossom
+    // server completely offline.
+    let mut subject = AppRuntimeHarness::new_with_relay_event_limit(&clients, 32_768, true)
+        .await
+        .expect("harness with loopback blossom");
+    assert!(
+        subject
+            .blossom_url()
+            .is_some_and(|url| url.starts_with("http://127.0.0.1:")),
+        "expected loopback Blossom URL"
+    );
+
+    subject.select_scenario_group("main", true).unwrap();
+
+    // Fault 1: failing Blossom uploads blocks external ratchet-tree group
+    // creation cleanly instead of falling back to live production hosts.
+    subject
+        .blossom_server()
+        .expect("blossom server")
+        .set_fail_uploads(true);
+    let failed_create = subject
+        .create_group(cgka_conformance_simulator::SubjectCreateGroup {
+            action_id: "create-upload-fault",
+            creator: "alice",
+            name: "offline blossom pq",
+            invitees: &["bob".to_owned(), "carol".to_owned()],
+            required_features: &[],
+            initial_admins: &["alice".to_owned()],
+            pending: "create-upload-fault",
+        })
+        .await;
+    assert!(
+        failed_create.is_err(),
+        "upload fault must fail external ratchet-tree PQ group creation"
+    );
+    let after_upload_fault = subject.blossom_server().unwrap().metrics();
+    assert!(
+        after_upload_fault.put_count >= 1 && after_upload_fault.failed_count >= 1,
+        "expected failed PUT attempt against loopback Blossom: {after_upload_fault:?}"
+    );
+    assert_eq!(after_upload_fault.blob_count, 0);
+
+    // Clear upload fault: creating the 3-member PQ group uploads the encrypted
+    // ratchet tree to loopback Blossom and Bob + Carol fetch and join offline.
+    subject.blossom_server().unwrap().set_fail_uploads(false);
+    subject
+        .create_group(cgka_conformance_simulator::SubjectCreateGroup {
+            action_id: "create-ok",
+            creator: "alice",
+            name: "offline blossom pq",
+            invitees: &["bob".to_owned(), "carol".to_owned()],
+            required_features: &[],
+            initial_admins: &["alice".to_owned()],
+            pending: "create-ok",
+        })
+        .await
+        .expect("external ratchet-tree PQ group creation succeeds offline");
+    let after_create = subject.blossom_server().unwrap().metrics();
+    assert!(
+        after_create.blob_count >= 1,
+        "expected uploaded ratchet tree blob on loopback Blossom: {after_create:?}"
+    );
+
+    let founders = vec!["alice".to_owned(), "bob".to_owned(), "carol".to_owned()];
+    subject.tick(&founders).await.unwrap();
+    subject
+        .await_observable_settlement(&founders, Duration::from_secs(60))
+        .await
+        .unwrap();
+    let after_join = subject.blossom_server().unwrap().metrics();
+    assert!(
+        after_join.get_count >= 2,
+        "expected Bob and Carol to fetch external ratchet tree via loopback Blossom: {after_join:?}"
+    );
+    let observations = subject.observations(&founders).await.unwrap();
+    for obs in &observations {
+        cgka_conformance_simulator::assert_default_protocol_projection_pq(&obs.protocol);
+        assert_eq!(obs.protocol.member_count, 3);
+        assert_eq!(obs.protocol.leaf_count, 3);
+    }
+
+    // Fault 2: failing Blossom GETs prevents Dave from fetching the ratchet
+    // tree; clearing the fault lets Dave recover and join on retry.
+    subject.blossom_server().unwrap().set_fail_gets(true);
+    let failed_before_dave = subject.blossom_server().unwrap().metrics().failed_count;
+    subject
+        .invite_members(cgka_conformance_simulator::SubjectInviteMembers {
+            action_id: "invite-dave",
+            inviter: "alice",
+            invitees: &["dave".to_owned()],
+            pending: "invite-dave",
+        })
+        .await
+        .expect("inviting dave uploads external tree while GETs fail");
+    let get_fault_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let _ = subject.catch_up(&["dave".to_owned()]).await;
+        if subject.blossom_server().unwrap().metrics().failed_count > failed_before_dave {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < get_fault_deadline,
+            "expected Dave's GET against loopback Blossom to fail under fault injection: {:?}",
+            subject.blossom_server().unwrap().metrics()
+        );
+        tokio::task::yield_now().await;
+    }
+    match subject.observations(&["dave".to_owned()]).await {
+        Err(error) => assert_eq!(
+            error.code, "unknown_group",
+            "expected Dave to not yet hold the group during GET fault, got {error}"
+        ),
+        Ok(obs) => assert!(
+            obs[0].application.pending_confirmation,
+            "Dave must not have joined while external ratchet-tree GET fails"
+        ),
+    }
+
+    subject.blossom_server().unwrap().set_fail_gets(false);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let _ = subject.tick(&clients).await;
+        if let Ok(all_obs) = subject.observations(&clients).await
+            && all_obs.len() == 4
+            && all_obs.iter().all(|o| {
+                !o.application.pending_confirmation
+                    && o.protocol.member_count == 4
+                    && o.protocol.leaf_count == 4
+                    && o.protocol.state_commitment_sha256
+                        == all_obs[0].protocol.state_commitment_sha256
+            })
+        {
+            for obs in &all_obs {
+                cgka_conformance_simulator::assert_default_protocol_projection_pq(&obs.protocol);
+            }
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Dave did not recover and join after clearing Blossom GET fault"
+        );
+        tokio::task::yield_now().await;
+    }
+
+    subject.shutdown().await.expect("harness shutdown");
 }

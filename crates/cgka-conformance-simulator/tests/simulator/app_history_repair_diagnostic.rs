@@ -200,9 +200,10 @@ async fn large_app_history_prefix_diagnostic() {
 #[ignore = "private marked root copy and retained relay fixture; original relay port must be free"]
 async fn retained_history_repair_diagnostic() {
     assert!(!AppRuntimeHarness::honors_maintenance_timing_override());
-    use nostr_relay_builder::prelude::{
-        Event, MemoryDatabase, MemoryDatabaseOptions, NostrDatabase,
-    };
+    use nostr::prelude::Event;
+    use nostr_database::NostrDatabase;
+    use nostr_memory::MemoryDatabase;
+    use std::num::NonZeroUsize;
     let root = std::path::PathBuf::from(std::env::var_os("MDK_RETAINED_APP_ROOT").unwrap());
     assert!(
         root.join("replay-diagnostic-fixture").is_file(),
@@ -221,10 +222,7 @@ async fn retained_history_repair_diagnostic() {
     let events: Vec<Event> =
         serde_json::from_slice(&std::fs::read(fixture.join("relay-publications.json")).unwrap())
             .unwrap();
-    let database = MemoryDatabase::with_opts(MemoryDatabaseOptions {
-        events: true,
-        max_events: Some(75_000),
-    });
+    let database = MemoryDatabase::bounded(NonZeroUsize::new(75_000).unwrap());
     for event in events {
         database.save_event(&event).await.unwrap();
     }
@@ -234,11 +232,10 @@ async fn retained_history_repair_diagnostic() {
         .with_writer(std::io::stderr)
         .try_init()
         .unwrap();
-    let relay = nostr_relay_builder::LocalRelay::new(
-        nostr_relay_builder::RelayBuilder::default()
-            .port(port)
-            .database(database),
-    );
+    let relay = cgka_conformance_simulator::harness_relay_builder()
+        .port(port)
+        .database(database)
+        .build();
     relay.run().await.unwrap();
     let app = marmot_app::MarmotApp::with_relay_and_config(
         &root,

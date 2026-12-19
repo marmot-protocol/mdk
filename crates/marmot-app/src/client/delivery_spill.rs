@@ -10,7 +10,7 @@
 use std::collections::VecDeque;
 
 use cgka_traits::TransportDelivery;
-use storage_sqlite::SpilledDelivery;
+use storage_sqlite::{DeliverySpillDisposition, DeliverySpillLimits, SpilledDelivery};
 
 use super::AppClient;
 use crate::AppError;
@@ -43,6 +43,11 @@ const SPILL_READ_BATCH: usize = 32;
 const SPILL_MAX_ATTEMPTS: u32 = 8;
 /// Retry delay after a storage failure while reading or settling rows.
 const SPILL_SETTLE_RETRY_SECS: u64 = 60;
+/// Short initial retry floor (seconds) when a live delivery is first isolated
+/// into durable `account_delivery_spill` after a transient ingest/receipt-check
+/// failure (mdk#4018). Any subsequent failure on that spilled row uses
+/// `defer_spilled_account_delivery`'s existing durable doubling backoff.
+const LIVE_TRANSIENT_SPILL_INITIAL_DELAY_SECS: u64 = 2;
 
 pub(crate) struct DeliverySpillReader {
     buffered: VecDeque<SpilledDelivery>,
@@ -80,6 +85,9 @@ impl Default for DeliverySpillReader {
 }
 
 impl DeliverySpillReader {
+    pub(super) fn has_in_flight(&self) -> bool {
+        self.in_flight.is_some()
+    }
     pub(super) fn pending(&mut self) -> bool {
         // A hand-off that was never settled, after an early error or a
         // cancelled ingest, left its row stored. Read it again.
@@ -222,17 +230,26 @@ impl AppClient {
     }
 
     /// Settle the row handed to ingest or dedup. It is removed once its event
-    /// is in the seen index; otherwise it stays for a later retry, and after
+    /// is in the seen index (and no longer needed as an own-echo ack when the
+    /// delivery is supplied); otherwise it stays for a later retry, and after
     /// its last retry it becomes queue loss. A failed settlement is retried.
-    pub(super) fn settle_spilled_delivery(&mut self) {
+    pub(super) fn settle_spilled_delivery_with(&mut self, delivery: Option<&TransportDelivery>) {
         let Some((seq, event_id)) = self.delivery_spill.in_flight.take() else {
             return;
         };
-        self.settle_spill_row(seq, &event_id);
+        self.settle_spill_row_with(seq, &event_id, delivery);
     }
 
-    pub(super) fn settle_spill_row(&mut self, seq: i64, event_id: &str) {
-        if self.try_settle_spill_row(seq, event_id).is_err() {
+    fn settle_spill_row_with(
+        &mut self,
+        seq: i64,
+        event_id: &str,
+        delivery: Option<&TransportDelivery>,
+    ) {
+        if self
+            .try_settle_spill_row_with(seq, event_id, delivery)
+            .is_err()
+        {
             self.schedule_spill_retry(unix_now_seconds().saturating_add(SPILL_SETTLE_RETRY_SECS));
             tracing::warn!(
                 target: "marmot_app::client::delivery_spill",
@@ -249,11 +266,25 @@ impl AppClient {
         seq: i64,
         event_id: &str,
     ) -> Result<(), AppError> {
+        self.try_settle_spill_row_with(seq, event_id, None)
+    }
+
+    fn try_settle_spill_row_with(
+        &mut self,
+        seq: i64,
+        event_id: &str,
+        delivery: Option<&TransportDelivery>,
+    ) -> Result<(), AppError> {
         // An unreadable receipt view proves nothing either way. The row is
-        // read again later without spending one of its attempts.
+        // read again later without spending one of its attempts. When the
+        // delivery is available, check `skips` so a pending own-echo that is
+        // already in `seen_events` is not removed before it confirms its commit.
         let admitted = self
             .transport_receipts()
-            .map(|receipts| receipts.contains(event_id));
+            .and_then(|mut receipts| match delivery {
+                Some(delivery) => receipts.skips(delivery),
+                None => Ok(receipts.contains(event_id)),
+            });
         let now = unix_now_seconds();
         (|| -> Result<(), AppError> {
             let admitted = admitted?;
@@ -278,6 +309,42 @@ impl AppClient {
             );
             Ok(())
         })()
+    }
+
+    /// Durably park a live adapter delivery that hit a transient ingest or
+    /// receipt-check failure into `account_delivery_spill` with a short
+    /// initial retry floor (`LIVE_TRANSIENT_SPILL_INITIAL_DELAY_SECS`),
+    /// letting `defer_spilled_account_delivery` handle any subsequent durable
+    /// backoff (mdk#4018).
+    ///
+    /// Releases the adapter's cursor pin ONLY after the row is durably stored.
+    /// Returns `Ok(Some(retry_delay_secs))` when durably parked, `Ok(None)`
+    /// when the spill table is full (cursor pin preserved), or `Err` when
+    /// persisting to the spill table itself failed (cursor pin preserved).
+    pub(super) fn spill_failed_live_delivery(
+        &mut self,
+        delivery: &TransportDelivery,
+    ) -> Result<Option<u64>, AppError> {
+        self.spill_failed_live_delivery_with_limits(delivery, ACCOUNT_DELIVERY_SPILL_LIMITS)
+    }
+
+    fn spill_failed_live_delivery_with_limits(
+        &mut self,
+        delivery: &TransportDelivery,
+        limits: DeliverySpillLimits,
+    ) -> Result<Option<u64>, AppError> {
+        let delay_secs = LIVE_TRANSIENT_SPILL_INITIAL_DELAY_SECS;
+        let now = unix_now_seconds();
+        let not_before = now.saturating_add(delay_secs);
+        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        match storage.spill_account_delivery_deferred(delivery, limits, now, not_before)? {
+            DeliverySpillDisposition::Stored => {
+                self.adapter.release_account_delivery(&delivery.message.id);
+                self.schedule_spill_retry(not_before);
+                Ok(Some(delay_secs))
+            }
+            DeliverySpillDisposition::Full | DeliverySpillDisposition::AlreadySeen => Ok(None),
+        }
     }
 
     fn schedule_spill_retry(&mut self, at: u64) {
@@ -385,7 +452,7 @@ mod tests {
         // index, so the row stays and is deferred rather than deleted.
         client.delivery_spill.maybe_rows = true;
         assert_eq!(client.next_spilled_delivery().unwrap(), Some(delivery(7)));
-        client.settle_spilled_delivery();
+        client.settle_spilled_delivery_with(None);
         assert!(
             storage
                 .spilled_account_deliveries(10, now)
@@ -408,7 +475,7 @@ mod tests {
         // Once the event is seen, settling removes the row.
         client.delivery_spill.in_flight = Some((kept[0].seq, hex::encode([7_u8; 32])));
         client.remember_seen_event(hex::encode([7_u8; 32]));
-        client.settle_spilled_delivery();
+        client.settle_spilled_delivery_with(None);
         assert!(
             storage
                 .spilled_account_deliveries(10, now + 24 * 60 * 60)
@@ -468,8 +535,8 @@ mod tests {
 
         // Native settlement uses precisely the ordinary durable-receipt test.
         client.remember_seen_event(hex::encode([1_u8; 32]));
-        client.settle_spill_row(stored[0].seq, &hex::encode([1_u8; 32]));
-        client.settle_spill_row(stored[1].seq, &hex::encode([2_u8; 32]));
+        client.settle_spill_row_with(stored[0].seq, &hex::encode([1_u8; 32]), None);
+        client.settle_spill_row_with(stored[1].seq, &hex::encode([2_u8; 32]), None);
         let due = storage.spilled_account_deliveries(100, now).unwrap();
         assert!(!due.deliveries.iter().any(|row| row.seq == stored[0].seq));
         assert!(!due.deliveries.iter().any(|row| row.seq == stored[1].seq));
@@ -512,7 +579,7 @@ mod tests {
             .test_state()
             .released_backfill_reload_pending = true;
         client.fail_next_released_backfill_reload = true;
-        client.settle_spilled_delivery();
+        client.settle_spilled_delivery_with(None);
         assert_eq!(
             storage
                 .spilled_account_deliveries(10, now)
@@ -724,7 +791,7 @@ mod tests {
 
         for attempt in 1..=SPILL_MAX_ATTEMPTS {
             client.delivery_spill.in_flight = Some((seq, hex::encode([9_u8; 32])));
-            client.settle_spilled_delivery();
+            client.settle_spilled_delivery_with(None);
             let kept = !storage
                 .app_storage()
                 .spilled_account_deliveries(10, u64::MAX >> 2)
@@ -777,6 +844,249 @@ mod tests {
                 .unwrap()
                 .is_empty(),
             "the import reclaimed the discarded row's evidence"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn consecutive_transient_failures_use_initial_floor_then_durable_spill_backoff_and_non_transient_surfaces()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let account = AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let mut app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
+            .with_test_relay_client(relay.clone());
+        app.inner_mut().relay_plane =
+            MarmotRelayPlane::new_with_loopback(Some(Duration::from_secs(120)), relay, true);
+        let mut client = client_on_app_relay_plane(&app, "alice").await;
+        let storage = app.account_storage("alice").unwrap().app_storage();
+
+        // 1st transient failure on a live delivery: spilled with the short
+        // 2-second initial retry floor (`attempts = 0`).
+        let mut live = delivery(21);
+        live.account_id = MemberId::new(hex::decode(&account.account_id_hex).unwrap());
+        app.inner
+            .relay_plane
+            .route_account_delivery_for_test(live.clone());
+        let transport_nostr::AccountDeliveryReceive::Delivery(popped) =
+            tokio::time::timeout(Duration::from_secs(5), client.receive_next_delivery())
+                .await
+                .expect("live delivery arrives")
+                .unwrap()
+        else {
+            panic!("expected live delivery");
+        };
+        let before_first = unix_now_seconds();
+        client
+            .history_recovery
+            .test_state()
+            .released_backfill_reload_pending = true;
+        client.fail_next_released_backfill_reload = true;
+        assert!(matches!(
+            client
+                .ingest_live_received_delivery(*popped)
+                .await
+                .expect("first transient failure spills"),
+            crate::client::LiveDeliveryOutcome::DeferredToSpill(_)
+        ));
+        let first_retry_at = storage
+            .spilled_account_deliveries(10, before_first)
+            .unwrap()
+            .next_retry_at
+            .expect("first spill sets a deferred retry floor");
+        assert!(
+            first_retry_at >= before_first + super::LIVE_TRANSIENT_SPILL_INITIAL_DELAY_SECS
+                && first_retry_at
+                    <= unix_now_seconds() + super::LIVE_TRANSIENT_SPILL_INITIAL_DELAY_SECS,
+            "first transient failure must schedule the short initial floor (got {first_retry_at} vs {before_first})"
+        );
+
+        // 2nd consecutive transient failure once the spilled row becomes due:
+        // stays isolated (`DeferredToSpill`) and `defer_spilled_account_delivery`
+        // moves it onto the durable 60s+ exponential spill schedule.
+        let transport_nostr::AccountDeliveryReceive::Delivery(spilled_retry) =
+            tokio::time::timeout(Duration::from_secs(5), client.receive_next_delivery())
+                .await
+                .expect("initial 2s spill floor wakes receive_next_delivery")
+                .unwrap()
+        else {
+            panic!("expected spilled retry delivery");
+        };
+        assert_eq!(spilled_retry.message.id, live.message.id);
+        let before_second = unix_now_seconds();
+        client
+            .history_recovery
+            .test_state()
+            .released_backfill_reload_pending = true;
+        client.fail_next_released_backfill_reload = true;
+        assert!(matches!(
+            client
+                .ingest_live_received_delivery(*spilled_retry)
+                .await
+                .expect("second transient failure stays isolated in spill"),
+            crate::client::LiveDeliveryOutcome::DeferredToSpill(_)
+        ));
+        let second_retry_at = storage
+            .spilled_account_deliveries(10, before_second)
+            .unwrap()
+            .next_retry_at
+            .expect("second failure defers row onto durable backoff");
+        assert!(
+            second_retry_at >= before_second + 60,
+            "second consecutive failure must use durable 60s+ spill backoff (got {second_retry_at} vs {before_second})"
+        );
+
+        // Non-transient ingest errors (`fail_ingest_of` -> `BlockingTask`) are
+        // NOT isolated into spill: they surface `Err` and keep the cursor pin.
+        let pinned_at = unix_now_seconds().saturating_sub(2_000);
+        let later = unix_now_seconds().saturating_add(1_000);
+        let mut fatal = delivery(22);
+        fatal.account_id = MemberId::new(hex::decode(&account.account_id_hex).unwrap());
+        fatal.message.timestamp = Timestamp(pinned_at);
+        app.inner
+            .relay_plane
+            .route_account_delivery_for_test(fatal.clone());
+        let transport_nostr::AccountDeliveryReceive::Delivery(popped_fatal) =
+            tokio::time::timeout(Duration::from_secs(5), client.receive_next_delivery())
+                .await
+                .expect("fatal delivery arrives")
+                .unwrap()
+        else {
+            panic!("expected fatal delivery");
+        };
+        client.fail_ingest_of = Some(popped_fatal.message.id.clone());
+        let err = client
+            .ingest_live_received_delivery(*popped_fatal)
+            .await
+            .err()
+            .expect("non-transient ingest error must surface for teardown fallback");
+        assert!(!err.is_transient_live_receive_error());
+        let capped = client.adapter.seal_transport_cursor(Some(later), |_| true);
+        assert!(
+            capped.is_none_or(|cursor| cursor < later),
+            "non-transient ingest error must keep the adapter cursor pin held"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_receipt_check_busy_spills_without_dropping_and_releases_pin_only_when_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let account = AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let mut app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
+            .with_test_relay_client(relay.clone());
+        app.inner_mut().relay_plane =
+            MarmotRelayPlane::new_with_loopback(Some(Duration::from_secs(120)), relay, true);
+        let mut client = client_on_app_relay_plane(&app, "alice").await;
+        let storage = app.account_storage("alice").unwrap();
+        let now = unix_now_seconds();
+        let pinned_at = now.saturating_sub(2_000);
+        let later = now.saturating_add(1_000);
+
+        // Route one live delivery and arm a one-shot receipt-check Busy error.
+        let mut live = delivery(11);
+        live.account_id = MemberId::new(hex::decode(&account.account_id_hex).unwrap());
+        live.message.timestamp = Timestamp(pinned_at);
+        app.inner
+            .relay_plane
+            .route_account_delivery_for_test(live.clone());
+
+        client
+            .history_recovery
+            .test_state()
+            .released_backfill_reload_pending = true;
+        client.fail_next_released_backfill_reload = true;
+
+        // `receive_next_delivery` no longer runs fallible receipt checks, so it
+        // hands the delivery to the ingest boundary intact.
+        let transport_nostr::AccountDeliveryReceive::Delivery(popped) =
+            tokio::time::timeout(Duration::from_secs(5), client.receive_next_delivery())
+                .await
+                .expect("live delivery arrives")
+                .unwrap()
+        else {
+            panic!("expected live delivery");
+        };
+        assert_eq!(popped.message.id, live.message.id);
+        assert!(
+            client.fail_next_released_backfill_reload,
+            "receive_next_delivery must not run receipt checks before returning the delivery"
+        );
+
+        // The live ingest boundary catches the transient Busy error, durably
+        // spills the delivery with backoff, and releases its adapter pin.
+        let outcome = client
+            .ingest_live_received_delivery(*popped)
+            .await
+            .expect("transient receipt-check Busy must be isolated via spill");
+        assert!(matches!(
+            outcome,
+            crate::client::LiveDeliveryOutcome::DeferredToSpill(_)
+        ));
+        assert!(
+            client.spill_retry_wait().is_some(),
+            "deferred live spill must schedule a wakeup"
+        );
+        let spilled = storage
+            .app_storage()
+            .spilled_account_deliveries(10, u64::MAX >> 2)
+            .unwrap()
+            .deliveries;
+        assert_eq!(spilled.len(), 1);
+        assert_eq!(spilled[0].delivery.message.id, live.message.id);
+        assert_eq!(
+            client.adapter.seal_transport_cursor(Some(later), |_| true),
+            Some(later),
+            "cursor pin is released once the delivery is durably spilled"
+        );
+        client.adapter.unseal_transport_cursor(None);
+
+        // If spilling hits Full, the adapter cursor pin MUST stay held.
+        let mut blocked = delivery(12);
+        blocked.account_id = MemberId::new(hex::decode(&account.account_id_hex).unwrap());
+        blocked.message.timestamp = Timestamp(pinned_at);
+        app.inner
+            .relay_plane
+            .route_account_delivery_for_test(blocked.clone());
+        let transport_nostr::AccountDeliveryReceive::Delivery(popped_blocked) =
+            tokio::time::timeout(Duration::from_secs(5), client.receive_next_delivery())
+                .await
+                .expect("second live delivery arrives")
+                .unwrap()
+        else {
+            panic!("expected second live delivery");
+        };
+        let full = client
+            .spill_failed_live_delivery_with_limits(
+                &popped_blocked,
+                storage_sqlite::DeliverySpillLimits {
+                    max_rows: 0,
+                    max_bytes: 0,
+                },
+            )
+            .unwrap();
+        assert_eq!(full, None, "tight spill limits must report Full");
+        let capped = client.adapter.seal_transport_cursor(Some(later), |_| true);
+        assert!(
+            capped.is_none_or(|cursor| cursor < later),
+            "a failed/full spill must keep the adapter cursor pin held (got {capped:?} vs {later})"
+        );
+        client.adapter.unseal_transport_cursor(None);
+
+        // If persisting to SQLite fails because storage is closed, the cursor
+        // pin also stays held and the error surfaces for teardown fallback.
+        let _ = storage.close();
+        let closed_err = client
+            .spill_failed_live_delivery(&popped_blocked)
+            .expect_err("closed storage must fail spill write");
+        assert!(!closed_err.is_transient_live_receive_error());
+        let capped_after_close = client.adapter.seal_transport_cursor(Some(later), |_| true);
+        assert!(
+            capped_after_close.is_none_or(|cursor| cursor < later),
+            "a spill write error must keep the adapter cursor pin held"
         );
     }
 }

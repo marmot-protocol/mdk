@@ -1050,6 +1050,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                     // deletion proofs belong to member invitation, not this projection.
                     discovery: &[],
                     requirements: None,
+                    allowed_ciphersuites: None,
                     fence: None,
                     cached_target: None,
                     wanted: 0,

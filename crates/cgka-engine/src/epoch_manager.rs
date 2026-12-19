@@ -43,6 +43,7 @@ pub(crate) enum PendingKind {
     CreateGroup,
     GroupEvolution,
     Disband,
+    ReInit,
 }
 
 /// A validated, pre-allocated `Stable -> PendingPublish` transition ready to
@@ -203,11 +204,14 @@ impl EpochManager {
     /// publication has no branch to select. A fired refusal means a caller lost
     /// its gate; see the invariant in `crates/cgka-engine/AGENTS.md`.
     pub(crate) fn set_stable(&mut self, group_id: GroupId, epoch: EpochId) {
-        if self.is_unrecoverable(&group_id) || self.is_disbanded(&group_id) {
+        if self.is_unrecoverable(&group_id)
+            || self.is_disbanded(&group_id)
+            || self.is_reinitialized(&group_id)
+        {
             tracing::warn!(
                 target: "cgka_engine::epoch_manager",
                 method = "set_stable",
-                "refusing set_stable while Unrecoverable or Disbanded; verified repair must use repair_to_stable"
+                "refusing set_stable while Unrecoverable, Disbanded, or Reinitialized; verified repair must use repair_to_stable"
             );
             return;
         }
@@ -268,7 +272,10 @@ impl EpochManager {
 
     /// Validate that `group_id` can enter `PendingPublish` under an explicit
     /// `pending_ref` without mutating any manager state.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each input is a distinct field of the pending state it validates"
+    )]
     fn prepare_pending_with_ref(
         &self,
         group_id: GroupId,
@@ -320,7 +327,6 @@ impl EpochManager {
     /// Recreate a pending-publish slot from its durable frozen fanout after a
     /// process restart. The restored ref also advances the allocator so a new
     /// pending operation cannot reuse it in this session.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn restore_pending(
         &mut self,
         group_id: GroupId,
@@ -491,6 +497,21 @@ impl EpochManager {
             .is_some_and(EpochState::is_disbanded)
     }
 
+    pub(crate) fn is_reinitialized(&self, group_id: &GroupId) -> bool {
+        self.states
+            .get(group_id)
+            .is_some_and(EpochState::is_reinitialized)
+    }
+
+    pub(crate) fn recovering_group_ids(&self) -> Vec<GroupId> {
+        self.states
+            .iter()
+            .filter_map(|(gid, state)| {
+                matches!(state, EpochState::Recovering(_)).then_some(gid.clone())
+            })
+            .collect()
+    }
+
     /// Whether the named group is mid-way through resolving a publication this
     /// client staged (`PendingPublish` awaiting the transport outcome, or
     /// `Merging` awaiting the local merge that outcome authorizes).
@@ -528,6 +549,37 @@ impl EpochManager {
             .settle_to_disbanded(epoch)
             .map_err(EngineError::InvalidTransition)?;
         self.states.insert(group_id, disbanded);
+        Ok(())
+    }
+
+    pub(crate) fn mark_reinitialized(
+        &mut self,
+        group_id: &GroupId,
+        epoch: EpochId,
+    ) -> Result<(), EngineError> {
+        let previous = self
+            .states
+            .get(group_id)
+            .cloned()
+            .unwrap_or_else(|| EpochState::stable(epoch));
+        let next = previous
+            .detect_fork(Vec::new())
+            .settle_to_reinitialized(epoch)
+            .map_err(EngineError::InvalidTransition)?;
+        self.states.insert(group_id.clone(), next);
+        Ok(())
+    }
+
+    pub(crate) fn restore_reinitialized(
+        &mut self,
+        group_id: GroupId,
+        epoch: EpochId,
+    ) -> Result<(), EngineError> {
+        let recovering = EpochState::stable(epoch).detect_fork(Vec::new());
+        let reinitialized = recovering
+            .settle_to_reinitialized(epoch)
+            .map_err(EngineError::InvalidTransition)?;
+        self.states.insert(group_id, reinitialized);
         Ok(())
     }
 }

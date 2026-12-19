@@ -38,6 +38,7 @@ fn device_groups_app(dir: &tempfile::TempDir, relay: Arc<ScriptedPushRelayClient
         "wss://relay.example",
         crate::MarmotAppConfig::white_noise()
             .with_allow_loopback_relay_endpoints(true)
+            .with_dev_maintenance_timing(marmot_session::MaintenanceTiming::immediate())
             .with_device_groups(true),
     )
     .with_test_relay_client(relay)

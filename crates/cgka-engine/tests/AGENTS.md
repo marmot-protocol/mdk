@@ -15,15 +15,11 @@ cargo test -p cgka-traits
 cargo test -p storage-sqlite
 ```
 
-To accept new snapshot shapes after a deliberate change:
-
-```sh
-cargo insta review
-```
+For deliberate JSON changes, follow the [traits verification steps](../../traits/AGENTS.md#verification).
 
 ## Tier 2 — Engine integration tests (3 binaries)
 
-Consolidated into 3 integration harnesses: `engine/main.rs` (22 modules sharing `support/mod.rs`), standalone `convergence_policy_pin.rs` (non-`test-policy-overrides` pin), and standalone `crash_recovery_sqlite.rs` (`test-crash-hooks` + `debug_assertions`, `current_exe()`, `engine-recovery` nextest group).
+Consolidated into 3 integration harnesses: `engine/main.rs` (25 modules sharing `support/mod.rs`), standalone `convergence_policy_pin.rs` (non-`test-policy-overrides` pin), and standalone `crash_recovery_sqlite.rs` (`test-crash-hooks` + `debug_assertions`, `current_exe()`, `engine-recovery` nextest group).
 
 **What they prove:** real OpenMLS-backed engine behavior across one or more engine instances using a pass-through
 `MockPeeler`. Most files use in-memory `Engine<SqliteAccountStorage>` opened with `in_memory_for_test()`, which skips
@@ -105,8 +101,8 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
     foreground budgets, and background work/time budgets with restart and eventual-completion checks. The time
     budget runs out on a manual monotonic clock that each peel moves forward (`EngineBuilder::monotonic_clock`,
     mdk#3496); those tests do not sleep. Also the
-    publish-cycle replay's cost: rows it keeps parked are not lineage-classified, and each retained anchor's context
-    is derived once per replay rather than once per row. A retry that re-defers a row at a new epoch records no
+    publish-cycle replay's cost: rows it keeps parked are not lineage-classified, and a replay or a canonical advance
+    re-derives only retained anchors whose bytes changed, never once per row. A retry that re-defers a row at a new epoch records no
     `peel_deferred -> peel_deferred` audit row. Returned peeler infrastructure faults preserve raw bytes, return
     deferred capacity and retry through confirmation replay. One-probe public advances must retain the engine's peel
     continuation, restore live state between slices and eventually deliver the real rival application exactly once.
@@ -301,16 +297,25 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
     `X-Wing`/`ML-KEM-768`/`ML-KEM-1024`, `ML-DSA-44/65/87`, and MLS Welcome/Commit/Application round-trips on
     `draft-08` `0x0020`/`0x0021`/`0x0022`), explicit `draft-08` codepoint pins rejecting retired `0x0052`/`0x0051`/`0x0907`,
     the `0x0001` non-strict Ed25519 divergence guard explaining Config A retention, and the
-    strict default `[0x0001]` outbound and inbound KeyPackage, Welcome, and group-creation gate (noting
-    `crates/workspace-hack` unifies `draft-ietf-mls-pq-ciphersuites` in dev/test builds while normal production builds
-    of `cgka-engine` and `marmot-uniffi` exclude it)
+    strict classical-only `[0x0001]` outbound and inbound KeyPackage, Welcome, and group-creation gate (noting
+    `crates/workspace-hack` unifies `draft-ietf-mls-pq-ciphersuites` in dev/test builds, shipped production builds
+    enable it by default on the RustCrypto provider since #4310, and the separate `openmls_libcrux_crypto` provider
+    stays test-only)
 
 - **File:** `engine/multi_suite.rs`
   - **Owns:** Multi-suite `EngineBuilder::supported_ciphersuites` opt-in, strict laziness on default `[0x0001]` builds,
     `pq-ciphersuites-experimental` gating, concurrent `0x0001` + PQ group/KeyPackage/history-key lifecycle persistence
     across encrypted SQLite restart (including both inline and `join_welcome_with_ratchet_tree` PQ joins and
     `device-tag-v1` coexistence), and unconfigured-suite refusals without consuming KeyPackages or poisoning
-    `WelcomeContentId` (`#3974` Phase A2)
+    `WelcomeContentId` (`#3974` Phase A2); also covers `0x0020` `ML-DSA-44` `PushSignedRecordV2` signing/verification
+    and `0x0001 -> 0x0020` `ReInit` `0x8013` freshness/isolation behind `pq-ciphersuites-experimental` (`#4159`);
+    also that a `0x0020` link's Welcome joins only a device group requiring `0x8011` and `0x800d` (mdk#4292)
+
+- **File:** `engine/push_v2.rs`
+  - **Owns:** `0x8013` (`LeafInstanceV1`) omission in `kind 30443` / `kind 460` KeyPackages, Epoch-0 / post-join
+    `SelfUpdate` / upgrade leaf installation, preservation across `UpdateGroupData`, removal + re-add same-slot
+    isolation, `0xf2e3` leaf advertisement & extension upgrade, non-requireability in `GroupContext` / `RequiredCapabilities`,
+    anti-fork advisory tolerance on malformed `LeafNode[0x8013]`, and `PushSignedRecordV2` signing/verification matrix (`#4159`)
 
 - **File:** `crash_recovery_sqlite.rs`
   - **Owns:** Debug-feature-gated subprocess-kill coverage at retained-anchor rewind and historical-apply transaction
@@ -330,6 +335,9 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
 
 - **File:** `engine/update_group_data.rs`
   - **Owns:** Group profile `AppDataUpdate` commits and convergence-side Marmot record refresh
+
+- **File:** `engine/account_identity_proof_v3.rs`
+  - **Owns:** Hybrid post-quantum `0x8011` (`account-identity-proof-v3`, `kind 490` + Pure FIPS 204 `ML-DSA-44`) lifecycle end-to-end: `{0x8011}` vs `{0x8009}` creation negotiation & fallback, `{0x8009} -> {0x8009, 0x8011} -> {0x8011}` activation and `0x8009` drop, replacement-leaf `0x8009` data omission vs added KeyPackage strictness, anti-downgrade, invalid locations (`GroupContext`, `GroupInfo`, `KeyPackage` dict, `AppDataUpdate`, `AppEphemeral`, `SafeAAD`) once `0x8011` is required, requirement gating (unrequired `0x8011` data is opaque on receive and never vetoes a v2 transition or reaches pinning; activation strips a stray GroupContext entry), durable v3 proof reuse vs PQ key rotation on restart, and `ReInit` preservation/transition + stale offer eviction/validation (`pq-ciphersuites-experimental`).
 
 - **File:** `engine/account_devices.rs`
   - **Owns:** The `marmot.group.account-devices.v1` (0x800d) rules in groups that require it: no data, support, the

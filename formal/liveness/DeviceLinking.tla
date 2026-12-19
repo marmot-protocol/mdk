@@ -6,7 +6,7 @@ VARIABLE s
 vars == <<s>>
 
 (* Bounded first-link and Device-Group Move linking lifecycle, corresponding to
-   MDK commit e9ff4bf6f907740a88a1ffede141ae50101fbbe2 (not MLS/crypto proof).
+   MDK commit ef619c9b5b2e31cc69f7effdcffc877fa16f5a4d (not MLS/crypto proof).
    Two attempts reuse or move across device groups with fresh KeyPackageRefs:
    - Attempt 1 covers first-link creation/admission, optional reset-for-repair
      (local reset cutoff with awaited_by_a_link bypass for the expected ref),
@@ -14,15 +14,23 @@ vars == <<s>>
    - Attempt 2 from a trusted first link can also enter Device-Group Move
      multiplexing (group 2, signer 2), keeping original trust (group 1) until
      Made commits after the new device's first destination Commit lands.
-   - Admission enforces marmot#521 inline device-roster key binding
-     (rosterState = "bound"), D41 cross-group KeyPackage reservation, #3281/#3395
+   - Admission enforces marmot#521 inline device-roster key binding and
+     marmot#565 0x0020 link profile (rosterState = "bound", refusing
+     "missing_link_profile" without consuming the waiting link or KeyPackage
+     reservation), D41 cross-group KeyPackage reservation, #3281/#3395
      rewind-restore quarantine (cleared only by Restart), #3708/D40 Welcome
      delivery deadlines, and #3946 durable cancel markers (.device-link-cancel.json).
-   Crypto-valid transcript comparison is an assumption owned by pairing's
-   separate security model and real Rust role tests. *)
+   - After trust promotion (PromoteTrust or CommitMoveMade), SEED_HOLD_SECS
+     (account_pq_seed.rs / private_key_packages.rs) holds back private
+     KeyPackage issuance until either kind 478 seed adoption (AdoptPqSeed) or
+     finite hold expiry (ExpireSeedHold), surviving Crash/Restart.
+   Crypto-valid transcript comparison and kind 478 seed authenticity belong to
+   pairing's separate security model and real Rust role tests. *)
 
 Phases == {"request", "answer", "compare", "record", "wait", "ended"}
-RefusalReasons == {"none", "d41_reserved", "rejected"}
+RosterStates == {"none", "unbound", "missing_link_profile", "bound"}
+RefusalReasons == {"none", "d41_reserved", "missing_link_profile", "rejected"}
+SeedHoldStates == {"none", "held", "adopted", "expired", "kp_issued", "kp_during_hold"}
 Init == s = [attempt |-> 1, phase |-> "request",
     mode |-> "first", trustedGroup |-> 0, movePhase |-> "none",
     existingTap |-> FALSE, newTap |-> FALSE, existingConfirm |-> FALSE,
@@ -34,7 +42,8 @@ Init == s = [attempt |-> 1, phase |-> "request",
     recordedRef |-> 0, retired |-> FALSE,
     emitted |-> {}, joined |-> FALSE, ordinaryJoin |-> "none",
     joinRecorded |-> FALSE, trusted |-> FALSE, firstSelected |-> FALSE,
-    made |-> FALSE, cancel |-> FALSE, cancelMarker |-> FALSE, cancelPersisted |-> FALSE,
+    made |-> FALSE, seedHold |-> "none",
+    cancel |-> FALSE, cancelMarker |-> FALSE, cancelPersisted |-> FALSE,
     crashed |-> FALSE, crashUsed |-> FALSE,
     quarantined |-> FALSE, quarantineUsed |-> FALSE, joinedWhileQuarantined |-> FALSE,
     resetRequested |-> FALSE, resetCutoff |-> FALSE, bypassedResetCutoff |-> FALSE,
@@ -134,11 +143,11 @@ TryWelcome(ref, group, signer, rosterState, preCutoff) ==
     /\ Live /\ s.waiting /\ ~s.joined
     /\ (signer # TargetSigner \/ group # TargetGroup \/ ref \in s.emitted)
     /\ LET cutoffBlocks == s.resetCutoff /\ preCutoff /\ ~AwaitedByLink(ref, group)
-       IN IF ~s.cancelMarker /\ ~s.quarantined /\ ~cutoffBlocks
-             /\ ref \notin (s.consumedByOther \cup s.consumedByJoin)
-             /\ s.expected /\ ~s.expired
-             /\ ref = s.expectedRef /\ group = TargetGroup
-             /\ signer = TargetSigner /\ rosterState = "bound"
+           linkExpected == ~s.cancelMarker /\ ~s.quarantined /\ ~cutoffBlocks
+                           /\ ref \notin (s.consumedByOther \cup s.consumedByJoin)
+                           /\ s.expected /\ ~s.expired
+                           /\ ref = s.expectedRef /\ group = TargetGroup
+       IN IF linkExpected /\ signer = TargetSigner /\ rosterState = "bound"
           THEN s' = [s EXCEPT !.joined = TRUE, !.expected = FALSE,
                               !.consumedByJoin = @ \cup {ref},
                               !.joinRecorded = IF s.mode = "move" THEN TRUE ELSE @,
@@ -149,12 +158,15 @@ TryWelcome(ref, group, signer, rosterState, preCutoff) ==
                               !.admission = <<ref, group, signer, rosterState,
                                               s.expected /\ ~s.expired /\ ~s.cancelMarker>>,
                               !.lastRefusal = "none"]
-          ELSE s' = [s EXCEPT !.lastRefusal = "rejected"]
+          ELSE IF linkExpected /\ signer = TargetSigner /\ rosterState = "missing_link_profile"
+               THEN s' = [s EXCEPT !.lastRefusal = "missing_link_profile"]
+               ELSE s' = [s EXCEPT !.lastRefusal = "rejected"]
 
 RecordJoin == /\ Live /\ s.mode = "first" /\ s.joined /\ s.waiting /\ ~s.joinRecorded
               /\ s' = [s EXCEPT !.joinRecorded = TRUE]
 PromoteTrust == /\ Live /\ s.mode = "first" /\ s.joined /\ s.waiting /\ s.joinRecorded
-                /\ s' = [s EXCEPT !.trusted = TRUE, !.trustedGroup = TargetGroup, !.waiting = FALSE]
+                /\ s' = [s EXCEPT !.trusted = TRUE, !.trustedGroup = TargetGroup,
+                                  !.waiting = FALSE, !.seedHold = "held"]
 SelectFirstCommit == /\ Live
                      /\ ((s.mode = "first" /\ s.trusted) \/ (s.mode = "move" /\ s.movePhase = "joined"))
                      /\ ~s.firstSelected
@@ -163,11 +175,22 @@ ObserveMade == /\ s.mode = "first" /\ s.firstSelected /\ ~s.made
                /\ s' = [s EXCEPT !.made = TRUE]
 CommitMoveMade == /\ Live /\ s.mode = "move" /\ s.movePhase = "joined" /\ s.firstSelected
                   /\ s' = [s EXCEPT !.movePhase = "made", !.trusted = TRUE,
-                               !.trustedGroup = 2, !.waiting = FALSE, !.made = TRUE]
+                               !.trustedGroup = 2, !.waiting = FALSE, !.made = TRUE,
+                               !.seedHold = "held"]
 FailJoinedMoveBeforeMade == /\ Live /\ s.mode = "move" /\ s.movePhase = "joined" /\ ~s.firstSelected
                             /\ s' = [s EXCEPT !.movePhase = "failed", !.joined = FALSE,
                                          !.joinRecorded = FALSE, !.waiting = FALSE,
                                          !.phase = "ended"]
+
+(* Account PQ seed hold (SEED_HOLD_SECS in account_pq_seed.rs / private_key_packages.rs):
+   after trust promotion in a 0x0020 device group, private KeyPackage issuance is
+   held until either the linker's kind 478 seed is adopted or the finite hold expires. *)
+AdoptPqSeed == /\ Live /\ s.trusted /\ s.seedHold = "held"
+               /\ s' = [s EXCEPT !.seedHold = "adopted"]
+ExpireSeedHold == /\ Live /\ s.trusted /\ s.seedHold = "held"
+                  /\ s' = [s EXCEPT !.seedHold = "expired"]
+IssuePrivateKp == /\ Live /\ s.trusted /\ s.seedHold \in {"adopted", "expired"}
+                  /\ s' = [s EXCEPT !.seedHold = IF s.seedHold = "held" THEN "kp_during_hold" ELSE "kp_issued"]
 
 (* Cancel persists a durable cancel marker (.device-link-cancel.json) while
    awaiting a Welcome so a crash before withdrawal replays withdrawal on Restart.
@@ -209,7 +232,7 @@ RequestReset == /\ Live /\ s.mode = "first" /\ s.trusted /\ ~s.resetRequested /\
                 /\ s' = [s EXCEPT !.resetRequested = TRUE]
 Reset == /\ Live /\ s.resetRequested /\ s.trusted
          /\ s' = [s EXCEPT !.trusted = FALSE, !.trustedGroup = 0, !.joined = FALSE,
-             !.joinRecorded = FALSE, !.resetCutoff = TRUE, !.phase = "ended"]
+             !.joinRecorded = FALSE, !.seedHold = "none", !.resetCutoff = TRUE, !.phase = "ended"]
 Retry == /\ Live /\ s.phase = "ended" /\ ~s.waiting /\ ~s.joined /\ ~s.trusted /\ ~s.cancelMarker
          /\ s.attempt = 1
          /\ s' = [s EXCEPT !.attempt = 2, !.mode = "first", !.movePhase = "none",
@@ -219,7 +242,7 @@ Retry == /\ Live /\ s.phase = "ended" /\ ~s.waiting /\ ~s.joined /\ ~s.trusted /
              !.newConfirmReady = FALSE, !.newConfirmSent = FALSE,
              !.durableBeforeSend = FALSE,
              !.expected = FALSE, !.expired = FALSE,
-             !.firstSelected = FALSE, !.made = FALSE,
+             !.firstSelected = FALSE, !.made = FALSE, !.seedHold = "none",
              !.cancel = FALSE, !.cancelMarker = FALSE, !.cancelPersisted = FALSE,
              !.resetRequested = FALSE, !.recordedRef = 0, !.retired = FALSE,
              !.joinedWhileQuarantined = FALSE,
@@ -250,11 +273,12 @@ Next == Answer \/ Reveal \/ CompareExisting \/ CompareNew \/ ConfirmExisting
         \/ FailRewindRestore
         \/ (\E preCutoff \in BOOLEAN: TryOrdinaryWelcome(preCutoff))
         \/ (\E ref \in 1..2, group \in 1..2, signer \in 1..2,
-               rosterState \in {"none", "unbound", "bound"},
+               rosterState \in RosterStates,
                preCutoff \in IF s.resetCutoff THEN BOOLEAN ELSE {FALSE}:
                 TryWelcome(ref, group, signer, rosterState, preCutoff))
         \/ RecordJoin \/ PromoteTrust \/ SelectFirstCommit \/ ObserveMade
         \/ CommitMoveMade \/ FailJoinedMoveBeforeMade
+        \/ AdoptPqSeed \/ ExpireSeedHold \/ IssuePrivateKp
         \/ Cancel \/ Expire \/ WithdrawExpectation \/ CleanWaitingRow
         \/ Crash \/ Restart \/ RequestReset \/ Reset \/ Retry \/ StartMove
 
@@ -266,6 +290,7 @@ Fairness == /\ SF_vars(Restart)
             /\ SF_vars(PromoteTrust)
             /\ SF_vars(CommitMoveMade)
             /\ SF_vars(FailJoinedMoveBeforeMade)
+            /\ WF_vars(ExpireSeedHold)
 Spec == Init /\ [][Next]_vars /\ (IF FairRun THEN Fairness ELSE TRUE)
 
 TypeOK == /\ s.attempt \in 1..2 /\ s.phase \in Phases
@@ -285,10 +310,11 @@ TypeOK == /\ s.attempt \in 1..2 /\ s.phase \in Phases
           /\ s.joinedWhileQuarantined \in BOOLEAN
           /\ s.ordinaryJoin \in {"none", "post", "pre"}
           /\ s.resetCutoff \in BOOLEAN /\ s.bypassedResetCutoff \in BOOLEAN
+          /\ s.seedHold \in SeedHoldStates
           /\ s.lastRefusal \in RefusalReasons
           /\ s.admission \in {<<r, g, k, b, live>>:
                     r \in 0..2, g \in 0..2, k \in 0..2,
-                    b \in {"none", "unbound", "bound"},
+                    b \in RosterStates,
                     live \in BOOLEAN}
 OrderedConfirm == s.newConfirmReady => s.verifiedExisting /\ s.existingConfirm
 DurableBeforeNewConfirm == s.newConfirmSent => s.newConfirmReady /\ s.durableBeforeSend
@@ -319,8 +345,10 @@ D41CrossGroupReserved ==
 QuarantineBlocksWelcome == ~s.joinedWhileQuarantined
 ResetCutoffEnforced == s.ordinaryJoin # "pre"
 NoWelcomeReleasedPastDeadline == (s.emitted \cap s.welcomeExpired) = {}
+SeedHoldBlocksPrivateKp == s.seedHold # "kp_during_hold"
 
 WaitingEventuallyResolved == s.waiting ~> ~s.waiting
+SeedHoldEventuallyReleases == (s.seedHold = "held") ~> (s.seedHold # "held")
 
 (* These are expected-failure reachability probes, not safety guarantees. *)
 NoSuccessfulJoin == ~s.trusted
@@ -332,6 +360,10 @@ NoDurableCancelCrash == ~(s.crashed /\ s.cancelMarker)
 NoResetCutoffBypass == ~s.bypassedResetCutoff
 NoQuarantineRestartJoin == ~(s.joined /\ s.quarantineUsed)
 NoD41Refusal == s.lastRefusal # "d41_reserved"
+NoMissingLinkProfileRefusal == ~(s.lastRefusal = "missing_link_profile" /\ s.expected /\ ~s.joined)
 NoOtherGroupConsume == s.consumedByOther = {}
 NoPostCutoffOrdinaryJoin == s.ordinaryJoin = "none"
+NoSeedAdopted == s.seedHold # "adopted"
+NoSeedHoldExpired == s.seedHold # "expired"
+NoPrivateKpIssued == s.seedHold # "kp_issued"
 =============================================================================

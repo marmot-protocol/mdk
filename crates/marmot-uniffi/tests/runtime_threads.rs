@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use marmot_uniffi::conversions::MarmotEventFfi;
 use marmot_uniffi::{Marmot, MarmotKitError, MarmotOptions, RelayPolicyFfi, SecretStore};
-use nostr_relay_builder::MockRelay;
+use nostr_sdk::local_relay::LocalRelay;
 use tracing_subscriber::layer::SubscriberExt;
 
 const MESSAGES: usize = 40;
@@ -393,9 +393,10 @@ fn uniffi_exports_run_mdk_work_on_marmotkit_runtime_threads() {
         .enable_all()
         .build()
         .unwrap();
-    let relay = relay_runtime
-        .block_on(MockRelay::run())
-        .expect("start relay");
+    let relay = LocalRelay::builder()
+        .max_event_size(2 * 1024 * 1024)
+        .build();
+    relay_runtime.block_on(relay.run()).expect("start relay");
     let relay_url = relay_runtime.block_on(relay.url()).to_string();
 
     let before = thread_cpu_times();

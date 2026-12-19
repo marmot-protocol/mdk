@@ -1,0 +1,7 @@
+Before the fence.
+
+```python
+def fence_never_closed():
+    pass
+~~~~
+[not a link](https://fence.example/) **not strong**

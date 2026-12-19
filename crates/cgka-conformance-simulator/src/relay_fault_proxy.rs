@@ -25,10 +25,9 @@ const MAX_REQUEST_HEAD: usize = 16 * 1024;
 
 /// The NIP-11 document every endpoint serves until a scenario replaces it:
 /// the White Noise relays' shape (strfry with NIP-77 and a 500-result filter
-/// cap). The harness relay returns at most 500 events for a filter with no
-/// `limit`, like strfry, but honors a larger requested `limit`, which strfry
-/// clamps.
-pub const PRODUCTION_RELAY_INFORMATION: &str = r#"{"name":"cgka-conformance relay","supported_nips":[1,9,11,40,77],"limitation":{"max_limit":500}}"#;
+/// cap). The local relay clamps each REQ filter to 500 results, even when
+/// the client requests more.
+pub const PRODUCTION_RELAY_INFORMATION: &str = r#"{"name":"cgka-conformance relay","supported_nips":[1,9,11,40,77],"limitation":{"max_limit":500,"max_message_length":2097152}}"#;
 
 /// Wire traffic through one proxied relay endpoint, summed over a range of
 /// its connections. Byte counts are raw TCP payload per direction; message
@@ -1513,5 +1512,16 @@ mod tests {
         relay.read_exact(&mut received).await.unwrap();
         assert_eq!(received, fetch);
         assert_eq!(proxy.traffic_since(0, true).connections, 2);
+    }
+
+    #[test]
+    fn production_relay_information_advertises_two_mib_max_message_length() {
+        let document: serde_json::Value =
+            serde_json::from_str(PRODUCTION_RELAY_INFORMATION).expect("valid NIP-11 JSON");
+        assert_eq!(document["limitation"]["max_limit"].as_u64(), Some(500));
+        assert_eq!(
+            document["limitation"]["max_message_length"].as_u64(),
+            Some(2 * 1024 * 1024)
+        );
     }
 }

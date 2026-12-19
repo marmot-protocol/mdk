@@ -2,6 +2,45 @@
 
 Unreleased entries wait as fragment files in `changelog.d/` until a release folds them in here.
 
+## 0.24.0 - 2026-12-17
+
+### Breaking changes
+
+- `cgka_traits::storage::GroupStorage`: added required protocol-lineage methods `record_group_reinit_lineage`, `reinit_successor`, and `list_group_reinit_lineage`, along with `GroupReInitLineageEdge` (`Part of #3976`).
+- `cgka_traits::maintenance`: added serde-defaulted `reinit_auto_upgrade: Option<ReInitAutoUpgrade>` to `GroupMaintenanceState`, plus `ReInitAutoUpgrade`, `ReInitAutoUpgradeStep`, and `ReInitAutoUpgradeRequest`, the durable countdown of an automatic `ReInit` upgrade; downstream struct literals must set the field (`Part of #3976`).
+- Added `reinit_welcome_verified: bool` (`#[serde(default, skip_serializing_if = "std::ops::Not::not")]`) to `cgka_traits::group::GroupReInitLineage` so downstream callers can distinguish authenticated `ReInit` / linked-sibling Welcomes from subsequent ordinary `Delivery` re-invites (`Part of #3976`).
+- `ReInitAutoUpgrade` has a new `undeliverable: Option<ReInitPhase2Undeliverable>` field, the reason its last due Commit was held because Phase 2 could not reach every member; struct literals must set it (#4199).
+- Removed `KNOWN_SECONDARY_CIPHERSUITE_IDS`; use `cgka_engine::known_secondary_ciphersuite_ids` (re-exported by `marmot-session`), which follows the suites the build operates plus retired ids (#4234).
+
+### Added
+
+- Registered `LEAF_INSTANCE_COMPONENT_ID` (`0x8013` / `marmot.member.leaf-instance.v1` / `LeafInstanceV1`) in `app_components` and `PUSH_NOTIFICATIONS_V2_EXTENSION_TYPE` (`0xf2e3` / `marmot.feature.push_notifications.v2`), `PushSignedRecordV2`, `encode_push_signed_record_v2`, `push_record_v2_sign_content`, `record_digest_v2`, and `push_v2_have_prefix` in `push_notifications` (`#4159`).
+- Added canonical `(group_id, member_id)`-salted `push_token_fingerprint_v1` / `push_token_fingerprint_v1_str`, account-salted `local_push_token_fingerprint_v1` / `local_push_token_fingerprint_v1_str`, and group-scoped `removal_fallback_push_token_fingerprint_v1_str` in `cgka_traits::push_notifications`.
+
+## 0.23.0 - 2026-12-09
+
+### Breaking changes
+
+- Added public field `slot_withdrawal_pending_at: Option<Timestamp>` to `KeyPackageLifecycleState`.
+- Added `ratchet_tree_reference: Option<RatchetTreeReference>` to `ingest::PeeledContent::Welcome` (`#[serde(default, skip_serializing_if = "Option::is_none")]`); struct literals and exhaustive match arms matching inline Welcomes must set or match `ratchet_tree_reference: None` (`#3516`).
+- Extended `ConfirmedCommit` / `PendingRatchetTreeRef` and added `RatchetTreeCustodyStorage` and outbound reference-send / custody types (`RatchetTreeCustodyRecord`, `RatchetTreeInviteCustodyRecord`, `RatchetTreeCustodyState`, `RatchetTreeInviteOutcome`) on storage/engine traits (`#3516`).
+- `CgkaEngine` methods now return results directly. Remove `async` from implementations and `.await` from calls. `InboxSealer` and `TransportAdapter` remain asynchronous (mdk#3502).
+- `GroupHydrationQuarantineReason` adds `UnsupportedCiphersuite` for stored groups whose MLS ciphersuite is not enabled in the engine's configured `supported_ciphersuites` (`#3974`).
+- `maintenance::WelcomeDeliveryProblem` adds `ProofOfWorkRequired` for Welcomes refused by all answering inbox relays for insufficient proof of work; exhaustive matches must handle it.
+- `TransportEndpointFailure` adds `required_pow_difficulty: Option<u8>` (serde-defaulted, omitted when `None`) for the required bit count parsed from a relay's `pow:` refusal.
+- `engine::SealedWelcome` adds `rewrap_material: Option<Vec<u8>>`, `maintenance::DurableTransportFanout` adds `pow_message: Option<TransportMessage>` (serde-defaulted), and `message::StoredMessagePayload::{OutboundWelcome, StagedInviteWelcome}` add `rewrap_material: Option<Vec<u8>>` (binary codec variants `21` and `22`, preserving variants `0..=20` byte-for-byte).
+
+### Added
+
+- Exported `SUITE_SLOT_DERIVATION_DOMAIN`, `derive_suite_slot`, `derive_suite_slot_hex`, and `parse_canonical_slot_id` in `cgka_traits` (and `cgka_traits::app_components`) (`#3974`).
+- `KNOWN_SECONDARY_CIPHERSUITE_IDS` constant and `MaintenanceStorage::list_key_package_lifecycles` with a default fallback returning the `DEFAULT_CIPHERSUITE_ID` row.
+- Added `ratchet_tree_reference` module (`RatchetTreeReference`, `RatchetTreeLocator`, `RATCHET_TREE_REFERENCE_FEATURE`, `RATCHET_TREE_REFERENCE_EXTENSION_TYPE` / `0xF2E1`, `RATCHET_TREE_REFERENCE_CAPABILITY`, exporter/AEAD constants, and canonical `blossom-v1` URL validation) (`#3516`).
+- `InboxSealer` adds defaulted `seal_welcome_with_pow`, `seal_welcome_for_pow`, `rewrap_welcome_with_pow`, `message_pow_difficulty`, and `sealed_welcome_len_with_pow` methods; `TransportAdapter` adds defaulted `cached_relay_pow_difficulty` and `note_relay_pow_difficulty` methods.
+
+### Changed
+
+- Widened `DEVICE_ROSTER_TAG_SIGNATURE_KEY_MAX_LEN`, `DEVICE_ROSTER_RESERVED_KEY_MAX_LEN`, and `DEVICE_TAG_VECTOR_MAX_LEN` from 255 to 8,192 bytes over existing QUIC varints while keeping `<= 255`-byte `0x0001` encodings byte-identical (`#3975`).
+
 ## 0.22.0 - 2026-12-06
 
 ### Breaking changes

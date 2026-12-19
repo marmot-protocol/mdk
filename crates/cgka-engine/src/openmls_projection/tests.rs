@@ -24,7 +24,12 @@ fn graph_fixture(history: u64) -> (SqliteAccountStorage, GroupId, Vec<MessageId>
             local_copy_install_epoch: EpochId(0),
             self_removed_sibling_slots: Default::default(),
             local_copy_welcome_created_at: None,
+            local_copy_welcome_created_at_is_lower_bound: false,
             device_roster_departures: Vec::new(),
+            leaf_incarnations: Default::default(),
+            reinit_offers: Vec::new(),
+            reinitialized: None,
+            reinit_origin: None,
         })
         .unwrap();
     let mut admitted = Vec::new();

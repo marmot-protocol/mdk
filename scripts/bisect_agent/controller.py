@@ -58,6 +58,9 @@ from .reverter import (
 
 ESCALATION_WINDOW_SECS = 30 * 60
 DEFAULT_COMMAND_TIMEOUT_SECS = 1800
+# Exit status of an isolated predicate whose sandbox could not clone the commit (git bisect's
+# "cannot test this commit").
+SANDBOX_CHECKOUT_FAILED = 125
 DEFAULT_BISECT_BUDGET_SECS = 3600
 # GitHub delays and drops scheduled runs, so the agent dispatches hosted Canary itself, at most hourly.
 HOSTED_CANARY_DISPATCH_INTERVAL_SECS = 60 * 60
@@ -422,35 +425,45 @@ def default_worktree_runner(
     """Return a WorktreePredicate executing `command` with scrubbed env, timeout, and optional OS isolation."""
 
     def _run(wt: Path) -> tuple[RunVerdict, str]:
-        if cargo_target_dir is not None:
-            # nextest keeps its store at `<workspace>/target/nextest` whatever
-            # `CARGO_TARGET_DIR` says, and the isolated runner cannot write the bot-owned
-            # worktree. Point the worktree's `target` at the target dir the runner owns.
-            cargo_target_dir.mkdir(parents=True, exist_ok=True)
-            worktree_target = wt / "target"
-            if not worktree_target.exists() and not worktree_target.is_symlink():
-                worktree_target.symlink_to(cargo_target_dir.resolve(), target_is_directory=True)
         with tempfile.TemporaryDirectory(prefix="mdk-pred-home-") as home_tmp:
             sandbox = Path(home_tmp)
             env = build_sanitized_predicate_env(
                 sandbox_home=sandbox,
                 cargo_target_dir=cargo_target_dir,
             )
-            # Git refuses a repository another user owns ("dubious ownership"), and the
-            # isolated runner never owns the bot's worktree: trust exactly this one.
-            env.update(
-                {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": str(wt.resolve())}
-            )
             if runner_prefix:
+                # The isolated runner cannot write the bot-owned worktree, and gates write
+                # into the checkout (and nextest into `target/`), so it clones the commit into
+                # a private directory it removes on exit. Git refuses to clone a repository
+                # another user owns ("dubious ownership"): trust exactly this worktree and its
+                # gitdir. Only global config reaches the clone's upload-pack.
+                gitdir = subprocess.run(
+                    ["git", "-C", str(wt), "rev-parse", "--absolute-git-dir"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                ).stdout.strip()
+                trusted = "".join(f"\tdirectory = {path}\n" for path in (wt.resolve(), gitdir) if path)
+                (sandbox / ".gitconfig").write_text(
+                    f"[safe]\n{trusted}[advice]\n\tdetachedHead = false\n[init]\n\tdefaultBranch = master\n"
+                )
                 # Pass scrubbed env explicitly after `runner_prefix` so `sudo`'s default
                 # `env_reset` does not drop `CARGO_TARGET_DIR`, `ODIN`, or `ANDROID_NDK_HOME`.
                 os.chmod(sandbox, 0o777)
                 env_pairs = [f"{k}={v}" for k, v in sorted(env.items())]
-                # A private TMPDIR the runner creates and removes itself: gates write fixed
-                # paths under TMPDIR that the bot's own Canary runs also use, and the bot
-                # cannot delete files the runner writes.
-                private_tmp = ("sh", "-c", 'TMPDIR="$(mktemp -d)" && export TMPDIR && trap \'rm -rf "$TMPDIR"\' EXIT && "$@"', "sh")
-                argv = [*runner_prefix, "env", "-i", *env_pairs, *private_tmp, *command]
+                # A private TMPDIR as well: gates write fixed paths under TMPDIR that the
+                # bot's own Canary runs also use, and the bot cannot delete files the runner
+                # writes.
+                in_private_checkout = (
+                    "sh",
+                    "-c",
+                    'private="$(mktemp -d)" && trap \'rm -rf "$private"\' EXIT && mkdir "$private/tmp" '
+                    '&& export TMPDIR="$private/tmp" '
+                    f'&& {{ git clone -q --shared . "$private/checkout" || exit {SANDBOX_CHECKOUT_FAILED}; }} '
+                    '&& cd "$private/checkout" && "$@"',
+                    "sh",
+                )
+                argv = [*runner_prefix, "env", "-i", *env_pairs, *in_private_checkout, *command]
             else:
                 argv = list(command)
             try:
@@ -468,6 +481,8 @@ def default_worktree_runner(
                 )
             except subprocess.TimeoutExpired:
                 return RunVerdict.INCONCLUSIVE, f"command timed out after {timeout_secs}s"
+            if runner_prefix and proc.returncode == SANDBOX_CHECKOUT_FAILED:
+                return RunVerdict.INCONCLUSIVE, "sandbox could not clone the commit"
             return evaluate_command_result(proc.returncode, proc.stdout or "", command)
 
     return _run

@@ -1,3 +1,8 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
+
 #[cfg(feature = "test-policy-overrides")]
 mod account_devices_advertising;
 mod announce_after_save;
@@ -15,7 +20,7 @@ mod draft_files;
 mod draft_lifecycle;
 mod follow_list_edits;
 mod group_lookup;
-mod invite_plans;
+pub(crate) mod invite_plans;
 pub(crate) mod invite_recovery;
 mod key_package_client_tag;
 pub(crate) mod key_package_inventory;
@@ -24,10 +29,16 @@ mod key_package_selection;
 mod message_journeys;
 #[cfg(feature = "test-policy-overrides")]
 mod multi_device_members;
+mod nip46_onboarding;
 mod nip46_restore;
 #[cfg(feature = "product-analytics-export")]
 mod observed_operations;
 mod offline_queued_sends;
+mod peer_pq_keys;
+mod pq_creator_selection;
+mod pq_push_v2_readiness;
+mod pq_welcome;
+mod pq_wire_sizes;
 mod publication_progress;
 #[cfg(feature = "test-policy-overrides")]
 mod push_announce;
@@ -37,11 +48,18 @@ mod push_repair;
 mod push_snapshot;
 #[cfg(feature = "test-policy-overrides")]
 mod push_token_reshare;
+#[cfg(feature = "test-policy-overrides")]
+mod push_v2;
 mod quarantine_receive;
 mod ratchet_tree_reference;
+mod ratchet_tree_send;
 mod read_state;
+mod reinit_auto_upgrade;
+pub(crate) mod reinit_continuity;
+mod reinit_lifecycle;
 mod relay_event_limits;
 mod relay_health_checks;
+mod relay_list_replication;
 mod relay_plane_runtime;
 mod replaceable_delivery;
 mod report_backfill;
@@ -54,6 +72,7 @@ mod suspension_close;
 mod unreachable_group_relays;
 mod user_blocks;
 pub(crate) mod welcome_routes;
+mod write_amplification;
 
 use super::*;
 use async_trait::async_trait;
@@ -93,13 +112,7 @@ use nostr_directory::npub_for_account_id_lossy;
 use nostr_directory::{FetchedFollowList, profile_content_json, public_directory_user_record};
 
 fn one_pixel_png() -> Vec<u8> {
-    use image::ImageEncoder;
-
-    let mut bytes = Vec::new();
-    image::codecs::png::PngEncoder::new(&mut bytes)
-        .write_image(&[0, 0, 0, 255], 1, 1, image::ExtendedColorType::Rgba8)
-        .unwrap();
-    bytes
+    include_bytes!("../tests/fixtures/images/1x1.png").to_vec()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -136,6 +149,7 @@ async fn rejoin_eviction_invalidates_both_group_projections_without_mls_reads() 
             welcomer: client.runtime.session().self_id(),
             local_state_token: vec![],
         }),
+        reinit_deferred: None,
     };
     storage.put_welcome(&old).unwrap();
     let before = client.rejoin_offer_snapshot().unwrap();
@@ -203,6 +217,7 @@ async fn rejoin_decline_does_not_require_live_mls_state() {
                 welcomer: client.runtime.session().self_id(),
                 local_state_token: vec![],
             }),
+            reinit_deferred: None,
         })
         .unwrap();
     assert!(
@@ -473,6 +488,209 @@ fn prepared_group_image_create_has_no_upload_phase_and_is_idempotent() {
 }
 
 #[test]
+fn pre_upgrade_staged_prepared_group_image_is_sanitized_and_reencrypted_on_resume_after_restart() {
+    use chacha20poly1305::aead::{Aead, Payload};
+    use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
+    use sha2::{Digest, Sha256};
+
+    run_composed_app_runtime_test("prepared-group-image-pre-upgrade-exif", || async {
+        let dir = tempfile::tempdir().unwrap();
+        AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let open_app = || {
+            MarmotApp::with_relay_and_config(
+                dir.path(),
+                "wss://relay.example",
+                MarmotAppConfig::default().with_allow_loopback_blob_endpoints(true),
+            )
+            .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()))
+        };
+
+        let raw_jpeg = crate::media::tests::test_jpeg_with_exif_secret(
+            6,
+            b"GPS:37.7749,-122.4194;StagedAvatar\0",
+        );
+        let old_key = [0x42_u8; 32];
+        let old_nonce = [0x24_u8; 12];
+        let old_upload_secret = [0x11_u8; 32];
+        let mut aad = b"marmot-group-image-v1\0".to_vec();
+        aad.extend_from_slice(b"image/jpeg");
+        let old_ciphertext = ChaCha20Poly1305::new_from_slice(&old_key)
+            .unwrap()
+            .encrypt(
+                Nonce::from_slice(&old_nonce),
+                Payload {
+                    msg: &raw_jpeg,
+                    aad: &aad,
+                },
+            )
+            .unwrap();
+        let old_hash_hex = hex::encode(Sha256::digest(&old_ciphertext));
+        let old_component = AppGroupImageComponent::new(AppGroupImageInput {
+            image_hash_hex: old_hash_hex.clone(),
+            image_key_hex: hex::encode(old_key),
+            image_nonce_hex: hex::encode(old_nonce),
+            image_upload_key_hex: hex::encode(old_upload_secret),
+            media_type: Some("image/jpeg".into()),
+        });
+        let old_component_data = hex::decode(&old_component.data_hex).unwrap();
+        let upload_id = "legacy-staged-exif-upload".to_owned();
+        let now = unix_now_seconds();
+
+        // Stage the unstripped pre-upgrade row, then drop and reopen the app.
+        {
+            let app = open_app();
+            let _client = app.client("alice").await.unwrap();
+            app.account_storage("alice")
+                .unwrap()
+                .app_storage()
+                .stage_prepared_group_image_upload(
+                    &storage_sqlite::PreparedGroupImageUploadRecord {
+                        upload_id: upload_id.clone(),
+                        state: storage_sqlite::PreparedGroupImageUploadState::Staged,
+                        component_data: old_component_data.clone(),
+                        encrypted_blob: Some(old_ciphertext.clone()),
+                        upload_secret: Some(old_upload_secret.to_vec()),
+                        group_id_hex: None,
+                        member_outcomes_json: None,
+                        attempt_count: 0,
+                        last_error_kind: None,
+                        recorded_at: now,
+                        updated_at: now,
+                    },
+                )
+                .unwrap();
+        }
+
+        let reopened = open_app();
+        let client = reopened.client("alice").await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_url = format!("http://{}", listener.local_addr().unwrap());
+        let captured = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0_u8; 4096];
+            let header_end = loop {
+                let n = stream.read(&mut tmp).await.unwrap();
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&buf[..header_end]);
+            let content_len = headers
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap();
+            while buf.len() < header_end + content_len {
+                let n = stream.read(&mut tmp).await.unwrap();
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let body = buf[header_end..header_end + content_len].to_vec();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await
+                .unwrap();
+            body
+        });
+
+        let resumed = client
+            .prepare_initial_group_image_upload(&upload_id, Some(server_url.clone()), true)
+            .unwrap();
+        let crate::client::PreparedGroupImageUploadStart::Http(http) = resumed else {
+            panic!("expected pending staged record to produce HTTP upload");
+        };
+        http.run().await.unwrap();
+        let uploaded_blob = captured.await.unwrap();
+        assert_ne!(uploaded_blob, old_ciphertext);
+
+        // Persisted record must now match the freshly encrypted sanitized payload.
+        let stored = reopened
+            .account_storage("alice")
+            .unwrap()
+            .app_storage()
+            .prepared_group_image_upload(&upload_id)
+            .unwrap()
+            .unwrap();
+        assert_ne!(stored.component_data, old_component_data);
+        assert_eq!(
+            stored.encrypted_blob.as_deref(),
+            Some(uploaded_blob.as_slice())
+        );
+        assert_ne!(
+            stored.upload_secret.as_deref(),
+            Some(old_upload_secret.as_slice())
+        );
+
+        let updated_input = AppGroupImageInput::from_component_bytes(&stored.component_data)
+            .expect("updated component bytes decode");
+        assert_ne!(updated_input.image_hash_hex, old_hash_hex);
+        assert_ne!(updated_input.image_key_hex, hex::encode(old_key));
+        assert_ne!(updated_input.image_nonce_hex, hex::encode(old_nonce));
+
+        let (decrypted, media_type) =
+            crate::media::decrypt_group_image_blob(&uploaded_blob, &updated_input)
+                .expect("sanitized staged ciphertext decrypts with updated component");
+        assert_eq!(media_type, "image/jpeg");
+        for secret in [
+            b"GPS:37.7749" as &[u8],
+            b"StagedAvatar",
+            b"SecretJpegComment",
+            b"TrailingMotionSecret",
+        ] {
+            assert!(
+                !decrypted.windows(secret.len()).any(|w| w == secret),
+                "resumed group image retained {:?}",
+                String::from_utf8_lossy(secret)
+            );
+        }
+        let canonical_orient6 =
+            b"\xFF\xE1\x00\x22Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+        assert!(
+            decrypted
+                .windows(canonical_orient6.len())
+                .any(|w| w == canonical_orient6)
+        );
+        let inspected = crate::image_inspect::inspect_image(&decrypted).unwrap();
+        assert_eq!(inspected.mime, "image/jpeg");
+        assert_eq!((inspected.width, inspected.height), (2, 1));
+
+        // Retrying after a failed network attempt reuses the already-sanitized
+        // payload without re-encrypting or changing the persisted row.
+        client
+            .finish_initial_group_image_upload(
+                &upload_id,
+                &Err(AppError::BlobStore("transient".into())),
+            )
+            .unwrap();
+        let retried = client
+            .prepare_initial_group_image_upload(&upload_id, Some(server_url), true)
+            .unwrap();
+        assert!(matches!(
+            retried,
+            crate::client::PreparedGroupImageUploadStart::Http(_)
+        ));
+        let stored_after_retry = reopened
+            .account_storage("alice")
+            .unwrap()
+            .app_storage()
+            .prepared_group_image_upload(&upload_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored_after_retry.component_data, stored.component_data);
+        assert_eq!(stored_after_retry.encrypted_blob, stored.encrypted_blob);
+        assert_eq!(stored_after_retry.upload_secret, stored.upload_secret);
+    });
+}
+
+#[test]
 fn uploaded_prepared_group_image_retry_recovers_from_engine_without_projection() {
     run_composed_app_runtime_test("prepared-group-image-engine-recovery", || async {
         let dir = tempfile::tempdir().unwrap();
@@ -646,10 +864,14 @@ type HeldPublish = (u64, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 /// A one-shot callback paired with the 1-based `connection_reads` count that fires it.
 type ScheduledReadHook = (usize, Box<dyn FnOnce() + Send>);
 
+type PublishObserver = Box<dyn Fn(&NostrTransportEvent) + Send>;
+
 #[derive(Default)]
 pub(crate) struct ScriptedPushRelayClient {
     publish_results: std::sync::Mutex<std::collections::VecDeque<bool>>,
     pub(crate) published_events: std::sync::Mutex<Vec<NostrTransportEvent>>,
+    /// Observe relay acceptance before the ACK returns to the worker.
+    pub(crate) on_published: std::sync::Mutex<Option<PublishObserver>>,
     attempted_events: std::sync::Mutex<Vec<NostrTransportEvent>>,
     attempted_publish_routes: std::sync::Mutex<Vec<(u64, Vec<TransportEndpoint>)>>,
     pub(crate) block_indexer_publish: std::sync::atomic::AtomicBool,
@@ -733,9 +955,21 @@ pub(crate) struct ScriptedPushRelayClient {
     fail_publish_kind: std::sync::Mutex<Option<(u64, bool)>>,
     accept_first_endpoint_only: std::sync::atomic::AtomicBool,
     accepted_publish_routes: std::sync::Mutex<Vec<(u64, Vec<TransportEndpoint>)>>,
+    /// When set ([`Self::serve_per_relay`]), each relay keeps only what it
+    /// accepted and reads return only that relay's events.
+    relay_stores:
+        std::sync::Mutex<Option<std::collections::HashMap<String, Vec<NostrTransportEvent>>>>,
+    /// In per-relay mode: relays that fail every publish and never finish a
+    /// read.
+    down_relays: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// In per-relay mode: relays that acknowledge every publish and keep
+    /// nothing.
+    forgetful_relays: std::sync::Mutex<std::collections::BTreeSet<String>>,
     /// Every completion read stops before its end of stored events, as a
     /// relay that timed out or closed the subscription.
     pub(crate) unfinished_directory_reads: std::sync::atomic::AtomicBool,
+    #[cfg(feature = "test-policy-overrides")]
+    directory_read_calls: std::sync::atomic::AtomicUsize,
     /// Only each completion read's first relay finishes; the others are
     /// down, so the read as a whole is not complete.
     pub(crate) other_directory_relays_down: std::sync::atomic::AtomicBool,
@@ -772,16 +1006,13 @@ pub(crate) struct MemberResolutionDirectoryFetcher {
     incomplete_query_kind: std::sync::Mutex<Option<u64>>,
     failing_endpoint: std::sync::Mutex<Option<String>>,
     failing_endpoint_kind: std::sync::Mutex<Option<u64>>,
-    fetch_gate_kind: std::sync::Mutex<Option<u64>>,
     /// Answer every deletion proof with nothing, as a relay that lost them.
     pub(crate) empty_deletion_proofs: std::sync::atomic::AtomicBool,
-    fetch_gate: std::sync::Mutex<
-        Option<(
-            std::sync::Arc<tokio::sync::Notify>,
-            std::sync::Arc<tokio::sync::Notify>,
-        )>,
-    >,
+    fetch_gate: std::sync::Mutex<Option<DirectoryFetchGate>>,
     fail_all: std::sync::atomic::AtomicBool,
+    /// Also serve the relay lists published through this relay, as generated
+    /// setup reads them back before it finishes (mdk#4202).
+    relay_lists_from: std::sync::Mutex<Option<Arc<ScriptedPushRelayClient>>>,
     /// Fetches left unanswered, as a relay that takes the REQ and never
     /// reaches EOSE. A held fetch stays pending until the test ends.
     never_answered: std::sync::Mutex<Option<Box<HeldFetch>>>,
@@ -789,7 +1020,19 @@ pub(crate) struct MemberResolutionDirectoryFetcher {
 
 type HeldFetch = dyn Fn(&transport_nostr::DirectoryFetchRequest) -> bool + Send + Sync;
 
+struct DirectoryFetchGate {
+    matches: Box<HeldFetch>,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
 impl MemberResolutionDirectoryFetcher {
+    /// Also serve the relay lists `relay` accepted, so generated setup's
+    /// readback finds them.
+    pub(crate) fn serve_relay_lists_published_through(&self, relay: Arc<ScriptedPushRelayClient>) {
+        *self.relay_lists_from.lock().unwrap() = Some(relay);
+    }
+
     /// Leave every later fetch that `held` matches unanswered.
     pub(crate) fn never_answer(
         &self,
@@ -811,10 +1054,25 @@ impl MemberResolutionDirectoryFetcher {
         &self,
         kind: u64,
     ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        self.hold_fetches_matching(move |request| {
+            request
+                .queries
+                .iter()
+                .any(|query| targets_kind(query, Some(kind)))
+        })
+    }
+
+    fn hold_fetches_matching(
+        &self,
+        matches: impl Fn(&transport_nostr::DirectoryFetchRequest) -> bool + Send + Sync + 'static,
+    ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
         let entered = std::sync::Arc::new(tokio::sync::Notify::new());
         let release = std::sync::Arc::new(tokio::sync::Notify::new());
-        *self.fetch_gate_kind.lock().unwrap() = Some(kind);
-        *self.fetch_gate.lock().unwrap() = Some((entered.clone(), release.clone()));
+        *self.fetch_gate.lock().unwrap() = Some(DirectoryFetchGate {
+            matches: Box::new(matches),
+            entered: entered.clone(),
+            release: release.clone(),
+        });
         (entered, release)
     }
 
@@ -883,20 +1141,18 @@ impl transport_nostr::DirectoryRelayFetcher for MemberResolutionDirectoryFetcher
         }
         let gate = {
             let mut fetch_gate = self.fetch_gate.lock().unwrap();
-            let gate_kind = *self.fetch_gate_kind.lock().unwrap();
-            if request
-                .queries
-                .iter()
-                .any(|query| targets_kind(query, gate_kind))
+            if fetch_gate
+                .as_ref()
+                .is_some_and(|gate| (gate.matches)(&request))
             {
                 fetch_gate.take()
             } else {
                 None
             }
         };
-        if let Some((entered, release)) = gate {
-            entered.notify_one();
-            release.notified().await;
+        if let Some(gate) = gate {
+            gate.entered.notify_one();
+            gate.release.notified().await;
         }
         if self.fail_all.load(std::sync::atomic::Ordering::SeqCst) {
             return Err("directory fetch failed".to_owned());
@@ -965,6 +1221,28 @@ impl transport_nostr::DirectoryRelayFetcher for MemberResolutionDirectoryFetcher
             }
             request.queries.iter().any(|query| query.matches(event))
         };
+        let published_relay_lists = self
+            .relay_lists_from
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|relay| {
+                relay
+                    .published_events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|event| {
+                        [KIND_NIP65_RELAY_LIST, KIND_MARMOT_INBOX_RELAY_LIST].contains(&event.kind)
+                            && matches_query(event)
+                    })
+                    .map(|event| transport_nostr::DirectoryRelayEventRecord {
+                        endpoints: request.endpoints.clone(),
+                        event: event.clone(),
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         let endpoint_events = self.events_by_endpoint.lock().unwrap();
         if endpoint_events.is_empty() {
             return Ok(self
@@ -977,6 +1255,7 @@ impl transport_nostr::DirectoryRelayFetcher for MemberResolutionDirectoryFetcher
                     endpoints: request.endpoints.clone(),
                     event: event.clone(),
                 })
+                .chain(published_relay_lists)
                 .collect());
         }
         Ok(request
@@ -993,6 +1272,7 @@ impl transport_nostr::DirectoryRelayFetcher for MemberResolutionDirectoryFetcher
                         event: event.clone(),
                     })
             })
+            .chain(published_relay_lists)
             .collect())
     }
 
@@ -1523,6 +1803,124 @@ impl ScriptedPushRelayClient {
         self.fail_publish_kind.lock().unwrap().take();
     }
 
+    /// Model each relay on its own: a relay serves only what it accepted.
+    /// Every publish reports each down relay as failed and stores the event
+    /// on every other one that is not forgetful.
+    pub(crate) fn serve_per_relay(&self) {
+        *self.relay_stores.lock().unwrap() = Some(Default::default());
+    }
+
+    pub(crate) fn set_relay_down(&self, endpoint: &str, down: bool) {
+        let mut relays = self.down_relays.lock().unwrap();
+        if down {
+            relays.insert(endpoint.to_owned());
+        } else {
+            relays.remove(endpoint);
+        }
+    }
+
+    pub(crate) fn set_relay_forgetful(&self, endpoint: &str, forgetful: bool) {
+        let mut relays = self.forgetful_relays.lock().unwrap();
+        if forgetful {
+            relays.insert(endpoint.to_owned());
+        } else {
+            relays.remove(endpoint);
+        }
+    }
+
+    /// The events of `kind` the relay at `endpoint` serves in per-relay mode.
+    pub(crate) fn served_by(&self, endpoint: &str, kind: u64) -> Vec<NostrTransportEvent> {
+        self.relay_stores
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|stores| stores.get(endpoint))
+            .into_iter()
+            .flatten()
+            .filter(|event| event.kind == kind)
+            .cloned()
+            .collect()
+    }
+
+    /// Per-relay mode's publish: `None` outside it.
+    fn publish_to_separate_relays(
+        &self,
+        endpoints: &[TransportEndpoint],
+        event: &NostrTransportEvent,
+    ) -> Option<NostrPublishOutcome> {
+        let mut stores = self.relay_stores.lock().unwrap();
+        let stores = stores.as_mut()?;
+        let down = self.down_relays.lock().unwrap().clone();
+        let forgetful = self.forgetful_relays.lock().unwrap().clone();
+        let (failed, accepted): (Vec<_>, Vec<_>) = endpoints
+            .iter()
+            .cloned()
+            .partition(|endpoint| down.contains(&endpoint.0));
+        for endpoint in &accepted {
+            if !forgetful.contains(&endpoint.0) {
+                stores
+                    .entry(endpoint.0.clone())
+                    .or_default()
+                    .push(event.clone());
+            }
+        }
+        self.published_events.lock().unwrap().push(event.clone());
+        self.accepted_publish_routes
+            .lock()
+            .unwrap()
+            .push((event.kind, accepted.clone()));
+        Some(NostrPublishOutcome {
+            failed: failed
+                .into_iter()
+                .map(|endpoint| cgka_traits::TransportEndpointFailure {
+                    pre_send: true,
+                    size_class: None,
+                    required_pow_difficulty: None,
+                    endpoint,
+                    reason: "relay unavailable".into(),
+                    kind: cgka_traits::TransportEndpointFailureKind::RetryableUnavailable,
+                    rejection_category: None,
+                })
+                .collect(),
+            ..NostrPublishOutcome::accepted(accepted)
+        })
+    }
+
+    /// Per-relay mode's read: `None` outside it.
+    fn read_separate_relays(
+        &self,
+        request: &transport_nostr::DirectoryFetchRequest,
+    ) -> Option<transport_nostr::DirectoryFetchOutcome> {
+        let stores = self.relay_stores.lock().unwrap();
+        let stores = stores.as_ref()?;
+        let down = self.down_relays.lock().unwrap().clone();
+        let answering = request
+            .endpoints
+            .iter()
+            .filter(|endpoint| !down.contains(&endpoint.0))
+            .cloned()
+            .collect::<Vec<_>>();
+        let records = answering
+            .iter()
+            .flat_map(|endpoint| {
+                stores
+                    .get(&endpoint.0)
+                    .into_iter()
+                    .flatten()
+                    .filter(|event| request.queries.iter().any(|query| query.matches(event)))
+                    .map(|event| transport_nostr::DirectoryRelayEventRecord {
+                        endpoints: vec![endpoint.clone()],
+                        event: event.clone(),
+                    })
+            })
+            .collect();
+        Some(transport_nostr::DirectoryFetchOutcome {
+            records,
+            complete: answering.len() == request.endpoints.len(),
+            complete_endpoints: answering,
+        })
+    }
+
     /// Model one-ack quorum cancellation: multi-endpoint publishes report only
     /// their first endpoint, and the others neither accept nor fail.
     pub(crate) fn accept_first_endpoint_only(&self) {
@@ -1544,6 +1942,11 @@ impl ScriptedPushRelayClient {
 
     pub(crate) async fn wait_for_blocked_publish(&self) {
         self.publish_started.notified().await;
+    }
+
+    #[cfg(feature = "test-policy-overrides")]
+    pub(crate) async fn wait_for_indexer_publish(&self) {
+        self.indexer_publish_started.notified().await;
     }
 
     fn block_next_publishes(&self, count: usize) {
@@ -1628,6 +2031,12 @@ impl transport_nostr::DirectoryRelayFetcher for ScriptedPushRelayClient {
         &self,
         request: transport_nostr::DirectoryFetchRequest,
     ) -> Result<Vec<transport_nostr::DirectoryRelayEventRecord>, String> {
+        if let Some(outcome) = self.read_separate_relays(&request) {
+            return Ok(outcome.records);
+        }
+        #[cfg(feature = "test-policy-overrides")]
+        self.directory_read_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let slot_read = request.queries.iter().any(|query| {
             query.kind == KIND_MARMOT_KEY_PACKAGE
                 && query
@@ -1662,6 +2071,9 @@ impl transport_nostr::DirectoryRelayFetcher for ScriptedPushRelayClient {
         &self,
         request: transport_nostr::DirectoryFetchRequest,
     ) -> Result<transport_nostr::DirectoryFetchOutcome, String> {
+        if let Some(outcome) = self.read_separate_relays(&request) {
+            return Ok(outcome);
+        }
         let queries = request.queries.clone();
         let endpoints = request.endpoints.clone();
         let records = self.fetch_directory_events(request).await?;
@@ -1707,6 +2119,7 @@ impl NostrRelayClient for ScriptedPushRelayClient {
             return Err(cgka_traits::TransportEndpointFailure {
                 pre_send: true,
                 size_class: None,
+                required_pow_difficulty: None,
                 endpoint: endpoint.clone(),
                 reason: "relay unavailable".into(),
                 kind: cgka_traits::TransportEndpointFailureKind::RetryableUnavailable,
@@ -1875,6 +2288,9 @@ impl NostrRelayClient for ScriptedPushRelayClient {
             self.indexer_publish_started.notify_one();
             released.await;
         }
+        if let Some(outcome) = self.publish_to_separate_relays(endpoints, event) {
+            return Ok(outcome);
+        }
         let unavailable = self.unavailable_endpoints.lock().unwrap().clone();
         if self
             .fail_publish_unavailable
@@ -1897,6 +2313,7 @@ impl NostrRelayClient for ScriptedPushRelayClient {
                             // read as a relay's retryable answer (mdk#2332).
                             pre_send: true,
                             size_class: None,
+                            required_pow_difficulty: None,
                             endpoint,
                             reason: "relay unavailable".into(),
                             kind: cgka_traits::TransportEndpointFailureKind::RetryableUnavailable,
@@ -1938,6 +2355,7 @@ impl NostrRelayClient for ScriptedPushRelayClient {
                             size_class: (category
                                 == cgka_traits::TransportEndpointRejectionCategory::TooLarge)
                                 .then_some(class),
+                            required_pow_difficulty: None,
                             reason: format!("relay rejected event ({})", category.as_str()),
                             endpoint,
                             kind: cgka_traits::TransportEndpointFailureKind::TerminalRejected,
@@ -1961,6 +2379,7 @@ impl NostrRelayClient for ScriptedPushRelayClient {
                         .map(|endpoint| cgka_traits::TransportEndpointFailure {
                             pre_send: false,
                             size_class: None,
+                            required_pow_difficulty: None,
                             endpoint,
                             reason: "send event timed out".into(),
                             kind: cgka_traits::TransportEndpointFailureKind::PossiblyExposed,
@@ -1972,7 +2391,7 @@ impl NostrRelayClient for ScriptedPushRelayClient {
         }
         let block_counted_publish = self
             .block_publish_count
-            .fetch_update(
+            .try_update(
                 std::sync::atomic::Ordering::SeqCst,
                 std::sync::atomic::Ordering::SeqCst,
                 |remaining| remaining.checked_sub(1),
@@ -2032,6 +2451,7 @@ impl NostrRelayClient for ScriptedPushRelayClient {
                     .map(|endpoint| cgka_traits::TransportEndpointFailure {
                         pre_send: false,
                         size_class: None,
+                        required_pow_difficulty: None,
                         endpoint,
                         reason: "injected terminal rejection".into(),
                         kind: cgka_traits::TransportEndpointFailureKind::TerminalRejected,
@@ -2071,6 +2491,7 @@ impl NostrRelayClient for ScriptedPushRelayClient {
                             cgka_traits::TransportEndpointRejectionCategory::TooLarge,
                         ),
                         size_class: Some(class),
+                        required_pow_difficulty: None,
                     })
                     .collect(),
             )
@@ -2098,6 +2519,9 @@ impl NostrRelayClient for ScriptedPushRelayClient {
             .unwrap_or(true)
         {
             self.published_events.lock().unwrap().push(event.clone());
+            if let Some(observe) = self.on_published.lock().unwrap().as_ref() {
+                observe(event);
+            }
             let accepted = if self
                 .accept_first_endpoint_only
                 .load(std::sync::atomic::Ordering::SeqCst)
@@ -3035,7 +3459,11 @@ async fn media_send_branch_pin_body(before_send: bool, upload_and_send: bool, re
     let app = MarmotApp::with_relay_and_config(
         dir.path(),
         "wss://relay.example",
-        MarmotAppConfig::white_noise()
+        MarmotAppConfig::default()
+            .with_deployment(MarmotDeployment {
+                new_group_media_endpoints: vec!["http://127.0.0.1:9".into()],
+                ..MarmotDeployment::neutral()
+            })
             .with_dev_settlement_quiescence_ms(0)
             .with_dev_scheduled_convergence_delay_ms(0)
             .with_allow_loopback_blob_endpoints(true),
@@ -4919,6 +5347,46 @@ async fn locally_queued_send_restart_body() {
     );
 }
 
+fn scripted_push_v1_app(root: &std::path::Path) -> (MarmotApp, Arc<ScriptedPushRelayClient>) {
+    AccountHome::open(root).create_account("alice").unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = push_v1_app(root).with_test_relay_client(relay.clone());
+    (app, relay)
+}
+
+fn two_group_push_client(app: &MarmotApp) -> impl Future<Output = AppClient> {
+    crate::client::boxed(|| async move {
+        let mut client = app.client("alice").await.unwrap();
+        for name in ["alpha", "beta"] {
+            client
+                .create_group(name, &[])
+                .await
+                .unwrap()
+                .operation
+                .expect("eligible fixture members");
+        }
+        app.set_native_push_enabled("alice", true).unwrap();
+        client
+    })
+}
+
+fn enable_push_with_group(runtime: &MarmotAppRuntime) -> impl Future<Output = GroupId> {
+    crate::client::boxed(|| async move {
+        runtime.reconcile_accounts().await.unwrap();
+        let group_id = runtime
+            .create_group("alice", "alpha", &[], None)
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members");
+        runtime
+            .set_native_push_enabled("alice", true)
+            .await
+            .unwrap();
+        group_id
+    })
+}
+
 async fn disable_native_push_removal_body() {
     use futures::FutureExt as _;
 
@@ -4930,17 +5398,7 @@ async fn disable_native_push_removal_body() {
     let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
         .with_test_relay_client(relay.clone());
     let runtime = MarmotAppRuntime::new(app.clone());
-    runtime.reconcile_accounts().await.unwrap();
-    runtime
-        .create_group("alice", "alpha", &[], None)
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    runtime
-        .set_native_push_enabled("alice", true)
-        .await
-        .unwrap();
+    enable_push_with_group(&runtime).await;
     runtime
         .upsert_push_registration(
             "alice",
@@ -5007,26 +5465,8 @@ async fn disable_native_push_removal_body() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn push_registration_update_retry_survives_failure_partial_success_and_restart() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
-    let mut client = app.client("alice").await.unwrap();
-    client
-        .create_group("alpha", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    client
-        .create_group("beta", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    app.set_native_push_enabled("alice", true).unwrap();
+    let (app, relay) = scripted_push_v1_app(dir.path());
+    let mut client = two_group_push_client(&app).await;
     let server_pubkey_hex = nostr::prelude::Keys::generate().public_key().to_hex();
     app.upsert_push_registration(
         "alice",
@@ -5055,7 +5495,7 @@ async fn push_registration_update_retry_survives_failure_partial_success_and_res
 
     drop(client);
     drop(app);
-    let reopened = MarmotApp::with_relay(dir.path(), "wss://relay.example")
+    let reopened = push_v1_app(dir.path())
         .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
     let runtime = MarmotAppRuntime::new(reopened.clone());
     runtime.reconcile_accounts().await.unwrap();
@@ -5084,26 +5524,8 @@ async fn push_registration_update_retry_survives_failure_partial_success_and_res
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn foreground_push_registration_preserves_completed_gossip_after_reopen() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
-    let mut client = app.client("alice").await.unwrap();
-    client
-        .create_group("alpha", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    client
-        .create_group("beta", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    app.set_native_push_enabled("alice", true).unwrap();
+    let (app, relay) = scripted_push_v1_app(dir.path());
+    let mut client = two_group_push_client(&app).await;
     let server = nostr::prelude::Keys::generate().public_key().to_hex();
     let first = client
         .upsert_and_share_push_registration(PushPlatform::Fcm, "opaque-token", &server, None)
@@ -5113,8 +5535,7 @@ async fn foreground_push_registration_preserves_completed_gossip_after_reopen() 
     drop(client);
     drop(app);
 
-    let reopened = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
+    let reopened = push_v1_app(dir.path()).with_test_relay_client(relay.clone());
     let mut client = reopened.client("alice").await.unwrap();
     let before = relay.attempted_event_ids().len();
     let resumed = client
@@ -5195,24 +5616,9 @@ fn push_registration_idle_retry_drains_without_an_unrelated_lifecycle_event() {
 
 async fn push_registration_idle_retry_body() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
+    let (app, relay) = scripted_push_v1_app(dir.path());
     let runtime = MarmotAppRuntime::new(app.clone());
-    runtime.reconcile_accounts().await.unwrap();
-    runtime
-        .create_group("alice", "alpha", &[], None)
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    runtime
-        .set_native_push_enabled("alice", true)
-        .await
-        .unwrap();
+    enable_push_with_group(&runtime).await;
 
     relay.script([false]);
     let result = runtime
@@ -5259,24 +5665,9 @@ fn push_registration_local_projection_advances_only_after_publish() {
 
 async fn push_registration_local_projection_body() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
+    let (app, relay) = scripted_push_v1_app(dir.path());
     let runtime = Arc::new(MarmotAppRuntime::new(app.clone()));
-    runtime.reconcile_accounts().await.unwrap();
-    let group_id = runtime
-        .create_group("alice", "alpha", &[], None)
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    runtime
-        .set_native_push_enabled("alice", true)
-        .await
-        .unwrap();
+    let group_id = enable_push_with_group(&runtime).await;
 
     relay.block_next_publish();
     let runtime_for_upsert = runtime.clone();
@@ -5324,24 +5715,9 @@ fn local_group_wipe_keeps_and_drains_durable_push_removal() {
 
 async fn local_group_wipe_push_removal_body() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
+    let (app, relay) = scripted_push_v1_app(dir.path());
     let runtime = Arc::new(MarmotAppRuntime::new(app.clone()));
-    runtime.reconcile_accounts().await.unwrap();
-    let group_id = runtime
-        .create_group("alice", "alpha", &[], None)
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    runtime
-        .set_native_push_enabled("alice", true)
-        .await
-        .unwrap();
+    let group_id = enable_push_with_group(&runtime).await;
     runtime
         .upsert_push_registration(
             "alice",
@@ -5392,6 +5768,23 @@ async fn local_group_wipe_push_removal_body() {
     runtime.shutdown().await;
 }
 
+/// [`MarmotApp::with_relay`]'s config, classical only.
+///
+/// Classical pin: the tests that use it cover push v1 (`kind 446` token
+/// gossip), which runs in classical groups only. A `0x0020` group is
+/// push-v2-only (#4236).
+pub(crate) fn push_v1_config() -> MarmotAppConfig {
+    MarmotAppConfig::white_noise()
+        .with_allow_loopback_relay_endpoints(true)
+        .with_open_ranking_provider(None, Vec::new())
+        .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID])
+}
+
+/// [`MarmotApp::with_relay`]'s app, classical only; see [`push_v1_config`].
+pub(crate) fn push_v1_app(root: &std::path::Path) -> MarmotApp {
+    MarmotApp::with_relay_and_config(root, "wss://relay.example", push_v1_config())
+}
+
 /// [`MarmotApp::with_relay`]'s app with device groups explicitly off, for
 /// tests whose contract is the behavior without them.
 fn app_without_device_groups(root: &std::path::Path) -> MarmotApp {
@@ -5420,7 +5813,12 @@ async fn failed_leave_push_compensation_body() {
         .unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
     // Device groups off: with them on, the accept below records a decision.
-    let app = app_without_device_groups(dir.path()).with_test_relay_client(relay.clone());
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        push_v1_config().with_device_groups(false),
+    )
+    .with_test_relay_client(relay.clone());
     let alice = app.account_home().account("alice").unwrap().account_id_hex;
     let plane = MarmotRelayPlane::new(None, relay.clone());
     let mut alice_client = app
@@ -5432,8 +5830,7 @@ async fn failed_leave_push_compensation_body() {
     AccountHome::open(bob_dir.path())
         .create_account("bob")
         .unwrap();
-    let bob_app = MarmotApp::with_relay(bob_dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
+    let bob_app = push_v1_app(bob_dir.path()).with_test_relay_client(relay.clone());
     remember_test_member_inbox(&bob_app, &alice, "wss://relay.example");
     let mut bob = bob_app
         .client_with_relay_plane("bob", &plane, None)
@@ -5646,15 +6043,21 @@ async fn an_admin_leave_without_device_groups_waits_for_the_host_demotion() {
         .create_account("alice")
         .unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_without_device_groups(dir.path()).with_test_relay_client(relay.clone());
+    // Classical pin: the shared token below is a push v1 one; a `0x0020`
+    // group is push-v2-only (#4236).
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        push_v1_config().with_device_groups(false),
+    )
+    .with_test_relay_client(relay.clone());
     assert!(!app.admin_leave_steps_down());
     let bob_dir = tempfile::tempdir().unwrap();
     let bob_id = AccountHome::open(bob_dir.path())
         .create_account("bob")
         .unwrap()
         .account_id_hex;
-    let bob_app = MarmotApp::with_relay(bob_dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
+    let bob_app = push_v1_app(bob_dir.path()).with_test_relay_client(relay.clone());
     bob_app
         .client("bob")
         .await
@@ -5858,14 +6261,13 @@ fn push_registration_removal_retry_survives_clear_and_restart() {
 
 async fn push_registration_removal_retry_body() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
+    let (app, relay) = scripted_push_v1_app(dir.path());
     let runtime = MarmotAppRuntime::new(app.clone());
     runtime.reconcile_accounts().await.unwrap();
+    // The scripted failures below belong to removal, not startup publishes.
+    crate::worker_fences::worker_startup_finished(&runtime, "alice")
+        .await
+        .unwrap();
     runtime
         .create_group("alice", "alpha", &[], None)
         .await
@@ -5915,7 +6317,7 @@ async fn push_registration_removal_retry_body() {
     runtime.shutdown().await;
     drop(runtime);
     drop(app);
-    let reopened = MarmotApp::with_relay(dir.path(), "wss://relay.example")
+    let reopened = push_v1_app(dir.path())
         .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
     let reopened_runtime = MarmotAppRuntime::new(reopened.clone());
     reopened_runtime.reconcile_accounts().await.unwrap();
@@ -6393,6 +6795,11 @@ async fn resumed_indexer_copy_preserves_directional_nip65_roles() {
         .await
         .unwrap()
         .status;
+    // A setup from before the replication record (mdk#4202) signs its copy
+    // from the cache.
+    app.account_home()
+        .set_relay_list_replication(&account.label, None)
+        .unwrap();
     status.nip65.read_relays = vec!["wss://read.example".into()];
     status.nip65.write_relays = vec!["wss://write.example".into()];
     status.nip65.relays = status.nip65.write_relays.clone();
@@ -6415,6 +6822,50 @@ async fn resumed_indexer_copy_preserves_directional_nip65_roles() {
         relays.write_relays,
         vec![TransportEndpoint("wss://write.example".into())]
     );
+}
+
+/// A resumed indexer copy carries the exact relay lists setup recorded, even
+/// when the cached declarations differ: lists signed again from the cache
+/// could supersede a newer one (mdk#4202).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resumed_indexer_copy_carries_the_recorded_relay_lists() {
+    let directory = tempfile::tempdir().unwrap();
+    let account = AccountHome::open(directory.path())
+        .create_nostr_account_for_setup()
+        .unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = MarmotApp::with_relay(directory.path(), "wss://relay.example")
+        .with_test_relay_client(relay);
+    let mut status = app
+        .publish_generated_account_bootstrap(
+            &account.label,
+            AccountRelayListBootstrap::new(
+                vec![TransportEndpoint("wss://relay.example".into())],
+                vec![TransportEndpoint("wss://relay.example".into())],
+            ),
+            &UserProfileMetadata::default(),
+        )
+        .await
+        .unwrap()
+        .status;
+    let recorded = app
+        .recorded_relay_lists(&account.label)
+        .unwrap()
+        .expect("setup records both lists");
+    status.nip65.read_relays = vec!["wss://read.example".into()];
+    status.nip65.write_relays = vec!["wss://write.example".into()];
+    status.nip65.relays = status.nip65.write_relays.clone();
+    let copy = app
+        .prepare_generated_account_indexer_copy(
+            &account.label,
+            &status,
+            &UserProfileMetadata::default(),
+            &[TransportEndpoint("wss://index.example".into())],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(copy.events[..2], recorded[..]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7282,28 +7733,35 @@ async fn generated_identity_restart_resumes_every_durable_setup_phase() {
             .await
             .unwrap();
         relay.wait_for_blocked_publish().await;
-        let signed_bytes = app
-            .account_storage(&result.account.label)
-            .unwrap()
+        // While setup's relay-list publish is parked, the account worker's
+        // startup lane publishes the prepared KeyPackage, and only the worker
+        // writes the lifecycle while it runs: a lifecycle write beside it
+        // makes the lane sign a new KeyPackage (mdk#4176). Read and rewrite
+        // the durable checkpoint once shutdown has stopped the worker, which
+        // may or may not have promoted the exact package by then.
+        runtime.shutdown().await;
+        drop(runtime);
+        let storage = app.account_storage(&result.account.label).unwrap();
+        let mut lifecycle = storage
             .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
             .unwrap()
-            .unwrap()
+            .unwrap();
+        let signed_bytes = lifecycle
             .pending_replacement
+            .as_ref()
+            .map_or(lifecycle.authored_signed_event.as_ref(), |pending| {
+                pending.signed_event.as_ref()
+            })
             .unwrap()
-            .signed_event
-            .unwrap()
-            .bytes;
-        if phase == marmot_account::AccountSetupPhase::KeyPackagePublicationConfirmed {
+            .bytes
+            .clone();
+        if phase == marmot_account::AccountSetupPhase::KeyPackagePublicationConfirmed
+            && let Some(mut replacement) = lifecycle.pending_replacement.take()
+        {
             // This checkpoint is only valid after the exact pending package
             // has been promoted locally. Mirror that atomic durable state;
             // advancing only the setup journal would manufacture a torn state
             // the production path never writes.
-            let storage = app.account_storage(&result.account.label).unwrap();
-            let mut lifecycle = storage
-                .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
-                .unwrap()
-                .unwrap();
-            let mut replacement = lifecycle.pending_replacement.take().unwrap();
             let artifact = replacement.signed_event.take().unwrap();
             for target in &mut replacement.targets {
                 target.state = cgka_traits::TransportFanoutAttemptState::Accepted;
@@ -7323,8 +7781,7 @@ async fn generated_identity_restart_resumes_every_durable_setup_phase() {
                 .put_key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID, &lifecycle)
                 .unwrap();
         }
-        runtime.shutdown().await;
-        drop(runtime);
+        drop(storage);
         drop(app);
 
         let home = AccountHome::open(directory.path());
@@ -8589,12 +9046,58 @@ pub(crate) async fn fresh_key_package_for_account(
     fresh_key_package_with_components(app, account, legacy, app.supported_app_component_ids()).await
 }
 
+/// A fresh KeyPackage of `account` in `ciphersuite`, from a session that
+/// operates every suite this build ships, as a member on the shipped default
+/// publishes one per suite.
+pub(crate) fn fresh_key_package_for_account_in_suite(
+    app: &MarmotApp,
+    account: &AccountSummary,
+    ciphersuite: u16,
+) -> KeyPackage {
+    fresh_key_package_with_components_in_suite(
+        app,
+        account,
+        app.supported_app_component_ids(),
+        ciphersuite,
+    )
+}
+
+/// [`fresh_key_package_for_account_in_suite`] advertising `components`.
+pub(crate) fn fresh_key_package_with_components_in_suite(
+    app: &MarmotApp,
+    account: &AccountSummary,
+    components: Vec<u16>,
+    ciphersuite: u16,
+) -> KeyPackage {
+    let (mut session, _path) = fresh_key_package_session(
+        app,
+        account,
+        false,
+        components,
+        &MarmotAppConfig::white_noise().supported_ciphersuites,
+    );
+    session
+        .fresh_key_package_for_ciphersuite(ciphersuite)
+        .unwrap()
+}
+
 async fn fresh_key_package_with_components(
     app: &MarmotApp,
     account: &AccountSummary,
     legacy: bool,
     components: Vec<u16>,
 ) -> KeyPackage {
+    let (mut session, _path) = fresh_key_package_session(app, account, legacy, components, &[]);
+    session.fresh_key_package().await.unwrap()
+}
+
+fn fresh_key_package_session(
+    app: &MarmotApp,
+    account: &AccountSummary,
+    legacy: bool,
+    components: Vec<u16>,
+    ciphersuites: &[u16],
+) -> (AccountDeviceSession, tempfile::TempPath) {
     let signer = app.account_signer_for_summary(account).unwrap();
     let session_path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
     let keys = app
@@ -8621,13 +9124,21 @@ async fn fresh_key_package_with_components(
         )),
     )
     .account_identity_proof_signer(signer.as_proof_signer())
+    .account_identity_proof_v3_signer(
+        signer.as_v3_proof_signer(
+            *app.account_home()
+                .ensure_pq_identity_seed(&account.label)
+                .unwrap(),
+            Arc::new(cgka_traits::OsEntropy),
+        ),
+    )
     .feature_registry(app_feature_registry())
-    .supported_app_components(components);
+    .supported_app_components(components)
+    .supported_ciphersuites(ciphersuites.iter().copied());
     if legacy {
         config = config.legacy_compatibility_profile();
     }
-    let mut session = AccountDeviceSession::open(config).unwrap();
-    session.fresh_key_package().await.unwrap()
+    (AccountDeviceSession::open(config).unwrap(), session_path)
 }
 
 pub(crate) fn write_key_package_cache(
@@ -8672,7 +9183,63 @@ pub(crate) fn v5_audit_rows(app: &MarmotApp, account: &str) -> Vec<serde_json::V
     rows
 }
 
+#[cfg(feature = "test-policy-overrides")]
+/// `client`'s leaf signature key in `group`: the key of the group's suite,
+/// an ML-DSA-44 key in a `0x0020` group (#3973).
+pub(crate) fn own_signature_key_in(client: &AppClient, group: &GroupId) -> Vec<u8> {
+    let suite = client.runtime.group_ciphersuite_id(group).unwrap();
+    client
+        .runtime
+        .own_signature_key_for_ciphersuite(suite)
+        .unwrap()
+}
+
+#[cfg(feature = "test-policy-overrides")]
+/// The Welcome sender key a link of `key_package` names: `creator`'s
+/// signature key in the KeyPackage's suite, which the device group founds
+/// at.
+pub(crate) fn link_sender_key(creator: &AppClient, key_package: &KeyPackage) -> Vec<u8> {
+    let suite = marmot_session::key_package_metadata(key_package)
+        .unwrap()
+        .ciphersuite;
+    creator
+        .runtime
+        .own_signature_key_for_ciphersuite(suite)
+        .unwrap()
+}
+
 /// Seed the explicit kind-10050 state normally established by account setup.
+/// Give `label` in `to` the post-quantum account key it holds in `from`, as
+/// linking the two devices over a post-quantum device group leaves them
+/// (kind `478`, mdk#4174). Pinning (mdk#4157) treats an account's devices
+/// with different keys as a key change, and default builds' classical device
+/// groups never carry the key. Call before `to`'s client opens.
+/// The id of the KeyPackage event `relay` holds for `kp`: its content is the
+/// KeyPackage in base64. A device publishes one per suite, so the last event
+/// of the account need not be `kp`'s.
+pub(crate) fn key_package_event_id(
+    relay: &ScriptedPushRelayClient,
+    kp: &cgka_traits::KeyPackage,
+) -> MessageId {
+    use base64::Engine as _;
+    let content = base64::engine::general_purpose::STANDARD.encode(kp.bytes());
+    let event = relay
+        .published_events
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|event| event.kind == 30443 && event.content == content)
+        .expect("the KeyPackage's event was published")
+        .clone();
+    MessageId::new(hex::decode(event.id).unwrap())
+}
+
+pub(crate) fn share_account_pq_key(from: &AccountHome, to: &AccountHome, label: &str) {
+    let seed = from.ensure_pq_identity_seed(label).unwrap();
+    to.replace_pq_identity_seed(label, &seed).unwrap();
+}
+
 pub(crate) fn remember_test_member_inbox(app: &MarmotApp, account_id_hex: &str, relay: &str) {
     let mut relay_lists = AccountRelayListStatus::empty();
     relay_lists.inbox.created_at = 1;
@@ -8849,6 +9416,34 @@ fn member_resolution_key_package_publication(
             .map(|id| format!("0x{id:04x}"))
             .collect(),
         publish_endpoints: vec![TransportEndpoint("wss://shared.example".into())],
+    }
+}
+
+/// The suite a solo chat founds at on the shipped default (`0x0020`).
+pub(crate) fn founding_suite() -> u16 {
+    marmot_session::preferred_ciphersuite_ids(
+        &MarmotAppConfig::white_noise().supported_ciphersuites,
+    )[0]
+}
+
+/// Replace each fixture member's directory KeyPackage with one in `suite`,
+/// as a member on the shipped default serves one an inviter of a `suite`
+/// chat can add. The fixture's members publish `0x0001` only.
+pub(crate) fn member_resolution_republish_in_suite(
+    app: &MarmotApp,
+    accounts: &[AccountSummary],
+    fetcher: &MemberResolutionDirectoryFetcher,
+    suite: u16,
+) {
+    let mut events = fetcher.events.lock().unwrap();
+    for account in accounts {
+        events.retain(|event| {
+            event.kind != KIND_MARMOT_KEY_PACKAGE || event.pubkey != account.account_id_hex
+        });
+        events.push(member_resolution_key_package_event(
+            account,
+            fresh_key_package_for_account_in_suite(app, account, suite),
+        ));
     }
 }
 
@@ -9524,6 +10119,16 @@ async fn runtime_group_create_rejects_creator_aliases_before_group_mutation() {
     let creator = &accounts[0];
     fetcher.events.lock().unwrap().clear();
     let runtime = MarmotAppRuntime::new(app.clone());
+    runtime.reconcile_accounts().await.unwrap();
+    crate::worker_fences::worker_startup_finished(&runtime, &creator.label)
+        .await
+        .unwrap();
+    // Device groups are on by default, so the creator worker's opening
+    // maintenance pass runs a detached sign-in slot read over the shared
+    // directory fetcher. Drive (or join) that check and clear the recorded
+    // requests before exercising the refused creator-alias creates (#4112).
+    runtime.check_sign_ins(&creator.label).await.unwrap();
+    fetcher.requests.lock().unwrap().clear();
     for reference in [
         creator.label.clone(),
         creator.account_id_hex.clone(),
@@ -9746,6 +10351,7 @@ async fn create_group_with_key_package_but_no_inbox_route_fails_before_group_cre
 /// Only routeable accounts enter the roster; unavailable accounts stay retryable.
 async fn partial_invite_route_retry() {
     let (directory, app, accounts, fetcher) = member_resolution_fixture(2, false).await;
+    member_resolution_republish_in_suite(&app, &accounts, &fetcher, founding_suite());
     let missing = accounts[1].account_id_hex.clone();
     fetcher
         .events
@@ -10087,7 +10693,8 @@ async fn partial_admins_follow_members() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 /// Repeated ready batches continue to converge with a large directory cache.
 async fn thirty_incremental_invites_with_large_directory_cache_converge_without_false_success() {
-    let (directory, app, accounts, _fetcher) = member_resolution_fixture(30, false).await;
+    let (directory, app, accounts, fetcher) = member_resolution_fixture(30, false).await;
+    member_resolution_republish_in_suite(&app, &accounts, &fetcher, founding_suite());
     for _ in 0..256 {
         let account_id = Keys::generate().public_key().to_hex();
         app.directory()
@@ -10282,6 +10889,7 @@ async fn member_key_package_resolution_fails_closed_after_cached_prewarm() {
 async fn member_key_package_resolution_never_falls_back_to_cached_key_packages() {
     for reject_batch in [false, true] {
         let (_directory, app, accounts, fetcher) = member_resolution_fixture(2, false).await;
+        member_resolution_republish_in_suite(&app, &accounts, &fetcher, founding_suite());
         let members = accounts
             .iter()
             .map(|account| account.account_id_hex.clone())
@@ -10642,6 +11250,7 @@ async fn commit_respects_late_delete() {
         DirectoryConfig {
             directory_relays: vec![TransportEndpoint("wss://directory.example".into())],
             default_relays: vec![],
+            discovery_indexers: vec![],
             max_future_skew: Duration::from_secs(60),
             open_ranking: None,
             fallback_seeds: vec![],
@@ -10979,120 +11588,6 @@ async fn cancelled_member_prewarm_does_not_admit_or_reserve_results() {
     assert!(fetcher.requests.lock().unwrap().len() > requests_before_retry);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "member-resolution scaling benchmark; reports request count and wall clock"]
-async fn member_key_package_resolution_scaling_report() {
-    let mut report = vec!["invitees,scenario,requests,wall_ms,outcome".to_owned()];
-    for count in [1, 8, 32] {
-        let (_directory, app, accounts, fetcher) = member_resolution_fixture(count, false).await;
-        let members = accounts
-            .iter()
-            .map(|account| account.account_id_hex.as_str())
-            .collect::<Vec<_>>();
-        app.directory()
-            .prewarm_group_member_key_packages(&members)
-            .await
-            .unwrap();
-        fetcher.requests.lock().unwrap().clear();
-        let started = Instant::now();
-        let outcome = app.directory().resolve_member_key_packages(&members).await;
-        report.push(format!(
-            "{count},warm_cache,{},{},{}",
-            fetcher.requests.lock().unwrap().len(),
-            started.elapsed().as_millis(),
-            if outcome.is_ok() { "ok" } else { "error" }
-        ));
-
-        let (_directory, app, accounts, fetcher) = member_resolution_fixture(count, false).await;
-        let members = accounts
-            .iter()
-            .map(|account| account.account_id_hex.as_str())
-            .collect::<Vec<_>>();
-        let started = Instant::now();
-        let outcome = app
-            .directory()
-            .prewarm_group_member_key_packages(&members)
-            .await;
-        report.push(format!(
-            "{count},shared_relays,{},{},{}",
-            fetcher.requests.lock().unwrap().len(),
-            started.elapsed().as_millis(),
-            if outcome.is_ok() { "ok" } else { "error" }
-        ));
-
-        let (_directory, app, accounts, fetcher) = member_resolution_fixture(count, true).await;
-        let members = accounts
-            .iter()
-            .map(|account| account.account_id_hex.as_str())
-            .collect::<Vec<_>>();
-        let started = Instant::now();
-        let outcome = app
-            .directory()
-            .prewarm_group_member_key_packages(&members)
-            .await;
-        report.push(format!(
-            "{count},split_relays,{},{},{}",
-            fetcher.requests.lock().unwrap().len(),
-            started.elapsed().as_millis(),
-            if outcome.is_ok() { "ok" } else { "error" }
-        ));
-
-        let (_directory, app, accounts, fetcher) = member_resolution_fixture(count, true).await;
-        *fetcher.stalled_endpoint.lock().unwrap() = Some(
-            if count == 1 {
-                "wss://split-a.example"
-            } else {
-                "wss://split-b.example"
-            }
-            .to_owned(),
-        );
-        let members = accounts
-            .iter()
-            .map(|account| account.account_id_hex.as_str())
-            .collect::<Vec<_>>();
-        let started = Instant::now();
-        let outcome = app
-            .directory()
-            .prewarm_group_member_key_packages(&members)
-            .await;
-        report.push(format!(
-            "{count},one_stalled_relay,{},{},{}",
-            fetcher.requests.lock().unwrap().len(),
-            started.elapsed().as_millis(),
-            if outcome.is_ok() { "ok" } else { "error" }
-        ));
-
-        let (_directory, app, accounts, fetcher) = member_resolution_fixture(count, false).await;
-        let missing = accounts.last().unwrap().account_id_hex.clone();
-        fetcher
-            .events
-            .lock()
-            .unwrap()
-            .retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE || event.pubkey != missing);
-        let members = accounts
-            .iter()
-            .map(|account| account.account_id_hex.as_str())
-            .collect::<Vec<_>>();
-        let started = Instant::now();
-        let outcome = app
-            .directory()
-            .prewarm_group_member_key_packages(&members)
-            .await;
-        report.push(format!(
-            "{count},missing_package,{},{},{}",
-            fetcher.requests.lock().unwrap().len(),
-            started.elapsed().as_millis(),
-            if outcome.is_ok() { "ok" } else { "error" }
-        ));
-    }
-    tracing::info!(
-        target: "marmot_app::member_key_packages",
-        method = "member_key_package_resolution_scaling_report",
-        report = %report.join("\n"),
-        "member KeyPackage resolution scaling report"
-    );
-}
-
 #[test]
 fn nip65_relay_list_targets_only_include_write_capable_entries() {
     let event = NostrTransportEvent::new_unsigned(
@@ -11377,83 +11872,79 @@ fn nip65_setter_round_trip_preserves_existing_roles() {
     );
 }
 
+#[path = "../tests/support/external_account_signer.rs"]
+mod external_account_signer;
+
 #[derive(Clone, Debug)]
 struct TestExternalAccountSigner {
     keys: nostr::prelude::Keys,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(feature = "test-policy-overrides")]
+    held_pairing_answer: Arc<std::sync::Mutex<Option<Arc<HeldPairingAnswer>>>>,
 }
 
-impl transport_nostr_peeler::MarmotNostrSigner for TestExternalAccountSigner {
-    fn get_public_key(
-        &self,
-    ) -> transport_nostr_peeler::SignerFuture<
-        '_,
-        Result<nostr::prelude::PublicKey, transport_nostr_peeler::MarmotSignerError>,
-    > {
-        transport_nostr_peeler::MarmotNostrSigner::get_public_key(&self.keys)
-    }
-    fn sign_event(
-        &self,
-        unsigned: nostr::prelude::UnsignedEvent,
-    ) -> transport_nostr_peeler::SignerFuture<
-        '_,
-        Result<nostr::prelude::Event, transport_nostr_peeler::MarmotSignerError>,
-    > {
-        transport_nostr_peeler::MarmotNostrSigner::sign_event(&self.keys, unsigned)
-    }
-    fn nip04_encrypt<'a>(
-        &'a self,
-        public_key: &'a nostr::prelude::PublicKey,
-        content: &'a str,
-    ) -> transport_nostr_peeler::SignerFuture<
-        'a,
-        Result<String, transport_nostr_peeler::MarmotSignerError>,
-    > {
-        transport_nostr_peeler::MarmotNostrSigner::nip04_encrypt(&self.keys, public_key, content)
-    }
-    fn nip04_decrypt<'a>(
-        &'a self,
-        public_key: &'a nostr::prelude::PublicKey,
-        payload: &'a str,
-    ) -> transport_nostr_peeler::SignerFuture<
-        'a,
-        Result<String, transport_nostr_peeler::MarmotSignerError>,
-    > {
-        transport_nostr_peeler::MarmotNostrSigner::nip04_decrypt(&self.keys, public_key, payload)
-    }
-    fn nip44_encrypt<'a>(
-        &'a self,
-        public_key: &'a nostr::prelude::PublicKey,
-        content: &'a str,
-    ) -> transport_nostr_peeler::SignerFuture<
-        'a,
-        Result<String, transport_nostr_peeler::MarmotSignerError>,
-    > {
-        transport_nostr_peeler::MarmotNostrSigner::nip44_encrypt(&self.keys, public_key, content)
-    }
-    fn nip44_decrypt<'a>(
-        &'a self,
-        public_key: &'a nostr::prelude::PublicKey,
-        payload: &'a str,
-    ) -> transport_nostr_peeler::SignerFuture<
-        'a,
-        Result<String, transport_nostr_peeler::MarmotSignerError>,
-    > {
-        transport_nostr_peeler::MarmotNostrSigner::nip44_decrypt(&self.keys, public_key, payload)
-    }
+#[cfg(feature = "test-policy-overrides")]
+#[derive(Debug, Default)]
+struct HeldPairingAnswer {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
 }
 
-impl cgka_engine::account_identity_proof::AccountIdentityProofSigner for TestExternalAccountSigner {
-    fn sign_account_identity_proof(
-        &self,
-        request: &cgka_engine::account_identity_proof::AccountIdentityProofRequest,
-    ) -> Result<[u8; 64], String> {
-        if self.keys.public_key().to_bytes().as_slice() != request.account_identity.as_slice() {
-            return Err("request account identity does not match test signer".into());
+impl TestExternalAccountSigner {
+    fn new(keys: nostr::prelude::Keys) -> Self {
+        Self {
+            keys,
+            calls: Arc::default(),
+            #[cfg(feature = "test-policy-overrides")]
+            held_pairing_answer: Arc::default(),
         }
-        let event = request
-            .proof_event()
-            .and_then(|event| event.finalize(&self.keys).map_err(|err| err.to_string()))?;
-        request.signature_from_signed_event(event)
+    }
+
+    fn signing_keys(&self) -> &Keys {
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        &self.keys
+    }
+
+    #[cfg(feature = "test-policy-overrides")]
+    fn call_count(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(feature = "test-policy-overrides")]
+    fn hold_next_pairing_answer(&self) -> Arc<HeldPairingAnswer> {
+        let hold = Arc::new(HeldPairingAnswer::default());
+        *self.held_pairing_answer.lock().unwrap() = Some(hold.clone());
+        hold
+    }
+
+    fn encrypt_nip44<'a>(
+        &'a self,
+        public_key: &'a nostr::prelude::PublicKey,
+        content: &'a str,
+    ) -> transport_nostr_peeler::SignerFuture<
+        'a,
+        Result<String, transport_nostr_peeler::MarmotSignerError>,
+    > {
+        let keys = self.signing_keys();
+        #[cfg(feature = "test-policy-overrides")]
+        {
+            let mut held = self.held_pairing_answer.lock().unwrap();
+            if let Some(hold) = held.take_if(|_| {
+                serde_json::from_str::<nostr::prelude::UnsignedEvent>(content)
+                    .is_ok_and(|rumor| rumor.kind.as_u16() == marmot_pairing::KIND_PAIRING_ANSWER)
+            }) {
+                return Box::pin(async move {
+                    hold.entered.notify_one();
+                    hold.release.notified().await;
+                    transport_nostr_peeler::MarmotNostrSigner::nip44_encrypt(
+                        keys, public_key, content,
+                    )
+                    .await
+                });
+            }
+        }
+        transport_nostr_peeler::MarmotNostrSigner::nip44_encrypt(keys, public_key, content)
     }
 }
 
@@ -12418,7 +12909,7 @@ async fn register_external_signer_requires_matching_external_account() {
         home,
     );
 
-    let wrong_signer = TestExternalAccountSigner { keys: wrong_keys };
+    let wrong_signer = TestExternalAccountSigner::new(wrong_keys);
     assert!(matches!(
         app.register_external_signer(&account.account_id_hex, wrong_signer)
             .await,
@@ -12426,7 +12917,7 @@ async fn register_external_signer_requires_matching_external_account() {
     ));
     assert!(!app.has_external_signer(&account.account_id_hex));
 
-    let local_signer = TestExternalAccountSigner { keys: keys.clone() };
+    let local_signer = TestExternalAccountSigner::new(keys.clone());
     assert!(matches!(
         app.register_external_signer(&local_account.account_id_hex, local_signer)
             .await,
@@ -12434,7 +12925,7 @@ async fn register_external_signer_requires_matching_external_account() {
             if account == local_account.account_id_hex
     ));
 
-    let public_signer = TestExternalAccountSigner { keys: keys.clone() };
+    let public_signer = TestExternalAccountSigner::new(keys.clone());
     assert!(matches!(
         app.register_external_signer(&public_account.account_id_hex, public_signer)
             .await,
@@ -12442,7 +12933,7 @@ async fn register_external_signer_requires_matching_external_account() {
             if account == public_account.account_id_hex
     ));
 
-    let signer = TestExternalAccountSigner { keys };
+    let signer = TestExternalAccountSigner::new(keys);
     app.register_external_signer(&account.account_id_hex, signer)
         .await
         .unwrap();
@@ -14212,7 +14703,10 @@ fn full_account_queue_spills_durably_and_admits_every_delivery_without_loss() {
             let transport_nostr::AccountDeliveryReceive::Delivery(delivery) = received else {
                 panic!("a spill never creates a loss generation");
             };
-            client.ingest_received_delivery(*delivery).await.unwrap();
+            client
+                .ingest_live_received_delivery(*delivery)
+                .await
+                .unwrap();
         }
         let spilled_before_reopen = storage
             .spilled_account_deliveries(1_000, crate::unix_now_seconds())
@@ -14337,7 +14831,7 @@ fn process_local_overflow_fence_freezes_cursor_while_marker_write_retries() {
                 panic!("the pre-overflow delivery must not produce a control record");
             };
             client
-                .ingest_received_delivery(*delivery)
+                .ingest_live_received_delivery(*delivery)
                 .await
                 .expect("the pre-overflow delivery must checkpoint its projection");
         }
@@ -14376,7 +14870,7 @@ fn process_local_overflow_fence_freezes_cursor_while_marker_write_retries() {
             panic!("the retained newest-first prefix must precede the overflow signal");
         };
         client
-            .ingest_received_delivery(*delivery)
+            .ingest_live_received_delivery(*delivery)
             .await
             .expect("the retained prefix delivery must checkpoint");
 
@@ -14533,14 +15027,17 @@ fn replay_fences_cursor_on_save() {
         // candidate while group ciphertext is still held outside the router.
         fixture.client.state.last_transport_timestamp = Some(fixture.cursor_before + 4_000);
         let sealed = fixture.client.seal_transport_cursor();
+        let saved = fixture
+            .client
+            .save_state_with_pending_local_group_deletion_frontier_clears();
         fixture
             .client
-            .save_state_with_pending_local_group_deletion_frontier_clears()
+            .finish_transport_cursor(
+                Some(sealed),
+                marmot_forensics::TransportCursorTrigger::DrainCheckpoint,
+                saved,
+            )
             .unwrap();
-        fixture.client.settle_transport_cursor(
-            sealed,
-            marmot_forensics::TransportCursorTrigger::DrainCheckpoint,
-        );
         assert_eq!(fixture.persisted(), Some(fixture.cursor_before));
 
         let reopened = fixture.reopen().await;
@@ -14852,7 +15349,7 @@ impl LiveCursorFixture {
         };
         let event_id = hex::encode(delivery.message.id.as_slice());
         self.client
-            .ingest_received_delivery(*delivery)
+            .ingest_live_received_delivery(*delivery)
             .await
             .unwrap();
         event_id
@@ -14920,7 +15417,10 @@ fn live_ingest_keeps_the_cursor_until_every_subscription_replayed_stored_history
         let transport_nostr::AccountDeliveryReceive::Delivery(delivery) = received else {
             panic!("a live delivery must not produce a control record");
         };
-        client.ingest_received_delivery(*delivery).await.unwrap();
+        client
+            .ingest_live_received_delivery(*delivery)
+            .await
+            .unwrap();
         assert_eq!(
             client.state.last_transport_timestamp,
             Some(cursor_before + 4_000)
@@ -15224,15 +15724,19 @@ fn ingest_applies_owner_signed_transitive_448_and_drops_spoof() {
     // attacker signs while naming the victim.
     let gossip_content =
         |signer: &nostr::prelude::Keys, claimed_owner: &str, owner_ts: i64| -> String {
+            let signer_hex = signer.public_key().to_hex();
             let mut record = GroupPushTokenRecord {
                 group_id_hex: group_id_hex.clone(),
-                member_id_hex: signer.public_key().to_hex(),
+                member_id_hex: signer_hex.clone(),
                 leaf_index: 1,
                 platform: PushPlatform::Apns,
                 token_fingerprint: crate::notifications::push_token_fingerprint(
+                    group_id.as_slice(),
+                    &signer_hex,
                     PushPlatform::Apns,
                     &owner_ts.to_be_bytes(),
-                ),
+                )
+                .unwrap(),
                 server_pubkey_hex: "dd".repeat(32),
                 relay_hint: Some("wss://relay.example".to_owned()),
                 encrypted_token: vec![0_u8; crate::notifications::PUSH_ENCRYPTED_TOKEN_LEN],
@@ -16046,6 +16550,82 @@ fn delete_reactions_intent_builds_one_kind_five_with_all_e_tags() {
         tag_values(&event.tags, EVENT_REF_TAG),
         vec!["reaction-one", "reaction-two"]
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readding_reaction_within_same_second_mints_distinct_id_and_stays_visible() {
+    let dir = tempfile::tempdir().unwrap();
+    let alice = AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay(dir.path(), "wss://reaction-readd.example")
+        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let mut client = app.client("alice").await.unwrap();
+    let group = client
+        .create_group("reaction readd", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("solo group");
+    let group_hex = hex::encode(group.as_slice());
+    let target = client
+        .send(&group, b"target")
+        .await
+        .unwrap()
+        .message_ids
+        .remove(0);
+
+    let first_id = client
+        .react_to_message(&group, &target, "👍")
+        .await
+        .unwrap()
+        .message_ids
+        .remove(0);
+    let mut seen_ids = std::collections::HashSet::from([first_id]);
+    // Unreact and re-add three times back-to-back so consecutive toggles share
+    // the same wall-clock second and must each mint a fresh reaction id.
+    for _ in 0..3 {
+        client
+            .send_app_event(
+                &group,
+                AppMessageIntent::Unreact {
+                    target_message_id: target.clone(),
+                    emoji: Some("👍".to_owned()),
+                },
+            )
+            .await
+            .unwrap();
+        let after_remove = app
+            .timeline_message("alice", &group_hex, &target)
+            .unwrap()
+            .unwrap();
+        assert!(after_remove.reactions.user_reactions.is_empty());
+
+        let readded_id = client
+            .react_to_message(&group, &target, "👍")
+            .await
+            .unwrap()
+            .message_ids
+            .remove(0);
+        assert!(
+            seen_ids.insert(readded_id.clone()),
+            "re-added reaction must not collide with a retracted reaction id"
+        );
+        let after_readd = app
+            .timeline_message("alice", &group_hex, &target)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_readd.reactions.user_reactions.len(), 1);
+        assert_eq!(
+            after_readd.reactions.user_reactions[0].sender,
+            alice.account_id_hex
+        );
+        assert_eq!(after_readd.reactions.user_reactions[0].emoji, "👍");
+        assert_eq!(
+            after_readd.reactions.user_reactions[0].reaction_message_id_hex,
+            readded_id
+        );
+    }
 }
 
 #[test]
@@ -19304,6 +19884,21 @@ async fn a_deferred_open_never_subscribes_a_departed_groups_route() {
         .local_client_with_relay_plane_and_hydration("bob", &plane, None, true, None)
         .await
         .unwrap();
+    reopened.prepare_managed_start_authority().await.unwrap();
+    reopened.refresh_sync_routes().unwrap();
+    reopened.activate_live_transport(None).await.unwrap();
+    assert!(
+        reopened
+            .runtime
+            .unhydrated_group_ids()
+            .contains(&kept_group)
+    );
+    assert_eq!(
+        group_subscriptions(&relay, &removed_group),
+        subscriptions_before_reopen,
+        "early activation must exclude the durable departure without hydrating other chats"
+    );
+    assert!(installed_group_routes(&reopened, &kept_group) > 0);
     // The worker's pipeline, run to completion the way a reconnect does.
     crate::runtime::account_worker::drain_deferred_hydration(&mut reopened)
         .await
@@ -20787,6 +21382,28 @@ fn audit_rows_of_kind(app: &MarmotApp, kind: &str) -> usize {
         .count()
 }
 
+fn recovery_arm_fixture(
+    root: &std::path::Path,
+    relay_url: &str,
+    group_name: &str,
+) -> impl Future<Output = (MarmotApp, AppClient, GroupId)> {
+    crate::client::boxed(|| async move {
+        AccountHome::open(root).create_account("alice").unwrap();
+        let app = MarmotApp::with_relay(root, relay_url)
+            .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+        app.set_audit_log_settings(AuditLogSettings { enabled: true })
+            .unwrap();
+        let mut client = app.client("alice").await.unwrap();
+        let group_id = client
+            .create_group(group_name, &[])
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members");
+        (app, client, group_id)
+    })
+}
+
 /// A resource refusal carried by a drained-effects pass must arm epoch-gap
 /// recovery even when that same pass's publish check fails it.
 ///
@@ -20799,45 +21416,11 @@ fn audit_rows_of_kind(app: &MarmotApp, kind: &str) -> usize {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_publish_failure_in_the_session_event_drain_still_arms_recovery() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://drain-arm.example")
-        .with_test_relay_client(relay.clone());
-    app.set_audit_log_settings(AuditLogSettings { enabled: true })
-        .unwrap();
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("drain arm ordering", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (app, mut client, group_id) =
+        recovery_arm_fixture(dir.path(), "wss://drain-arm.example", "drain arm ordering").await;
     assert_eq!(audit_rows_of_kind(&app, "epoch_stall_backfill_armed"), 0);
 
-    // One drained batch that carries both a resource refusal for the live group
-    // and a hard publish failure (its pending commit rolled back).
-    let mut effects = marmot_session::AccountDeviceEffects::default();
-    effects.events.push(
-        cgka_traits::engine::GroupEvent::TransportObjectResourceRefused {
-            group_id: group_id.clone(),
-            message_id: cgka_traits::MessageId::new(vec![0xab; 32]),
-            resource: cgka_traits::ingest::InboundResourceLimit::TransportDeferredCapacity,
-        },
-    );
-    effects.failures.push(marmot_session::PublishFailure {
-        oversized: None,
-        no_usable_relay: false,
-        message_id: cgka_traits::MessageId::new(vec![0xab; 32]),
-        reason: "injected publish failure".to_owned(),
-    });
-    effects
-        .pending
-        .push(marmot_session::PendingResolution::RolledBack {
-            pending: cgka_traits::engine_state::PendingStateRef::new(7),
-        });
-
+    let effects = a_refusal_riding_a_rolled_back_publish(&group_id);
     let result = client.observe_drained_session_events(&effects).await;
 
     assert!(
@@ -20894,21 +21477,12 @@ fn a_refusal_riding_a_rolled_back_publish(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_publish_failure_after_scheduled_convergence_still_arms_recovery() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://advance-arm.example")
-        .with_test_relay_client(relay.clone());
-    app.set_audit_log_settings(AuditLogSettings { enabled: true })
-        .unwrap();
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("advance arm ordering", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (app, mut client, group_id) = recovery_arm_fixture(
+        dir.path(),
+        "wss://advance-arm.example",
+        "advance arm ordering",
+    )
+    .await;
     assert_eq!(audit_rows_of_kind(&app, "epoch_stall_backfill_armed"), 0);
 
     let effects = a_refusal_riding_a_rolled_back_publish(&group_id);
@@ -21130,7 +21704,7 @@ async fn assert_mixed_publish_batch_finalizes_successful_message(
     let published_message_id = cgka_traits::MessageId::new(vec![0xcd; 32]);
     let failed_message_id = cgka_traits::MessageId::new(vec![0xee; 32]);
     let retention = AppMessageRetentionDecision::new(10, 0);
-    let effects = marmot_session::AccountDeviceEffects {
+    let mut effects = marmot_session::AccountDeviceEffects {
         published_app_messages: vec![marmot_session::PublishedApplicationMessage {
             publication_observation: None,
             authority: None,
@@ -21155,6 +21729,23 @@ async fn assert_mixed_publish_batch_finalizes_successful_message(
         ..Default::default()
     };
 
+    if matches!(
+        observation,
+        MixedPublishObservation::DirectSendCurrentFailed
+    ) {
+        effects.failures[0].no_usable_relay = true;
+        effects.failures.push(marmot_session::PublishFailure {
+            oversized: None,
+            no_usable_relay: false,
+            message_id: cgka_traits::MessageId::new(vec![0xcc; 32]),
+            reason: "folded commit missed some endpoints".to_owned(),
+        });
+        effects
+            .pending
+            .push(marmot_session::PendingResolution::Confirmed {
+                pending: cgka_traits::engine_state::PendingStateRef::new(7),
+            });
+    }
     let result = match observation {
         MixedPublishObservation::DirectSend => {
             let result = client
@@ -21169,7 +21760,7 @@ async fn assert_mixed_publish_batch_finalizes_successful_message(
             .observe_recovery_evidence_then_gate_send_publish(
                 &effects,
                 &group_id,
-                "failed-current-message",
+                failed_app_event_id,
             )
             .await
             .map(|()| SyncSummary::default()),
@@ -21189,6 +21780,14 @@ async fn assert_mixed_publish_batch_finalizes_successful_message(
             result.is_ok(),
             "an unrelated sibling failure must not fail the current delivered send"
         );
+    } else if matches!(
+        observation,
+        MixedPublishObservation::DirectSendCurrentFailed
+    ) {
+        assert!(
+            matches!(result, Err(AppError::NoUsableRelay)),
+            "the current send must report its own failure despite the folded confirmation: {result:?}"
+        );
     } else {
         assert!(
             result.is_err(),
@@ -21205,8 +21804,15 @@ async fn assert_mixed_publish_batch_finalizes_successful_message(
     );
     assert_eq!(
         broadcast_updates.len(),
-        2,
-        "the delivered and failed sibling updates must remain available once for runtime broadcast"
+        if matches!(
+            observation,
+            MixedPublishObservation::DirectSendCurrentFailed
+        ) {
+            1
+        } else {
+            2
+        },
+        "publish updates must be broadcast once, except the current send's retraction owned by its caller"
     );
     assert!(client.take_pending_projection_updates().is_empty());
     assert!(
@@ -21277,8 +21883,15 @@ async fn assert_mixed_publish_batch_finalizes_successful_message(
         .expect("failed sibling remains visible in the timeline");
     assert_eq!(
         failed_row.invalidation_status.as_deref(),
-        Some(crate::LOCAL_PUBLISH_FAILED_REASON),
-        "a terminally failed sibling must leave Sending without failing the delivered current send"
+        if matches!(
+            observation,
+            MixedPublishObservation::DirectSendCurrentFailed
+        ) {
+            None
+        } else {
+            Some(crate::LOCAL_PUBLISH_FAILED_REASON)
+        },
+        "the gate retracts failed siblings, while the caller retracts a failed current send"
     );
 }
 
@@ -21514,21 +22127,8 @@ async fn accepted_projection_retries() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_publish_failure_during_a_convergence_retry_still_arms_recovery() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://retry-arm.example")
-        .with_test_relay_client(relay.clone());
-    app.set_audit_log_settings(AuditLogSettings { enabled: true })
-        .unwrap();
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("retry arm ordering", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (app, mut client, group_id) =
+        recovery_arm_fixture(dir.path(), "wss://retry-arm.example", "retry arm ordering").await;
     assert_eq!(audit_rows_of_kind(&app, "epoch_stall_backfill_armed"), 0);
 
     let effects = a_refusal_riding_a_rolled_back_publish(&group_id);
@@ -21592,21 +22192,8 @@ fn a_refusal_riding_a_confirmed_but_partial_publish(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_publish_failure_on_the_send_path_still_arms_recovery() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://send-arm.example")
-        .with_test_relay_client(relay.clone());
-    app.set_audit_log_settings(AuditLogSettings { enabled: true })
-        .unwrap();
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("send arm ordering", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (app, mut client, group_id) =
+        recovery_arm_fixture(dir.path(), "wss://send-arm.example", "send arm ordering").await;
     assert_eq!(audit_rows_of_kind(&app, "epoch_stall_backfill_armed"), 0);
 
     let effects = a_refusal_riding_a_rolled_back_publish(&group_id);
@@ -21635,21 +22222,12 @@ async fn a_publish_failure_on_the_send_path_still_arms_recovery() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_confirmed_but_partial_send_publish_still_passes_the_arming_gate() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://send-soft-arm.example")
-        .with_test_relay_client(relay.clone());
-    app.set_audit_log_settings(AuditLogSettings { enabled: true })
-        .unwrap();
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("send soft arm ordering", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (app, mut client, group_id) = recovery_arm_fixture(
+        dir.path(),
+        "wss://send-soft-arm.example",
+        "send soft arm ordering",
+    )
+    .await;
 
     let effects = a_refusal_riding_a_confirmed_but_partial_publish(&group_id);
     let result = client
@@ -24115,7 +24693,10 @@ async fn retained_send_recovers_after_reconnect(host_wake: bool) {
 
     let group_id_hex = hex::encode(group_id.as_slice());
     let recovery_budget = if host_wake {
-        Duration::from_millis(750)
+        // Strictly below both the 2-second reconnect backoff and the 5-second
+        // scheduled fanout retry backoff, while leaving headroom for
+        // post-reconnect SQLCipher/MLS projection on loaded CI runners.
+        Duration::from_millis(1500)
     } else {
         // Allow the production reconnect backoff and scheduled fanout retry.
         // No host command or subscription refresh request drives this case.
@@ -24769,7 +25350,11 @@ async fn check_received_media_source_epoch_secret(carried_secret: bool) {
     let app = MarmotApp::with_relay_and_config(
         dir.path(),
         "wss://relay.example",
-        MarmotAppConfig::white_noise()
+        MarmotAppConfig::default()
+            .with_deployment(MarmotDeployment {
+                new_group_media_endpoints: vec!["http://127.0.0.1:9".into()],
+                ..MarmotDeployment::neutral()
+            })
             .with_dev_settlement_quiescence_ms(0)
             .with_dev_scheduled_convergence_delay_ms(0)
             .with_allow_loopback_blob_endpoints(true),
@@ -25138,6 +25723,7 @@ fn pending_group_invites_skips_malformed_rows() {
             nostr_routing_last_epoch: 0,
             prior_nostr_routes: Vec::new(),
             self_membership: storage_sqlite::SelfMembership::Member,
+            reinitialized: false,
             components: Vec::new(),
         };
     let state = storage_sqlite::StoredAccountState {
@@ -25215,6 +25801,7 @@ fn account_unread_summary_includes_badge_attention_without_session_load() {
             nostr_routing_last_epoch: 0,
             prior_nostr_routes: Vec::new(),
             self_membership: storage_sqlite::SelfMembership::Member,
+            reinitialized: false,
             components: Vec::new(),
         };
     let storage = app.account_storage("alice").unwrap().app_storage();
@@ -27058,6 +27645,7 @@ async fn parked_unrecoverable_group_and_manual_rejoin_offer_do_not_keep_maintena
                 welcomer: cgka_traits::MemberId::new(vec![0x99; 32]),
                 local_state_token: vec![0x11; 32],
             }),
+            reinit_deferred: None,
         })
         .unwrap();
     let due_manual_offer = client.maintenance_due();
@@ -28479,9 +29067,9 @@ async fn forget_group_local_rejects_old_welcome_then_rejoins_from_fresh_invitati
             .remove_members(&group, &[bob.account_id_hex.as_str()])
             .await
             .unwrap();
-        reopened.rotate_key_package().await.unwrap();
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(unix_now_seconds() > cutoff.0);
+        reopened.rotate_key_package().await.unwrap();
         alice
             .invite_members(&group, &[bob.account_id_hex.as_str()])
             .await
@@ -28948,6 +29536,67 @@ fn group_create_relay_options_preserve_defaults_and_enforce_host_safety() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn published_key_packages_emit_dual_0x8009_and_0x8011_for_local_and_external_signers() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let local_acc = home.create_account("alice").unwrap();
+    let ext_keys = nostr::prelude::Keys::generate();
+    let ext_acc = home
+        .add_external_signer_account(&ext_keys.public_key().to_hex())
+        .unwrap();
+
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
+        .with_test_relay_client(relay.clone());
+    app.register_external_signer(
+        &ext_acc.account_id_hex,
+        TestExternalAccountSigner::new(ext_keys.clone()),
+    )
+    .await
+    .unwrap();
+
+    for (label, account_id_hex) in [
+        ("alice", local_acc.account_id_hex.as_str()),
+        (&ext_acc.label, ext_acc.account_id_hex.as_str()),
+    ] {
+        let mut client = app.client(label).await.unwrap();
+        let kp = client.publish_key_package().await.unwrap();
+        let pq_seed = home
+            .pq_identity_seed(label)
+            .unwrap()
+            .expect("opening the account created its PQ identity seed");
+        let expected_pq = MlDsa44ProofKeyPair::from_seed(*pq_seed).public_key();
+        let meta = key_package_metadata(&kp).unwrap();
+        assert!(meta.app_components.contains(&0x8009));
+        assert!(meta.app_components.contains(&0x8011));
+        assert_eq!(meta.pq_pubkey.as_deref(), Some(expected_pq.as_slice()));
+
+        let published = relay
+            .published_events
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|event| event.kind == 30_443 && event.pubkey == account_id_hex)
+            .cloned()
+            .expect("published kind 30443 KeyPackage event present");
+        let app_components_tag = published
+            .tags
+            .iter()
+            .find(|tag| tag.first().map(String::as_str) == Some("app_components"))
+            .expect("app_components tag present");
+        assert!(
+            app_components_tag.iter().any(|v| v == "0x8009"),
+            "app_components tag must advertise 0x8009: {app_components_tag:?}"
+        );
+        assert!(
+            app_components_tag.iter().any(|v| v == "0x8011"),
+            "app_components tag must advertise 0x8011: {app_components_tag:?}"
+        );
+    }
+}
+
 /// Allocation audit for the crate's own test binary (mdk#2241).
 ///
 /// Only threads that opt in are counted: a measuring test drives its fixture on
@@ -29048,4 +29697,74 @@ fn a_retained_routes_recovery_goal_ends_an_allowance_after_its_switch() {
         crate::retained_route_goal_until(crate::history_floor(switch)),
         switch + allowance
     );
+}
+
+/// Publish `client`'s KeyPackages and return the one an inviter on the same
+/// suites takes, with the real published event the Welcome wrapper needs:
+/// the one in the strongest suite `client` supports, `0x0020` on the shipped
+/// default (#3973).
+pub(crate) fn published_key_package<'a>(
+    client: &'a mut AppClient,
+    relay: &'a ScriptedPushRelayClient,
+) -> impl std::future::Future<Output = cgka_traits::KeyPackage> + 'a {
+    crate::client::boxed(move || async move {
+        let primary = published_primary_key_package(client, relay).await;
+        let suite =
+            marmot_session::preferred_ciphersuite_ids(&client.runtime.supported_ciphersuite_ids())
+                [0];
+        if suite == cgka_traits::DEFAULT_CIPHERSUITE_ID {
+            return primary;
+        }
+        let lifecycle = client
+            .app
+            .account_storage(&client.state.label)
+            .unwrap()
+            .key_package_lifecycle(suite)
+            .unwrap()
+            .expect("the post-quantum KeyPackage was published");
+        let event_id = lifecycle
+            .authored_event_id
+            .expect("the post-quantum KeyPackage was published");
+        assert!(
+            relay
+                .published_events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| event.kind == 30443
+                    && hex::decode(&event.id).unwrap() == event_id.as_slice())
+        );
+        let mut kp = lifecycle.current_key_package.expect("a current KeyPackage");
+        kp.source = Some(cgka_traits::engine::KeyPackageSource { event_id });
+        kp
+    })
+}
+
+/// Publish `client`'s KeyPackages and return its primary (`0x0001`) one,
+/// with its real published event.
+pub(crate) fn published_primary_key_package<'a>(
+    client: &'a mut AppClient,
+    relay: &'a ScriptedPushRelayClient,
+) -> impl std::future::Future<Output = cgka_traits::KeyPackage> + 'a {
+    crate::client::boxed(move || async move {
+        let mut kp = client.publish_key_package().await.unwrap();
+        // The primary's own event: the post-quantum KeyPackage goes out
+        // after it, into its own slot.
+        let event_id = client
+            .key_package_maintenance_status()
+            .unwrap()
+            .and_then(|lifecycle| lifecycle.authored_event_id)
+            .expect("the primary KeyPackage was published");
+        assert!(
+            relay
+                .published_events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| event.kind == 30443
+                    && hex::decode(&event.id).unwrap() == event_id.as_slice())
+        );
+        kp.source = Some(cgka_traits::engine::KeyPackageSource { event_id });
+        kp
+    })
 }

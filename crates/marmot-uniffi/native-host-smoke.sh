@@ -18,7 +18,8 @@ case "$(uname -s)" in
   *) echo 'error: native-host smoke supports macOS and Linux only' >&2; exit 2 ;;
 esac
 
-cargo build -p marmot-uniffi --features cli --locked --lib --bin uniffi-bindgen --example native-host-relay
+cargo build -p marmot-uniffi --locked --lib --example native-host-relay
+cargo build -p marmot-uniffi-bindgen --locked
 smoke_target="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/debug"
 smoke_library="$smoke_target/$library_name"
 smoke_dir="$(mktemp -d)"

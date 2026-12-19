@@ -46,6 +46,11 @@ pub struct UnrecognizedSignInFfi {
     /// current settled roster. Does not authenticate its current publication
     /// or prove permanent loss. False means no affirmative local context.
     pub previously_linked_here: bool,
+    /// Its KeyPackage carries another post-quantum key than the account's,
+    /// or none: contacts will see a security warning until it is linked from
+    /// this device, which hands it the account's key. Set only while linking
+    /// would fix it.
+    pub other_pq_key: bool,
 }
 
 impl From<UnrecognizedSignIn> for UnrecognizedSignInFfi {
@@ -73,6 +78,7 @@ impl From<UnrecognizedSignIn> for UnrecognizedSignInFfi {
             state,
             linked_by_slot_id_hex,
             previously_linked_here: value.previously_linked_here,
+            other_pq_key: value.other_pq_key,
         }
     }
 }
@@ -146,6 +152,7 @@ mod tests {
                 signed_in: false,
                 state: native,
                 previously_linked_here: false,
+                other_pq_key: false,
             });
             assert_eq!(ffi.state, expected);
             assert_eq!(ffi.linked_by_slot_id_hex.as_deref(), expected_linker);

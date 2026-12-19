@@ -9,6 +9,161 @@ use nostr_directory::{MemberResolutionOutcome, MemberResolutionPolicy, MemberRes
 use nostr_sdk::prelude::FinalizeEvent;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn member_batch_settles_with_a_stalled_handshake() {
+    resolve_with_stalled_relay(2, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn member_outbox_stall_does_not_hold_a_fresh_inbox() {
+    resolve_with_stalled_relay(1, false).await;
+}
+
+fn resolve_with_stalled_relay(
+    member_count: usize,
+    stall_handshake: bool,
+) -> impl Future<Output = ()> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use futures::StreamExt;
+    use nostr_sdk::local_relay::MockRelay;
+    use nostr_sdk::prelude::{Client, EventBuilder, Kind, Tag};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::{accept_async, tungstenite::Message};
+    use transport_nostr_adapter::{KIND_MARMOT_INBOX_RELAY_LIST, KIND_NIP65_RELAY_LIST};
+
+    crate::client::boxed(move || async move {
+        let (home, fixture, accounts, fetcher) =
+            crate::tests::member_resolution_fixture(member_count, false).await;
+        let healthy = MockRelay::run().await.unwrap();
+        let healthy_url = healthy.url().await.to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stalled_url = format!("ws://{}", listener.local_addr().unwrap());
+        let events = {
+            let records = fetcher.events.lock().unwrap();
+            records
+                .iter()
+                .map(|record| {
+                    let account = accounts
+                        .iter()
+                        .find(|a| a.account_id_hex == record.pubkey)
+                        .unwrap();
+                    let keys = fixture
+                        .account_home()
+                        .load_signing_keys(&account.label)
+                        .unwrap();
+                    let mut tags = match record.kind {
+                        KIND_NIP65_RELAY_LIST => vec![Tag::parse(["r", &healthy_url]).unwrap()],
+                        KIND_MARMOT_INBOX_RELAY_LIST => {
+                            vec![Tag::parse(["relay", &healthy_url]).unwrap()]
+                        }
+                        _ => record
+                            .tags
+                            .iter()
+                            .map(|tag| Tag::parse(tag.clone()).unwrap())
+                            .collect(),
+                    };
+                    if record.kind == KIND_NIP65_RELAY_LIST && !stall_handshake {
+                        tags.push(Tag::parse(["r", &stalled_url]).unwrap());
+                    }
+                    EventBuilder::new(Kind::from(record.kind as u16), &record.content)
+                        .tags(tags)
+                        .finalize(&keys)
+                        .unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        fixture.close_storage().unwrap();
+        drop(fixture);
+        let publisher = Client::default();
+        publisher.add_relay(healthy_url.as_str()).await.unwrap();
+        publisher.connect_relay(healthy_url.as_str()).await.unwrap();
+        for event in &events {
+            publisher.send_event(event).await.unwrap();
+        }
+        publisher.shutdown().await;
+
+        let attempted = Arc::new(AtomicBool::new(false));
+        let server = tokio::spawn({
+            let attempted = attempted.clone();
+            async move {
+                let mut sockets = tokio::task::JoinSet::new();
+                loop {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let attempted = attempted.clone();
+                    sockets.spawn(async move {
+                        if stall_handshake {
+                            attempted.store(true, Ordering::Relaxed);
+                            std::future::pending::<()>().await;
+                            drop(stream);
+                        } else if let Ok(mut socket) = accept_async(stream).await {
+                            while let Some(Ok(message)) = socket.next().await {
+                                let Message::Text(text) = message else {
+                                    continue;
+                                };
+                                let request: serde_json::Value =
+                                    serde_json::from_str(&text).unwrap();
+                                if request[0] == "REQ"
+                                    && request.as_array().unwrap()[2..].iter().any(|filter| {
+                                        filter["kinds"].as_array().is_some_and(|kinds| {
+                                            kinds.iter().any(|kind| kind == KIND_NIP65_RELAY_LIST)
+                                        })
+                                    })
+                                {
+                                    attempted.store(true, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        });
+        let mut discovery = vec![healthy_url];
+        if stall_handshake {
+            discovery.push(stalled_url);
+        }
+        let app = crate::MarmotApp::with_relays_and_config(
+            home.path(),
+            discovery,
+            crate::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
+        );
+        let member_refs = accounts
+            .iter()
+            .map(|account| account.account_id_hex.as_str())
+            .collect::<Vec<_>>();
+        let directory = app.directory();
+        let started = Instant::now();
+        let packages = directory.resolve_member_key_packages(&member_refs).await;
+        let elapsed = started.elapsed();
+        server.abort();
+        let _ = server.await;
+        app.close_storage().unwrap();
+
+        assert!(
+            attempted.load(Ordering::Relaxed),
+            "the lookup never reached the stalled relay"
+        );
+        let packages = packages.unwrap();
+        let selected = packages
+            .iter()
+            .map(|package| {
+                cgka_engine::key_package::key_package_metadata(package)
+                    .unwrap()
+                    .credential_identity_hex
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            selected,
+            member_refs.into_iter().map(str::to_owned).collect()
+        );
+        assert!(
+            elapsed < Duration::from_millis(3500),
+            "lookup waited out the stalled relay: {elapsed:?}"
+        );
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn partial_members_stay_fresh() {
     use nostr_directory::error::DirectoryError;
     use transport_nostr_adapter::{KIND_MARMOT_INBOX_RELAY_LIST, KIND_MARMOT_KEY_PACKAGE};
@@ -847,4 +1002,143 @@ async fn a_read_a_relay_left_unfinished_still_selects_and_counts_incomplete() {
     assert!(invited.operation.is_some());
     assert_eq!(counts(Op::MemberKeyPackageRead), (1, 1));
     assert_eq!(counts(Op::MemberKeyPackageRelayRead), (2, 1));
+}
+
+/// The member fixture with `wss://indexer.example` as the deployment's only
+/// discovery indexer: the runtime relays and the member's KeyPackage relay
+/// serve only its KeyPackage, and the indexer serves only its relay lists.
+async fn member_with_relay_lists_only_on_indexer() -> (
+    tempfile::TempDir,
+    crate::MarmotApp,
+    String,
+    std::sync::Arc<crate::tests::MemberResolutionDirectoryFetcher>,
+) {
+    use transport_nostr_adapter::KIND_MARMOT_KEY_PACKAGE;
+
+    let (directory, mut app, accounts, fetcher) =
+        crate::tests::member_resolution_fixture(1, false).await;
+    app.inner_mut().config.deployment.discovery_indexer_relays =
+        vec!["wss://indexer.example".into()];
+    let (packages, relay_lists) = fetcher
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .cloned()
+        .partition::<Vec<_>, _>(|event| event.kind == KIND_MARMOT_KEY_PACKAGE);
+    fetcher.events_by_endpoint.lock().unwrap().extend([
+        ("wss://directory.example".to_owned(), packages.clone()),
+        ("wss://shared.example".to_owned(), packages),
+        ("wss://indexer.example".to_owned(), relay_lists),
+    ]);
+    (directory, app, accounts[0].account_id_hex.clone(), fetcher)
+}
+
+fn asked_indexer_for_relay_lists(fetcher: &crate::tests::MemberResolutionDirectoryFetcher) -> bool {
+    use transport_nostr_adapter::KIND_MARMOT_INBOX_RELAY_LIST;
+
+    fetcher.requests.lock().unwrap().iter().any(|request| {
+        request
+            .endpoints
+            .iter()
+            .any(|endpoint| endpoint.0 == "wss://indexer.example")
+            && request
+                .queries
+                .iter()
+                .any(|query| query.kind == KIND_MARMOT_INBOX_RELAY_LIST)
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// When the runtime relays serve a member's KeyPackage but neither relay
+/// list, resolution reads the deployment's discovery indexers before calling
+/// the member's inbox route missing (mdk#4201).
+async fn member_relay_lists_are_resolved_on_discovery_indexers() {
+    let (_directory, app, account_id, fetcher) = member_with_relay_lists_only_on_indexer().await;
+
+    let prewarm = app
+        .directory()
+        .prewarm_group_member_key_packages(&[account_id.as_str()])
+        .await;
+    assert!(
+        prewarm.is_ok(),
+        "prewarm must read the indexer: {prewarm:?}"
+    );
+    let resolved = app
+        .directory()
+        .resolve_member_key_packages(&[account_id.as_str()])
+        .await
+        .expect("invite resolution must read the indexer");
+    assert_eq!(resolved.len(), 1);
+    assert!(asked_indexer_for_relay_lists(&fetcher));
+    // Indexers do not copy each other: one indexer's NIP-65 list must not
+    // end the wait for another's inbox list.
+    for request in fetcher.requests.lock().unwrap().iter().filter(|request| {
+        request
+            .endpoints
+            .iter()
+            .any(|endpoint| endpoint.0 == "wss://indexer.example")
+    }) {
+        assert_ne!(request, &request.clone().settling(), "{request:?}");
+    }
+    assert!(
+        app.directory()
+            .directory_entry_for_account_id(&account_id)
+            .unwrap()
+            .is_some_and(|entry| entry
+                .relay_lists
+                .inbox
+                .relays
+                .iter()
+                .any(|relay| relay == "wss://shared.example")),
+        "commit-purpose resolution remembers the indexer's inbox list"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// A member whose runtime relays serve its inbox list costs no indexer read.
+async fn discovery_indexers_are_not_read_when_runtime_relays_serve_the_inbox() {
+    let (_directory, mut app, accounts, fetcher) =
+        crate::tests::member_resolution_fixture(1, false).await;
+    app.inner_mut().config.deployment.discovery_indexer_relays =
+        vec!["wss://indexer.example".into()];
+    let account_id = accounts[0].account_id_hex.clone();
+
+    let resolved = app
+        .directory()
+        .resolve_member_key_packages(&[account_id.as_str()])
+        .await
+        .expect("the runtime relays serve the member's lists");
+    assert_eq!(resolved.len(), 1);
+    assert!(!fetcher.requests.lock().unwrap().iter().any(|request| {
+        request
+            .endpoints
+            .iter()
+            .any(|endpoint| endpoint.0 == "wss://indexer.example")
+    }));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// The indexers only add routes: when they do not answer, the member's
+/// verdict is the one the relays that answered support, not a lookup to
+/// retry forever.
+async fn unanswered_indexers_leave_the_answered_relays_verdict() {
+    use nostr_directory::error::DirectoryError;
+
+    let (_directory, app, account_id, fetcher) = member_with_relay_lists_only_on_indexer().await;
+    fetcher.leave_unanswered("wss://indexer.example");
+
+    let error = app
+        .directory()
+        .resolve_member_key_packages(&[account_id.as_str()])
+        .await
+        .expect_err("no relay that answered serves an inbox list");
+    assert!(
+        matches!(
+            &error,
+            DirectoryError::MissingMemberInboxRoute(recipient) if recipient == &account_id
+        ),
+        "{error:?}"
+    );
+    assert!(asked_indexer_for_relay_lists(&fetcher));
 }

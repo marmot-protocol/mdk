@@ -10,9 +10,9 @@ Run from the repository root on macOS or Linux with the repository's Rust toolch
 
 The `marmotkit-native-host` job in [CI](../../.github/workflows/ci.yml) runs this XCTest on macOS, beside the job that runs the Swift subscription-cancellation smoke.
 
-The script builds the debug native library, binding generator, and relay example with `--features cli`, without test-policy timing overrides. It generates Swift from that library and stages a temporary SwiftPM package: `MarmotKit` contains `marmot_uniffi.swift`, the `marmot_uniffiFFI` system-library target contains the generated header and module map renamed to `module.modulemap`, and the test target imports `MarmotKit` and XCTest. Native link flags and the library search environment point at the matching debug library. Generated files stay out of the checkout.
+The script builds the debug native library and relay example separately from the binding generator, without test-policy timing overrides. It generates Swift from that library and stages a temporary SwiftPM package: `MarmotKit` contains `marmot_uniffi.swift`, the `marmot_uniffiFFI` system-library target contains the generated header and module map renamed to `module.modulemap`, and the test target imports `MarmotKit` and XCTest. Native link flags and the library search environment point at the matching debug library. Generated files stay out of the checkout.
 
-[`examples/native-host-relay.rs`](examples/native-host-relay.rs) uses the existing `nostr_relay_builder::MockRelay`, binds a local WebSocket endpoint, and launches the supplied test command with `MDK_SMOKE_RELAY_URL` set to that endpoint. It waits for the child, shuts down the relay, and propagates failures. No public relay or production credential is needed. Initial dependency downloads can still require network access.
+[`examples/native-host-relay.rs`](examples/native-host-relay.rs) uses the existing `nostr_sdk::local_relay::LocalRelay`, binds a local WebSocket endpoint, and launches the supplied test command with `MDK_SMOKE_RELAY_URL` set to that endpoint. It waits for the child, shuts down the relay, and propagates failures. No public relay or production credential is needed. Initial dependency downloads can still require network access.
 
 ## Use the checked Swift test
 

@@ -1,6 +1,8 @@
 #![cfg(feature = "sdk")]
-// Test fixtures dial local relays directly.
-#![allow(clippy::disallowed_methods)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures dial local relays directly"
+)]
 
 //! Subscription behaviour against a relay that enforces the production
 //! per-connection limits (see `support/limit_relay.rs`): at most 200 live
@@ -23,10 +25,9 @@ use cgka_traits::{
 };
 use futures::StreamExt;
 use limit_relay::{LimitConfig, LimitRelay, LimitStats, NegFault, RejectStyle, ReqOutcome, reason};
-use nostr_relay_builder::prelude::{
-    MemoryDatabase, MemoryDatabaseOptions, NostrDatabase, RateLimit,
-};
-use nostr_relay_builder::{LocalRelay, RelayBuilder};
+use nostr_memory::MemoryDatabase;
+use nostr_sdk::local_relay::{LocalRelay, RateLimit};
+use nostr_sdk::prelude::NostrDatabase;
 use nostr_sdk::prelude::{
     Client, ClientMessage, ClientNotification, ErrorKind as SdkErrorKind, Event, EventBuilder,
     Filter, FinalizeEvent, Keys, Kind, RelayMessage, RelayOptions, RelayStatus, RelayUrl,
@@ -68,7 +69,7 @@ enum FixtureNotifications {
 struct Fixture {
     _upstream: LocalRelay,
     upstream_url: String,
-    database: MemoryDatabase,
+    database: Arc<MemoryDatabase>,
     limit: LimitRelay,
     sdk: NostrSdkRelayClient,
     adapter: NostrTransportAdapter,
@@ -93,22 +94,20 @@ impl Fixture {
     }
 
     async fn with_forwarder(config: LimitConfig, notifications: FixtureNotifications) -> Self {
-        let database = MemoryDatabase::with_opts(MemoryDatabaseOptions {
-            events: true,
-            max_events: Some(RETAINED_EVENT_CAPACITY),
-        });
+        let database = Arc::new(MemoryDatabase::bounded(
+            std::num::NonZeroUsize::new(RETAINED_EVENT_CAPACITY).unwrap(),
+        ));
         // The limit proxy owns the 500 clamp; lift the upstream's own default
         // per-filter limit (also 500) so the clamp can be switched off.
-        let upstream = LocalRelay::new(
-            RelayBuilder::default()
-                .database(database.clone())
-                // Backlog publication must not hit the upstream's 60/min default.
-                .rate_limit(RateLimit {
-                    notes_per_minute: RETAINED_EVENT_CAPACITY as u32,
-                    ..RateLimit::default()
-                })
-                .default_filter_limit(100_000),
-        );
+        let upstream = LocalRelay::builder()
+            .database(database.clone())
+            // Backlog publication must not hit the upstream's 60/min default.
+            .rate_limit(RateLimit {
+                notes_per_minute: RETAINED_EVENT_CAPACITY as u32,
+                ..RateLimit::default()
+            })
+            .max_filter_limit(100_000)
+            .build();
         upstream.run().await.unwrap();
         let upstream_url = upstream.url().await.to_string();
         let limit = LimitRelay::start(upstream_url.clone(), config).await;
@@ -155,10 +154,7 @@ impl Fixture {
                 .tags([Tag::custom("h", [hex::encode(route(index))])])
                 .finalize(&keys)
                 .unwrap();
-            self.database
-                .save_event(&serde_json::from_str(event.as_json().as_str()).unwrap())
-                .await
-                .unwrap();
+            self.database.save_event(&event).await.unwrap();
         }
     }
 
@@ -458,10 +454,7 @@ async fn store_timed_events(database: &MemoryDatabase, count: usize) {
             ))
             .finalize(&keys)
             .unwrap();
-        database
-            .save_event(&serde_json::from_str(event.as_json().as_str()).unwrap())
-            .await
-            .unwrap();
+        database.save_event(&event).await.unwrap();
     }
 }
 
@@ -1031,7 +1024,7 @@ async fn queued_eose_after_reconnect() {
 async fn sdk_late_replay_proof(stored: usize) {
     const START: u64 = 1_700_000_000;
     let fx = Fixture::with_forwarder(LimitConfig::default(), FixtureNotifications::Manual).await;
-    let empty = LocalRelay::new(RelayBuilder::default());
+    let empty = LocalRelay::builder().build();
     empty.run().await.unwrap();
     let a = empty.url().await.to_string();
     let b = fx.limit.url();
@@ -1068,10 +1061,7 @@ async fn sdk_late_replay_proof(stored: usize) {
             ))
             .finalize(&keys)
             .unwrap();
-        fx.database
-            .save_event(&serde_json::from_str(event.as_json().as_str()).unwrap())
-            .await
-            .unwrap();
+        fx.database.save_event(&event).await.unwrap();
         expected.push(
             transport_nostr_peeler::NostrTransportEvent::from_nostr_event(&event)
                 .unwrap()
@@ -1326,8 +1316,10 @@ async fn banned_relay(sdk: &NostrSdkRelayClient) -> String {
     url
 }
 
-// Fields are read through `Debug` in the failure messages.
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "fields are read only through `Debug` in the failure messages"
+)]
 #[derive(Debug)]
 struct LeakCheck {
     /// Live REQs once a clean activation of G groups settles.
@@ -1810,10 +1802,7 @@ async fn delayed_relay_returns_history() {
             .finalize(&keys)
             .unwrap();
         expected.insert((event.id.to_hex(), event.content.clone()));
-        fx.database
-            .save_event(&serde_json::from_str(event.as_json().as_str()).unwrap())
-            .await
-            .unwrap();
+        fx.database.save_event(&event).await.unwrap();
     }
     fx.limit.set_client_delay(Duration::from_millis(1_200));
     let (end, events) = run_compare_pass(&fx, &url, SETTLE_TIMEOUT, SETTLE_TIMEOUT).await;
@@ -1858,10 +1847,7 @@ async fn neg_waits_cancel_and_isolate() {
         .finalize(&Keys::generate())
         .unwrap();
     let expected = (event.id.to_hex(), event.content.clone());
-    fx.database
-        .save_event(&serde_json::from_str(event.as_json().as_str()).unwrap())
-        .await
-        .unwrap();
+    fx.database.save_event(&event).await.unwrap();
     fx.limit.set_neg_fault(NegFault::SilentOpen);
     let mut owners = Vec::new();
     for index in 0..8 {
@@ -2435,10 +2421,7 @@ async fn assert_replay_before_live(mode: OrderedReplay) {
             .finalize(&keys)
             .unwrap();
         expected.push((timestamp, event.id.to_bytes()));
-        fx.database
-            .save_event(&serde_json::from_str(event.as_json().as_str()).unwrap())
-            .await
-            .unwrap();
+        fx.database.save_event(&event).await.unwrap();
     }
     expected.sort_unstable();
     let url = fx.limit.url();
@@ -2600,10 +2583,7 @@ async fn store_events_at(database: &MemoryDatabase, timestamps: impl IntoIterato
             .custom_created_at(nostr_sdk::prelude::Timestamp::from_secs(created_at))
             .finalize(&keys)
             .unwrap();
-        database
-            .save_event(&serde_json::from_str(event.as_json().as_str()).unwrap())
-            .await
-            .unwrap();
+        database.save_event(&event).await.unwrap();
     }
 }
 

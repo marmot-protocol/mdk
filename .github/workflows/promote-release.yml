@@ -1,8 +1,8 @@
 name: Promote RC to Stable
 
 # One-click promotion of a verified SemVer RC (`X.Y.Z-rc.N`) to a formal MDK
-# Stable cohort release (`vX.Y.Z`, `marmotkit-vX.Y.Z`, `marmotc-vX.Y.Z`,
-# `wn-agent-vX.Y.Z`). Stamps ONLY release metadata onto the RC's exact verified
+# Stable cohort release (`vX.Y.Z`, `marmotkit-vX.Y.Z`, `marmotc-vX.Y.Z`).
+# Stamps ONLY release metadata onto the RC's exact verified
 # `source_sha`, enforces a fail-closed metadata-only diff guard, skips all
 # test/simulator/hardening re-runs, builds final Stable bundles in parallel,
 # publishes the cohort, updates `rc-meta:stable/latest.json`, and opens a
@@ -72,7 +72,7 @@ jobs:
           RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
         run: |
           if [[ -z "${RELEASE_TOKEN:-}" ]]; then
-            echo "error: live Stable promotion requires secrets.RELEASE_TOKEN (for ruleset-protected formal tags and triggering Required CI on the sync PR)" >&2
+            echo "error: live Stable promotion requires secrets.RELEASE_TOKEN (with workflow scope, for ruleset-protected formal tags, creating release refs across workflow diffs, and triggering Required CI on the sync PR)" >&2
             exit 1
           fi
 
@@ -123,7 +123,6 @@ jobs:
             git diff --check
             python3 scripts/check_binding_docs.py --release-version "$STABLE_VERSION"
             python3 scripts/changelog.py check --none-pending
-            ./scripts/check_agent_install_docs.sh
             python3 scripts/check_install_example_sha256.py
           )
           cp "release-source/docs/release/${STABLE_VERSION}.md" "$RUNNER_TEMP/release-notes.md"
@@ -134,6 +133,7 @@ jobs:
           name: promote-notes-${{ steps.plan.outputs.stable_version }}
           path: ${{ runner.temp }}/release-notes.md
           if-no-files-found: error
+          overwrite: true
           retention-days: 14
 
       - name: Push GitHub-signed release commit to release branch
@@ -141,6 +141,7 @@ jobs:
         if: ${{ !inputs.dry_run }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REF_GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
           RC_VERSION: ${{ steps.plan.outputs.rc_version }}
           STABLE_VERSION: ${{ steps.plan.outputs.stable_version }}
           SOURCE_SHA: ${{ steps.plan.outputs.source_sha }}
@@ -183,24 +184,9 @@ jobs:
     secrets:
       stage_token: ${{ secrets.RELEASE_TOKEN }}
 
-  wn-agent:
-    name: Build Stable wn-agent
-    needs: prepare
-    if: success() && !inputs.dry_run
-    permissions:
-      actions: read
-      contents: write
-    uses: ./.github/workflows/wn-agent-binaries.yml
-    with:
-      source_sha: ${{ needs.prepare.outputs.release_commit_sha }}
-      build_only: false
-      release_version: ${{ needs.prepare.outputs.stable_version }}
-    secrets:
-      stage_token: ${{ secrets.RELEASE_TOKEN }}
-
   publish:
     name: Publish Stable cohort
-    needs: [prepare, marmotkit, marmotc, wn-agent]
+    needs: [prepare, marmotkit, marmotc]
     if: success() && !inputs.dry_run
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -259,6 +245,7 @@ jobs:
       - name: Open signed docs and next-dev sync PR back to master
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REF_GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
           PR_GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
           STABLE_VERSION: ${{ needs.prepare.outputs.stable_version }}
           RC_VERSION: ${{ needs.prepare.outputs.rc_version }}
