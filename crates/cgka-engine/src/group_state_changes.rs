@@ -143,20 +143,15 @@ mod tests {
 
     #[test]
     fn profile_changes_omits_previous_name_when_absent_or_blank() {
-        assert_eq!(
-            profile_changes(None, Some("new"), &[None], &[None]),
-            vec![GroupStateChange::GroupRenamed {
-                name: "new".to_owned(),
-                previous_name: None,
-            }]
-        );
-        assert_eq!(
-            profile_changes(Some(""), Some("new"), &[None], &[None]),
-            vec![GroupStateChange::GroupRenamed {
-                name: "new".to_owned(),
-                previous_name: None,
-            }]
-        );
+        for previous in [None, Some("")] {
+            assert_eq!(
+                profile_changes(previous, Some("new"), &[None], &[None]),
+                vec![GroupStateChange::GroupRenamed {
+                    name: "new".to_owned(),
+                    previous_name: None,
+                }]
+            );
+        }
     }
 
     #[test]
@@ -166,27 +161,19 @@ mod tests {
 
     #[test]
     fn message_retention_changes_report_old_and_new_seconds() {
-        assert_eq!(
-            message_retention_changes(None, Some(60)),
-            vec![GroupStateChange::MessageRetentionChanged {
-                old_seconds: 0,
-                new_seconds: 60,
-            }]
-        );
-        assert_eq!(
-            message_retention_changes(Some(60), None),
-            vec![GroupStateChange::MessageRetentionChanged {
-                old_seconds: 60,
-                new_seconds: 0,
-            }]
-        );
-        assert_eq!(
-            message_retention_changes(Some(60), Some(120)),
-            vec![GroupStateChange::MessageRetentionChanged {
-                old_seconds: 60,
-                new_seconds: 120,
-            }]
-        );
+        for (before, after, old_seconds, new_seconds) in [
+            (None, Some(60), 0, 60),
+            (Some(60), None, 60, 0),
+            (Some(60), Some(120), 60, 120),
+        ] {
+            assert_eq!(
+                message_retention_changes(before, after),
+                vec![GroupStateChange::MessageRetentionChanged {
+                    old_seconds,
+                    new_seconds
+                }]
+            );
+        }
         assert!(message_retention_changes(None, None).is_empty());
         assert!(message_retention_changes(Some(60), Some(60)).is_empty());
     }

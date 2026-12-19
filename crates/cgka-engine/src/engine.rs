@@ -1846,15 +1846,26 @@ impl<S: StorageProvider> Engine<S> {
         self.read_welcome_audit_facts(&seal.local_id, Some(&seal.message))
     }
 
+    fn message_if_stored(&self, id: &MessageId) -> Result<Option<MessageRecord>, EngineError> {
+        match self.storage.get_message(id) {
+            Ok(record) => Ok(Some(record)),
+            Err(StorageError::NotFound) => Ok(None),
+            Err(error) => Err(EngineError::Storage(error)),
+        }
+    }
+
+    fn decode_stored_payload(record: &MessageRecord) -> Result<StoredMessagePayload, EngineError> {
+        StoredMessagePayload::decode(&record.payload)
+            .map_err(|e| EngineError::Backend(format!("stored payload decode: {e}")))
+    }
+
     fn read_welcome_audit_facts(
         &self,
         id: &MessageId,
         sealed: Option<&TransportMessage>,
     ) -> Result<Option<OutboundWelcomeAuditFacts>, EngineError> {
-        let record = match self.storage.get_message(id) {
-            Ok(record) => record,
-            Err(StorageError::NotFound) => return Ok(None),
-            Err(error) => return Err(error.into()),
+        let Some(record) = self.message_if_stored(id)? else {
+            return Ok(None);
         };
         let payload = StoredMessagePayload::decode(&record.payload)
             .map_err(|error| EngineError::Serialize(format!("{error:?}")))?;
@@ -1987,13 +1998,10 @@ impl<S: StorageProvider> Engine<S> {
         &self,
         id: &MessageId,
     ) -> Result<Option<Vec<u8>>, EngineError> {
-        let record = match self.storage.get_message(id) {
-            Ok(record) => record,
-            Err(StorageError::NotFound) => return Ok(None),
-            Err(error) => return Err(EngineError::Storage(error)),
+        let Some(record) = self.message_if_stored(id)? else {
+            return Ok(None);
         };
-        let payload = StoredMessagePayload::decode(&record.payload)
-            .map_err(|e| EngineError::Backend(format!("stored payload decode: {e}")))?;
+        let payload = Self::decode_stored_payload(&record)?;
         Ok(payload.welcome_rewrap_material().map(<[u8]>::to_vec))
     }
 
@@ -2586,49 +2594,19 @@ impl<S: StorageProvider> Engine<S> {
         error: EngineError,
     ) -> Result<IngestOutcome, EngineError> {
         self.last_ingest_left_object_unpersisted = false;
-        let mut context = self.ingest_audit_context(None);
+        let context = self.ingest_audit_context(None);
         if let Ok(Some(crate::message_processor::RecordedIngest::Outcome(recorded))) =
             self.recorded_ingest(msg)
             && crate::message_processor::is_ignored_replay(&recorded)
         {
-            let outcome_event = crate::audit_helpers::ingest_outcome_event(
-                hex::encode(msg.id.as_slice()),
-                &recorded,
-            );
-            let group_ref = crate::audit_helpers::ingest_outcome_group_ref(&recorded);
-            self.recorder.record(AuditRecord {
-                group_ref,
-                context: Some(context),
-                kind: outcome_event,
-            });
-            return Ok(recorded);
+            let result = Ok(recorded);
+            self.record_ingest_result(msg, context, &result);
+            return result;
         }
         self.record_ingest_entry(msg, &context);
         let content_id = peeled.and_then(|p| crate::welcome_content::WelcomeContentId::of(p).ok());
         let result = self.welcome_join_outcome(msg, content_id, peeled, Err(error));
-        let msg_id_hex = hex::encode(msg.id.as_slice());
-        match &result {
-            Ok(outcome) => {
-                let group_ref = crate::audit_helpers::ingest_outcome_group_ref(outcome);
-                self.recorder.record(AuditRecord {
-                    group_ref,
-                    context: Some(context),
-                    kind: crate::audit_helpers::ingest_outcome_event(msg_id_hex, outcome),
-                });
-            }
-            Err(err) => {
-                context.engine = Some(self.audit_engine_context_snapshot());
-                self.audit_with_context(
-                    None,
-                    Some(context),
-                    AuditEventKind::IngestError {
-                        msg_id: msg_id_hex,
-                        error_kind: crate::audit_helpers::engine_error_kind(err).to_string(),
-                        detail: crate::audit_helpers::engine_error_detail(err),
-                    },
-                );
-            }
-        }
+        self.record_ingest_result(msg, context, &result);
         result
     }
 
@@ -2660,12 +2638,8 @@ impl<S: StorageProvider> Engine<S> {
         let operation_id = self.next_audit_operation_id();
         AuditEventContext {
             operation_id: Some(operation_id),
-            human_action: None,
             transport: transport_context,
-            engine: None,
-            group: None,
-            convergence: None,
-            source: None,
+            ..Default::default()
         }
     }
 
@@ -2675,7 +2649,7 @@ impl<S: StorageProvider> Engine<S> {
     fn audited_ingest<'msg>(
         &mut self,
         msg: &'msg TransportMessage,
-        mut context: AuditEventContext,
+        context: AuditEventContext,
         entry: IngestEntry,
         unsealed: Option<
             Result<cgka_traits::ingest::PeeledMessage, cgka_traits::error::PeelerError>,
@@ -2717,8 +2691,18 @@ impl<S: StorageProvider> Engine<S> {
         {
             self.record_ingest_entry(msg, &context);
         }
+        self.record_ingest_result(msg, context, &result);
+        result.map(AuditedIngest::Complete)
+    }
+
+    fn record_ingest_result(
+        &self,
+        msg: &TransportMessage,
+        mut context: AuditEventContext,
+        result: &Result<IngestOutcome, EngineError>,
+    ) {
         let msg_id_hex = hex::encode(msg.id.as_slice());
-        match &result {
+        match result {
             Ok(outcome) => {
                 let group_ref = crate::audit_helpers::ingest_outcome_group_ref(outcome);
                 self.recorder.record(AuditRecord {
@@ -2740,7 +2724,6 @@ impl<S: StorageProvider> Engine<S> {
                 );
             }
         }
-        result.map(AuditedIngest::Complete)
     }
 
     /// The rows that open an inbound message's evidence. The transport wire
@@ -3141,10 +3124,7 @@ impl<S: StorageProvider> Engine<S> {
         welcome_check: Option<&dyn cgka_traits::WelcomeSizeCheck>,
         context: Option<AuditEventContext>,
     ) -> Result<(GroupId, SendResult), EngineError> {
-        let operation_id = self.next_audit_operation_id();
-        let mut context = context.unwrap_or_default();
-        context.operation_id = Some(operation_id);
-        context.engine = Some(self.audit_engine_context_snapshot());
+        let context = self.create_group_audit_context(context);
         self.audit_with_context(
             None,
             Some(context.clone()),
@@ -3167,41 +3147,7 @@ impl<S: StorageProvider> Engine<S> {
             chosen,
             welcome_check,
         );
-        match &result {
-            Ok((group_id, send_result)) => {
-                let mut outcome_context = context.clone();
-                outcome_context.group = engine.audit_group_context_snapshot(group_id);
-                engine.audit_group_with_context(
-                    group_id,
-                    outcome_context.clone(),
-                    crate::audit_helpers::create_group_outcome_event(send_result),
-                );
-                for (msg_id, expectation) in
-                    engine.recipient_expectation_records(group_id, send_result)
-                {
-                    engine.audit_group_with_context(
-                        group_id,
-                        outcome_context.clone(),
-                        AuditEventKind::RecipientExpectation {
-                            msg_id,
-                            expectation,
-                        },
-                    );
-                }
-                engine.audit_group_context(group_id, "create_group");
-            }
-            Err(err) => {
-                engine.audit_with_context(
-                    None,
-                    Some(context),
-                    AuditEventKind::CreateGroupError {
-                        error_kind: crate::audit_helpers::engine_error_kind(err).to_string(),
-                        detail: crate::audit_helpers::engine_error_detail(err),
-                    },
-                );
-            }
-        }
-        drop(engine);
+        engine.record_create_group_result(context, &result);
         result
     }
 
@@ -3225,25 +3171,41 @@ impl<S: StorageProvider> Engine<S> {
         welcome_check: Option<&dyn cgka_traits::WelcomeSizeCheck>,
         context: Option<AuditEventContext>,
     ) -> Result<(GroupId, SendResult), EngineError> {
-        let operation_id = self.next_audit_operation_id();
-        let mut context = context.unwrap_or_default();
-        context.operation_id = Some(operation_id);
-        context.engine = Some(self.audit_engine_context_snapshot());
+        let context = self.create_group_audit_context(context);
         let mut engine = OperationAuditScope::enter(self, context.clone());
         let result = engine.do_commit_prepared_founding_create(prepared, welcome_check);
-        match &result {
+        engine.record_create_group_result(context, &result);
+        result
+    }
+
+    fn create_group_audit_context(
+        &mut self,
+        context: Option<AuditEventContext>,
+    ) -> AuditEventContext {
+        let mut context = context.unwrap_or_default();
+        context.operation_id = Some(self.next_audit_operation_id());
+        context.engine = Some(self.audit_engine_context_snapshot());
+        context
+    }
+
+    fn record_create_group_result(
+        &self,
+        context: AuditEventContext,
+        result: &Result<(GroupId, SendResult), EngineError>,
+    ) {
+        match result {
             Ok((group_id, send_result)) => {
-                let mut outcome_context = context.clone();
-                outcome_context.group = engine.audit_group_context_snapshot(group_id);
-                engine.audit_group_with_context(
+                let mut outcome_context = context;
+                outcome_context.group = self.audit_group_context_snapshot(group_id);
+                self.audit_group_with_context(
                     group_id,
                     outcome_context.clone(),
                     crate::audit_helpers::create_group_outcome_event(send_result),
                 );
                 for (msg_id, expectation) in
-                    engine.recipient_expectation_records(group_id, send_result)
+                    self.recipient_expectation_records(group_id, send_result)
                 {
-                    engine.audit_group_with_context(
+                    self.audit_group_with_context(
                         group_id,
                         outcome_context.clone(),
                         AuditEventKind::RecipientExpectation {
@@ -3252,10 +3214,10 @@ impl<S: StorageProvider> Engine<S> {
                         },
                     );
                 }
-                engine.audit_group_context(group_id, "create_group");
+                self.audit_group_context(group_id, "create_group");
             }
             Err(err) => {
-                engine.audit_with_context(
+                self.audit_with_context(
                     None,
                     Some(context),
                     AuditEventKind::CreateGroupError {
@@ -3265,9 +3227,8 @@ impl<S: StorageProvider> Engine<S> {
                 );
             }
         }
-        drop(engine);
-        result
     }
+
     /// Compute per-message recipient expectations for a completed send/create,
     /// derived from authenticated membership: the main message (commit, app
     /// message, or proposal) targets all OTHER current group members, each
@@ -4197,22 +4158,19 @@ impl<S: StorageProvider> Engine<S> {
             let evolutions = maintenance
                 .list_group_evolutions_for_group(group_id)
                 .map_err(|_| GroupHydrationQuarantineReason::PendingCommitRecoveryFailed)?;
-            let preparing: Vec<_> = evolutions
-                .iter()
-                .filter(|evolution| {
-                    evolution.phase == GroupEvolutionPhase::Preparing
-                        && matches!(
-                            &evolution.semantic,
-                            GroupEvolutionSemantic::RecoverMembers { .. }
-                        )
-                })
-                .collect();
-            if !preparing.is_empty() {
+            let mut preparing = evolutions.iter().filter(|evolution| {
+                evolution.phase == GroupEvolutionPhase::Preparing
+                    && matches!(
+                        &evolution.semantic,
+                        GroupEvolutionSemantic::RecoverMembers { .. }
+                    )
+            });
+            if let Some(recovery) = preparing.next() {
                 let own_leaf_hash = mls_group
                     .own_leaf_node()
                     .and_then(|leaf| leaf.tls_serialize_detached().ok())
                     .map(|leaf| Sha256::digest(leaf).to_vec());
-                if preparing.len() != 1
+                if preparing.next().is_some()
                     || durable_pending_fanout.is_some()
                     || evolutions.iter().any(|evolution| {
                         matches!(
@@ -4224,15 +4182,15 @@ impl<S: StorageProvider> Engine<S> {
                         ) || (evolution.source_epoch == EpochId(mls_group.epoch().as_u64())
                             && evolution.own_leaf_before_hash == own_leaf_hash))
                     })
-                    || preparing[0].source_epoch != EpochId(mls_group.epoch().as_u64())
-                    || preparing[0].own_leaf_before_hash != own_leaf_hash
+                    || recovery.source_epoch != EpochId(mls_group.epoch().as_u64())
+                    || recovery.own_leaf_before_hash != own_leaf_hash
                 {
                     return Err(GroupHydrationQuarantineReason::PendingCommitRecoveryFailed);
                 }
                 crate::maintenance::rollback_recovery_stage(
                     self.storage.as_ref(),
                     group_id,
-                    &preparing[0].id,
+                    &recovery.id,
                 )
                 .map_err(|_| GroupHydrationQuarantineReason::PendingCommitRecoveryFailed)?;
                 #[expect(
@@ -4342,16 +4300,12 @@ impl<S: StorageProvider> Engine<S> {
             })
         });
         let unpublished_staged_self_remove = mls_group.pending_commit().is_some_and(|staged| {
-            let mut saw_self_remove = false;
-            let all_self_remove = staged.queued_proposals().all(|queued| {
-                if matches!(queued.proposal(), openmls::prelude::Proposal::SelfRemove) {
-                    saw_self_remove = true;
-                    true
-                } else {
-                    false
-                }
-            });
-            if !saw_self_remove || !all_self_remove {
+            let mut proposals = staged.queued_proposals().peekable();
+            if proposals.peek().is_none()
+                || !proposals.all(|queued| {
+                    matches!(queued.proposal(), openmls::prelude::Proposal::SelfRemove)
+                })
+            {
                 return false;
             }
             let source_epoch = EpochId(mls_group.epoch().as_u64());
@@ -4728,8 +4682,8 @@ impl<S: StorageProvider> Engine<S> {
         group_id: &GroupId,
         mls_group: &openmls::group::MlsGroup,
     ) -> Result<bool, GroupHydrationQuarantineReason> {
-        use cgka_traits::maintenance::GroupEvolutionPhase;
-        use cgka_traits::message::StoredMessagePayload;
+        use GroupHydrationQuarantineReason::PendingCommitRecoveryFailed;
+        use cgka_traits::maintenance::{GroupEvolutionPhase, GroupEvolutionSemantic};
 
         let Some(maintenance) = self.storage.maintenance_storage() else {
             return Ok(false);
@@ -4741,18 +4695,18 @@ impl<S: StorageProvider> Engine<S> {
             .map(|leaf| Sha256::digest(leaf).to_vec());
         let evolutions = maintenance
             .list_group_evolutions_for_group(group_id)
-            .map_err(|_| GroupHydrationQuarantineReason::PendingCommitRecoveryFailed)?;
+            .map_err(|_| PendingCommitRecoveryFailed)?;
         if evolutions.iter().any(|evolution| {
             matches!(
                 &evolution.semantic,
-                cgka_traits::maintenance::GroupEvolutionSemantic::RecoverMembers { .. }
+                GroupEvolutionSemantic::RecoverMembers { .. }
             ) && matches!(
                 evolution.phase,
                 GroupEvolutionPhase::Prepared | GroupEvolutionPhase::Attempting
             ) && (evolution.source_epoch != source_epoch
                 || evolution.own_leaf_before_hash != own_leaf_hash)
         }) {
-            return Err(GroupHydrationQuarantineReason::PendingCommitRecoveryFailed);
+            return Err(PendingCommitRecoveryFailed);
         }
         let evolution = evolutions.into_iter().rev().find(|evolution| {
             evolution.source_epoch == source_epoch
@@ -4767,17 +4721,17 @@ impl<S: StorageProvider> Engine<S> {
         };
         let is_recovery = matches!(
             &evolution.semantic,
-            cgka_traits::maintenance::GroupEvolutionSemantic::RecoverMembers { .. }
+            GroupEvolutionSemantic::RecoverMembers { .. }
         );
         let Some(message_id) = evolution.signed_message_id.clone() else {
             if is_recovery {
-                return Err(GroupHydrationQuarantineReason::PendingCommitRecoveryFailed);
+                return Err(PendingCommitRecoveryFailed);
             }
             return Ok(false);
         };
         let recovery_failed = || {
             if is_recovery {
-                return Err(GroupHydrationQuarantineReason::PendingCommitRecoveryFailed);
+                return Err(PendingCommitRecoveryFailed);
             }
             tracing::warn!(
                 target: "cgka_engine::maintenance",
@@ -4786,98 +4740,74 @@ impl<S: StorageProvider> Engine<S> {
             );
             Ok(false)
         };
-        let record = match self.storage.get_message(&message_id) {
-            Ok(record) => record,
-            Err(_) => return recovery_failed(),
-        };
-        let payload = match StoredMessagePayload::decode(&record.payload) {
-            Ok(payload) => payload,
-            Err(_) => return recovery_failed(),
-        };
-        let Some(exact_message) = payload.as_exact_transport().cloned() else {
+        let Ok(record) = self.storage.get_message(&message_id) else {
             return recovery_failed();
         };
-        if payload.as_openmls_wire().is_none() {
+        let Ok(payload) = StoredMessagePayload::decode(&record.payload) else {
+            return recovery_failed();
+        };
+        let Some(exact_message) = payload.as_exact_transport() else {
+            return recovery_failed();
+        };
+        if payload.as_openmls_wire().is_none() || mls_group.pending_commit().is_none() {
             return recovery_failed();
         }
-        if mls_group.pending_commit().is_none() {
-            return recovery_failed();
-        }
-        let welcomes = if is_recovery {
-            match self.unsealed_welcomes_for_evolution(group_id, source_epoch, &message_id) {
-                Ok(welcomes) => welcomes,
-                Err(_) => return recovery_failed(),
+        let welcomes = if let GroupEvolutionSemantic::RecoverMembers { request_ids, .. } =
+            &evolution.semantic
+        {
+            let welcomes = self
+                .unsealed_welcomes_for_evolution(group_id, source_epoch, &message_id)
+                .map_err(|_| PendingCommitRecoveryFailed)?;
+            if welcomes.len() != request_ids.len() {
+                return Err(PendingCommitRecoveryFailed);
             }
+            welcomes
         } else {
             Vec::new()
         };
-        if let cgka_traits::maintenance::GroupEvolutionSemantic::RecoverMembers {
-            request_ids, ..
-        } = &evolution.semantic
-            && welcomes.len() != request_ids.len()
-        {
-            return Err(GroupHydrationQuarantineReason::PendingCommitRecoveryFailed);
-        }
 
         self.epoch_manager
             .set_stable(group_id.clone(), source_epoch);
-        if is_recovery {
-            let pending = evolution
-                .pending_ref
-                .ok_or(GroupHydrationQuarantineReason::PendingCommitRecoveryFailed)?;
+        let handle = StagedCommitHandle::from_bytes(group_id.as_slice().to_vec());
+        let kind = crate::epoch_manager::PendingKind::GroupEvolution;
+        let mut evolution = evolution;
+        let pending = if is_recovery {
+            let pending = evolution.pending_ref.ok_or(PendingCommitRecoveryFailed)?;
             self.epoch_manager
                 .restore_pending(
                     group_id.clone(),
                     source_epoch,
                     evolution.target_epoch,
-                    cgka_traits::engine_state::StagedCommitHandle::from_bytes(
-                        group_id.as_slice().to_vec(),
-                    ),
+                    handle,
                     pending,
-                    crate::epoch_manager::PendingKind::GroupEvolution,
+                    kind,
                 )
-                .map_err(|_| GroupHydrationQuarantineReason::PendingCommitRecoveryFailed)?;
-            self.track_pending_origin_commit(pending, message_id);
-            self.auto_publish_buf.push_back(cgka_traits::AutoPublish {
-                msg: exact_message,
-                welcomes,
-                pending,
-            });
-            self.audit_group(
-                group_id,
-                crate::audit_helpers::epoch_state_changed_event(
-                    None,
-                    "pending_publish",
-                    evolution.target_epoch,
-                    "hydrate_durable_group_evolution",
-                    Some(pending),
-                    Some("group_evolution"),
-                ),
-            );
-            return Ok(true);
-        }
-        let prepared_pending = match self.epoch_manager.prepare_pending(
-            group_id.clone(),
-            source_epoch,
-            evolution.target_epoch,
-            cgka_traits::engine_state::StagedCommitHandle::from_bytes(group_id.as_slice().to_vec()),
-            crate::epoch_manager::PendingKind::GroupEvolution,
-            None,
-        ) {
-            Ok(prepared) => prepared,
-            Err(EngineError::InvalidTransition(_)) => return recovery_failed(),
-            Err(_) => return Err(GroupHydrationQuarantineReason::PendingCommitRecoveryFailed),
+                .map_err(|_| PendingCommitRecoveryFailed)?;
+            pending
+        } else {
+            let prepared_pending = match self.epoch_manager.prepare_pending(
+                group_id.clone(),
+                source_epoch,
+                evolution.target_epoch,
+                handle,
+                kind,
+                None,
+            ) {
+                Ok(prepared) => prepared,
+                Err(EngineError::InvalidTransition(_)) => return recovery_failed(),
+                Err(_) => return Err(PendingCommitRecoveryFailed),
+            };
+            let pending = prepared_pending.pending_ref();
+            evolution.pending_ref = Some(pending);
+            if maintenance.put_group_evolution(&evolution).is_err() {
+                return recovery_failed();
+            }
+            self.epoch_manager.commit_pending(prepared_pending);
+            pending
         };
-        let pending = prepared_pending.pending_ref();
-        let mut evolution = evolution;
-        evolution.pending_ref = Some(pending);
-        if maintenance.put_group_evolution(&evolution).is_err() {
-            return recovery_failed();
-        }
-        self.epoch_manager.commit_pending(prepared_pending);
         self.track_pending_origin_commit(pending, message_id);
         self.auto_publish_buf.push_back(cgka_traits::AutoPublish {
-            msg: exact_message,
+            msg: exact_message.clone(),
             welcomes,
             pending,
         });
@@ -4895,15 +4825,12 @@ impl<S: StorageProvider> Engine<S> {
         Ok(true)
     }
 
-    /// Load only the current source epoch's still-staged delivery artifacts,
-    /// linked to the immutable commit being resumed. They remain unavailable
-    /// to standalone Welcome delivery until that commit is confirmed.
-    fn staged_welcomes_for_evolution(
+    fn collect_evolution_welcomes<T>(
         &self,
         group_id: &GroupId,
         source_epoch: EpochId,
-        origin_commit_id: &MessageId,
-    ) -> Result<Vec<TransportMessage>, EngineError> {
+        select: impl Fn(StoredMessagePayload) -> Result<Option<T>, EngineError>,
+    ) -> Result<Vec<T>, EngineError> {
         let mut welcomes = Vec::new();
         for record in
             self.storage
@@ -4914,15 +4841,8 @@ impl<S: StorageProvider> Engine<S> {
             }
             let payload = StoredMessagePayload::decode(&record.payload)
                 .map_err(|error| EngineError::Serialize(format!("{error:?}")))?;
-            if let StoredMessagePayload::StagedInviteWelcome {
-                message,
-                origin_commit_id: staged_origin,
-                ..
-            } = payload
-                && staged_origin == *origin_commit_id
-                && matches!(message.envelope, TransportEnvelope::Welcome { .. })
-            {
-                welcomes.push(message);
+            if let Some(welcome) = select(payload)? {
+                welcomes.push(welcome);
             }
         }
         Ok(welcomes)
@@ -4940,34 +4860,20 @@ impl<S: StorageProvider> Engine<S> {
         source_epoch: EpochId,
         origin_commit_id: &MessageId,
     ) -> Result<Vec<cgka_traits::engine::OutboundWelcome>, EngineError> {
-        let mut welcomes = Vec::new();
-        for record in
-            self.storage
-                .list_messages_in_states(group_id, &[MessageState::Sent], source_epoch)?
-        {
-            if record.epoch != source_epoch {
-                continue;
-            }
-            let payload = StoredMessagePayload::decode(&record.payload)
-                .map_err(|error| EngineError::Serialize(format!("{error:?}")))?;
-            match payload {
-                StoredMessagePayload::UnsealedWelcome {
-                    welcome,
-                    origin: cgka_traits::message::UnsealedWelcomeOrigin::StagedCommit(origin),
-                    ..
-                } if origin == *origin_commit_id => welcomes.push(welcome),
-                StoredMessagePayload::StagedInviteWelcome {
-                    origin_commit_id: origin,
-                    ..
-                } if origin == *origin_commit_id => {
-                    return Err(EngineError::Backend(
-                        "recovery Welcomes sealed before upgrade without a fanout".into(),
-                    ));
-                }
-                _ => {}
-            }
-        }
-        Ok(welcomes)
+        self.collect_evolution_welcomes(group_id, source_epoch, |payload| match payload {
+            StoredMessagePayload::UnsealedWelcome {
+                welcome,
+                origin: UnsealedWelcomeOrigin::StagedCommit(origin),
+                ..
+            } if origin == *origin_commit_id => Ok(Some(welcome)),
+            StoredMessagePayload::StagedInviteWelcome {
+                origin_commit_id: origin,
+                ..
+            } if origin == *origin_commit_id => Err(EngineError::Backend(
+                "recovery Welcomes sealed before upgrade without a fanout".into(),
+            )),
+            _ => Ok(None),
+        })
     }
 
     fn leave_request_to_restore_on_hydrate(
@@ -6232,8 +6138,7 @@ impl<S: StorageProvider> Engine<S> {
                 "stored message is not an outbound sent record".into(),
             ));
         }
-        let payload = StoredMessagePayload::decode(&record.payload)
-            .map_err(|e| EngineError::Backend(format!("stored payload decode: {e}")))?;
+        let payload = Self::decode_stored_payload(&record)?;
         if self.welcome_origin_state(&record.group_id, &payload)? != MessageState::Processed {
             return Err(EngineError::Backend(
                 "stored Welcome origin is not canonical".into(),
@@ -6273,21 +6178,12 @@ impl<S: StorageProvider> Engine<S> {
     /// caller publishing an artifact this engine never retained behaves as
     /// before.
     pub fn sent_welcome_awaits_commit(&self, id: &MessageId) -> Result<bool, EngineError> {
-        let record = match self.storage.get_message(id) {
-            Ok(record) => record,
-            Err(cgka_traits::storage::StorageError::NotFound) => return Ok(false),
-            Err(error) => return Err(EngineError::Storage(error)),
+        let Some(record) = self.message_if_stored(id)? else {
+            return Ok(false);
         };
         let payload = StoredMessagePayload::decode(&record.payload).ok();
         let live = self.ensure_group_live(&record.group_id).is_ok();
-        let origin = if record.state == MessageState::Sent && live {
-            match payload.as_ref() {
-                Some(payload) => self.welcome_origin_state(&record.group_id, payload)?,
-                None => MessageState::Processed,
-            }
-        } else {
-            MessageState::Processed
-        };
+        let origin = self.sent_welcome_origin(&record, payload.as_ref(), live)?;
         Ok(Self::sent_welcome_awaits_commit_from_record(
             &record,
             payload.as_ref(),
@@ -6506,12 +6402,8 @@ impl<S: StorageProvider> Engine<S> {
         now: Timestamp,
         live_group_only: bool,
     ) -> Result<OutboundWelcomeStatus, EngineError> {
-        let record = match self.storage.get_message(id) {
-            Ok(record) => record,
-            Err(StorageError::NotFound) => {
-                return Ok(OutboundWelcomeStatus::Settled(WelcomeSettlement::Untracked));
-            }
-            Err(error) => return Err(EngineError::Storage(error)),
+        let Some(record) = self.message_if_stored(id)? else {
+            return Ok(OutboundWelcomeStatus::Settled(WelcomeSettlement::Untracked));
         };
         let payload = StoredMessagePayload::decode(&record.payload).ok();
         let group_live = !live_group_only || self.ensure_group_live(&record.group_id).is_ok();
@@ -6900,8 +6792,7 @@ impl<S: StorageProvider> Engine<S> {
     /// a Welcome before hydration reaches its group.
     pub fn withdraw_sent_welcome(&self, id: &MessageId) -> Result<WelcomeWithdrawal, EngineError> {
         let record = self.storage.get_message(id)?;
-        let payload = StoredMessagePayload::decode(&record.payload)
-            .map_err(|e| EngineError::Backend(format!("stored payload decode: {e}")))?;
+        let payload = Self::decode_stored_payload(&record)?;
         let is_welcome = match &payload {
             StoredMessagePayload::OutboundWelcome { message, .. }
             | StoredMessagePayload::StagedInviteWelcome { message, .. } => {
@@ -6987,13 +6878,10 @@ impl<S: StorageProvider> Engine<S> {
         id: &MessageId,
         now: Timestamp,
     ) -> Result<Option<WelcomeExpiry>, EngineError> {
-        let mut record = match self.storage.get_message(id) {
-            Ok(record) => record,
-            Err(StorageError::NotFound) => return Ok(None),
-            Err(error) => return Err(EngineError::Storage(error)),
+        let Some(mut record) = self.message_if_stored(id)? else {
+            return Ok(None);
         };
-        let payload = StoredMessagePayload::decode(&record.payload)
-            .map_err(|e| EngineError::Backend(format!("stored payload decode: {e}")))?;
+        let payload = Self::decode_stored_payload(&record)?;
         if record.state == MessageState::Failed {
             return Ok(payload.welcome_expiry());
         }
@@ -7062,13 +6950,10 @@ impl<S: StorageProvider> Engine<S> {
     /// recorded: its mark becomes [`WelcomeExpiry::Recorded`], so a later
     /// start records it no more. Any other row is left alone.
     pub fn record_sent_welcome_expiry(&self, id: &MessageId) -> Result<(), EngineError> {
-        let mut record = match self.storage.get_message(id) {
-            Ok(record) => record,
-            Err(StorageError::NotFound) => return Ok(()),
-            Err(error) => return Err(EngineError::Storage(error)),
+        let Some(mut record) = self.message_if_stored(id)? else {
+            return Ok(());
         };
-        let payload = StoredMessagePayload::decode(&record.payload)
-            .map_err(|e| EngineError::Backend(format!("stored payload decode: {e}")))?;
+        let payload = Self::decode_stored_payload(&record)?;
         if record.state != MessageState::Failed
             || payload.welcome_expiry() != Some(WelcomeExpiry::Unrecorded)
         {
@@ -7166,11 +7051,18 @@ impl<S: StorageProvider> Engine<S> {
         origin_commit_id: &MessageId,
     ) -> Result<Vec<MessageId>, EngineError> {
         let commit = self.storage.get_message(origin_commit_id)?;
-        Ok(self
-            .staged_welcomes_for_evolution(&commit.group_id, commit.epoch, origin_commit_id)?
-            .into_iter()
-            .map(|welcome| welcome.id)
-            .collect())
+        self.collect_evolution_welcomes(&commit.group_id, commit.epoch, |payload| match payload {
+            StoredMessagePayload::StagedInviteWelcome {
+                message,
+                origin_commit_id: staged_origin,
+                ..
+            } if staged_origin == *origin_commit_id
+                && matches!(message.envelope, TransportEnvelope::Welcome { .. }) =>
+            {
+                Ok(Some(message.id))
+            }
+            _ => Ok(None),
+        })
     }
 
     /// When the retained outbound Welcome `id`, staged or owed, stops being
@@ -7184,10 +7076,8 @@ impl<S: StorageProvider> Engine<S> {
         &self,
         id: &MessageId,
     ) -> Result<Option<Timestamp>, EngineError> {
-        let record = match self.storage.get_message(id) {
-            Ok(record) => record,
-            Err(StorageError::NotFound) => return Ok(None),
-            Err(error) => return Err(EngineError::Storage(error)),
+        let Some(record) = self.message_if_stored(id)? else {
+            return Ok(None);
         };
         Ok(StoredMessagePayload::decode(&record.payload)
             .ok()
@@ -7199,20 +7089,11 @@ impl<S: StorageProvider> Engine<S> {
     /// missing row is not withdrawn, so a caller publishing an artifact this
     /// engine never retained behaves as before.
     pub fn sent_welcome_withdrawn(&self, id: &MessageId) -> Result<bool, EngineError> {
-        let record = match self.storage.get_message(id) {
-            Ok(record) => record,
-            Err(StorageError::NotFound) => return Ok(false),
-            Err(error) => return Err(EngineError::Storage(error)),
+        let Some(record) = self.message_if_stored(id)? else {
+            return Ok(false);
         };
         let payload = StoredMessagePayload::decode(&record.payload).ok();
-        let origin = if record.state == MessageState::Sent {
-            match payload.as_ref() {
-                Some(payload) => self.welcome_origin_state(&record.group_id, payload)?,
-                None => MessageState::Processed,
-            }
-        } else {
-            MessageState::Processed
-        };
+        let origin = self.sent_welcome_origin(&record, payload.as_ref(), true)?;
         Ok(Self::sent_welcome_withdrawn_from_record(
             &record,
             payload.as_ref(),
@@ -7255,6 +7136,21 @@ impl<S: StorageProvider> Engine<S> {
         }
     }
 
+    fn sent_welcome_origin(
+        &self,
+        record: &MessageRecord,
+        payload: Option<&StoredMessagePayload>,
+        live: bool,
+    ) -> Result<MessageState, EngineError> {
+        if record.state == MessageState::Sent
+            && live
+            && let Some(payload) = payload
+        {
+            return self.welcome_origin_state(&record.group_id, payload);
+        }
+        Ok(MessageState::Processed)
+    }
+
     /// Founding and legacy Welcomes have no ordinary Commit origin. A known
     /// origin must still be canonical before a new delivery starts; missing
     /// state holds ownership rather than guessing that it is deliverable.
@@ -7274,11 +7170,10 @@ impl<S: StorageProvider> Engine<S> {
             } => origin,
             _ => return Ok(MessageState::Processed),
         };
-        match self.storage.get_message(origin) {
-            Ok(commit) => Ok(welcome_origin_state_from_record(group_id, Some(&commit))),
-            Err(StorageError::NotFound) => Ok(welcome_origin_state_from_record(group_id, None)),
-            Err(error) => Err(error.into()),
-        }
+        Ok(welcome_origin_state_from_record(
+            group_id,
+            self.message_if_stored(origin)?.as_ref(),
+        ))
     }
 
     /// Liveness-gated read-only access to the group's `MlsGroup`, served from
@@ -7473,18 +7368,8 @@ impl<S: StorageProvider> Engine<S> {
             let Some(scheme) = Self::tag_signature_scheme_for_group(group, named_scheme) else {
                 return Ok(false);
             };
-            for member in group.members() {
-                if member.index == group.own_leaf_index()
-                    || !openmls::prelude::BasicCredential::try_from(member.credential.clone())
-                        .is_ok_and(|credential| {
-                            credential.identity() == self.identity.self_id().as_slice()
-                        })
-                {
-                    continue;
-                }
-                let leaf = group
-                    .public_group()
-                    .leaf(member.index)
+            for (_, leaf) in self.other_account_devices(group) {
+                let leaf = leaf
                     .ok_or_else(|| EngineError::Other("selected member leaf unavailable".into()))?;
                 if crate::device_tag::device_tag_claim_for_scheme(leaf, roster, scheme)
                     != DeviceTagClaim::Device(*target)
@@ -7518,32 +7403,21 @@ impl<S: StorageProvider> Engine<S> {
         let named_scheme = self.device_tag_group_signature_scheme(group_id);
         self.with_live_mls_group(group_id, |group| {
             let scheme = Self::tag_signature_scheme_for_group(group, named_scheme);
-            let own_leaf = group.own_leaf_index();
             let mut leaves = Vec::new();
-            for member in group.members() {
-                if member.index == own_leaf
-                    || !openmls::prelude::BasicCredential::try_from(member.credential.clone())
-                        .is_ok_and(|credential| {
-                            credential.identity() == self.identity.self_id().as_slice()
-                        })
-                {
-                    continue;
-                }
-                let leaf = group
-                    .public_group()
-                    .leaf(member.index)
+            for (signature_key, leaf) in self.other_account_devices(group) {
+                let leaf = leaf
                     .ok_or_else(|| EngineError::Other("selected member leaf unavailable".into()))?;
                 let claim = scheme.map_or(DeviceTagClaim::Unclaimed, |scheme| {
                     crate::device_tag::device_tag_claim_for_scheme(leaf, roster, scheme)
                 });
                 if claim != DeviceTagClaim::Device(*slot)
-                    && tag_signature_key != Some(member.signature_key.as_slice())
+                    && tag_signature_key != Some(signature_key.as_slice())
                 {
                     continue;
                 }
                 leaves.push(cgka_traits::app_components::OwnDeviceLeaf {
                     add_not_after: add_leaf_lifetime(leaf)?.map(|lifetime| lifetime.not_after()),
-                    signature_key: member.signature_key,
+                    signature_key,
                 });
             }
             Ok(leaves)
@@ -7571,6 +7445,25 @@ impl<S: StorageProvider> Engine<S> {
         })
     }
 
+    fn other_account_devices<'a>(
+        &'a self,
+        group: &'a openmls::group::MlsGroup,
+    ) -> impl Iterator<Item = (Vec<u8>, Option<&'a openmls::prelude::LeafNode>)> + 'a {
+        let own_leaf = group.own_leaf_index();
+        group.members().filter_map(move |member| {
+            if member.index == own_leaf {
+                return None;
+            }
+            let credential = openmls::prelude::BasicCredential::try_from(member.credential).ok()?;
+            (credential.identity() == self.identity.self_id().as_slice()).then(|| {
+                (
+                    member.signature_key,
+                    group.public_group().leaf(member.index),
+                )
+            })
+        })
+    }
+
     /// `read` of each leaf of this device's account in `group_id` other than
     /// its own, by signature key, where `read` gives a value.
     fn read_other_own_account_leaves<T>(
@@ -7579,20 +7472,9 @@ impl<S: StorageProvider> Engine<S> {
         read: impl Fn(&openmls::group::MlsGroup, &openmls::prelude::LeafNode) -> Option<T>,
     ) -> Result<Vec<(Vec<u8>, T)>, EngineError> {
         self.with_live_mls_group(group_id, |mls_group| {
-            let own_leaf = mls_group.own_leaf_index();
-            Ok(mls_group
-                .members()
-                .filter(|member| {
-                    member.index != own_leaf
-                        && openmls::prelude::BasicCredential::try_from(member.credential.clone())
-                            .is_ok_and(|credential| {
-                                credential.identity() == self.identity.self_id().as_slice()
-                            })
-                })
-                .filter_map(|member| {
-                    let leaf = mls_group.public_group().leaf(member.index)?;
-                    Some((member.signature_key, read(mls_group, leaf)?))
-                })
+            Ok(self
+                .other_account_devices(mls_group)
+                .filter_map(|(key, leaf)| Some((key, read(mls_group, leaf?)?)))
                 .collect())
         })
     }
