@@ -587,10 +587,13 @@ async fn live_messages_pass_history_a_relay_without_metadata_cannot_prove() {
     accept_group_invite_retrying_busy(&receiver, &bob_id, &group)
         .await
         .unwrap();
-    sender
-        .send_message(&alice_id, &group, b"first".to_vec())
-        .await
-        .unwrap();
+    let send = async |message: &str| {
+        sender
+            .send_message(&alice_id, &group, message.as_bytes().to_vec())
+            .await
+            .unwrap();
+    };
+    send("first").await;
     receives(&mut received, &bob_id, "first").await;
 
     let deleted = receiver
@@ -605,10 +608,7 @@ async fn live_messages_pass_history_a_relay_without_metadata_cannot_prove() {
             .await
             .unwrap()
     );
-    sender
-        .send_message(&alice_id, &group, b"after the deletion".to_vec())
-        .await
-        .unwrap();
+    send("after the deletion").await;
     receives(&mut received, &bob_id, "after the deletion").await;
 
     receiver.shutdown_and_close().await.unwrap();
@@ -616,10 +616,7 @@ async fn live_messages_pass_history_a_relay_without_metadata_cannot_prove() {
     let receiver = MarmotAppRuntime::new(receiver_app());
     let mut received = receiver.subscribe();
     receiver.reconcile_accounts().await.unwrap();
-    sender
-        .send_message(&alice_id, &group, b"after the restart".to_vec())
-        .await
-        .unwrap();
+    send("after the restart").await;
     receives(&mut received, &bob_id, "after the restart").await;
     sender.shutdown().await;
     receiver.shutdown().await;
