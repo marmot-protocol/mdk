@@ -1139,11 +1139,13 @@ pub(crate) enum MessageCommand {
             value_name = "TOKEN",
             help = "Send at most once under this token, 1 to 128 bytes (use with --group, before the text)"
         )]
+        #[serde(default)]
         client_token: Option<String>,
         #[arg(
             long = "text-stdin",
             help = "Read the message text from stdin, not the arguments (before the group)"
         )]
+        #[serde(default)]
         text_stdin: bool,
         /// What `--text-stdin` read. The client fills it in before the command
         /// runs or is forwarded to `wnd`, whose stdin is not the caller's.

@@ -59,6 +59,10 @@ pub(crate) enum WnError {
     TextStdinWithMessageText,
     #[error("the message sent with this client token was rejected and will not be sent")]
     SendRejected,
+    #[error(
+        "running wnd does not support --client-token; restart the daemon before sending with a client token"
+    )]
+    DaemonUnsupportedClientToken,
     #[error("custom event kind {0} is reserved for Marmot protocol use")]
     ReservedAppEventKind(u64),
     #[error("invalid --tag value (expected a JSON array of strings): {0}")]
@@ -539,6 +543,13 @@ pub(crate) fn wn_error_json(err: &WnError) -> Value {
             "message": err.to_string(),
             "repair": {
                 "action": "send again with a new --client-token",
+            },
+        }),
+        WnError::DaemonUnsupportedClientToken => json!({
+            "code": "daemon_unsupported_client_token",
+            "message": err.to_string(),
+            "repair": {
+                "restart": "wn daemon stop && wn daemon start",
             },
         }),
         WnError::EmptyRelayUrl => json!({

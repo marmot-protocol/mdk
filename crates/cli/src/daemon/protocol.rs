@@ -114,6 +114,12 @@ pub struct DaemonStatus {
     /// so clients follow the daemon's setting, not their own. A daemon from before this field reads as false.
     #[serde(default)]
     pub device_groups: bool,
+    /// Whether this daemon honours `messages send --client-token`. A daemon
+    /// from before this field ignores unknown `MessageCommand::Send` fields and
+    /// would perform a non-idempotent send, so it reads as false and the client
+    /// refuses to forward token sends to it.
+    #[serde(default)]
+    pub client_token_send: bool,
 }
 
 /// The daemon's answer to [`DaemonRequest::Shutdown`]: its pid, so

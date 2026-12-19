@@ -2381,6 +2381,7 @@ fn fake_starting_daemon_status(
                 last_runtime_activity: None,
                 relay_health: None,
                 device_groups: false,
+                client_token_send: false,
             };
             starting = starting.saturating_sub(1);
             let output = CliOutput {
@@ -2786,4 +2787,133 @@ fn daemon_account_accepts_external_signing_account() {
     let resolved = daemon_account(&defaults, &cli)
         .expect("external signing accounts must be accepted by streaming subscriptions");
     assert_eq!(resolved.account_id_hex, external.account_id_hex);
+}
+
+#[test]
+fn execute_request_deserializes_previous_message_send_wire_shape() {
+    // A `wn` binary built before `--client-token` and `--text-stdin` sends a
+    // `MessageCommand::Send` without those fields. A newer `wnd` must still
+    // decode it cleanly.
+    let cli = daemon_test_cli(crate::Command::Messages {
+        command: crate::MessageCommand::Send {
+            group_flag: Some("aa".repeat(16)),
+            reply_to: None,
+            client_token: None,
+            text_stdin: false,
+            stdin_text: None,
+            args: vec!["hello".to_owned()],
+        },
+    });
+    let mut value = serde_json::to_value(DaemonRequest::Execute {
+        cli: Box::new(cli),
+        import_nsec: None,
+        import_bunker: None,
+    })
+    .expect("serialize execute request");
+    let send_fields = value["Execute"]["cli"]["command"]["Messages"]["command"]["Send"]
+        .as_object_mut()
+        .expect("Send variant object");
+    send_fields.remove("client_token");
+    send_fields.remove("text_stdin");
+    send_fields.remove("stdin_text");
+
+    let decoded: DaemonRequest =
+        serde_json::from_value(value).expect("previous client Send shape must deserialize");
+    match decoded {
+        DaemonRequest::Execute { cli, .. } => match cli.command {
+            crate::Command::Messages {
+                command:
+                    crate::MessageCommand::Send {
+                        client_token,
+                        text_stdin,
+                        stdin_text,
+                        args,
+                        ..
+                    },
+            } => {
+                assert_eq!(client_token, None);
+                assert!(!text_stdin);
+                assert_eq!(stdin_text, None);
+                assert_eq!(args, ["hello"]);
+            }
+            other => panic!("expected Messages::Send, got {other:?}"),
+        },
+        other => panic!("expected Execute, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn client_token_send_refuses_older_daemon_without_forwarding_execute() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let socket = dir.path().join("wnd.sock");
+    let listener = UnixListener::bind(&socket).expect("bind mock old daemon");
+    let saw_execute = Arc::new(AtomicBool::new(false));
+    let saw_execute_server = Arc::clone(&saw_execute);
+    let socket_for_status = socket.clone();
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut line = Vec::new();
+            let mut reader = tokio::io::BufReader::new(&mut stream);
+            if reader.read_until(b'\n', &mut line).await.unwrap_or(0) == 0 {
+                break;
+            }
+            let request: serde_json::Value =
+                serde_json::from_slice(&line).expect("valid daemon request json");
+            if request.get("Execute").is_some() {
+                saw_execute_server.store(true, Ordering::SeqCst);
+                break;
+            }
+            assert_eq!(request, serde_json::json!("Status"));
+            // Base daemon status shape: omits `client_token_send`.
+            let old_status = serde_json::json!({
+                "running": true,
+                "starting": false,
+                "socket": socket_for_status,
+                "pid": 12345,
+                "pid_file": null,
+                "stale_pid": null,
+                "started_at": null,
+                "home": null,
+                "log": null,
+                "last_runtime_activity": null,
+                "relay_health": null,
+                "device_groups": false,
+            });
+            let output = CliOutput {
+                code: 0,
+                stdout: serde_json::to_string(&old_status).expect("old status json"),
+                stderr: String::new(),
+            };
+            write_daemon_output(&mut stream, &output).await;
+        }
+    });
+
+    let out = crate::run_from([
+        "wn",
+        "--json",
+        "--home",
+        dir.path().to_str().expect("utf8 path"),
+        "--socket",
+        socket.to_str().expect("utf8 path"),
+        "messages",
+        "send",
+        "--group",
+        &"aa".repeat(16),
+        "--client-token",
+        "tok-1",
+        "hello",
+    ])
+    .await;
+    server.abort();
+
+    assert_ne!(out.code, 0);
+    let json: serde_json::Value = serde_json::from_str(&out.stdout).expect("json error output");
+    assert_eq!(json["ok"], false);
+    assert_eq!(json["error"]["code"], "daemon_unsupported_client_token");
+    assert!(
+        !saw_execute.load(Ordering::SeqCst),
+        "must refuse older daemon before forwarding Execute"
+    );
 }

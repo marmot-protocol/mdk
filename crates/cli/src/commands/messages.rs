@@ -28,7 +28,7 @@ use crate::{
     parse_public_key, resolve_account, terminal_safe_text,
 };
 
-fn message_target_and_text(
+pub(crate) fn message_target_and_text(
     group_flag: Option<String>,
     mut args: Vec<String>,
 ) -> Result<(String, Vec<String>), WnError> {
