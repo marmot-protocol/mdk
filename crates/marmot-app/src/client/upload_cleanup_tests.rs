@@ -27,10 +27,7 @@ fn finish() -> EncryptedMediaUploadFinish {
 
 /// A real closed account database makes abandonment fail deterministically.
 async fn closed_store_client() -> (tempfile::TempDir, AppClient) {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
+    let dir = account_dir();
     let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
         .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
     let client = app.client("alice").await.unwrap();
@@ -158,6 +155,18 @@ pub(crate) struct UploadGate {
     pub(crate) entered: tokio::sync::Notify,
     pub(crate) release: tokio::sync::Semaphore,
     authorizations: Option<tokio::sync::mpsc::UnboundedSender<nostr::prelude::PublicKey>>,
+}
+
+fn capturing_gate() -> (
+    Arc<UploadGate>,
+    tokio::sync::mpsc::UnboundedReceiver<nostr::prelude::PublicKey>,
+) {
+    let (authorizations, captured) = tokio::sync::mpsc::unbounded_channel();
+    let gate = Arc::new(UploadGate {
+        authorizations: Some(authorizations),
+        ..UploadGate::default()
+    });
+    (gate, captured)
 }
 
 impl Default for UploadGate {
@@ -296,6 +305,110 @@ pub(crate) async fn gated_upload_endpoint(
     (url, puts, task)
 }
 
+async fn await_release(
+    app: &MarmotApp,
+    connection: &rusqlite::Connection,
+    seconds: u64,
+    reason: &str,
+) {
+    tokio::time::timeout(std::time::Duration::from_secs(seconds), async {
+        while count(connection, "outgoing_attachment_uploads") != 0 || media_files_on_disk(app) != 0
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect(reason);
+}
+
+fn account_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    dir
+}
+
+fn loopback_app(dir: &tempfile::TempDir, url: &str) -> MarmotApp {
+    MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", loopback_config(url))
+        .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()))
+}
+
+fn upload_group<'a>(
+    app: &'a MarmotApp,
+    name: &'a str,
+) -> impl Future<Output = (AppClient, GroupId)> + 'a {
+    boxed(|| async move {
+        let mut client = app.client("alice").await.unwrap();
+        let group = client
+            .create_group(name, &[])
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members");
+        (client, group)
+    })
+}
+
+fn file_request(
+    path: &std::path::Path,
+    size: u64,
+    send: bool,
+    url: impl Into<String>,
+) -> crate::MediaFileUploadRequest {
+    crate::MediaFileUploadRequest {
+        attachments: vec![crate::MediaFileUploadAttachmentRequest {
+            source_path: path.to_string_lossy().into_owned(),
+            expected_size: Some(size),
+            file_name: path.file_name().unwrap().to_string_lossy().into_owned(),
+            media_type: "application/octet-stream".into(),
+            dim: None,
+            thumbhash: None,
+        }],
+        caption: None,
+        send,
+        blossom_server: Some(url.into()),
+        message_tags: Vec::new(),
+    }
+}
+
+fn bytes_request(
+    name: impl Into<String>,
+    plaintext: Vec<u8>,
+    send: bool,
+    url: impl Into<String>,
+) -> crate::MediaUploadRequest {
+    crate::MediaUploadRequest {
+        attachments: vec![crate::MediaUploadAttachmentRequest {
+            file_name: name.into(),
+            media_type: "application/octet-stream".into(),
+            plaintext,
+            dim: None,
+            thumbhash: None,
+        }],
+        caption: None,
+        send,
+        blossom_server: Some(url.into()),
+        message_tags: Vec::new(),
+    }
+}
+
+fn prepare_file<'a>(
+    client: &'a mut AppClient,
+    group: &'a GroupId,
+    request: crate::MediaFileUploadRequest,
+    control: &Arc<crate::MediaFileTransferControl>,
+) -> impl Future<Output = (EncryptedMediaUploadHttp, EncryptedMediaUploadFinish)> + 'a {
+    use crate::media::file_transfer::{FileUploadSources, MediaUploadPayload};
+    let payload = MediaUploadPayload::Files(FileUploadSources::Host(request), control.clone());
+    boxed(|| async move {
+        client
+            .prepare_encrypted_media_upload_payload(group, payload)
+            .await
+            .unwrap()
+    })
+}
+
 /// File-backed direct and durable-token sends stage the body in the media
 /// store, upload once, bind the exact descriptor and promote the staged file
 /// into the slot, which reads back in bounded ranges. No snapshot, ciphertext
@@ -303,24 +416,10 @@ pub(crate) async fn gated_upload_endpoint(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn file_backed_sends_retain_bounded_bodies_and_publish_once() {
     for token_send in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
+        let dir = account_dir();
         let (url, puts, server) = upload_endpoint().await;
-        let app = MarmotApp::with_relay_and_config(
-            dir.path(),
-            "wss://relay.example",
-            loopback_config(&url),
-        )
-        .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
-        let mut client = app.client("alice").await.unwrap();
-        let group = client
-            .create_group("generated file retention", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let app = loopback_app(&dir, &url);
+        let (client, group) = upload_group(&app, "generated file retention").await;
         let group_hex = hex::encode(group.as_slice());
         drop(client);
         let connection = fault_connection(&app);
@@ -330,20 +429,7 @@ async fn file_backed_sends_retain_bounded_bodies_and_publish_once() {
             .collect::<Vec<_>>();
         let path = source_dir.path().join("generated.bin");
         std::fs::write(&path, &plain).unwrap();
-        let request = crate::MediaFileUploadRequest {
-            attachments: vec![crate::MediaFileUploadAttachmentRequest {
-                source_path: path.to_string_lossy().into_owned(),
-                expected_size: Some(plain.len() as u64),
-                file_name: "generated.bin".into(),
-                media_type: "application/octet-stream".into(),
-                dim: None,
-                thumbhash: None,
-            }],
-            caption: None,
-            send: true,
-            blossom_server: Some(url.clone()),
-            message_tags: Vec::new(),
-        };
+        let request = file_request(&path, plain.len() as u64, true, url.clone());
         let runtime = crate::MarmotAppRuntime::new(app.clone());
         let control = Arc::new(crate::MediaFileTransferControl::default());
         let id = if token_send {
@@ -454,21 +540,10 @@ async fn file_backed_sends_retain_bounded_bodies_and_publish_once() {
 /// A cancelled control refuses before any worker or network work.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_file_upload_is_refused_without_upload_or_admission() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
+    let dir = account_dir();
     let (url, puts, server) = upload_endpoint().await;
-    let app =
-        MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", loopback_config(&url))
-            .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("generated cancel", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let app = loopback_app(&dir, &url);
+    let (client, group) = upload_group(&app, "generated cancel").await;
     drop(client);
     let source_dir = tempfile::tempdir().unwrap();
     let path = source_dir.path().join("generated.bin");
@@ -476,20 +551,7 @@ async fn cancelled_file_upload_is_refused_without_upload_or_admission() {
     let runtime = crate::MarmotAppRuntime::new(app.clone());
     let control = Arc::new(crate::MediaFileTransferControl::default());
     control.cancel();
-    let request = crate::MediaFileUploadRequest {
-        attachments: vec![crate::MediaFileUploadAttachmentRequest {
-            source_path: path.to_string_lossy().into_owned(),
-            expected_size: Some(4096),
-            file_name: "generated.bin".into(),
-            media_type: "application/octet-stream".into(),
-            dim: None,
-            thumbhash: None,
-        }],
-        caption: None,
-        send: true,
-        blossom_server: Some(url),
-        message_tags: Vec::new(),
-    };
+    let request = file_request(&path, 4096, true, url);
     assert!(
         runtime
             .upload_media_files_with_client_token(
@@ -522,48 +584,48 @@ async fn cancelled_file_upload_is_refused_without_upload_or_admission() {
     let _ = server.await;
 }
 
-/// A cancellation seen at completion releases the send's uploads: their rows,
-/// then their staged files.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cancelled_finish_frees_staging() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("cancelled completion", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    let connection = fault_connection(&app);
-    let bytes = b"completed upload";
+fn completed_result(bytes: &[u8]) -> MediaUploadResult {
     let (reference, _) = crate::media::tests::attachment_worker_fixture(bytes);
-    let result = MediaUploadResult {
+    MediaUploadResult {
         attachments: vec![crate::media::MediaUploadAttachmentResult {
             reference,
             encrypted_size_bytes: bytes.len() as u64 + 16,
         }],
         sent: None,
-    };
+    }
+}
+
+fn stage_completed(
+    app: &MarmotApp,
+    group: &GroupId,
+    mut bytes: &[u8],
+    result: &MediaUploadResult,
+) -> crate::media::outgoing::OutgoingUploads {
+    let staging = crate::media::outgoing::SendStaging::open(app, "alice", group, 3).unwrap();
+    let mut uploads = crate::media::outgoing::OutgoingUploads::new(app.clone(), "alice".into());
+    let len = bytes.len() as u64;
+    staging
+        .stage(uploads.tokens_mut(), len, |media, target| {
+            crate::media::outgoing::stage_body(media, target, &mut bytes, len, &|| false)
+        })
+        .unwrap();
+    staging.bind(uploads.tokens(), result).unwrap();
+    uploads
+}
+
+/// A cancellation seen at completion releases the send's uploads: their rows,
+/// then their staged files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_finish_frees_staging() {
+    let dir = account_dir();
+    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
+        .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
+    let (mut client, group) = upload_group(&app, "cancelled completion").await;
+    let connection = fault_connection(&app);
+    let bytes = b"completed upload";
+    let result = completed_result(bytes);
     for should_send in [false, true] {
-        let staging = crate::media::outgoing::SendStaging::open(&app, "alice", &group, 3).unwrap();
-        let mut uploads = crate::media::outgoing::OutgoingUploads::new(app.clone(), "alice".into());
-        staging
-            .stage(uploads.tokens_mut(), bytes.len() as u64, |media, target| {
-                crate::media::outgoing::stage_body(
-                    media,
-                    target,
-                    &mut &bytes[..],
-                    bytes.len() as u64,
-                    &|| false,
-                )
-            })
-            .unwrap();
-        staging.bind(uploads.tokens(), &result).unwrap();
+        let uploads = stage_completed(&app, &group, bytes, &result);
         assert_eq!(count(&connection, "outgoing_attachment_uploads"), 1);
         assert_eq!(media_files_on_disk(&app), 1);
         let control = Arc::new(crate::MediaFileTransferControl::default());
@@ -593,40 +655,14 @@ async fn cancelled_finish_frees_staging() {
 async fn outgoing_sends_ignore_the_budget_and_refuse_what_they_cannot_stage() {
     for token_send in [false, true] {
         for fault in ["quota", "prune", "disk", "cap", "stage", "bind"] {
-            let dir = tempfile::tempdir().unwrap();
-            AccountHome::open(dir.path())
-                .create_account("alice")
-                .unwrap();
+            let dir = account_dir();
             let (url, puts, server) = upload_endpoint().await;
-            let app = MarmotApp::with_relay_and_config(
-                dir.path(),
-                "wss://relay.example",
-                loopback_config(&url),
-            )
-            .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
-            let mut client = app.client("alice").await.unwrap();
-            let group = client
-                .create_group("generated retention pressure", &[])
-                .await
-                .unwrap()
-                .operation
-                .expect("eligible fixture members");
+            let app = loopback_app(&dir, &url);
+            let (mut client, group) = upload_group(&app, "generated retention pressure").await;
             let group_hex = hex::encode(group.as_slice());
             let storage = app.account_storage("alice").unwrap().app_storage();
             let connection = fault_connection(&app);
-            let request = || crate::MediaUploadRequest {
-                attachments: vec![crate::MediaUploadAttachmentRequest {
-                    file_name: "generated.bin".into(),
-                    media_type: "application/octet-stream".into(),
-                    plaintext: vec![42; 1024],
-                    dim: None,
-                    thumbhash: None,
-                }],
-                caption: None,
-                send: true,
-                blossom_server: Some(url.clone()),
-                message_tags: Vec::new(),
-            };
+            let request = || bytes_request("generated.bin", vec![42; 1024], true, url.clone());
             // Retain an actual first send; later refusal must leave it readable.
             let initial = client.upload_media(&group, request()).await.unwrap();
             let initial_id = &initial.sent.unwrap().message_ids[0];
@@ -809,19 +845,10 @@ async fn staging_does_not_hold_an_account_transaction() {
             self.bytes.read(buffer)
         }
     }
-    let directory = tempfile::tempdir().unwrap();
-    AccountHome::open(directory.path())
-        .create_account("alice")
-        .unwrap();
+    let directory = account_dir();
     let app = MarmotApp::with_relay(directory.path(), "wss://relay.example")
         .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("generated slow staging", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_client, group) = upload_group(&app, "generated slow staging").await;
     let storage = app.account_storage("alice").unwrap();
     let staging = crate::media::outgoing::SendStaging::open(&app, "alice", &group, 3).unwrap();
     let (entered, waiting) = std::sync::mpsc::channel();
@@ -881,49 +908,16 @@ async fn staging_does_not_hold_an_account_transaction() {
 /// dropped unpolled, as when the worker stops before running it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_re_upload_dropped_before_its_first_poll_cancels_the_host_transfer() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
+    let dir = account_dir();
     let (url, _puts, _server) = upload_endpoint().await;
-    let app =
-        MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", loopback_config(&url))
-            .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("unpolled re-upload", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let app = loopback_app(&dir, &url);
+    let (mut client, group) = upload_group(&app, "unpolled re-upload").await;
     let source_dir = tempfile::tempdir().unwrap();
     let path = source_dir.path().join("unpolled.bin");
     std::fs::write(&path, vec![6u8; 1024]).unwrap();
     let control = Arc::new(crate::MediaFileTransferControl::default());
-    let request = crate::MediaFileUploadRequest {
-        attachments: vec![crate::MediaFileUploadAttachmentRequest {
-            source_path: path.to_string_lossy().into_owned(),
-            expected_size: Some(1024),
-            file_name: "unpolled.bin".into(),
-            media_type: "application/octet-stream".into(),
-            dim: None,
-            thumbhash: None,
-        }],
-        caption: None,
-        send: false,
-        blossom_server: Some(url),
-        message_tags: Vec::new(),
-    };
-    let (http, mut finish) = client
-        .prepare_encrypted_media_upload_payload(
-            &group,
-            crate::media::file_transfer::MediaUploadPayload::Files(
-                crate::media::file_transfer::FileUploadSources::Host(request),
-                control.clone(),
-            ),
-        )
-        .await
-        .unwrap();
+    let request = file_request(&path, 1024, false, url);
+    let (http, mut finish) = prepare_file(&mut client, &group, request, &control).await;
     let (result, uploads) = http.run().await.unwrap();
     client
         .update_group_profile(&group, Some("renamed"), None)
@@ -960,34 +954,11 @@ struct OvertakenUpload {
 /// Uploads one attachment to a loopback endpoint, then commits in its group,
 /// as another member's change would while the upload was on the network.
 async fn overtaken_upload() -> OvertakenUpload {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
+    let dir = account_dir();
     let (url, _puts, server) = upload_endpoint().await;
-    let app =
-        MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", loopback_config(&url))
-            .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("overtaken upload", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    let request = crate::MediaUploadRequest {
-        attachments: vec![crate::MediaUploadAttachmentRequest {
-            file_name: "overtaken.bin".into(),
-            media_type: "application/octet-stream".into(),
-            plaintext: vec![9; 1024],
-            dim: None,
-            thumbhash: None,
-        }],
-        caption: None,
-        send: false,
-        blossom_server: Some(url),
-        message_tags: Vec::new(),
-    };
+    let app = loopback_app(&dir, &url);
+    let (mut client, group) = upload_group(&app, "overtaken upload").await;
+    let request = bytes_request("overtaken.bin", vec![9; 1024], false, url);
     let (http, finish) = client
         .prepare_encrypted_media_upload(&group, request)
         .await
@@ -1067,52 +1038,16 @@ async fn an_upload_whose_group_awaits_hydration_is_uploaded_again() {
 /// guard is armed when the upload is handed over, not on its first poll.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_upload_dropped_before_its_first_poll_cancels_the_host_transfer() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay_and_config(
-        dir.path(),
-        "wss://relay.example",
-        loopback_config("http://127.0.0.1:9"),
-    )
-    .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("unpolled upload", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let dir = account_dir();
+    let app = loopback_app(&dir, "http://127.0.0.1:9");
+    let (mut client, group) = upload_group(&app, "unpolled upload").await;
     let source_dir = tempfile::tempdir().unwrap();
     let path = source_dir.path().join("unpolled.bin");
     std::fs::write(&path, vec![5u8; 1024]).unwrap();
     let control = Arc::new(crate::MediaFileTransferControl::default());
-    let request = crate::MediaFileUploadRequest {
-        attachments: vec![crate::MediaFileUploadAttachmentRequest {
-            source_path: path.to_string_lossy().into_owned(),
-            expected_size: Some(1024),
-            file_name: "unpolled.bin".into(),
-            media_type: "application/octet-stream".into(),
-            dim: None,
-            thumbhash: None,
-        }],
-        caption: None,
-        send: false,
-        // Never reached: the upload is dropped before it starts.
-        blossom_server: Some("http://127.0.0.1:9".into()),
-        message_tags: Vec::new(),
-    };
-    let (http, _finish) = client
-        .prepare_encrypted_media_upload_payload(
-            &group,
-            crate::media::file_transfer::MediaUploadPayload::Files(
-                crate::media::file_transfer::FileUploadSources::Host(request),
-                control.clone(),
-            ),
-        )
-        .await
-        .unwrap();
+    // Never reached: the upload is dropped before it starts.
+    let request = file_request(&path, 1024, false, "http://127.0.0.1:9");
+    let (http, _finish) = prepare_file(&mut client, &group, request, &control).await;
     drop(http.run());
     assert!(
         control.is_cancelled(),
@@ -1125,54 +1060,18 @@ async fn an_upload_dropped_before_its_first_poll_cancels_the_host_transfer() {
 /// staging task finishes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_send_dropped_during_staging_releases_its_upload() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay_and_config(
-        dir.path(),
-        "wss://relay.example",
-        loopback_config("http://127.0.0.1:9"),
-    )
-    .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("generated dropped staging", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let dir = account_dir();
+    let app = loopback_app(&dir, "http://127.0.0.1:9");
+    let (mut client, group) = upload_group(&app, "generated dropped staging").await;
     let connection = fault_connection(&app);
     let source_dir = tempfile::tempdir().unwrap();
     let path = source_dir.path().join("generated.bin");
     let len = 96 * 1024 * 1024u64;
     std::fs::File::create(&path).unwrap().set_len(len).unwrap();
     let control = Arc::new(crate::MediaFileTransferControl::default());
-    let request = crate::MediaFileUploadRequest {
-        attachments: vec![crate::MediaFileUploadAttachmentRequest {
-            source_path: path.to_string_lossy().into_owned(),
-            expected_size: Some(len),
-            file_name: "generated.bin".into(),
-            media_type: "application/octet-stream".into(),
-            dim: None,
-            thumbhash: None,
-        }],
-        caption: None,
-        send: false,
-        // Never reached: the send is dropped while staging.
-        blossom_server: Some("http://127.0.0.1:9".into()),
-        message_tags: Vec::new(),
-    };
-    let (http, _finish) = client
-        .prepare_encrypted_media_upload_payload(
-            &group,
-            crate::media::file_transfer::MediaUploadPayload::Files(
-                crate::media::file_transfer::FileUploadSources::Host(request),
-                control.clone(),
-            ),
-        )
-        .await
-        .unwrap();
+    // Never reached: the send is dropped while staging.
+    let request = file_request(&path, len, false, "http://127.0.0.1:9");
+    let (http, _finish) = prepare_file(&mut client, &group, request, &control).await;
     let send = tokio::spawn(http.run());
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         while control.processed_bytes() == 0 {
@@ -1187,15 +1086,13 @@ async fn a_send_dropped_during_staging_releases_its_upload() {
         control.processed_bytes() < len,
         "the send was dropped while its body was staging"
     );
-    tokio::time::timeout(std::time::Duration::from_secs(60), async {
-        while count(&connection, "outgoing_attachment_uploads") != 0
-            || media_files_on_disk(&app) != 0
-        {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the dropped send's upload and staged file are released");
+    await_release(
+        &app,
+        &connection,
+        60,
+        "the dropped send's upload and staged file are released",
+    )
+    .await;
     assert_eq!(count(&connection, "media_files"), 0);
 }
 
@@ -1204,35 +1101,12 @@ async fn a_send_dropped_during_staging_releases_its_upload() {
 /// and its staged file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_completed_upload_dropped_before_admission_is_released() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
+    let dir = account_dir();
     let (url, puts, server) = upload_endpoint().await;
-    let app =
-        MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", loopback_config(&url))
-            .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("generated dropped completion", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let app = loopback_app(&dir, &url);
+    let (mut client, group) = upload_group(&app, "generated dropped completion").await;
     let connection = fault_connection(&app);
-    let request = crate::MediaUploadRequest {
-        attachments: vec![crate::MediaUploadAttachmentRequest {
-            file_name: "generated.bin".into(),
-            media_type: "application/octet-stream".into(),
-            plaintext: vec![42; 4096],
-            dim: None,
-            thumbhash: None,
-        }],
-        caption: None,
-        send: true,
-        blossom_server: Some(url),
-        message_tags: Vec::new(),
-    };
+    let request = bytes_request("generated.bin", vec![42; 4096], true, url);
     let (http, _finish) = client
         .prepare_encrypted_media_upload(&group, request)
         .await
@@ -1242,15 +1116,13 @@ async fn a_completed_upload_dropped_before_admission_is_released() {
     assert_eq!(count(&connection, "outgoing_attachment_uploads"), 1);
     assert_eq!(media_files_on_disk(&app), 1);
     drop(uploads);
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while count(&connection, "outgoing_attachment_uploads") != 0
-            || media_files_on_disk(&app) != 0
-        {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the unadmitted upload and its staged file are released");
+    await_release(
+        &app,
+        &connection,
+        10,
+        "the unadmitted upload and its staged file are released",
+    )
+    .await;
     server.abort();
     let _ = server.await;
 }
@@ -1260,43 +1132,14 @@ async fn a_completed_upload_dropped_before_admission_is_released() {
 /// upload and its staged file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_undelivered_upload_only_result_is_released() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
+    let dir = account_dir();
     let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
         .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("undelivered upload", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (mut client, group) = upload_group(&app, "undelivered upload").await;
     let connection = fault_connection(&app);
     let bytes = b"completed upload";
-    let (reference, _) = crate::media::tests::attachment_worker_fixture(bytes);
-    let result = MediaUploadResult {
-        attachments: vec![crate::media::MediaUploadAttachmentResult {
-            reference,
-            encrypted_size_bytes: bytes.len() as u64 + 16,
-        }],
-        sent: None,
-    };
-    let staging = crate::media::outgoing::SendStaging::open(&app, "alice", &group, 3).unwrap();
-    let mut uploads = crate::media::outgoing::OutgoingUploads::new(app.clone(), "alice".into());
-    staging
-        .stage(uploads.tokens_mut(), bytes.len() as u64, |media, target| {
-            crate::media::outgoing::stage_body(
-                media,
-                target,
-                &mut &bytes[..],
-                bytes.len() as u64,
-                &|| false,
-            )
-        })
-        .unwrap();
-    staging.bind(uploads.tokens(), &result).unwrap();
+    let result = completed_result(bytes);
+    let uploads = stage_completed(&app, &group, bytes, &result);
     let mut completion = finish();
     completion.group_id = group.clone();
     completion.should_send = false;
@@ -1308,15 +1151,13 @@ async fn an_undelivered_upload_only_result_is_released() {
     let handoff = handoff.expect("an upload-only result hands its uploads back armed");
     assert_eq!(count(&connection, "outgoing_attachment_uploads"), 1);
     drop(handoff);
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while count(&connection, "outgoing_attachment_uploads") != 0
-            || media_files_on_disk(&app) != 0
-        {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the undelivered upload and its staged file are released");
+    await_release(
+        &app,
+        &connection,
+        10,
+        "the undelivered upload and its staged file are released",
+    )
+    .await;
 }
 
 /// Upload-only calls ignore token state, rejected tokens issue no PUT, and
@@ -1325,53 +1166,18 @@ async fn an_undelivered_upload_only_result_is_released() {
 async fn media_token_retries_respect_admission_before_blossom_put() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
+    let dir = account_dir();
     let (url, puts, server) = upload_endpoint().await;
-    let app =
-        MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", loopback_config(&url))
-            .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("token preflight", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let app = loopback_app(&dir, &url);
+    let (client, group) = upload_group(&app, "token preflight").await;
     let group_hex = hex::encode(group.as_slice());
     drop(client);
     let source_dir = tempfile::tempdir().unwrap();
     let file_path = source_dir.path().join("sample.bin");
     std::fs::write(&file_path, [7u8; 4096]).unwrap();
-    let bytes_req = |server_url: &str, send: bool| crate::MediaUploadRequest {
-        attachments: vec![crate::MediaUploadAttachmentRequest {
-            file_name: "sample.bin".into(),
-            media_type: "application/octet-stream".into(),
-            plaintext: vec![7u8; 4096],
-            dim: None,
-            thumbhash: None,
-        }],
-        caption: None,
-        send,
-        blossom_server: Some(server_url.to_owned()),
-        message_tags: Vec::new(),
-    };
-    let file_req = |server_url: &str, send: bool| crate::MediaFileUploadRequest {
-        attachments: vec![crate::MediaFileUploadAttachmentRequest {
-            source_path: file_path.to_string_lossy().into_owned(),
-            expected_size: Some(4096),
-            file_name: "sample.bin".into(),
-            media_type: "application/octet-stream".into(),
-            dim: None,
-            thumbhash: None,
-        }],
-        caption: None,
-        send,
-        blossom_server: Some(server_url.to_owned()),
-        message_tags: Vec::new(),
-    };
+    let bytes_req =
+        |server_url: &str, send| bytes_request("sample.bin", vec![7; 4096], send, server_url);
+    let file_req = |server_url: &str, send| file_request(&file_path, 4096, send, server_url);
 
     let runtime = crate::MarmotAppRuntime::new(app.clone());
 
@@ -1564,19 +1370,11 @@ impl UploadFixture {
             } else {
                 config
             };
-            let dir = tempfile::tempdir().unwrap();
-            AccountHome::open(dir.path())
-                .create_account("alice")
-                .unwrap();
+            let dir = account_dir();
             let relay = Arc::new(crate::tests::ScriptedPushRelayClient::default());
             let app = MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", config)
                 .with_test_relay_client(relay.clone());
-            let mut client = boxed(|| app.client("alice")).await.unwrap();
-            let group = boxed(|| client.create_group("fixture uploads", &[]))
-                .await
-                .unwrap()
-                .operation
-                .expect("eligible fixture members");
+            let (client, group) = upload_group(&app, "fixture uploads").await;
             drop(client);
             let runtime = crate::MarmotAppRuntime::new(app.clone());
             Self {
@@ -1594,19 +1392,7 @@ impl UploadFixture {
 
     /// One attachment of 1024 `byte`s for the fixture's endpoint.
     fn request(&self, byte: u8, send: bool) -> crate::MediaUploadRequest {
-        crate::MediaUploadRequest {
-            attachments: vec![crate::MediaUploadAttachmentRequest {
-                file_name: "fixture.bin".into(),
-                media_type: "application/octet-stream".into(),
-                plaintext: vec![byte; 1024],
-                dim: None,
-                thumbhash: None,
-            }],
-            caption: None,
-            send,
-            blossom_server: Some(self.url.clone()),
-            message_tags: Vec::new(),
-        }
+        bytes_request("fixture.bin", vec![byte; 1024], send, self.url.clone())
     }
 
     /// Upload one attachment without admitting it, as a host's split send does.
@@ -1649,6 +1435,35 @@ impl UploadFixture {
     /// PUTs the endpoint has received.
     fn puts(&self) -> usize {
         self.puts.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    async fn start_held_upload(
+        &self,
+        gate: &UploadGate,
+    ) -> tokio::task::JoinHandle<Result<MediaUploadResult, AppError>> {
+        let mut caller = tokio::spawn({
+            let (runtime, group, request) = (
+                self.runtime.clone(),
+                self.group.clone(),
+                self.request(1, true),
+            );
+            async move { runtime.upload_media("alice", &group, request).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::select! {
+                biased;
+                outcome = &mut caller => {
+                    panic!(
+                        "the upload settled before its first PUT: {:?}",
+                        outcome.map(|r| r.err())
+                    )
+                }
+                () = gate.entered.notified() => {}
+            }
+        })
+        .await
+        .expect("the upload reached its first PUT");
+        caller
     }
 
     /// Once a PUT waits at `gate`, commit a group change that advances the
@@ -1909,11 +1724,7 @@ async fn abandoning_uploads_keeps_those_a_message_owns() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_upload_overtaken_by_a_commit_is_sent_at_the_new_epoch() {
     for bare_descriptor in [false, true] {
-        let (authorizations, mut captured) = tokio::sync::mpsc::unbounded_channel();
-        let gate = Arc::new(UploadGate {
-            authorizations: Some(authorizations),
-            ..UploadGate::default()
-        });
+        let (gate, mut captured) = capturing_gate();
         let replies = EndpointReplies {
             bare_descriptor,
             ..EndpointReplies::default()
@@ -1972,21 +1783,7 @@ async fn a_sending_upload_whose_caller_left_is_still_sent_at_the_new_epoch() {
     let gate = Arc::new(UploadGate::default());
     let f = UploadFixture::with_gate(Some(gate.clone())).await;
     let before = f.epoch();
-    let mut caller = tokio::spawn({
-        let (runtime, group, request) = (f.runtime.clone(), f.group.clone(), f.request(1, true));
-        async move { runtime.upload_media("alice", &group, request).await }
-    });
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        tokio::select! {
-            biased;
-            outcome = &mut caller => {
-                panic!("the upload settled before its first PUT: {:?}", outcome.map(|r| r.err()))
-            }
-            () = gate.entered.notified() => {}
-        }
-    })
-    .await
-    .expect("the upload reached its first PUT");
+    let caller = f.start_held_upload(&gate).await;
     boxed(|| {
         f.runtime
             .update_group_profile("alice", &f.group, Some("renamed".into()), None)
@@ -2023,21 +1820,7 @@ async fn a_sending_upload_whose_caller_left_is_still_sent_at_the_new_epoch() {
 async fn a_sending_upload_whose_group_disbands_mid_put_fails_as_disbanding() {
     let gate = Arc::new(UploadGate::default());
     let f = UploadFixture::settling_at_once(Some(gate.clone())).await;
-    let mut upload = tokio::spawn({
-        let (runtime, group, request) = (f.runtime.clone(), f.group.clone(), f.request(1, true));
-        async move { runtime.upload_media("alice", &group, request).await }
-    });
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        tokio::select! {
-            biased;
-            outcome = &mut upload => {
-                panic!("the upload settled before its first PUT: {:?}", outcome.map(|r| r.err()))
-            }
-            () = gate.entered.notified() => {}
-        }
-    })
-    .await
-    .expect("the upload reached its first PUT");
+    let upload = f.start_held_upload(&gate).await;
     boxed(|| f.runtime.disband_group("alice", &f.group))
         .await
         .unwrap();
@@ -2076,11 +1859,7 @@ async fn a_file_batch_another_members_commit_overtakes_opens_for_that_member() {
     let alice_account = home.create_account("alice").unwrap();
     let bob_account = home.create_account("bob").unwrap();
     let relay = Arc::new(crate::tests::ScriptedPushRelayClient::default());
-    let (authorizations, mut captured) = tokio::sync::mpsc::unbounded_channel();
-    let gate = Arc::new(UploadGate {
-        authorizations: Some(authorizations),
-        ..UploadGate::default()
-    });
+    let (gate, mut captured) = capturing_gate();
     let replies = EndpointReplies {
         serve_downloads: true,
         ..EndpointReplies::default()
@@ -2246,11 +2025,7 @@ async fn a_file_batch_another_members_commit_overtakes_opens_for_that_member() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_upload_or_re_upload_leaves_the_host_control_uncancelled() {
     for refused_put in [1, 2] {
-        let (authorizations, mut captured) = tokio::sync::mpsc::unbounded_channel();
-        let gate = Arc::new(UploadGate {
-            authorizations: Some(authorizations),
-            ..UploadGate::default()
-        });
+        let (gate, mut captured) = capturing_gate();
         let replies = EndpointReplies {
             refuse_from_put: Some(refused_put),
             ..EndpointReplies::default()
@@ -2259,20 +2034,7 @@ async fn a_failed_upload_or_re_upload_leaves_the_host_control_uncancelled() {
         let sources = tempfile::tempdir().unwrap();
         let path = sources.path().join("fixture.bin");
         std::fs::write(&path, vec![7u8; 1024]).unwrap();
-        let request = crate::MediaFileUploadRequest {
-            attachments: vec![crate::MediaFileUploadAttachmentRequest {
-                source_path: path.to_string_lossy().into_owned(),
-                expected_size: Some(1024),
-                file_name: "fixture.bin".into(),
-                media_type: "application/octet-stream".into(),
-                dim: None,
-                thumbhash: None,
-            }],
-            caption: None,
-            send: true,
-            blossom_server: Some(f.url.clone()),
-            message_tags: Vec::new(),
-        };
+        let request = file_request(&path, 1024, true, f.url.clone());
         let control = Arc::new(crate::MediaFileTransferControl::default());
         let upload = boxed(|| {
             f.runtime
@@ -2538,21 +2300,13 @@ fn stalled_dns_upload_releases_staging_and_media_slot_before_lookup_exits() {
             dns_pool.resolver(bound),
         );
 
-        let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
+        let dir = account_dir();
         let relay = Arc::new(crate::tests::ScriptedPushRelayClient::default());
         let config = loopback_config("http://127.0.0.1:9").with_device_groups(false);
         let app = MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", config)
             .with_test_relay_client(relay)
             .with_test_blossom_transport(transport);
-        let mut client = boxed(|| app.client("alice")).await.unwrap();
-        let group = boxed(|| client.create_group("stalled dns upload", &[]))
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let (client, group) = upload_group(&app, "stalled dns upload").await;
         drop(client);
         let (literal_url, _puts, server) =
             gated_upload_endpoint(None, EndpointReplies::default()).await;
@@ -2578,19 +2332,12 @@ fn stalled_dns_upload_releases_staging_and_media_slot_before_lookup_exits() {
                     .upload_media(
                         "alice",
                         &upload_group,
-                        crate::MediaUploadRequest {
-                            attachments: vec![crate::MediaUploadAttachmentRequest {
-                                file_name: format!("held-{index}.bin"),
-                                media_type: "application/octet-stream".into(),
-                                plaintext: vec![index as u8; 1024],
-                                dim: None,
-                                thumbhash: None,
-                            }],
-                            caption: None,
-                            send: false,
-                            blossom_server: Some(held_url),
-                            message_tags: Vec::new(),
-                        },
+                        bytes_request(
+                            format!("held-{index}.bin"),
+                            vec![index as u8; 1024],
+                            false,
+                            held_url,
+                        ),
                     )
                     .await
             });
@@ -2612,19 +2359,7 @@ fn stalled_dns_upload_releases_staging_and_media_slot_before_lookup_exits() {
                 .upload_media(
                     "alice",
                     &stalled_group,
-                    crate::MediaUploadRequest {
-                        attachments: vec![crate::MediaUploadAttachmentRequest {
-                            file_name: "stalled.bin".into(),
-                            media_type: "application/octet-stream".into(),
-                            plaintext: vec![7; 1024],
-                            dim: None,
-                            thumbhash: None,
-                        }],
-                        caption: None,
-                        send: false,
-                        blossom_server: Some("http://localhost:9".into()),
-                        message_tags: Vec::new(),
-                    },
+                    bytes_request("stalled.bin", vec![7; 1024], false, "http://localhost:9"),
                 )
                 .await
         });
@@ -2671,19 +2406,7 @@ fn stalled_dns_upload_releases_staging_and_media_slot_before_lookup_exits() {
             runtime.upload_media(
                 "alice",
                 &group,
-                crate::MediaUploadRequest {
-                    attachments: vec![crate::MediaUploadAttachmentRequest {
-                        file_name: "recovered.bin".into(),
-                        media_type: "application/octet-stream".into(),
-                        plaintext: vec![9; 1024],
-                        dim: None,
-                        thumbhash: None,
-                    }],
-                    caption: None,
-                    send: false,
-                    blossom_server: Some(literal_url),
-                    message_tags: Vec::new(),
-                },
+                bytes_request("recovered.bin", vec![9; 1024], false, literal_url),
             ),
         )
         .await
@@ -2709,25 +2432,56 @@ fn stalled_dns_upload_releases_staging_and_media_slot_before_lookup_exits() {
     });
 }
 
+fn jpeg_request(
+    name: &str,
+    plaintext: Vec<u8>,
+    dim: Option<&str>,
+    url: String,
+) -> crate::MediaUploadRequest {
+    crate::MediaUploadRequest {
+        attachments: vec![crate::MediaUploadAttachmentRequest {
+            file_name: name.into(),
+            media_type: "image/jpeg".into(),
+            plaintext,
+            dim: dim.map(str::to_owned),
+            thumbhash: None,
+        }],
+        caption: Some("hi".into()),
+        send: true,
+        blossom_server: Some(url),
+        message_tags: Vec::new(),
+    }
+}
+
+fn jpeg_file_request(
+    path: &std::path::Path,
+    size: usize,
+    url: String,
+) -> crate::MediaFileUploadRequest {
+    crate::MediaFileUploadRequest {
+        attachments: vec![crate::MediaFileUploadAttachmentRequest {
+            source_path: path.to_string_lossy().into_owned(),
+            expected_size: Some(size as u64),
+            file_name: path.file_name().unwrap().to_string_lossy().into_owned(),
+            media_type: "image/jpeg".into(),
+            dim: Some("4x3".into()),
+            thumbhash: None,
+        }],
+        caption: Some("hi".into()),
+        send: true,
+        blossom_server: Some(url),
+        message_tags: Vec::new(),
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn media_token_retry_matches_after_exif_stripping_for_bytes_and_files() {
     use sha2::{Digest, Sha256};
 
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
+    let dir = account_dir();
     let (url, puts, server) = upload_endpoint().await;
-    let app =
-        MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", loopback_config(&url))
-            .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("exif token retry", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let app = loopback_app(&dir, &url);
+    let (client, group) = upload_group(&app, "exif token retry").await;
     drop(client);
     let jpeg =
         crate::media::tests::test_jpeg_with_exif_secret(6, b"GPS:40.7128,-74.0060;RetryCam\0");
@@ -2743,19 +2497,7 @@ async fn media_token_retry_matches_after_exif_stripping_for_bytes_and_files() {
         .upload_media_with_client_token(
             "alice",
             &group,
-            crate::MediaUploadRequest {
-                attachments: vec![crate::MediaUploadAttachmentRequest {
-                    file_name: "photo.jpg".into(),
-                    media_type: "image/jpeg".into(),
-                    plaintext: jpeg.clone(),
-                    dim: Some("4x3".into()),
-                    thumbhash: None,
-                }],
-                caption: Some("hi".into()),
-                send: true,
-                blossom_server: Some(url.clone()),
-                message_tags: Vec::new(),
-            },
+            jpeg_request("photo.jpg", jpeg.clone(), Some("4x3"), url.clone()),
             "exif-token".into(),
         )
         .await
@@ -2772,20 +2514,7 @@ async fn media_token_retry_matches_after_exif_stripping_for_bytes_and_files() {
         .upload_media_files_with_client_token(
             "alice",
             &group,
-            crate::MediaFileUploadRequest {
-                attachments: vec![crate::MediaFileUploadAttachmentRequest {
-                    source_path: file_path.to_string_lossy().into_owned(),
-                    expected_size: Some(jpeg.len() as u64),
-                    file_name: "photo.jpg".into(),
-                    media_type: "image/jpeg".into(),
-                    dim: Some("4x3".into()),
-                    thumbhash: None,
-                }],
-                caption: Some("hi".into()),
-                send: true,
-                blossom_server: Some(url.clone()),
-                message_tags: Vec::new(),
-            },
+            jpeg_file_request(&file_path, jpeg.len(), url.clone()),
             Arc::new(crate::MediaFileTransferControl::default()),
             "exif-token".into(),
         )
@@ -2800,19 +2529,7 @@ async fn media_token_retry_matches_after_exif_stripping_for_bytes_and_files() {
         .upload_media_with_client_token(
             "alice",
             &group,
-            crate::MediaUploadRequest {
-                attachments: vec![crate::MediaUploadAttachmentRequest {
-                    file_name: "photo.jpg".into(),
-                    media_type: "image/jpeg".into(),
-                    plaintext: other_img,
-                    dim: Some("4x3".into()),
-                    thumbhash: None,
-                }],
-                caption: Some("hi".into()),
-                send: true,
-                blossom_server: Some(url),
-                message_tags: Vec::new(),
-            },
+            jpeg_request("photo.jpg", other_img, Some("4x3"), url),
             "exif-token".into(),
         )
         .await
@@ -2827,24 +2544,12 @@ async fn media_token_retry_matches_after_exif_stripping_for_bytes_and_files() {
 async fn legacy_v1_media_receipt_replays_original_exif_image_across_restart_for_bytes_and_files() {
     use sha2::{Digest, Sha256};
 
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
+    let dir = account_dir();
     let (url, puts, server) = upload_endpoint().await;
-    let open_app = || {
-        MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", loopback_config(&url))
-            .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()))
-    };
+    let open_app = || loopback_app(&dir, &url);
 
     let app = open_app();
-    let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("legacy v1 exif receipt", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (client, group) = upload_group(&app, "legacy v1 exif receipt").await;
     let group_hex = hex::encode(group.as_slice());
     drop(client);
     let jpeg = crate::media::tests::test_jpeg_with_exif_secret(6, b"GPS:51.5074,-0.1278;Legacy\0");
@@ -2930,19 +2635,7 @@ async fn legacy_v1_media_receipt_replays_original_exif_image_across_restart_for_
         .upload_media_with_client_token(
             "alice",
             &group,
-            crate::MediaUploadRequest {
-                attachments: vec![crate::MediaUploadAttachmentRequest {
-                    file_name: "legacy.jpg".into(),
-                    media_type: "image/jpeg".into(),
-                    plaintext: jpeg.clone(),
-                    dim: Some("4x3".into()),
-                    thumbhash: None,
-                }],
-                caption: Some("hi".into()),
-                send: true,
-                blossom_server: Some(url.clone()),
-                message_tags: Vec::new(),
-            },
+            jpeg_request("legacy.jpg", jpeg.clone(), Some("4x3"), url.clone()),
             "legacy-exif-token".into(),
         )
         .await
@@ -2965,20 +2658,7 @@ async fn legacy_v1_media_receipt_replays_original_exif_image_across_restart_for_
         .upload_media_files_with_client_token(
             "alice",
             &group,
-            crate::MediaFileUploadRequest {
-                attachments: vec![crate::MediaFileUploadAttachmentRequest {
-                    source_path: file_path.to_string_lossy().into_owned(),
-                    expected_size: Some(jpeg.len() as u64),
-                    file_name: "legacy.jpg".into(),
-                    media_type: "image/jpeg".into(),
-                    dim: Some("4x3".into()),
-                    thumbhash: None,
-                }],
-                caption: Some("hi".into()),
-                send: true,
-                blossom_server: Some(url.clone()),
-                message_tags: Vec::new(),
-            },
+            jpeg_file_request(&file_path, jpeg.len(), url.clone()),
             Arc::new(crate::MediaFileTransferControl::default()),
             "legacy-exif-token".into(),
         )
@@ -2992,19 +2672,7 @@ async fn legacy_v1_media_receipt_replays_original_exif_image_across_restart_for_
         .upload_media_with_client_token(
             "alice",
             &group,
-            crate::MediaUploadRequest {
-                attachments: vec![crate::MediaUploadAttachmentRequest {
-                    file_name: "broken.jpg".into(),
-                    media_type: "image/jpeg".into(),
-                    plaintext: malformed,
-                    dim: None,
-                    thumbhash: None,
-                }],
-                caption: Some("hi".into()),
-                send: true,
-                blossom_server: Some(url.clone()),
-                message_tags: Vec::new(),
-            },
+            jpeg_request("broken.jpg", malformed, None, url.clone()),
             "legacy-malformed-token".into(),
         )
         .await
@@ -3030,19 +2698,7 @@ async fn legacy_v1_media_receipt_replays_original_exif_image_across_restart_for_
         .upload_media_with_client_token(
             "alice",
             &group,
-            crate::MediaUploadRequest {
-                attachments: vec![crate::MediaUploadAttachmentRequest {
-                    file_name: "legacy.jpg".into(),
-                    media_type: "image/jpeg".into(),
-                    plaintext: cleaned,
-                    dim: Some("4x3".into()),
-                    thumbhash: None,
-                }],
-                caption: Some("hi".into()),
-                send: true,
-                blossom_server: Some(url),
-                message_tags: Vec::new(),
-            },
+            jpeg_request("legacy.jpg", cleaned, Some("4x3"), url),
             "legacy-exif-token".into(),
         )
         .await
