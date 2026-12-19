@@ -84,8 +84,8 @@ use marmot_session::{
     KIND_PRIVATE_KEY_PACKAGE_HAND_OFF, KIND_PRIVATE_KEY_PACKAGE_REQUEST, KIND_SIBLING_WELCOME,
     KeyPackageMetadata, KeyPackageRequirements, MAX_PRIVATE_KEY_PACKAGE_WANT,
     PRIVATE_KEY_PACKAGE_STOCK_LOW, PRIVATE_KEY_PACKAGE_STOCK_TARGET, PreparedSessionSend,
-    PrivateKeyPackageHandOff, PrivateKeyPackageRequest, PublishWork, SiblingWelcome,
-    TransportRoutingPolicy, partition_hand_off_batches, private_key_package_ciphersuite_id,
+    PrivateKeyPackageHandOff, PrivateKeyPackageRequest, SiblingWelcome, TransportRoutingPolicy,
+    partition_hand_off_batches, private_key_package_ciphersuite_id,
     private_key_package_stock_for_ciphersuite,
     validate_received_private_key_package_for_ciphersuite,
 };
@@ -336,7 +336,7 @@ impl AppClient {
                 })
             })
             .collect::<Result<Vec<_>, AppError>>()?;
-        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let storage = self.app_storage()?;
         let kept = storage.insert_received_private_key_packages(&received)?;
         if kept > 0 {
             self.received_private_key_package_generation =
@@ -423,11 +423,7 @@ impl AppClient {
         &mut self,
         admitted: &StashedSiblingWelcome,
     ) -> Result<(), AppError> {
-        let stashed = self
-            .app
-            .account_storage(&self.state.label)?
-            .app_storage()
-            .stash_sibling_welcome(admitted)?;
+        let stashed = self.app_storage()?.stash_sibling_welcome(admitted)?;
         tracing::debug!(
             target: TRACE_TARGET,
             method = "stash_sibling_welcome",
@@ -459,11 +455,7 @@ impl AppClient {
     }
 
     async fn try_join_stashed_sibling_welcomes(&mut self) -> Result<(), AppError> {
-        let stashed = self
-            .app
-            .account_storage(&self.state.label)?
-            .app_storage()
-            .stashed_sibling_welcomes()?;
+        let stashed = self.app_storage()?.stashed_sibling_welcomes()?;
         if stashed.is_empty() {
             return Ok(());
         }
@@ -490,7 +482,7 @@ impl AppClient {
         &mut self,
         stashed: Vec<StashedSiblingWelcome>,
     ) -> Result<usize, AppError> {
-        let account = self.app.account_storage(&self.state.label)?;
+        let account = self.account_storage()?;
         let storage = account.app_storage();
         let issued = self.runtime.issued_private_key_packages()?;
         let now = unix_now_seconds();
@@ -634,9 +626,7 @@ impl AppClient {
             .map_err(AppError::from)
             .and_then(|_| {
                 Ok(self
-                    .app
-                    .account_storage(&self.state.label)?
-                    .app_storage()
+                    .app_storage()?
                     .delete_expired_received_private_key_packages(now)?)
             });
         if let Err(error) = result {
@@ -808,7 +798,7 @@ impl AppClient {
         sibling: &DeviceSlotId,
         now: u64,
     ) -> Result<(), AppError> {
-        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let storage = self.app_storage()?;
         let issuer_slot_hex = hex::encode(sibling);
         let supported: BTreeSet<u16> = self
             .runtime
@@ -1012,9 +1002,7 @@ impl AppClient {
             let device_group_ciphersuite = self.runtime.group_ciphersuite_id(&exchange.group_id)?;
             let supported_ciphersuites = self.runtime.supported_ciphersuite_ids();
             let records = self
-                .app
-                .account_storage(&self.state.label)?
-                .app_storage()
+                .app_storage()?
                 .received_private_key_packages_from(&hex::encode(issuer), now)?;
             let mut stock = PreparedPrivateKeyPackages {
                 group: exchange.group_id.clone(),
@@ -1111,9 +1099,7 @@ impl AppClient {
             return Ok(false);
         }
         Ok(self
-            .app
-            .account_storage(&self.state.label)?
-            .app_storage()
+            .app_storage()?
             .take_received_private_key_package_exact(candidate, unix_now_seconds())?)
     }
 
@@ -1215,52 +1201,32 @@ impl AppClient {
             Vec::new(),
             Some(1),
         );
-        let sent = if !use_external {
+        let intent = SendIntent::AddOwnAccountDevices {
+            group_id: chat.clone(),
+            siblings: vec![sibling_kp],
+            forwarded,
+        };
+        let sent = if use_external {
+            let inline_fits = device_group_limit.is_none_or(|limit| estimated_event_bytes <= limit);
+            self.send_external_sibling_add(chat, intent, audit_context, inline_fits)
+                .await
+        } else {
             self.runtime
-                .send_with_audit_context(
-                    SendIntent::AddOwnAccountDevices {
-                        group_id: chat.clone(),
-                        siblings: vec![sibling_kp],
-                        forwarded,
-                    },
-                    audit_context,
-                )
+                .send_with_audit_context(intent, audit_context)
                 .await
                 .map_err(AppError::from)
-        } else {
-            self.send_external_sibling_add(
-                chat,
-                sibling_kp,
-                forwarded,
-                audit_context,
-                estimated_event_bytes,
-                device_group_limit,
-            )
-            .await
         };
         if let Err(error) = &sent
-            && matches!(
+            && (matches!(
                 error.as_engine_error(),
                 Some(EngineError::SiblingAddUnsettled { .. })
-            )
+            ) || matches!(error, AppError::RatchetTreeBlobUploadFailed))
             && self
-                .app
-                .account_storage(&self.state.label)?
-                .app_storage()
+                .app_storage()?
                 .return_received_private_key_package(&candidate, unix_now_seconds())?
         {
             // Back in stock as a hand-off would put it: this pass's selection
             // sees it again, and a chat waiting for this sibling's stock wakes.
-            self.received_private_key_package_generation =
-                self.received_private_key_package_generation.wrapping_add(1);
-            self.sibling_gap_stock_arrived(sibling);
-        } else if matches!(&sent, Err(AppError::RatchetTreeBlobUploadFailed))
-            && self
-                .app
-                .account_storage(&self.state.label)?
-                .app_storage()
-                .return_received_private_key_package(&candidate, unix_now_seconds())?
-        {
             self.received_private_key_package_generation =
                 self.received_private_key_package_generation.wrapping_add(1);
             self.sibling_gap_stock_arrived(sibling);
@@ -1277,135 +1243,85 @@ impl AppClient {
     async fn send_external_sibling_add(
         &mut self,
         chat: &GroupId,
-        sibling_kp: SiblingKeyPackage,
-        forwarded: ForwardedInvitation,
+        intent: SendIntent,
         audit_context: marmot_forensics::AuditEventContext,
-        estimated_event_bytes: usize,
-        device_group_limit: Option<usize>,
+        inline_fits: bool,
     ) -> Result<marmot_session::AccountDeviceEffects, AppError> {
         let endpoints = self.ratchet_tree_upload_endpoints(Some(chat));
-        let intent = SendIntent::AddOwnAccountDevices {
-            group_id: chat.clone(),
-            siblings: vec![sibling_kp.clone()],
-            forwarded: forwarded.clone(),
-        };
-        match self
+        let staged = self
             .runtime
             .confirm_host_change_without_publish_with_ratchet_tree_mode_and_audit_context(
-                intent,
+                intent.clone(),
                 OutboundRatchetTreeMode::ExternalReference,
                 &endpoints,
                 audit_context.clone(),
             )
-            .await
-            .map_err(AppError::from)?
-        {
+            .await?;
+        let effects = match staged {
             PreparedSessionSend::Commit(prepared) => {
-                let commit_id = prepared
-                    .effects()
-                    .publish
-                    .iter()
-                    .find_map(|work| match work {
-                        PublishWork::GroupEvolution { msg, .. } => Some(msg.id.clone()),
-                        _ => None,
-                    })
-                    .ok_or_else(|| {
-                        AppError::from(marmot_session::SessionError::from(EngineError::Backend(
-                            "staged sibling Add missing GroupEvolution work".into(),
-                        )))
-                    })?;
+                let commit_id = super::staged_commit_id(
+                    &prepared,
+                    "staged sibling Add missing GroupEvolution work",
+                )?;
                 let blob = self
                     .runtime
-                    .outbound_ratchet_tree_blob_for_commit(chat, &commit_id)?
+                    .outbound_ratchet_tree_blob_for_commit(chat, commit_id)?
                     .ok_or_else(|| {
                         AppError::from(marmot_session::SessionError::from(EngineError::Backend(
                             "staged external sibling Add missing outbound ratchet_tree blob".into(),
                         )))
                     })?;
-                match self
+                let Ok(locators) = self
                     .upload_ratchet_tree_blob_to_endpoints(&endpoints, &blob)
                     .await
-                {
-                    Ok(locators) => {
-                        if let Err(err) = self
-                            .runtime
-                            .attach_staged_ratchet_tree_locators(&blob.blob_sha256, &locators)
-                        {
-                            let _ = self
-                                .runtime
-                                .rollback_prepared_session_commit(prepared)
-                                .await;
-                            self.note_ratchet_tree_custody_changed();
-                            return Err(err.into());
-                        }
-                        let (session_effects, _) = prepared.into_effects_and_welcomes();
-                        let res = self
-                            .runtime
-                            .publish_prepared_session_effects_with_audit_context(
-                                session_effects,
-                                audit_context,
-                            )
-                            .await
-                            .map_err(AppError::from);
-                        self.note_ratchet_tree_custody_changed();
-                        res
+                else {
+                    let _ = self
+                        .runtime
+                        .rollback_prepared_session_commit(prepared)
+                        .await;
+                    self.note_ratchet_tree_custody_changed();
+                    if !inline_fits {
+                        return Err(AppError::RatchetTreeBlobUploadFailed);
                     }
-                    Err(_) => {
-                        let _ = self
-                            .runtime
-                            .rollback_prepared_session_commit(prepared)
-                            .await;
-                        self.note_ratchet_tree_custody_changed();
-                        let inline_fits =
-                            device_group_limit.is_none_or(|limit| estimated_event_bytes <= limit);
-                        if inline_fits {
-                            self.runtime
-                                .send_with_audit_context(
-                                    SendIntent::AddOwnAccountDevices {
-                                        group_id: chat.clone(),
-                                        siblings: vec![sibling_kp],
-                                        forwarded,
-                                    },
-                                    audit_context,
-                                )
-                                .await
-                                .map_err(|err| {
-                                    if matches!(
-                                        err,
-                                        marmot_session::AccountError::Engine(
-                                            EngineError::EventTooLarge { .. }
-                                        )
-                                    ) {
-                                        AppError::RatchetTreeBlobUploadFailed
-                                    } else {
-                                        AppError::from(err)
-                                    }
-                                })
-                        } else {
-                            Err(AppError::RatchetTreeBlobUploadFailed)
-                        }
-                    }
-                }
-            }
-            PreparedSessionSend::Queued(session_effects) => {
-                let res = self
+                    return self
+                        .runtime
+                        .send_with_audit_context(intent, audit_context)
+                        .await
+                        .map_err(|err| match err {
+                            marmot_session::AccountError::Engine(EngineError::EventTooLarge {
+                                ..
+                            }) => AppError::RatchetTreeBlobUploadFailed,
+                            other => AppError::from(other),
+                        });
+                };
+                if let Err(err) = self
                     .runtime
-                    .publish_prepared_session_effects_with_audit_context(
-                        session_effects,
-                        audit_context,
-                    )
-                    .await
-                    .map_err(AppError::from);
-                self.note_ratchet_tree_custody_changed();
-                res
+                    .attach_staged_ratchet_tree_locators(&blob.blob_sha256, &locators)
+                {
+                    let _ = self
+                        .runtime
+                        .rollback_prepared_session_commit(prepared)
+                        .await;
+                    self.note_ratchet_tree_custody_changed();
+                    return Err(err.into());
+                }
+                prepared.into_effects_and_welcomes().0
             }
+            PreparedSessionSend::Queued(effects) => effects,
             PreparedSessionSend::Refused(effects) => {
                 self.note_ratchet_tree_custody_changed();
                 self.observe_recovery_evidence_then_fail_if_publish_failed(&effects)
                     .await?;
-                Err(crate::groups::publish_failure_error(&effects.failures))
+                return Err(crate::groups::publish_failure_error(&effects.failures));
             }
-        }
+        };
+        let result = self
+            .runtime
+            .publish_prepared_session_effects_with_audit_context(effects, audit_context)
+            .await
+            .map_err(AppError::from);
+        self.note_ratchet_tree_custody_changed();
+        result
     }
 
     /// Send each sibling Welcome this device owes as a 461 in the trusted
@@ -1431,7 +1347,7 @@ impl AppClient {
         // Retirement prepares/sends nothing and remains possible while DG
         // readiness holds new carriers. The engine durably terminalizes expiry
         // before we forget timing/high-water state.
-        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let storage = self.app_storage()?;
         let batch = storage
             .sibling_welcome_resend_batch(self.sibling_welcome_retirement_cursor.as_deref(), 32)?;
         if batch.is_empty() {
@@ -1484,7 +1400,7 @@ impl AppClient {
         {
             return Ok(());
         }
-        let account_storage = self.app.account_storage(&self.state.label)?;
+        let account_storage = self.account_storage()?;
         let storage = account_storage.app_storage();
         let now_ms = super::recovery::wall_now_ms()?;
         let mut gone = None;
@@ -1701,14 +1617,11 @@ impl AppClient {
                             })
                             .and_then(|message| message.publication_observation)
                         {
-                            self.app
-                                .account_storage(&self.state.label)?
-                                .app_storage()
-                                .record_sibling_welcome_publication(
-                                    id.as_slice(),
-                                    &carrier,
-                                    observation,
-                                )?;
+                            self.app_storage()?.record_sibling_welcome_publication(
+                                id.as_slice(),
+                                &carrier,
+                                observation,
+                            )?;
                         }
                         self.runtime.sibling_welcome_delivered(&id, &carrier)?;
                     } else if failed.contains(&carrier) {
@@ -1735,7 +1648,7 @@ impl AppClient {
         {
             return Ok(());
         }
-        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let storage = self.app_storage()?;
         let issuer_slot_hex = hex::encode(issuer);
         let want = want.clamp(1, MAX_PRIVATE_KEY_PACKAGE_WANT);
         let need =
@@ -1761,9 +1674,7 @@ impl AppClient {
     ) -> Result<(), AppError> {
         self.runtime
             .discard_private_key_packages(unix_now_seconds(), Some(sibling))?;
-        self.app
-            .account_storage(&self.state.label)?
-            .app_storage()
+        self.app_storage()?
             .delete_received_private_key_packages_from(&hex::encode(sibling))?;
         Ok(())
     }

@@ -28,8 +28,7 @@ impl AppClient {
     /// Read only bounded offer metadata, without loading any MLS group.
     pub(crate) fn rejoin_offer_snapshot(&self) -> Result<HashMap<MessageId, GroupId>, AppError> {
         Ok(self
-            .app
-            .account_storage(&self.state.label)?
+            .account_storage()?
             .list_welcomes()?
             .into_iter()
             .filter(|offer| offer.rejoin.is_some() && offer.reinit_deferred.is_none())
@@ -220,8 +219,7 @@ impl AppClient {
         welcome_id: &cgka_traits::MessageId,
     ) -> Result<(), AppError> {
         let candidate = self
-            .app
-            .account_storage(&self.state.label)?
+            .account_storage()?
             .list_welcomes()?
             .into_iter()
             .find(|candidate| &candidate.message_id == welcome_id && candidate.rejoin.is_some())
@@ -638,9 +636,12 @@ impl StatusInputs {
 
 #[cfg(test)]
 mod tests {
+    use super::super::fixture;
     use super::{StatusInputs, without_consumed_packages};
+    use cgka_traits::storage::GroupStorage;
     use cgka_traits::transport::Timestamp;
     use marmot_session::WallClockWindow;
+    use storage_sqlite::{GroupRecoveryPhase, GroupRecoveryRole};
 
     /// The KeyPackages a status judged bound it until the first `not_after`
     /// ahead of the reading. One OpenMLS accepted on the other side of a
@@ -673,35 +674,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn partial_prepare_keeps_notice() {
-        use crate::tests::ScriptedPushRelayClient;
-        use crate::{AccountHome, MarmotApp};
-        use cgka_traits::storage::GroupStorage;
-        use std::sync::Arc;
-        use storage_sqlite::{GroupRecoveryPhase, GroupRecoveryRole};
-
         const SPENT_ATTEMPTS: u32 = 32;
 
         for fail_status_read in [false, true] {
             let dir = tempfile::tempdir().unwrap();
-            AccountHome::open(dir.path())
-                .create_account("alice")
-                .unwrap();
-            let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-                .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+            let (app, _, _) = fixture::app(&dir, "wss://relay.example");
             let mut client = app.client("alice").await.unwrap();
             let mut groups = [
-                client
-                    .create_group("first", &[])
-                    .await
-                    .unwrap()
-                    .operation
-                    .expect("eligible fixture members"),
-                client
-                    .create_group("second", &[])
-                    .await
-                    .unwrap()
-                    .operation
-                    .expect("eligible fixture members"),
+                fixture::group(&mut client, "first").await,
+                fixture::group(&mut client, "second").await,
             ];
             groups.sort_by(|left, right| left.as_slice().cmp(right.as_slice()));
             drop(client);
@@ -730,19 +711,7 @@ mod tests {
                 .pending_recovery_status_updates
                 .clear();
 
-            let path = app.account_storage_path("alice");
-            let keys = app.account_home().load_signing_keys("alice").unwrap();
-            let key = app
-                .sqlcipher_key("alice", &keys, &path, crate::SqlcipherDatabaseKind::Session)
-                .unwrap();
-            storage_sqlite::expect_uncounted_writes_for_test(&path);
-            let connection = rusqlite::Connection::open(path).unwrap();
-            storage_sqlite::open_hardened_sqlcipher(
-                &connection,
-                &key,
-                storage_sqlite::SqlCipherHardening::cipher_only(),
-            )
-            .unwrap();
+            let connection = fixture::session_connection(&app, true);
             connection
                 .execute_batch(&format!(
                     "CREATE TRIGGER fail_second_prepare BEFORE INSERT ON cgka_group_rejoin
@@ -833,9 +802,7 @@ mod tests {
         use crate::tests::ScriptedPushRelayClient;
         use crate::{AccountHome, MarmotApp};
         use cgka_traits::group_recovery::{GroupRecoveryBody, GroupRecoverySource};
-        use cgka_traits::storage::GroupStorage;
         use std::sync::Arc;
-        use storage_sqlite::{GroupRecoveryPhase, GroupRecoveryRole};
 
         let dir = tempfile::tempdir().unwrap();
         let home = AccountHome::open(dir.path());
@@ -844,12 +811,7 @@ mod tests {
         let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
             .with_test_relay_client(relay.clone());
         let mut client = app.client("alice").await.unwrap();
-        let group = client
-            .create_group("recovery-deferral", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let group = fixture::group(&mut client, "recovery-deferral").await;
         drop(client);
 
         let storage = app.account_storage("alice").unwrap();
