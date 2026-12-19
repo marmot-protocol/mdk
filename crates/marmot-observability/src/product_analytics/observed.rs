@@ -149,35 +149,28 @@ mod tests {
             );
             run(collector.clone()).await;
             // Sealing also adds the window's coverage row, which carries no outcome.
-            let recorded: Vec<_> = collector
-                .test_payloads()
+            let payloads = collector.test_payloads();
+            let recorded: Vec<_> = payloads
                 .iter()
                 .filter_map(|row| {
                     let props = &row["props"];
                     Some((
-                        row["eventName"].as_str()?.to_owned(),
-                        props["operation"].as_str()?.to_owned(),
-                        props["outcome"].as_str()?.to_owned(),
-                        props["unit"].as_str()?.to_owned(),
-                        props["count_bucket"].as_str()?.to_owned(),
+                        row["eventName"].as_str()?,
+                        props["operation"].as_str()?,
+                        props["outcome"].as_str()?,
+                        props["unit"].as_str()?,
+                        props["count_bucket"].as_str()?,
                     ))
                 })
                 .collect();
             let expected: Vec<_> = expected
                 .iter()
-                .map(|(event, operation, outcome)| {
-                    (
-                        event.to_string(),
-                        operation.to_string(),
-                        outcome.to_string(),
-                        if matches!(*event, "mdk_welcome_summary" | "mdk_notification_summary") {
-                            "attempt"
-                        } else {
-                            "action"
-                        }
-                        .to_string(),
-                        "1".to_string(),
-                    )
+                .map(|&(event, operation, outcome)| {
+                    let unit = match event {
+                        "mdk_welcome_summary" | "mdk_notification_summary" => "attempt",
+                        _ => "action",
+                    };
+                    (event, operation, outcome, unit, "1")
                 })
                 .collect();
             assert_eq!(recorded, expected, "{label}");

@@ -119,676 +119,568 @@ pub mod metric_names {
     pub const MESSAGE_CORROBORATED: &str = "message_corroborated";
     /// Population-level messages seen on exactly one relay.
     pub const MESSAGE_SINGLE_SOURCE: &str = "message_single_source";
-    /// App startup duration histogram.
-    pub const APP_START_DURATION: &str = "app_start_duration_ms";
-    /// App startup attempts.
-    pub const APP_START_ATTEMPTS: &str = "app_start_attempts";
-    /// Successful app startups.
-    pub const APP_START_SUCCESSES: &str = "app_start_successes";
-    /// Failed app startups.
-    pub const APP_START_FAILURES: &str = "app_start_failures";
-    /// Directory subscription sync duration histogram.
-    pub const APP_DIRECTORY_SUBSCRIPTION_SYNC_DURATION: &str =
-        "app_directory_subscription_sync_duration_ms";
-    /// Directory subscription sync attempts.
-    pub const APP_DIRECTORY_SUBSCRIPTION_SYNC_ATTEMPTS: &str =
-        "app_directory_subscription_sync_attempts";
-    /// Successful directory subscription syncs.
-    pub const APP_DIRECTORY_SUBSCRIPTION_SYNC_SUCCESSES: &str =
-        "app_directory_subscription_sync_successes";
-    /// Failed directory subscription syncs.
-    pub const APP_DIRECTORY_SUBSCRIPTION_SYNC_FAILURES: &str =
-        "app_directory_subscription_sync_failures";
-    /// Account reconcile duration histogram.
-    pub const APP_ACCOUNT_RECONCILE_DURATION: &str = "app_account_reconcile_duration_ms";
-    /// Account reconcile attempts.
-    pub const APP_ACCOUNT_RECONCILE_ATTEMPTS: &str = "app_account_reconcile_attempts";
-    /// Successful account reconciles.
-    pub const APP_ACCOUNT_RECONCILE_SUCCESSES: &str = "app_account_reconcile_successes";
-    /// Failed account reconciles.
-    pub const APP_ACCOUNT_RECONCILE_FAILURES: &str = "app_account_reconcile_failures";
-    /// Per-account open duration histogram.
-    pub const APP_ACCOUNT_OPEN_DURATION: &str = "app_account_open_duration_ms";
-    /// Per-account open attempts.
-    pub const APP_ACCOUNT_OPEN_ATTEMPTS: &str = "app_account_open_attempts";
-    /// Successful account opens.
-    pub const APP_ACCOUNT_OPEN_SUCCESSES: &str = "app_account_open_successes";
-    /// Failed account opens.
-    pub const APP_ACCOUNT_OPEN_FAILURES: &str = "app_account_open_failures";
-    pub const APP_ACCOUNT_WORKER_READINESS_DURATION: &str =
-        "app_account_worker_readiness_duration_ms";
-    pub const APP_ACCOUNT_WORKER_READINESS_ATTEMPTS: &str = "app_account_worker_readiness_attempts";
-    pub const APP_ACCOUNT_WORKER_READINESS_SUCCESSES: &str =
-        "app_account_worker_readiness_successes";
-    pub const APP_ACCOUNT_WORKER_READINESS_FAILURES: &str = "app_account_worker_readiness_failures";
-    /// Engine session open (storage + engine build + hydration) duration histogram.
-    pub const APP_ACCOUNT_SESSION_OPEN_DURATION: &str = "app_account_session_open_duration_ms";
-    pub const APP_ACCOUNT_SESSION_OPEN_ATTEMPTS: &str = "app_account_session_open_attempts";
-    pub const APP_ACCOUNT_SESSION_OPEN_SUCCESSES: &str = "app_account_session_open_successes";
-    pub const APP_ACCOUNT_SESSION_OPEN_FAILURES: &str = "app_account_session_open_failures";
-    /// Stored-group hydration duration histogram (inside session open).
-    pub const APP_ACCOUNT_GROUP_HYDRATION_DURATION: &str =
-        "app_account_group_hydration_duration_ms";
-    pub const APP_ACCOUNT_GROUP_HYDRATION_ATTEMPTS: &str = "app_account_group_hydration_attempts";
-    pub const APP_ACCOUNT_GROUP_HYDRATION_SUCCESSES: &str = "app_account_group_hydration_successes";
-    pub const APP_ACCOUNT_GROUP_HYDRATION_FAILURES: &str = "app_account_group_hydration_failures";
-    /// Shared startup profile load duration histogram.
-    pub const APP_ACCOUNT_PROFILE_LOAD_DURATION: &str = "app_account_profile_load_duration_ms";
-    pub const APP_ACCOUNT_PROFILE_LOAD_ATTEMPTS: &str = "app_account_profile_load_attempts";
-    pub const APP_ACCOUNT_PROFILE_LOAD_SUCCESSES: &str = "app_account_profile_load_successes";
-    pub const APP_ACCOUNT_PROFILE_LOAD_FAILURES: &str = "app_account_profile_load_failures";
-    pub const APP_ACCOUNT_TRANSPORT_ACTIVATION_DURATION: &str =
-        "app_account_transport_activation_duration_ms";
-    pub const APP_ACCOUNT_TRANSPORT_ACTIVATION_ATTEMPTS: &str =
-        "app_account_transport_activation_attempts";
-    pub const APP_ACCOUNT_TRANSPORT_ACTIVATION_SUCCESSES: &str =
-        "app_account_transport_activation_successes";
-    pub const APP_ACCOUNT_TRANSPORT_ACTIVATION_FAILURES: &str =
-        "app_account_transport_activation_failures";
-    pub const APP_ACCOUNT_SUBSCRIPTION_REGISTRATION_DURATION: &str =
-        "app_account_subscription_registration_duration_ms";
-    pub const APP_ACCOUNT_SUBSCRIPTION_REGISTRATION_ATTEMPTS: &str =
-        "app_account_subscription_registration_attempts";
-    pub const APP_ACCOUNT_SUBSCRIPTION_REGISTRATION_SUCCESSES: &str =
-        "app_account_subscription_registration_successes";
-    pub const APP_ACCOUNT_SUBSCRIPTION_REGISTRATION_FAILURES: &str =
-        "app_account_subscription_registration_failures";
-    /// Multi-account catch-up duration histogram.
-    pub const APP_ACCOUNT_CATCH_UP_DURATION: &str = "app_account_catch_up_duration_ms";
-    /// Multi-account catch-up attempts.
-    pub const APP_ACCOUNT_CATCH_UP_ATTEMPTS: &str = "app_account_catch_up_attempts";
-    /// Successful multi-account catch-ups.
-    pub const APP_ACCOUNT_CATCH_UP_SUCCESSES: &str = "app_account_catch_up_successes";
-    /// Failed multi-account catch-ups.
-    pub const APP_ACCOUNT_CATCH_UP_FAILURES: &str = "app_account_catch_up_failures";
-    /// Per-account sync duration histogram.
-    pub const APP_ACCOUNT_SYNC_DURATION: &str = "app_account_sync_duration_ms";
-    /// Per-account sync attempts.
-    pub const APP_ACCOUNT_SYNC_ATTEMPTS: &str = "app_account_sync_attempts";
-    /// Successful per-account syncs.
-    pub const APP_ACCOUNT_SYNC_SUCCESSES: &str = "app_account_sync_successes";
-    /// Failed per-account syncs.
-    pub const APP_ACCOUNT_SYNC_FAILURES: &str = "app_account_sync_failures";
-    pub const APP_ACCOUNT_SETUP_ADVISORY_STEP_DURATION: &str =
-        "app_account_setup_advisory_step_duration_ms";
-    pub const APP_ACCOUNT_SETUP_ADVISORY_STEP_ATTEMPTS: &str =
-        "app_account_setup_advisory_step_attempts";
-    pub const APP_ACCOUNT_SETUP_ADVISORY_STEP_SUCCESSES: &str =
-        "app_account_setup_advisory_step_successes";
-    pub const APP_ACCOUNT_SETUP_ADVISORY_STEP_FAILURES: &str =
-        "app_account_setup_advisory_step_failures";
-    pub const APP_ACCOUNT_BOOTSTRAP_RELAY_AND_FOLLOW_PUBLISH_DURATION: &str =
-        "app_account_bootstrap_relay_and_follow_publish_duration_ms";
-    pub const APP_ACCOUNT_BOOTSTRAP_RELAY_AND_FOLLOW_PUBLISH_ATTEMPTS: &str =
-        "app_account_bootstrap_relay_and_follow_publish_attempts";
-    pub const APP_ACCOUNT_BOOTSTRAP_RELAY_AND_FOLLOW_PUBLISH_SUCCESSES: &str =
-        "app_account_bootstrap_relay_and_follow_publish_successes";
-    pub const APP_ACCOUNT_BOOTSTRAP_RELAY_AND_FOLLOW_PUBLISH_FAILURES: &str =
-        "app_account_bootstrap_relay_and_follow_publish_failures";
-    pub const APP_ACCOUNT_DEFAULT_PROFILE_PUBLISH_DURATION: &str =
-        "app_account_default_profile_publish_duration_ms";
-    pub const APP_ACCOUNT_DEFAULT_PROFILE_PUBLISH_ATTEMPTS: &str =
-        "app_account_default_profile_publish_attempts";
-    pub const APP_ACCOUNT_DEFAULT_PROFILE_PUBLISH_SUCCESSES: &str =
-        "app_account_default_profile_publish_successes";
-    pub const APP_ACCOUNT_DEFAULT_PROFILE_PUBLISH_FAILURES: &str =
-        "app_account_default_profile_publish_failures";
-    pub const APP_ACCOUNT_INITIAL_KEY_PACKAGE_PUBLISH_DURATION: &str =
-        "app_account_initial_key_package_publish_duration_ms";
-    pub const APP_ACCOUNT_INITIAL_KEY_PACKAGE_PUBLISH_ATTEMPTS: &str =
-        "app_account_initial_key_package_publish_attempts";
-    pub const APP_ACCOUNT_INITIAL_KEY_PACKAGE_PUBLISH_SUCCESSES: &str =
-        "app_account_initial_key_package_publish_successes";
-    pub const APP_ACCOUNT_INITIAL_KEY_PACKAGE_PUBLISH_FAILURES: &str =
-        "app_account_initial_key_package_publish_failures";
-    /// Overlap between initial KeyPackage publication and initial sync. The
-    /// setup-priority path emits a successful zero-duration sample to state
-    /// that publication completed before sync began.
-    pub const APP_ACCOUNT_INITIAL_SYNC_OVERLAP_DURATION: &str =
-        "app_account_initial_sync_overlap_duration_ms";
-    pub const APP_ACCOUNT_INITIAL_SYNC_OVERLAP_ATTEMPTS: &str =
-        "app_account_initial_sync_overlap_attempts";
-    pub const APP_ACCOUNT_INITIAL_SYNC_OVERLAP_SUCCESSES: &str =
-        "app_account_initial_sync_overlap_successes";
-    pub const APP_ACCOUNT_INITIAL_SYNC_OVERLAP_FAILURES: &str =
-        "app_account_initial_sync_overlap_failures";
-    pub const APP_ACCOUNT_SETUP_IDENTITY_LOCAL_DURATION: &str =
-        "app_account_setup_identity_local_duration_ms";
-    pub const APP_ACCOUNT_SETUP_IDENTITY_LOCAL_ATTEMPTS: &str =
-        "app_account_setup_identity_local_attempts";
-    pub const APP_ACCOUNT_SETUP_IDENTITY_LOCAL_SUCCESSES: &str =
-        "app_account_setup_identity_local_successes";
-    pub const APP_ACCOUNT_SETUP_IDENTITY_LOCAL_FAILURES: &str =
-        "app_account_setup_identity_local_failures";
-    pub const APP_ACCOUNT_SETUP_STORAGE_LOCAL_DURATION: &str =
-        "app_account_setup_storage_local_duration_ms";
-    pub const APP_ACCOUNT_SETUP_STORAGE_LOCAL_ATTEMPTS: &str =
-        "app_account_setup_storage_local_attempts";
-    pub const APP_ACCOUNT_SETUP_STORAGE_LOCAL_SUCCESSES: &str =
-        "app_account_setup_storage_local_successes";
-    pub const APP_ACCOUNT_SETUP_STORAGE_LOCAL_FAILURES: &str =
-        "app_account_setup_storage_local_failures";
-    pub const APP_ACCOUNT_SETUP_PROFILE_LOCAL_DURATION: &str =
-        "app_account_setup_profile_local_duration_ms";
-    pub const APP_ACCOUNT_SETUP_PROFILE_LOCAL_ATTEMPTS: &str =
-        "app_account_setup_profile_local_attempts";
-    pub const APP_ACCOUNT_SETUP_PROFILE_LOCAL_SUCCESSES: &str =
-        "app_account_setup_profile_local_successes";
-    pub const APP_ACCOUNT_SETUP_PROFILE_LOCAL_FAILURES: &str =
-        "app_account_setup_profile_local_failures";
-    pub const APP_ACCOUNT_SETUP_KEY_PACKAGE_LOCAL_DURATION: &str =
-        "app_account_setup_key_package_local_duration_ms";
-    pub const APP_ACCOUNT_SETUP_KEY_PACKAGE_LOCAL_ATTEMPTS: &str =
-        "app_account_setup_key_package_local_attempts";
-    pub const APP_ACCOUNT_SETUP_KEY_PACKAGE_LOCAL_SUCCESSES: &str =
-        "app_account_setup_key_package_local_successes";
-    pub const APP_ACCOUNT_SETUP_KEY_PACKAGE_LOCAL_FAILURES: &str =
-        "app_account_setup_key_package_local_failures";
-    pub const APP_ACCOUNT_SETUP_LOCAL_READY_HANDOFF_DURATION: &str =
-        "app_account_setup_local_ready_handoff_duration_ms";
-    pub const APP_ACCOUNT_SETUP_LOCAL_READY_HANDOFF_ATTEMPTS: &str =
-        "app_account_setup_local_ready_handoff_attempts";
-    pub const APP_ACCOUNT_SETUP_LOCAL_READY_HANDOFF_SUCCESSES: &str =
-        "app_account_setup_local_ready_handoff_successes";
-    pub const APP_ACCOUNT_SETUP_LOCAL_READY_HANDOFF_FAILURES: &str =
-        "app_account_setup_local_ready_handoff_failures";
-    pub const APP_ACCOUNT_SETUP_NETWORK_READY_DURATION: &str =
-        "app_account_setup_network_ready_duration_ms";
-    pub const APP_ACCOUNT_SETUP_NETWORK_READY_ATTEMPTS: &str =
-        "app_account_setup_network_ready_attempts";
-    pub const APP_ACCOUNT_SETUP_NETWORK_READY_SUCCESSES: &str =
-        "app_account_setup_network_ready_successes";
-    pub const APP_ACCOUNT_SETUP_NETWORK_READY_FAILURES: &str =
-        "app_account_setup_network_ready_failures";
+
+    // Keep each public name next to the snapshot field it exports, in wire order.
+    macro_rules! app_metrics {
+        ($(
+            $field:ident => $prefix:literal,
+                $(#[$duration_doc:meta])* $duration:ident,
+                $(#[$attempts_doc:meta])* $attempts:ident,
+                $(#[$successes_doc:meta])* $successes:ident,
+                $(#[$failures_doc:meta])* $failures:ident;
+        )+) => {
+            $(
+                $(#[$duration_doc])*
+                pub const $duration: &str = concat!($prefix, "_duration_ms");
+                $(#[$attempts_doc])*
+                pub const $attempts: &str = concat!($prefix, "_attempts");
+                $(#[$successes_doc])*
+                pub const $successes: &str = concat!($prefix, "_successes");
+                $(#[$failures_doc])*
+                pub const $failures: &str = concat!($prefix, "_failures");
+            )+
+
+            #[cfg(feature = "app-performance-telemetry")]
+            pub(super) fn append_operations(
+                points: &mut Vec<super::ExportMetricPoint>,
+                snapshot: &super::AppPerformanceSnapshot,
+            ) {
+                $(
+                    super::append_app_operation_points(
+                        points,
+                        &snapshot.$field,
+                        [$duration, $attempts, $successes, $failures],
+                    );
+                )+
+            }
+        };
+    }
+
+    app_metrics! {
+        app_start => "app_start",
+            /// App startup duration histogram.
+            APP_START_DURATION,
+            /// App startup attempts.
+            APP_START_ATTEMPTS,
+            /// Successful app startups.
+            APP_START_SUCCESSES,
+            /// Failed app startups.
+            APP_START_FAILURES;
+        directory_subscription_sync => "app_directory_subscription_sync",
+            /// Directory subscription sync duration histogram.
+            APP_DIRECTORY_SUBSCRIPTION_SYNC_DURATION,
+            /// Directory subscription sync attempts.
+            APP_DIRECTORY_SUBSCRIPTION_SYNC_ATTEMPTS,
+            /// Successful directory subscription syncs.
+            APP_DIRECTORY_SUBSCRIPTION_SYNC_SUCCESSES,
+            /// Failed directory subscription syncs.
+            APP_DIRECTORY_SUBSCRIPTION_SYNC_FAILURES;
+        account_reconcile => "app_account_reconcile",
+            /// Account reconcile duration histogram.
+            APP_ACCOUNT_RECONCILE_DURATION,
+            /// Account reconcile attempts.
+            APP_ACCOUNT_RECONCILE_ATTEMPTS,
+            /// Successful account reconciles.
+            APP_ACCOUNT_RECONCILE_SUCCESSES,
+            /// Failed account reconciles.
+            APP_ACCOUNT_RECONCILE_FAILURES;
+        account_open => "app_account_open",
+            /// Per-account open duration histogram.
+            APP_ACCOUNT_OPEN_DURATION,
+            /// Per-account open attempts.
+            APP_ACCOUNT_OPEN_ATTEMPTS,
+            /// Successful account opens.
+            APP_ACCOUNT_OPEN_SUCCESSES,
+            /// Failed account opens.
+            APP_ACCOUNT_OPEN_FAILURES;
+        account_worker_readiness => "app_account_worker_readiness",
+                    APP_ACCOUNT_WORKER_READINESS_DURATION,
+                    APP_ACCOUNT_WORKER_READINESS_ATTEMPTS,
+                    APP_ACCOUNT_WORKER_READINESS_SUCCESSES,
+                    APP_ACCOUNT_WORKER_READINESS_FAILURES;
+        account_session_open => "app_account_session_open",
+            /// Engine session open (storage + engine build + hydration) duration histogram.
+            APP_ACCOUNT_SESSION_OPEN_DURATION,
+                    APP_ACCOUNT_SESSION_OPEN_ATTEMPTS,
+                    APP_ACCOUNT_SESSION_OPEN_SUCCESSES,
+                    APP_ACCOUNT_SESSION_OPEN_FAILURES;
+        account_group_hydration => "app_account_group_hydration",
+            /// Stored-group hydration duration histogram (inside session open).
+            APP_ACCOUNT_GROUP_HYDRATION_DURATION,
+                    APP_ACCOUNT_GROUP_HYDRATION_ATTEMPTS,
+                    APP_ACCOUNT_GROUP_HYDRATION_SUCCESSES,
+                    APP_ACCOUNT_GROUP_HYDRATION_FAILURES;
+        account_profile_load => "app_account_profile_load",
+            /// Shared startup profile load duration histogram.
+            APP_ACCOUNT_PROFILE_LOAD_DURATION,
+                    APP_ACCOUNT_PROFILE_LOAD_ATTEMPTS,
+                    APP_ACCOUNT_PROFILE_LOAD_SUCCESSES,
+                    APP_ACCOUNT_PROFILE_LOAD_FAILURES;
+        account_transport_activation => "app_account_transport_activation",
+                    APP_ACCOUNT_TRANSPORT_ACTIVATION_DURATION,
+                    APP_ACCOUNT_TRANSPORT_ACTIVATION_ATTEMPTS,
+                    APP_ACCOUNT_TRANSPORT_ACTIVATION_SUCCESSES,
+                    APP_ACCOUNT_TRANSPORT_ACTIVATION_FAILURES;
+        account_subscription_registration => "app_account_subscription_registration",
+                    APP_ACCOUNT_SUBSCRIPTION_REGISTRATION_DURATION,
+                    APP_ACCOUNT_SUBSCRIPTION_REGISTRATION_ATTEMPTS,
+                    APP_ACCOUNT_SUBSCRIPTION_REGISTRATION_SUCCESSES,
+                    APP_ACCOUNT_SUBSCRIPTION_REGISTRATION_FAILURES;
+        account_catch_up => "app_account_catch_up",
+            /// Multi-account catch-up duration histogram.
+            APP_ACCOUNT_CATCH_UP_DURATION,
+            /// Multi-account catch-up attempts.
+            APP_ACCOUNT_CATCH_UP_ATTEMPTS,
+            /// Successful multi-account catch-ups.
+            APP_ACCOUNT_CATCH_UP_SUCCESSES,
+            /// Failed multi-account catch-ups.
+            APP_ACCOUNT_CATCH_UP_FAILURES;
+        account_sync => "app_account_sync",
+            /// Per-account sync duration histogram.
+            APP_ACCOUNT_SYNC_DURATION,
+            /// Per-account sync attempts.
+            APP_ACCOUNT_SYNC_ATTEMPTS,
+            /// Successful per-account syncs.
+            APP_ACCOUNT_SYNC_SUCCESSES,
+            /// Failed per-account syncs.
+            APP_ACCOUNT_SYNC_FAILURES;
+        account_setup_advisory_step => "app_account_setup_advisory_step",
+                    APP_ACCOUNT_SETUP_ADVISORY_STEP_DURATION,
+                    APP_ACCOUNT_SETUP_ADVISORY_STEP_ATTEMPTS,
+                    APP_ACCOUNT_SETUP_ADVISORY_STEP_SUCCESSES,
+                    APP_ACCOUNT_SETUP_ADVISORY_STEP_FAILURES;
+        account_bootstrap_relay_and_follow_publish => "app_account_bootstrap_relay_and_follow_publish",
+                    APP_ACCOUNT_BOOTSTRAP_RELAY_AND_FOLLOW_PUBLISH_DURATION,
+                    APP_ACCOUNT_BOOTSTRAP_RELAY_AND_FOLLOW_PUBLISH_ATTEMPTS,
+                    APP_ACCOUNT_BOOTSTRAP_RELAY_AND_FOLLOW_PUBLISH_SUCCESSES,
+                    APP_ACCOUNT_BOOTSTRAP_RELAY_AND_FOLLOW_PUBLISH_FAILURES;
+        account_default_profile_publish => "app_account_default_profile_publish",
+                    APP_ACCOUNT_DEFAULT_PROFILE_PUBLISH_DURATION,
+                    APP_ACCOUNT_DEFAULT_PROFILE_PUBLISH_ATTEMPTS,
+                    APP_ACCOUNT_DEFAULT_PROFILE_PUBLISH_SUCCESSES,
+                    APP_ACCOUNT_DEFAULT_PROFILE_PUBLISH_FAILURES;
+        account_initial_key_package_publish => "app_account_initial_key_package_publish",
+                    APP_ACCOUNT_INITIAL_KEY_PACKAGE_PUBLISH_DURATION,
+                    APP_ACCOUNT_INITIAL_KEY_PACKAGE_PUBLISH_ATTEMPTS,
+                    APP_ACCOUNT_INITIAL_KEY_PACKAGE_PUBLISH_SUCCESSES,
+                    APP_ACCOUNT_INITIAL_KEY_PACKAGE_PUBLISH_FAILURES;
+        account_initial_sync_overlap => "app_account_initial_sync_overlap",
+            /// Overlap between initial KeyPackage publication and initial sync. The
+            /// setup-priority path emits a successful zero-duration sample to state
+            /// that publication completed before sync began.
+            APP_ACCOUNT_INITIAL_SYNC_OVERLAP_DURATION,
+                    APP_ACCOUNT_INITIAL_SYNC_OVERLAP_ATTEMPTS,
+                    APP_ACCOUNT_INITIAL_SYNC_OVERLAP_SUCCESSES,
+                    APP_ACCOUNT_INITIAL_SYNC_OVERLAP_FAILURES;
+        account_setup_identity_local => "app_account_setup_identity_local",
+                    APP_ACCOUNT_SETUP_IDENTITY_LOCAL_DURATION,
+                    APP_ACCOUNT_SETUP_IDENTITY_LOCAL_ATTEMPTS,
+                    APP_ACCOUNT_SETUP_IDENTITY_LOCAL_SUCCESSES,
+                    APP_ACCOUNT_SETUP_IDENTITY_LOCAL_FAILURES;
+        account_setup_storage_local => "app_account_setup_storage_local",
+                    APP_ACCOUNT_SETUP_STORAGE_LOCAL_DURATION,
+                    APP_ACCOUNT_SETUP_STORAGE_LOCAL_ATTEMPTS,
+                    APP_ACCOUNT_SETUP_STORAGE_LOCAL_SUCCESSES,
+                    APP_ACCOUNT_SETUP_STORAGE_LOCAL_FAILURES;
+        account_setup_profile_local => "app_account_setup_profile_local",
+                    APP_ACCOUNT_SETUP_PROFILE_LOCAL_DURATION,
+                    APP_ACCOUNT_SETUP_PROFILE_LOCAL_ATTEMPTS,
+                    APP_ACCOUNT_SETUP_PROFILE_LOCAL_SUCCESSES,
+                    APP_ACCOUNT_SETUP_PROFILE_LOCAL_FAILURES;
+        account_setup_key_package_local => "app_account_setup_key_package_local",
+                    APP_ACCOUNT_SETUP_KEY_PACKAGE_LOCAL_DURATION,
+                    APP_ACCOUNT_SETUP_KEY_PACKAGE_LOCAL_ATTEMPTS,
+                    APP_ACCOUNT_SETUP_KEY_PACKAGE_LOCAL_SUCCESSES,
+                    APP_ACCOUNT_SETUP_KEY_PACKAGE_LOCAL_FAILURES;
+        account_setup_local_ready_handoff => "app_account_setup_local_ready_handoff",
+                    APP_ACCOUNT_SETUP_LOCAL_READY_HANDOFF_DURATION,
+                    APP_ACCOUNT_SETUP_LOCAL_READY_HANDOFF_ATTEMPTS,
+                    APP_ACCOUNT_SETUP_LOCAL_READY_HANDOFF_SUCCESSES,
+                    APP_ACCOUNT_SETUP_LOCAL_READY_HANDOFF_FAILURES;
+        account_setup_network_ready => "app_account_setup_network_ready",
+                    APP_ACCOUNT_SETUP_NETWORK_READY_DURATION,
+                    APP_ACCOUNT_SETUP_NETWORK_READY_ATTEMPTS,
+                    APP_ACCOUNT_SETUP_NETWORK_READY_SUCCESSES,
+                    APP_ACCOUNT_SETUP_NETWORK_READY_FAILURES;
+        outbound_message_queue_wait => "app_outbound_message_queue_wait",
+            /// Send command admission and worker queue wait.
+            APP_OUTBOUND_MESSAGE_QUEUE_WAIT_DURATION,
+                    APP_OUTBOUND_MESSAGE_QUEUE_WAIT_ATTEMPTS,
+                    APP_OUTBOUND_MESSAGE_QUEUE_WAIT_SUCCESSES,
+                    APP_OUTBOUND_MESSAGE_QUEUE_WAIT_FAILURES;
+        outbound_message_local_projection => "app_outbound_message_local_projection",
+                    APP_OUTBOUND_MESSAGE_LOCAL_PROJECTION_DURATION,
+                    APP_OUTBOUND_MESSAGE_LOCAL_PROJECTION_ATTEMPTS,
+                    APP_OUTBOUND_MESSAGE_LOCAL_PROJECTION_SUCCESSES,
+                    APP_OUTBOUND_MESSAGE_LOCAL_PROJECTION_FAILURES;
+        outbound_message_local_accept => "app_outbound_message_local_accept",
+                    APP_OUTBOUND_MESSAGE_LOCAL_ACCEPT_DURATION,
+                    APP_OUTBOUND_MESSAGE_LOCAL_ACCEPT_ATTEMPTS,
+                    APP_OUTBOUND_MESSAGE_LOCAL_ACCEPT_SUCCESSES,
+                    APP_OUTBOUND_MESSAGE_LOCAL_ACCEPT_FAILURES;
+        outbound_message_publish => "app_outbound_message_publish",
+                    APP_OUTBOUND_MESSAGE_PUBLISH_DURATION,
+                    APP_OUTBOUND_MESSAGE_PUBLISH_ATTEMPTS,
+                    APP_OUTBOUND_MESSAGE_PUBLISH_SUCCESSES,
+                    APP_OUTBOUND_MESSAGE_PUBLISH_FAILURES;
+        outbound_message_response => "app_outbound_message_response",
+                    APP_OUTBOUND_MESSAGE_RESPONSE_DURATION,
+                    APP_OUTBOUND_MESSAGE_RESPONSE_ATTEMPTS,
+                    APP_OUTBOUND_MESSAGE_RESPONSE_SUCCESSES,
+                    APP_OUTBOUND_MESSAGE_RESPONSE_FAILURES;
+        host_outbound_message_visible => "app_host_outbound_message_visible",
+                    APP_HOST_OUTBOUND_MESSAGE_VISIBLE_DURATION,
+                    APP_HOST_OUTBOUND_MESSAGE_VISIBLE_ATTEMPTS,
+                    APP_HOST_OUTBOUND_MESSAGE_VISIBLE_SUCCESSES,
+                    APP_HOST_OUTBOUND_MESSAGE_VISIBLE_FAILURES;
+        host_inbound_message_visible => "app_host_inbound_message_visible",
+                    APP_HOST_INBOUND_MESSAGE_VISIBLE_DURATION,
+                    APP_HOST_INBOUND_MESSAGE_VISIBLE_ATTEMPTS,
+                    APP_HOST_INBOUND_MESSAGE_VISIBLE_SUCCESSES,
+                    APP_HOST_INBOUND_MESSAGE_VISIBLE_FAILURES;
+        inbound_delivery_projection => "app_inbound_delivery_projection",
+                    APP_INBOUND_DELIVERY_PROJECTION_DURATION,
+                    APP_INBOUND_DELIVERY_PROJECTION_ATTEMPTS,
+                    APP_INBOUND_DELIVERY_PROJECTION_SUCCESSES,
+                    APP_INBOUND_DELIVERY_PROJECTION_FAILURES;
+        outbound_message_send => "app_outbound_message_send",
+            /// One-sided outbound message send duration histogram.
+            APP_OUTBOUND_MESSAGE_SEND_DURATION,
+            /// One-sided outbound message send attempts.
+            APP_OUTBOUND_MESSAGE_SEND_ATTEMPTS,
+            /// Successful one-sided outbound message sends.
+            APP_OUTBOUND_MESSAGE_SEND_SUCCESSES,
+            /// Failed one-sided outbound message sends.
+            APP_OUTBOUND_MESSAGE_SEND_FAILURES;
+        group_create_queue_wait => "app_group_create_queue_wait",
+            /// Group-create queue wait metrics.
+            APP_GROUP_CREATE_QUEUE_WAIT_DURATION,
+                    APP_GROUP_CREATE_QUEUE_WAIT_ATTEMPTS,
+                    APP_GROUP_CREATE_QUEUE_WAIT_SUCCESSES,
+                    APP_GROUP_CREATE_QUEUE_WAIT_FAILURES;
+        group_create_key_package_lookup => "app_group_create_key_package_lookup",
+            /// Group-create KeyPackage lookup metrics.
+            APP_GROUP_CREATE_KEY_PACKAGE_LOOKUP_DURATION,
+                    APP_GROUP_CREATE_KEY_PACKAGE_LOOKUP_ATTEMPTS,
+                    APP_GROUP_CREATE_KEY_PACKAGE_LOOKUP_SUCCESSES,
+                    APP_GROUP_CREATE_KEY_PACKAGE_LOOKUP_FAILURES;
+        group_member_key_package_prewarm => "app_group_member_key_package_prewarm",
+            /// Composition-time member KeyPackage prewarm metrics.
+            APP_GROUP_MEMBER_KEY_PACKAGE_PREWARM_DURATION,
+                    APP_GROUP_MEMBER_KEY_PACKAGE_PREWARM_ATTEMPTS,
+                    APP_GROUP_MEMBER_KEY_PACKAGE_PREWARM_SUCCESSES,
+                    APP_GROUP_MEMBER_KEY_PACKAGE_PREWARM_FAILURES;
+        group_create_key_package_cache_reuse => "app_group_create_key_package_cache_reuse",
+            /// Cache-only create-time KeyPackage validation/reuse metrics.
+            APP_GROUP_CREATE_KEY_PACKAGE_CACHE_REUSE_DURATION,
+                    APP_GROUP_CREATE_KEY_PACKAGE_CACHE_REUSE_ATTEMPTS,
+                    APP_GROUP_CREATE_KEY_PACKAGE_CACHE_REUSE_SUCCESSES,
+                    APP_GROUP_CREATE_KEY_PACKAGE_CACHE_REUSE_FAILURES;
+        group_create_key_package_network_resolution => "app_group_create_key_package_network_resolution",
+            /// Create-time KeyPackage resolution that required relay work.
+            APP_GROUP_CREATE_KEY_PACKAGE_NETWORK_RESOLUTION_DURATION,
+                    APP_GROUP_CREATE_KEY_PACKAGE_NETWORK_RESOLUTION_ATTEMPTS,
+                    APP_GROUP_CREATE_KEY_PACKAGE_NETWORK_RESOLUTION_SUCCESSES,
+                    APP_GROUP_CREATE_KEY_PACKAGE_NETWORK_RESOLUTION_FAILURES;
+        group_create_image_preprocess => "app_group_create_image_preprocess",
+            /// Group-create image validation/encryption/staging metrics.
+            APP_GROUP_CREATE_IMAGE_PREPROCESS_DURATION,
+                    APP_GROUP_CREATE_IMAGE_PREPROCESS_ATTEMPTS,
+                    APP_GROUP_CREATE_IMAGE_PREPROCESS_SUCCESSES,
+                    APP_GROUP_CREATE_IMAGE_PREPROCESS_FAILURES;
+        group_create_image_upload => "app_group_create_image_upload",
+            /// Group-create image upload metrics.
+            APP_GROUP_CREATE_IMAGE_UPLOAD_DURATION,
+                    APP_GROUP_CREATE_IMAGE_UPLOAD_ATTEMPTS,
+                    APP_GROUP_CREATE_IMAGE_UPLOAD_SUCCESSES,
+                    APP_GROUP_CREATE_IMAGE_UPLOAD_FAILURES;
+        group_create_mls_prepare_persist => "app_group_create_mls_prepare_persist",
+            /// Group-create MLS prepare/persist metrics.
+            APP_GROUP_CREATE_MLS_PREPARE_PERSIST_DURATION,
+                    APP_GROUP_CREATE_MLS_PREPARE_PERSIST_ATTEMPTS,
+                    APP_GROUP_CREATE_MLS_PREPARE_PERSIST_SUCCESSES,
+                    APP_GROUP_CREATE_MLS_PREPARE_PERSIST_FAILURES;
+        group_create_pending_welcome_index => "app_group_create_pending_welcome_index",
+            /// Group-create derived pending-Welcome index preparation metrics.
+            APP_GROUP_CREATE_PENDING_WELCOME_INDEX_DURATION,
+                    APP_GROUP_CREATE_PENDING_WELCOME_INDEX_ATTEMPTS,
+                    APP_GROUP_CREATE_PENDING_WELCOME_INDEX_SUCCESSES,
+                    APP_GROUP_CREATE_PENDING_WELCOME_INDEX_FAILURES;
+        group_create_welcome_publish => "app_group_create_welcome_publish",
+            /// Group-create Welcome publish metrics.
+            APP_GROUP_CREATE_WELCOME_PUBLISH_DURATION,
+                    APP_GROUP_CREATE_WELCOME_PUBLISH_ATTEMPTS,
+                    APP_GROUP_CREATE_WELCOME_PUBLISH_SUCCESSES,
+                    APP_GROUP_CREATE_WELCOME_PUBLISH_FAILURES;
+        group_create_local_projection_save => "app_group_create_local_projection_save",
+            /// Group-create local projection save metrics.
+            APP_GROUP_CREATE_LOCAL_PROJECTION_SAVE_DURATION,
+                    APP_GROUP_CREATE_LOCAL_PROJECTION_SAVE_ATTEMPTS,
+                    APP_GROUP_CREATE_LOCAL_PROJECTION_SAVE_SUCCESSES,
+                    APP_GROUP_CREATE_LOCAL_PROJECTION_SAVE_FAILURES;
+        group_create_response_handoff => "app_group_create_response_handoff",
+            /// Group-create worker response conversion/event handoff metrics.
+            APP_GROUP_CREATE_RESPONSE_HANDOFF_DURATION,
+                    APP_GROUP_CREATE_RESPONSE_HANDOFF_ATTEMPTS,
+                    APP_GROUP_CREATE_RESPONSE_HANDOFF_SUCCESSES,
+                    APP_GROUP_CREATE_RESPONSE_HANDOFF_FAILURES;
+        group_create_subscription_refresh => "app_group_create_subscription_refresh",
+            /// Group-create subscription refresh metrics.
+            APP_GROUP_CREATE_SUBSCRIPTION_REFRESH_DURATION,
+                    APP_GROUP_CREATE_SUBSCRIPTION_REFRESH_ATTEMPTS,
+                    APP_GROUP_CREATE_SUBSCRIPTION_REFRESH_SUCCESSES,
+                    APP_GROUP_CREATE_SUBSCRIPTION_REFRESH_FAILURES;
+        group_create_post_mutation_catch_up => "app_group_create_post_mutation_catch_up",
+            /// Group-create post-mutation catch-up metrics.
+            APP_GROUP_CREATE_POST_MUTATION_CATCH_UP_DURATION,
+                    APP_GROUP_CREATE_POST_MUTATION_CATCH_UP_ATTEMPTS,
+                    APP_GROUP_CREATE_POST_MUTATION_CATCH_UP_SUCCESSES,
+                    APP_GROUP_CREATE_POST_MUTATION_CATCH_UP_FAILURES;
+        group_create_total_caller_latency => "app_group_create_total_caller_latency",
+            /// End-to-end group-create caller latency metrics.
+            APP_GROUP_CREATE_TOTAL_CALLER_LATENCY_DURATION,
+                    APP_GROUP_CREATE_TOTAL_CALLER_LATENCY_ATTEMPTS,
+                    APP_GROUP_CREATE_TOTAL_CALLER_LATENCY_SUCCESSES,
+                    APP_GROUP_CREATE_TOTAL_CALLER_LATENCY_FAILURES;
+        group_invite_members => "app_group_invite_members",
+            /// Group invite-member runtime duration histogram.
+            APP_GROUP_INVITE_MEMBERS_DURATION,
+            /// Group invite-member attempts.
+            APP_GROUP_INVITE_MEMBERS_ATTEMPTS,
+            /// Successful group invite-member operations.
+            APP_GROUP_INVITE_MEMBERS_SUCCESSES,
+            /// Failed group invite-member operations.
+            APP_GROUP_INVITE_MEMBERS_FAILURES;
+        group_invite_key_package_lookup => "app_group_invite_key_package_lookup",
+            /// Group invite KeyPackage lookup duration histogram.
+            APP_GROUP_INVITE_KEY_PACKAGE_LOOKUP_DURATION,
+            /// Group invite KeyPackage lookup attempts.
+            APP_GROUP_INVITE_KEY_PACKAGE_LOOKUP_ATTEMPTS,
+            /// Successful group invite KeyPackage lookups.
+            APP_GROUP_INVITE_KEY_PACKAGE_LOOKUP_SUCCESSES,
+            /// Failed group invite KeyPackage lookups.
+            APP_GROUP_INVITE_KEY_PACKAGE_LOOKUP_FAILURES;
+        group_invite_routing_refresh => "app_group_invite_routing_refresh",
+            /// Group invite routing refresh duration histogram.
+            APP_GROUP_INVITE_ROUTING_REFRESH_DURATION,
+            /// Group invite routing refresh attempts.
+            APP_GROUP_INVITE_ROUTING_REFRESH_ATTEMPTS,
+            /// Successful group invite routing refreshes.
+            APP_GROUP_INVITE_ROUTING_REFRESH_SUCCESSES,
+            /// Failed group invite routing refreshes.
+            APP_GROUP_INVITE_ROUTING_REFRESH_FAILURES;
+        group_invite_pre_send_sync => "app_group_invite_pre_send_sync",
+            /// Group invite pre-send sync duration histogram.
+            APP_GROUP_INVITE_PRE_SEND_SYNC_DURATION,
+            /// Group invite pre-send sync attempts.
+            APP_GROUP_INVITE_PRE_SEND_SYNC_ATTEMPTS,
+            /// Successful group invite pre-send syncs.
+            APP_GROUP_INVITE_PRE_SEND_SYNC_SUCCESSES,
+            /// Failed group invite pre-send syncs.
+            APP_GROUP_INVITE_PRE_SEND_SYNC_FAILURES;
+        group_invite_engine_publish => "app_group_invite_engine_publish",
+            /// Group invite engine send/publish duration histogram.
+            APP_GROUP_INVITE_ENGINE_PUBLISH_DURATION,
+            /// Group invite engine send/publish attempts.
+            APP_GROUP_INVITE_ENGINE_PUBLISH_ATTEMPTS,
+            /// Successful group invite engine send/publish operations.
+            APP_GROUP_INVITE_ENGINE_PUBLISH_SUCCESSES,
+            /// Failed group invite engine send/publish operations.
+            APP_GROUP_INVITE_ENGINE_PUBLISH_FAILURES;
+        group_invite_local_refresh => "app_group_invite_local_refresh",
+            /// Group invite local refresh duration histogram.
+            APP_GROUP_INVITE_LOCAL_REFRESH_DURATION,
+            /// Group invite local refresh attempts.
+            APP_GROUP_INVITE_LOCAL_REFRESH_ATTEMPTS,
+            /// Successful group invite local refreshes.
+            APP_GROUP_INVITE_LOCAL_REFRESH_SUCCESSES,
+            /// Failed group invite local refreshes.
+            APP_GROUP_INVITE_LOCAL_REFRESH_FAILURES;
+        group_invite_notification_trigger => "app_group_invite_notification_trigger",
+            /// Group invite notification trigger duration histogram.
+            APP_GROUP_INVITE_NOTIFICATION_TRIGGER_DURATION,
+            /// Group invite notification trigger attempts.
+            APP_GROUP_INVITE_NOTIFICATION_TRIGGER_ATTEMPTS,
+            /// Successful group invite notification triggers.
+            APP_GROUP_INVITE_NOTIFICATION_TRIGGER_SUCCESSES,
+            /// Failed group invite notification triggers.
+            APP_GROUP_INVITE_NOTIFICATION_TRIGGER_FAILURES;
+        group_invite_welcome_publish => "app_group_invite_welcome_publish",
+            /// Group invite Welcome fanout duration histogram.
+            APP_GROUP_INVITE_WELCOME_PUBLISH_DURATION,
+            /// Group invite Welcome fanout attempts.
+            APP_GROUP_INVITE_WELCOME_PUBLISH_ATTEMPTS,
+            /// Successful group invite Welcome fanouts.
+            APP_GROUP_INVITE_WELCOME_PUBLISH_SUCCESSES,
+            /// Failed group invite Welcome fanouts.
+            APP_GROUP_INVITE_WELCOME_PUBLISH_FAILURES;
+        group_invite_post_mutation_catch_up => "app_group_invite_post_mutation_catch_up",
+            /// Group invite post-mutation catch-up duration histogram.
+            APP_GROUP_INVITE_POST_MUTATION_CATCH_UP_DURATION,
+            /// Group invite post-mutation catch-up attempts.
+            APP_GROUP_INVITE_POST_MUTATION_CATCH_UP_ATTEMPTS,
+            /// Successful group invite post-mutation catch-ups.
+            APP_GROUP_INVITE_POST_MUTATION_CATCH_UP_SUCCESSES,
+            /// Failed group invite post-mutation catch-ups.
+            APP_GROUP_INVITE_POST_MUTATION_CATCH_UP_FAILURES;
+        group_promote_admin => "app_group_promote_admin",
+            /// Group promote-admin runtime duration histogram.
+            APP_GROUP_PROMOTE_ADMIN_DURATION,
+            /// Group promote-admin attempts.
+            APP_GROUP_PROMOTE_ADMIN_ATTEMPTS,
+            /// Successful group promote-admin operations.
+            APP_GROUP_PROMOTE_ADMIN_SUCCESSES,
+            /// Failed group promote-admin operations.
+            APP_GROUP_PROMOTE_ADMIN_FAILURES;
+        group_details_read => "app_group_details_read",
+            /// Group details read duration histogram.
+            APP_GROUP_DETAILS_READ_DURATION,
+            /// Group details read attempts.
+            APP_GROUP_DETAILS_READ_ATTEMPTS,
+            /// Successful group details reads.
+            APP_GROUP_DETAILS_READ_SUCCESSES,
+            /// Failed group details reads.
+            APP_GROUP_DETAILS_READ_FAILURES;
+        group_conversation_snapshot_read => "app_group_conversation_snapshot_read",
+            /// Combined conversation snapshot read duration histogram.
+            APP_GROUP_CONVERSATION_SNAPSHOT_READ_DURATION,
+            /// Combined conversation snapshot read attempts.
+            APP_GROUP_CONVERSATION_SNAPSHOT_READ_ATTEMPTS,
+            /// Successful combined conversation snapshot reads.
+            APP_GROUP_CONVERSATION_SNAPSHOT_READ_SUCCESSES,
+            /// Failed combined conversation snapshot reads.
+            APP_GROUP_CONVERSATION_SNAPSHOT_READ_FAILURES;
+        chat_list_row_read => "app_chat_list_row_read",
+            /// Single chat-list row read duration histogram.
+            APP_CHAT_LIST_ROW_READ_DURATION,
+            /// Single chat-list row read attempts.
+            APP_CHAT_LIST_ROW_READ_ATTEMPTS,
+            /// Successful single chat-list row reads.
+            APP_CHAT_LIST_ROW_READ_SUCCESSES,
+            /// Failed single chat-list row reads.
+            APP_CHAT_LIST_ROW_READ_FAILURES;
+        existing_direct_conversation_read => "app_existing_direct_conversation_read",
+            /// Existing direct-conversation lookup duration histogram.
+            APP_EXISTING_DIRECT_CONVERSATION_READ_DURATION,
+            /// Existing direct-conversation lookup attempts.
+            APP_EXISTING_DIRECT_CONVERSATION_READ_ATTEMPTS,
+            /// Successful existing direct-conversation lookups.
+            APP_EXISTING_DIRECT_CONVERSATION_READ_SUCCESSES,
+            /// Failed existing direct-conversation lookups.
+            APP_EXISTING_DIRECT_CONVERSATION_READ_FAILURES;
+        group_mls_state_read => "app_group_mls_state_read",
+            /// Group MLS state read duration histogram.
+            APP_GROUP_MLS_STATE_READ_DURATION,
+            /// Group MLS state read attempts.
+            APP_GROUP_MLS_STATE_READ_ATTEMPTS,
+            /// Successful group MLS state reads.
+            APP_GROUP_MLS_STATE_READ_SUCCESSES,
+            /// Failed group MLS state reads.
+            APP_GROUP_MLS_STATE_READ_FAILURES;
+        group_roster_read => "app_group_roster_read",
+            /// Group roster read duration histogram.
+            APP_GROUP_ROSTER_READ_DURATION,
+            /// Group roster read attempts.
+            APP_GROUP_ROSTER_READ_ATTEMPTS,
+            /// Successful group roster reads.
+            APP_GROUP_ROSTER_READ_SUCCESSES,
+            /// Failed group roster reads.
+            APP_GROUP_ROSTER_READ_FAILURES;
+        group_accept_invite => "app_group_accept_invite",
+            /// Group invite accept duration histogram (caller-visible accept latency).
+            APP_GROUP_ACCEPT_INVITE_DURATION,
+            /// Group invite accept attempts.
+            APP_GROUP_ACCEPT_INVITE_ATTEMPTS,
+            /// Successful group invite accepts.
+            APP_GROUP_ACCEPT_INVITE_SUCCESSES,
+            /// Failed group invite accepts.
+            APP_GROUP_ACCEPT_INVITE_FAILURES;
+        media_upload => "app_media_upload",
+            /// Media upload duration histogram.
+            APP_MEDIA_UPLOAD_DURATION,
+            /// Media upload attempts.
+            APP_MEDIA_UPLOAD_ATTEMPTS,
+            /// Successful media uploads.
+            APP_MEDIA_UPLOAD_SUCCESSES,
+            /// Failed media uploads.
+            APP_MEDIA_UPLOAD_FAILURES;
+        media_download => "app_media_download",
+            /// Media download duration histogram.
+            APP_MEDIA_DOWNLOAD_DURATION,
+            /// Media download attempts.
+            APP_MEDIA_DOWNLOAD_ATTEMPTS,
+            /// Successful media downloads.
+            APP_MEDIA_DOWNLOAD_SUCCESSES,
+            /// Failed media downloads.
+            APP_MEDIA_DOWNLOAD_FAILURES;
+        media_download_queue_wait => "app_media_download_queue_wait",
+                    APP_MEDIA_DOWNLOAD_QUEUE_WAIT_DURATION,
+                    APP_MEDIA_DOWNLOAD_QUEUE_WAIT_ATTEMPTS,
+                    APP_MEDIA_DOWNLOAD_QUEUE_WAIT_SUCCESSES,
+                    APP_MEDIA_DOWNLOAD_QUEUE_WAIT_FAILURES;
+        media_download_preparation => "app_media_download_preparation",
+                    APP_MEDIA_DOWNLOAD_PREPARATION_DURATION,
+                    APP_MEDIA_DOWNLOAD_PREPARATION_ATTEMPTS,
+                    APP_MEDIA_DOWNLOAD_PREPARATION_SUCCESSES,
+                    APP_MEDIA_DOWNLOAD_PREPARATION_FAILURES;
+        media_download_host_setup => "app_media_download_host_setup",
+                    APP_MEDIA_DOWNLOAD_HOST_SETUP_DURATION,
+                    APP_MEDIA_DOWNLOAD_HOST_SETUP_ATTEMPTS,
+                    APP_MEDIA_DOWNLOAD_HOST_SETUP_SUCCESSES,
+                    APP_MEDIA_DOWNLOAD_HOST_SETUP_FAILURES;
+        media_download_response_headers => "app_media_download_response_headers",
+                    APP_MEDIA_DOWNLOAD_RESPONSE_HEADERS_DURATION,
+                    APP_MEDIA_DOWNLOAD_RESPONSE_HEADERS_ATTEMPTS,
+                    APP_MEDIA_DOWNLOAD_RESPONSE_HEADERS_SUCCESSES,
+                    APP_MEDIA_DOWNLOAD_RESPONSE_HEADERS_FAILURES;
+        media_download_first_byte => "app_media_download_first_byte",
+                    APP_MEDIA_DOWNLOAD_FIRST_BYTE_DURATION,
+                    APP_MEDIA_DOWNLOAD_FIRST_BYTE_ATTEMPTS,
+                    APP_MEDIA_DOWNLOAD_FIRST_BYTE_SUCCESSES,
+                    APP_MEDIA_DOWNLOAD_FIRST_BYTE_FAILURES;
+        media_download_body_transfer => "app_media_download_body_transfer",
+                    APP_MEDIA_DOWNLOAD_BODY_TRANSFER_DURATION,
+                    APP_MEDIA_DOWNLOAD_BODY_TRANSFER_ATTEMPTS,
+                    APP_MEDIA_DOWNLOAD_BODY_TRANSFER_SUCCESSES,
+                    APP_MEDIA_DOWNLOAD_BODY_TRANSFER_FAILURES;
+        media_download_locator_failover => "app_media_download_locator_failover",
+                    APP_MEDIA_DOWNLOAD_LOCATOR_FAILOVER_DURATION,
+                    APP_MEDIA_DOWNLOAD_LOCATOR_FAILOVER_ATTEMPTS,
+                    APP_MEDIA_DOWNLOAD_LOCATOR_FAILOVER_SUCCESSES,
+                    APP_MEDIA_DOWNLOAD_LOCATOR_FAILOVER_FAILURES;
+        media_download_ciphertext_verify => "app_media_download_ciphertext_verify",
+                    APP_MEDIA_DOWNLOAD_CIPHERTEXT_VERIFY_DURATION,
+                    APP_MEDIA_DOWNLOAD_CIPHERTEXT_VERIFY_ATTEMPTS,
+                    APP_MEDIA_DOWNLOAD_CIPHERTEXT_VERIFY_SUCCESSES,
+                    APP_MEDIA_DOWNLOAD_CIPHERTEXT_VERIFY_FAILURES;
+        media_download_decrypt => "app_media_download_decrypt",
+                    APP_MEDIA_DOWNLOAD_DECRYPT_DURATION,
+                    APP_MEDIA_DOWNLOAD_DECRYPT_ATTEMPTS,
+                    APP_MEDIA_DOWNLOAD_DECRYPT_SUCCESSES,
+                    APP_MEDIA_DOWNLOAD_DECRYPT_FAILURES;
+        media_download_plaintext_verify => "app_media_download_plaintext_verify",
+                    APP_MEDIA_DOWNLOAD_PLAINTEXT_VERIFY_DURATION,
+                    APP_MEDIA_DOWNLOAD_PLAINTEXT_VERIFY_ATTEMPTS,
+                    APP_MEDIA_DOWNLOAD_PLAINTEXT_VERIFY_SUCCESSES,
+                    APP_MEDIA_DOWNLOAD_PLAINTEXT_VERIFY_FAILURES;
+        host_splash_ready => "app_host_splash_ready",
+                    APP_HOST_SPLASH_READY_DURATION,
+                    APP_HOST_SPLASH_READY_ATTEMPTS,
+                    APP_HOST_SPLASH_READY_SUCCESSES,
+                    APP_HOST_SPLASH_READY_FAILURES;
+        host_foreground_local_ready => "app_host_foreground_local_ready",
+                    APP_HOST_FOREGROUND_LOCAL_READY_DURATION,
+                    APP_HOST_FOREGROUND_LOCAL_READY_ATTEMPTS,
+                    APP_HOST_FOREGROUND_LOCAL_READY_SUCCESSES,
+                    APP_HOST_FOREGROUND_LOCAL_READY_FAILURES;
+    }
+
     /// Interrupted-migration recovery probes executed (each is one full keyed
     /// raw-key SQLCipher open, mdk#1439).
     pub const APP_SQLCIPHER_MIGRATION_PROBE_RUNS: &str = "app_sqlcipher_migration_probe_runs";
     /// Existing-database opens that skipped the recovery probe via a cached
     /// v2-open verdict (each avoided one extra raw-key open, mdk#1439).
     pub const APP_SQLCIPHER_MIGRATION_PROBE_SKIPS: &str = "app_sqlcipher_migration_probe_skips";
-    /// Send command admission and worker queue wait.
-    pub const APP_OUTBOUND_MESSAGE_QUEUE_WAIT_DURATION: &str =
-        "app_outbound_message_queue_wait_duration_ms";
-    pub const APP_OUTBOUND_MESSAGE_QUEUE_WAIT_ATTEMPTS: &str =
-        "app_outbound_message_queue_wait_attempts";
-    pub const APP_OUTBOUND_MESSAGE_QUEUE_WAIT_SUCCESSES: &str =
-        "app_outbound_message_queue_wait_successes";
-    pub const APP_OUTBOUND_MESSAGE_QUEUE_WAIT_FAILURES: &str =
-        "app_outbound_message_queue_wait_failures";
-    pub const APP_OUTBOUND_MESSAGE_LOCAL_PROJECTION_DURATION: &str =
-        "app_outbound_message_local_projection_duration_ms";
-    pub const APP_OUTBOUND_MESSAGE_LOCAL_PROJECTION_ATTEMPTS: &str =
-        "app_outbound_message_local_projection_attempts";
-    pub const APP_OUTBOUND_MESSAGE_LOCAL_PROJECTION_SUCCESSES: &str =
-        "app_outbound_message_local_projection_successes";
-    pub const APP_OUTBOUND_MESSAGE_LOCAL_PROJECTION_FAILURES: &str =
-        "app_outbound_message_local_projection_failures";
-    pub const APP_OUTBOUND_MESSAGE_LOCAL_ACCEPT_DURATION: &str =
-        "app_outbound_message_local_accept_duration_ms";
-    pub const APP_OUTBOUND_MESSAGE_LOCAL_ACCEPT_ATTEMPTS: &str =
-        "app_outbound_message_local_accept_attempts";
-    pub const APP_OUTBOUND_MESSAGE_LOCAL_ACCEPT_SUCCESSES: &str =
-        "app_outbound_message_local_accept_successes";
-    pub const APP_OUTBOUND_MESSAGE_LOCAL_ACCEPT_FAILURES: &str =
-        "app_outbound_message_local_accept_failures";
-    pub const APP_OUTBOUND_MESSAGE_PUBLISH_DURATION: &str =
-        "app_outbound_message_publish_duration_ms";
-    pub const APP_OUTBOUND_MESSAGE_PUBLISH_ATTEMPTS: &str = "app_outbound_message_publish_attempts";
-    pub const APP_OUTBOUND_MESSAGE_PUBLISH_SUCCESSES: &str =
-        "app_outbound_message_publish_successes";
-    pub const APP_OUTBOUND_MESSAGE_PUBLISH_FAILURES: &str = "app_outbound_message_publish_failures";
-    pub const APP_OUTBOUND_MESSAGE_RESPONSE_DURATION: &str =
-        "app_outbound_message_response_duration_ms";
-    pub const APP_OUTBOUND_MESSAGE_RESPONSE_ATTEMPTS: &str =
-        "app_outbound_message_response_attempts";
-    pub const APP_OUTBOUND_MESSAGE_RESPONSE_SUCCESSES: &str =
-        "app_outbound_message_response_successes";
-    pub const APP_OUTBOUND_MESSAGE_RESPONSE_FAILURES: &str =
-        "app_outbound_message_response_failures";
-    pub const APP_HOST_OUTBOUND_MESSAGE_VISIBLE_DURATION: &str =
-        "app_host_outbound_message_visible_duration_ms";
-    pub const APP_HOST_OUTBOUND_MESSAGE_VISIBLE_ATTEMPTS: &str =
-        "app_host_outbound_message_visible_attempts";
-    pub const APP_HOST_OUTBOUND_MESSAGE_VISIBLE_SUCCESSES: &str =
-        "app_host_outbound_message_visible_successes";
-    pub const APP_HOST_OUTBOUND_MESSAGE_VISIBLE_FAILURES: &str =
-        "app_host_outbound_message_visible_failures";
-    pub const APP_HOST_INBOUND_MESSAGE_VISIBLE_DURATION: &str =
-        "app_host_inbound_message_visible_duration_ms";
-    pub const APP_HOST_INBOUND_MESSAGE_VISIBLE_ATTEMPTS: &str =
-        "app_host_inbound_message_visible_attempts";
-    pub const APP_HOST_INBOUND_MESSAGE_VISIBLE_SUCCESSES: &str =
-        "app_host_inbound_message_visible_successes";
-    pub const APP_HOST_INBOUND_MESSAGE_VISIBLE_FAILURES: &str =
-        "app_host_inbound_message_visible_failures";
-    pub const APP_INBOUND_DELIVERY_PROJECTION_DURATION: &str =
-        "app_inbound_delivery_projection_duration_ms";
-    pub const APP_INBOUND_DELIVERY_PROJECTION_ATTEMPTS: &str =
-        "app_inbound_delivery_projection_attempts";
-    pub const APP_INBOUND_DELIVERY_PROJECTION_SUCCESSES: &str =
-        "app_inbound_delivery_projection_successes";
-    pub const APP_INBOUND_DELIVERY_PROJECTION_FAILURES: &str =
-        "app_inbound_delivery_projection_failures";
-    /// One-sided outbound message send duration histogram.
-    pub const APP_OUTBOUND_MESSAGE_SEND_DURATION: &str = "app_outbound_message_send_duration_ms";
-    /// One-sided outbound message send attempts.
-    pub const APP_OUTBOUND_MESSAGE_SEND_ATTEMPTS: &str = "app_outbound_message_send_attempts";
-    /// Successful one-sided outbound message sends.
-    pub const APP_OUTBOUND_MESSAGE_SEND_SUCCESSES: &str = "app_outbound_message_send_successes";
-    /// Failed one-sided outbound message sends.
-    pub const APP_OUTBOUND_MESSAGE_SEND_FAILURES: &str = "app_outbound_message_send_failures";
-    /// Group-create queue wait metrics.
-    pub const APP_GROUP_CREATE_QUEUE_WAIT_DURATION: &str =
-        "app_group_create_queue_wait_duration_ms";
-    pub const APP_GROUP_CREATE_QUEUE_WAIT_ATTEMPTS: &str = "app_group_create_queue_wait_attempts";
-    pub const APP_GROUP_CREATE_QUEUE_WAIT_SUCCESSES: &str = "app_group_create_queue_wait_successes";
-    pub const APP_GROUP_CREATE_QUEUE_WAIT_FAILURES: &str = "app_group_create_queue_wait_failures";
-    /// Group-create KeyPackage lookup metrics.
-    pub const APP_GROUP_CREATE_KEY_PACKAGE_LOOKUP_DURATION: &str =
-        "app_group_create_key_package_lookup_duration_ms";
-    pub const APP_GROUP_CREATE_KEY_PACKAGE_LOOKUP_ATTEMPTS: &str =
-        "app_group_create_key_package_lookup_attempts";
-    pub const APP_GROUP_CREATE_KEY_PACKAGE_LOOKUP_SUCCESSES: &str =
-        "app_group_create_key_package_lookup_successes";
-    pub const APP_GROUP_CREATE_KEY_PACKAGE_LOOKUP_FAILURES: &str =
-        "app_group_create_key_package_lookup_failures";
-    /// Composition-time member KeyPackage prewarm metrics.
-    pub const APP_GROUP_MEMBER_KEY_PACKAGE_PREWARM_DURATION: &str =
-        "app_group_member_key_package_prewarm_duration_ms";
-    pub const APP_GROUP_MEMBER_KEY_PACKAGE_PREWARM_ATTEMPTS: &str =
-        "app_group_member_key_package_prewarm_attempts";
-    pub const APP_GROUP_MEMBER_KEY_PACKAGE_PREWARM_SUCCESSES: &str =
-        "app_group_member_key_package_prewarm_successes";
-    pub const APP_GROUP_MEMBER_KEY_PACKAGE_PREWARM_FAILURES: &str =
-        "app_group_member_key_package_prewarm_failures";
-    /// Cache-only create-time KeyPackage validation/reuse metrics.
-    pub const APP_GROUP_CREATE_KEY_PACKAGE_CACHE_REUSE_DURATION: &str =
-        "app_group_create_key_package_cache_reuse_duration_ms";
-    pub const APP_GROUP_CREATE_KEY_PACKAGE_CACHE_REUSE_ATTEMPTS: &str =
-        "app_group_create_key_package_cache_reuse_attempts";
-    pub const APP_GROUP_CREATE_KEY_PACKAGE_CACHE_REUSE_SUCCESSES: &str =
-        "app_group_create_key_package_cache_reuse_successes";
-    pub const APP_GROUP_CREATE_KEY_PACKAGE_CACHE_REUSE_FAILURES: &str =
-        "app_group_create_key_package_cache_reuse_failures";
-    /// Create-time KeyPackage resolution that required relay work.
-    pub const APP_GROUP_CREATE_KEY_PACKAGE_NETWORK_RESOLUTION_DURATION: &str =
-        "app_group_create_key_package_network_resolution_duration_ms";
-    pub const APP_GROUP_CREATE_KEY_PACKAGE_NETWORK_RESOLUTION_ATTEMPTS: &str =
-        "app_group_create_key_package_network_resolution_attempts";
-    pub const APP_GROUP_CREATE_KEY_PACKAGE_NETWORK_RESOLUTION_SUCCESSES: &str =
-        "app_group_create_key_package_network_resolution_successes";
-    pub const APP_GROUP_CREATE_KEY_PACKAGE_NETWORK_RESOLUTION_FAILURES: &str =
-        "app_group_create_key_package_network_resolution_failures";
-    /// Group-create image validation/encryption/staging metrics.
-    pub const APP_GROUP_CREATE_IMAGE_PREPROCESS_DURATION: &str =
-        "app_group_create_image_preprocess_duration_ms";
-    pub const APP_GROUP_CREATE_IMAGE_PREPROCESS_ATTEMPTS: &str =
-        "app_group_create_image_preprocess_attempts";
-    pub const APP_GROUP_CREATE_IMAGE_PREPROCESS_SUCCESSES: &str =
-        "app_group_create_image_preprocess_successes";
-    pub const APP_GROUP_CREATE_IMAGE_PREPROCESS_FAILURES: &str =
-        "app_group_create_image_preprocess_failures";
-    /// Group-create image upload metrics.
-    pub const APP_GROUP_CREATE_IMAGE_UPLOAD_DURATION: &str =
-        "app_group_create_image_upload_duration_ms";
-    pub const APP_GROUP_CREATE_IMAGE_UPLOAD_ATTEMPTS: &str =
-        "app_group_create_image_upload_attempts";
-    pub const APP_GROUP_CREATE_IMAGE_UPLOAD_SUCCESSES: &str =
-        "app_group_create_image_upload_successes";
-    pub const APP_GROUP_CREATE_IMAGE_UPLOAD_FAILURES: &str =
-        "app_group_create_image_upload_failures";
-    /// Group-create MLS prepare/persist metrics.
-    pub const APP_GROUP_CREATE_MLS_PREPARE_PERSIST_DURATION: &str =
-        "app_group_create_mls_prepare_persist_duration_ms";
-    pub const APP_GROUP_CREATE_MLS_PREPARE_PERSIST_ATTEMPTS: &str =
-        "app_group_create_mls_prepare_persist_attempts";
-    pub const APP_GROUP_CREATE_MLS_PREPARE_PERSIST_SUCCESSES: &str =
-        "app_group_create_mls_prepare_persist_successes";
-    pub const APP_GROUP_CREATE_MLS_PREPARE_PERSIST_FAILURES: &str =
-        "app_group_create_mls_prepare_persist_failures";
-    /// Group-create derived pending-Welcome index preparation metrics.
-    pub const APP_GROUP_CREATE_PENDING_WELCOME_INDEX_DURATION: &str =
-        "app_group_create_pending_welcome_index_duration_ms";
-    pub const APP_GROUP_CREATE_PENDING_WELCOME_INDEX_ATTEMPTS: &str =
-        "app_group_create_pending_welcome_index_attempts";
-    pub const APP_GROUP_CREATE_PENDING_WELCOME_INDEX_SUCCESSES: &str =
-        "app_group_create_pending_welcome_index_successes";
-    pub const APP_GROUP_CREATE_PENDING_WELCOME_INDEX_FAILURES: &str =
-        "app_group_create_pending_welcome_index_failures";
-    /// Group-create Welcome publish metrics.
-    pub const APP_GROUP_CREATE_WELCOME_PUBLISH_DURATION: &str =
-        "app_group_create_welcome_publish_duration_ms";
-    pub const APP_GROUP_CREATE_WELCOME_PUBLISH_ATTEMPTS: &str =
-        "app_group_create_welcome_publish_attempts";
-    pub const APP_GROUP_CREATE_WELCOME_PUBLISH_SUCCESSES: &str =
-        "app_group_create_welcome_publish_successes";
-    pub const APP_GROUP_CREATE_WELCOME_PUBLISH_FAILURES: &str =
-        "app_group_create_welcome_publish_failures";
-    /// Group-create local projection save metrics.
-    pub const APP_GROUP_CREATE_LOCAL_PROJECTION_SAVE_DURATION: &str =
-        "app_group_create_local_projection_save_duration_ms";
-    pub const APP_GROUP_CREATE_LOCAL_PROJECTION_SAVE_ATTEMPTS: &str =
-        "app_group_create_local_projection_save_attempts";
-    pub const APP_GROUP_CREATE_LOCAL_PROJECTION_SAVE_SUCCESSES: &str =
-        "app_group_create_local_projection_save_successes";
-    pub const APP_GROUP_CREATE_LOCAL_PROJECTION_SAVE_FAILURES: &str =
-        "app_group_create_local_projection_save_failures";
-    /// Group-create worker response conversion/event handoff metrics.
-    pub const APP_GROUP_CREATE_RESPONSE_HANDOFF_DURATION: &str =
-        "app_group_create_response_handoff_duration_ms";
-    pub const APP_GROUP_CREATE_RESPONSE_HANDOFF_ATTEMPTS: &str =
-        "app_group_create_response_handoff_attempts";
-    pub const APP_GROUP_CREATE_RESPONSE_HANDOFF_SUCCESSES: &str =
-        "app_group_create_response_handoff_successes";
-    pub const APP_GROUP_CREATE_RESPONSE_HANDOFF_FAILURES: &str =
-        "app_group_create_response_handoff_failures";
-    /// Group-create subscription refresh metrics.
-    pub const APP_GROUP_CREATE_SUBSCRIPTION_REFRESH_DURATION: &str =
-        "app_group_create_subscription_refresh_duration_ms";
-    pub const APP_GROUP_CREATE_SUBSCRIPTION_REFRESH_ATTEMPTS: &str =
-        "app_group_create_subscription_refresh_attempts";
-    pub const APP_GROUP_CREATE_SUBSCRIPTION_REFRESH_SUCCESSES: &str =
-        "app_group_create_subscription_refresh_successes";
-    pub const APP_GROUP_CREATE_SUBSCRIPTION_REFRESH_FAILURES: &str =
-        "app_group_create_subscription_refresh_failures";
-    /// Group-create post-mutation catch-up metrics.
-    pub const APP_GROUP_CREATE_POST_MUTATION_CATCH_UP_DURATION: &str =
-        "app_group_create_post_mutation_catch_up_duration_ms";
-    pub const APP_GROUP_CREATE_POST_MUTATION_CATCH_UP_ATTEMPTS: &str =
-        "app_group_create_post_mutation_catch_up_attempts";
-    pub const APP_GROUP_CREATE_POST_MUTATION_CATCH_UP_SUCCESSES: &str =
-        "app_group_create_post_mutation_catch_up_successes";
-    pub const APP_GROUP_CREATE_POST_MUTATION_CATCH_UP_FAILURES: &str =
-        "app_group_create_post_mutation_catch_up_failures";
-    /// End-to-end group-create caller latency metrics.
-    pub const APP_GROUP_CREATE_TOTAL_CALLER_LATENCY_DURATION: &str =
-        "app_group_create_total_caller_latency_duration_ms";
-    pub const APP_GROUP_CREATE_TOTAL_CALLER_LATENCY_ATTEMPTS: &str =
-        "app_group_create_total_caller_latency_attempts";
-    pub const APP_GROUP_CREATE_TOTAL_CALLER_LATENCY_SUCCESSES: &str =
-        "app_group_create_total_caller_latency_successes";
-    pub const APP_GROUP_CREATE_TOTAL_CALLER_LATENCY_FAILURES: &str =
-        "app_group_create_total_caller_latency_failures";
-    /// Group invite-member runtime duration histogram.
-    pub const APP_GROUP_INVITE_MEMBERS_DURATION: &str = "app_group_invite_members_duration_ms";
-    /// Group invite-member attempts.
-    pub const APP_GROUP_INVITE_MEMBERS_ATTEMPTS: &str = "app_group_invite_members_attempts";
-    /// Successful group invite-member operations.
-    pub const APP_GROUP_INVITE_MEMBERS_SUCCESSES: &str = "app_group_invite_members_successes";
-    /// Failed group invite-member operations.
-    pub const APP_GROUP_INVITE_MEMBERS_FAILURES: &str = "app_group_invite_members_failures";
-    /// Group invite KeyPackage lookup duration histogram.
-    pub const APP_GROUP_INVITE_KEY_PACKAGE_LOOKUP_DURATION: &str =
-        "app_group_invite_key_package_lookup_duration_ms";
-    /// Group invite KeyPackage lookup attempts.
-    pub const APP_GROUP_INVITE_KEY_PACKAGE_LOOKUP_ATTEMPTS: &str =
-        "app_group_invite_key_package_lookup_attempts";
-    /// Successful group invite KeyPackage lookups.
-    pub const APP_GROUP_INVITE_KEY_PACKAGE_LOOKUP_SUCCESSES: &str =
-        "app_group_invite_key_package_lookup_successes";
-    /// Failed group invite KeyPackage lookups.
-    pub const APP_GROUP_INVITE_KEY_PACKAGE_LOOKUP_FAILURES: &str =
-        "app_group_invite_key_package_lookup_failures";
-    /// Group invite routing refresh duration histogram.
-    pub const APP_GROUP_INVITE_ROUTING_REFRESH_DURATION: &str =
-        "app_group_invite_routing_refresh_duration_ms";
-    /// Group invite routing refresh attempts.
-    pub const APP_GROUP_INVITE_ROUTING_REFRESH_ATTEMPTS: &str =
-        "app_group_invite_routing_refresh_attempts";
-    /// Successful group invite routing refreshes.
-    pub const APP_GROUP_INVITE_ROUTING_REFRESH_SUCCESSES: &str =
-        "app_group_invite_routing_refresh_successes";
-    /// Failed group invite routing refreshes.
-    pub const APP_GROUP_INVITE_ROUTING_REFRESH_FAILURES: &str =
-        "app_group_invite_routing_refresh_failures";
-    /// Group invite pre-send sync duration histogram.
-    pub const APP_GROUP_INVITE_PRE_SEND_SYNC_DURATION: &str =
-        "app_group_invite_pre_send_sync_duration_ms";
-    /// Group invite pre-send sync attempts.
-    pub const APP_GROUP_INVITE_PRE_SEND_SYNC_ATTEMPTS: &str =
-        "app_group_invite_pre_send_sync_attempts";
-    /// Successful group invite pre-send syncs.
-    pub const APP_GROUP_INVITE_PRE_SEND_SYNC_SUCCESSES: &str =
-        "app_group_invite_pre_send_sync_successes";
-    /// Failed group invite pre-send syncs.
-    pub const APP_GROUP_INVITE_PRE_SEND_SYNC_FAILURES: &str =
-        "app_group_invite_pre_send_sync_failures";
-    /// Group invite engine send/publish duration histogram.
-    pub const APP_GROUP_INVITE_ENGINE_PUBLISH_DURATION: &str =
-        "app_group_invite_engine_publish_duration_ms";
-    /// Group invite engine send/publish attempts.
-    pub const APP_GROUP_INVITE_ENGINE_PUBLISH_ATTEMPTS: &str =
-        "app_group_invite_engine_publish_attempts";
-    /// Successful group invite engine send/publish operations.
-    pub const APP_GROUP_INVITE_ENGINE_PUBLISH_SUCCESSES: &str =
-        "app_group_invite_engine_publish_successes";
-    /// Failed group invite engine send/publish operations.
-    pub const APP_GROUP_INVITE_ENGINE_PUBLISH_FAILURES: &str =
-        "app_group_invite_engine_publish_failures";
-    /// Group invite local refresh duration histogram.
-    pub const APP_GROUP_INVITE_LOCAL_REFRESH_DURATION: &str =
-        "app_group_invite_local_refresh_duration_ms";
-    /// Group invite local refresh attempts.
-    pub const APP_GROUP_INVITE_LOCAL_REFRESH_ATTEMPTS: &str =
-        "app_group_invite_local_refresh_attempts";
-    /// Successful group invite local refreshes.
-    pub const APP_GROUP_INVITE_LOCAL_REFRESH_SUCCESSES: &str =
-        "app_group_invite_local_refresh_successes";
-    /// Failed group invite local refreshes.
-    pub const APP_GROUP_INVITE_LOCAL_REFRESH_FAILURES: &str =
-        "app_group_invite_local_refresh_failures";
-    /// Group invite notification trigger duration histogram.
-    pub const APP_GROUP_INVITE_NOTIFICATION_TRIGGER_DURATION: &str =
-        "app_group_invite_notification_trigger_duration_ms";
-    /// Group invite notification trigger attempts.
-    pub const APP_GROUP_INVITE_NOTIFICATION_TRIGGER_ATTEMPTS: &str =
-        "app_group_invite_notification_trigger_attempts";
-    /// Successful group invite notification triggers.
-    pub const APP_GROUP_INVITE_NOTIFICATION_TRIGGER_SUCCESSES: &str =
-        "app_group_invite_notification_trigger_successes";
-    /// Failed group invite notification triggers.
-    pub const APP_GROUP_INVITE_NOTIFICATION_TRIGGER_FAILURES: &str =
-        "app_group_invite_notification_trigger_failures";
-    /// Group invite Welcome fanout duration histogram.
-    pub const APP_GROUP_INVITE_WELCOME_PUBLISH_DURATION: &str =
-        "app_group_invite_welcome_publish_duration_ms";
-    /// Group invite Welcome fanout attempts.
-    pub const APP_GROUP_INVITE_WELCOME_PUBLISH_ATTEMPTS: &str =
-        "app_group_invite_welcome_publish_attempts";
-    /// Successful group invite Welcome fanouts.
-    pub const APP_GROUP_INVITE_WELCOME_PUBLISH_SUCCESSES: &str =
-        "app_group_invite_welcome_publish_successes";
-    /// Failed group invite Welcome fanouts.
-    pub const APP_GROUP_INVITE_WELCOME_PUBLISH_FAILURES: &str =
-        "app_group_invite_welcome_publish_failures";
-    /// Group invite post-mutation catch-up duration histogram.
-    pub const APP_GROUP_INVITE_POST_MUTATION_CATCH_UP_DURATION: &str =
-        "app_group_invite_post_mutation_catch_up_duration_ms";
-    /// Group invite post-mutation catch-up attempts.
-    pub const APP_GROUP_INVITE_POST_MUTATION_CATCH_UP_ATTEMPTS: &str =
-        "app_group_invite_post_mutation_catch_up_attempts";
-    /// Successful group invite post-mutation catch-ups.
-    pub const APP_GROUP_INVITE_POST_MUTATION_CATCH_UP_SUCCESSES: &str =
-        "app_group_invite_post_mutation_catch_up_successes";
-    /// Failed group invite post-mutation catch-ups.
-    pub const APP_GROUP_INVITE_POST_MUTATION_CATCH_UP_FAILURES: &str =
-        "app_group_invite_post_mutation_catch_up_failures";
-    /// Group promote-admin runtime duration histogram.
-    pub const APP_GROUP_PROMOTE_ADMIN_DURATION: &str = "app_group_promote_admin_duration_ms";
-    /// Group promote-admin attempts.
-    pub const APP_GROUP_PROMOTE_ADMIN_ATTEMPTS: &str = "app_group_promote_admin_attempts";
-    /// Successful group promote-admin operations.
-    pub const APP_GROUP_PROMOTE_ADMIN_SUCCESSES: &str = "app_group_promote_admin_successes";
-    /// Failed group promote-admin operations.
-    pub const APP_GROUP_PROMOTE_ADMIN_FAILURES: &str = "app_group_promote_admin_failures";
-    /// Group details read duration histogram.
-    pub const APP_GROUP_DETAILS_READ_DURATION: &str = "app_group_details_read_duration_ms";
-    /// Group details read attempts.
-    pub const APP_GROUP_DETAILS_READ_ATTEMPTS: &str = "app_group_details_read_attempts";
-    /// Successful group details reads.
-    pub const APP_GROUP_DETAILS_READ_SUCCESSES: &str = "app_group_details_read_successes";
-    /// Failed group details reads.
-    pub const APP_GROUP_DETAILS_READ_FAILURES: &str = "app_group_details_read_failures";
-    /// Combined conversation snapshot read duration histogram.
-    pub const APP_GROUP_CONVERSATION_SNAPSHOT_READ_DURATION: &str =
-        "app_group_conversation_snapshot_read_duration_ms";
-    /// Combined conversation snapshot read attempts.
-    pub const APP_GROUP_CONVERSATION_SNAPSHOT_READ_ATTEMPTS: &str =
-        "app_group_conversation_snapshot_read_attempts";
-    /// Successful combined conversation snapshot reads.
-    pub const APP_GROUP_CONVERSATION_SNAPSHOT_READ_SUCCESSES: &str =
-        "app_group_conversation_snapshot_read_successes";
-    /// Failed combined conversation snapshot reads.
-    pub const APP_GROUP_CONVERSATION_SNAPSHOT_READ_FAILURES: &str =
-        "app_group_conversation_snapshot_read_failures";
-    /// Single chat-list row read duration histogram.
-    pub const APP_CHAT_LIST_ROW_READ_DURATION: &str = "app_chat_list_row_read_duration_ms";
-    /// Single chat-list row read attempts.
-    pub const APP_CHAT_LIST_ROW_READ_ATTEMPTS: &str = "app_chat_list_row_read_attempts";
-    /// Successful single chat-list row reads.
-    pub const APP_CHAT_LIST_ROW_READ_SUCCESSES: &str = "app_chat_list_row_read_successes";
-    /// Failed single chat-list row reads.
-    pub const APP_CHAT_LIST_ROW_READ_FAILURES: &str = "app_chat_list_row_read_failures";
-    /// Existing direct-conversation lookup duration histogram.
-    pub const APP_EXISTING_DIRECT_CONVERSATION_READ_DURATION: &str =
-        "app_existing_direct_conversation_read_duration_ms";
-    /// Existing direct-conversation lookup attempts.
-    pub const APP_EXISTING_DIRECT_CONVERSATION_READ_ATTEMPTS: &str =
-        "app_existing_direct_conversation_read_attempts";
-    /// Successful existing direct-conversation lookups.
-    pub const APP_EXISTING_DIRECT_CONVERSATION_READ_SUCCESSES: &str =
-        "app_existing_direct_conversation_read_successes";
-    /// Failed existing direct-conversation lookups.
-    pub const APP_EXISTING_DIRECT_CONVERSATION_READ_FAILURES: &str =
-        "app_existing_direct_conversation_read_failures";
-    /// Group MLS state read duration histogram.
-    pub const APP_GROUP_MLS_STATE_READ_DURATION: &str = "app_group_mls_state_read_duration_ms";
-    /// Group MLS state read attempts.
-    pub const APP_GROUP_MLS_STATE_READ_ATTEMPTS: &str = "app_group_mls_state_read_attempts";
-    /// Successful group MLS state reads.
-    pub const APP_GROUP_MLS_STATE_READ_SUCCESSES: &str = "app_group_mls_state_read_successes";
-    /// Failed group MLS state reads.
-    pub const APP_GROUP_MLS_STATE_READ_FAILURES: &str = "app_group_mls_state_read_failures";
-    /// Group roster read duration histogram.
-    pub const APP_GROUP_ROSTER_READ_DURATION: &str = "app_group_roster_read_duration_ms";
-    /// Group roster read attempts.
-    pub const APP_GROUP_ROSTER_READ_ATTEMPTS: &str = "app_group_roster_read_attempts";
-    /// Successful group roster reads.
-    pub const APP_GROUP_ROSTER_READ_SUCCESSES: &str = "app_group_roster_read_successes";
-    /// Failed group roster reads.
-    pub const APP_GROUP_ROSTER_READ_FAILURES: &str = "app_group_roster_read_failures";
-    /// Group invite accept duration histogram (caller-visible accept latency).
-    pub const APP_GROUP_ACCEPT_INVITE_DURATION: &str = "app_group_accept_invite_duration_ms";
-    /// Group invite accept attempts.
-    pub const APP_GROUP_ACCEPT_INVITE_ATTEMPTS: &str = "app_group_accept_invite_attempts";
-    /// Successful group invite accepts.
-    pub const APP_GROUP_ACCEPT_INVITE_SUCCESSES: &str = "app_group_accept_invite_successes";
-    /// Failed group invite accepts.
-    pub const APP_GROUP_ACCEPT_INVITE_FAILURES: &str = "app_group_accept_invite_failures";
-    /// Media upload duration histogram.
-    pub const APP_MEDIA_UPLOAD_DURATION: &str = "app_media_upload_duration_ms";
-    /// Media upload attempts.
-    pub const APP_MEDIA_UPLOAD_ATTEMPTS: &str = "app_media_upload_attempts";
-    /// Successful media uploads.
-    pub const APP_MEDIA_UPLOAD_SUCCESSES: &str = "app_media_upload_successes";
-    /// Failed media uploads.
-    pub const APP_MEDIA_UPLOAD_FAILURES: &str = "app_media_upload_failures";
-    /// Media download duration histogram.
-    pub const APP_MEDIA_DOWNLOAD_DURATION: &str = "app_media_download_duration_ms";
-    /// Media download attempts.
-    pub const APP_MEDIA_DOWNLOAD_ATTEMPTS: &str = "app_media_download_attempts";
-    /// Successful media downloads.
-    pub const APP_MEDIA_DOWNLOAD_SUCCESSES: &str = "app_media_download_successes";
-    /// Failed media downloads.
-    pub const APP_MEDIA_DOWNLOAD_FAILURES: &str = "app_media_download_failures";
-    pub const APP_MEDIA_DOWNLOAD_QUEUE_WAIT_DURATION: &str =
-        "app_media_download_queue_wait_duration_ms";
-    pub const APP_MEDIA_DOWNLOAD_QUEUE_WAIT_ATTEMPTS: &str =
-        "app_media_download_queue_wait_attempts";
-    pub const APP_MEDIA_DOWNLOAD_QUEUE_WAIT_SUCCESSES: &str =
-        "app_media_download_queue_wait_successes";
-    pub const APP_MEDIA_DOWNLOAD_QUEUE_WAIT_FAILURES: &str =
-        "app_media_download_queue_wait_failures";
-    pub const APP_MEDIA_DOWNLOAD_PREPARATION_DURATION: &str =
-        "app_media_download_preparation_duration_ms";
-    pub const APP_MEDIA_DOWNLOAD_PREPARATION_ATTEMPTS: &str =
-        "app_media_download_preparation_attempts";
-    pub const APP_MEDIA_DOWNLOAD_PREPARATION_SUCCESSES: &str =
-        "app_media_download_preparation_successes";
-    pub const APP_MEDIA_DOWNLOAD_PREPARATION_FAILURES: &str =
-        "app_media_download_preparation_failures";
-    pub const APP_MEDIA_DOWNLOAD_HOST_SETUP_DURATION: &str =
-        "app_media_download_host_setup_duration_ms";
-    pub const APP_MEDIA_DOWNLOAD_HOST_SETUP_ATTEMPTS: &str =
-        "app_media_download_host_setup_attempts";
-    pub const APP_MEDIA_DOWNLOAD_HOST_SETUP_SUCCESSES: &str =
-        "app_media_download_host_setup_successes";
-    pub const APP_MEDIA_DOWNLOAD_HOST_SETUP_FAILURES: &str =
-        "app_media_download_host_setup_failures";
-    pub const APP_MEDIA_DOWNLOAD_RESPONSE_HEADERS_DURATION: &str =
-        "app_media_download_response_headers_duration_ms";
-    pub const APP_MEDIA_DOWNLOAD_RESPONSE_HEADERS_ATTEMPTS: &str =
-        "app_media_download_response_headers_attempts";
-    pub const APP_MEDIA_DOWNLOAD_RESPONSE_HEADERS_SUCCESSES: &str =
-        "app_media_download_response_headers_successes";
-    pub const APP_MEDIA_DOWNLOAD_RESPONSE_HEADERS_FAILURES: &str =
-        "app_media_download_response_headers_failures";
-    pub const APP_MEDIA_DOWNLOAD_FIRST_BYTE_DURATION: &str =
-        "app_media_download_first_byte_duration_ms";
-    pub const APP_MEDIA_DOWNLOAD_FIRST_BYTE_ATTEMPTS: &str =
-        "app_media_download_first_byte_attempts";
-    pub const APP_MEDIA_DOWNLOAD_FIRST_BYTE_SUCCESSES: &str =
-        "app_media_download_first_byte_successes";
-    pub const APP_MEDIA_DOWNLOAD_FIRST_BYTE_FAILURES: &str =
-        "app_media_download_first_byte_failures";
-    pub const APP_MEDIA_DOWNLOAD_BODY_TRANSFER_DURATION: &str =
-        "app_media_download_body_transfer_duration_ms";
-    pub const APP_MEDIA_DOWNLOAD_BODY_TRANSFER_ATTEMPTS: &str =
-        "app_media_download_body_transfer_attempts";
-    pub const APP_MEDIA_DOWNLOAD_BODY_TRANSFER_SUCCESSES: &str =
-        "app_media_download_body_transfer_successes";
-    pub const APP_MEDIA_DOWNLOAD_BODY_TRANSFER_FAILURES: &str =
-        "app_media_download_body_transfer_failures";
-    pub const APP_MEDIA_DOWNLOAD_LOCATOR_FAILOVER_DURATION: &str =
-        "app_media_download_locator_failover_duration_ms";
-    pub const APP_MEDIA_DOWNLOAD_LOCATOR_FAILOVER_ATTEMPTS: &str =
-        "app_media_download_locator_failover_attempts";
-    pub const APP_MEDIA_DOWNLOAD_LOCATOR_FAILOVER_SUCCESSES: &str =
-        "app_media_download_locator_failover_successes";
-    pub const APP_MEDIA_DOWNLOAD_LOCATOR_FAILOVER_FAILURES: &str =
-        "app_media_download_locator_failover_failures";
-    pub const APP_MEDIA_DOWNLOAD_CIPHERTEXT_VERIFY_DURATION: &str =
-        "app_media_download_ciphertext_verify_duration_ms";
-    pub const APP_MEDIA_DOWNLOAD_CIPHERTEXT_VERIFY_ATTEMPTS: &str =
-        "app_media_download_ciphertext_verify_attempts";
-    pub const APP_MEDIA_DOWNLOAD_CIPHERTEXT_VERIFY_SUCCESSES: &str =
-        "app_media_download_ciphertext_verify_successes";
-    pub const APP_MEDIA_DOWNLOAD_CIPHERTEXT_VERIFY_FAILURES: &str =
-        "app_media_download_ciphertext_verify_failures";
-    pub const APP_MEDIA_DOWNLOAD_DECRYPT_DURATION: &str = "app_media_download_decrypt_duration_ms";
-    pub const APP_MEDIA_DOWNLOAD_DECRYPT_ATTEMPTS: &str = "app_media_download_decrypt_attempts";
-    pub const APP_MEDIA_DOWNLOAD_DECRYPT_SUCCESSES: &str = "app_media_download_decrypt_successes";
-    pub const APP_MEDIA_DOWNLOAD_DECRYPT_FAILURES: &str = "app_media_download_decrypt_failures";
-    pub const APP_MEDIA_DOWNLOAD_PLAINTEXT_VERIFY_DURATION: &str =
-        "app_media_download_plaintext_verify_duration_ms";
-    pub const APP_MEDIA_DOWNLOAD_PLAINTEXT_VERIFY_ATTEMPTS: &str =
-        "app_media_download_plaintext_verify_attempts";
-    pub const APP_MEDIA_DOWNLOAD_PLAINTEXT_VERIFY_SUCCESSES: &str =
-        "app_media_download_plaintext_verify_successes";
-    pub const APP_MEDIA_DOWNLOAD_PLAINTEXT_VERIFY_FAILURES: &str =
-        "app_media_download_plaintext_verify_failures";
-    pub const APP_HOST_SPLASH_READY_DURATION: &str = "app_host_splash_ready_duration_ms";
-    pub const APP_HOST_SPLASH_READY_ATTEMPTS: &str = "app_host_splash_ready_attempts";
-    pub const APP_HOST_SPLASH_READY_SUCCESSES: &str = "app_host_splash_ready_successes";
-    pub const APP_HOST_SPLASH_READY_FAILURES: &str = "app_host_splash_ready_failures";
-    pub const APP_HOST_FOREGROUND_LOCAL_READY_DURATION: &str =
-        "app_host_foreground_local_ready_duration_ms";
-    pub const APP_HOST_FOREGROUND_LOCAL_READY_ATTEMPTS: &str =
-        "app_host_foreground_local_ready_attempts";
-    pub const APP_HOST_FOREGROUND_LOCAL_READY_SUCCESSES: &str =
-        "app_host_foreground_local_ready_successes";
-    pub const APP_HOST_FOREGROUND_LOCAL_READY_FAILURES: &str =
-        "app_host_foreground_local_ready_failures";
 }
 
 /// A fixed-bucket cumulative histogram in the export batch.
@@ -856,6 +748,22 @@ pub struct ExportMetricPoint {
     pub failure: Option<SyncFailureClassification>,
     /// The aggregate value.
     pub value: ExportMetricValue,
+}
+
+impl ExportMetricPoint {
+    #[cfg(any(test, feature = "otlp-export"))]
+    fn same_series(&self, other: &Self) -> bool {
+        self.name == other.name && self.relay == other.relay && self.failure == other.failure
+    }
+
+    fn population(name: &'static str, value: ExportMetricValue) -> Self {
+        Self {
+            name,
+            relay: None,
+            failure: None,
+            value,
+        }
+    }
 }
 
 /// A privacy-safe batch of export metric points, ready for OTLP encoding.
@@ -928,151 +836,80 @@ pub fn build_export_batch(
     rollup: &RelayTelemetryRollup,
     resolution: &RelayLabelResolution,
 ) -> RelayTelemetryExportBatch {
-    let mut points = Vec::new();
+    use ExportMetricValue::{Counter, Gauge, Histogram};
+    use metric_names::*;
 
+    let mut points = Vec::new();
     for entry in &rollup.relays {
         let Some(label) = resolution.label_for(RelayIndex(entry.relay_index)) else {
             continue;
         };
-        let relay = label.as_str().to_owned();
-        points.push(ExportMetricPoint {
-            name: metric_names::FIRST_EVENT_LATENCY,
-            relay: Some(relay.clone()),
-            failure: None,
-            value: ExportMetricValue::Histogram(ExportHistogram::from_snapshot(
-                &entry.first_event_latency,
-            )),
-        });
-        points.push(ExportMetricPoint {
-            name: metric_names::EOSE_LATENCY,
-            relay: Some(relay.clone()),
-            failure: None,
-            value: ExportMetricValue::Histogram(ExportHistogram::from_snapshot(
-                &entry.eose_latency,
-            )),
-        });
-        points.push(ExportMetricPoint {
-            name: metric_names::DELIVERY_COUNT,
-            relay: Some(relay.clone()),
-            failure: None,
-            value: ExportMetricValue::Counter(entry.delivery_count()),
-        });
-        points.push(ExportMetricPoint {
-            name: metric_names::REDUNDANT_COUNT,
-            relay: Some(relay.clone()),
-            failure: None,
-            value: ExportMetricValue::Counter(entry.redundant_count()),
-        });
-        if let Some(rate) = entry.first_deliverer_rate() {
+        let mut push = |name, value| {
             points.push(ExportMetricPoint {
-                name: metric_names::FIRST_DELIVERER_RATE,
-                relay: Some(relay),
+                name,
+                relay: Some(label.as_str().to_owned()),
                 failure: None,
-                value: ExportMetricValue::Gauge(rate),
+                value,
             });
+        };
+        push(
+            FIRST_EVENT_LATENCY,
+            Histogram(ExportHistogram::from_snapshot(&entry.first_event_latency)),
+        );
+        push(
+            EOSE_LATENCY,
+            Histogram(ExportHistogram::from_snapshot(&entry.eose_latency)),
+        );
+        push(DELIVERY_COUNT, Counter(entry.delivery_count()));
+        push(REDUNDANT_COUNT, Counter(entry.redundant_count()));
+        if let Some(rate) = entry.first_deliverer_rate() {
+            push(FIRST_DELIVERER_RATE, Gauge(rate));
         }
     }
 
     // Population-level points carry no relay label.
-    points.push(ExportMetricPoint {
-        name: metric_names::CROSS_RELAY_SPREAD,
-        relay: None,
-        failure: None,
-        value: ExportMetricValue::Histogram(ExportHistogram::from_snapshot(
-            &rollup.cross_relay_spread,
-        )),
-    });
+    let mut push = |name, value| points.push(ExportMetricPoint::population(name, value));
+    push(
+        CROSS_RELAY_SPREAD,
+        Histogram(ExportHistogram::from_snapshot(&rollup.cross_relay_spread)),
+    );
     for (name, value) in [
+        (CONNECTION_ATTEMPTS, rollup.connection_attempts),
+        (CONNECTION_SUCCESSES, rollup.connection_successes),
+        (PUBLISH_ATTEMPTS, rollup.publish_attempts),
+        (PUBLISH_SUCCESSES, rollup.publish_successes),
+        (PUBLISH_FAILURES, rollup.publish_failures),
+        (PUBLISH_CANCELLATIONS, rollup.publish_cancellations),
+        (RECONCILIATION_ATTEMPTS, rollup.reconciliation_attempts),
         (
-            metric_names::CONNECTION_ATTEMPTS,
-            rollup.connection_attempts,
-        ),
-        (
-            metric_names::CONNECTION_SUCCESSES,
-            rollup.connection_successes,
-        ),
-        (metric_names::PUBLISH_ATTEMPTS, rollup.publish_attempts),
-        (metric_names::PUBLISH_SUCCESSES, rollup.publish_successes),
-        (metric_names::PUBLISH_FAILURES, rollup.publish_failures),
-        (
-            metric_names::PUBLISH_CANCELLATIONS,
-            rollup.publish_cancellations,
-        ),
-        (
-            metric_names::RECONCILIATION_ATTEMPTS,
-            rollup.reconciliation_attempts,
-        ),
-        (
-            metric_names::RECONCILIATION_ORDER_UNPROVEN_PASSES,
+            RECONCILIATION_ORDER_UNPROVEN_PASSES,
             rollup.reconciliation_order_unproven_passes,
         ),
-        (
-            metric_names::ACCOUNT_ACTIVATIONS_FULL,
-            rollup.activations_full,
-        ),
-        (
-            metric_names::ACCOUNT_ACTIVATIONS_DEGRADED,
-            rollup.activations_degraded,
-        ),
-        (
-            metric_names::ACCOUNT_ACTIVATIONS_FAILED,
-            rollup.activations_failed,
-        ),
-        (metric_names::GROUP_SYNCS_FULL, rollup.group_syncs_full),
-        (
-            metric_names::GROUP_SYNCS_DEGRADED,
-            rollup.group_syncs_degraded,
-        ),
-        (metric_names::GROUP_SYNCS_FAILED, rollup.group_syncs_failed),
-        (metric_names::READ_BACK_REQUESTS, rollup.read_back_requests),
-        (metric_names::READ_BACK_FOUND, rollup.read_back_found),
-        (metric_names::MESSAGE_OBSERVED, rollup.messages_observed),
-        (
-            metric_names::MESSAGE_CORROBORATED,
-            rollup.messages_corroborated,
-        ),
-        (
-            metric_names::MESSAGE_SINGLE_SOURCE,
-            rollup.messages_single_source,
-        ),
+        (ACCOUNT_ACTIVATIONS_FULL, rollup.activations_full),
+        (ACCOUNT_ACTIVATIONS_DEGRADED, rollup.activations_degraded),
+        (ACCOUNT_ACTIVATIONS_FAILED, rollup.activations_failed),
+        (GROUP_SYNCS_FULL, rollup.group_syncs_full),
+        (GROUP_SYNCS_DEGRADED, rollup.group_syncs_degraded),
+        (GROUP_SYNCS_FAILED, rollup.group_syncs_failed),
+        (READ_BACK_REQUESTS, rollup.read_back_requests),
+        (READ_BACK_FOUND, rollup.read_back_found),
+        (MESSAGE_OBSERVED, rollup.messages_observed),
+        (MESSAGE_CORROBORATED, rollup.messages_corroborated),
+        (MESSAGE_SINGLE_SOURCE, rollup.messages_single_source),
     ] {
-        points.push(ExportMetricPoint {
-            name,
-            relay: None,
-            failure: None,
-            value: ExportMetricValue::Counter(value),
-        });
+        push(name, Counter(value));
     }
 
     if let Some(engine) = &rollup.engine {
-        points.push(ExportMetricPoint {
-            name: metric_names::SETTLES,
-            relay: None,
-            failure: None,
-            value: ExportMetricValue::Counter(engine.settles),
-        });
-        points.push(ExportMetricPoint {
-            name: metric_names::POST_SETTLE_REORGS,
-            relay: None,
-            failure: None,
-            value: ExportMetricValue::Counter(engine.post_settle_reorgs),
-        });
+        push(SETTLES, Counter(engine.settles));
+        push(POST_SETTLE_REORGS, Counter(engine.post_settle_reorgs));
         if let Some(rate) = rollup.observed_reorg_rate() {
-            points.push(ExportMetricPoint {
-                name: metric_names::OBSERVED_REORG_RATE,
-                relay: None,
-                failure: None,
-                value: ExportMetricValue::Gauge(rate),
-            });
+            push(OBSERVED_REORG_RATE, Gauge(rate));
         }
-        points.push(ExportMetricPoint {
-            name: metric_names::REORG_LATENESS,
-            relay: None,
-            failure: None,
-            value: ExportMetricValue::Histogram(ExportHistogram::from_snapshot(
-                &engine.reorg_lateness_ms,
-            )),
-        });
+        push(
+            REORG_LATENESS,
+            Histogram(ExportHistogram::from_snapshot(&engine.reorg_lateness_ms)),
+        );
     }
 
     RelayTelemetryExportBatch { points }
@@ -1105,630 +942,7 @@ fn append_app_performance_points(
     points: &mut Vec<ExportMetricPoint>,
     app_performance: &AppPerformanceSnapshot,
 ) {
-    append_app_operation_points(
-        points,
-        &app_performance.app_start,
-        metric_names::APP_START_DURATION,
-        metric_names::APP_START_ATTEMPTS,
-        metric_names::APP_START_SUCCESSES,
-        metric_names::APP_START_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.directory_subscription_sync,
-        metric_names::APP_DIRECTORY_SUBSCRIPTION_SYNC_DURATION,
-        metric_names::APP_DIRECTORY_SUBSCRIPTION_SYNC_ATTEMPTS,
-        metric_names::APP_DIRECTORY_SUBSCRIPTION_SYNC_SUCCESSES,
-        metric_names::APP_DIRECTORY_SUBSCRIPTION_SYNC_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.account_reconcile,
-        metric_names::APP_ACCOUNT_RECONCILE_DURATION,
-        metric_names::APP_ACCOUNT_RECONCILE_ATTEMPTS,
-        metric_names::APP_ACCOUNT_RECONCILE_SUCCESSES,
-        metric_names::APP_ACCOUNT_RECONCILE_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.account_open,
-        metric_names::APP_ACCOUNT_OPEN_DURATION,
-        metric_names::APP_ACCOUNT_OPEN_ATTEMPTS,
-        metric_names::APP_ACCOUNT_OPEN_SUCCESSES,
-        metric_names::APP_ACCOUNT_OPEN_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.account_worker_readiness,
-        metric_names::APP_ACCOUNT_WORKER_READINESS_DURATION,
-        metric_names::APP_ACCOUNT_WORKER_READINESS_ATTEMPTS,
-        metric_names::APP_ACCOUNT_WORKER_READINESS_SUCCESSES,
-        metric_names::APP_ACCOUNT_WORKER_READINESS_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.account_session_open,
-        metric_names::APP_ACCOUNT_SESSION_OPEN_DURATION,
-        metric_names::APP_ACCOUNT_SESSION_OPEN_ATTEMPTS,
-        metric_names::APP_ACCOUNT_SESSION_OPEN_SUCCESSES,
-        metric_names::APP_ACCOUNT_SESSION_OPEN_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.account_group_hydration,
-        metric_names::APP_ACCOUNT_GROUP_HYDRATION_DURATION,
-        metric_names::APP_ACCOUNT_GROUP_HYDRATION_ATTEMPTS,
-        metric_names::APP_ACCOUNT_GROUP_HYDRATION_SUCCESSES,
-        metric_names::APP_ACCOUNT_GROUP_HYDRATION_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.account_profile_load,
-        metric_names::APP_ACCOUNT_PROFILE_LOAD_DURATION,
-        metric_names::APP_ACCOUNT_PROFILE_LOAD_ATTEMPTS,
-        metric_names::APP_ACCOUNT_PROFILE_LOAD_SUCCESSES,
-        metric_names::APP_ACCOUNT_PROFILE_LOAD_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.account_transport_activation,
-        metric_names::APP_ACCOUNT_TRANSPORT_ACTIVATION_DURATION,
-        metric_names::APP_ACCOUNT_TRANSPORT_ACTIVATION_ATTEMPTS,
-        metric_names::APP_ACCOUNT_TRANSPORT_ACTIVATION_SUCCESSES,
-        metric_names::APP_ACCOUNT_TRANSPORT_ACTIVATION_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.account_subscription_registration,
-        metric_names::APP_ACCOUNT_SUBSCRIPTION_REGISTRATION_DURATION,
-        metric_names::APP_ACCOUNT_SUBSCRIPTION_REGISTRATION_ATTEMPTS,
-        metric_names::APP_ACCOUNT_SUBSCRIPTION_REGISTRATION_SUCCESSES,
-        metric_names::APP_ACCOUNT_SUBSCRIPTION_REGISTRATION_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.account_catch_up,
-        metric_names::APP_ACCOUNT_CATCH_UP_DURATION,
-        metric_names::APP_ACCOUNT_CATCH_UP_ATTEMPTS,
-        metric_names::APP_ACCOUNT_CATCH_UP_SUCCESSES,
-        metric_names::APP_ACCOUNT_CATCH_UP_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.account_sync,
-        metric_names::APP_ACCOUNT_SYNC_DURATION,
-        metric_names::APP_ACCOUNT_SYNC_ATTEMPTS,
-        metric_names::APP_ACCOUNT_SYNC_SUCCESSES,
-        metric_names::APP_ACCOUNT_SYNC_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.account_setup_advisory_step,
-        metric_names::APP_ACCOUNT_SETUP_ADVISORY_STEP_DURATION,
-        metric_names::APP_ACCOUNT_SETUP_ADVISORY_STEP_ATTEMPTS,
-        metric_names::APP_ACCOUNT_SETUP_ADVISORY_STEP_SUCCESSES,
-        metric_names::APP_ACCOUNT_SETUP_ADVISORY_STEP_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.account_bootstrap_relay_and_follow_publish,
-        metric_names::APP_ACCOUNT_BOOTSTRAP_RELAY_AND_FOLLOW_PUBLISH_DURATION,
-        metric_names::APP_ACCOUNT_BOOTSTRAP_RELAY_AND_FOLLOW_PUBLISH_ATTEMPTS,
-        metric_names::APP_ACCOUNT_BOOTSTRAP_RELAY_AND_FOLLOW_PUBLISH_SUCCESSES,
-        metric_names::APP_ACCOUNT_BOOTSTRAP_RELAY_AND_FOLLOW_PUBLISH_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.account_default_profile_publish,
-        metric_names::APP_ACCOUNT_DEFAULT_PROFILE_PUBLISH_DURATION,
-        metric_names::APP_ACCOUNT_DEFAULT_PROFILE_PUBLISH_ATTEMPTS,
-        metric_names::APP_ACCOUNT_DEFAULT_PROFILE_PUBLISH_SUCCESSES,
-        metric_names::APP_ACCOUNT_DEFAULT_PROFILE_PUBLISH_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.account_initial_key_package_publish,
-        metric_names::APP_ACCOUNT_INITIAL_KEY_PACKAGE_PUBLISH_DURATION,
-        metric_names::APP_ACCOUNT_INITIAL_KEY_PACKAGE_PUBLISH_ATTEMPTS,
-        metric_names::APP_ACCOUNT_INITIAL_KEY_PACKAGE_PUBLISH_SUCCESSES,
-        metric_names::APP_ACCOUNT_INITIAL_KEY_PACKAGE_PUBLISH_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.account_initial_sync_overlap,
-        metric_names::APP_ACCOUNT_INITIAL_SYNC_OVERLAP_DURATION,
-        metric_names::APP_ACCOUNT_INITIAL_SYNC_OVERLAP_ATTEMPTS,
-        metric_names::APP_ACCOUNT_INITIAL_SYNC_OVERLAP_SUCCESSES,
-        metric_names::APP_ACCOUNT_INITIAL_SYNC_OVERLAP_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.account_setup_identity_local,
-        metric_names::APP_ACCOUNT_SETUP_IDENTITY_LOCAL_DURATION,
-        metric_names::APP_ACCOUNT_SETUP_IDENTITY_LOCAL_ATTEMPTS,
-        metric_names::APP_ACCOUNT_SETUP_IDENTITY_LOCAL_SUCCESSES,
-        metric_names::APP_ACCOUNT_SETUP_IDENTITY_LOCAL_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.account_setup_storage_local,
-        metric_names::APP_ACCOUNT_SETUP_STORAGE_LOCAL_DURATION,
-        metric_names::APP_ACCOUNT_SETUP_STORAGE_LOCAL_ATTEMPTS,
-        metric_names::APP_ACCOUNT_SETUP_STORAGE_LOCAL_SUCCESSES,
-        metric_names::APP_ACCOUNT_SETUP_STORAGE_LOCAL_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.account_setup_profile_local,
-        metric_names::APP_ACCOUNT_SETUP_PROFILE_LOCAL_DURATION,
-        metric_names::APP_ACCOUNT_SETUP_PROFILE_LOCAL_ATTEMPTS,
-        metric_names::APP_ACCOUNT_SETUP_PROFILE_LOCAL_SUCCESSES,
-        metric_names::APP_ACCOUNT_SETUP_PROFILE_LOCAL_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.account_setup_key_package_local,
-        metric_names::APP_ACCOUNT_SETUP_KEY_PACKAGE_LOCAL_DURATION,
-        metric_names::APP_ACCOUNT_SETUP_KEY_PACKAGE_LOCAL_ATTEMPTS,
-        metric_names::APP_ACCOUNT_SETUP_KEY_PACKAGE_LOCAL_SUCCESSES,
-        metric_names::APP_ACCOUNT_SETUP_KEY_PACKAGE_LOCAL_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.account_setup_local_ready_handoff,
-        metric_names::APP_ACCOUNT_SETUP_LOCAL_READY_HANDOFF_DURATION,
-        metric_names::APP_ACCOUNT_SETUP_LOCAL_READY_HANDOFF_ATTEMPTS,
-        metric_names::APP_ACCOUNT_SETUP_LOCAL_READY_HANDOFF_SUCCESSES,
-        metric_names::APP_ACCOUNT_SETUP_LOCAL_READY_HANDOFF_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.account_setup_network_ready,
-        metric_names::APP_ACCOUNT_SETUP_NETWORK_READY_DURATION,
-        metric_names::APP_ACCOUNT_SETUP_NETWORK_READY_ATTEMPTS,
-        metric_names::APP_ACCOUNT_SETUP_NETWORK_READY_SUCCESSES,
-        metric_names::APP_ACCOUNT_SETUP_NETWORK_READY_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.outbound_message_queue_wait,
-        metric_names::APP_OUTBOUND_MESSAGE_QUEUE_WAIT_DURATION,
-        metric_names::APP_OUTBOUND_MESSAGE_QUEUE_WAIT_ATTEMPTS,
-        metric_names::APP_OUTBOUND_MESSAGE_QUEUE_WAIT_SUCCESSES,
-        metric_names::APP_OUTBOUND_MESSAGE_QUEUE_WAIT_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.outbound_message_local_projection,
-        metric_names::APP_OUTBOUND_MESSAGE_LOCAL_PROJECTION_DURATION,
-        metric_names::APP_OUTBOUND_MESSAGE_LOCAL_PROJECTION_ATTEMPTS,
-        metric_names::APP_OUTBOUND_MESSAGE_LOCAL_PROJECTION_SUCCESSES,
-        metric_names::APP_OUTBOUND_MESSAGE_LOCAL_PROJECTION_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.outbound_message_local_accept,
-        metric_names::APP_OUTBOUND_MESSAGE_LOCAL_ACCEPT_DURATION,
-        metric_names::APP_OUTBOUND_MESSAGE_LOCAL_ACCEPT_ATTEMPTS,
-        metric_names::APP_OUTBOUND_MESSAGE_LOCAL_ACCEPT_SUCCESSES,
-        metric_names::APP_OUTBOUND_MESSAGE_LOCAL_ACCEPT_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.outbound_message_publish,
-        metric_names::APP_OUTBOUND_MESSAGE_PUBLISH_DURATION,
-        metric_names::APP_OUTBOUND_MESSAGE_PUBLISH_ATTEMPTS,
-        metric_names::APP_OUTBOUND_MESSAGE_PUBLISH_SUCCESSES,
-        metric_names::APP_OUTBOUND_MESSAGE_PUBLISH_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.outbound_message_response,
-        metric_names::APP_OUTBOUND_MESSAGE_RESPONSE_DURATION,
-        metric_names::APP_OUTBOUND_MESSAGE_RESPONSE_ATTEMPTS,
-        metric_names::APP_OUTBOUND_MESSAGE_RESPONSE_SUCCESSES,
-        metric_names::APP_OUTBOUND_MESSAGE_RESPONSE_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.host_outbound_message_visible,
-        metric_names::APP_HOST_OUTBOUND_MESSAGE_VISIBLE_DURATION,
-        metric_names::APP_HOST_OUTBOUND_MESSAGE_VISIBLE_ATTEMPTS,
-        metric_names::APP_HOST_OUTBOUND_MESSAGE_VISIBLE_SUCCESSES,
-        metric_names::APP_HOST_OUTBOUND_MESSAGE_VISIBLE_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.host_inbound_message_visible,
-        metric_names::APP_HOST_INBOUND_MESSAGE_VISIBLE_DURATION,
-        metric_names::APP_HOST_INBOUND_MESSAGE_VISIBLE_ATTEMPTS,
-        metric_names::APP_HOST_INBOUND_MESSAGE_VISIBLE_SUCCESSES,
-        metric_names::APP_HOST_INBOUND_MESSAGE_VISIBLE_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.inbound_delivery_projection,
-        metric_names::APP_INBOUND_DELIVERY_PROJECTION_DURATION,
-        metric_names::APP_INBOUND_DELIVERY_PROJECTION_ATTEMPTS,
-        metric_names::APP_INBOUND_DELIVERY_PROJECTION_SUCCESSES,
-        metric_names::APP_INBOUND_DELIVERY_PROJECTION_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.outbound_message_send,
-        metric_names::APP_OUTBOUND_MESSAGE_SEND_DURATION,
-        metric_names::APP_OUTBOUND_MESSAGE_SEND_ATTEMPTS,
-        metric_names::APP_OUTBOUND_MESSAGE_SEND_SUCCESSES,
-        metric_names::APP_OUTBOUND_MESSAGE_SEND_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.group_create_queue_wait,
-        metric_names::APP_GROUP_CREATE_QUEUE_WAIT_DURATION,
-        metric_names::APP_GROUP_CREATE_QUEUE_WAIT_ATTEMPTS,
-        metric_names::APP_GROUP_CREATE_QUEUE_WAIT_SUCCESSES,
-        metric_names::APP_GROUP_CREATE_QUEUE_WAIT_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.group_create_key_package_lookup,
-        metric_names::APP_GROUP_CREATE_KEY_PACKAGE_LOOKUP_DURATION,
-        metric_names::APP_GROUP_CREATE_KEY_PACKAGE_LOOKUP_ATTEMPTS,
-        metric_names::APP_GROUP_CREATE_KEY_PACKAGE_LOOKUP_SUCCESSES,
-        metric_names::APP_GROUP_CREATE_KEY_PACKAGE_LOOKUP_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.group_member_key_package_prewarm,
-        metric_names::APP_GROUP_MEMBER_KEY_PACKAGE_PREWARM_DURATION,
-        metric_names::APP_GROUP_MEMBER_KEY_PACKAGE_PREWARM_ATTEMPTS,
-        metric_names::APP_GROUP_MEMBER_KEY_PACKAGE_PREWARM_SUCCESSES,
-        metric_names::APP_GROUP_MEMBER_KEY_PACKAGE_PREWARM_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.group_create_key_package_cache_reuse,
-        metric_names::APP_GROUP_CREATE_KEY_PACKAGE_CACHE_REUSE_DURATION,
-        metric_names::APP_GROUP_CREATE_KEY_PACKAGE_CACHE_REUSE_ATTEMPTS,
-        metric_names::APP_GROUP_CREATE_KEY_PACKAGE_CACHE_REUSE_SUCCESSES,
-        metric_names::APP_GROUP_CREATE_KEY_PACKAGE_CACHE_REUSE_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.group_create_key_package_network_resolution,
-        metric_names::APP_GROUP_CREATE_KEY_PACKAGE_NETWORK_RESOLUTION_DURATION,
-        metric_names::APP_GROUP_CREATE_KEY_PACKAGE_NETWORK_RESOLUTION_ATTEMPTS,
-        metric_names::APP_GROUP_CREATE_KEY_PACKAGE_NETWORK_RESOLUTION_SUCCESSES,
-        metric_names::APP_GROUP_CREATE_KEY_PACKAGE_NETWORK_RESOLUTION_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.group_create_image_preprocess,
-        metric_names::APP_GROUP_CREATE_IMAGE_PREPROCESS_DURATION,
-        metric_names::APP_GROUP_CREATE_IMAGE_PREPROCESS_ATTEMPTS,
-        metric_names::APP_GROUP_CREATE_IMAGE_PREPROCESS_SUCCESSES,
-        metric_names::APP_GROUP_CREATE_IMAGE_PREPROCESS_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.group_create_image_upload,
-        metric_names::APP_GROUP_CREATE_IMAGE_UPLOAD_DURATION,
-        metric_names::APP_GROUP_CREATE_IMAGE_UPLOAD_ATTEMPTS,
-        metric_names::APP_GROUP_CREATE_IMAGE_UPLOAD_SUCCESSES,
-        metric_names::APP_GROUP_CREATE_IMAGE_UPLOAD_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.group_create_mls_prepare_persist,
-        metric_names::APP_GROUP_CREATE_MLS_PREPARE_PERSIST_DURATION,
-        metric_names::APP_GROUP_CREATE_MLS_PREPARE_PERSIST_ATTEMPTS,
-        metric_names::APP_GROUP_CREATE_MLS_PREPARE_PERSIST_SUCCESSES,
-        metric_names::APP_GROUP_CREATE_MLS_PREPARE_PERSIST_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.group_create_pending_welcome_index,
-        metric_names::APP_GROUP_CREATE_PENDING_WELCOME_INDEX_DURATION,
-        metric_names::APP_GROUP_CREATE_PENDING_WELCOME_INDEX_ATTEMPTS,
-        metric_names::APP_GROUP_CREATE_PENDING_WELCOME_INDEX_SUCCESSES,
-        metric_names::APP_GROUP_CREATE_PENDING_WELCOME_INDEX_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.group_create_welcome_publish,
-        metric_names::APP_GROUP_CREATE_WELCOME_PUBLISH_DURATION,
-        metric_names::APP_GROUP_CREATE_WELCOME_PUBLISH_ATTEMPTS,
-        metric_names::APP_GROUP_CREATE_WELCOME_PUBLISH_SUCCESSES,
-        metric_names::APP_GROUP_CREATE_WELCOME_PUBLISH_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.group_create_local_projection_save,
-        metric_names::APP_GROUP_CREATE_LOCAL_PROJECTION_SAVE_DURATION,
-        metric_names::APP_GROUP_CREATE_LOCAL_PROJECTION_SAVE_ATTEMPTS,
-        metric_names::APP_GROUP_CREATE_LOCAL_PROJECTION_SAVE_SUCCESSES,
-        metric_names::APP_GROUP_CREATE_LOCAL_PROJECTION_SAVE_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.group_create_response_handoff,
-        metric_names::APP_GROUP_CREATE_RESPONSE_HANDOFF_DURATION,
-        metric_names::APP_GROUP_CREATE_RESPONSE_HANDOFF_ATTEMPTS,
-        metric_names::APP_GROUP_CREATE_RESPONSE_HANDOFF_SUCCESSES,
-        metric_names::APP_GROUP_CREATE_RESPONSE_HANDOFF_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.group_create_subscription_refresh,
-        metric_names::APP_GROUP_CREATE_SUBSCRIPTION_REFRESH_DURATION,
-        metric_names::APP_GROUP_CREATE_SUBSCRIPTION_REFRESH_ATTEMPTS,
-        metric_names::APP_GROUP_CREATE_SUBSCRIPTION_REFRESH_SUCCESSES,
-        metric_names::APP_GROUP_CREATE_SUBSCRIPTION_REFRESH_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.group_create_post_mutation_catch_up,
-        metric_names::APP_GROUP_CREATE_POST_MUTATION_CATCH_UP_DURATION,
-        metric_names::APP_GROUP_CREATE_POST_MUTATION_CATCH_UP_ATTEMPTS,
-        metric_names::APP_GROUP_CREATE_POST_MUTATION_CATCH_UP_SUCCESSES,
-        metric_names::APP_GROUP_CREATE_POST_MUTATION_CATCH_UP_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.group_create_total_caller_latency,
-        metric_names::APP_GROUP_CREATE_TOTAL_CALLER_LATENCY_DURATION,
-        metric_names::APP_GROUP_CREATE_TOTAL_CALLER_LATENCY_ATTEMPTS,
-        metric_names::APP_GROUP_CREATE_TOTAL_CALLER_LATENCY_SUCCESSES,
-        metric_names::APP_GROUP_CREATE_TOTAL_CALLER_LATENCY_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.group_invite_members,
-        metric_names::APP_GROUP_INVITE_MEMBERS_DURATION,
-        metric_names::APP_GROUP_INVITE_MEMBERS_ATTEMPTS,
-        metric_names::APP_GROUP_INVITE_MEMBERS_SUCCESSES,
-        metric_names::APP_GROUP_INVITE_MEMBERS_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.group_invite_key_package_lookup,
-        metric_names::APP_GROUP_INVITE_KEY_PACKAGE_LOOKUP_DURATION,
-        metric_names::APP_GROUP_INVITE_KEY_PACKAGE_LOOKUP_ATTEMPTS,
-        metric_names::APP_GROUP_INVITE_KEY_PACKAGE_LOOKUP_SUCCESSES,
-        metric_names::APP_GROUP_INVITE_KEY_PACKAGE_LOOKUP_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.group_invite_routing_refresh,
-        metric_names::APP_GROUP_INVITE_ROUTING_REFRESH_DURATION,
-        metric_names::APP_GROUP_INVITE_ROUTING_REFRESH_ATTEMPTS,
-        metric_names::APP_GROUP_INVITE_ROUTING_REFRESH_SUCCESSES,
-        metric_names::APP_GROUP_INVITE_ROUTING_REFRESH_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.group_invite_pre_send_sync,
-        metric_names::APP_GROUP_INVITE_PRE_SEND_SYNC_DURATION,
-        metric_names::APP_GROUP_INVITE_PRE_SEND_SYNC_ATTEMPTS,
-        metric_names::APP_GROUP_INVITE_PRE_SEND_SYNC_SUCCESSES,
-        metric_names::APP_GROUP_INVITE_PRE_SEND_SYNC_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.group_invite_engine_publish,
-        metric_names::APP_GROUP_INVITE_ENGINE_PUBLISH_DURATION,
-        metric_names::APP_GROUP_INVITE_ENGINE_PUBLISH_ATTEMPTS,
-        metric_names::APP_GROUP_INVITE_ENGINE_PUBLISH_SUCCESSES,
-        metric_names::APP_GROUP_INVITE_ENGINE_PUBLISH_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.group_invite_local_refresh,
-        metric_names::APP_GROUP_INVITE_LOCAL_REFRESH_DURATION,
-        metric_names::APP_GROUP_INVITE_LOCAL_REFRESH_ATTEMPTS,
-        metric_names::APP_GROUP_INVITE_LOCAL_REFRESH_SUCCESSES,
-        metric_names::APP_GROUP_INVITE_LOCAL_REFRESH_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.group_invite_notification_trigger,
-        metric_names::APP_GROUP_INVITE_NOTIFICATION_TRIGGER_DURATION,
-        metric_names::APP_GROUP_INVITE_NOTIFICATION_TRIGGER_ATTEMPTS,
-        metric_names::APP_GROUP_INVITE_NOTIFICATION_TRIGGER_SUCCESSES,
-        metric_names::APP_GROUP_INVITE_NOTIFICATION_TRIGGER_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.group_invite_welcome_publish,
-        metric_names::APP_GROUP_INVITE_WELCOME_PUBLISH_DURATION,
-        metric_names::APP_GROUP_INVITE_WELCOME_PUBLISH_ATTEMPTS,
-        metric_names::APP_GROUP_INVITE_WELCOME_PUBLISH_SUCCESSES,
-        metric_names::APP_GROUP_INVITE_WELCOME_PUBLISH_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.group_invite_post_mutation_catch_up,
-        metric_names::APP_GROUP_INVITE_POST_MUTATION_CATCH_UP_DURATION,
-        metric_names::APP_GROUP_INVITE_POST_MUTATION_CATCH_UP_ATTEMPTS,
-        metric_names::APP_GROUP_INVITE_POST_MUTATION_CATCH_UP_SUCCESSES,
-        metric_names::APP_GROUP_INVITE_POST_MUTATION_CATCH_UP_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.group_promote_admin,
-        metric_names::APP_GROUP_PROMOTE_ADMIN_DURATION,
-        metric_names::APP_GROUP_PROMOTE_ADMIN_ATTEMPTS,
-        metric_names::APP_GROUP_PROMOTE_ADMIN_SUCCESSES,
-        metric_names::APP_GROUP_PROMOTE_ADMIN_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.group_details_read,
-        metric_names::APP_GROUP_DETAILS_READ_DURATION,
-        metric_names::APP_GROUP_DETAILS_READ_ATTEMPTS,
-        metric_names::APP_GROUP_DETAILS_READ_SUCCESSES,
-        metric_names::APP_GROUP_DETAILS_READ_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.group_conversation_snapshot_read,
-        metric_names::APP_GROUP_CONVERSATION_SNAPSHOT_READ_DURATION,
-        metric_names::APP_GROUP_CONVERSATION_SNAPSHOT_READ_ATTEMPTS,
-        metric_names::APP_GROUP_CONVERSATION_SNAPSHOT_READ_SUCCESSES,
-        metric_names::APP_GROUP_CONVERSATION_SNAPSHOT_READ_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.chat_list_row_read,
-        metric_names::APP_CHAT_LIST_ROW_READ_DURATION,
-        metric_names::APP_CHAT_LIST_ROW_READ_ATTEMPTS,
-        metric_names::APP_CHAT_LIST_ROW_READ_SUCCESSES,
-        metric_names::APP_CHAT_LIST_ROW_READ_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.existing_direct_conversation_read,
-        metric_names::APP_EXISTING_DIRECT_CONVERSATION_READ_DURATION,
-        metric_names::APP_EXISTING_DIRECT_CONVERSATION_READ_ATTEMPTS,
-        metric_names::APP_EXISTING_DIRECT_CONVERSATION_READ_SUCCESSES,
-        metric_names::APP_EXISTING_DIRECT_CONVERSATION_READ_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.group_mls_state_read,
-        metric_names::APP_GROUP_MLS_STATE_READ_DURATION,
-        metric_names::APP_GROUP_MLS_STATE_READ_ATTEMPTS,
-        metric_names::APP_GROUP_MLS_STATE_READ_SUCCESSES,
-        metric_names::APP_GROUP_MLS_STATE_READ_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.group_roster_read,
-        metric_names::APP_GROUP_ROSTER_READ_DURATION,
-        metric_names::APP_GROUP_ROSTER_READ_ATTEMPTS,
-        metric_names::APP_GROUP_ROSTER_READ_SUCCESSES,
-        metric_names::APP_GROUP_ROSTER_READ_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.group_accept_invite,
-        metric_names::APP_GROUP_ACCEPT_INVITE_DURATION,
-        metric_names::APP_GROUP_ACCEPT_INVITE_ATTEMPTS,
-        metric_names::APP_GROUP_ACCEPT_INVITE_SUCCESSES,
-        metric_names::APP_GROUP_ACCEPT_INVITE_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.media_upload,
-        metric_names::APP_MEDIA_UPLOAD_DURATION,
-        metric_names::APP_MEDIA_UPLOAD_ATTEMPTS,
-        metric_names::APP_MEDIA_UPLOAD_SUCCESSES,
-        metric_names::APP_MEDIA_UPLOAD_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.media_download,
-        metric_names::APP_MEDIA_DOWNLOAD_DURATION,
-        metric_names::APP_MEDIA_DOWNLOAD_ATTEMPTS,
-        metric_names::APP_MEDIA_DOWNLOAD_SUCCESSES,
-        metric_names::APP_MEDIA_DOWNLOAD_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.media_download_queue_wait,
-        metric_names::APP_MEDIA_DOWNLOAD_QUEUE_WAIT_DURATION,
-        metric_names::APP_MEDIA_DOWNLOAD_QUEUE_WAIT_ATTEMPTS,
-        metric_names::APP_MEDIA_DOWNLOAD_QUEUE_WAIT_SUCCESSES,
-        metric_names::APP_MEDIA_DOWNLOAD_QUEUE_WAIT_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.media_download_preparation,
-        metric_names::APP_MEDIA_DOWNLOAD_PREPARATION_DURATION,
-        metric_names::APP_MEDIA_DOWNLOAD_PREPARATION_ATTEMPTS,
-        metric_names::APP_MEDIA_DOWNLOAD_PREPARATION_SUCCESSES,
-        metric_names::APP_MEDIA_DOWNLOAD_PREPARATION_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.media_download_host_setup,
-        metric_names::APP_MEDIA_DOWNLOAD_HOST_SETUP_DURATION,
-        metric_names::APP_MEDIA_DOWNLOAD_HOST_SETUP_ATTEMPTS,
-        metric_names::APP_MEDIA_DOWNLOAD_HOST_SETUP_SUCCESSES,
-        metric_names::APP_MEDIA_DOWNLOAD_HOST_SETUP_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.media_download_response_headers,
-        metric_names::APP_MEDIA_DOWNLOAD_RESPONSE_HEADERS_DURATION,
-        metric_names::APP_MEDIA_DOWNLOAD_RESPONSE_HEADERS_ATTEMPTS,
-        metric_names::APP_MEDIA_DOWNLOAD_RESPONSE_HEADERS_SUCCESSES,
-        metric_names::APP_MEDIA_DOWNLOAD_RESPONSE_HEADERS_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.media_download_first_byte,
-        metric_names::APP_MEDIA_DOWNLOAD_FIRST_BYTE_DURATION,
-        metric_names::APP_MEDIA_DOWNLOAD_FIRST_BYTE_ATTEMPTS,
-        metric_names::APP_MEDIA_DOWNLOAD_FIRST_BYTE_SUCCESSES,
-        metric_names::APP_MEDIA_DOWNLOAD_FIRST_BYTE_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.media_download_body_transfer,
-        metric_names::APP_MEDIA_DOWNLOAD_BODY_TRANSFER_DURATION,
-        metric_names::APP_MEDIA_DOWNLOAD_BODY_TRANSFER_ATTEMPTS,
-        metric_names::APP_MEDIA_DOWNLOAD_BODY_TRANSFER_SUCCESSES,
-        metric_names::APP_MEDIA_DOWNLOAD_BODY_TRANSFER_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.media_download_locator_failover,
-        metric_names::APP_MEDIA_DOWNLOAD_LOCATOR_FAILOVER_DURATION,
-        metric_names::APP_MEDIA_DOWNLOAD_LOCATOR_FAILOVER_ATTEMPTS,
-        metric_names::APP_MEDIA_DOWNLOAD_LOCATOR_FAILOVER_SUCCESSES,
-        metric_names::APP_MEDIA_DOWNLOAD_LOCATOR_FAILOVER_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.media_download_ciphertext_verify,
-        metric_names::APP_MEDIA_DOWNLOAD_CIPHERTEXT_VERIFY_DURATION,
-        metric_names::APP_MEDIA_DOWNLOAD_CIPHERTEXT_VERIFY_ATTEMPTS,
-        metric_names::APP_MEDIA_DOWNLOAD_CIPHERTEXT_VERIFY_SUCCESSES,
-        metric_names::APP_MEDIA_DOWNLOAD_CIPHERTEXT_VERIFY_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.media_download_decrypt,
-        metric_names::APP_MEDIA_DOWNLOAD_DECRYPT_DURATION,
-        metric_names::APP_MEDIA_DOWNLOAD_DECRYPT_ATTEMPTS,
-        metric_names::APP_MEDIA_DOWNLOAD_DECRYPT_SUCCESSES,
-        metric_names::APP_MEDIA_DOWNLOAD_DECRYPT_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.media_download_plaintext_verify,
-        metric_names::APP_MEDIA_DOWNLOAD_PLAINTEXT_VERIFY_DURATION,
-        metric_names::APP_MEDIA_DOWNLOAD_PLAINTEXT_VERIFY_ATTEMPTS,
-        metric_names::APP_MEDIA_DOWNLOAD_PLAINTEXT_VERIFY_SUCCESSES,
-        metric_names::APP_MEDIA_DOWNLOAD_PLAINTEXT_VERIFY_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.host_splash_ready,
-        metric_names::APP_HOST_SPLASH_READY_DURATION,
-        metric_names::APP_HOST_SPLASH_READY_ATTEMPTS,
-        metric_names::APP_HOST_SPLASH_READY_SUCCESSES,
-        metric_names::APP_HOST_SPLASH_READY_FAILURES,
-    );
-    append_app_operation_points(
-        points,
-        &app_performance.host_foreground_local_ready,
-        metric_names::APP_HOST_FOREGROUND_LOCAL_READY_DURATION,
-        metric_names::APP_HOST_FOREGROUND_LOCAL_READY_ATTEMPTS,
-        metric_names::APP_HOST_FOREGROUND_LOCAL_READY_SUCCESSES,
-        metric_names::APP_HOST_FOREGROUND_LOCAL_READY_FAILURES,
-    );
+    metric_names::append_operations(points, app_performance);
     for operation in &app_performance.runtime_operations {
         let names = operation.operation.metric_names();
         for (name, value) in names[..7].iter().zip([
@@ -1740,32 +954,24 @@ fn append_app_performance_points(
             operation.timeouts,
             operation.not_ready,
         ]) {
-            points.push(ExportMetricPoint {
+            points.push(ExportMetricPoint::population(
                 name,
-                relay: None,
-                failure: None,
-                value: ExportMetricValue::Counter(value),
-            });
+                ExportMetricValue::Counter(value),
+            ));
         }
-        points.push(ExportMetricPoint {
-            name: names[7],
-            relay: None,
-            failure: None,
-            value: ExportMetricValue::Histogram(ExportHistogram::from_snapshot(
-                &operation.duration_ms,
-            )),
-        });
+        points.push(ExportMetricPoint::population(
+            names[7],
+            ExportMetricValue::Histogram(ExportHistogram::from_snapshot(&operation.duration_ms)),
+        ));
         for (name, value) in names[8..].iter().zip([
             operation.in_flight,
             operation.oldest_tracked_in_flight_ms,
             operation.untracked_in_flight,
         ]) {
-            points.push(ExportMetricPoint {
+            points.push(ExportMetricPoint::population(
                 name,
-                relay: None,
-                failure: None,
-                value: ExportMetricValue::Gauge(value as f64),
-            });
+                ExportMetricValue::Gauge(value as f64),
+            ));
         }
     }
     // Process-wide SQLCipher probe counters (mdk#1439): raw-key recovery opens
@@ -1780,12 +986,10 @@ fn append_app_performance_points(
             app_performance.sqlcipher_migration_probe_skips,
         ),
     ] {
-        points.push(ExportMetricPoint {
+        points.push(ExportMetricPoint::population(
             name,
-            relay: None,
-            failure: None,
-            value: ExportMetricValue::Counter(value),
-        });
+            ExportMetricValue::Counter(value),
+        ));
     }
 }
 
@@ -1795,35 +999,26 @@ fn append_app_performance_points(
 fn append_app_operation_points(
     points: &mut Vec<ExportMetricPoint>,
     operation: &AppPerformanceOperationSnapshot,
-    duration_name: &'static str,
-    attempts_name: &'static str,
-    successes_name: &'static str,
-    failures_name: &'static str,
+    [duration_name, attempts_name, successes_name, failures_name]: [&'static str; 4],
 ) {
-    points.push(ExportMetricPoint {
-        name: duration_name,
-        relay: None,
-        failure: None,
-        value: ExportMetricValue::Histogram(ExportHistogram::from_snapshot(&operation.duration_ms)),
-    });
+    points.push(ExportMetricPoint::population(
+        duration_name,
+        ExportMetricValue::Histogram(ExportHistogram::from_snapshot(&operation.duration_ms)),
+    ));
     for (name, value) in [
         (attempts_name, operation.attempts),
         (successes_name, operation.successes),
     ] {
-        points.push(ExportMetricPoint {
+        points.push(ExportMetricPoint::population(
             name,
-            relay: None,
-            failure: None,
-            value: ExportMetricValue::Counter(value),
-        });
+            ExportMetricValue::Counter(value),
+        ));
     }
     if operation.failure_classifications.is_empty() {
-        points.push(ExportMetricPoint {
-            name: failures_name,
-            relay: None,
-            failure: None,
-            value: ExportMetricValue::Counter(operation.failures),
-        });
+        points.push(ExportMetricPoint::population(
+            failures_name,
+            ExportMetricValue::Counter(operation.failures),
+        ));
         return;
     }
     let classified_failures = operation
@@ -2412,8 +1607,20 @@ mod otlp {
             endpoint: String,
             permit: crate::DiagnosticsPermit,
         ) -> crate::RelayTelemetryExporter {
-            crate::RelayTelemetryExporter::new(
+            exporter_for(
                 &transport_nostr::MarmotRelayPlane::full_history(),
+                endpoint,
+                permit,
+            )
+        }
+
+        fn exporter_for(
+            plane: &transport_nostr::MarmotRelayPlane,
+            endpoint: String,
+            permit: crate::DiagnosticsPermit,
+        ) -> crate::RelayTelemetryExporter {
+            crate::RelayTelemetryExporter::new(
+                plane,
                 crate::RelayTelemetryExportConfig::enabled(endpoint).with_runtime_config(
                     crate::RelayTelemetryRuntimeConfig {
                         authorization_bearer_token: Some("collector-token".into()),
@@ -2610,18 +1817,7 @@ mod otlp {
             crate::grant(&product);
             let permit = product.permit().unwrap();
             let diagnostic_id = permit.diagnostic_id.clone();
-            let exporter = crate::RelayTelemetryExporter::new(
-                &fixture.plane,
-                crate::RelayTelemetryExportConfig::enabled(endpoint).with_runtime_config(
-                    crate::RelayTelemetryRuntimeConfig {
-                        authorization_bearer_token: Some("collector-token".into()),
-                        resource: Some(test_resource()),
-                        ..Default::default()
-                    },
-                ),
-                permit,
-            )
-            .unwrap();
+            let exporter = exporter_for(&fixture.plane, endpoint, permit);
             let performance = crate::AppPerformanceTelemetry::default();
             for _ in 0..3 {
                 performance.record(
@@ -3049,18 +2245,15 @@ mod otlp {
                 200,
             );
             let resource = request.resource_metrics[0].resource.as_ref().unwrap();
-            let resource_attr = |key: &str| {
-                resource
-                    .attributes
-                    .iter()
-                    .find(|attr| attr.key == key)
-                    .and_then(|attr| attr.value.as_ref())
-                    .and_then(|value| value.value.as_ref())
-                    .map(|value| match value {
-                        any_value::Value::StringValue(value) => value.as_str(),
-                        other => panic!("expected string resource attr, got {other:?}"),
-                    })
-            };
+            fn string_attr<'a>(attributes: &'a [KeyValue], key: &str) -> Option<&'a str> {
+                let attr = attributes.iter().find(|attr| attr.key == key)?;
+                match attr.value.as_ref()?.value.as_ref()? {
+                    any_value::Value::StringValue(value) => Some(value),
+                    other => panic!("expected string attribute, got {other:?}"),
+                }
+            }
+            let resource_attr = |key| string_attr(&resource.attributes, key);
+
             assert_eq!(resource_attr("service.name"), Some("mdk"));
             assert_eq!(resource_attr("service.namespace"), Some("marmot"));
             assert_eq!(resource_attr("service.version"), Some("1.4.2"));
@@ -3089,18 +2282,7 @@ mod otlp {
                 Some(metric::Data::Sum(sum)) => &sum.data_points[0],
                 other => panic!("expected classified failure sum, got {other:?}"),
             };
-            let attribute = |key: &str| {
-                classified
-                    .attributes
-                    .iter()
-                    .find(|attribute| attribute.key == key)
-                    .and_then(|attribute| attribute.value.as_ref())
-                    .and_then(|value| value.value.as_ref())
-                    .map(|value| match value {
-                        any_value::Value::StringValue(value) => value.as_str(),
-                        other => panic!("expected string failure attr, got {other:?}"),
-                    })
-            };
+            let attribute = |key| string_attr(&classified.attributes, key);
             assert_eq!(attribute("failure_stage"), Some("cgka_ingest"));
             assert_eq!(attribute("error_class"), Some("protocol"));
             assert_eq!(classified.attributes.len(), 2);
@@ -3489,11 +2671,7 @@ impl RelayTelemetryExporter {
                         .previous
                         .points
                         .iter()
-                        .find(|old| {
-                            old.name == point.name
-                                && old.relay == point.relay
-                                && old.failure == point.failure
-                        })
+                        .find(|old| old.same_series(point))
                         .is_some_and(|old| metric_reset(&point.value, &old.value))
             })
         });
@@ -3508,9 +2686,12 @@ impl RelayTelemetryExporter {
         }
         let period = state.as_mut().expect("initialized export baseline");
         for point in &current.points {
-            if let Some(old) = period.previous.points.iter_mut().find(|old| {
-                old.name == point.name && old.relay == point.relay && old.failure == point.failure
-            }) {
+            if let Some(old) = period
+                .previous
+                .points
+                .iter_mut()
+                .find(|old| old.same_series(point))
+            {
                 *old = point.clone();
             } else {
                 period.previous.points.push(point.clone());
@@ -3523,9 +2704,10 @@ impl RelayTelemetryExporter {
         let baseline = &mut period.baseline;
         let mut output = current;
         for point in &mut output.points {
-            let existing = baseline.points.iter().position(|old| {
-                old.name == point.name && old.relay == point.relay && old.failure == point.failure
-            });
+            let existing = baseline
+                .points
+                .iter()
+                .position(|old| old.same_series(point));
             let is_new = existing.is_none();
             // Optional sources may already contain pre-consent history when first
             // supplied. Establish their baseline before exporting any cumulative data.
@@ -3586,48 +2768,43 @@ impl RelayTelemetryExporter {
                 _ => {}
             }
         }
-        let counters = output.points.clone();
-        for point in &mut output.points {
-            if point.name == metric_names::OBSERVED_REORG_RATE {
-                let count = |name| {
-                    counters
-                        .iter()
-                        .find_map(|p| match p.value {
-                            ExportMetricValue::Counter(v) if p.name == name => Some(v),
-                            _ => None,
-                        })
-                        .unwrap_or(0)
-                };
-                let settles = count(metric_names::SETTLES);
-                let reorgs = count(metric_names::POST_SETTLE_REORGS);
-                point.value = ExportMetricValue::Gauge(if settles == 0 {
-                    0.0
-                } else {
-                    reorgs as f64 / settles as f64
-                });
-            }
-            if point.name == metric_names::FIRST_DELIVERER_RATE {
-                let count = |name| {
-                    counters
-                        .iter()
-                        .find_map(|p| match p.value {
-                            ExportMetricValue::Counter(v)
-                                if p.name == name && p.relay == point.relay =>
-                            {
-                                Some(v)
-                            }
-                            _ => None,
-                        })
-                        .unwrap_or(0)
-                };
-                let total = count(metric_names::DELIVERY_COUNT);
-                let redundant = count(metric_names::REDUNDANT_COUNT);
-                point.value = ExportMetricValue::Gauge(if total == 0 {
-                    0.0
-                } else {
-                    total.saturating_sub(redundant) as f64 / total as f64
-                });
-            }
+        for index in 0..output.points.len() {
+            let point = &output.points[index];
+            let count = |name| {
+                output
+                    .points
+                    .iter()
+                    .find_map(|p| match p.value {
+                        ExportMetricValue::Counter(v)
+                            if p.name == name
+                                && (point.name == metric_names::OBSERVED_REORG_RATE
+                                    || p.relay == point.relay) =>
+                        {
+                            Some(v)
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(0)
+            };
+            let (numerator, total) = match point.name {
+                metric_names::OBSERVED_REORG_RATE => {
+                    let settles = count(metric_names::SETTLES);
+                    (count(metric_names::POST_SETTLE_REORGS), settles)
+                }
+                metric_names::FIRST_DELIVERER_RATE => {
+                    let total = count(metric_names::DELIVERY_COUNT);
+                    (
+                        total.saturating_sub(count(metric_names::REDUNDANT_COUNT)),
+                        total,
+                    )
+                }
+                _ => continue,
+            };
+            output.points[index].value = ExportMetricValue::Gauge(if total == 0 {
+                0.0
+            } else {
+                numerator as f64 / total as f64
+            });
         }
         (output, meta)
     }

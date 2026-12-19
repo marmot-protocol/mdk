@@ -344,29 +344,11 @@ async fn clients_fail_closed_until_the_first_builder_policy_is_installed() {
         assert!(pin.build_client().is_err());
         return;
     }
-    let output = tokio::task::spawn_blocking(|| {
-        std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "collector_host_safety::tests::clients_fail_closed_until_the_first_builder_policy_is_installed",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .output()
-            .unwrap()
+    tokio::task::spawn_blocking(|| {
+        crate::run_isolated_test(CHILD, "collector_host_safety::tests::clients_fail_closed_until_the_first_builder_policy_is_installed");
     })
     .await
     .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        String::from_utf8_lossy(&output.stdout).contains("test result: ok. 1 passed"),
-        "the isolated policy test must actually execute"
-    );
 }
 
 #[test]

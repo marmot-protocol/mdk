@@ -377,35 +377,18 @@ mod tests {
             .run(|| Ok::<_, ()>(17), success_or_failure);
         assert_eq!(output, Ok(17));
 
-        let counts = first
-            .product()
-            .operation(
-                ProductFamily::Maintenance,
-                "retention",
-                ProductUnit::Attempt,
-            )
-            .unwrap()
-            .counts_only();
+        let maintenance = |observer: &Observer, operation| {
+            observer
+                .product()
+                .operation(ProductFamily::Maintenance, operation, ProductUnit::Attempt)
+                .unwrap()
+        };
+        let counts = maintenance(&first, "retention").counts_only();
         counts.count("success", ProductUnit::Action, 2);
         drop(counts);
-        first
-            .product()
-            .operation(
-                ProductFamily::Maintenance,
-                "key_package",
-                ProductUnit::Attempt,
-            )
-            .unwrap()
-            .discard();
-        first
-            .product()
-            .operation(ProductFamily::Maintenance, "deferred", ProductUnit::Attempt)
-            .unwrap()
-            .finish("success");
-        second
-            .product()
-            .operation(ProductFamily::Maintenance, "capacity", ProductUnit::Attempt)
-            .unwrap()
+        maintenance(&first, "key_package").discard();
+        maintenance(&first, "deferred").finish("success");
+        maintenance(&second, "capacity")
             .finish_with_duration("failure", Duration::from_millis(250));
         let directory = second
             .product()

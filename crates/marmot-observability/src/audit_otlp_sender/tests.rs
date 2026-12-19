@@ -3,12 +3,24 @@ use marmot_forensics::audit::{
     AuditEventKind, AuditRecord, ForensicRecorder, JsonlRecorder, default_jsonl_path,
 };
 use marmot_forensics::local_delivery::{DeliveryStep, LocalAuditDelivery, Preparation};
-use std::process::Command;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 const TEST_DESTINATION: &str = "audit-gateway";
+
+fn prepare_batch(owner: &mut LocalAuditDelivery) -> DeliveryBatch {
+    match owner.prepare_once().unwrap() {
+        Preparation::Batch(batch) => batch,
+        other => panic!("expected batch: {other:?}"),
+    }
+}
+
+async fn loopback() -> (TcpListener, String) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1/logs", listener.local_addr().unwrap());
+    (listener, endpoint)
+}
 
 fn prepared() -> (
     TempDir,
@@ -27,10 +39,7 @@ fn prepared() -> (
         },
     ));
     let mut owner = LocalAuditDelivery::open(&active, &state, TEST_DESTINATION).unwrap();
-    let batch = match owner.prepare_once().unwrap() {
-        Preparation::Batch(batch) => batch,
-        other => panic!("expected batch: {other:?}"),
-    };
+    let batch = prepare_batch(&mut owner);
     drop(owner);
     (dir, active, state, batch)
 }
@@ -74,15 +83,17 @@ async fn read_request(stream: &mut tokio::net::TcpStream) -> Request {
 }
 
 async fn service(reply: Vec<u8>) -> (String, tokio::task::JoinHandle<Request>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("http://{}/v1/logs", listener.local_addr().unwrap());
-    let task = tokio::spawn(async move {
+    let (listener, endpoint) = loopback().await;
+    (endpoint, serve_request(listener, reply))
+}
+
+fn serve_request(listener: TcpListener, reply: Vec<u8>) -> tokio::task::JoinHandle<Request> {
+    tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
         let request = read_request(&mut stream).await;
         stream.write_all(&reply).await.unwrap();
         request
-    });
-    (endpoint, task)
+    })
 }
 
 fn reply(status: u16, body: &str) -> Vec<u8> {
@@ -165,6 +176,13 @@ async fn exact_original_bodies_and_full_success_advance_after_reacquiring_owners
 async fn response_contract_classifies_only_exact_200_as_complete() {
     crate::collector_host_safety::hand_in_direct_http_builder();
     let (_dir, _active, _state, batch) = prepared();
+    async fn check(batch: &DeliveryBatch, response: Vec<u8>, expected: AuditOtlpSendResult) {
+        let (endpoint, task) = service(response).await;
+        let sender =
+            AuditOtlpSender::for_loopback_dev(TEST_DESTINATION, endpoint, "token").unwrap();
+        assert_eq!(sender.send(batch.clone()).await, expected);
+        task.await.unwrap();
+    }
     for (status, body, expected) in [
         (200, "{}", AuditOtlpSendResult::Complete),
         (409, "{}", retryable(409)),
@@ -186,15 +204,7 @@ async fn response_contract_classifies_only_exact_200_as_complete() {
         (200, "{", blocked(200)),
         (200, "{} ", blocked(200)),
     ] {
-        let (endpoint, task) = service(reply(status, body)).await;
-        let sender =
-            AuditOtlpSender::for_loopback_dev(TEST_DESTINATION, endpoint, "token").unwrap();
-        assert_eq!(
-            sender.send(batch.clone()).await,
-            expected,
-            "status {status}"
-        );
-        task.await.unwrap();
+        check(&batch, reply(status, body), expected).await;
     }
     // Each reply has a complete, correctly framed `{}` body. Rejection must
     // come from the strict success headers, not a truncated transport body.
@@ -205,15 +215,9 @@ async fn response_contract_classifies_only_exact_200_as_complete() {
         b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: identity\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
         b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
     ] {
-        let (endpoint, task) = service(response.to_vec()).await;
-        let sender = AuditOtlpSender::for_loopback_dev(TEST_DESTINATION, endpoint, "token").unwrap();
-        assert_eq!(sender.send(batch.clone()).await, blocked(200));
-        task.await.unwrap();
+        check(&batch, response.to_vec(), blocked(200)).await;
     }
-    let (endpoint, task) = service(reply(503, &"x".repeat(2048))).await;
-    let sender = AuditOtlpSender::for_loopback_dev(TEST_DESTINATION, endpoint, "token").unwrap();
-    assert_eq!(sender.send(batch.clone()).await, retryable(503));
-    task.await.unwrap();
+    check(&batch, reply(503, &"x".repeat(2048)), retryable(503)).await;
     assert_eq!(AuditOtlpSendResult::Unknown.for_finish(), None);
     assert_eq!(blocked(401).for_finish(), None);
     assert_eq!(
@@ -259,8 +263,7 @@ async fn parsed_409_retries_even_if_its_diagnostic_body_is_incomplete_or_stalled
     assert_eq!(sender.send(batch.clone()).await, retryable(409));
     task.await.unwrap();
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("http://{}/v1/logs", listener.local_addr().unwrap());
+    let (listener, endpoint) = loopback().await;
     let (headers_sent, headers_received) = tokio::sync::oneshot::channel();
     let (release, released) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
@@ -316,8 +319,7 @@ async fn mismatched_destination_never_dials_or_advances_the_source_cursor() {
     let (_dir, active, state, batch) = prepared();
     let token = batch.token.clone();
     let bodies = batch.bodies.clone();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("http://{}/v1/logs", listener.local_addr().unwrap());
+    let (listener, endpoint) = loopback().await;
     let sender = AuditOtlpSender::for_loopback_dev("other-gateway", &endpoint, "token").unwrap();
     let outcome = tokio::select! {
         outcome = sender.send(batch) => outcome,
@@ -335,21 +337,13 @@ async fn mismatched_destination_never_dials_or_advances_the_source_cursor() {
     );
 
     let mut owner = LocalAuditDelivery::open(&active, &state, TEST_DESTINATION).unwrap();
-    let replay = match owner.prepare_once().unwrap() {
-        Preparation::Batch(batch) => batch,
-        other => panic!("expected replay: {other:?}"),
-    };
+    let replay = prepare_batch(&mut owner);
     assert_eq!(replay.token, token);
     assert_eq!(replay.bodies, bodies);
     drop(owner);
 
     // The same endpoint, policy and reopened range must be capable of sending.
-    let collector = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let request = read_request(&mut stream).await;
-        stream.write_all(&reply(200, "{}")).await.unwrap();
-        request
-    });
+    let collector = serve_request(listener, reply(200, "{}"));
     let matching = AuditOtlpSender::for_loopback_dev(TEST_DESTINATION, endpoint, "token").unwrap();
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(5), matching.send(replay))
@@ -375,9 +369,7 @@ async fn rejected_resolution_keeps_the_prepared_range_replayable() {
     assert_eq!(outcome, AuditOtlpSendResult::Unknown);
     assert_eq!(outcome.for_finish(), None);
     let mut owner = LocalAuditDelivery::open(&active, &state, TEST_DESTINATION).unwrap();
-    let Preparation::Batch(replay) = owner.prepare_once().unwrap() else {
-        panic!("a rejected resolution must remain replayable");
-    };
+    let replay = prepare_batch(&mut owner);
     assert_eq!(replay.token, token);
     assert_eq!(replay.bodies, bodies);
 }
@@ -396,8 +388,7 @@ async fn rejected_client_policy_keeps_the_prepared_range_replayable() {
         let (_dir, active, state, batch) = prepared();
         let token = batch.token.clone();
         let bodies = batch.bodies.clone();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}/v1/logs", listener.local_addr().unwrap());
+        let (listener, endpoint) = loopback().await;
         let sender =
             AuditOtlpSender::for_loopback_dev(TEST_DESTINATION, endpoint, "token").unwrap();
         let outcome = tokio::select! {
@@ -412,36 +403,19 @@ async fn rejected_client_policy_keeps_the_prepared_range_replayable() {
         assert_eq!(outcome, AuditOtlpSendResult::Unknown);
         assert_eq!(outcome.for_finish(), None);
         let mut owner = LocalAuditDelivery::open(&active, &state, TEST_DESTINATION).unwrap();
-        let Preparation::Batch(replay) = owner.prepare_once().unwrap() else {
-            panic!("a rejected client policy must remain replayable");
-        };
+        let replay = prepare_batch(&mut owner);
         assert_eq!(replay.token, token);
         assert_eq!(replay.bodies, bodies);
         return;
     }
-    let output = tokio::task::spawn_blocking(|| {
-        Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "audit_otlp_sender::tests::rejected_client_policy_keeps_the_prepared_range_replayable",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .output()
-            .unwrap()
+    tokio::task::spawn_blocking(|| {
+        crate::run_isolated_test(
+            CHILD,
+            "audit_otlp_sender::tests::rejected_client_policy_keeps_the_prepared_range_replayable",
+        );
     })
     .await
     .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        String::from_utf8_lossy(&output.stdout).contains("test result: ok. 1 passed"),
-        "the isolated sender policy test must actually execute"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -457,10 +431,7 @@ async fn authentication_rejection_leaves_the_prepared_range_replayable() {
     assert_eq!(outcome.for_finish(), None);
     task.await.unwrap();
     let mut owner = LocalAuditDelivery::open(&active, &state, TEST_DESTINATION).unwrap();
-    let replay = match owner.prepare_once().unwrap() {
-        Preparation::Batch(batch) => batch,
-        other => panic!("expected replay: {other:?}"),
-    };
+    let replay = prepare_batch(&mut owner);
     assert_eq!(replay.token, token);
 }
 
@@ -477,10 +448,7 @@ async fn lost_or_unreadable_response_keeps_identical_prepared_bodies() {
     let first_request = task.await.unwrap();
 
     let mut owner = LocalAuditDelivery::open(&active, &state, TEST_DESTINATION).unwrap();
-    let replay = match owner.prepare_once().unwrap() {
-        Preparation::Batch(batch) => batch,
-        other => panic!("expected replay: {other:?}"),
-    };
+    let replay = prepare_batch(&mut owner);
     assert_eq!(replay.token, token);
     assert_eq!(replay.bodies, original);
     drop(owner);
@@ -501,10 +469,7 @@ async fn lost_or_unreadable_response_keeps_identical_prepared_bodies() {
     .await;
     let sender = AuditOtlpSender::for_loopback_dev(TEST_DESTINATION, endpoint, "token").unwrap();
     let mut owner = LocalAuditDelivery::open(&active, &state, TEST_DESTINATION).unwrap();
-    let replay = match owner.prepare_once().unwrap() {
-        Preparation::Batch(batch) => batch,
-        other => panic!("expected replay: {other:?}"),
-    };
+    let replay = prepare_batch(&mut owner);
     drop(owner);
     assert_eq!(sender.send(replay).await, AuditOtlpSendResult::Unknown);
     task.await.unwrap();
@@ -524,8 +489,7 @@ async fn timeout_after_acceptance_is_unknown() {
         let (_dir, active, state, batch) = prepared();
         let token = batch.token.clone();
         let original = batch.bodies.clone();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}/v1/logs", listener.local_addr().unwrap());
+        let (listener, endpoint) = loopback().await;
         let (accepted, observed) = tokio::sync::oneshot::channel();
         let (release, released) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
@@ -560,9 +524,7 @@ async fn timeout_after_acceptance_is_unknown() {
         release.send(()).unwrap();
         task.await.unwrap();
         let mut owner = LocalAuditDelivery::open(&active, &state, TEST_DESTINATION).unwrap();
-        let Preparation::Batch(replay) = owner.prepare_once().unwrap() else {
-            panic!("timed-out range must remain replayable");
-        };
+        let replay = prepare_batch(&mut owner);
         assert_eq!(replay.token, token);
         assert_eq!(replay.bodies, original);
         tokio::time::resume();
@@ -646,14 +608,14 @@ async fn endpoint_and_batch_limits_are_checked_before_network() {
             sender.send(invalid.clone()).await,
             AuditOtlpSendResult::Blocked { http_status: None }
         );
-        assert!(encode_batch(invalid).is_none());
+        assert!(encode_batch(&invalid).is_none());
     }
     let mut max_records = batch.clone();
     max_records.bodies = vec![batch.bodies[0].clone(); MAX_RECORDS];
-    assert!(encode_batch(max_records).is_some());
+    assert!(encode_batch(&max_records).is_some());
     let mut too_many = batch.clone();
     too_many.bodies = vec![batch.bodies[0].clone(); MAX_RECORDS + 1];
-    assert!(encode_batch(too_many).is_none());
+    assert!(encode_batch(&too_many).is_none());
     // Use a real recorder row with a larger ordinary intent string. Every
     // boundary row remains UTF-8 JSON with exactly one trailing LF.
     let mut row: serde_json::Value = serde_json::from_slice(batch.bodies.last().unwrap()).unwrap();
@@ -669,10 +631,10 @@ async fn endpoint_and_batch_limits_are_checked_before_network() {
     };
     let mut max_body = batch.clone();
     max_body.bodies = vec![sized_line(MAX_BODY_BYTES)];
-    assert!(encode_batch(max_body).is_some());
+    assert!(encode_batch(&max_body).is_some());
     let mut too_large = batch.clone();
     too_large.bodies = vec![sized_line(MAX_BODY_BYTES + 1)];
-    assert!(encode_batch(too_large).is_none());
+    assert!(encode_batch(&too_large).is_none());
 
     // Count the independently specified restricted-envelope framing and JSON
     // string escaping, rather than getting the expected ceiling from encode_batch.
@@ -698,10 +660,7 @@ async fn endpoint_and_batch_limits_are_checked_before_network() {
     boundary.bodies[15] = sized_line(MAX_BODY_BYTES - excess);
     assert_eq!(wire_len(&boundary.bodies), MAX_WIRE_BYTES);
     assert_eq!(sender.request_body_bytes(&boundary), Some(MAX_WIRE_BYTES));
-    assert_eq!(
-        encode_batch(boundary.clone()).unwrap().len(),
-        MAX_WIRE_BYTES
-    );
+    assert_eq!(encode_batch(&boundary).unwrap().len(), MAX_WIRE_BYTES);
     boundary.bodies[15] = sized_line(MAX_BODY_BYTES - excess + 1);
     assert_eq!(wire_len(&boundary.bodies), MAX_WIRE_BYTES + 1);
     assert_eq!(sender.request_body_bytes(&boundary), None);
