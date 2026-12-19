@@ -1434,16 +1434,19 @@ impl From<ExternalTreeInviteAcceptOutcome> for ExternalTreeInviteAcceptOutcomeFf
     }
 }
 
+fn member_npub(account_id_hex: &str) -> Result<String, MarmotKitError> {
+    npub_for_account_id(account_id_hex).map_err(|err| MarmotKitError::InvalidIdentity {
+        details: err.to_string(),
+    })
+}
+
 pub(crate) fn normalize_member_ref_ffi(member_ref: &str) -> Result<MemberRefFfi, MarmotKitError> {
     let canonical = canonical_member_ref_input(member_ref);
     let account_id_hex =
-        account_id_hex_from_ref(&canonical).map_err(|err| MarmotKitError::InvalidIdentity {
+        account_id_hex_from_ref(canonical).map_err(|err| MarmotKitError::InvalidIdentity {
             details: err.to_string(),
         })?;
-    let npub =
-        npub_for_account_id(&account_id_hex).map_err(|err| MarmotKitError::InvalidIdentity {
-            details: err.to_string(),
-        })?;
+    let npub = member_npub(&account_id_hex)?;
     Ok(MemberRefFfi {
         member_ref: account_id_hex.clone(),
         account_id_hex,
@@ -1451,7 +1454,7 @@ pub(crate) fn normalize_member_ref_ffi(member_ref: &str) -> Result<MemberRefFfi,
     })
 }
 
-fn canonical_member_ref_input(member_ref: &str) -> String {
+fn canonical_member_ref_input(member_ref: &str) -> &str {
     let trimmed = member_ref.trim();
     let without_nostr = trimmed.strip_prefix("nostr:").unwrap_or(trimmed);
     let without_profile = without_nostr
@@ -1463,7 +1466,6 @@ fn canonical_member_ref_input(member_ref: &str) -> String {
         .unwrap_or(without_profile)
         .trim_matches('/')
         .trim()
-        .to_string()
 }
 
 pub(crate) fn group_details_ffi(
@@ -1473,15 +1475,11 @@ pub(crate) fn group_details_ffi(
     my_account_id_hex: &str,
     display_names: HashMap<String, String>,
 ) -> Result<GroupDetailsFfi, MarmotKitError> {
-    let admin_ids = group.admins.iter().cloned().collect::<HashSet<_>>();
+    let admin_ids = group.admins.iter().collect::<HashSet<_>>();
     let members = members
         .into_iter()
         .map(|member| {
-            let npub = npub_for_account_id(&member.member_id_hex).map_err(|err| {
-                MarmotKitError::InvalidIdentity {
-                    details: err.to_string(),
-                }
-            })?;
+            let npub = member_npub(&member.member_id_hex)?;
             Ok(GroupMemberDetailsFfi {
                 is_admin: admin_ids.contains(&member.member_id_hex),
                 is_self: member.member_id_hex == my_account_id_hex,
@@ -1532,11 +1530,7 @@ pub(crate) fn group_roster_ffi(roster: AppGroupRoster) -> Result<GroupRosterFfi,
         .members
         .into_iter()
         .map(|member| {
-            let npub = npub_for_account_id(&member.member_id_hex).map_err(|err| {
-                MarmotKitError::InvalidIdentity {
-                    details: err.to_string(),
-                }
-            })?;
+            let npub = member_npub(&member.member_id_hex)?;
             Ok(GroupMemberDetailsFfi {
                 member_id_hex: member.member_id_hex,
                 account: member.account,
