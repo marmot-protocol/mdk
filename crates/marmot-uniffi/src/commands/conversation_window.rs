@@ -48,7 +48,7 @@ impl Marmot {
         })
         .await
     }
-    /// Submit exactly the selected draft revision. Prepared media must match its descriptors.
+    /// Submit exactly the selected draft revision. Prepared media must match its attachments in order, including `plaintext_sha256` (save transcoded upload bytes as a new draft revision before uploading).
     /// Clears only on durable acceptance; do not clear again in the host after delivery.
     pub async fn send_message_draft(
         &self,

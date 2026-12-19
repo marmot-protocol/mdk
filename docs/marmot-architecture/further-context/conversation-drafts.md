@@ -32,8 +32,9 @@ selected snapshot. Empty composers still have revisions, so an old empty snapsho
 
 `send_message_draft` captures the requested revision's text and reply target. For media, the caller supplies
 already-prepared references in selected attachment order, using the existing upload path. Each reference must match
-that position's filename and media type. This catches metadata/order mismatches, not different bytes with identical
-metadata: callers must still prepare from the selected revision's bytes and submit that original revision. Missing
+that position's filename, media type, and `plaintext_sha256` against the selected revision's stored bytes
+(with a sanitization fallback for pre-upgrade drafts). Hosts that transcode a draft attachment before uploading must
+save the final upload bytes as a new draft revision before uploading. Missing
 references, stale revisions, and invalid media policy/epoch inputs fail before acceptance. M2 does not upload media.
 
 The command stages a binding between the revision and the exact outgoing event/hash. That binding retains no

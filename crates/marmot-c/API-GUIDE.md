@@ -2997,7 +2997,7 @@ Save only if the selected revision still matches. Attachment inputs are copied, 
 
 ### `marmot_send_message_draft`
 
-Send the exact selected revision; successful durable acceptance clears it atomically. Hosts must not independently delete the draft on delivery. Prepared media must match descriptors. # Safety client, account, revision valid; revision owner stays live; attachments readable for length, or NULL with zero length; out writable. Free result with marmot_send_summary_free.
+Send the exact selected revision; successful durable acceptance clears it atomically. Hosts must not independently delete the draft on delivery. Prepared media must match the selected draft attachments in order, including filename, media type, and `plaintext_sha256` against the stored draft bytes (save transcoded upload bytes as a new draft revision before uploading). # Safety client, account, revision valid; revision owner stays live; attachments readable for length, or NULL with zero length; out writable. Free result with marmot_send_summary_free.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotsend_message_draft)
 
@@ -3391,9 +3391,12 @@ reconcile the optimistic bubble by timeline token. See [local sends](../marmot-u
 ### `marmot_send_message_draft_with_client_token`
 
 Atomically consume the borrowed draft revision and admit a correlated message.
-Keep its revision owner alive during the call; attachment inputs are borrowed.
-Free acceptance with `marmot_local_send_acceptance_free`; do not clear the composer
-on delivery. See [local sends](../marmot-uniffi/LOCAL-SENDS.md).
+Prepared attachments must match the selected draft attachments in order, including
+filename, media type, and `plaintext_sha256` against the stored draft bytes (save
+transcoded upload bytes as a new draft revision before uploading). Keep its revision
+owner alive during the call; attachment inputs are borrowed. Free acceptance with
+`marmot_local_send_acceptance_free`; do not clear the composer on delivery. See
+[local sends](../marmot-uniffi/LOCAL-SENDS.md).
 
 ### `marmot_send_custom_event_with_client_token`
 

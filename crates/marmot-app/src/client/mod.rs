@@ -7426,8 +7426,11 @@ impl AppClient {
     }
 
     /// Submit exactly the selected composer revision. Media references must be
-    /// prepared in selected attachment order. Durable outbox acceptance clears
-    /// only that revision; a later delivery error does not restore the composer.
+    /// prepared in selected attachment order and match each attachment's
+    /// filename, media type, and `plaintext_sha256` against the selected draft
+    /// revision (save transcoded upload bytes as a new draft revision before
+    /// uploading). Durable outbox acceptance clears only that revision; a later
+    /// delivery error does not restore the composer.
     #[cfg_attr(
         not(any(test, feature = "test-support")),
         expect(
@@ -7466,25 +7469,17 @@ impl AppClient {
         let draft = selected
             .draft
             .ok_or_else(|| AppError::InvalidMessageDraft("draft is empty".into()))?;
-        if draft.media_attachments.len() != attachments.len() {
-            return Err(AppError::InvalidMessageDraft(
-                "every draft attachment requires a prepared media reference".into(),
-            ));
-        }
-        if draft
-            .media_attachments
-            .iter()
-            .zip(&attachments)
-            .any(|(draft, prepared)| {
-                !crate::media::outgoing::describes_draft_attachment(
-                    &draft.file_name,
-                    &draft.media_type,
-                    prepared,
-                )
-            })
+        if (!attachments.is_empty() || !draft.media_attachments.is_empty())
+            && !self.app.draft_media_matches_refs(
+                &self.state.label,
+                &self.app.account_storage(&self.state.label)?,
+                &revision,
+                &draft,
+                &attachments,
+            )?
         {
             return Err(AppError::InvalidMessageDraft(
-                "prepared media metadata must match the selected draft attachment order".into(),
+                "prepared media must match the selected draft".into(),
             ));
         }
         let (intent, media_reply) = if attachments.is_empty() {

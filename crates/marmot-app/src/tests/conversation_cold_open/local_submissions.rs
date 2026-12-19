@@ -942,6 +942,81 @@ fn prepared_media_snapshot_fixture(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn draft_submission_requires_matching_attachment_bytes() {
+    let h = History::new(0).await;
+    let group = hex::encode(h.group.as_slice());
+    let (revision, request) = prepared_media_snapshot_fixture(&h);
+    let before = h.app.selected_message_draft("alice", &group).unwrap();
+    let attachments = request.attachments;
+    let mut mismatched = attachments.clone();
+    mismatched[0].plaintext_sha256 = attachments[1].plaintext_sha256.clone();
+    let runtime = MarmotAppRuntime::new(h.app.clone());
+    let token = "draft-with-media";
+
+    let error = runtime
+        .submit_message_draft(
+            "alice",
+            &h.group,
+            revision.clone(),
+            mismatched,
+            token.into(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, AppError::InvalidMessageDraft(ref detail) if detail == "prepared media must match the selected draft"),
+        "{error:?}"
+    );
+    let after = h.app.selected_message_draft("alice", &group).unwrap();
+    assert_eq!(after.revision, before.revision);
+    assert!(after.draft == before.draft);
+    assert_eq!(
+        runtime.local_send_status("alice", &h.group, token).unwrap(),
+        None
+    );
+
+    let accepted = runtime
+        .submit_message_draft(
+            "alice",
+            &h.group,
+            revision.clone(),
+            attachments.clone(),
+            token.into(),
+        )
+        .await
+        .unwrap();
+    let empty = h.app.selected_message_draft("alice", &group).unwrap();
+    assert!(empty.draft.is_none());
+    let newer = h
+        .app
+        .save_message_draft_if_revision("alice", &empty.revision, "next message", None, vec![])
+        .unwrap();
+    let stale = runtime
+        .submit_message_draft(
+            "alice",
+            &h.group,
+            revision.clone(),
+            attachments.clone(),
+            "stale-draft".into(),
+        )
+        .await;
+    assert!(matches!(stale, Err(AppError::MessageDraftRevisionConflict)));
+    let replayed = runtime
+        .submit_message_draft("alice", &h.group, revision, attachments, token.into())
+        .await
+        .unwrap();
+    assert_eq!(replayed, accepted);
+    assert_eq!(
+        h.app
+            .selected_message_draft("alice", &group)
+            .unwrap()
+            .revision,
+        newer.revision
+    );
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prepared_media_snapshot_runtime_consumes_and_replays_without_clearing_a_new_draft() {
     let h = History::new(0).await;
     let group = hex::encode(h.group.as_slice());
