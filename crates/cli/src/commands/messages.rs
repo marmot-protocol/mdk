@@ -24,8 +24,8 @@ use serde_json::{Value, json};
 use crate::args::SearchAttachmentType;
 use crate::{
     CommandOutput, MessageCommand, MessageTimelineCommand, WnError, display_name_for_sender,
-    ensure_signing_capable, ensure_signing_ready, normalize_group_id_hex, npub_for_account_id,
-    parse_public_key, resolve_account, terminal_safe_text,
+    ensure_signing_capable, normalize_group_id_hex, npub_for_account_id, parse_public_key,
+    resolve_account, terminal_safe_text,
 };
 
 fn message_target_and_text(
@@ -90,6 +90,11 @@ pub(crate) async fn message_command_with_runtime(
     command: MessageCommand,
     account_flag: Option<String>,
 ) -> Result<CommandOutput, WnError> {
+    let signing = super::SigningContext {
+        account_home,
+        app,
+        runtime,
+    };
     match command {
         MessageCommand::Send {
             group_flag,
@@ -101,11 +106,7 @@ pub(crate) async fn message_command_with_runtime(
                 return Err(WnError::EmptyMessage);
             }
             reject_misplaced_reply_to(reply_to.as_deref(), &text)?;
-            let account = resolve_account(account_home, account_flag)?;
-            ensure_signing_ready(runtime, &account).await?;
-            app.status(&account.label)?;
-            let group_id_hex = normalize_group_id_hex(&group)?;
-            let group_id = GroupId::new(hex::decode(&group_id_hex)?);
+            let (account, group_id_hex, group_id) = signing.group(account_flag, &group).await?;
             let payload = text.join(" ");
             // A `--reply-to` send routes through the reply-capable runtime API,
             // which emits a kind-9 chat carrying `q`/`e` reference tags to the
@@ -130,7 +131,7 @@ pub(crate) async fn message_command_with_runtime(
                 json: json!({
                     "account_id": account.account_id_hex,
                     "npub": npub_for_account_id(&account.account_id_hex)?,
-                    "group_id": hex::encode(group_id.as_slice()),
+                    "group_id": group_id_hex,
                     "published": summary.published,
                     "message_ids": summary.message_ids,
                     "maintenance_disposition": summary.maintenance_disposition,
@@ -143,9 +144,7 @@ pub(crate) async fn message_command_with_runtime(
             tags,
             content,
         } => {
-            let account = resolve_account(account_home, account_flag)?;
-            ensure_signing_ready(runtime, &account).await?;
-            app.status(&account.label)?;
+            let account = signing.account(account_flag).await?;
             if marmot_app::is_reserved_app_event_kind(kind) {
                 return Err(WnError::ReservedAppEventKind(kind));
             }
@@ -153,7 +152,7 @@ pub(crate) async fn message_command_with_runtime(
             for tag in &tags {
                 parsed_tags.push(parse_event_tag(tag)?);
             }
-            let group_id = GroupId::new(hex::decode(normalize_group_id_hex(&group_id)?)?);
+            let group_id = GroupId::new(hex::decode(group_id)?);
             let summary = runtime
                 .send_custom_event(
                     &account.label,
@@ -184,11 +183,7 @@ pub(crate) async fn message_command_with_runtime(
             message_id,
             text,
         } => {
-            let account = resolve_account(account_home, account_flag)?;
-            ensure_signing_ready(runtime, &account).await?;
-            app.status(&account.label)?;
-            let group_id_hex = normalize_group_id_hex(&group_id)?;
-            let group_id = GroupId::new(hex::decode(&group_id_hex)?);
+            let (account, group_id_hex, group_id) = signing.group(account_flag, &group_id).await?;
             let content = text.join(" ");
             if content.trim().is_empty() {
                 return Err(WnError::EmptyMessage);
@@ -222,10 +217,8 @@ pub(crate) async fn message_command_with_runtime(
             group_id,
             message_id,
         } => {
-            let account = resolve_account(account_home, account_flag)?;
-            ensure_signing_ready(runtime, &account).await?;
-            app.status(&account.label)?;
-            let group_id = GroupId::new(hex::decode(normalize_group_id_hex(&group_id)?)?);
+            let account = signing.account(account_flag).await?;
+            let group_id = GroupId::new(hex::decode(group_id)?);
             let summary = runtime
                 .delete_message(&account.label, &group_id, &message_id)
                 .await?;
@@ -246,10 +239,8 @@ pub(crate) async fn message_command_with_runtime(
             })
         }
         MessageCommand::Retry { group_id, event_id } => {
-            let account = resolve_account(account_home, account_flag)?;
-            ensure_signing_ready(runtime, &account).await?;
-            app.status(&account.label)?;
-            let group_id = GroupId::new(hex::decode(normalize_group_id_hex(&group_id)?)?);
+            let account = signing.account(account_flag).await?;
+            let group_id = GroupId::new(hex::decode(group_id)?);
             // The runtime retry is group-scoped: it republishes durable
             // pending work for the whole group and never re-encrypts fresh
             // plaintext. The optional event id is echoed for scripts only.
@@ -279,10 +270,8 @@ pub(crate) async fn message_command_with_runtime(
             message_id,
             emoji,
         } => {
-            let account = resolve_account(account_home, account_flag)?;
-            ensure_signing_ready(runtime, &account).await?;
-            app.status(&account.label)?;
-            let group_id = GroupId::new(hex::decode(normalize_group_id_hex(&group_id)?)?);
+            let account = signing.account(account_flag).await?;
+            let group_id = GroupId::new(hex::decode(group_id)?);
             let summary = runtime
                 .react_to_message(&account.label, &group_id, &message_id, &emoji)
                 .await?;
@@ -312,10 +301,8 @@ pub(crate) async fn message_command_with_runtime(
             group_id,
             message_id,
         } => {
-            let account = resolve_account(account_home, account_flag)?;
-            ensure_signing_ready(runtime, &account).await?;
-            app.status(&account.label)?;
-            let group_id = GroupId::new(hex::decode(normalize_group_id_hex(&group_id)?)?);
+            let account = signing.account(account_flag).await?;
+            let group_id = GroupId::new(hex::decode(group_id)?);
             let summary = runtime
                 .unreact_from_message(&account.label, &group_id, &message_id)
                 .await?;
@@ -426,9 +413,7 @@ pub(crate) async fn message_command_with_runtime(
             })
         }
         MessageCommand::SweepExpired => {
-            let account = resolve_account(account_home, account_flag)?;
-            ensure_signing_ready(runtime, &account).await?;
-            app.status(&account.label)?;
+            let account = signing.account(account_flag).await?;
             // Production clock semantics: the engine applies its own skew
             // tolerance, unread deferral, and scan bounds to this wall-clock
             // value. There is deliberately no flag to supply an arbitrary time.
@@ -768,40 +753,42 @@ fn timeline_page_output(
     Ok(CommandOutput { plain, json })
 }
 
+pub(crate) fn timeline_message_plain(message: &Value) -> String {
+    let deleted = if message
+        .get("deleted")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        " deleted=true"
+    } else {
+        ""
+    };
+    format!(
+        "group={} from={}: {}{}",
+        terminal_safe_text(
+            message
+                .get("group_id")
+                .and_then(Value::as_str)
+                .unwrap_or("<unknown>")
+        ),
+        terminal_safe_text(
+            message
+                .get("from")
+                .and_then(Value::as_str)
+                .unwrap_or("<unknown>")
+        ),
+        timeline_message_display_text(message),
+        deleted
+    )
+}
+
 fn timeline_message_list_plain(messages: &[Value]) -> String {
     if messages.is_empty() {
         return "no timeline messages".to_owned();
     }
     messages
         .iter()
-        .map(|message| {
-            let deleted = if message
-                .get("deleted")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                " deleted=true"
-            } else {
-                ""
-            };
-            format!(
-                "group={} from={}: {}{}",
-                terminal_safe_text(
-                    message
-                        .get("group_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("<unknown>")
-                ),
-                terminal_safe_text(
-                    message
-                        .get("from")
-                        .and_then(Value::as_str)
-                        .unwrap_or("<unknown>")
-                ),
-                timeline_message_display_text(message),
-                deleted
-            )
-        })
+        .map(timeline_message_plain)
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -881,7 +868,7 @@ fn unreadable_agent_item_label(message: &Value) -> Option<&'static str> {
     .then_some("[unreadable agent item]")
 }
 
-pub(crate) fn timeline_message_display_text(message: &Value) -> String {
+fn timeline_message_display_text(message: &Value) -> String {
     if let Some(label) = unreadable_agent_item_label(message) {
         return label.to_owned();
     }
