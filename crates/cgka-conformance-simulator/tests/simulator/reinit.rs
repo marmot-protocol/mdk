@@ -11,12 +11,7 @@ use cgka_traits::group::ProtocolProfile;
 
 const PQ_SUITE: Ciphersuite = Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
 
-fn pad32(name: &[u8]) -> Vec<u8> {
-    let mut out = vec![0u8; 32];
-    let n = name.len().min(32);
-    out[..n].copy_from_slice(&name[..n]);
-    out
-}
+use super::canonical_scenarios::pad32;
 
 mod pq_simulator {
     use super::*;
@@ -192,6 +187,34 @@ mod pq_simulator {
         assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
     }
 
+    fn publish_phase_one(alice: &mut HarnessClient, old_gid: &GroupId, bus: &TransportBus) {
+        let SendResult::GroupEvolution {
+            msg: phase1_msg,
+            pending: phase1_pending,
+            ..
+        } = alice
+            .engine_mut()
+            .prepare_reinit_commit(old_gid, PQ_SUITE, None)
+            .expect("prepare Phase-1 ReInit commit")
+        else {
+            panic!("expected GroupEvolution from prepare_reinit_commit");
+        };
+        alice
+            .engine_mut()
+            .confirm_published(phase1_pending)
+            .expect("confirm Phase-1 publish");
+        alice.broadcast_transport(phase1_msg);
+        bus.deliver_all();
+    }
+
+    async fn settle_phase_one(peer: &mut HarnessClient, old_gid: &GroupId) {
+        let outcomes = peer.tick().await;
+        assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+        peer.engine_mut()
+            .advance_convergence_inputs_until_settled(old_gid, u64::MAX)
+            .expect("settle Phase-1 convergence");
+    }
+
     async fn run_multi_client_reinit(inline_ratchet_tree: bool) {
         let bus = TransportBus::ordered();
         let mut alice = new_pq_client(b"sim-pq-alice", &bus);
@@ -224,30 +247,10 @@ mod pq_simulator {
 
         exchange_offers_over_bus(&mut alice, &old_gid, &mut [&mut bob, &mut carol], &bus).await;
 
-        let SendResult::GroupEvolution {
-            msg: phase1_msg,
-            pending: phase1_pending,
-            ..
-        } = alice
-            .engine_mut()
-            .prepare_reinit_commit(&old_gid, PQ_SUITE, None)
-            .expect("prepare Phase-1 ReInit commit")
-        else {
-            panic!("expected GroupEvolution from prepare_reinit_commit");
-        };
-        alice
-            .engine_mut()
-            .confirm_published(phase1_pending)
-            .expect("confirm Phase-1 publish");
-        alice.broadcast_transport(phase1_msg);
-        bus.deliver_all();
+        publish_phase_one(&mut alice, &old_gid, &bus);
 
         for peer in [&mut alice, &mut bob, &mut carol] {
-            let outcomes = peer.tick().await;
-            assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
-            peer.engine_mut()
-                .advance_convergence_inputs_until_settled(&old_gid, u64::MAX)
-                .expect("settle Phase-1 convergence");
+            settle_phase_one(peer, &old_gid).await;
             assert!(
                 peer.engine()
                     .reinit_tombstone(&old_gid)
@@ -835,30 +838,10 @@ mod pq_simulator {
             );
             assert_eq!(carol.storage().list_welcome_wrap_keys().unwrap().len(), 0);
 
-            let SendResult::GroupEvolution {
-                msg: phase1_msg,
-                pending: phase1_pending,
-                ..
-            } = alice
-                .engine_mut()
-                .prepare_reinit_commit(&old_gid, PQ_SUITE, None)
-                .expect("prepare Phase-1 ReInit commit")
-            else {
-                panic!("expected GroupEvolution from prepare_reinit_commit");
-            };
-            alice
-                .engine_mut()
-                .confirm_published(phase1_pending)
-                .expect("confirm Phase-1 publish");
-            alice.broadcast_transport(phase1_msg);
-            bus.deliver_all();
+            publish_phase_one(&mut alice, &old_gid, &bus);
 
             for peer in [&mut alice, &mut bob, &mut carol] {
-                let outcomes = peer.tick().await;
-                assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
-                peer.engine_mut()
-                    .advance_convergence_inputs_until_settled(&old_gid, u64::MAX)
-                    .expect("settle Phase-1 convergence");
+                settle_phase_one(peer, &old_gid).await;
             }
 
             let phase2 = alice

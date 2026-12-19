@@ -102,35 +102,16 @@ mod tests {
     use super::*;
     use crate::conversions::*;
     use cgka_traits::TransportEndpoint;
-    use marmot_app::{AccountSetupRequest, MarmotApp};
     use nostr_sdk::local_relay::MockRelay;
     use std::time::Duration;
 
     /// A kit with one account holding `groups` local groups. Keep the relay and
     /// directory alive for the test's duration.
     async fn kit_with_groups(groups: &[&str]) -> (MockRelay, tempfile::TempDir, Marmot, String) {
-        let relay = MockRelay::run().await.unwrap();
-        let url = relay.url().await.to_string();
-        let dir = tempfile::tempdir().unwrap();
-        let app = MarmotApp::with_relays(dir.path(), vec![url.clone()]);
-        let kit = Marmot {
-            runtime: app.runtime(),
-            app,
-        };
-        let endpoint = TransportEndpoint(url);
+        let (relay, url, dir, kit) = Marmot::test_relay_kit().await;
         let account = kit
-            .runtime
-            .create_identity(AccountSetupRequest {
-                default_relays: vec![endpoint.clone()],
-                bootstrap_relays: vec![endpoint],
-                publish_missing_relay_lists: true,
-                publish_initial_key_package: true,
-                ..Default::default()
-            })
-            .await
-            .unwrap()
-            .account
-            .account_id_hex;
+            .test_published_identity(TransportEndpoint(url), "create identity")
+            .await;
         for name in groups {
             kit.create_group(account.clone(), (*name).into(), vec![], None)
                 .await

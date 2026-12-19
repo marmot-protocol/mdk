@@ -856,6 +856,37 @@ struct Participant {
 }
 
 impl Participant {
+    fn online(
+        root: TempDir,
+        app: ParticipantApp,
+        runtime: ParticipantRuntime,
+        events: Option<broadcast::Receiver<MarmotAppEvent>>,
+        account_id: String,
+        suites: ClientSuites,
+    ) -> Self {
+        Self {
+            root,
+            app,
+            runtime: Some(runtime),
+            events,
+            account_id,
+            online: true,
+            catch_up_attempts: 0,
+            history_repairs_without_coverage: 0,
+            reopen_count: 0,
+            retryable_failures: 0,
+            terminal_failures: 0,
+            last_error_kind: None,
+            background_errors: Vec::new(),
+            runtime_events_observed: 0,
+            superseded_group_changes: Vec::new(),
+            cached_members: BTreeMap::new(),
+            cached_mls: BTreeMap::new(),
+            offline_observation: None,
+            suites,
+        }
+    }
+
     fn root(&self) -> &Path {
         self.root.path()
     }
@@ -1176,27 +1207,7 @@ impl AppRuntimeHarness {
             }
             participants.insert(
                 spec.label.clone(),
-                Participant {
-                    root,
-                    app,
-                    runtime: Some(runtime),
-                    events,
-                    account_id,
-                    online: true,
-                    catch_up_attempts: 0,
-                    history_repairs_without_coverage: 0,
-                    reopen_count: 0,
-                    retryable_failures: 0,
-                    terminal_failures: 0,
-                    last_error_kind: None,
-                    background_errors: Vec::new(),
-                    runtime_events_observed: 0,
-                    superseded_group_changes: Vec::new(),
-                    cached_members: BTreeMap::new(),
-                    cached_mls: BTreeMap::new(),
-                    offline_observation: None,
-                    suites: initial_suites,
-                },
+                Participant::online(root, app, runtime, events, account_id, initial_suites),
             );
         }
         Ok(Self {
@@ -1285,27 +1296,7 @@ impl AppRuntimeHarness {
         }
         self.participants.insert(
             label.to_owned(),
-            Participant {
-                root,
-                app,
-                runtime: Some(runtime),
-                events,
-                account_id,
-                online: true,
-                catch_up_attempts: 0,
-                history_repairs_without_coverage: 0,
-                reopen_count: 0,
-                retryable_failures: 0,
-                terminal_failures: 0,
-                last_error_kind: None,
-                background_errors: Vec::new(),
-                runtime_events_observed: 0,
-                superseded_group_changes: Vec::new(),
-                cached_members: BTreeMap::new(),
-                cached_mls: BTreeMap::new(),
-                offline_observation: None,
-                suites,
-            },
+            Participant::online(root, app, runtime, events, account_id, suites),
         );
         Ok(())
     }
@@ -1703,14 +1694,10 @@ impl AppRuntimeHarness {
         self.relay_control.traffic(since, events).await
     }
 
-    /// Each endpoint's history requests over `client`'s own connections, from
-    /// connection `since[i]` on: those whose `REQ`s named `client`'s inbox
-    /// and no other participant's.
-    pub async fn client_history_requests(
+    fn client_inboxes(
         &self,
         client: &str,
-        since: &[u64],
-    ) -> Result<Vec<Vec<HistoryRequestV1>>, SubjectError> {
+    ) -> Result<impl Fn(&BTreeSet<String>) -> bool + '_, SubjectError> {
         let own = self.account_identity(client)?;
         let others = self
             .participants
@@ -1720,16 +1707,26 @@ impl AppRuntimeHarness {
             })
             .map(|(_, participant)| participant.account_id.as_str())
             .collect::<BTreeSet<_>>();
+        Ok(move |inboxes: &BTreeSet<String>| {
+            inboxes.contains(own) && inboxes.iter().all(|inbox| !others.contains(inbox.as_str()))
+        })
+    }
+
+    /// Each endpoint's history requests over `client`'s own connections, from
+    /// connection `since[i]` on: those whose `REQ`s named `client`'s inbox
+    /// and no other participant's.
+    pub async fn client_history_requests(
+        &self,
+        client: &str,
+        since: &[u64],
+    ) -> Result<Vec<Vec<HistoryRequestV1>>, SubjectError> {
+        let theirs = self.client_inboxes(client)?;
         let traffic = self.relay_traffic(since, true).await?;
         let owned = traffic.into_iter().map(|relay| {
-            let theirs = |inboxes: &BTreeSet<String>| {
-                inboxes.contains(own)
-                    && inboxes.iter().all(|inbox| !others.contains(inbox.as_str()))
-            };
             let connections = relay.connection_inboxes;
             let requests = relay.history_requests.into_iter();
-            let owned =
-                requests.filter(|request| connections.get(&request.connection).is_some_and(theirs));
+            let owned = requests
+                .filter(|request| connections.get(&request.connection).is_some_and(&theirs));
             owned.collect::<Vec<_>>()
         });
         Ok(owned.collect())
@@ -1744,27 +1741,15 @@ impl AppRuntimeHarness {
         client: &str,
         since: &[u64],
     ) -> Result<Vec<ConnectionTrafficV1>, SubjectError> {
-        let own = self.account_identity(client)?;
-        let others = self
-            .participants
-            .iter()
-            .filter(|(label, participant)| {
-                label.as_str() != client && participant.account_id.as_str() != own
-            })
-            .map(|(_, participant)| participant.account_id.as_str())
-            .collect::<BTreeSet<_>>();
+        let theirs = self.client_inboxes(client)?;
         let traffic = self.relay_traffic(since, true).await?;
         let owned = traffic.into_iter().map(|relay| {
-            let theirs = |inboxes: &BTreeSet<String>| {
-                inboxes.contains(own)
-                    && inboxes.iter().all(|inbox| !others.contains(inbox.as_str()))
-            };
             let mut total = ConnectionTrafficV1::default();
             for (connection, traffic) in relay.connection_traffic {
                 if !relay
                     .connection_inboxes
                     .get(&connection)
-                    .is_some_and(theirs)
+                    .is_some_and(&theirs)
                 {
                     continue;
                 }

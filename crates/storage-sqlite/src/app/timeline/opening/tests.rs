@@ -1078,36 +1078,11 @@ fn user_blocks_recompute_counts_clear_preview_and_restore_retained_messages() {
 
 #[test]
 fn reinit_stitched_conversation_window_anchors_and_read_state_across_hops() {
-    use cgka_traits::group::GroupReInitLineageEdge;
-    use cgka_traits::storage::GroupStorage;
-    use cgka_traits::transport::Timestamp;
-    use cgka_traits::types::{EpochId, GroupId};
-
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
     let g1 = GROUP;
     let g2 = "112233445566778899aabbccddeeff00";
-    for g in [g1, g2] {
-        store
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO account_groups(group_id_hex, endpoint, self_membership, updated_at)
-                 VALUES (?1, '', 'member', 100)",
-                [g],
-            )
-            .unwrap();
-    }
-    store
-        .record_group_reinit_lineage(&GroupReInitLineageEdge {
-            predecessor_group_id: GroupId::new(hex::decode(g1).unwrap()),
-            successor_group_id: GroupId::new(hex::decode(g2).unwrap()),
-            old_group_epoch: EpochId(2),
-            new_ciphersuite: 0x0021,
-            authenticated_at: Timestamp(150),
-        })
-        .unwrap();
-    store.stitch_all_pending_reinit_continuity(200).unwrap();
+    store.seed_test_reinit_pair(g1, g2, 2, None);
 
     for (g, id, at) in [
         (g1, "m1", 10),
@@ -1164,36 +1139,11 @@ fn reinit_stitched_conversation_window_anchors_and_read_state_across_hops() {
 
 #[test]
 fn reinit_anchor_recovers_after_retroactive_predecessor_prepend_across_epoch_reset() {
-    use cgka_traits::group::GroupReInitLineageEdge;
-    use cgka_traits::storage::GroupStorage;
-    use cgka_traits::transport::Timestamp;
-    use cgka_traits::types::{EpochId, GroupId};
-
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
     let g1 = GROUP;
     let g2 = "fedcba9876543210fedcba9876543210";
-    for g in [g1, g2] {
-        store
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO account_groups(group_id_hex, endpoint, self_membership, updated_at)
-                 VALUES (?1, '', 'member', 100)",
-                [g],
-            )
-            .unwrap();
-    }
-    store
-        .record_group_reinit_lineage(&GroupReInitLineageEdge {
-            predecessor_group_id: GroupId::new(hex::decode(g1).unwrap()),
-            successor_group_id: GroupId::new(hex::decode(g2).unwrap()),
-            old_group_epoch: EpochId(5),
-            new_ciphersuite: 0x0021,
-            authenticated_at: Timestamp(150),
-        })
-        .unwrap();
-    store.stitch_all_pending_reinit_continuity(200).unwrap();
+    store.seed_test_reinit_pair(g1, g2, 5, None);
 
     // Seed m1 on G1 (epoch 5) and m2 on G2 (epoch 0 after reset).
     app.record_app_event(&StoredAppEvent {

@@ -2027,7 +2027,7 @@ impl<S: StorageProvider> Engine<S> {
         }
         let origin_commit_id = single_accepted_commit_id(&result);
 
-        let terminalized = if let Some(selected_tip) = result.selected_tip {
+        if let Some(selected_tip) = result.selected_tip {
             let selected_tip = EpochId(selected_tip);
             self.invalidate_deferred_peel_candidate_cache(group_id);
             self.epoch_manager
@@ -2072,44 +2072,21 @@ impl<S: StorageProvider> Engine<S> {
                         .filter(|commit| commit.resulting_epoch < selected_tip),
                 );
             }
-            let disband_settled = self
-                .settle_disband_after_convergence(
+        }
+        let terminalized = self
+            .settle_disband_after_convergence(
+                group_id,
+                &result.accepted_commits,
+                origin_commit_id.as_ref(),
+            )
+            .map_err(|error| OpenMlsProjectionError::Storage(error.to_string()))?
+            || self
+                .settle_reinit_after_convergence(
                     group_id,
                     &result.accepted_commits,
                     origin_commit_id.as_ref(),
                 )
                 .map_err(|error| OpenMlsProjectionError::Storage(error.to_string()))?;
-            let reinit_settled = if disband_settled {
-                false
-            } else {
-                self.settle_reinit_after_convergence(
-                    group_id,
-                    &result.accepted_commits,
-                    origin_commit_id.as_ref(),
-                )
-                .map_err(|error| OpenMlsProjectionError::Storage(error.to_string()))?
-            };
-            disband_settled || reinit_settled
-        } else {
-            let disband_settled = self
-                .settle_disband_after_convergence(
-                    group_id,
-                    &result.accepted_commits,
-                    origin_commit_id.as_ref(),
-                )
-                .map_err(|error| OpenMlsProjectionError::Storage(error.to_string()))?;
-            let reinit_settled = if disband_settled {
-                false
-            } else {
-                self.settle_reinit_after_convergence(
-                    group_id,
-                    &result.accepted_commits,
-                    origin_commit_id.as_ref(),
-                )
-                .map_err(|error| OpenMlsProjectionError::Storage(error.to_string()))?
-            };
-            disband_settled || reinit_settled
-        };
         self.events_buf.extend(application_events);
         self.emit_invalidated_app_events(group_id, &result)?;
         self.emit_rejected_proposal_convergence_audits(group_id, &result);
@@ -3221,26 +3198,9 @@ fn single_accepted_commit_id(result: &CanonicalizationResult) -> Option<MessageI
 /// mutation, `MissingRetainedAnchor` reported, current tip preserved.
 fn unrecoverable_result(current_tip: u64) -> CanonicalizationResult {
     CanonicalizationResult {
-        previous_tip: current_tip,
-        selected_tip: None,
-        selected_fork_epoch: None,
-        selected_branch_id: None,
-        candidate_count: 0,
-        eligible_count: 0,
         convergence_status: ConvergenceStatus::Blocked,
-        accepted_commits: Vec::new(),
-        accepted_proposals: Vec::new(),
-        accepted_app_messages: Vec::new(),
-        deferred_messages: Vec::new(),
-        invalidated_app_messages: Vec::new(),
-        dropped_messages: Vec::new(),
-        already_seen: Vec::new(),
-        queued_outbound_intents: Vec::new(),
-        publishable_outbound_messages: Vec::new(),
         errors: vec![CanonicalizationError::MissingRetainedAnchor],
-        #[cfg(feature = "test-conformance-snapshot")]
-        replay_probe_count: 0,
-        selection_trace: None,
+        ..waiting_result(current_tip)
     }
 }
 
@@ -3282,26 +3242,8 @@ fn settled_empty_result(current_tip: u64) -> CanonicalizationResult {
 /// deliberately frozen, not failing.
 fn quarantined_result(current_tip: u64) -> CanonicalizationResult {
     CanonicalizationResult {
-        previous_tip: current_tip,
-        selected_tip: None,
-        selected_fork_epoch: None,
-        selected_branch_id: None,
-        candidate_count: 0,
-        eligible_count: 0,
         convergence_status: ConvergenceStatus::Blocked,
-        accepted_commits: Vec::new(),
-        accepted_proposals: Vec::new(),
-        accepted_app_messages: Vec::new(),
-        deferred_messages: Vec::new(),
-        invalidated_app_messages: Vec::new(),
-        dropped_messages: Vec::new(),
-        already_seen: Vec::new(),
-        queued_outbound_intents: Vec::new(),
-        publishable_outbound_messages: Vec::new(),
-        errors: Vec::new(),
-        #[cfg(feature = "test-conformance-snapshot")]
-        replay_probe_count: 0,
-        selection_trace: None,
+        ..waiting_result(current_tip)
     }
 }
 
@@ -3359,69 +3301,37 @@ fn decode_convergence_policy(
 pub(crate) mod tests {
     use std::sync::Arc;
 
+    use crate::engine::test_support::{self, SeedProofSigner};
     use cgka_traits::error::PeelerError;
     use cgka_traits::group_context::GroupContextSnapshot;
-    use cgka_traits::ingest::{PeeledContent, PeeledMessage};
+    use cgka_traits::ingest::PeeledMessage;
     use cgka_traits::peeler::TransportPeeler;
-    use cgka_traits::transport::{
-        EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage, TransportSource,
-    };
+    use cgka_traits::transport::{EncryptedPayload, TransportEnvelope, TransportMessage};
     use cgka_traits::types::MessageId;
     use sha2::{Digest, Sha256};
 
     struct PassthroughPeeler;
 
-    fn hash_id(bytes: &[u8]) -> MessageId {
-        MessageId::new(Sha256::digest(bytes).to_vec())
-    }
-
     impl TransportPeeler for PassthroughPeeler {
         fn peel_group_message(
             &self,
             msg: &cgka_traits::peeler::PreparedGroupMessage<'_>,
-            _ctx: &GroupContextSnapshot,
+            ctx: &GroupContextSnapshot,
         ) -> Result<PeeledMessage, PeelerError> {
-            Ok(PeeledMessage {
-                id: msg.message.id.clone(),
-                group_id: None,
-                sender: None,
-                content: PeeledContent::MlsMessage {
-                    bytes: msg.message.payload.clone(),
-                },
-                origin: msg.message.clone(),
-            })
+            test_support::PassthroughPeeler.peel_group_message(msg, ctx)
         }
         fn wrap_group_message(
             &self,
             payload: &EncryptedPayload,
             _ctx: &GroupContextSnapshot,
         ) -> Result<TransportMessage, PeelerError> {
-            Ok(TransportMessage {
-                id: hash_id(&payload.ciphertext),
-                payload: payload.ciphertext.clone(),
-                timestamp: Timestamp(0),
-                causal_deps: vec![],
-                source: TransportSource("test".into()),
-                envelope: TransportEnvelope::GroupMessage {
+            Ok(test_support::carried(
+                "test",
+                &payload.ciphertext,
+                TransportEnvelope::GroupMessage {
                     transport_group_id: vec![],
                 },
-            })
-        }
-    }
-
-    struct TestProofSigner(k256::schnorr::SigningKey);
-
-    impl crate::account_identity_proof::AccountIdentityProofSigner for TestProofSigner {
-        fn sign_account_identity_proof(
-            &self,
-            request: &crate::account_identity_proof::AccountIdentityProofRequest,
-        ) -> Result<[u8; 64], String> {
-            use k256::schnorr::signature::hazmat::PrehashSigner;
-            let signature = self
-                .0
-                .sign_prehash(&request.proof_event_id()?)
-                .map_err(|e| e.to_string())?;
-            Ok(signature.to_bytes())
+            ))
         }
     }
 
@@ -3455,7 +3365,7 @@ pub(crate) mod tests {
         crate::EngineBuilder::new(storage)
             .legacy_compatibility_profile()
             .identity(identity)
-            .account_identity_proof_signer(Arc::new(TestProofSigner(key)))
+            .account_identity_proof_signer(Arc::new(SeedProofSigner(key)))
             .peeler(Box::new(PassthroughPeeler))
             .build()
             .unwrap()

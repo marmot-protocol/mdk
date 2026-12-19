@@ -4577,6 +4577,17 @@ mod tests {
         );
     }
 
+    fn traced_sqlcipher(path: &Path) -> rusqlite::Connection {
+        let mut connection = rusqlite::Connection::open(path).unwrap();
+        connection
+            .trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(trace_sqlcipher_setup_event),
+            )
+            .unwrap();
+        connection
+    }
+
     /// One key kind for this and the next test: both kinds reach the same
     /// `apply_sqlcipher_key` call, which has no branch by key kind.
     #[test]
@@ -4585,13 +4596,7 @@ mod tests {
         let _guard = TRACE_TEST_LOCK.lock().unwrap();
         TRACED_SQLCIPHER_SETUP.lock().unwrap().clear();
         let dir = tempfile::tempdir().unwrap();
-        let mut connection = rusqlite::Connection::open(dir.path().join("marmot.sqlite")).unwrap();
-        connection
-            .trace_v2(
-                TraceEventCodes::SQLITE_TRACE_STMT,
-                Some(trace_sqlcipher_setup_event),
-            )
-            .unwrap();
+        let connection = traced_sqlcipher(&dir.path().join("marmot.sqlite"));
 
         let _store = SqliteAccountStorage::from_unkeyed_encrypted_connection_with_options(
             connection,
@@ -4609,14 +4614,7 @@ mod tests {
         let _guard = TRACE_TEST_LOCK.lock().unwrap();
         TRACED_SQLCIPHER_SETUP.lock().unwrap().clear();
         let dir = tempfile::tempdir().unwrap();
-        let mut connection =
-            rusqlite::Connection::open(dir.path().join("hardened.sqlite")).unwrap();
-        connection
-            .trace_v2(
-                TraceEventCodes::SQLITE_TRACE_STMT,
-                Some(trace_sqlcipher_setup_event),
-            )
-            .unwrap();
+        let connection = traced_sqlcipher(&dir.path().join("hardened.sqlite"));
 
         open_hardened_sqlcipher(
             &connection,
@@ -5065,6 +5063,29 @@ mod tests {
         assert_eq!(pragma_i64(&conn, "synchronous"), 1);
     }
 
+    fn check_traced_storage(check: impl FnOnce(&[&str], &SqliteAccountStorage)) {
+        let key = SqlCipherKey::raw([0x42; 32]);
+        let dir = tempfile::tempdir().unwrap();
+        TRACED_SQLCIPHER_SETUP.lock().unwrap().clear();
+        let connection = traced_sqlcipher(&dir.path().join("marmot.sqlite"));
+        let store = SqliteAccountStorage::from_unkeyed_encrypted_connection_with_options(
+            connection,
+            &key,
+            SqliteStorageOptions::default(),
+        )
+        .unwrap();
+        let hardened = traced_sqlcipher(&dir.path().join("hardened.sqlite"));
+        open_hardened_sqlcipher(&hardened, &key, SqlCipherHardening::live_cache()).unwrap();
+
+        let statements = TRACED_SQLCIPHER_SETUP.lock().unwrap().clone();
+        assert_eq!(
+            statements.iter().filter(|step| **step == "key").count(),
+            2,
+            "{statements:?}"
+        );
+        check(&statements, &store);
+    }
+
     /// Set in the child process that runs
     /// `relaxed_test_process_skips_memory_security_and_full_fsync`.
     const RELAXED_STORAGE_CHILD: &str = "STORAGE_SQLITE_RELAXED_STORAGE_CHILD";
@@ -5097,44 +5118,15 @@ mod tests {
         // Start from the defaults, so the relaxation below is what is checked.
         use_production_storage_for_test_process();
         relax_storage_for_test_process();
-        let key = SqlCipherKey::raw([0x42; 32]);
-        let dir = tempfile::tempdir().unwrap();
-        TRACED_SQLCIPHER_SETUP.lock().unwrap().clear();
-        let mut connection = rusqlite::Connection::open(dir.path().join("marmot.sqlite")).unwrap();
-        connection
-            .trace_v2(
-                TraceEventCodes::SQLITE_TRACE_STMT,
-                Some(trace_sqlcipher_setup_event),
-            )
-            .unwrap();
-        let store = SqliteAccountStorage::from_unkeyed_encrypted_connection_with_options(
-            connection,
-            &key,
-            SqliteStorageOptions::default(),
-        )
-        .unwrap();
-        let mut hardened = rusqlite::Connection::open(dir.path().join("hardened.sqlite")).unwrap();
-        hardened
-            .trace_v2(
-                TraceEventCodes::SQLITE_TRACE_STMT,
-                Some(trace_sqlcipher_setup_event),
-            )
-            .unwrap();
-        open_hardened_sqlcipher(&hardened, &key, SqlCipherHardening::live_cache()).unwrap();
-
-        let statements = TRACED_SQLCIPHER_SETUP.lock().unwrap().clone();
-        assert_eq!(
-            statements.iter().filter(|step| **step == "key").count(),
-            2,
-            "{statements:?}"
-        );
-        assert!(
-            !statements.contains(&"cipher_memory_security"),
-            "{statements:?}"
-        );
-        let conn = store.lock().unwrap();
-        assert_eq!(pragma_i64(&conn, "synchronous"), 1);
-        assert_eq!(pragma_string(&conn, "cipher_memory_security"), "0");
+        check_traced_storage(|statements, store| {
+            assert!(
+                !statements.contains(&"cipher_memory_security"),
+                "{statements:?}"
+            );
+            let conn = store.lock().unwrap();
+            assert_eq!(pragma_i64(&conn, "synchronous"), 1);
+            assert_eq!(pragma_string(&conn, "cipher_memory_security"), "0");
+        });
     }
 
     const STRICT_STORAGE_CHILD: &str = "STORAGE_SQLITE_STRICT_STORAGE_CHILD";
@@ -5172,48 +5164,19 @@ mod tests {
             "1"
         );
         drop(mem);
-        let key = SqlCipherKey::raw([0x42; 32]);
-        let dir = tempfile::tempdir().unwrap();
-        TRACED_SQLCIPHER_SETUP.lock().unwrap().clear();
-        let mut connection = rusqlite::Connection::open(dir.path().join("marmot.sqlite")).unwrap();
-        connection
-            .trace_v2(
-                TraceEventCodes::SQLITE_TRACE_STMT,
-                Some(trace_sqlcipher_setup_event),
-            )
-            .unwrap();
-        let store = SqliteAccountStorage::from_unkeyed_encrypted_connection_with_options(
-            connection,
-            &key,
-            SqliteStorageOptions::default(),
-        )
-        .unwrap();
-        let mut hardened = rusqlite::Connection::open(dir.path().join("hardened.sqlite")).unwrap();
-        hardened
-            .trace_v2(
-                TraceEventCodes::SQLITE_TRACE_STMT,
-                Some(trace_sqlcipher_setup_event),
-            )
-            .unwrap();
-        open_hardened_sqlcipher(&hardened, &key, SqlCipherHardening::live_cache()).unwrap();
-
-        let statements = TRACED_SQLCIPHER_SETUP.lock().unwrap().clone();
-        assert_eq!(
-            statements.iter().filter(|step| **step == "key").count(),
-            2,
-            "{statements:?}"
-        );
-        assert_eq!(
-            statements
-                .iter()
-                .filter(|step| **step == "cipher_memory_security")
-                .count(),
-            2,
-            "{statements:?}"
-        );
-        let conn = store.lock().unwrap();
-        assert_eq!(pragma_i64(&conn, "synchronous"), 2);
-        assert_eq!(pragma_string(&conn, "cipher_memory_security"), "1");
+        check_traced_storage(|statements, store| {
+            assert_eq!(
+                statements
+                    .iter()
+                    .filter(|step| **step == "cipher_memory_security")
+                    .count(),
+                2,
+                "{statements:?}"
+            );
+            let conn = store.lock().unwrap();
+            assert_eq!(pragma_i64(&conn, "synchronous"), 2);
+            assert_eq!(pragma_string(&conn, "cipher_memory_security"), "1");
+        });
     }
 
     #[test]

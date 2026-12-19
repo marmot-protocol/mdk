@@ -2541,6 +2541,29 @@ mod tests {
         );
     }
 
+    fn force_barrier_eviction(
+        storage: &SqliteSharedStorage,
+        account: &str,
+    ) -> PublicKeyPackageBarrierRecord {
+        for index in 0..500_u64 {
+            storage
+                .put_public_key_package_barrier(&PublicKeyPackageBarrierRecord {
+                    account_id_hex: account.to_owned(),
+                    key_package_id: format!("slot-{index:04}"),
+                    event_id_hex: format!("{index:064x}"),
+                    deleted_event_id: None,
+                    event_created_at: fresh_timestamp(1_000 + index),
+                    observed_at: fresh_timestamp(1_000 + index),
+                    kind: PublicKeyPackageBarrierKind::Replacement,
+                })
+                .unwrap();
+        }
+        storage
+            .public_key_package_eviction_watermark(account)
+            .unwrap()
+            .unwrap()
+    }
+
     #[test]
     fn pruned_exact_deletions_become_slot_wide_watermark() {
         let storage = SqliteSharedStorage::in_memory().unwrap();
@@ -2561,23 +2584,7 @@ mod tests {
                 })
                 .unwrap();
         }
-        for index in 0..500_u64 {
-            storage
-                .put_public_key_package_barrier(&PublicKeyPackageBarrierRecord {
-                    account_id_hex: account.clone(),
-                    key_package_id: format!("slot-{index:04}"),
-                    event_id_hex: format!("{index:064x}"),
-                    deleted_event_id: None,
-                    event_created_at: fresh_timestamp(1_000 + index),
-                    observed_at: fresh_timestamp(1_000 + index),
-                    kind: PublicKeyPackageBarrierKind::Replacement,
-                })
-                .unwrap();
-        }
-        let watermark = storage
-            .public_key_package_eviction_watermark(&account)
-            .unwrap()
-            .unwrap();
+        let watermark = force_barrier_eviction(&storage, &account);
         assert_eq!(watermark.kind, PublicKeyPackageBarrierKind::ExactDeletion);
         assert_eq!(watermark.deleted_event_id, None);
         assert_eq!(watermark.event_created_at, fresh_timestamp(200));
@@ -2614,26 +2621,28 @@ mod tests {
                 for record in records {
                     storage.put_public_key_package_barrier(&record).unwrap();
                 }
-                for index in 0..500_u64 {
-                    storage
-                        .put_public_key_package_barrier(&PublicKeyPackageBarrierRecord {
-                            account_id_hex: account.clone(),
-                            key_package_id: format!("slot-{index:04}"),
-                            event_id_hex: format!("{index:064x}"),
-                            deleted_event_id: None,
-                            event_created_at: fresh_timestamp(1_000 + index),
-                            observed_at: fresh_timestamp(1_000 + index),
-                            kind: PublicKeyPackageBarrierKind::Replacement,
-                        })
-                        .unwrap();
-                }
-                let watermark = storage
-                    .public_key_package_eviction_watermark(&account)
-                    .unwrap()
-                    .unwrap();
+                let watermark = force_barrier_eviction(&storage, &account);
                 assert_eq!(watermark.kind, PublicKeyPackageBarrierKind::ExactDeletion);
                 assert_eq!(watermark.deleted_event_id, None);
             }
+        }
+    }
+
+    fn fill_eviction_watermarks(conn: &rusqlite::Connection, now: i64) {
+        for index in 0..1_000_i64 {
+            conn.execute(
+                "INSERT INTO public_key_package_eviction_watermarks (
+                    account_id_hex, key_package_id, event_id_hex, deleted_event_id,
+                    event_created_at, evicted_at, kind
+                 ) VALUES (?1, 'slot', ?2, NULL, ?3, ?4, 'replacement')",
+                params![
+                    format!("{:064x}", index + 10),
+                    format!("{:064x}", index + 10),
+                    now - 10,
+                    now,
+                ],
+            )
+            .unwrap();
         }
     }
 
@@ -2650,21 +2659,7 @@ mod tests {
             let now = unix_now_seconds_i64();
             {
                 let conn = storage.lock().unwrap();
-                for index in 0..1_000_i64 {
-                    conn.execute(
-                        "INSERT INTO public_key_package_eviction_watermarks (
-                            account_id_hex, key_package_id, event_id_hex, deleted_event_id,
-                            event_created_at, evicted_at, kind
-                         ) VALUES (?1, 'slot', ?2, NULL, ?3, ?4, 'replacement')",
-                        params![
-                            format!("{:064x}", index + 10),
-                            format!("{:064x}", index + 10),
-                            now - 10,
-                            now,
-                        ],
-                    )
-                    .unwrap();
-                }
+                fill_eviction_watermarks(&conn, now);
                 // Evicted exact_deletion with older created_at and larger event_id.
                 conn.execute(
                     "INSERT INTO public_key_package_eviction_watermarks (
@@ -2704,21 +2699,7 @@ mod tests {
             let now = unix_now_seconds_i64();
             {
                 let conn = storage.lock().unwrap();
-                for index in 0..1_000_i64 {
-                    conn.execute(
-                        "INSERT INTO public_key_package_eviction_watermarks (
-                            account_id_hex, key_package_id, event_id_hex, deleted_event_id,
-                            event_created_at, evicted_at, kind
-                         ) VALUES (?1, 'slot', ?2, NULL, ?3, ?4, 'replacement')",
-                        params![
-                            format!("{:064x}", index + 10),
-                            format!("{:064x}", index + 10),
-                            now - 10,
-                            now,
-                        ],
-                    )
-                    .unwrap();
-                }
+                fill_eviction_watermarks(&conn, now);
                 conn.execute(
                     "INSERT INTO public_key_package_eviction_watermarks (
                         account_id_hex, key_package_id, event_id_hex, deleted_event_id,

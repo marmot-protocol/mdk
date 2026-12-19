@@ -262,24 +262,27 @@ pub(crate) fn rearm_all_epoch_gaps_tx(conn: &Connection) -> StorageResult<()> {
     Ok(())
 }
 
-pub(crate) fn pending_epoch_gap_demands_tx(
-    conn: &Connection,
-) -> StorageResult<Vec<RecoveryDemand>> {
-    let rows = conn
-        .prepare_cached(
-            "SELECT group_id, id, revision, stalled_epoch, evidence_floor_epoch,
+fn active_gap_rows(conn: &Connection) -> StorageResult<Vec<RawGapRow>> {
+    conn.prepare_cached(
+        "SELECT group_id, id, revision, stalled_epoch, evidence_floor_epoch,
                     opened_at_ms, updated_at_ms, visits, in_progress,
                     visit_until_seconds, next_retry_at_seconds, exhausted,
                     parked_at_ms, retired
              FROM account_recovery_epoch_gaps
              WHERE retired = 0
              ORDER BY id",
-        )
-        .storage()?
-        .query_map([], row_to_gap)
-        .storage()?
-        .collect::<Result<Vec<_>, _>>()
-        .storage()?;
+    )
+    .storage()?
+    .query_map([], row_to_gap)
+    .storage()?
+    .collect::<Result<Vec<_>, _>>()
+    .storage()
+}
+
+pub(crate) fn pending_epoch_gap_demands_tx(
+    conn: &Connection,
+) -> StorageResult<Vec<RecoveryDemand>> {
+    let rows = active_gap_rows(conn)?;
     rows.into_iter()
         .map(|raw| {
             let gap = decode_gap(raw)?;
@@ -386,21 +389,7 @@ impl SqliteAppStorage {
     /// Every non-retired Gen-3 epoch gap, ordered by notice id.
     pub fn recovery_epoch_gaps(&self) -> StorageResult<Vec<RecoveryEpochGap>> {
         let conn = self.lock()?;
-        let rows = conn
-            .prepare_cached(
-                "SELECT group_id, id, revision, stalled_epoch, evidence_floor_epoch,
-                        opened_at_ms, updated_at_ms, visits, in_progress,
-                        visit_until_seconds, next_retry_at_seconds, exhausted,
-                        parked_at_ms, retired
-                 FROM account_recovery_epoch_gaps
-                 WHERE retired = 0
-                 ORDER BY id",
-            )
-            .storage()?
-            .query_map([], row_to_gap)
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?;
+        let rows = active_gap_rows(&conn)?;
         rows.into_iter().map(decode_gap).collect()
     }
 

@@ -36,8 +36,8 @@ pub(crate) const GROUP_VERSION: u16 = 1;
 pub(crate) const TRANSPORT_FANOUT_MAGIC: &[u8; 5] = b"MDKTF";
 pub(crate) const TRANSPORT_FANOUT_VERSION: u16 = 1;
 
-const MAX_FIELD_LEN: usize = 1 << 30;
-const MAX_LIST_ITEMS: usize = 1 << 20;
+pub(super) const MAX_FIELD_LEN: usize = 1 << 30;
+pub(super) const MAX_LIST_ITEMS: usize = 1 << 20;
 
 /// Encode a `Group` record in `MDKGR` v1 binary form inside a zeroizing buffer
 /// (a `ReInitTombstone` may carry `openmls_reinit_info` secret material).
@@ -970,16 +970,16 @@ impl SensitiveEncoder {
     }
 }
 
-struct Decoder<'a> {
+pub(super) struct Decoder<'a> {
     remaining: &'a [u8],
 }
 
 impl<'a> Decoder<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
+    pub(super) fn new(bytes: &'a [u8]) -> Self {
         Self { remaining: bytes }
     }
 
-    fn expect(&mut self, expected: &[u8], label: &str) -> StorageResult<()> {
+    pub(super) fn expect(&mut self, expected: &[u8], label: &str) -> StorageResult<()> {
         if !self.remaining.starts_with(expected) {
             return Err(serialization(format!("invalid {label}")));
         }
@@ -996,7 +996,7 @@ impl<'a> Decoder<'a> {
         Ok(value)
     }
 
-    fn u8(&mut self, label: &str) -> StorageResult<u8> {
+    pub(super) fn u8(&mut self, label: &str) -> StorageResult<u8> {
         Ok(self.take(1, label)?[0])
     }
 
@@ -1010,7 +1010,7 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    fn u16(&mut self, label: &str) -> StorageResult<u16> {
+    pub(super) fn u16(&mut self, label: &str) -> StorageResult<u16> {
         let bytes = self.take(2, label)?;
         Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
     }
@@ -1020,7 +1020,7 @@ impl<'a> Decoder<'a> {
         Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     }
 
-    fn u64(&mut self, label: &str) -> StorageResult<u64> {
+    pub(super) fn u64(&mut self, label: &str) -> StorageResult<u64> {
         let bytes = self.take(8, label)?;
         let mut value = [0_u8; 8];
         value.copy_from_slice(bytes);
@@ -1041,7 +1041,7 @@ impl<'a> Decoder<'a> {
         Ok(out)
     }
 
-    fn var(&mut self, label: &str) -> StorageResult<&'a [u8]> {
+    pub(super) fn var(&mut self, label: &str) -> StorageResult<&'a [u8]> {
         let (len, prefix_len) = cgka_traits::app_components::decode_quic_varint(self.remaining)
             .map_err(|error| serialization(format!("{label} length: {error}")))?;
         let len = usize::try_from(len).map_err(|_| serialization(format!("{label} too large")))?;
@@ -1073,7 +1073,7 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    fn list<T>(
+    pub(super) fn list<T>(
         &mut self,
         label: &str,
         mut decode: impl FnMut(&mut Decoder<'_>) -> StorageResult<T>,
@@ -1090,7 +1090,7 @@ impl<'a> Decoder<'a> {
         Ok(values)
     }
 
-    fn finish(self, label: &str) -> StorageResult<()> {
+    pub(super) fn finish(self, label: &str) -> StorageResult<()> {
         if self.remaining.is_empty() {
             Ok(())
         } else {
@@ -1099,7 +1099,7 @@ impl<'a> Decoder<'a> {
     }
 }
 
-fn serialization(message: impl Into<String>) -> StorageError {
+pub(super) fn serialization(message: impl Into<String>) -> StorageError {
     StorageError::Serialization(message.into())
 }
 

@@ -9,30 +9,10 @@
 
 use cgka_conformance_simulator::{ClientBuilder, HarnessClient, TransportBus};
 use cgka_engine::canonicalization::CanonicalizationPolicy;
-use cgka_engine::feature_registry::FeatureRegistry;
-use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, RequirementLevel};
 use cgka_traits::types::MemberId;
 use std::time::Duration;
 
-fn pad32(name: &[u8]) -> Vec<u8> {
-    let mut out = vec![0u8; 32];
-    let n = name.len().min(32);
-    out[..n].copy_from_slice(&name[..n]);
-    out
-}
-
-fn selfremove_registry() -> FeatureRegistry {
-    let mut r = FeatureRegistry::new();
-    r.register(
-        Feature("self-remove"),
-        CapabilityRequirement {
-            requires: Capability::Proposal(10),
-            level: RequirementLevel::Required,
-            description: "MIP-03",
-        },
-    );
-    r
-}
+use super::canonical_scenarios::{pad32, selfremove_registry};
 
 const PRODUCTION_QUIESCENCE_MS: u64 = 1_000;
 

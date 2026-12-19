@@ -179,6 +179,34 @@ mod tests {
     use super::*;
     use crate::wn_error_json;
 
+    fn populated_sync_summary() -> SyncSummary {
+        SyncSummary {
+            joined_groups: vec![GroupId::new(vec![3; 16])],
+            events: vec![
+                cgka_traits::GroupEvent::GroupCreated {
+                    group_id: GroupId::new(vec![3; 16])
+                };
+                2
+            ],
+            projection_updates: vec![
+                marmot_app::AppProjectionUpdate {
+                    group_id_hex: "03".repeat(16),
+                    timeline_messages: Vec::new(),
+                    timeline_changes: Vec::new(),
+                    chat_list_row: None,
+                    chat_list_trigger: Default::default(),
+                };
+                3
+            ],
+            epoch_stall_escalations: vec![EpochStallEscalation {
+                group_id: GroupId::new(vec![4; 16]),
+                stalled_epoch: 7,
+                arms: 3,
+            }],
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn sync_failure_error_preserves_partial_summary_for_json_and_plain_output() {
         let dir = tempfile::tempdir().unwrap();
@@ -187,23 +215,6 @@ mod tests {
         let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
         let failure = SyncFailure::new(
             SyncSummary {
-                joined_groups: vec![GroupId::new(vec![3; 16])],
-                events: vec![
-                    cgka_traits::GroupEvent::GroupCreated {
-                        group_id: GroupId::new(vec![3; 16])
-                    };
-                    2
-                ],
-                projection_updates: vec![
-                    marmot_app::AppProjectionUpdate {
-                        group_id_hex: "03".repeat(16),
-                        timeline_messages: Vec::new(),
-                        timeline_changes: Vec::new(),
-                        chat_list_row: None,
-                        chat_list_trigger: Default::default(),
-                    };
-                    3
-                ],
                 messages: vec![ReceivedMessage {
                     authority: None,
                     message_id_hex: "11".repeat(32),
@@ -219,11 +230,7 @@ mod tests {
                     recorded_at: 1,
                     received_at: 2,
                 }],
-                epoch_stall_escalations: vec![EpochStallEscalation {
-                    group_id: GroupId::new(vec![4; 16]),
-                    stalled_epoch: 7,
-                    arms: 3,
-                }],
+                ..populated_sync_summary()
             },
             AppError::BlockingTask("injected sync failure".to_owned()),
         );
@@ -349,31 +356,7 @@ mod tests {
         let home = AccountHome::open(dir.path());
         let account = home.create_account("alice").unwrap();
         let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-        let summary = SyncSummary {
-            joined_groups: vec![GroupId::new(vec![3; 16])],
-            events: vec![
-                cgka_traits::GroupEvent::GroupCreated {
-                    group_id: GroupId::new(vec![3; 16])
-                };
-                2
-            ],
-            projection_updates: vec![
-                marmot_app::AppProjectionUpdate {
-                    group_id_hex: "03".repeat(16),
-                    timeline_messages: Vec::new(),
-                    timeline_changes: Vec::new(),
-                    chat_list_row: None,
-                    chat_list_trigger: Default::default(),
-                };
-                3
-            ],
-            epoch_stall_escalations: vec![EpochStallEscalation {
-                group_id: GroupId::new(vec![4; 16]),
-                stalled_epoch: 7,
-                arms: 3,
-            }],
-            ..Default::default()
-        };
+        let summary = populated_sync_summary();
 
         assert_eq!(
             sync_plain(&summary),

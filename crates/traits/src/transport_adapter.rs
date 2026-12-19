@@ -2600,16 +2600,40 @@ mod tests {
         }
     }
 
-    #[test]
-    fn frozen_fanout_first_ack_releases_mls_before_fanout_completes() {
-        let pending = crate::engine_state::PendingStateRef::new(9);
-        let mut fanout = OutboundFanout::stage(
+    fn staged_fanout() -> OutboundFanout {
+        OutboundFanout::stage(
             fanout_request(),
-            Some(pending),
+            Some(crate::engine_state::PendingStateRef::new(9)),
             Some(GroupId::new(vec![0xD4; 16])),
             55,
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    fn failed_first_attempt(reason: &str, kind: TransportEndpointFailureKind) -> OutboundFanout {
+        let mut fanout = staged_fanout();
+        fanout.mark_attempt_started_at(0, 100).unwrap();
+        fanout
+            .record_target_failure(
+                0,
+                TransportEndpointFailure {
+                    pre_send: false,
+                    size_class: None,
+                    required_pow_difficulty: None,
+                    endpoint: TransportEndpoint("wss://one.example".into()),
+                    reason: reason.into(),
+                    kind,
+                    rejection_category: None,
+                },
+            )
+            .unwrap();
+        fanout
+    }
+
+    #[test]
+    fn frozen_fanout_first_ack_releases_mls_before_fanout_completes() {
+        let pending = crate::engine_state::PendingStateRef::new(9);
+        let mut fanout = staged_fanout();
 
         fanout.mark_attempt_started(1).unwrap();
         assert!(fanout.mark_target_accepted(1).unwrap());
@@ -2625,14 +2649,7 @@ mod tests {
 
     #[test]
     fn frozen_fanout_duplicate_and_late_callbacks_are_idempotent() {
-        let pending = crate::engine_state::PendingStateRef::new(9);
-        let mut fanout = OutboundFanout::stage(
-            fanout_request(),
-            Some(pending),
-            Some(GroupId::new(vec![0xD4; 16])),
-            55,
-        )
-        .unwrap();
+        let mut fanout = staged_fanout();
 
         fanout.mark_attempt_started(0).unwrap();
         assert!(fanout.mark_target_accepted(0).unwrap());
@@ -2646,14 +2663,7 @@ mod tests {
 
     #[test]
     fn frozen_fanout_all_fail_is_complete_without_mls_confirmation() {
-        let pending = crate::engine_state::PendingStateRef::new(9);
-        let mut fanout = OutboundFanout::stage(
-            fanout_request(),
-            Some(pending),
-            Some(GroupId::new(vec![0xD4; 16])),
-            55,
-        )
-        .unwrap();
+        let mut fanout = staged_fanout();
 
         for index in 0..3 {
             fanout.mark_attempt_started(index).unwrap();
@@ -2670,28 +2680,10 @@ mod tests {
 
     #[test]
     fn frozen_fanout_ambiguous_failure_remains_outstanding_and_retryable() {
-        let mut fanout = OutboundFanout::stage(
-            fanout_request(),
-            Some(crate::engine_state::PendingStateRef::new(9)),
-            Some(GroupId::new(vec![0xD4; 16])),
-            55,
-        )
-        .unwrap();
-        fanout.mark_attempt_started_at(0, 100).unwrap();
-        fanout
-            .record_target_failure(
-                0,
-                TransportEndpointFailure {
-                    pre_send: false,
-                    size_class: None,
-                    required_pow_difficulty: None,
-                    endpoint: TransportEndpoint("wss://one.example".into()),
-                    reason: "publish acknowledgement unknown".into(),
-                    kind: TransportEndpointFailureKind::PossiblyExposed,
-                    rejection_category: None,
-                },
-            )
-            .unwrap();
+        let fanout = failed_first_attempt(
+            "publish acknowledgement unknown",
+            TransportEndpointFailureKind::PossiblyExposed,
+        );
 
         assert_eq!(
             fanout.target_status(0),
@@ -2708,13 +2700,7 @@ mod tests {
 
     #[test]
     fn connectivity_wake_only_clears_proven_unavailable_retry_clocks() {
-        let mut fanout = OutboundFanout::stage(
-            fanout_request(),
-            Some(crate::engine_state::PendingStateRef::new(9)),
-            Some(GroupId::new(vec![0xD4; 16])),
-            55,
-        )
-        .unwrap();
+        let mut fanout = staged_fanout();
         for (index, kind) in [
             TransportEndpointFailureKind::PossiblyExposed,
             TransportEndpointFailureKind::RetryableUnavailable,
@@ -2754,13 +2740,7 @@ mod tests {
 
     #[test]
     fn restored_connectivity_wakes_every_retryable_target_and_keeps_attempt_counts() {
-        let mut fanout = OutboundFanout::stage(
-            fanout_request(),
-            Some(crate::engine_state::PendingStateRef::new(9)),
-            Some(GroupId::new(vec![0xD4; 16])),
-            55,
-        )
-        .unwrap();
+        let mut fanout = staged_fanout();
         for (index, kind) in [
             TransportEndpointFailureKind::PossiblyExposed,
             TransportEndpointFailureKind::RetryableUnavailable,
@@ -2809,28 +2789,10 @@ mod tests {
 
     #[test]
     fn later_rejection_cannot_erase_prior_possible_exposure() {
-        let mut fanout = OutboundFanout::stage(
-            fanout_request(),
-            Some(crate::engine_state::PendingStateRef::new(9)),
-            Some(GroupId::new(vec![0xD4; 16])),
-            55,
-        )
-        .unwrap();
-        fanout.mark_attempt_started_at(0, 100).unwrap();
-        fanout
-            .record_target_failure(
-                0,
-                TransportEndpointFailure {
-                    pre_send: false,
-                    size_class: None,
-                    required_pow_difficulty: None,
-                    endpoint: TransportEndpoint("wss://one.example".into()),
-                    reason: "acknowledgement unknown".into(),
-                    kind: TransportEndpointFailureKind::PossiblyExposed,
-                    rejection_category: None,
-                },
-            )
-            .unwrap();
+        let mut fanout = failed_first_attempt(
+            "acknowledgement unknown",
+            TransportEndpointFailureKind::PossiblyExposed,
+        );
         fanout.mark_attempt_started_at(0, 200).unwrap();
         fanout
             .record_target_failure(
@@ -3118,13 +3080,7 @@ mod tests {
                 RetriedAfterExposure => (Exposed, true),
                 state => (state, false),
             };
-            let mut fanout = OutboundFanout::stage(
-                fanout_request(),
-                Some(crate::engine_state::PendingStateRef::new(9)),
-                Some(GroupId::new(vec![0xD4; 16])),
-                55,
-            )
-            .unwrap();
+            let mut fanout = staged_fanout();
             if state != NotAttempted {
                 fanout.mark_attempt_started_at(0, 100).unwrap();
             }
@@ -3841,13 +3797,7 @@ mod tests {
     /// refuses a successor that moves it.
     #[test]
     fn the_first_attempt_is_written_once() {
-        let mut fanout = OutboundFanout::stage(
-            fanout_request(),
-            Some(crate::engine_state::PendingStateRef::new(9)),
-            Some(GroupId::new(vec![0xD4; 16])),
-            55,
-        )
-        .unwrap();
+        let mut fanout = staged_fanout();
         let endpoint = |index: usize| fanout_request().target.endpoints()[index].clone();
         let failure = |index: usize, kind, pre_send| TransportEndpointFailure {
             endpoint: endpoint(index),
@@ -3918,28 +3868,10 @@ mod tests {
 
     #[test]
     fn late_ambiguous_result_cannot_reopen_terminal_no_exposure_target() {
-        let mut fanout = OutboundFanout::stage(
-            fanout_request(),
-            Some(crate::engine_state::PendingStateRef::new(9)),
-            Some(GroupId::new(vec![0xD4; 16])),
-            55,
-        )
-        .unwrap();
-        fanout.mark_attempt_started_at(0, 100).unwrap();
-        fanout
-            .record_target_failure(
-                0,
-                TransportEndpointFailure {
-                    pre_send: false,
-                    size_class: None,
-                    required_pow_difficulty: None,
-                    endpoint: TransportEndpoint("wss://one.example".into()),
-                    reason: "connection failed before send".into(),
-                    kind: TransportEndpointFailureKind::NotExposed,
-                    rejection_category: None,
-                },
-            )
-            .unwrap();
+        let mut fanout = failed_first_attempt(
+            "connection failed before send",
+            TransportEndpointFailureKind::NotExposed,
+        );
         assert_eq!(fanout.target_status(0), Some(FanoutTargetStatus::Failed));
 
         assert!(

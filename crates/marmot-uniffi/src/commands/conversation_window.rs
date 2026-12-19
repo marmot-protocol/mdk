@@ -241,33 +241,13 @@ impl Marmot {
 mod tests {
     use super::*;
     use cgka_traits::TransportEndpoint;
-    use marmot_app::{AccountSetupRequest, MarmotApp};
-    use nostr_sdk::local_relay::MockRelay;
     use std::time::Duration;
     #[tokio::test]
     async fn conversation_native_window_round_trip_commands_drafts_and_close() {
-        let relay = MockRelay::run().await.unwrap();
-        let url = relay.url().await.to_string();
-        let dir = tempfile::tempdir().unwrap();
-        let app = MarmotApp::with_relays(dir.path(), vec![url.clone()]);
-        let kit = Marmot {
-            runtime: app.runtime(),
-            app,
-        };
-        let endpoint = TransportEndpoint(url);
+        let (_relay, url, _dir, kit) = Marmot::test_relay_kit().await;
         let account = kit
-            .runtime
-            .create_identity(AccountSetupRequest {
-                default_relays: vec![endpoint.clone()],
-                bootstrap_relays: vec![endpoint],
-                publish_missing_relay_lists: true,
-                publish_initial_key_package: true,
-                ..Default::default()
-            })
-            .await
-            .unwrap()
-            .account
-            .account_id_hex;
+            .test_published_identity(TransportEndpoint(url), "create identity")
+            .await;
         let group = kit
             .create_group(account.clone(), "native window".into(), vec![], None)
             .await

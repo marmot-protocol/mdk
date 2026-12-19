@@ -1348,6 +1348,46 @@ mod tests {
         );
     }
 
+    fn commit_with_pending_welcomes(
+        id: u8,
+        welcome_msgs: Vec<cgka_traits::transport::TransportMessage>,
+    ) -> cgka_traits::OutboundFanout {
+        use cgka_traits::transport::{TransportEnvelope, TransportMessage, TransportSource};
+        use cgka_traits::types::MemberId;
+        use cgka_traits::{
+            FanoutPendingKind, OutboundFanout, TransportEndpoint, TransportPublishRequest,
+            TransportPublishTarget,
+        };
+        OutboundFanout::stage_with_post_confirmation_welcomes(
+            TransportPublishRequest {
+                account_id: MemberId::new(vec![0xA1; 32]),
+                message: TransportMessage {
+                    id: mid(id),
+                    payload: vec![0xCC; 128],
+                    timestamp: Timestamp(100),
+                    causal_deps: Vec::new(),
+                    source: TransportSource("nostr".into()),
+                    envelope: TransportEnvelope::GroupMessage {
+                        transport_group_id: vec![0x33; 32],
+                    },
+                },
+                target: TransportPublishTarget::Group {
+                    group_id: gid(1),
+                    transport_group_id: vec![0x33; 32],
+                    endpoints: vec![TransportEndpoint("wss://group.example".into())],
+                },
+                required_acks: 1,
+            },
+            Some(cgka_traits::engine_state::PendingStateRef::new(9)),
+            Some(gid(1)),
+            100,
+            None,
+            Some(FanoutPendingKind::CreateGroup),
+            welcome_msgs,
+        )
+        .unwrap()
+    }
+
     #[test]
     fn completed_welcome_fanout_compacts_atomically_and_preserves_owed_and_secondary_invariants() {
         use cgka_traits::maintenance::{TransportFanoutAttemptState, TransportFanoutTarget};
@@ -1663,7 +1703,6 @@ mod tests {
         //    `pending_post_confirmation_welcomes`, marking that Welcome Processed must keep its
         //    full `exact_message` until the parent commit clears or deletes the reference.
         use cgka_traits::storage::OutboundFanoutStorage;
-        use cgka_traits::{FanoutPendingKind, OutboundFanout, TransportPublishRequest};
 
         for release_via_delete in [false, true] {
             let welcome_id_byte = if release_via_delete { 7 } else { 6 };
@@ -1679,34 +1718,10 @@ mod tests {
             store.put_message(&welcome_msg).unwrap();
             store.put_transport_fanout(&welcome_fanout).unwrap();
 
-            let mut commit_outbound = OutboundFanout::stage_with_post_confirmation_welcomes(
-                TransportPublishRequest {
-                    account_id: MemberId::new(vec![0xA1; 32]),
-                    message: TransportMessage {
-                        id: mid(commit_id_byte),
-                        payload: vec![0xCC; 128],
-                        timestamp: Timestamp(100),
-                        causal_deps: Vec::new(),
-                        source: TransportSource("nostr".into()),
-                        envelope: TransportEnvelope::GroupMessage {
-                            transport_group_id: vec![0x33; 32],
-                        },
-                    },
-                    target: TransportPublishTarget::Group {
-                        group_id: gid(1),
-                        transport_group_id: vec![0x33; 32],
-                        endpoints: vec![TransportEndpoint("wss://group.example".into())],
-                    },
-                    required_acks: 1,
-                },
-                Some(cgka_traits::engine_state::PendingStateRef::new(9)),
-                Some(gid(1)),
-                100,
-                None,
-                Some(FanoutPendingKind::CreateGroup),
+            let mut commit_outbound = commit_with_pending_welcomes(
+                commit_id_byte,
                 vec![welcome_fanout.exact_message.clone()],
-            )
-            .unwrap();
+            );
             store.put_outbound_fanout(&commit_outbound).unwrap();
 
             // Marking the Welcome Processed while referenced must NOT compact it.
@@ -1758,10 +1773,7 @@ mod tests {
         use cgka_traits::storage::{MessageStorage, OutboundFanoutStorage};
         use cgka_traits::transport::{TransportEnvelope, TransportMessage, TransportSource};
         use cgka_traits::types::{EpochId, MemberId};
-        use cgka_traits::{
-            FanoutPendingKind, OutboundFanout, TransportEndpoint, TransportPublishRequest,
-            TransportPublishTarget,
-        };
+        use cgka_traits::{TransportEndpoint, TransportPublishTarget};
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1819,34 +1831,7 @@ mod tests {
             welcome_msgs.push(msg);
         }
 
-        let mut commit = OutboundFanout::stage_with_post_confirmation_welcomes(
-            TransportPublishRequest {
-                account_id: MemberId::new(vec![0xA1; 32]),
-                message: TransportMessage {
-                    id: mid(200),
-                    payload: vec![0xCC; 128],
-                    timestamp: Timestamp(100),
-                    causal_deps: Vec::new(),
-                    source: TransportSource("nostr".into()),
-                    envelope: TransportEnvelope::GroupMessage {
-                        transport_group_id: vec![0x33; 32],
-                    },
-                },
-                target: TransportPublishTarget::Group {
-                    group_id: gid(1),
-                    transport_group_id: vec![0x33; 32],
-                    endpoints: vec![TransportEndpoint("wss://group.example".into())],
-                },
-                required_acks: 1,
-            },
-            Some(cgka_traits::engine_state::PendingStateRef::new(9)),
-            Some(gid(1)),
-            100,
-            None,
-            Some(FanoutPendingKind::CreateGroup),
-            welcome_msgs,
-        )
-        .unwrap();
+        let mut commit = commit_with_pending_welcomes(200, welcome_msgs);
         store.put_outbound_fanout(&commit).unwrap();
 
         // Trace across ALL 50 Processed transitions AND the final batch release

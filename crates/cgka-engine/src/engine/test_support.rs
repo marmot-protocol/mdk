@@ -4,16 +4,42 @@ use crate::Engine;
 use crate::account_identity_proof::{AccountIdentityProofRequest, AccountIdentityProofSigner};
 use cgka_traits::engine::{CgkaEngine, OutboundWelcome, SealedWelcome};
 use cgka_traits::error::PeelerError;
+use cgka_traits::group::{Group, ProtocolProfile};
 use cgka_traits::group_context::GroupContextSnapshot;
 use cgka_traits::ingest::{PeeledContent, PeeledMessage};
 use cgka_traits::peeler::TransportPeeler;
 use cgka_traits::transport::{
     EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage, TransportSource,
 };
-use cgka_traits::types::MessageId;
+use cgka_traits::types::{EpochId, GroupId, MessageId};
 use k256::schnorr::{SigningKey, signature::hazmat::PrehashSigner};
 use sha2::{Digest, Sha256};
 use storage_sqlite::SqliteAccountStorage;
+
+pub(crate) fn legacy_group(group_id: &GroupId, epoch: u64, name: &str) -> Group {
+    Group {
+        id: group_id.clone(),
+        name: name.into(),
+        description: String::new(),
+        epoch: EpochId(epoch),
+        members: Vec::new(),
+        required_capabilities: Default::default(),
+        protocol_profile: ProtocolProfile::Legacy,
+        removed: false,
+        unrecoverable: false,
+        disbanded: None,
+        join_epoch: EpochId(0),
+        local_copy_install_epoch: EpochId(0),
+        self_removed_sibling_slots: Default::default(),
+        local_copy_welcome_created_at: None,
+        local_copy_welcome_created_at_is_lower_bound: false,
+        device_roster_departures: Vec::new(),
+        leaf_incarnations: Default::default(),
+        reinit_offers: Vec::new(),
+        reinitialized: None,
+        reinit_origin: None,
+    }
+}
 
 pub(crate) fn signing_key(seed: &[u8]) -> SigningKey {
     for counter in 0u64.. {

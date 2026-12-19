@@ -38,7 +38,7 @@ use cgka_traits::app_components::{
 use cgka_traits::engine::{
     ForwardedInvitation, KeyPackage, SendIntent, SendResult, SiblingKeyPackage,
 };
-use cgka_traits::engine_state::{EpochState, InvalidTransition, StagedCommitHandle};
+use cgka_traits::engine_state::{EpochState, InvalidTransition};
 use cgka_traits::error::{EngineError, SiblingAddRefusal};
 use cgka_traits::message::{
     MessageRecord, MessageState, SiblingWelcomeOrigin, StoredMessagePayload,
@@ -496,17 +496,7 @@ impl<S: StorageProvider> Engine<S> {
             &group_id,
             staged_commit,
         )?;
-        crate::account_identity_proof::validate_staged_commit_account_identity_proofs(
-            staged_commit,
-            &mls_group,
-            self.identity.self_id(),
-            mls_group.ciphersuite(),
-        )?;
-        crate::app_components::validate_current_profile_invariants_for_staged_commit(
-            &mls_group,
-            staged_commit,
-            mls_group.own_leaf_index(),
-        )?;
+        self.validate_own_commit_profile(&mls_group, staged_commit)?;
         crate::capability_manager::check_key_package_profiles(
             self.storage.as_ref(),
             &group_id,
@@ -594,15 +584,7 @@ impl<S: StorageProvider> Engine<S> {
             });
         }
 
-        let prepared_pending = self.epoch_manager.prepare_pending(
-            group_id.clone(),
-            pre_commit_epoch,
-            new_epoch,
-            StagedCommitHandle::from_bytes(group_id.as_slice().to_vec()),
-            crate::epoch_manager::PendingKind::GroupEvolution,
-            self.current_audit_context.clone(),
-        )?;
-        let pending_ref = prepared_pending.pending_ref();
+        let prepared_pending = self.prepare_group_evolution(&group_id, pre_commit_epoch)?;
 
         let content_id = self.storage.with_transaction(|storage| {
             let content_id = self.persist_sent_openmls_message_with_application_stamp(
@@ -630,22 +612,7 @@ impl<S: StorageProvider> Engine<S> {
         self.sent_message_ids.insert(commit_msg.id.clone());
         self.sent_message_ids.insert(content_id);
 
-        self.invalidate_deferred_peel_candidate_cache(&group_id);
-        self.epoch_manager.commit_pending(prepared_pending);
-        self.audit_group(
-            &group_id,
-            crate::audit_helpers::epoch_state_changed_event(
-                Some("stable"),
-                "pending_publish",
-                new_epoch,
-                "begin_pending",
-                Some(pending_ref),
-                Some(crate::audit_helpers::pending_kind_str(
-                    crate::epoch_manager::PendingKind::GroupEvolution,
-                )),
-            ),
-        );
-        self.track_pending_origin_commit(pending_ref, commit_msg.id.clone());
+        let pending_ref = self.install_group_evolution(&group_id, prepared_pending, &commit_msg);
         pending_commit_guard.disarm();
 
         Ok(SendResult::GroupEvolution {

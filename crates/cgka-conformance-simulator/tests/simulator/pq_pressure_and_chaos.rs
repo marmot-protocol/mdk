@@ -27,12 +27,7 @@ use cgka_traits::group::ProtocolProfile;
 use cgka_traits::group_recovery::{GroupMemberRecovery, GroupRecoveryBody, GroupRecoveryMessage};
 use cgka_traits::storage::GroupStorage as _;
 
-fn pad32(name: &[u8]) -> Vec<u8> {
-    let mut out = vec![0u8; 32];
-    let n = name.len().min(32);
-    out[..n].copy_from_slice(&name[..n]);
-    out
-}
+use super::canonical_scenarios::pad32;
 
 fn retained_topology_for_accounts(entries: &[(&str, &str)], relay_id: &str) -> ScenarioTopologyV2 {
     let mut accounts = entries
@@ -753,6 +748,49 @@ async fn pq_reinit_chaos_with_concurrent_commits_leave_and_restart_over_retained
     assert_report_ok(&report);
 }
 
+fn sibling_group_steps(clients: &[String], name: &str, suite: u16) -> Vec<ScenarioStep> {
+    let supported = [
+        u16::from(DEFAULT_CIPHERSUITE),
+        u16::from(POST_QUANTUM_CIPHERSUITE),
+    ];
+    let mut steps = Vec::new();
+    for client in clients {
+        steps.push(ScenarioStep::SetAccountDevicesSupport {
+            client: client.clone(),
+            supported: true,
+        });
+        steps.push(ScenarioStep::ConfigureClientCapabilities {
+            client: client.clone(),
+            ciphersuite: Some(suite),
+            supported_ciphersuites: Some(supported.to_vec()),
+            reinit_supported: Some(true),
+            welcome_wrap_key_supported: Some(true),
+            account_identity_proof_v3_supported: Some(true),
+        });
+    }
+    steps.extend([
+        ScenarioStep::CreateGroup {
+            creator: "alice".into(),
+            name: name.into(),
+            invitees: vec!["bob-phone".into(), "bob-laptop".into()],
+            required_features: vec![],
+            initial_admins: Some(vec!["alice".into()]),
+            pending: "create".into(),
+        },
+        ScenarioStep::AcknowledgeOutbound {
+            client: "alice".into(),
+            publication: None,
+            selection: ScenarioOutboundSelection::Welcome,
+            outcome: SubjectOutboundOutcome::Accepted,
+        },
+        ScenarioStep::DeliverAll,
+        ScenarioStep::Tick {
+            clients: vec!["bob-phone".into(), "bob-laptop".into()],
+        },
+    ]);
+    steps
+}
+
 #[tokio::test]
 async fn multi_device_retained_relay_sibling_mutual_removal_and_offline_reinit_catchup() {
     // Part A: Sibling mutual-removal race over RetainedRelaySubject while Alice is offline,
@@ -771,44 +809,12 @@ async fn multi_device_retained_relay_sibling_mutual_removal_and_offline_reinit_c
         ],
         relay_id,
     );
-    let supported = vec![
-        u16::from(DEFAULT_CIPHERSUITE),
+    let mut steps = sibling_group_steps(
+        &clients,
+        "sibling-race-pq",
         u16::from(POST_QUANTUM_CIPHERSUITE),
-    ];
-    let mut steps = Vec::new();
-    for client in &clients {
-        steps.push(ScenarioStep::SetAccountDevicesSupport {
-            client: client.clone(),
-            supported: true,
-        });
-        steps.push(ScenarioStep::ConfigureClientCapabilities {
-            client: client.clone(),
-            ciphersuite: Some(u16::from(POST_QUANTUM_CIPHERSUITE)),
-            supported_ciphersuites: Some(supported.clone()),
-            reinit_supported: Some(true),
-            welcome_wrap_key_supported: Some(true),
-            account_identity_proof_v3_supported: Some(true),
-        });
-    }
+    );
     steps.extend([
-        ScenarioStep::CreateGroup {
-            creator: "alice".into(),
-            name: "sibling-race-pq".into(),
-            invitees: vec!["bob-phone".into(), "bob-laptop".into()],
-            required_features: vec![],
-            initial_admins: Some(vec!["alice".into()]),
-            pending: "create".into(),
-        },
-        ScenarioStep::AcknowledgeOutbound {
-            client: "alice".into(),
-            publication: None,
-            selection: ScenarioOutboundSelection::Welcome,
-            outcome: SubjectOutboundOutcome::Accepted,
-        },
-        ScenarioStep::DeliverAll,
-        ScenarioStep::Tick {
-            clients: vec!["bob-phone".into(), "bob-laptop".into()],
-        },
         // Alice goes offline while bob-phone and bob-laptop mutually remove each other.
         ScenarioStep::SetClientOffline {
             client: "alice".into(),
@@ -921,40 +927,12 @@ async fn multi_device_retained_relay_sibling_mutual_removal_and_offline_reinit_c
         ],
         relay_b,
     );
-    let mut steps_b = Vec::new();
-    for client in &clients {
-        steps_b.push(ScenarioStep::SetAccountDevicesSupport {
-            client: client.clone(),
-            supported: true,
-        });
-        steps_b.push(ScenarioStep::ConfigureClientCapabilities {
-            client: client.clone(),
-            ciphersuite: Some(u16::from(DEFAULT_CIPHERSUITE)),
-            supported_ciphersuites: Some(supported.clone()),
-            reinit_supported: Some(true),
-            welcome_wrap_key_supported: Some(true),
-            account_identity_proof_v3_supported: Some(true),
-        });
-    }
+    let mut steps_b = sibling_group_steps(
+        &clients,
+        "multidevice-reinit",
+        u16::from(DEFAULT_CIPHERSUITE),
+    );
     steps_b.extend([
-        ScenarioStep::CreateGroup {
-            creator: "alice".into(),
-            name: "multidevice-reinit".into(),
-            invitees: vec!["bob-phone".into(), "bob-laptop".into()],
-            required_features: vec![],
-            initial_admins: Some(vec!["alice".into()]),
-            pending: "create".into(),
-        },
-        ScenarioStep::AcknowledgeOutbound {
-            client: "alice".into(),
-            publication: None,
-            selection: ScenarioOutboundSelection::Welcome,
-            outcome: SubjectOutboundOutcome::Accepted,
-        },
-        ScenarioStep::DeliverAll,
-        ScenarioStep::Tick {
-            clients: vec!["bob-phone".into(), "bob-laptop".into()],
-        },
         ScenarioStep::ExchangeReinitOffers {
             requester: "alice".into(),
             target_ciphersuite: u16::from(POST_QUANTUM_CIPHERSUITE),

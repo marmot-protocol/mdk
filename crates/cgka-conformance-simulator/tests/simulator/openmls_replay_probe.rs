@@ -16,14 +16,12 @@ use cgka_conformance_simulator::openmls_projection::{
 use cgka_conformance_simulator::{
     ClientBuilder, HarnessClient, POST_QUANTUM_CIPHERSUITE, TransportBus,
 };
-use cgka_engine::feature_registry::FeatureRegistry;
 use cgka_engine::provider::{EngineOpenMlsProvider, is_post_quantum_ciphersuite, new_crypto};
 use cgka_engine::{DEFAULT_CIPHERSUITE, openmls_projection::OpenMlsProjectionError};
 use cgka_traits::app_components::{GROUP_PROFILE_COMPONENT_ID, encode_component_vectors};
-use cgka_traits::capabilities::{
-    Capability, CapabilityRequirement, Feature, GroupCapabilities, RequirementLevel,
-};
+use cgka_traits::capabilities::GroupCapabilities;
 use cgka_traits::engine::CgkaEngine;
+use cgka_traits::engine_state::PendingStateRef;
 use cgka_traits::group::ProtocolProfile;
 use cgka_traits::group::{Group, Member};
 use cgka_traits::group_context::GroupContextSnapshot;
@@ -44,25 +42,9 @@ use openmls_traits::OpenMlsProvider;
 use sha2::{Digest, Sha256};
 use tls_codec::Serialize;
 
-fn pad32(name: &[u8]) -> Vec<u8> {
-    let mut out = vec![0u8; 32];
-    let n = name.len().min(32);
-    out[..n].copy_from_slice(&name[..n]);
-    out
-}
-
-fn selfremove_registry() -> FeatureRegistry {
-    let mut r = FeatureRegistry::new();
-    r.register(
-        Feature("self-remove"),
-        CapabilityRequirement {
-            requires: Capability::Proposal(10),
-            level: RequirementLevel::Required,
-            description: "MIP-03",
-        },
-    );
-    r
-}
+use super::canonical_scenarios::{
+    openmls_projection_messages, pad32, selfremove_clients, selfremove_registry,
+};
 
 fn base_test_policy() -> CanonicalizationPolicy {
     CanonicalizationPolicy {
@@ -96,19 +78,6 @@ async fn openmls_projection_message(
         .openmls_projection_message(msg)
         .await
         .expect("transport message peels to MLS projection bytes")
-}
-
-async fn openmls_projection_messages(
-    client: &HarnessClient,
-    messages: Vec<TransportMessage>,
-) -> Vec<TransportMessage> {
-    let mut out = Vec::new();
-    for message in messages {
-        if let Ok(message) = client.openmls_projection_message(&message).await {
-            out.push(message);
-        }
-    }
-    out
 }
 
 async fn queued_commit_messages(
@@ -303,15 +272,7 @@ async fn proposal_authorization_vector_rejects_direct_and_nostr_wrapped_input() 
 #[tokio::test]
 async fn openmls_probe_replays_consumed_proposal_without_mutating_live_state() {
     let bus = TransportBus::ordered();
-    let mut alice = ClientBuilder::new(pad32(b"alice"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut bob = ClientBuilder::new(pad32(b"bob"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut carol = ClientBuilder::new(pad32(b"carol"))
-        .registry(selfremove_registry())
-        .attach(&bus);
+    let [mut alice, mut bob, mut carol] = selfremove_clients(&bus, ["alice", "bob", "carol"]);
 
     let bob_kp = bob.fresh_key_package().await;
     let carol_kp = carol.fresh_key_package().await;
@@ -384,34 +345,20 @@ async fn openmls_probe_replays_consumed_proposal_without_mutating_live_state() {
     assert_eq!(carol.epoch().0, 2);
 }
 
-#[tokio::test]
-async fn openmls_materializes_competing_commit_paths_from_same_anchor() {
-    let bus = TransportBus::ordered();
-    let mut alice = ClientBuilder::new(pad32(b"alice"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut bob = ClientBuilder::new(pad32(b"bob"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut carol = ClientBuilder::new(pad32(b"carol"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut david = ClientBuilder::new(pad32(b"david"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut eve = ClientBuilder::new(pad32(b"eve"))
-        .registry(selfremove_registry())
-        .attach(&bus);
+fn competing_clients(bus: &TransportBus) -> [HarnessClient; 5] {
+    selfremove_clients(bus, ["alice", "bob", "carol", "david", "eve"])
+}
 
+async fn competing_invites(
+    bus: &TransportBus,
+    clients: &mut [HarnessClient; 5],
+    name: &str,
+) -> (GroupId, [PendingStateRef; 2], Vec<TransportMessage>) {
+    let [alice, bob, carol, david, eve] = clients;
     let bob_kp = bob.fresh_key_package().await;
     let carol_kp = carol.fresh_key_package().await;
     let (group_id, pending) = alice
-        .create_group_with_admins(
-            "openmls-branches",
-            vec![bob_kp, carol_kp],
-            vec![],
-            vec![bob.member_id()],
-        )
+        .create_group_with_admins(name, vec![bob_kp, carol_kp], vec![], vec![bob.member_id()])
         .await;
     alice.confirm(pending).await;
     bus.deliver_all();
@@ -420,10 +367,113 @@ async fn openmls_materializes_competing_commit_paths_from_same_anchor() {
 
     let david_kp = david.fresh_key_package().await;
     let eve_kp = eve.fresh_key_package().await;
-    let _alice_pending = alice.invite(vec![david_kp]).await;
-    let _bob_pending = bob.invite(vec![eve_kp]).await;
+    let alice_pending = alice.invite(vec![david_kp]).await;
+    let bob_pending = bob.invite(vec![eve_kp]).await;
+    let commits = queued_commit_messages(carol, bus).await;
+    (group_id, [alice_pending, bob_pending], commits)
+}
 
-    let commit_messages = queued_commit_messages(&carol, &bus).await;
+async fn witnessed_invites(
+    bus: &TransportBus,
+    clients: &mut [HarnessClient; 5],
+    name: &str,
+    payload: &[u8],
+) -> (GroupId, Vec<TransportMessage>, usize, TransportMessage) {
+    let (group_id, pending, commit_messages) = competing_invites(bus, clients, name).await;
+    assert_eq!(commit_messages.len(), 2);
+
+    let first_digest = project_mls_message(&commit_messages[0].payload)
+        .expect("first commit projects")
+        .message_digest;
+    let second_digest = project_mls_message(&commit_messages[1].payload)
+        .expect("second commit projects")
+        .message_digest;
+    let app_branch_index = if first_digest > second_digest { 0 } else { 1 };
+    let sender = &mut clients[app_branch_index];
+    let [alice_pending, bob_pending] = pending;
+    let selected = if app_branch_index == 0 {
+        alice_pending
+    } else {
+        bob_pending
+    };
+    sender.confirm(selected).await;
+    let msg = sender.send_app_capture(payload.to_vec()).await;
+    let app_msg = openmls_projection_message(sender, &msg).await;
+    (group_id, commit_messages, app_branch_index, app_msg)
+}
+
+fn canonicalize_stored_witness(
+    carol: &HarnessClient,
+    group_id: &GroupId,
+    commit_messages: &[TransportMessage],
+    app_msg: &TransportMessage,
+) -> CanonicalizationResult {
+    store_created_message(carol.storage(), group_id, &commit_messages[0]);
+    store_created_message(carol.storage(), group_id, &commit_messages[1]);
+    store_created_message(carol.storage(), group_id, app_msg);
+
+    canonicalize_stored_openmls_messages(
+        carol.storage(),
+        group_id,
+        CanonicalizationState {
+            current_tip_epoch: 1,
+            retained_anchor_epoch: 1,
+            last_convergence_relevant_input_ms: 0,
+            seen_message_ids: BTreeSet::new(),
+        },
+        vec![],
+        base_test_policy(),
+        2_000,
+    )
+    .expect("stored OpenMLS canonicalization succeeds")
+}
+
+async fn apply_online_branch(
+    bus: &TransportBus,
+    clients: &mut [HarnessClient; 5],
+    name: &str,
+) -> (GroupId, TransportMessage, CanonicalizationPolicy) {
+    let (group_id, _pending, commit_messages) = competing_invites(bus, clients, name).await;
+    let carol = &clients[2];
+    assert_eq!(commit_messages.len(), 2);
+    let mut commits = commit_messages.into_iter();
+    let online_commit = commits.next().unwrap();
+    let late_commit = commits.next().unwrap();
+    let policy = one_rewind_policy();
+
+    store_created_message(carol.storage(), &group_id, &online_commit);
+    let first_result = canonicalize_stored_openmls_messages(
+        carol.storage(),
+        &group_id,
+        CanonicalizationState {
+            current_tip_epoch: 1,
+            retained_anchor_epoch: 1,
+            last_convergence_relevant_input_ms: 0,
+            seen_message_ids: BTreeSet::new(),
+        },
+        vec![],
+        policy.clone(),
+        2_000,
+    )
+    .expect("online branch canonicalizes");
+    apply_openmls_canonicalization_result(
+        carol.storage(),
+        &group_id,
+        &first_result,
+        policy.convergence.max_rewind_commits,
+        Timestamp(1),
+    )
+    .expect("online branch applies and retains epoch 1");
+    (group_id, late_commit, policy)
+}
+
+#[tokio::test]
+async fn openmls_materializes_competing_commit_paths_from_same_anchor() {
+    let bus = TransportBus::ordered();
+    let mut clients = competing_clients(&bus);
+    let (group_id, _pending, commit_messages) =
+        competing_invites(&bus, &mut clients, "openmls-branches").await;
+    let carol = &clients[2];
     assert_eq!(
         commit_messages.len(),
         2,
@@ -512,15 +562,7 @@ async fn openmls_materializes_competing_commit_paths_from_same_anchor() {
 #[tokio::test]
 async fn openmls_canonicalization_maps_consumed_proposal_refs_to_pending_proposals() {
     let bus = TransportBus::ordered();
-    let mut alice = ClientBuilder::new(pad32(b"alice"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut bob = ClientBuilder::new(pad32(b"bob"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut carol = ClientBuilder::new(pad32(b"carol"))
-        .registry(selfremove_registry())
-        .attach(&bus);
+    let [mut alice, mut bob, mut carol] = selfremove_clients(&bus, ["alice", "bob", "carol"]);
 
     let bob_kp = bob.fresh_key_package().await;
     let carol_kp = carol.fresh_key_package().await;
@@ -585,67 +627,16 @@ async fn openmls_canonicalization_maps_consumed_proposal_refs_to_pending_proposa
 #[tokio::test]
 async fn openmls_canonicalization_uses_app_messages_as_branch_witnesses() {
     let bus = TransportBus::ordered();
-    let mut alice = ClientBuilder::new(pad32(b"alice"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut bob = ClientBuilder::new(pad32(b"bob"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut carol = ClientBuilder::new(pad32(b"carol"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut david = ClientBuilder::new(pad32(b"david"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut eve = ClientBuilder::new(pad32(b"eve"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-
-    let bob_kp = bob.fresh_key_package().await;
-    let carol_kp = carol.fresh_key_package().await;
-    let (group_id, pending) = alice
-        .create_group_with_admins(
-            "openmls-canonical-app",
-            vec![bob_kp, carol_kp],
-            vec![],
-            vec![bob.member_id()],
-        )
-        .await;
-    alice.confirm(pending).await;
-    bus.deliver_all();
-    bob.tick().await;
-    carol.tick().await;
-
-    let david_kp = david.fresh_key_package().await;
-    let eve_kp = eve.fresh_key_package().await;
-    let alice_pending = alice.invite(vec![david_kp]).await;
-    let bob_pending = bob.invite(vec![eve_kp]).await;
-
-    let commit_messages = queued_commit_messages(&carol, &bus).await;
-    assert_eq!(commit_messages.len(), 2);
-
-    let first_digest = project_mls_message(&commit_messages[0].payload)
-        .expect("first commit projects")
-        .message_digest;
-    let second_digest = project_mls_message(&commit_messages[1].payload)
-        .expect("second commit projects")
-        .message_digest;
-    let app_branch_index = if first_digest > second_digest { 0 } else { 1 };
+    let mut clients = competing_clients(&bus);
+    let (group_id, commit_messages, app_branch_index, app_msg) = witnessed_invites(
+        &bus,
+        &mut clients,
+        "openmls-canonical-app",
+        b"witness from higher digest branch",
+    )
+    .await;
+    let carol = &clients[2];
     let quiet_branch_index = 1 - app_branch_index;
-
-    let app_msg = if app_branch_index == 0 {
-        alice.confirm(alice_pending).await;
-        let msg = alice
-            .send_app_capture(b"witness from higher digest branch".to_vec())
-            .await;
-        openmls_projection_message(&alice, &msg).await
-    } else {
-        bob.confirm(bob_pending).await;
-        let msg = bob
-            .send_app_capture(b"witness from higher digest branch".to_vec())
-            .await;
-        openmls_projection_message(&bob, &msg).await
-    };
 
     let result = canonicalize_openmls_batch(
         carol.storage(),
@@ -957,85 +948,16 @@ async fn multi_device_account_witness_deduplication_uses_real_openmls_leaves() {
 #[tokio::test]
 async fn stored_openmls_messages_reconstruct_canonicalization_batch() {
     let bus = TransportBus::ordered();
-    let mut alice = ClientBuilder::new(pad32(b"alice"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut bob = ClientBuilder::new(pad32(b"bob"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut carol = ClientBuilder::new(pad32(b"carol"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut david = ClientBuilder::new(pad32(b"david"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut eve = ClientBuilder::new(pad32(b"eve"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-
-    let bob_kp = bob.fresh_key_package().await;
-    let carol_kp = carol.fresh_key_package().await;
-    let (group_id, pending) = alice
-        .create_group_with_admins(
-            "stored-openmls-canonical",
-            vec![bob_kp, carol_kp],
-            vec![],
-            vec![bob.member_id()],
-        )
-        .await;
-    alice.confirm(pending).await;
-    bus.deliver_all();
-    bob.tick().await;
-    carol.tick().await;
-
-    let david_kp = david.fresh_key_package().await;
-    let eve_kp = eve.fresh_key_package().await;
-    let alice_pending = alice.invite(vec![david_kp]).await;
-    let bob_pending = bob.invite(vec![eve_kp]).await;
-
-    let commit_messages = queued_commit_messages(&carol, &bus).await;
-    assert_eq!(commit_messages.len(), 2);
-
-    let first_digest = project_mls_message(&commit_messages[0].payload)
-        .expect("first commit projects")
-        .message_digest;
-    let second_digest = project_mls_message(&commit_messages[1].payload)
-        .expect("second commit projects")
-        .message_digest;
-    let app_branch_index = if first_digest > second_digest { 0 } else { 1 };
-
-    let app_msg = if app_branch_index == 0 {
-        alice.confirm(alice_pending).await;
-        let msg = alice
-            .send_app_capture(b"stored witness from higher digest branch".to_vec())
-            .await;
-        openmls_projection_message(&alice, &msg).await
-    } else {
-        bob.confirm(bob_pending).await;
-        let msg = bob
-            .send_app_capture(b"stored witness from higher digest branch".to_vec())
-            .await;
-        openmls_projection_message(&bob, &msg).await
-    };
-
-    store_created_message(carol.storage(), &group_id, &commit_messages[0]);
-    store_created_message(carol.storage(), &group_id, &commit_messages[1]);
-    store_created_message(carol.storage(), &group_id, &app_msg);
-
-    let result = canonicalize_stored_openmls_messages(
-        carol.storage(),
-        &group_id,
-        CanonicalizationState {
-            current_tip_epoch: 1,
-            retained_anchor_epoch: 1,
-            last_convergence_relevant_input_ms: 0,
-            seen_message_ids: BTreeSet::new(),
-        },
-        vec![],
-        base_test_policy(),
-        2_000,
+    let mut clients = competing_clients(&bus);
+    let (group_id, commit_messages, app_branch_index, app_msg) = witnessed_invites(
+        &bus,
+        &mut clients,
+        "stored-openmls-canonical",
+        b"stored witness from higher digest branch",
     )
-    .expect("stored OpenMLS canonicalization succeeds");
+    .await;
+    let carol = &clients[2];
+    let result = canonicalize_stored_witness(carol, &group_id, &commit_messages, &app_msg);
 
     let app_commit_id = hex::encode(commit_messages[app_branch_index].id.as_slice());
     assert_eq!(result.accepted_commits, vec![app_commit_id]);
@@ -1053,86 +975,17 @@ async fn stored_openmls_messages_reconstruct_canonicalization_batch() {
 #[tokio::test]
 async fn stored_openmls_canonicalization_persists_message_dispositions() {
     let bus = TransportBus::ordered();
-    let mut alice = ClientBuilder::new(pad32(b"alice"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut bob = ClientBuilder::new(pad32(b"bob"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut carol = ClientBuilder::new(pad32(b"carol"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut david = ClientBuilder::new(pad32(b"david"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut eve = ClientBuilder::new(pad32(b"eve"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-
-    let bob_kp = bob.fresh_key_package().await;
-    let carol_kp = carol.fresh_key_package().await;
-    let (group_id, pending) = alice
-        .create_group_with_admins(
-            "stored-openmls-dispositions",
-            vec![bob_kp, carol_kp],
-            vec![],
-            vec![bob.member_id()],
-        )
-        .await;
-    alice.confirm(pending).await;
-    bus.deliver_all();
-    bob.tick().await;
-    carol.tick().await;
-
-    let david_kp = david.fresh_key_package().await;
-    let eve_kp = eve.fresh_key_package().await;
-    let alice_pending = alice.invite(vec![david_kp]).await;
-    let bob_pending = bob.invite(vec![eve_kp]).await;
-
-    let commit_messages = queued_commit_messages(&carol, &bus).await;
-    assert_eq!(commit_messages.len(), 2);
-
-    let first_digest = project_mls_message(&commit_messages[0].payload)
-        .expect("first commit projects")
-        .message_digest;
-    let second_digest = project_mls_message(&commit_messages[1].payload)
-        .expect("second commit projects")
-        .message_digest;
-    let app_branch_index = if first_digest > second_digest { 0 } else { 1 };
-    let quiet_branch_index = 1 - app_branch_index;
-
-    let app_msg = if app_branch_index == 0 {
-        alice.confirm(alice_pending).await;
-        let msg = alice
-            .send_app_capture(b"persisted witness from higher digest branch".to_vec())
-            .await;
-        openmls_projection_message(&alice, &msg).await
-    } else {
-        bob.confirm(bob_pending).await;
-        let msg = bob
-            .send_app_capture(b"persisted witness from higher digest branch".to_vec())
-            .await;
-        openmls_projection_message(&bob, &msg).await
-    };
-
-    store_created_message(carol.storage(), &group_id, &commit_messages[0]);
-    store_created_message(carol.storage(), &group_id, &commit_messages[1]);
-    store_created_message(carol.storage(), &group_id, &app_msg);
-
-    let result = canonicalize_stored_openmls_messages(
-        carol.storage(),
-        &group_id,
-        CanonicalizationState {
-            current_tip_epoch: 1,
-            retained_anchor_epoch: 1,
-            last_convergence_relevant_input_ms: 0,
-            seen_message_ids: BTreeSet::new(),
-        },
-        vec![],
-        base_test_policy(),
-        2_000,
+    let mut clients = competing_clients(&bus);
+    let (group_id, commit_messages, app_branch_index, app_msg) = witnessed_invites(
+        &bus,
+        &mut clients,
+        "stored-openmls-dispositions",
+        b"persisted witness from higher digest branch",
     )
-    .expect("stored OpenMLS canonicalization succeeds");
+    .await;
+    let carol = &clients[2];
+    let quiet_branch_index = 1 - app_branch_index;
+    let result = canonicalize_stored_witness(carol, &group_id, &commit_messages, &app_msg);
 
     persist_openmls_canonicalization_dispositions(carol.storage(), &result)
         .expect("canonicalization dispositions persist");
@@ -1153,86 +1006,17 @@ async fn stored_openmls_canonicalization_persists_message_dispositions() {
 #[tokio::test]
 async fn stored_openmls_canonicalization_applies_selected_branch_to_retained_group() {
     let bus = TransportBus::ordered();
-    let mut alice = ClientBuilder::new(pad32(b"alice"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut bob = ClientBuilder::new(pad32(b"bob"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut carol = ClientBuilder::new(pad32(b"carol"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut david = ClientBuilder::new(pad32(b"david"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut eve = ClientBuilder::new(pad32(b"eve"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-
-    let bob_kp = bob.fresh_key_package().await;
-    let carol_kp = carol.fresh_key_package().await;
-    let (group_id, pending) = alice
-        .create_group_with_admins(
-            "stored-openmls-apply",
-            vec![bob_kp, carol_kp],
-            vec![],
-            vec![bob.member_id()],
-        )
-        .await;
-    alice.confirm(pending).await;
-    bus.deliver_all();
-    bob.tick().await;
-    carol.tick().await;
-
-    let david_kp = david.fresh_key_package().await;
-    let eve_kp = eve.fresh_key_package().await;
-    let alice_pending = alice.invite(vec![david_kp]).await;
-    let bob_pending = bob.invite(vec![eve_kp]).await;
-
-    let commit_messages = queued_commit_messages(&carol, &bus).await;
-    assert_eq!(commit_messages.len(), 2);
-
-    let first_digest = project_mls_message(&commit_messages[0].payload)
-        .expect("first commit projects")
-        .message_digest;
-    let second_digest = project_mls_message(&commit_messages[1].payload)
-        .expect("second commit projects")
-        .message_digest;
-    let app_branch_index = if first_digest > second_digest { 0 } else { 1 };
-    let quiet_branch_index = 1 - app_branch_index;
-
-    let app_msg = if app_branch_index == 0 {
-        alice.confirm(alice_pending).await;
-        let msg = alice
-            .send_app_capture(b"applied witness from higher digest branch".to_vec())
-            .await;
-        openmls_projection_message(&alice, &msg).await
-    } else {
-        bob.confirm(bob_pending).await;
-        let msg = bob
-            .send_app_capture(b"applied witness from higher digest branch".to_vec())
-            .await;
-        openmls_projection_message(&bob, &msg).await
-    };
-
-    store_created_message(carol.storage(), &group_id, &commit_messages[0]);
-    store_created_message(carol.storage(), &group_id, &commit_messages[1]);
-    store_created_message(carol.storage(), &group_id, &app_msg);
-
-    let result = canonicalize_stored_openmls_messages(
-        carol.storage(),
-        &group_id,
-        CanonicalizationState {
-            current_tip_epoch: 1,
-            retained_anchor_epoch: 1,
-            last_convergence_relevant_input_ms: 0,
-            seen_message_ids: BTreeSet::new(),
-        },
-        vec![],
-        base_test_policy(),
-        2_000,
+    let mut clients = competing_clients(&bus);
+    let (group_id, commit_messages, app_branch_index, app_msg) = witnessed_invites(
+        &bus,
+        &mut clients,
+        "stored-openmls-apply",
+        b"applied witness from higher digest branch",
     )
-    .expect("stored OpenMLS canonicalization succeeds");
+    .await;
+    let carol = &clients[2];
+    let quiet_branch_index = 1 - app_branch_index;
+    let result = canonicalize_stored_witness(carol, &group_id, &commit_messages, &app_msg);
 
     let observations = apply_openmls_canonicalization_result(
         carol.storage(),
@@ -1284,70 +1068,10 @@ async fn stored_openmls_canonicalization_applies_selected_branch_to_retained_gro
 #[tokio::test]
 async fn retained_anchor_late_commit_within_horizon_is_resolved() {
     let bus = TransportBus::ordered();
-    let mut alice = ClientBuilder::new(pad32(b"alice"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut bob = ClientBuilder::new(pad32(b"bob"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut carol = ClientBuilder::new(pad32(b"carol"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut david = ClientBuilder::new(pad32(b"david"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut eve = ClientBuilder::new(pad32(b"eve"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-
-    let bob_kp = bob.fresh_key_package().await;
-    let carol_kp = carol.fresh_key_package().await;
-    let (group_id, pending) = alice
-        .create_group_with_admins(
-            "retained-anchor-late-within",
-            vec![bob_kp, carol_kp],
-            vec![],
-            vec![bob.member_id()],
-        )
-        .await;
-    alice.confirm(pending).await;
-    bus.deliver_all();
-    bob.tick().await;
-    carol.tick().await;
-
-    let david_kp = david.fresh_key_package().await;
-    let eve_kp = eve.fresh_key_package().await;
-    let _alice_pending = alice.invite(vec![david_kp]).await;
-    let _bob_pending = bob.invite(vec![eve_kp]).await;
-    let commit_messages = queued_commit_messages(&carol, &bus).await;
-    assert_eq!(commit_messages.len(), 2);
-    let online_commit = commit_messages[0].clone();
-    let late_commit = commit_messages[1].clone();
-    let policy = one_rewind_policy();
-
-    store_created_message(carol.storage(), &group_id, &online_commit);
-    let first_result = canonicalize_stored_openmls_messages(
-        carol.storage(),
-        &group_id,
-        CanonicalizationState {
-            current_tip_epoch: 1,
-            retained_anchor_epoch: 1,
-            last_convergence_relevant_input_ms: 0,
-            seen_message_ids: BTreeSet::new(),
-        },
-        vec![],
-        policy.clone(),
-        2_000,
-    )
-    .expect("online branch canonicalizes");
-    apply_openmls_canonicalization_result(
-        carol.storage(),
-        &group_id,
-        &first_result,
-        policy.convergence.max_rewind_commits,
-        Timestamp(1),
-    )
-    .expect("online branch applies and retains epoch 1");
+    let mut clients = competing_clients(&bus);
+    let (group_id, late_commit, policy) =
+        apply_online_branch(&bus, &mut clients, "retained-anchor-late-within").await;
+    let carol = &clients[2];
     assert_eq!(stored_openmls_epoch(carol.storage(), &group_id), 2);
 
     store_created_message(carol.storage(), &group_id, &late_commit);
@@ -1391,70 +1115,10 @@ async fn retained_anchor_late_commit_within_horizon_is_resolved() {
 #[tokio::test]
 async fn retained_anchor_missing_anchor_reports_error_without_mutation() {
     let bus = TransportBus::ordered();
-    let mut alice = ClientBuilder::new(pad32(b"alice"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut bob = ClientBuilder::new(pad32(b"bob"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut carol = ClientBuilder::new(pad32(b"carol"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut david = ClientBuilder::new(pad32(b"david"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut eve = ClientBuilder::new(pad32(b"eve"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-
-    let bob_kp = bob.fresh_key_package().await;
-    let carol_kp = carol.fresh_key_package().await;
-    let (group_id, pending) = alice
-        .create_group_with_admins(
-            "retained-anchor-missing",
-            vec![bob_kp, carol_kp],
-            vec![],
-            vec![bob.member_id()],
-        )
-        .await;
-    alice.confirm(pending).await;
-    bus.deliver_all();
-    bob.tick().await;
-    carol.tick().await;
-
-    let david_kp = david.fresh_key_package().await;
-    let eve_kp = eve.fresh_key_package().await;
-    let _alice_pending = alice.invite(vec![david_kp]).await;
-    let _bob_pending = bob.invite(vec![eve_kp]).await;
-    let commit_messages = queued_commit_messages(&carol, &bus).await;
-    assert_eq!(commit_messages.len(), 2);
-    let online_commit = commit_messages[0].clone();
-    let late_commit = commit_messages[1].clone();
-    let policy = one_rewind_policy();
-
-    store_created_message(carol.storage(), &group_id, &online_commit);
-    let first_result = canonicalize_stored_openmls_messages(
-        carol.storage(),
-        &group_id,
-        CanonicalizationState {
-            current_tip_epoch: 1,
-            retained_anchor_epoch: 1,
-            last_convergence_relevant_input_ms: 0,
-            seen_message_ids: BTreeSet::new(),
-        },
-        vec![],
-        policy.clone(),
-        2_000,
-    )
-    .expect("online branch canonicalizes");
-    apply_openmls_canonicalization_result(
-        carol.storage(),
-        &group_id,
-        &first_result,
-        policy.convergence.max_rewind_commits,
-        Timestamp(1),
-    )
-    .expect("online branch applies and retains epoch 1");
+    let mut clients = competing_clients(&bus);
+    let (group_id, late_commit, policy) =
+        apply_online_branch(&bus, &mut clients, "retained-anchor-missing").await;
+    let carol = &clients[2];
     carol
         .storage()
         .release_group_snapshot(&group_id, "openmls-retained-anchor-1")
@@ -1492,24 +1156,8 @@ async fn retained_anchor_missing_anchor_reports_error_without_mutation() {
 #[tokio::test]
 async fn retained_anchor_commit_beyond_anchor_is_invalidated() {
     let bus = TransportBus::ordered();
-    let mut alice = ClientBuilder::new(pad32(b"alice"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut bob = ClientBuilder::new(pad32(b"bob"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut carol = ClientBuilder::new(pad32(b"carol"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut david = ClientBuilder::new(pad32(b"david"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut eve = ClientBuilder::new(pad32(b"eve"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut frank = ClientBuilder::new(pad32(b"frank"))
-        .registry(selfremove_registry())
-        .attach(&bus);
+    let [mut alice, mut bob, mut carol, mut david, mut eve, mut frank] =
+        selfremove_clients(&bus, ["alice", "bob", "carol", "david", "eve", "frank"]);
 
     let bob_kp = bob.fresh_key_package().await;
     let carol_kp = carol.fresh_key_package().await;
@@ -1633,43 +1281,10 @@ async fn retained_anchor_commit_beyond_anchor_is_invalidated() {
 #[tokio::test]
 async fn openmls_canonicalization_apply_rolls_back_when_selected_path_fails() {
     let bus = TransportBus::ordered();
-    let mut alice = ClientBuilder::new(pad32(b"alice"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut bob = ClientBuilder::new(pad32(b"bob"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut carol = ClientBuilder::new(pad32(b"carol"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut david = ClientBuilder::new(pad32(b"david"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-    let mut eve = ClientBuilder::new(pad32(b"eve"))
-        .registry(selfremove_registry())
-        .attach(&bus);
-
-    let bob_kp = bob.fresh_key_package().await;
-    let carol_kp = carol.fresh_key_package().await;
-    let (group_id, pending) = alice
-        .create_group_with_admins(
-            "stored-openmls-apply-rollback",
-            vec![bob_kp, carol_kp],
-            vec![],
-            vec![bob.member_id()],
-        )
-        .await;
-    alice.confirm(pending).await;
-    bus.deliver_all();
-    bob.tick().await;
-    carol.tick().await;
-
-    let david_kp = david.fresh_key_package().await;
-    let eve_kp = eve.fresh_key_package().await;
-    let _alice_pending = alice.invite(vec![david_kp]).await;
-    let _bob_pending = bob.invite(vec![eve_kp]).await;
-
-    let commit_messages = queued_commit_messages(&carol, &bus).await;
+    let mut clients = competing_clients(&bus);
+    let (group_id, _pending, commit_messages) =
+        competing_invites(&bus, &mut clients, "stored-openmls-apply-rollback").await;
+    let carol = &clients[2];
     assert_eq!(commit_messages.len(), 2);
 
     store_created_message(carol.storage(), &group_id, &commit_messages[0]);

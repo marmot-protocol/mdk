@@ -51,9 +51,7 @@ use cgka_traits::app_components::{
     decode_device_roster_update_v1, decode_device_roster_v1,
 };
 use cgka_traits::engine::{KeyPackage, SendResult};
-use cgka_traits::engine_state::{
-    EpochState, InvalidTransition, PendingStateRef, StagedCommitHandle,
-};
+use cgka_traits::engine_state::{EpochState, InvalidTransition};
 use cgka_traits::error::EngineError;
 use cgka_traits::storage::StorageProvider;
 use cgka_traits::transport::{EncryptedPayload, Timestamp};
@@ -117,7 +115,6 @@ impl<S: StorageProvider> Engine<S> {
         )?;
         let welcome_out = welcome_out
             .ok_or_else(|| EngineError::Backend("link device produced no Welcome".into()))?;
-        let own_leaf_index = mls_group.own_leaf_index();
         let staged_commit = mls_group
             .pending_commit()
             .ok_or_else(|| EngineError::Backend("link device produced no pending commit".into()))?;
@@ -132,17 +129,7 @@ impl<S: StorageProvider> Engine<S> {
             &group_id,
             staged_commit,
         )?;
-        crate::account_identity_proof::validate_staged_commit_account_identity_proofs(
-            staged_commit,
-            &mls_group,
-            self.identity.self_id(),
-            mls_group.ciphersuite(),
-        )?;
-        crate::app_components::validate_current_profile_invariants_for_staged_commit(
-            &mls_group,
-            staged_commit,
-            own_leaf_index,
-        )?;
+        self.validate_own_commit_profile(&mls_group, staged_commit)?;
         let parsed_kps = vec![parsed_kp];
         crate::capability_manager::check_key_package_profiles(
             self.storage.as_ref(),
@@ -181,7 +168,7 @@ impl<S: StorageProvider> Engine<S> {
 
         let mut group_record = existing;
         group_record.members = projected_members;
-        let prepared_pending = self.prepare_device_group_commit(&group_id, pre_commit_epoch)?;
+        let prepared_pending = self.prepare_group_evolution(&group_id, pre_commit_epoch)?;
         let (welcomes, content_id) = self.storage.with_transaction(|storage| {
             let content_id = self.persist_sent_openmls_message_with_application_stamp(
                 &commit_msg,
@@ -203,7 +190,7 @@ impl<S: StorageProvider> Engine<S> {
         self.sent_message_ids.insert(commit_msg.id.clone());
         self.sent_message_ids.insert(content_id);
 
-        let pending_ref = self.commit_device_group_commit(prepared_pending, &commit_msg);
+        let pending_ref = self.install_group_evolution(&group_id, prepared_pending, &commit_msg);
         pending_commit_guard.disarm();
 
         Ok(SendResult::GroupEvolution {
@@ -287,7 +274,6 @@ impl<S: StorageProvider> Engine<S> {
                 "unlink device produced a Welcome".into(),
             ));
         }
-        let own_leaf_index = mls_group.own_leaf_index();
         let staged_commit = mls_group.pending_commit().ok_or_else(|| {
             EngineError::Backend("unlink device produced no pending commit".into())
         })?;
@@ -307,17 +293,7 @@ impl<S: StorageProvider> Engine<S> {
             &group_id,
             staged_commit,
         )?;
-        crate::account_identity_proof::validate_staged_commit_account_identity_proofs(
-            staged_commit,
-            &mls_group,
-            self.identity.self_id(),
-            mls_group.ciphersuite(),
-        )?;
-        crate::app_components::validate_current_profile_invariants_for_staged_commit(
-            &mls_group,
-            staged_commit,
-            own_leaf_index,
-        )?;
+        self.validate_own_commit_profile(&mls_group, staged_commit)?;
 
         let commit_bytes = commit_out
             .tls_serialize_detached()
@@ -342,7 +318,7 @@ impl<S: StorageProvider> Engine<S> {
         group_record
             .members
             .retain(|member| member.credential != leaf_signature_key);
-        let prepared_pending = self.prepare_device_group_commit(&group_id, pre_commit_epoch)?;
+        let prepared_pending = self.prepare_group_evolution(&group_id, pre_commit_epoch)?;
         self.record_sent_openmls_message_with_group(
             &commit_msg,
             commit_bytes.as_slice(),
@@ -350,7 +326,7 @@ impl<S: StorageProvider> Engine<S> {
             pre_commit_epoch,
         )?;
 
-        let pending_ref = self.commit_device_group_commit(prepared_pending, &commit_msg);
+        let pending_ref = self.install_group_evolution(&group_id, prepared_pending, &commit_msg);
         pending_commit_guard.disarm();
 
         Ok(SendResult::GroupEvolution {
@@ -358,53 +334,6 @@ impl<S: StorageProvider> Engine<S> {
             welcomes: Vec::new(),
             pending: pending_ref,
         })
-    }
-
-    /// Validate and allocate the device group's pending-publish transition
-    /// before durable rows are committed.
-    fn prepare_device_group_commit(
-        &mut self,
-        group_id: &GroupId,
-        pre_commit_epoch: EpochId,
-    ) -> Result<crate::epoch_manager::PreparedPendingPublish, EngineError> {
-        let new_epoch = EpochId(pre_commit_epoch.0.saturating_add(1));
-        self.epoch_manager.prepare_pending(
-            group_id.clone(),
-            pre_commit_epoch,
-            new_epoch,
-            StagedCommitHandle::from_bytes(group_id.as_slice().to_vec()),
-            crate::epoch_manager::PendingKind::GroupEvolution,
-            self.current_audit_context.clone(),
-        )
-    }
-
-    /// Infallibly install the device group's staged link or unlink Commit
-    /// once its durable rows have committed.
-    fn commit_device_group_commit(
-        &mut self,
-        prepared: crate::epoch_manager::PreparedPendingPublish,
-        commit_msg: &cgka_traits::transport::TransportMessage,
-    ) -> PendingStateRef {
-        let group_id = prepared.group_id().clone();
-        let new_epoch = prepared.new_epoch();
-        let pending_ref = prepared.pending_ref();
-        self.invalidate_deferred_peel_candidate_cache(&group_id);
-        self.epoch_manager.commit_pending(prepared);
-        self.audit_group(
-            &group_id,
-            crate::audit_helpers::epoch_state_changed_event(
-                Some("stable"),
-                "pending_publish",
-                new_epoch,
-                "begin_pending",
-                Some(pending_ref),
-                Some(crate::audit_helpers::pending_kind_str(
-                    crate::epoch_manager::PendingKind::GroupEvolution,
-                )),
-            ),
-        );
-        self.track_pending_origin_commit(pending_ref, commit_msg.id.clone());
-        pending_ref
     }
 
     /// Parse the KeyPackage to link: this account's, on the group's profile,

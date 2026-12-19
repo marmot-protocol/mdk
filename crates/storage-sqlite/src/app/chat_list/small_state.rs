@@ -620,6 +620,10 @@ fn decode_read_position_row(
     .transpose()
 }
 
+fn read_position_columns(row: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, i64, String)> {
+    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+}
+
 fn furthest_delivered_message_tx(
     conn: &Connection,
     group_id_hex: &str,
@@ -647,13 +651,7 @@ fn furthest_delivered_message_tx(
                 u64_to_i64(MARMOT_APP_EVENT_KIND_EDIT)?,
                 u64_to_i64(MAX_SMALL_STATE_NUMBER)?,
             ],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            },
+            read_position_columns,
         )
         .optional()
         .storage()?;
@@ -679,13 +677,7 @@ fn latest_delivered_message_tx(
                 u64_to_i64(MARMOT_APP_EVENT_KIND_EDIT)?,
                 u64_to_i64(MAX_SMALL_STATE_NUMBER)?,
             ],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            },
+            read_position_columns,
         )
         .optional()
         .storage()?;

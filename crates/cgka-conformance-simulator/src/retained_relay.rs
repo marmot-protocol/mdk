@@ -1228,6 +1228,19 @@ mod tests {
         topology
     }
 
+    async fn run_legacy_relay(scenario: &ScenarioSpec, context: &str) -> crate::ScenarioReport {
+        let mut subject = RetainedRelaySubject::new(
+            &scenario.clients,
+            &scenario.topology,
+            ProtocolProfile::Legacy,
+            HarnessStorageMode::InMemorySqlite,
+        )
+        .unwrap();
+        run_scenario_report_with_subject(scenario, None, vec![], &mut subject)
+            .await
+            .expect(context)
+    }
+
     #[tokio::test]
     async fn offline_client_recovers_from_retained_history() {
         let scenario = ScenarioSpec {
@@ -1278,16 +1291,7 @@ mod tests {
                 },
             ],
         };
-        let mut subject = RetainedRelaySubject::new(
-            &scenario.clients,
-            &scenario.topology,
-            ProtocolProfile::Legacy,
-            HarnessStorageMode::InMemorySqlite,
-        )
-        .unwrap();
-        let report = run_scenario_report_with_subject(&scenario, None, vec![], &mut subject)
-            .await
-            .expect("retained relay scenario");
+        let report = run_legacy_relay(&scenario, "retained relay scenario").await;
         let observation = &report.observed_trace.as_ref().unwrap().observations[0];
         assert_eq!(observation.received_payloads, vec!["while-offline"]);
         assert!(report.relay_sync_observations.iter().any(|observation| {
@@ -1468,12 +1472,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn account_devices_support_and_activation_run_over_retained_relays() {
-        let fixture: crate::VectorFixture = serde_json::from_str(include_str!(
-            "../vectors/account-devices-activation-needs-support.v1.json"
-        ))
-        .expect("vector parses");
+    async fn assert_device_vector(json: &str, context: &str) {
+        let fixture: crate::VectorFixture = serde_json::from_str(json).expect("vector parses");
         let scenario = fixture.scenario;
         let mut subject = RetainedRelaySubject::new(
             &scenario.clients,
@@ -1490,7 +1490,7 @@ mod tests {
             &mut subject,
         )
         .await
-        .expect("run account-devices vector over retained relays");
+        .expect(context);
 
         assert!(
             report.expectation_failures.is_empty(),
@@ -1500,34 +1500,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn account_devices_support_and_activation_run_over_retained_relays() {
+        assert_device_vector(
+            include_str!("../vectors/account-devices-activation-needs-support.v1.json"),
+            "run account-devices vector over retained relays",
+        )
+        .await;
+    }
+
+    #[tokio::test]
     async fn own_device_removal_race_runs_over_retained_relays() {
-        let fixture: crate::VectorFixture = serde_json::from_str(include_str!(
-            "../vectors/account-devices-own-device-removal-loses-to-admin-remove.v1.json"
-        ))
-        .expect("vector parses");
-        let scenario = fixture.scenario;
-        let mut subject = RetainedRelaySubject::new(
-            &scenario.clients,
-            &scenario.topology,
-            ProtocolProfile::Current,
-            HarnessStorageMode::TempFileBackedSqlite,
+        assert_device_vector(
+            include_str!(
+                "../vectors/account-devices-own-device-removal-loses-to-admin-remove.v1.json"
+            ),
+            "run the own-device removal race over retained relays",
         )
-        .unwrap();
-
-        let report = run_scenario_report_with_subject(
-            &scenario,
-            None,
-            fixture.expected_outcomes,
-            &mut subject,
-        )
-        .await
-        .expect("run the own-device removal race over retained relays");
-
-        assert!(
-            report.expectation_failures.is_empty(),
-            "unexpected failures: {:#?}",
-            report.expectation_failures
-        );
+        .await;
     }
 
     #[tokio::test]
@@ -1588,16 +1577,7 @@ mod tests {
                 },
             ],
         };
-        let mut subject = RetainedRelaySubject::new(
-            &scenario.clients,
-            &scenario.topology,
-            ProtocolProfile::Legacy,
-            HarnessStorageMode::InMemorySqlite,
-        )
-        .unwrap();
-        let report = run_scenario_report_with_subject(&scenario, None, vec![], &mut subject)
-            .await
-            .expect("relay equalization scenario");
+        let report = run_legacy_relay(&scenario, "relay equalization scenario").await;
         let observations = &report.observed_trace.as_ref().unwrap().observations;
         assert_ne!(
             observations[0].canonical_state,
@@ -1926,16 +1906,7 @@ mod tests {
                 },
             ],
         };
-        let mut subject = RetainedRelaySubject::new(
-            &scenario.clients,
-            &scenario.topology,
-            ProtocolProfile::Legacy,
-            HarnessStorageMode::InMemorySqlite,
-        )
-        .unwrap();
-        let report = run_scenario_report_with_subject(&scenario, None, vec![], &mut subject)
-            .await
-            .unwrap();
+        let report = run_legacy_relay(&scenario, "hidden cursor scenario").await;
         assert_eq!(
             report.observed_trace.as_ref().unwrap().observations[0].received_payloads,
             vec!["hidden"]
@@ -2004,17 +1975,7 @@ mod tests {
                 },
             ],
         };
-        let mut subject = RetainedRelaySubject::new(
-            &scenario.clients,
-            &scenario.topology,
-            ProtocolProfile::Legacy,
-            HarnessStorageMode::InMemorySqlite,
-        )
-        .unwrap();
-
-        let report = run_scenario_report_with_subject(&scenario, None, vec![], &mut subject)
-            .await
-            .unwrap();
+        let report = run_legacy_relay(&scenario, "since query scenario").await;
 
         assert_eq!(
             report.observed_trace.as_ref().unwrap().observations[0].received_payloads,
@@ -2088,16 +2049,7 @@ mod tests {
                 },
             ],
         };
-        let mut subject = RetainedRelaySubject::new(
-            &scenario.clients,
-            &scenario.topology,
-            ProtocolProfile::Legacy,
-            HarnessStorageMode::InMemorySqlite,
-        )
-        .unwrap();
-        let report = run_scenario_report_with_subject(&scenario, None, vec![], &mut subject)
-            .await
-            .unwrap();
+        let report = run_legacy_relay(&scenario, "relay ordering scenario").await;
         assert_eq!(
             report.observed_trace.as_ref().unwrap().observations[0].received_payloads,
             vec!["second", "first"]

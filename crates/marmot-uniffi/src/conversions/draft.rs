@@ -155,41 +155,6 @@ pub struct MessageDraftFfi {
     pub updated_at_ms: i64,
 }
 
-impl fmt::Debug for MessageDraftFfi {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let attachment_bytes = self
-            .media_attachments
-            .iter()
-            .map(|attachment| attachment.plaintext.len())
-            .sum::<usize>();
-        formatter
-            .debug_struct("MessageDraftFfi")
-            .field("content_len", &self.content.len())
-            .field("attachment_count", &self.media_attachments.len())
-            .field("attachment_bytes", &attachment_bytes)
-            .field("created_at_ms", &self.created_at_ms)
-            .field("updated_at_ms", &self.updated_at_ms)
-            .finish()
-    }
-}
-
-impl From<MessageDraft> for MessageDraftFfi {
-    fn from(value: MessageDraft) -> Self {
-        Self {
-            group_id_hex: value.group_id_hex,
-            content: value.content,
-            reply_to_message_id_hex: value.reply_to_message_id_hex,
-            media_attachments: value
-                .media_attachments
-                .into_iter()
-                .map(Into::into)
-                .collect(),
-            created_at_ms: value.created_at_ms,
-            updated_at_ms: value.updated_at_ms,
-        }
-    }
-}
-
 /// Attachment metadata for a draft-list preview. Plaintext bytes are omitted.
 #[derive(Clone, uniffi::Record)]
 pub struct MessageDraftAttachmentSummaryFfi {
@@ -231,40 +196,47 @@ pub struct MessageDraftSummaryFfi {
     pub updated_at_ms: i64,
 }
 
-impl fmt::Debug for MessageDraftSummaryFfi {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let attachment_bytes = self
-            .media_attachments
-            .iter()
-            .map(|attachment| attachment.plaintext_size)
-            .sum::<u64>();
-        formatter
-            .debug_struct("MessageDraftSummaryFfi")
-            .field("content_len", &self.content.len())
-            .field("attachment_count", &self.media_attachments.len())
-            .field("attachment_bytes", &attachment_bytes)
-            .field("created_at_ms", &self.created_at_ms)
-            .field("updated_at_ms", &self.updated_at_ms)
-            .finish()
-    }
+macro_rules! draft_row {
+    ($native:ident => $ffi:ident, $size:ty, $attachment_size:expr) => {
+        impl fmt::Debug for $ffi {
+            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                let attachment_bytes = self
+                    .media_attachments
+                    .iter()
+                    .map($attachment_size)
+                    .sum::<$size>();
+                formatter
+                    .debug_struct(stringify!($ffi))
+                    .field("content_len", &self.content.len())
+                    .field("attachment_count", &self.media_attachments.len())
+                    .field("attachment_bytes", &attachment_bytes)
+                    .field("created_at_ms", &self.created_at_ms)
+                    .field("updated_at_ms", &self.updated_at_ms)
+                    .finish()
+            }
+        }
+
+        impl From<$native> for $ffi {
+            fn from(value: $native) -> Self {
+                Self {
+                    group_id_hex: value.group_id_hex,
+                    content: value.content,
+                    reply_to_message_id_hex: value.reply_to_message_id_hex,
+                    media_attachments: value
+                        .media_attachments
+                        .into_iter()
+                        .map(Into::into)
+                        .collect(),
+                    created_at_ms: value.created_at_ms,
+                    updated_at_ms: value.updated_at_ms,
+                }
+            }
+        }
+    };
 }
 
-impl From<MessageDraftSummary> for MessageDraftSummaryFfi {
-    fn from(value: MessageDraftSummary) -> Self {
-        Self {
-            group_id_hex: value.group_id_hex,
-            content: value.content,
-            reply_to_message_id_hex: value.reply_to_message_id_hex,
-            media_attachments: value
-                .media_attachments
-                .into_iter()
-                .map(Into::into)
-                .collect(),
-            created_at_ms: value.created_at_ms,
-            updated_at_ms: value.updated_at_ms,
-        }
-    }
-}
+draft_row!(MessageDraft => MessageDraftFfi, usize, |attachment| attachment.plaintext.len());
+draft_row!(MessageDraftSummary => MessageDraftSummaryFfi, u64, |attachment| attachment.plaintext_size);
 
 #[cfg(test)]
 mod tests {

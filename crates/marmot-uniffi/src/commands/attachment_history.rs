@@ -77,7 +77,7 @@ mod tests {
         MediaUploadAttachmentRequestFfi, MediaUploadRequestFfi, RetainedAttachmentsPageFfi,
     };
     use cgka_traits::TransportEndpoint;
-    use marmot_app::{AccountSetupRequest, MarmotApp};
+    use marmot_app::MarmotApp;
     use nostr_sdk::local_relay::{LocalRelay, RateLimit};
     use std::collections::HashSet;
 
@@ -208,20 +208,9 @@ mod tests {
             runtime: app.runtime(),
             app,
         };
-        let endpoint = TransportEndpoint(url);
         let account = kit
-            .runtime
-            .create_identity(AccountSetupRequest {
-                default_relays: vec![endpoint.clone()],
-                bootstrap_relays: vec![endpoint],
-                publish_missing_relay_lists: true,
-                publish_initial_key_package: true,
-                ..Default::default()
-            })
-            .await
-            .unwrap()
-            .account
-            .account_id_hex;
+            .test_published_identity(TransportEndpoint(url), "create identity")
+            .await;
         let group = kit
             .create_group(account.clone(), "attachment pages".into(), vec![], None)
             .await

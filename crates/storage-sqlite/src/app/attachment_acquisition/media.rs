@@ -83,20 +83,16 @@ impl PublishTarget for AttachmentPublication<'_> {
         digest: &[u8; 32],
         present: Presence<'_>,
     ) -> CatalogResult<ExistingOutcome> {
-        self.storage
-            .connection
-            .with_transaction(|| {
-                let conn = self.storage.lock()?;
-                commit_existing_in(
-                    &conn,
-                    category,
-                    digest,
-                    present,
-                    &|conn| self.superseded_in(conn),
-                    &|conn, id| self.retain(conn, id),
-                )
-            })
-            .map_err(catalog_error)
+        self.storage.publication_transaction(|conn| {
+            commit_existing_in(
+                conn,
+                category,
+                digest,
+                present,
+                &|conn| self.superseded_in(conn),
+                &|conn, id| self.retain(conn, id),
+            )
+        })
     }
 
     fn commit_ready(
@@ -106,21 +102,17 @@ impl PublishTarget for AttachmentPublication<'_> {
         digest: &[u8; 32],
         present: Presence<'_>,
     ) -> CatalogResult<ReadyOutcome> {
-        self.storage
-            .connection
-            .with_transaction(|| {
-                let conn = self.storage.lock()?;
-                commit_ready_in(
-                    &conn,
-                    id,
-                    category,
-                    digest,
-                    present,
-                    &|conn| self.superseded_in(conn),
-                    &|conn, id| self.retain(conn, id),
-                )
-            })
-            .map_err(catalog_error)
+        self.storage.publication_transaction(|conn| {
+            commit_ready_in(
+                conn,
+                id,
+                category,
+                digest,
+                present,
+                &|conn| self.superseded_in(conn),
+                &|conn, id| self.retain(conn, id),
+            )
+        })
     }
 }
 

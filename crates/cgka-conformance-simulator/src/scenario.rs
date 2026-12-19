@@ -2390,10 +2390,9 @@ mod tests {
         assert!(!required_capabilities(&manual).contains(&SubjectCapability::OutboundPublication));
     }
 
-    #[tokio::test]
-    async fn await_quiescence_drives_a_real_subject_and_records_the_terminal_artifact() {
-        let spec = ScenarioSpec {
-            name: "await-quiescence-smoke/v1".into(),
+    fn quiescence_spec(name: &str) -> ScenarioSpec {
+        ScenarioSpec {
+            name: name.into(),
             spec_version: "2".into(),
             topology: Default::default(),
             clients: vec!["alice".into(), "bob".into()],
@@ -2409,11 +2408,16 @@ mod tests {
                 ScenarioStep::AwaitQuiescence {
                     policy: QuiescencePolicy::default(),
                 },
-                ScenarioStep::ObserveExact {
-                    clients: vec!["alice".into(), "bob".into()],
-                },
             ],
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn await_quiescence_drives_a_real_subject_and_records_the_terminal_artifact() {
+        let mut spec = quiescence_spec("await-quiescence-smoke/v1");
+        spec.steps.push(ScenarioStep::ObserveExact {
+            clients: vec!["alice".into(), "bob".into()],
+        });
 
         let report = run_scenario_report(&spec, None)
             .await
@@ -2439,46 +2443,30 @@ mod tests {
 
     #[tokio::test]
     async fn blocked_quiescence_is_a_report_artifact_and_a_spec_run_error() {
-        let spec = ScenarioSpec {
-            name: "await-quiescence-blocked/v1".into(),
-            spec_version: "2".into(),
-            topology: Default::default(),
-            clients: vec!["alice".into(), "bob".into()],
-            steps: vec![
-                ScenarioStep::CreateGroup {
-                    creator: "alice".into(),
-                    name: "quiescence".into(),
-                    invitees: vec!["bob".into()],
-                    required_features: Vec::new(),
-                    initial_admins: None,
-                    pending: "create".into(),
+        let mut spec = quiescence_spec("await-quiescence-blocked/v1");
+        spec.steps.extend([
+            ScenarioStep::SendAppMessage {
+                sender: "alice".into(),
+                payload: "withheld".into(),
+            },
+            ScenarioStep::AcknowledgeOutbound {
+                client: "alice".into(),
+                publication: None,
+                selection: ScenarioOutboundSelection::All,
+                outcome: SubjectOutboundOutcome::Accepted,
+            },
+            ScenarioStep::WithholdMessage {
+                selector: crate::ScenarioMessageSelectorV2 {
+                    sender: Some("alice".into()),
+                    class: Some(crate::ScenarioTransportClass::Application),
+                    ..Default::default()
                 },
-                ScenarioStep::AwaitQuiescence {
-                    policy: QuiescencePolicy::default(),
-                },
-                ScenarioStep::SendAppMessage {
-                    sender: "alice".into(),
-                    payload: "withheld".into(),
-                },
-                ScenarioStep::AcknowledgeOutbound {
-                    client: "alice".into(),
-                    publication: None,
-                    selection: ScenarioOutboundSelection::All,
-                    outcome: SubjectOutboundOutcome::Accepted,
-                },
-                ScenarioStep::WithholdMessage {
-                    selector: crate::ScenarioMessageSelectorV2 {
-                        sender: Some("alice".into()),
-                        class: Some(crate::ScenarioTransportClass::Application),
-                        ..Default::default()
-                    },
-                    label: "withheld".into(),
-                },
-                ScenarioStep::AwaitQuiescence {
-                    policy: QuiescencePolicy::default(),
-                },
-            ],
-        };
+                label: "withheld".into(),
+            },
+            ScenarioStep::AwaitQuiescence {
+                policy: QuiescencePolicy::default(),
+            },
+        ]);
 
         let report = run_scenario_report(&spec, None)
             .await

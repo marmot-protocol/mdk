@@ -242,8 +242,7 @@ async fn shutdown_and_close_survives_a_call_dropped_before_its_task_runs() {
     drop(reopened);
 }
 
-#[tokio::test]
-async fn remove_account_updates_list_accounts() {
+fn offline_kit() -> (tempfile::TempDir, Arc<Marmot>) {
     install_mock_keyring();
     let tmp = tempfile::tempdir().expect("tempdir");
     let kit = Marmot::new(
@@ -252,6 +251,15 @@ async fn remove_account_updates_list_accounts() {
         marmot_uniffi::marmot_deployment_white_noise(),
     )
     .expect("open marmot kit");
+    (tmp, kit)
+}
+
+fn offline_kit_with_account() -> (
+    tempfile::TempDir,
+    Arc<Marmot>,
+    marmot_account::AccountSummary,
+) {
+    let (tmp, kit) = offline_kit();
     let account = AccountHome::open_with_keychain(
         tmp.path(),
         marmot_uniffi::marmot_deployment_white_noise().keychain_service,
@@ -259,6 +267,12 @@ async fn remove_account_updates_list_accounts() {
     .expect("open account home")
     .create_nostr_account()
     .expect("create local account");
+    (tmp, kit, account)
+}
+
+#[tokio::test]
+async fn remove_account_updates_list_accounts() {
+    let (_tmp, kit, account) = offline_kit_with_account();
     assert_eq!(kit.list_accounts().expect("list accounts").len(), 1);
 
     kit.remove_account(account.label.clone())
@@ -283,14 +297,7 @@ async fn account_unread_summary_reports_local_accounts_without_session_load() {
     // mdk#461: the account-switcher badge query must work for accounts
     // that have never been started/loaded. A fresh local account with no
     // messages reports zero unread, and the call does not require start().
-    install_mock_keyring();
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let kit = Marmot::new(
-        tmp.path().to_string_lossy().into_owned(),
-        vec!["wss://relay.invalid.test".to_string()],
-        marmot_uniffi::marmot_deployment_white_noise(),
-    )
-    .expect("open marmot kit");
+    let (tmp, kit) = offline_kit();
 
     // Empty kit: no accounts, so no unread entries.
     assert!(
@@ -346,14 +353,7 @@ async fn login_existing_identity_returns_duplicate_identity_error() {
 
 #[test]
 fn display_name_is_none_for_unknown_account() {
-    install_mock_keyring();
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let kit = Marmot::new(
-        tmp.path().to_string_lossy().into_owned(),
-        vec!["wss://relay.invalid.test".to_string()],
-        marmot_uniffi::marmot_deployment_white_noise(),
-    )
-    .expect("open marmot kit");
+    let (_tmp, kit) = offline_kit();
 
     // A hex string that doesn't match any known account should produce None.
     let name =
@@ -367,14 +367,7 @@ fn display_name_is_none_for_unknown_account() {
 
 #[test]
 fn normalize_member_ref_accepts_profile_and_nostr_forms() {
-    install_mock_keyring();
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let kit = Marmot::new(
-        tmp.path().to_string_lossy().into_owned(),
-        vec!["wss://relay.invalid.test".to_string()],
-        marmot_uniffi::marmot_deployment_white_noise(),
-    )
-    .expect("open marmot kit");
+    let (_tmp, kit) = offline_kit();
     for case in cases() {
         match case.ffi_account_id_hex {
             Some(expected) => {
@@ -509,14 +502,7 @@ async fn create_group_rejects_invalid_membership_inputs() {
 
 #[tokio::test]
 async fn member_key_package_prewarm_binding_is_public_and_requires_a_known_account() {
-    install_mock_keyring();
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let kit = Marmot::new(
-        tmp.path().to_string_lossy().into_owned(),
-        vec!["wss://relay.invalid.test".to_string()],
-        marmot_uniffi::marmot_deployment_white_noise(),
-    )
-    .expect("open marmot kit");
+    let (_tmp, kit) = offline_kit();
 
     let error = kit
         .prewarm_group_member_key_packages("alice".into(), Vec::new())
@@ -527,14 +513,7 @@ async fn member_key_package_prewarm_binding_is_public_and_requires_a_known_accou
 
 #[tokio::test]
 async fn delete_group_local_binding_is_public_and_validates_group_hex() {
-    install_mock_keyring();
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let kit = Marmot::new(
-        tmp.path().to_string_lossy().into_owned(),
-        vec!["wss://relay.invalid.test".to_string()],
-        marmot_uniffi::marmot_deployment_white_noise(),
-    )
-    .expect("open marmot kit");
+    let (_tmp, kit) = offline_kit();
 
     let error = kit
         .delete_group_local("alice".into(), "not-hex".into())
@@ -545,14 +524,7 @@ async fn delete_group_local_binding_is_public_and_validates_group_hex() {
 
 #[tokio::test]
 async fn leave_group_binding_is_public_and_validates_group_hex() {
-    install_mock_keyring();
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let kit = Marmot::new(
-        tmp.path().to_string_lossy().into_owned(),
-        vec!["wss://relay.invalid.test".to_string()],
-        marmot_uniffi::marmot_deployment_white_noise(),
-    )
-    .expect("open marmot kit");
+    let (_tmp, kit) = offline_kit();
 
     // Group-hex validation runs before the account lookup, so a malformed id
     // never reaches the runtime.
@@ -571,14 +543,7 @@ async fn leave_group_binding_is_public_and_validates_group_hex() {
 
 #[tokio::test]
 async fn group_image_binding_methods_are_public_and_validate_inputs() {
-    install_mock_keyring();
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let kit = Marmot::new(
-        tmp.path().to_string_lossy().into_owned(),
-        vec!["wss://relay.invalid.test".to_string()],
-        marmot_uniffi::marmot_deployment_white_noise(),
-    )
-    .expect("open marmot kit");
+    let (_tmp, kit) = offline_kit();
 
     let empty_upload = kit
         .update_group_image(
@@ -615,14 +580,7 @@ async fn group_image_binding_methods_are_public_and_validate_inputs() {
 
 #[tokio::test]
 async fn profile_image_upload_binding_is_public_and_requires_a_known_account() {
-    install_mock_keyring();
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let kit = Marmot::new(
-        tmp.path().to_string_lossy().into_owned(),
-        vec!["wss://relay.invalid.test".to_string()],
-        marmot_uniffi::marmot_deployment_white_noise(),
-    )
-    .expect("open marmot kit");
+    let (_tmp, kit) = offline_kit();
 
     let error = kit
         .upload_profile_image(
@@ -645,21 +603,7 @@ async fn profile_image_upload_binding_is_public_and_requires_a_known_account() {
 
 #[tokio::test]
 async fn profile_image_download_binding_maps_invalid_url_to_typed_error() {
-    install_mock_keyring();
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let kit = Marmot::new(
-        tmp.path().to_string_lossy().into_owned(),
-        vec!["wss://relay.invalid.test".to_string()],
-        marmot_uniffi::marmot_deployment_white_noise(),
-    )
-    .expect("open marmot kit");
-    let account = AccountHome::open_with_keychain(
-        tmp.path(),
-        marmot_uniffi::marmot_deployment_white_noise().keychain_service,
-    )
-    .expect("open account home")
-    .create_nostr_account()
-    .expect("create local account");
+    let (_tmp, kit, account) = offline_kit_with_account();
 
     let error = kit
         .download_profile_image(
@@ -678,14 +622,7 @@ async fn profile_image_download_binding_maps_invalid_url_to_typed_error() {
 
 #[tokio::test]
 async fn media_binding_records_are_public_and_methods_validate_group_hex() {
-    install_mock_keyring();
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let kit = Marmot::new(
-        tmp.path().to_string_lossy().into_owned(),
-        vec!["wss://relay.invalid.test".to_string()],
-        marmot_uniffi::marmot_deployment_white_noise(),
-    )
-    .expect("open marmot kit");
+    let (_tmp, kit) = offline_kit();
 
     let reference = MediaAttachmentReferenceFfi {
         locators: vec![MediaLocatorFfi {
@@ -788,14 +725,7 @@ async fn media_binding_records_are_public_and_methods_validate_group_hex() {
 
 #[tokio::test]
 async fn relay_list_binding_methods_are_public() {
-    install_mock_keyring();
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let kit = Marmot::new(
-        tmp.path().to_string_lossy().into_owned(),
-        vec!["wss://relay.invalid.test".to_string()],
-        marmot_uniffi::marmot_deployment_white_noise(),
-    )
-    .expect("open marmot kit");
+    let (_tmp, kit) = offline_kit();
     let relays = vec!["wss://relay.invalid.test".to_string()];
 
     assert!(matches!(kit.account_nip65_relays("missing".into()),
@@ -834,14 +764,7 @@ async fn relay_list_binding_methods_are_public() {
 
 #[tokio::test]
 async fn notification_binding_methods_are_public_and_validate_missing_accounts() {
-    install_mock_keyring();
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let kit = Marmot::new(
-        tmp.path().to_string_lossy().into_owned(),
-        vec!["wss://relay.invalid.test".to_string()],
-        marmot_uniffi::marmot_deployment_white_noise(),
-    )
-    .expect("open marmot kit");
+    let (_tmp, kit) = offline_kit();
 
     // Use a real valid server key so the missing-account guard is the
     // intended contrast even if validation order changes in a later runtime.
@@ -947,14 +870,7 @@ async fn frozen_cursor_persistence_constructor_opens_and_collects() {
 
 #[tokio::test]
 async fn relay_telemetry_settings_binding_round_trips() {
-    install_mock_keyring();
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let kit = Marmot::new(
-        tmp.path().to_string_lossy().into_owned(),
-        vec!["wss://relay.invalid.test".to_string()],
-        marmot_uniffi::marmot_deployment_white_noise(),
-    )
-    .expect("open marmot kit");
+    let (tmp, kit) = offline_kit();
 
     let settings = kit
         .relay_telemetry_settings()
@@ -1006,14 +922,7 @@ async fn relay_telemetry_settings_binding_round_trips() {
 
 #[tokio::test]
 async fn audit_log_settings_binding_round_trips() {
-    install_mock_keyring();
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let kit = Marmot::new(
-        tmp.path().to_string_lossy().into_owned(),
-        vec!["wss://relay.invalid.test".to_string()],
-        marmot_uniffi::marmot_deployment_white_noise(),
-    )
-    .expect("open marmot kit");
+    let (tmp, kit) = offline_kit();
 
     let settings = kit.audit_log_settings().expect("default audit settings");
     assert!(!settings.enabled);
@@ -1040,21 +949,7 @@ async fn audit_log_settings_binding_round_trips() {
 
 #[test]
 fn audit_log_binding_lists_local_jsonl_logs() {
-    install_mock_keyring();
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let kit = Marmot::new(
-        tmp.path().to_string_lossy().into_owned(),
-        vec!["wss://relay.invalid.test".to_string()],
-        marmot_uniffi::marmot_deployment_white_noise(),
-    )
-    .expect("open marmot kit");
-    let account = AccountHome::open_with_keychain(
-        tmp.path(),
-        marmot_uniffi::marmot_deployment_white_noise().keychain_service,
-    )
-    .expect("open account home")
-    .create_nostr_account()
-    .expect("create local account");
+    let (tmp, kit, account) = offline_kit_with_account();
     let audit_path = AccountHome::open_with_keychain(
         tmp.path(),
         marmot_uniffi::marmot_deployment_white_noise().keychain_service,
@@ -1074,14 +969,7 @@ fn audit_log_binding_lists_local_jsonl_logs() {
 
 #[tokio::test]
 async fn audit_log_binding_sets_source_and_reports_tracker_update_without_destination() {
-    install_mock_keyring();
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let kit = Marmot::new(
-        tmp.path().to_string_lossy().into_owned(),
-        vec!["wss://relay.invalid.test".to_string()],
-        marmot_uniffi::marmot_deployment_white_noise(),
-    )
-    .expect("open marmot kit");
+    let (_tmp, kit) = offline_kit();
 
     let returned = kit
         .set_audit_log_source(AuditLogSourceFfi {
@@ -1108,14 +996,7 @@ async fn audit_log_binding_sets_source_and_reports_tracker_update_without_destin
 #[tokio::test]
 /// Public targeted and broad timeline reads validate account and opaque MLS group inputs.
 async fn timeline_binding_methods_are_public_and_validate_inputs() {
-    install_mock_keyring();
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let kit = Marmot::new(
-        tmp.path().to_string_lossy().into_owned(),
-        vec!["wss://relay.invalid.test".to_string()],
-        marmot_uniffi::marmot_deployment_white_noise(),
-    )
-    .expect("open marmot kit");
+    let (tmp, kit) = offline_kit();
 
     let missing_reaction_account = kit
         .message_reactions("missing".into(), "00aa".into(), "01".repeat(32))
@@ -1221,14 +1102,7 @@ async fn timeline_binding_methods_are_public_and_validate_inputs() {
 
 #[tokio::test]
 async fn chat_list_binding_methods_are_public_and_validate_inputs() {
-    install_mock_keyring();
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let kit = Marmot::new(
-        tmp.path().to_string_lossy().into_owned(),
-        vec!["wss://relay.invalid.test".to_string()],
-        marmot_uniffi::marmot_deployment_white_noise(),
-    )
-    .expect("open marmot kit");
+    let (_tmp, kit) = offline_kit();
 
     let missing_account = kit
         .chat_list("missing".into(), false)
@@ -1305,14 +1179,7 @@ async fn chat_list_binding_methods_are_public_and_validate_inputs() {
 
 #[test]
 fn message_draft_binding_methods_are_public_and_validate_inputs() {
-    install_mock_keyring();
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let kit = Marmot::new(
-        tmp.path().to_string_lossy().into_owned(),
-        vec!["wss://relay.invalid.test".to_string()],
-        marmot_uniffi::marmot_deployment_white_noise(),
-    )
-    .expect("open marmot kit");
+    let (_tmp, kit) = offline_kit();
     let attachment = MessageDraftAttachmentFfi {
         id: "attachment-1".into(),
         file_name: "note.txt".into(),
@@ -1351,14 +1218,7 @@ fn message_draft_binding_methods_are_public_and_validate_inputs() {
 
 #[tokio::test]
 async fn message_history_binding_methods_validate_group_hex() {
-    install_mock_keyring();
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let kit = Marmot::new(
-        tmp.path().to_string_lossy().into_owned(),
-        vec!["wss://relay.invalid.test".to_string()],
-        marmot_uniffi::marmot_deployment_white_noise(),
-    )
-    .expect("open marmot kit");
+    let (_tmp, kit) = offline_kit();
 
     // Invalid group hex must be rejected with InvalidHex before the account
     // lookup, matching every other group-scoped FFI method (regression for
@@ -1407,14 +1267,7 @@ async fn message_history_binding_methods_validate_group_hex() {
 
 #[tokio::test]
 async fn retry_group_convergence_binding_is_public_and_validates_inputs() {
-    install_mock_keyring();
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let kit = Marmot::new(
-        tmp.path().to_string_lossy().into_owned(),
-        vec!["wss://relay.invalid.test".to_string()],
-        marmot_uniffi::marmot_deployment_white_noise(),
-    )
-    .expect("open marmot kit");
+    let (_tmp, kit) = offline_kit();
 
     // The convergence-retry binding (mdk#472) must reject invalid group
     // hex with InvalidHex before any account/runtime work, matching every other
@@ -1438,14 +1291,7 @@ async fn retry_group_convergence_binding_is_public_and_validates_inputs() {
 
 #[tokio::test]
 async fn retention_sweep_binding_is_public_and_requires_a_known_account() {
-    install_mock_keyring();
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let kit = Marmot::new(
-        tmp.path().to_string_lossy().into_owned(),
-        vec!["wss://relay.invalid.test".to_string()],
-        marmot_uniffi::marmot_deployment_white_noise(),
-    )
-    .expect("open marmot kit");
+    let (_tmp, kit) = offline_kit();
 
     let missing_account = kit
         .sweep_expired_retention("missing".into(), 1_750_000_000_000)

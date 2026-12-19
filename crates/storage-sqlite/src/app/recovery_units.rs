@@ -1252,32 +1252,75 @@ fn paused_until_for_budget_rows(
     Some(u64::MAX)
 }
 
+fn settle_attempt_tx(
+    conn: &Connection,
+    route: &TransportReconciliationRoute,
+    relay: &str,
+    outcome: RecoveryUnitOutcome,
+) -> StorageResult<()> {
+    use RecoveryUnitOutcome as Outcome;
+    ensure_relay_tx(conn, relay)?;
+    let (kind, id) = route.storage_key();
+    let attempt_minute: Option<i64> = conn
+        .query_row_cached(
+            "SELECT attempt_minute FROM account_recovery_units
+             WHERE route_kind = ?1 AND route_id = ?2 AND relay = ?3",
+            params![kind, id, relay],
+            |row| row.get(0),
+        )
+        .storage()?;
+    conn.execute_cached(
+        "UPDATE account_recovery_units SET attempt_minute = NULL
+         WHERE route_kind = ?1 AND route_id = ?2 AND relay = ?3",
+        params![kind, id, relay],
+    )
+    .storage()?;
+    if let (Some(minute), Outcome::NothingOwed | Outcome::Unanswered | Outcome::LocalFailure) =
+        (attempt_minute, outcome)
+    {
+        let minute = i64_to_u64(minute)?;
+        budget_add_tx(conn, minute, -1, 0)?;
+        route_budget_add_tx(conn, route, minute, -1, 0)?;
+    }
+    Ok(())
+}
+
+fn read_budget_rows(
+    mut statement: rusqlite::CachedStatement<'_>,
+    params: impl rusqlite::Params,
+) -> StorageResult<Vec<(u64, u64, u64)>> {
+    statement
+        .query_map(params, |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })
+        .storage()?
+        .collect::<Result<Vec<_>, _>>()
+        .storage()?
+        .into_iter()
+        .map(|(minute, attempts, bytes)| {
+            Ok((
+                i64_to_u64(minute)?,
+                i64_to_u64(attempts)?,
+                i64_to_u64(bytes)?,
+            ))
+        })
+        .collect()
+}
+
 fn budget_rows_tx(conn: &Connection, now_seconds: u64) -> StorageResult<Vec<(u64, u64, u64)>> {
     let first = integer(now_seconds.saturating_sub(BUDGET_WINDOW_SECS) / 60)?;
-    conn.prepare_cached(
-        "SELECT minute, attempts, event_bytes FROM account_recovery_budget
+    read_budget_rows(
+        conn.prepare_cached(
+            "SELECT minute, attempts, event_bytes FROM account_recovery_budget
          WHERE minute >= ?1 ORDER BY minute",
+        )
+        .storage()?,
+        [first],
     )
-    .storage()?
-    .query_map([first], |row| {
-        Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, i64>(1)?,
-            row.get::<_, i64>(2)?,
-        ))
-    })
-    .storage()?
-    .collect::<Result<Vec<_>, _>>()
-    .storage()?
-    .into_iter()
-    .map(|(minute, attempts, bytes)| {
-        Ok((
-            i64_to_u64(minute)?,
-            i64_to_u64(attempts)?,
-            i64_to_u64(bytes)?,
-        ))
-    })
-    .collect()
 }
 
 fn relay_answered_tx(
@@ -2042,29 +2085,8 @@ impl SqliteAppStorage {
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
             ensure_unit_tx(&conn, route, relay, Some(now_seconds))?;
-            ensure_relay_tx(&conn, relay)?;
+            settle_attempt_tx(&conn, route, relay, outcome)?;
             let (kind, id) = route.storage_key();
-            let attempt_minute: Option<i64> = conn
-                .query_row_cached(
-                    "SELECT attempt_minute FROM account_recovery_units
-                     WHERE route_kind = ?1 AND route_id = ?2 AND relay = ?3",
-                    params![kind, id, relay],
-                    |row| row.get(0),
-                )
-                .storage()?;
-            conn.execute_cached(
-                "UPDATE account_recovery_units SET attempt_minute = NULL
-                 WHERE route_kind = ?1 AND route_id = ?2 AND relay = ?3",
-                params![kind, id, relay],
-            )
-            .storage()?;
-            if let (Some(minute), Outcome::NothingOwed | Outcome::Unanswered | Outcome::LocalFailure) =
-                (attempt_minute, outcome)
-            {
-                let minute = i64_to_u64(minute)?;
-                budget_add_tx(&conn, minute, -1, 0)?;
-                route_budget_add_tx(&conn, route, minute, -1, 0)?;
-            }
             apply_route_pacing_tx(&conn, route, route_pacing, policy, now_seconds)?;
             let unit = unit_tx(&conn, route, relay)?.ok_or_else(invalid)?;
             if matches!(
@@ -2243,29 +2265,7 @@ impl SqliteAppStorage {
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
             ensure_unit_tx(&conn, route, relay, None)?;
-            ensure_relay_tx(&conn, relay)?;
-            let (kind, id) = route.storage_key();
-            let attempt_minute: Option<i64> = conn
-                .query_row_cached(
-                    "SELECT attempt_minute FROM account_recovery_units
-                     WHERE route_kind = ?1 AND route_id = ?2 AND relay = ?3",
-                    params![kind, id, relay],
-                    |row| row.get(0),
-                )
-                .storage()?;
-            conn.execute_cached(
-                "UPDATE account_recovery_units SET attempt_minute = NULL
-                 WHERE route_kind = ?1 AND route_id = ?2 AND relay = ?3",
-                params![kind, id, relay],
-            )
-            .storage()?;
-            if let (Some(minute), Outcome::NothingOwed | Outcome::Unanswered | Outcome::LocalFailure) =
-                (attempt_minute, outcome)
-            {
-                let minute = i64_to_u64(minute)?;
-                budget_add_tx(&conn, minute, -1, 0)?;
-                route_budget_add_tx(&conn, route, minute, -1, 0)?;
-            }
+            settle_attempt_tx(&conn, route, relay, outcome)?;
             apply_route_pacing_tx(&conn, route, route_pacing, policy, now_seconds)?;
             match outcome {
                 Outcome::Advanced | Outcome::NoProgress => relay_answered_tx(&conn, relay, policy, now_seconds)?,
@@ -3053,33 +3053,16 @@ impl SqliteAppStorage {
             .transpose()?
             .unwrap_or_default();
         let first = integer(now_seconds.saturating_sub(BUDGET_WINDOW_SECS) / 60)?;
-        let rows = conn
-            .prepare_cached(
+        let rows = read_budget_rows(
+            conn.prepare_cached(
                 "SELECT minute, attempts, event_bytes
                  FROM account_recovery_route_budget
                  WHERE route_kind = ?1 AND route_id = ?2 AND minute >= ?3
                  ORDER BY minute",
             )
-            .storage()?
-            .query_map(params![kind, id, first], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                ))
-            })
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?
-            .into_iter()
-            .map(|(minute, attempts, bytes)| {
-                Ok((
-                    i64_to_u64(minute)?,
-                    i64_to_u64(attempts)?,
-                    i64_to_u64(bytes)?,
-                ))
-            })
-            .collect::<StorageResult<Vec<_>>>()?;
+            .storage()?,
+            params![kind, id, first],
+        )?;
         let paused_until_seconds = paused_until_for_budget_rows(
             &rows,
             policy.max_route_attempts_per_hour,
