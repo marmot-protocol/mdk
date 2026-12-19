@@ -110,6 +110,14 @@ async fn retry(device: &mut Device) -> bool {
         .await
 }
 
+async fn join_without_repair(fx: &mut Fixture) {
+    finish_post_join_fetch(&fx.bob, &fx.group);
+    fx.bob.can_fetch().await;
+    // Bob owes a repair reply to Alice's first announce, which named only her
+    // own record; this test is about announces.
+    *fx.bob.client.push_repairs = Default::default();
+}
+
 /// The creator has no join window and announces right after its first share;
 /// a joiner shares in a plain self-update while its window lasts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -146,12 +154,8 @@ async fn joiner_announces_once_when_its_join_window_ends() {
     let group = fx.group.clone();
     let group_hex = fx.group_hex();
     fx.alice
-        .client
-        .invite_members(&group, &[fx.carol.account_id_hex.as_str()])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+        .invite(&group, &[fx.carol.account_id_hex.as_str()])
+        .await;
     assert!(!fx.alice.client.send_owed_push_snapshots().await);
     fx.carol.join(&relay, &group).await;
     fx.carol.receive(&relay).await;
@@ -225,12 +229,8 @@ async fn joiner_without_a_snapshot_announces_with_no_tokens() {
     let group_hex = fx.group_hex();
     // Alice never sends the snapshot she owes.
     fx.alice
-        .client
-        .invite_members(&group, &[fx.carol.account_id_hex.as_str()])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+        .invite(&group, &[fx.carol.account_id_hex.as_str()])
+        .await;
     fx.carol.join(&relay, &group).await;
     finish_post_join_fetch(&fx.carol, &group);
 
@@ -260,26 +260,15 @@ async fn owed_join_window_announce_waits_for_the_catch_up_after_a_restart() {
     let group = fx.group.clone();
     let group_hex = fx.group_hex();
     fx.alice
-        .client
-        .invite_members(&group, &[fx.carol.account_id_hex.as_str()])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+        .invite(&group, &[fx.carol.account_id_hex.as_str()])
+        .await;
     fx.carol.join(&relay, &group).await;
     finish_post_join_fetch(&fx.carol, &group);
     fx.carol.client.advance_push_join_windows().await;
     let joined_at_ms = gossip_state(&fx.carol, &group_hex).joined_at_ms;
     assert!(joined_at_ms.is_some());
 
-    let app = fx.carol.client.app.clone();
-    let (label, account_id_hex, cursor) = (
-        fx.carol.label.clone(),
-        fx.carol.account_id_hex.clone(),
-        fx.carol.cursor,
-    );
-    drop(fx.carol);
-    let mut carol = Device::open(&app, &label, &account_id_hex, cursor).await;
+    let mut carol = fx.carol.reopen().await;
     assert_eq!(gossip_state(&carol, &group_hex).joined_at_ms, joined_at_ms);
     assert!(!carol.client.has_pending_push_registration_work());
 
@@ -335,6 +324,22 @@ async fn only_time_the_device_could_fetch_counts_toward_the_window() {
     assert_eq!(state.joining_since_ms, None);
 }
 
+async fn announce_after_join(fx: &mut Fixture) {
+    finish_post_join_fetch(&fx.bob, &fx.group);
+    fx.bob.can_fetch().await;
+    end_join_windows(&mut fx.bob);
+    fx.bob.client.push_announce_timing.repair_jitter_max = Duration::ZERO;
+    assert!(!retry(&mut fx.bob).await);
+}
+
+async fn share_changed_token(fx: &mut Fixture) -> usize {
+    fx.bob.register("bob-token-2", &fx.server);
+    let from = gossip_sent(&fx.bob);
+    assert_eq!(fx.bob.share().await.succeeded_groups, 1);
+
+    from
+}
+
 /// After the window, a changed record is shared in an announce that names
 /// the new record and not the one it replaces. Re-sharing the same record,
 /// as after a member add, stays a plain self-update.
@@ -344,11 +349,7 @@ async fn token_change_after_the_window_is_shared_then_announced() {
     let relay = fx.relay.clone();
     let group = fx.group.clone();
     let group_hex = fx.group_hex();
-    finish_post_join_fetch(&fx.bob, &group);
-    fx.bob.can_fetch().await;
-    end_join_windows(&mut fx.bob);
-    fx.bob.client.push_announce_timing.repair_jitter_max = Duration::ZERO;
-    assert!(!retry(&mut fx.bob).await);
+    announce_after_join(&mut fx).await;
     assert!(
         fx.bob
             .client
@@ -365,9 +366,7 @@ async fn token_change_after_the_window_is_shared_then_announced() {
 
     tokio::time::sleep(Duration::from_millis(2)).await;
     let changed_at = notifications::unix_now_ms();
-    fx.bob.register("bob-token-2", &fx.server);
-    let from = gossip_sent(&fx.bob);
-    assert_eq!(fx.bob.share().await.succeeded_groups, 1);
+    let from = share_changed_token(&mut fx).await;
     let shared = sent_updates(&fx.bob, from);
     assert_eq!(shared.len(), 2);
     let bob_held = held(&fx.bob, &group_hex);
@@ -401,11 +400,7 @@ async fn changed_record_left_in_the_outbox_is_reshared_and_announced_again() {
     let relay = fx.relay.clone();
     let group = fx.group.clone();
     let group_hex = fx.group_hex();
-    finish_post_join_fetch(&fx.bob, &group);
-    fx.bob.can_fetch().await;
-    end_join_windows(&mut fx.bob);
-    fx.bob.client.push_announce_timing.repair_jitter_max = Duration::ZERO;
-    assert!(!retry(&mut fx.bob).await);
+    announce_after_join(&mut fx).await;
 
     tokio::time::sleep(Duration::from_millis(2)).await;
     fx.bob.register("bob-token-2", &fx.server);
@@ -438,11 +433,7 @@ async fn a_change_shared_before_the_catch_up_is_announced_after_it() {
     let mut fx = Fixture::new().await;
     let group = fx.group.clone();
     let group_hex = fx.group_hex();
-    finish_post_join_fetch(&fx.bob, &group);
-    fx.bob.can_fetch().await;
-    end_join_windows(&mut fx.bob);
-    fx.bob.client.push_announce_timing.repair_jitter_max = Duration::ZERO;
-    assert!(!retry(&mut fx.bob).await);
+    announce_after_join(&mut fx).await;
     let announced = gossip_state(&fx.bob, &group_hex)
         .last_announced_at_ms
         .unwrap();
@@ -451,9 +442,7 @@ async fn a_change_shared_before_the_catch_up_is_announced_after_it() {
     fx.bob.client.test_push_device_can_fetch = Some(false);
     fx.bob.client.advance_push_join_windows().await;
     tokio::time::sleep(Duration::from_millis(2)).await;
-    fx.bob.register("bob-token-2", &fx.server);
-    let from = gossip_sent(&fx.bob);
-    assert_eq!(fx.bob.share().await.succeeded_groups, 1);
+    let from = share_changed_token(&mut fx).await;
     let shared = sent_updates(&fx.bob, from);
     assert_eq!(shared.len(), 1);
     assert_eq!(
@@ -501,6 +490,19 @@ async fn run_push_job_while_owed(device: &mut Device, samples: usize) -> usize {
     samples
 }
 
+async fn await_announce(fx: &mut Fixture, from: usize, group_hex: &str) -> usize {
+    let samples = run_push_job_while_owed(&mut fx.bob, 8).await;
+    let sent = sent_updates(&fx.bob, from);
+    assert_eq!(
+        sent.len(),
+        2,
+        "the announce followed after {samples} samples"
+    );
+    assert_eq!(have(&sent[1]), Some(held(&fx.bob, group_hex)));
+
+    samples
+}
+
 /// On an idle account the worker no longer samples the push fetch clock, so
 /// a token change finds it unsettled: the new token goes out at once in a
 /// plain self-update, and it owes an announce. Owing it makes the worker
@@ -509,13 +511,8 @@ async fn run_push_job_while_owed(device: &mut Device, samples: usize) -> usize {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_idle_token_change_goes_out_plain_and_its_announce_follows() {
     let mut fx = Fixture::new().await;
-    let group = fx.group.clone();
     let group_hex = fx.group_hex();
-    finish_post_join_fetch(&fx.bob, &group);
-    fx.bob.can_fetch().await;
-    end_join_windows(&mut fx.bob);
-    fx.bob.client.push_announce_timing.repair_jitter_max = Duration::ZERO;
-    assert!(!retry(&mut fx.bob).await);
+    announce_after_join(&mut fx).await;
 
     // A worker that sampled the clock once as it opened, then went idle:
     // the stretch has begun but has not been watched for the settle.
@@ -528,9 +525,7 @@ async fn an_idle_token_change_goes_out_plain_and_its_announce_follows() {
     fx.bob.client.advance_push_join_windows().await;
     assert!(!fx.bob.client.push_timing_owed(), "an idle worker rests");
 
-    fx.bob.register("bob-token-2", &fx.server);
-    let from = gossip_sent(&fx.bob);
-    assert_eq!(fx.bob.share().await.succeeded_groups, 1);
+    let from = share_changed_token(&mut fx).await;
     let shared = sent_updates(&fx.bob, from);
     assert_eq!(shared.len(), 1, "the new token goes out at once");
     assert_eq!(have(&shared[0]), None, "in a plain self-update");
@@ -539,14 +534,7 @@ async fn an_idle_token_change_goes_out_plain_and_its_announce_follows() {
         "the announce owed makes the worker sample the clock"
     );
 
-    let samples = run_push_job_while_owed(&mut fx.bob, 8).await;
-    let sent = sent_updates(&fx.bob, from);
-    assert_eq!(
-        sent.len(),
-        2,
-        "the announce followed after {samples} samples"
-    );
-    assert_eq!(have(&sent[1]), Some(held(&fx.bob, &group_hex)));
+    let samples = await_announce(&mut fx, from, &group_hex).await;
     assert_eq!(samples, 1, "at the first 15 s sample");
     assert!(
         !fx.bob.client.push_timing_owed(),
@@ -605,14 +593,7 @@ async fn a_token_change_after_idle_and_lost_relays_goes_out_plain() {
 async fn announce_follows(fx: &mut Fixture, from: usize) {
     let group_hex = fx.group_hex();
     assert!(fx.bob.client.push_timing_owed(), "the announce is owed");
-    let samples = run_push_job_while_owed(&mut fx.bob, 8).await;
-    let sent = sent_updates(&fx.bob, from);
-    assert_eq!(
-        sent.len(),
-        2,
-        "the announce followed after {samples} samples"
-    );
-    assert_eq!(have(&sent[1]), Some(held(&fx.bob, &group_hex)));
+    await_announce(fx, from, &group_hex).await;
     assert_eq!(
         gossip_state(&fx.bob, &group_hex).announce_owed_at_ms,
         None,
@@ -706,11 +687,7 @@ async fn a_new_join_window_owes_its_own_announce() {
     let mut fx = Fixture::new().await;
     let group = fx.group.clone();
     let group_hex = fx.group_hex();
-    finish_post_join_fetch(&fx.bob, &group);
-    fx.bob.can_fetch().await;
-    // Bob owes a repair reply to Alice's first announce, which named only her
-    // own record; this test is about announces.
-    *fx.bob.client.push_repairs = Default::default();
+    join_without_repair(&mut fx).await;
     let window = gossip_state(&fx.bob, &group_hex);
     assert!(window.joined_at_ms.is_some());
     let from = gossip_sent(&fx.bob);
@@ -749,11 +726,7 @@ async fn only_a_published_announce_counts() {
     let mut fx = Fixture::new().await;
     let relay = fx.relay.clone();
     let group_hex = fx.group_hex();
-    finish_post_join_fetch(&fx.bob, &fx.group);
-    fx.bob.can_fetch().await;
-    // Bob owes a repair reply to Alice's first announce, which named only her
-    // own record; this test is about announces.
-    *fx.bob.client.push_repairs = Default::default();
+    join_without_repair(&mut fx).await;
     end_join_windows(&mut fx.bob);
     let unannounced = |device: &Device| {
         let state = gossip_state(device, &group_hex);
@@ -779,14 +752,7 @@ async fn only_a_published_announce_counts() {
     assert!(!retry(&mut fx.bob).await);
     assert_eq!(sent_updates(&fx.bob, from).len(), 1, "no other is queued");
 
-    let app = fx.bob.client.app.clone();
-    let (label, account_id_hex, cursor) = (
-        fx.bob.label.clone(),
-        fx.bob.account_id_hex.clone(),
-        fx.bob.cursor,
-    );
-    drop(fx.bob);
-    let mut bob = Device::open(&app, &label, &account_id_hex, cursor).await;
+    let mut bob = fx.bob.reopen().await;
     end_join_windows(&mut bob);
     bob.can_fetch().await;
     assert!(bob.client.has_pending_push_registration_work());
@@ -805,11 +771,7 @@ async fn an_announce_the_outbox_publishes_later_counts() {
     let relay = fx.relay.clone();
     let group = fx.group.clone();
     let group_hex = fx.group_hex();
-    finish_post_join_fetch(&fx.bob, &group);
-    fx.bob.can_fetch().await;
-    // Bob owes a repair reply to Alice's first announce, which named only her
-    // own record; this test is about announces.
-    *fx.bob.client.push_repairs = Default::default();
+    join_without_repair(&mut fx).await;
     end_join_windows(&mut fx.bob);
 
     let from = gossip_sent(&fx.bob);
@@ -929,14 +891,7 @@ async fn a_change_shared_before_the_catch_up_is_announced_after_a_restart() {
             .is_some()
     );
 
-    let app = fx.alice.client.app.clone();
-    let (label, account_id_hex, cursor) = (
-        fx.alice.label.clone(),
-        fx.alice.account_id_hex.clone(),
-        fx.alice.cursor,
-    );
-    drop(fx.alice);
-    let mut alice = Device::open(&app, &label, &account_id_hex, cursor).await;
+    let mut alice = fx.alice.reopen().await;
     assert!(!retry(&mut alice).await);
     assert!(
         sent_updates(&alice, 0).is_empty(),
@@ -1008,13 +963,7 @@ async fn large_group_join_window_spreads_announces_past_base_window() {
         .iter()
         .map(|device| device.account_id_hex.as_str())
         .collect();
-    fx.alice
-        .client
-        .invite_members(&group, &invitees)
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    fx.alice.invite(&group, &invitees).await;
 
     // 12-member group (alice + bob + 10 joiners).
     let base_ms = i64::try_from(PushAnnounceTiming::default().join_window.as_millis()).unwrap();

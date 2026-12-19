@@ -64,6 +64,27 @@ impl Device {
         }
     }
 
+    pub(super) async fn reopen(self) -> Self {
+        let Self {
+            label,
+            account_id_hex,
+            client,
+            cursor,
+        } = self;
+        let app = client.app.clone();
+        drop(client);
+        Self::open(&app, &label, &account_id_hex, cursor).await
+    }
+
+    pub(super) async fn invite(&mut self, group: &GroupId, members: &[&str]) {
+        self.client
+            .invite_members(group, members)
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members");
+    }
+
     pub(super) async fn receive(&mut self, relay: &ScriptedPushRelayClient) {
         deliver_new(&mut self.client, relay, &mut self.cursor).await;
         self.client.sync().await.unwrap();
@@ -333,12 +354,8 @@ async fn member_added_after_token_shares_learns_every_existing_token() {
     );
 
     fx.alice
-        .client
-        .invite_members(&group, &[fx.carol.account_id_hex.as_str()])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+        .invite(&group, &[fx.carol.account_id_hex.as_str()])
+        .await;
     // The completed revision is queued again, not treated as already done.
     assert_eq!(fx.alice.pending_shares(), vec![fx.group_hex()]);
     fx.bob.receive(&relay).await;
@@ -398,19 +415,11 @@ async fn offline_member_shares_once_after_catching_up_past_every_add() {
 
     // Bob is offline: he reads nothing while Alice adds Carol, then Dave.
     fx.alice
-        .client
-        .invite_members(&group, &[fx.carol.account_id_hex.as_str()])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+        .invite(&group, &[fx.carol.account_id_hex.as_str()])
+        .await;
     fx.alice
-        .client
-        .invite_members(&group, &[fx.dave.account_id_hex.as_str()])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+        .invite(&group, &[fx.dave.account_id_hex.as_str()])
+        .await;
     assert_eq!(fx.alice.pending_shares(), vec![fx.group_hex()]);
     assert_eq!(fx.alice.share().await.succeeded_groups, 1);
     fx.carol.join(&relay, &group).await;
@@ -455,12 +464,8 @@ async fn failed_share_queue_after_own_add_is_retried() {
         )
         .unwrap();
     fx.alice
-        .client
-        .invite_members(&group, &[fx.carol.account_id_hex.as_str()])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+        .invite(&group, &[fx.carol.account_id_hex.as_str()])
+        .await;
     assert!(fx.alice.pending_shares().is_empty());
     // The add also owes the group a push snapshot, which is pending work.
     assert!(fx.alice.client.take_queued_push_registration_share());
@@ -517,13 +522,7 @@ async fn upgrade_repair_reaches_members_who_joined_before_the_fix() {
         ..
     } = Fixture::new().await;
     let group_hex = hex::encode(group.as_slice());
-    alice
-        .client
-        .invite_members(&group, &[carol.account_id_hex.as_str()])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    alice.invite(&group, &[carol.account_id_hex.as_str()]).await;
     bob.receive(&relay).await;
     // Model a pre-fix device: the add queued no share.
     for device in [&alice, &bob] {
@@ -643,12 +642,8 @@ async fn sibling_devices_reshare_their_own_records() {
     assert_ne!(tablet.leaf(&group), fx.bob.leaf(&group));
 
     fx.alice
-        .client
-        .invite_members(&group, &[fx.carol.account_id_hex.as_str()])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+        .invite(&group, &[fx.carol.account_id_hex.as_str()])
+        .await;
     fx.bob.receive(&relay).await;
     tablet.receive(&relay).await;
     fx.carol.join(&relay, &group).await;
