@@ -1942,6 +1942,11 @@ CREATE TABLE cgka_outbound_fanout_pending_welcomes (
              welcome_id BLOB NOT NULL,
              PRIMARY KEY (outbound_message_id, welcome_id)
          ) WITHOUT ROWID;
+CREATE TABLE chat_notification_modes (
+             group_id_hex TEXT PRIMARY KEY NOT NULL,
+             mode INTEGER NOT NULL CHECK (mode IN (0, 1)),
+             FOREIGN KEY (group_id_hex) REFERENCES account_groups(group_id_hex) ON DELETE CASCADE
+         );
 CREATE INDEX idx_cgka_queued_outbound_group
     ON cgka_queued_outbound (group_id, insert_order);
 CREATE UNIQUE INDEX idx_app_events_source_message

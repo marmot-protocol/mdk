@@ -527,6 +527,11 @@ int main(int argc, char **argv) {
     st = marmot_collect_notifications_after_wake(client, 0, 9999, &collection);
     check(st == MARMOT_STATUS_INVALID_ARGUMENT && collection == NULL,
           "out-of-range wake source -> MARMOT_STATUS_INVALID_ARGUMENT");
+    MarmotChatNotificationSettings *mode_settings = NULL;
+    st = marmot_set_chat_notification_mode(client, "no-such-account", "aabb", 9999,
+                                           &mode_settings);
+    check(st == MARMOT_STATUS_INVALID_ARGUMENT && mode_settings == NULL,
+          "out-of-range notification mode -> MARMOT_STATUS_INVALID_ARGUMENT");
 
     /* A NULL required out-pointer is caught before the command runs. */
     st = marmot_chat_list(client, "no-such-account", 0, NULL);
@@ -542,6 +547,11 @@ int main(int argc, char **argv) {
     st = marmot_chat_notification_settings(client, "no-such-account", "aabb", &mute);
     check(st == MARMOT_STATUS_UNKNOWN_ACCOUNT,
           "chat_notification_settings on unknown account -> UNKNOWN_ACCOUNT");
+    st = marmot_set_chat_notification_mode(client, "no-such-account", "aabb",
+                                           MARMOT_CHAT_NOTIFICATION_MODE_DIRECT_MENTIONS_ONLY,
+                                           &mode_settings);
+    check(st == MARMOT_STATUS_UNKNOWN_ACCOUNT && mode_settings == NULL,
+          "set_chat_notification_mode on unknown account -> UNKNOWN_ACCOUNT");
 
     uint64_t accepted = 0;
     st = marmot_rotate_key_package(client, "no-such-account", &accepted);

@@ -11,7 +11,7 @@ use crate::{
     AccountState, AppGroupAdminPolicyComponent, AppGroupAvatarUrlComponent,
     AppGroupEncryptedMediaComponent, AppGroupImageInput, AppGroupMessageRetentionComponent,
     AppGroupNostrRoutingComponent, AppGroupOpaqueComponent, AppGroupProfileComponent,
-    AppGroupRecord, AppMessageProjection, AppMessageRecord, AuditLogSettings,
+    AppGroupRecord, AppMessageProjection, AppMessageRecord, AuditLogSettings, ChatNotificationMode,
     ChatNotificationSettings, GROUP_ADMIN_POLICY_COMPONENT_ID, GROUP_AVATAR_URL_COMPONENT_ID,
     GROUP_BLOSSOM_IMAGE_COMPONENT_ID, GROUP_MESSAGE_RETENTION_COMPONENT_ID,
     GROUP_PROFILE_COMPONENT_ID, GroupPushTokenRecord, NOSTR_ROUTING_COMPONENT_ID,
@@ -22,12 +22,12 @@ use cgka_traits::app_components::{
     GROUP_ENCRYPTED_MEDIA_V1_COMPONENT_ID, GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
 };
 use storage_sqlite::{
-    AccountChatNotificationSettings, AccountGroupPushToken, AccountGroupPushTokenTombstone,
-    AccountGroupPushTokenTombstoneV2, AccountGroupPushTokenV2, AccountNotificationSettings,
-    AccountPendingPushRegistrationRemoval, AccountPushRegistration, AccountPushServerKemConfig,
-    AccountPushTokenRemovalProof, AccountStoredPushRegistration, StoredAccountGroup,
-    StoredAccountGroupComponent, StoredAccountState, StoredAppEvent, StoredAppMessageRecord,
-    StoredAuditLogSettings, StoredNostrRoute, StoredRelayTelemetrySettings,
+    AccountChatNotificationMode, AccountChatNotificationSettings, AccountGroupPushToken,
+    AccountGroupPushTokenTombstone, AccountGroupPushTokenTombstoneV2, AccountGroupPushTokenV2,
+    AccountNotificationSettings, AccountPendingPushRegistrationRemoval, AccountPushRegistration,
+    AccountPushServerKemConfig, AccountPushTokenRemovalProof, AccountStoredPushRegistration,
+    StoredAccountGroup, StoredAccountGroupComponent, StoredAccountState, StoredAppEvent,
+    StoredAppMessageRecord, StoredAuditLogSettings, StoredNostrRoute, StoredRelayTelemetrySettings,
     StoredUsageDiagnosticsSettings,
 };
 
@@ -373,6 +373,21 @@ pub(crate) fn chat_notification_settings_from_account(
         muted: settings.muted,
         muted_until_ms: settings.muted_until_ms,
         updated_at_ms: settings.updated_at_ms,
+        mode: match settings.mode {
+            AccountChatNotificationMode::All => ChatNotificationMode::All,
+            AccountChatNotificationMode::DirectMentionsOnly => {
+                ChatNotificationMode::DirectMentionsOnly
+            }
+        },
+    }
+}
+
+pub(crate) fn chat_notification_mode_to_account(
+    mode: ChatNotificationMode,
+) -> AccountChatNotificationMode {
+    match mode {
+        ChatNotificationMode::All => AccountChatNotificationMode::All,
+        ChatNotificationMode::DirectMentionsOnly => AccountChatNotificationMode::DirectMentionsOnly,
     }
 }
 

@@ -41,9 +41,9 @@ use crate::{
     AppGroupMemberRecord, AppGroupMlsState, AppGroupRecord, AppGroupRoster, AppMessageQuery,
     AppMessageRecord, AppProjectionUpdate, AppQuarantinedGroup, AuditLogDeleteOutcome,
     AuditLogFile, AuditLogRetention, AuditLogSettings, AuditLogSource, AuditLogTrackerUpdateResult,
-    BackgroundNotificationCollection, BackupSettings, ChatListRow, ChatNotificationSettings,
-    ChatPinState, ExistingDirectConversation, GroupInviteDeclineResult, GroupPushDebugInfo,
-    MAX_SEEN_EVENT_IDS, MarmotApp, MarmotRelayPlane, MarmotServiceEndpoints,
+    BackgroundNotificationCollection, BackupSettings, ChatListRow, ChatNotificationMode,
+    ChatNotificationSettings, ChatPinState, ExistingDirectConversation, GroupInviteDeclineResult,
+    GroupPushDebugInfo, MAX_SEEN_EVENT_IDS, MarmotApp, MarmotRelayPlane, MarmotServiceEndpoints,
     MediaAttachmentReference, MediaDownloadResult, MediaUploadRequest, MediaUploadResult,
     MessageDraft, MessageDraftAttachment, MessageDraftSummary, NotificationCollectionStatus,
     NotificationSettings, NotificationUpdate, NotificationWakeSource, PendingWelcomeDelivery,
@@ -4660,6 +4660,41 @@ impl MarmotAppRuntime {
                 ChatListUpdateTrigger::MuteChanged,
             );
             Ok(settings)
+        };
+        observed.run(work, marmot_observability::success_or_failure)
+    }
+
+    /// Set a chat's notification mode (mdk#4318). `All` is stored too, so a
+    /// later `ReInit` stitch cannot replace it; the mute is left as it is.
+    /// Chat-list rows do not carry the mode, so no chat-list update is
+    /// published.
+    pub fn set_chat_notification_mode(
+        &self,
+        account_ref: &str,
+        group_id_hex: &str,
+        mode: ChatNotificationMode,
+    ) -> Result<ChatNotificationSettings, AppError> {
+        let observed = self.shared.observer.product().observed(
+            crate::ProductFamily::Notification,
+            "set_mode",
+            crate::ProductUnit::Action,
+        );
+        let work = || -> Result<ChatNotificationSettings, AppError> {
+            let account = self.accounts.resolve(account_ref)?;
+            // Hold the permit through the write so teardown drains this open before evicting storage.
+            let _open_permit = self
+                .shared
+                .lifecycle()
+                .begin_account_open(&account.account_id_hex)?;
+            if self
+                .accounts
+                .account_is_tearing_down(&account.account_id_hex)
+            {
+                return Err(AccountHomeError::UnknownAccount(account.label).into());
+            }
+            self.accounts
+                .app
+                .set_chat_notification_mode(&account.label, group_id_hex, mode)
         };
         observed.run(work, marmot_observability::success_or_failure)
     }

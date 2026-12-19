@@ -260,21 +260,131 @@ mod live_notifications {
         assert_eq!(update.preview_text.as_deref(), Some("Message 4"));
 
         app.set_chat_muted("alice", &group_hex, None).unwrap();
+        let mut wake = WakeNotificationListener::new(&runtime.events);
         runtime.events.send(message(&account, &group, 5)).unwrap();
         let mut mention = message(&account, &group, 6);
         if let MarmotAppEvent::MessageReceived(event) = &mut mention {
             event.message.tags = vec![vec!["p".into(), account.account_id_hex.clone()]];
         }
         runtime.events.send(mention).unwrap();
+        runtime.events.send(message(&barrier, &group, 7)).unwrap();
         let update = next(&mut subscription).await;
-        assert_eq!(update.preview_text.as_deref(), Some("Message 6"));
-        assert!(update.is_mention);
+        assert_eq!(update.account_id_hex, barrier.account_id_hex);
+        assert_eq!(update.preview_text.as_deref(), Some("Message 7"));
+        let wake_updates = wake.collect(&app, Duration::ZERO).await;
+        assert_eq!(wake_updates.len(), 1);
+        assert_eq!(wake_updates[0].notification_key, update.notification_key);
 
         app.clear_chat_muted("alice", &group_hex).unwrap();
-        runtime.events.send(message(&account, &group, 7)).unwrap();
+        runtime.events.send(message(&account, &group, 8)).unwrap();
         let update = next(&mut subscription).await;
-        assert_eq!(update.preview_text.as_deref(), Some("Message 7"));
+        assert_eq!(update.preview_text.as_deref(), Some("Message 8"));
         assert!(!update.is_mention);
+        runtime.shutdown().await;
+    }
+
+    /// mdk#4318: the live notification stream follows the chat's mode with no
+    /// stale cached value. Clearing a mute preserves the configured mode.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_notification_mode_filters_and_follows_toggles() {
+        use crate::ChatNotificationMode::{All, DirectMentionsOnly};
+        let (_root, app, account, group) = fixture();
+        let group_hex = hex::encode(group.as_slice());
+        // Open the directory caches before the timed wait. The first
+        // notification otherwise opens them, which takes up to a second idle
+        // and longer on a loaded machine.
+        app.directory()
+            .directory_entry_for_account_id(&account.account_id_hex)
+            .unwrap();
+        let runtime = app.runtime();
+        let mut subscription = runtime.subscribe_notifications().unwrap();
+        let mention = |id| {
+            let mut event = message(&account, &group, id);
+            if let MarmotAppEvent::MessageReceived(event) = &mut event {
+                event.message.tags = vec![vec!["p".into(), account.account_id_hex.clone()]];
+            }
+            event
+        };
+
+        assert_eq!(
+            runtime
+                .chat_notification_settings("alice", &group_hex)
+                .unwrap()
+                .mode,
+            All
+        );
+        // Under `All` a plain message notifies, which also warms the cache.
+        runtime.events.send(message(&account, &group, 1)).unwrap();
+        let update = next(&mut subscription).await;
+        assert_eq!(update.preview_text.as_deref(), Some("Message 1"));
+        assert!(!update.is_mention);
+
+        let set = runtime
+            .set_chat_notification_mode("alice", &group_hex, DirectMentionsOnly)
+            .unwrap();
+        assert_eq!((set.mode, set.muted), (DirectMentionsOnly, false));
+        runtime.events.send(message(&account, &group, 2)).unwrap();
+        runtime.events.send(mention(3)).unwrap();
+        let update = next(&mut subscription).await;
+        assert_eq!(update.preview_text.as_deref(), Some("Message 3"));
+        assert!(update.is_mention);
+
+        runtime
+            .set_chat_notification_mode("alice", &group_hex, All)
+            .unwrap();
+        runtime.events.send(message(&account, &group, 4)).unwrap();
+        assert_eq!(
+            next(&mut subscription).await.preview_text.as_deref(),
+            Some("Message 4")
+        );
+
+        let muted = runtime.set_chat_muted("alice", &group_hex, None).unwrap();
+        assert_eq!((muted.mode, muted.muted), (All, true));
+
+        let set = runtime
+            .set_chat_notification_mode("alice", &group_hex, DirectMentionsOnly)
+            .unwrap();
+        assert_eq!((set.mode, set.muted), (DirectMentionsOnly, true));
+        let unmuted = runtime.clear_chat_muted("alice", &group_hex).unwrap();
+        assert_eq!((unmuted.mode, unmuted.muted), (DirectMentionsOnly, false));
+        runtime.events.send(message(&account, &group, 5)).unwrap();
+        runtime.events.send(mention(6)).unwrap();
+        assert_eq!(
+            next(&mut subscription).await.preview_text.as_deref(),
+            Some("Message 6")
+        );
+
+        assert!(matches!(
+            runtime.set_chat_notification_mode("alice", &"ab".repeat(16), All),
+            Err(crate::AppError::UnknownGroup(_))
+        ));
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn setting_notification_mode_refuses_account_teardown_without_reopening_storage() {
+        let (_root, app, account, group) = fixture();
+        let runtime = app.runtime();
+        let group_hex = hex::encode(group.as_slice());
+
+        let transaction = runtime.accounts.worker_transactions.lock().await;
+        let teardown = AccountTeardownGuard::new(&runtime.accounts, account.account_id_hex);
+        app.drop_account_caches(&account.label);
+        assert!(!app.account_storage_cached_for_test(&account.label));
+
+        let result = runtime.set_chat_notification_mode(
+            &account.label,
+            &group_hex,
+            crate::ChatNotificationMode::DirectMentionsOnly,
+        );
+        assert!(
+            matches!(&result, Err(AppError::AccountHome(AccountHomeError::UnknownAccount(label))) if label == &account.label),
+            "expected the notification mode setter to reject teardown, got {result:?}"
+        );
+        assert!(!app.account_storage_cached_for_test(&account.label));
+
+        drop(teardown);
+        drop(transaction);
         runtime.shutdown().await;
     }
 

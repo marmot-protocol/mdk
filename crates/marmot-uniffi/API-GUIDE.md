@@ -642,20 +642,27 @@ Atomically replace the order of the current pinned set. The input must contain e
 
 **Current.**
 
-Read the current MDK timed/indefinite mute state for one chat.
+Read the current MDK timed/indefinite mute state and notification mode for one chat.
 
 ### `Marmot::set_chat_muted`
 
 **Current.**
 
 Mute one chat until an absolute Unix epoch millisecond timestamp, or indefinitely when `muted_until_ms` is `None`.
-Ordinary notification updates stay suppressed, while direct mentions of the receiving account reach subscriptions with `NotificationUpdateFfi.is_mention = true`; blocked senders remain suppressed. Hosts apply their own notification permission and channel settings.
+A mute suppresses all notifications from the chat, including direct mentions. Pending group invites still notify. Hosts apply their own notification permission and channel settings.
 
 ### `Marmot::clear_chat_muted`
 
 **Current.**
 
 Clear either a finite or indefinite MDK chat mute.
+
+### `Marmot::set_chat_notification_mode`
+
+**Current.**
+
+Set which messages in one chat should notify: `All` (the default) or `DirectMentionsOnly`. An explicit `All` is kept, so a later ReInit cannot bring back an earlier chat's mode. The mode is independent of the mute: muting, unmuting and mute expiry leave it unchanged, and changing it does not move `updated_at_ms`. It is kept on this device only and follows the chat across a ReInit.
+MDK applies the mode on the live stream and in background wake collection. In an unmuted `DirectMentionsOnly` chat, only messages that mention this account directly produce an update (`NotificationUpdateFfi.is_mention = true`). The mode applies to notifications only. Unread counts and pending invites follow their usual rules.
 
 </details>
 

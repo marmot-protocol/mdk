@@ -5,7 +5,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use marmot_account::AccountHome;
 use marmot_app::{
-    AppGroupRecord, ChatListRow, ChatNotificationSettings, MarmotApp, MarmotAppRuntime,
+    AppGroupRecord, ChatListRow, ChatNotificationMode, ChatNotificationSettings, MarmotApp,
+    MarmotAppRuntime,
 };
 use serde_json::{Value, json};
 
@@ -250,12 +251,23 @@ fn current_time_ms() -> i64 {
 }
 
 fn chat_notification_plain(verb: &str, settings: &ChatNotificationSettings) -> String {
-    match settings.muted_until_ms {
+    let line = match settings.muted_until_ms {
         Some(until) if settings.muted => {
             format!("{} chat {} until {}", verb, settings.group_id_hex, until)
         }
         None if settings.muted => format!("{} chat {} forever", verb, settings.group_id_hex),
         _ => format!("{} chat {}", verb, settings.group_id_hex),
+    };
+    match settings.mode {
+        ChatNotificationMode::All => line,
+        ChatNotificationMode::DirectMentionsOnly => format!("{line} (direct mentions only)"),
+    }
+}
+
+fn chat_notification_mode_name(mode: ChatNotificationMode) -> &'static str {
+    match mode {
+        ChatNotificationMode::All => "all",
+        ChatNotificationMode::DirectMentionsOnly => "direct_mentions_only",
     }
 }
 
@@ -267,6 +279,7 @@ fn chat_notification_json(account_id: String, settings: ChatNotificationSettings
         "muted": settings.muted,
         "muted_until_ms": settings.muted_until_ms,
         "updated_at_ms": settings.updated_at_ms,
+        "mode": chat_notification_mode_name(settings.mode),
     })
 }
 
