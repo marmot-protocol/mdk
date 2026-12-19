@@ -35,14 +35,7 @@ fn refused_change(
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut engine = build_engine_with_storage(b"change-not-delivered", storage.clone());
     let (group_id, created) = engine
-        .create_group(CreateGroupRequest {
-            name: "not delivered".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("not delivered", vec![]))
         .unwrap();
     let SendResult::GroupCreated { pending, .. } = created else {
         panic!("create")

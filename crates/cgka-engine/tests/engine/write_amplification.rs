@@ -17,19 +17,17 @@
     reason = "tests read stored Group records directly to verify ReInit offer survival across reorg"
 )]
 
+use cgka_engine::Engine;
 use cgka_engine::canonicalization::{CanonicalizationPolicy, CanonicalizationState};
-use cgka_engine::feature_registry::FeatureRegistry;
 use cgka_engine::openmls_projection::{
     canonicalize_stored_openmls_messages, replay_openmls_messages,
 };
-use cgka_engine::{Engine, EngineBuilder};
 use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
-use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, RequirementLevel};
 use cgka_traits::engine::{CgkaEngine, CreateGroupRequest, SendIntent, SendResult};
 use cgka_traits::error::PeelerError;
 use cgka_traits::group::ReceivedReInitOffer;
 use cgka_traits::group_context::GroupContextSnapshot;
-use cgka_traits::ingest::{PeeledContent, PeeledMessage};
+use cgka_traits::ingest::PeeledMessage;
 use cgka_traits::peeler::TransportPeeler;
 use cgka_traits::storage::{
     DeferredPeelGeneration, DeferredPeelGenerationStorage, GroupStorage, MessageStorage,
@@ -42,74 +40,18 @@ use cgka_traits::types::{EpochId, GroupId, MemberId, MessageId};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use storage_sqlite::{
-    SqlCipherHardening, SqlCipherKey, SqliteAccountStorage, SqliteTimingOperation,
-    open_hardened_sqlcipher,
-};
+use storage_sqlite::{SqlCipherKey, SqliteAccountStorage, SqliteTimingOperation};
 
 use crate::support;
-use support::proof_signer;
 use support::raw_inbox::{join_raw, seal_and_bind};
-
-fn pad32(name: &[u8]) -> Vec<u8> {
-    use k256::schnorr::SigningKey;
-    use sha2::{Digest, Sha256};
-    let mut counter = 0u64;
-    loop {
-        let mut material = [0u8; 32];
-        let mut hasher = Sha256::new();
-        hasher.update(b"cgka-engine-test-identity-v1");
-        hasher.update(name);
-        hasher.update(counter.to_be_bytes());
-        material.copy_from_slice(&hasher.finalize());
-        if let Ok(sk) = SigningKey::from_slice(&material) {
-            return sk.verifying_key().to_bytes().to_vec();
-        }
-        counter += 1;
-    }
-}
+use support::{builder, evolution, group_request, open_observer, pad32, selfremove_registry};
 
 fn hash_id(bytes: &[u8]) -> MessageId {
     use sha2::{Digest, Sha256};
     MessageId::new(Sha256::digest(bytes)[..16].to_vec())
 }
 
-struct MockPeeler;
-
-impl TransportPeeler for MockPeeler {
-    fn peel_group_message(
-        &self,
-        msg: &cgka_traits::peeler::PreparedGroupMessage<'_>,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<PeeledMessage, PeelerError> {
-        Ok(PeeledMessage {
-            id: msg.message.id.clone(),
-            group_id: None,
-            sender: None,
-            content: PeeledContent::MlsMessage {
-                bytes: msg.message.payload.clone(),
-            },
-            origin: msg.message.clone(),
-        })
-    }
-
-    fn wrap_group_message(
-        &self,
-        payload: &EncryptedPayload,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<TransportMessage, PeelerError> {
-        Ok(TransportMessage {
-            id: hash_id(&payload.ciphertext),
-            payload: payload.ciphertext.clone(),
-            timestamp: Timestamp(0),
-            causal_deps: vec![],
-            source: TransportSource("write-amp-test".into()),
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: vec![],
-            },
-        })
-    }
-}
+const MOCK_PEELER: support::MockPeeler = support::MockPeeler::Unrouted("write-amp-test", hash_id);
 
 struct UnreadablePeeler;
 
@@ -127,21 +69,8 @@ impl TransportPeeler for UnreadablePeeler {
         payload: &EncryptedPayload,
         ctx: &GroupContextSnapshot,
     ) -> Result<TransportMessage, PeelerError> {
-        MockPeeler.wrap_group_message(payload, ctx)
+        MOCK_PEELER.wrap_group_message(payload, ctx)
     }
-}
-
-fn self_remove_registry() -> FeatureRegistry {
-    let mut registry = FeatureRegistry::new();
-    registry.register(
-        Feature("self-remove"),
-        CapabilityRequirement {
-            requires: Capability::Proposal(10),
-            level: RequirementLevel::Required,
-            description: "MIP-03",
-        },
-    );
-    registry
 }
 
 fn build_client(
@@ -149,11 +78,9 @@ fn build_client(
     storage: SqliteAccountStorage,
     peeler: Box<dyn TransportPeeler>,
 ) -> Engine<SqliteAccountStorage> {
-    EngineBuilder::new(storage)
+    builder(storage, name)
         .legacy_compatibility_profile()
-        .identity(pad32(name))
-        .account_identity_proof_signer(proof_signer(name))
-        .feature_registry(self_remove_registry())
+        .feature_registry(selfremove_registry())
         .peeler(peeler)
         .build()
         .expect("build engine")
@@ -168,13 +95,6 @@ fn route(msg: TransportMessage, group_id: &GroupId) -> TransportMessage {
             },
             ..msg
         },
-    }
-}
-
-fn evolution(result: SendResult) -> (TransportMessage, cgka_traits::engine_state::PendingStateRef) {
-    match result {
-        SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
-        other => panic!("expected GroupEvolution, got {other:?}"),
     }
 }
 
@@ -244,6 +164,55 @@ impl TxCounter {
     }
 }
 
+#[track_caller]
+fn create_trio(
+    alice: &mut Engine<SqliteAccountStorage>,
+    bob: &mut Engine<SqliteAccountStorage>,
+    carol: &mut Engine<SqliteAccountStorage>,
+    name: &str,
+    bob_seed: &[u8],
+    carol_seed: &[u8],
+) -> GroupId {
+    let bob_kp = bob.fresh_key_package().unwrap();
+    let carol_kp = carol.fresh_key_package().unwrap();
+    let (group_id, created) = alice
+        .create_group(CreateGroupRequest {
+            initial_admins: vec![bob.self_id()],
+            ..group_request(name, vec![bob_kp, carol_kp])
+        })
+        .unwrap();
+    let SendResult::GroupCreated { pending, welcomes } = created else {
+        panic!("expected GroupCreated");
+    };
+    let welcomes = seal_and_bind(alice, &welcomes);
+    alice.confirm_published(pending).unwrap();
+    join_raw(bob, welcome_for(&welcomes, bob_seed)).unwrap();
+    join_raw(carol, welcome_for(&welcomes, carol_seed)).unwrap();
+    group_id
+}
+
+#[track_caller]
+fn rival_updates(
+    alice: &mut Engine<SqliteAccountStorage>,
+    bob: &mut Engine<SqliteAccountStorage>,
+    group_id: &GroupId,
+) -> (TransportMessage, TransportMessage) {
+    let (alice_commit, _) = evolution(
+        alice
+            .send(SendIntent::SelfUpdate {
+                group_id: group_id.clone(),
+            })
+            .unwrap(),
+    );
+    let (bob_commit, _) = evolution(
+        bob.send(SendIntent::SelfUpdate {
+            group_id: group_id.clone(),
+        })
+        .unwrap(),
+    );
+    (alice_commit, bob_commit)
+}
+
 #[test]
 fn phase1_clean_commit_and_app_send_minimize_snapshots_and_transactions() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -253,27 +222,20 @@ fn phase1_clean_commit_and_app_send_minimize_snapshots_and_transactions() {
 
     let alice_storage = SqliteAccountStorage::open_encrypted(&alice_path, &key).expect("alice db");
     let bob_storage = SqliteAccountStorage::open_encrypted(&bob_path, &key).expect("bob db");
-    let mut alice = build_client(b"alice-p1", alice_storage.clone(), Box::new(MockPeeler));
-    let mut bob = build_client(b"bob-p1", bob_storage.clone(), Box::new(MockPeeler));
-    let (mut carol, _) = (
-        build_client(
-            b"carol-p1",
-            SqliteAccountStorage::in_memory_for_test().unwrap(),
-            Box::new(MockPeeler),
-        ),
-        (),
+    let mut alice = build_client(b"alice-p1", alice_storage.clone(), Box::new(MOCK_PEELER));
+    let mut bob = build_client(b"bob-p1", bob_storage.clone(), Box::new(MOCK_PEELER));
+    let mut carol = build_client(
+        b"carol-p1",
+        SqliteAccountStorage::in_memory_for_test().unwrap(),
+        Box::new(MOCK_PEELER),
     );
 
     let bob_kp = bob.fresh_key_package().expect("bob kp");
     let carol_kp = carol.fresh_key_package().expect("carol kp");
     let (group_id, created) = alice
         .create_group(CreateGroupRequest {
-            name: "phase1".into(),
-            description: String::new(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
             initial_admins: vec![bob.self_id()],
+            ..group_request("phase1", vec![bob_kp, carol_kp])
         })
         .expect("create group");
     let SendResult::GroupCreated { pending, welcomes } = created else {
@@ -298,12 +260,10 @@ fn phase1_clean_commit_and_app_send_minimize_snapshots_and_transactions() {
             .contains(&"openmls-retained-anchor-1".to_string())
     );
 
-    let alice_obs = rusqlite::Connection::open(&alice_path).unwrap();
-    open_hardened_sqlcipher(&alice_obs, &key, SqlCipherHardening::live_cache()).unwrap();
+    let alice_obs = open_observer(&alice_path, &key);
     install_snapshot_audit_log(&alice_obs);
 
-    let bob_obs = rusqlite::Connection::open(&bob_path).unwrap();
-    open_hardened_sqlcipher(&bob_obs, &key, SqlCipherHardening::live_cache()).unwrap();
+    let bob_obs = open_observer(&bob_path, &key);
     install_snapshot_audit_log(&bob_obs);
 
     let alice_tx = TxCounter::attach(&alice_storage);
@@ -493,50 +453,27 @@ fn phase1_read_only_branch_probes_write_zero_snapshots_and_zero_commits() {
     let mut alice = build_client(
         b"alice-probe",
         SqliteAccountStorage::in_memory_for_test().unwrap(),
-        Box::new(MockPeeler),
+        Box::new(MOCK_PEELER),
     );
     let mut bob = build_client(
         b"bob-probe",
         SqliteAccountStorage::in_memory_for_test().unwrap(),
-        Box::new(MockPeeler),
+        Box::new(MOCK_PEELER),
     );
     let carol_storage = SqliteAccountStorage::open_encrypted(&carol_path, &key).expect("carol db");
-    let mut carol = build_client(b"carol-probe", carol_storage.clone(), Box::new(MockPeeler));
+    let mut carol = build_client(b"carol-probe", carol_storage.clone(), Box::new(MOCK_PEELER));
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "probe-zero".into(),
-            description: String::new(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![bob.self_id()],
-        })
-        .unwrap();
-    let SendResult::GroupCreated { pending, welcomes } = created else {
-        panic!("expected GroupCreated");
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"bob-probe")).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol-probe")).unwrap();
+    let group_id = create_trio(
+        &mut alice,
+        &mut bob,
+        &mut carol,
+        "probe-zero",
+        b"bob-probe",
+        b"carol-probe",
+    );
 
     // Create rival commits from epoch 1; Carol applies Alice's and buffers Bob's.
-    let (alice_commit, _) = evolution(
-        alice
-            .send(SendIntent::SelfUpdate {
-                group_id: group_id.clone(),
-            })
-            .unwrap(),
-    );
-    let (bob_commit, _) = evolution(
-        bob.send(SendIntent::SelfUpdate {
-            group_id: group_id.clone(),
-        })
-        .unwrap(),
-    );
+    let (alice_commit, bob_commit) = rival_updates(&mut alice, &mut bob, &group_id);
     carol
         .buffer_openmls_convergence_message_at(&group_id, route(alice_commit, &group_id), 1_000)
         .unwrap();
@@ -590,8 +527,7 @@ fn phase1_read_only_branch_probes_write_zero_snapshots_and_zero_commits() {
     // First sweep normalizes the row's deferred metadata; second runs full
     // branch-probe + past-peel derivation. Forbid ANY write to
     // `cgka_group_snapshots` across both.
-    let observer = rusqlite::Connection::open(&carol_path).unwrap();
-    open_hardened_sqlcipher(&observer, &key, SqlCipherHardening::live_cache()).unwrap();
+    let observer = open_observer(&carol_path, &key);
     observer
         .execute_batch(
             "CREATE TRIGGER forbid_probe_snap_ins BEFORE INSERT ON cgka_group_snapshots
@@ -624,36 +560,44 @@ fn phase1_read_only_branch_probes_write_zero_snapshots_and_zero_commits() {
     let mls_gen_before = carol_storage.mls_write_generation();
     let group_gen_before = carol_storage.mls_group_write_generation(&group_id);
 
+    let assert_read_only = |probe: &str| {
+        assert_eq!(
+            data_version(),
+            ver_before_probes,
+            "{probe} must perform zero SQLite commits"
+        );
+        assert_eq!(
+            carol_storage.total_changes_for_test().unwrap(),
+            changes_before_probes,
+            "{probe} must execute zero SQLite DML (total_changes)"
+        );
+        assert_eq!(
+            wal_len(),
+            wal_before_probes,
+            "{probe} must cause zero WAL frame growth"
+        );
+        assert_eq!(
+            carol_tx.take(),
+            0,
+            "{probe} must acquire zero SQLite write transactions"
+        );
+        assert_eq!(
+            carol_storage.mls_write_generation(),
+            mls_gen_before,
+            "{probe} must not advance mls_write_generation"
+        );
+        assert_eq!(
+            carol_storage.mls_group_write_generation(&group_id),
+            group_gen_before,
+            "{probe} must not advance mls_group_write_generation"
+        );
+    };
     let _ = replay_openmls_messages(
         &carol_storage,
         &group_id,
         std::slice::from_ref(&deferred_for_probe),
     );
-    assert_eq!(
-        data_version(),
-        ver_before_probes,
-        "contained replay probe must perform zero SQLite commits"
-    );
-    assert_eq!(
-        carol_storage.total_changes_for_test().unwrap(),
-        changes_before_probes,
-        "contained replay probe must execute zero SQLite DML (total_changes)"
-    );
-    assert_eq!(
-        wal_len(),
-        wal_before_probes,
-        "contained replay probe must cause zero WAL frame growth"
-    );
-    assert_eq!(
-        carol_tx.take(),
-        0,
-        "contained replay probe must acquire zero SQLite write transactions"
-    );
-    assert_eq!(carol_storage.mls_write_generation(), mls_gen_before);
-    assert_eq!(
-        carol_storage.mls_group_write_generation(&group_id),
-        group_gen_before
-    );
+    assert_read_only("contained replay probe");
 
     let policy = CanonicalizationPolicy::default();
     let canon_result = canonicalize_stored_openmls_messages(
@@ -671,31 +615,7 @@ fn phase1_read_only_branch_probes_write_zero_snapshots_and_zero_commits() {
     )
     .expect("retained-anchor canonicalization probe must succeed with zero snapshot writes");
     assert_eq!(canon_result.selected_tip, Some(2));
-    assert_eq!(
-        data_version(),
-        ver_before_probes,
-        "retained-anchor canonicalization probe must perform zero SQLite commits"
-    );
-    assert_eq!(
-        carol_storage.total_changes_for_test().unwrap(),
-        changes_before_probes,
-        "retained-anchor canonicalization probe must execute zero SQLite DML (total_changes)"
-    );
-    assert_eq!(
-        wal_len(),
-        wal_before_probes,
-        "retained-anchor canonicalization probe must cause zero WAL frame growth"
-    );
-    assert_eq!(
-        carol_tx.take(),
-        0,
-        "retained-anchor canonicalization probe must acquire zero SQLite write transactions"
-    );
-    assert_eq!(carol_storage.mls_write_generation(), mls_gen_before);
-    assert_eq!(
-        carol_storage.mls_group_write_generation(&group_id),
-        group_gen_before
-    );
+    assert_read_only("retained-anchor canonicalization probe");
     carol_storage.set_timing_observer(None);
 
     // 2. Full deferred-peel sweeps (branch-probe + past-peel derivation) must
@@ -719,23 +639,16 @@ fn phase1_read_only_branch_probes_write_zero_snapshots_and_zero_commits() {
     let mut alice_disk = build_client(
         b"alice-measure",
         alice_disk_storage.clone(),
-        Box::new(MockPeeler),
+        Box::new(MOCK_PEELER),
     );
     let mut dave = build_client(
         b"dave-measure",
         SqliteAccountStorage::in_memory_for_test().unwrap(),
-        Box::new(MockPeeler),
+        Box::new(MOCK_PEELER),
     );
     let bob_kp2 = bob.fresh_key_package().unwrap();
     let (measure_gid, created2) = alice_disk
-        .create_group(CreateGroupRequest {
-            name: "measure-zero".into(),
-            description: String::new(),
-            members: vec![bob_kp2],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("measure-zero", vec![bob_kp2]))
         .unwrap();
     let SendResult::GroupCreated { pending: p2, .. } = created2 else {
         panic!("expected GroupCreated");
@@ -743,8 +656,7 @@ fn phase1_read_only_branch_probes_write_zero_snapshots_and_zero_commits() {
     alice_disk.confirm_published(p2).unwrap();
     let dave_kp = dave.fresh_key_package().unwrap();
 
-    let alice_obs = rusqlite::Connection::open(&alice_path).unwrap();
-    open_hardened_sqlcipher(&alice_obs, &key, SqlCipherHardening::live_cache()).unwrap();
+    let alice_obs = open_observer(&alice_path, &key);
     let alice_wal = std::path::PathBuf::from(format!("{}-wal", alice_path.display()));
     let alice_tx = TxCounter::attach(&alice_disk_storage);
     alice_tx.take();
@@ -794,21 +706,14 @@ fn phase1_app_message_at_epoch_refreshes_leaving_anchor_ratchet_state() {
     let mut alice = build_client(
         b"alice-ratchet",
         SqliteAccountStorage::in_memory_for_test().unwrap(),
-        Box::new(MockPeeler),
+        Box::new(MOCK_PEELER),
     );
     let bob_storage = SqliteAccountStorage::open_encrypted(&bob_path, &key).expect("bob db");
-    let mut bob = build_client(b"bob-ratchet", bob_storage.clone(), Box::new(MockPeeler));
+    let mut bob = build_client(b"bob-ratchet", bob_storage.clone(), Box::new(MOCK_PEELER));
 
     let bob_kp = bob.fresh_key_package().unwrap();
     let (group_id, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "ratchet-anchor".into(),
-            description: String::new(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("ratchet-anchor", vec![bob_kp]))
         .unwrap();
     let SendResult::GroupCreated { pending, welcomes } = created else {
         panic!("expected GroupCreated");
@@ -822,8 +727,7 @@ fn phase1_app_message_at_epoch_refreshes_leaving_anchor_ratchet_state() {
         .unwrap()
         .expect("epoch-1 anchor exists on join");
 
-    let bob_obs = rusqlite::Connection::open(&bob_path).unwrap();
-    open_hardened_sqlcipher(&bob_obs, &key, SqlCipherHardening::live_cache()).unwrap();
+    let bob_obs = open_observer(&bob_path, &key);
     install_snapshot_audit_log(&bob_obs);
 
     // Alice sends an application message at epoch 1; Bob processes it via
@@ -891,12 +795,12 @@ fn phase1_reinit_offer_at_clean_epoch_survives_clean_commit_and_rival_reorg() {
     let first = build_client(
         b"reinit-admin-a",
         SqliteAccountStorage::in_memory_for_test().unwrap(),
-        Box::new(MockPeeler),
+        Box::new(MOCK_PEELER),
     );
     let second = build_client(
         b"reinit-admin-b",
         SqliteAccountStorage::in_memory_for_test().unwrap(),
-        Box::new(MockPeeler),
+        Box::new(MOCK_PEELER),
     );
     let (mut alice, mut bob, bob_seed) = if first.self_id().as_slice() > second.self_id().as_slice()
     {
@@ -910,27 +814,20 @@ fn phase1_reinit_offer_at_clean_epoch_survives_clean_commit_and_rival_reorg() {
     let carol_path = dir.path().join("carol-reinit.sqlite3");
     let key = SqlCipherKey::new("phase1-reinit-key").expect("key");
     let carol_storage = SqliteAccountStorage::open_encrypted(&carol_path, &key).expect("carol db");
-    let mut carol = build_client(b"carol-reinit", carol_storage.clone(), Box::new(MockPeeler));
+    let mut carol = build_client(
+        b"carol-reinit",
+        carol_storage.clone(),
+        Box::new(MOCK_PEELER),
+    );
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "reinit-anchor".into(),
-            description: String::new(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![bob.self_id()],
-        })
-        .unwrap();
-    let SendResult::GroupCreated { pending, welcomes } = created else {
-        panic!("expected GroupCreated");
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, bob_seed)).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol-reinit")).unwrap();
+    let group_id = create_trio(
+        &mut alice,
+        &mut bob,
+        &mut carol,
+        "reinit-anchor",
+        bob_seed,
+        b"carol-reinit",
+    );
 
     // Record a ReInit offer on Carol's live Group record at epoch 1 AFTER
     // `openmls-retained-anchor-1` already exists (matching direct ingest of
@@ -959,19 +856,7 @@ fn phase1_reinit_offer_at_clean_epoch_survives_clean_commit_and_rival_reorg() {
     carol_storage.put_group_keeping_roster(&live_group).unwrap();
 
     // Alice and Bob each author a clean commit from epoch 1.
-    let (alice_commit, _) = evolution(
-        alice
-            .send(SendIntent::SelfUpdate {
-                group_id: group_id.clone(),
-            })
-            .unwrap(),
-    );
-    let (bob_commit, _) = evolution(
-        bob.send(SendIntent::SelfUpdate {
-            group_id: group_id.clone(),
-        })
-        .unwrap(),
-    );
+    let (alice_commit, bob_commit) = rival_updates(&mut alice, &mut bob, &group_id);
 
     // Carol applies Alice's clean commit (epoch 1 -> 2), leaving epoch 1 with
     // the ReInit offer on her group record.

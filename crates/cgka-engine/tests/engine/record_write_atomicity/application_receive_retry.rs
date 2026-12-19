@@ -4,8 +4,7 @@ use super::*;
 use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
 use cgka_traits::message::StoredMessagePayload;
 use rusqlite::{Connection, OptionalExtension, types::Value};
-use sha2::{Digest, Sha256};
-use storage_sqlite::{SqlCipherHardening, SqlCipherKey, open_hardened_sqlcipher};
+use storage_sqlite::SqlCipherKey;
 
 fn recording_client(
     id: &[u8],
@@ -24,12 +23,10 @@ fn recording_client(
         },
     )
     .unwrap();
-    EngineBuilder::new(storage)
+    builder(storage, id)
         .legacy_compatibility_profile()
-        .identity(pad32(id))
-        .account_identity_proof_signer(proof_signer(id))
         .feature_registry(selfremove_registry())
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(MOCK_PEELER))
         .recorder(Box::new(recorder))
         .build()
         .unwrap()
@@ -109,21 +106,7 @@ fn application(
     let SendResult::ApplicationMessage { msg, .. } = result else {
         panic!("expected a same-epoch application, got {result:?}");
     };
-    (
-        TransportMessage {
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: group_id.as_slice().to_vec(),
-            },
-            ..msg
-        },
-        payload,
-    )
-}
-
-fn open_observer(path: &std::path::Path, key: &SqlCipherKey) -> Connection {
-    let connection = Connection::open(path).unwrap();
-    open_hardened_sqlcipher(&connection, key, SqlCipherHardening::live_cache()).unwrap();
-    connection
+    (routed(msg, group_id), payload)
 }
 
 fn mls_rows(connection: &Connection, group_id: &GroupId) -> Vec<Vec<Value>> {
@@ -152,7 +135,7 @@ fn observe(
     message: &TransportMessage,
     before_mls: &[Vec<Value>],
 ) {
-    let id = MessageId::new(Sha256::digest(&message.payload).to_vec());
+    let id = sha256_id(&message.payload);
     // Read the complete stored row on a distinct SQL connection, including
     // the legacy slot and the authoritative scalar/payload columns.
     let row: Option<Vec<Value>> = connection
@@ -254,14 +237,7 @@ fn direct_application_recovers_after_pending_output_write_failure() {
     let mut bob = recording_client(b"bob-receive-output", storage.clone(), &audit_path);
     let bob_kp = bob.fresh_key_package().unwrap();
     let (group_id, result) = alice
-        .create_group(CreateGroupRequest {
-            name: "receive output atomicity".into(),
-            description: String::new(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("receive output atomicity", vec![bob_kp]))
         .unwrap();
     let SendResult::GroupCreated { pending, welcomes } = result else {
         panic!("expected GroupCreated, got {result:?}");
@@ -280,7 +256,7 @@ fn direct_application_recovers_after_pending_output_write_failure() {
     // A real peer application proves the fixture and the pending-output path
     // work before the single targeted write is refused.
     let (healthy, healthy_payload) = application(&mut alice, &group_id, "healthy control");
-    let healthy_id = MessageId::new(Sha256::digest(&healthy.payload).to_vec());
+    let healthy_id = sha256_id(&healthy.payload);
     assert!(matches!(
         bob.ingest(healthy).unwrap(),
         IngestOutcome::Processed
@@ -307,7 +283,7 @@ fn direct_application_recovers_after_pending_output_write_failure() {
     assert_received_transitions(&audit_path, &healthy_id);
 
     let (original, payload) = application(&mut alice, &group_id, "recover this original");
-    let content_id = MessageId::new(Sha256::digest(&original.payload).to_vec());
+    let content_id = sha256_id(&original.payload);
     let before_mls = mls_rows(&observer, &group_id);
     assert!(
         !before_mls.is_empty(),
@@ -473,24 +449,15 @@ fn sent_message_audit_waits_for_both_durable_rows() {
     let key = SqlCipherKey::raw([0x52; 32]);
     let storage = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
     let mut alice = recording_client(b"alice-sent-audit", storage.clone(), &audit_path);
-    let (group, result) = alice
-        .create_group(CreateGroupRequest {
-            name: "sent audit atomicity".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let SendResult::GroupCreated { pending, .. } = result else {
-        panic!("expected a legacy founding commit");
-    };
-    alice.confirm_published(pending).unwrap();
+    let group = create_solo(
+        &mut alice,
+        "sent audit atomicity",
+        "expected a legacy founding commit",
+    );
     let observer = open_observer(&path, &key);
 
     let (control, _) = application(&mut alice, &group, "healthy sent control");
-    let control_content = MessageId::new(Sha256::digest(&control.payload).to_vec());
+    let control_content = sha256_id(&control.payload);
     assert_ne!(control.id, control_content, "exercise two distinct rows");
     for id in [&control.id, &control_content] {
         let rows = audit_transitions(&audit_path, id);
@@ -552,7 +519,7 @@ fn sent_message_audit_waits_for_both_durable_rows() {
         .execute_batch("DROP TRIGGER fail_second_sent_row")
         .unwrap();
     let (retry, _) = application(&mut alice, &group, "retry this sent event");
-    let retry_content = MessageId::new(Sha256::digest(&retry.payload).to_vec());
+    let retry_content = sha256_id(&retry.payload);
     assert_ne!(retry.id, retry_content);
     for id in [&retry.id, &retry_content] {
         let rows = audit_transitions(&audit_path, id);
@@ -610,7 +577,7 @@ fn sent_message_audit_waits_for_both_durable_rows() {
             let SendResult::ApplicationMessage { msg, .. } = sent else {
                 panic!("expected an application send inside the outer transaction");
             };
-            let content_id = MessageId::new(Sha256::digest(&msg.payload).to_vec());
+            let content_id = sha256_id(&msg.payload);
             assert_ne!(msg.id, content_id);
             for id in [&msg.id, &content_id] {
                 assert!(audit_transitions(&audit_path, id).is_empty());
@@ -668,14 +635,10 @@ fn welcome_state_audit_waits_for_the_callers_outermost_transaction() {
     let mut alice = recording_client(b"alice-outer-audit", storage.clone(), &audit_path);
     let mut bob = build_selfremove_client(b"bob-outer-audit");
     let (group, result) = alice
-        .create_group(CreateGroupRequest {
-            name: "outer audit unit".into(),
-            description: String::new(),
-            members: vec![bob.fresh_key_package().unwrap()],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request(
+            "outer audit unit",
+            vec![bob.fresh_key_package().unwrap()],
+        ))
         .unwrap();
     let SendResult::GroupCreated { pending, welcomes } = result else {
         panic!("expected a legacy founding Welcome");

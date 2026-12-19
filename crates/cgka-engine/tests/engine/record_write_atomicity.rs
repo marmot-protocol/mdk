@@ -15,11 +15,10 @@
     reason = "tests read stored records directly to assert what the engine persisted"
 )]
 
-use cgka_engine::feature_registry::FeatureRegistry;
+use cgka_engine::RollbackPass;
 use cgka_engine::openmls_projection::OpenMlsProjectionError;
-use cgka_engine::{EngineBuilder, RollbackPass};
 use cgka_traits::OutboundFanout;
-use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, RequirementLevel};
+use cgka_traits::capabilities::{CapabilityRequirement, Feature};
 use cgka_traits::engine::{
     CgkaEngine, CommitOrderingKey, CommitOrderingPriority, CreateGroupRequest, GroupEvent,
     SendIntent, SendResult,
@@ -27,7 +26,7 @@ use cgka_traits::engine::{
 use cgka_traits::error::{EngineError, PeelerError};
 use cgka_traits::group::{Group, Member};
 use cgka_traits::group_context::GroupContextSnapshot;
-use cgka_traits::ingest::{IngestOutcome, InputRejectionCategory, PeeledContent, PeeledMessage};
+use cgka_traits::ingest::{IngestOutcome, InputRejectionCategory, PeeledMessage};
 use cgka_traits::message::{MessageRecord, MessageState};
 use cgka_traits::peeler::TransportPeeler;
 use cgka_traits::storage::{
@@ -47,6 +46,10 @@ use cgka_traits::transport::{
 };
 use cgka_traits::types::{Backend, EpochId, GroupId, MemberId, MessageId};
 use cgka_traits::welcome::PendingWelcome;
+use cgka_traits::{
+    TransportEndpoint, TransportEndpointFailure, TransportEndpointFailureKind,
+    TransportPublishRequest, TransportPublishTarget,
+};
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -57,26 +60,8 @@ mod application_receive_retry;
 #[path = "record_write_atomicity/convergence_pass_retry.rs"]
 mod convergence_pass_retry;
 use crate::support;
-use support::proof_signer;
 use support::raw_inbox::{join_raw, seal_and_bind};
-
-fn pad32(name: &[u8]) -> Vec<u8> {
-    use k256::schnorr::SigningKey;
-    use sha2::{Digest, Sha256};
-    let mut counter = 0u64;
-    loop {
-        let mut material = [0u8; 32];
-        let mut hasher = Sha256::new();
-        hasher.update(b"cgka-engine-test-identity-v1");
-        hasher.update(name);
-        hasher.update(counter.to_be_bytes());
-        material.copy_from_slice(&hasher.finalize());
-        if let Ok(sk) = SigningKey::from_slice(&material) {
-            return sk.verifying_key().to_bytes().to_vec();
-        }
-        counter += 1;
-    }
-}
+use support::{builder, group_request, open_observer, routed, selfremove_registry, sha256_id};
 
 /// Hex form of a group message's content-derived dedup id, for comparing
 /// against canonicalization-result message ids. Under the pass-through
@@ -86,98 +71,13 @@ fn content_hex(msg: &TransportMessage) -> String {
     hex::encode(Sha256::digest(&msg.payload))
 }
 
-fn hash_id(bytes: &[u8]) -> MessageId {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut h = DefaultHasher::new();
-    bytes.hash(&mut h);
-    MessageId::new(h.finish().to_be_bytes().to_vec())
-}
-
-struct MockPeeler;
-
-impl TransportPeeler for MockPeeler {
-    fn peel_group_message(
-        &self,
-        msg: &cgka_traits::peeler::PreparedGroupMessage<'_>,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<PeeledMessage, PeelerError> {
-        Ok(PeeledMessage {
-            id: msg.message.id.clone(),
-            group_id: None,
-            sender: None,
-            content: PeeledContent::MlsMessage {
-                bytes: msg.message.payload.clone(),
-            },
-            origin: msg.message.clone(),
-        })
-    }
-
-    fn wrap_group_message(
-        &self,
-        payload: &EncryptedPayload,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<TransportMessage, PeelerError> {
-        Ok(TransportMessage {
-            id: hash_id(&payload.ciphertext),
-            payload: payload.ciphertext.clone(),
-            timestamp: Timestamp(0),
-            causal_deps: vec![],
-            source: TransportSource("record-write-atomicity".into()),
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: vec![],
-            },
-        })
-    }
-}
+const MOCK_PEELER: support::MockPeeler =
+    support::MockPeeler::Unrouted("record-write-atomicity", support::hash_id);
 
 /// Outbound peeler whose transport id is already the content-derived id.
 /// This exercises the single-row idempotency path in sent-message persistence.
-struct ContentIdPeeler;
-
-impl TransportPeeler for ContentIdPeeler {
-    fn peel_group_message(
-        &self,
-        msg: &cgka_traits::peeler::PreparedGroupMessage<'_>,
-        ctx: &GroupContextSnapshot,
-    ) -> Result<PeeledMessage, PeelerError> {
-        MockPeeler.peel_group_message(msg, ctx)
-    }
-
-    fn wrap_group_message(
-        &self,
-        payload: &EncryptedPayload,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<TransportMessage, PeelerError> {
-        use sha2::{Digest, Sha256};
-
-        Ok(TransportMessage {
-            id: MessageId::new(Sha256::digest(&payload.ciphertext).to_vec()),
-            payload: payload.ciphertext.clone(),
-            timestamp: Timestamp(0),
-            causal_deps: vec![],
-            source: TransportSource("leave-content-id".into()),
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: vec![],
-            },
-        })
-    }
-}
-
-/// Feature registry advertising MIP-03 SelfRemove so the auto-committer fires
-/// on a peer's leave proposal.
-fn selfremove_registry() -> FeatureRegistry {
-    let mut r = FeatureRegistry::new();
-    r.register(
-        Feature("self-remove"),
-        CapabilityRequirement {
-            requires: Capability::Proposal(10),
-            level: RequirementLevel::Required,
-            description: "MIP-03",
-        },
-    );
-    r
-}
+const CONTENT_ID_PEELER: support::MockPeeler =
+    support::MockPeeler::Unrouted("leave-content-id", sha256_id);
 
 /// Shared, arm-able fault switch: while armed, the next `put_group` fails
 /// with `StorageError::Busy` once per armed count, then disarms.
@@ -395,6 +295,27 @@ struct FaultStorage {
     /// Faults `list_messages`, the scan a Cancel of a blocked leave reads
     /// before its one durable step.
     message_list_fault: LeaveWriteFault,
+}
+
+impl FaultStorage {
+    fn new(inner: SqliteAccountStorage) -> Self {
+        Self {
+            inner,
+            fault: PutGroupFault::default(),
+            leave_write_fault: LeaveWriteFault::default(),
+            intent_write_fault: LeaveWriteFault::default(),
+            failed_state_fault: FailedStateWriteFault::default(),
+            release_fault: LeaveWriteFault::default(),
+            preparation_delay: PreparationDelay::default(),
+            deferred_usage_read_fault: DeferredUsageReadFault::default(),
+            retained_anchor_rewinds: RetainedAnchorRewindCounter::default(),
+            apply_snapshots: ApplySnapshotCounter::default(),
+            termination_fault: LeaveWriteFault::default(),
+            post_commit_disband_read_fault: LeaveWriteFault::default(),
+            deferred_release_read_fault: DeferredReleaseReadFault::default(),
+            message_list_fault: LeaveWriteFault::default(),
+        }
+    }
 }
 
 impl CommittedRosterStorage for FaultStorage {
@@ -1258,27 +1179,17 @@ fn build_counted_fault_selfremove_client(
 ) -> (cgka_engine::Engine<FaultStorage>, SqliteAccountStorage) {
     let inner = SqliteAccountStorage::in_memory_for_test().unwrap();
     let handle = inner.clone();
-    let builder = EngineBuilder::new(FaultStorage {
-        inner,
-        fault,
-        leave_write_fault: LeaveWriteFault::default(),
-        intent_write_fault: LeaveWriteFault::default(),
-        failed_state_fault: FailedStateWriteFault::default(),
-        release_fault: LeaveWriteFault::default(),
-        preparation_delay: PreparationDelay::default(),
-        deferred_usage_read_fault: DeferredUsageReadFault::default(),
-        retained_anchor_rewinds: RetainedAnchorRewindCounter::default(),
-        apply_snapshots,
-        termination_fault: LeaveWriteFault::default(),
-        post_commit_disband_read_fault: LeaveWriteFault::default(),
-        deferred_release_read_fault: DeferredReleaseReadFault::default(),
-        message_list_fault: LeaveWriteFault::default(),
-    })
+    let builder = builder(
+        FaultStorage {
+            fault,
+            apply_snapshots,
+            ..FaultStorage::new(inner)
+        },
+        id,
+    )
     .legacy_compatibility_profile()
-    .identity(pad32(id))
-    .account_identity_proof_signer(proof_signer(id))
     .feature_registry(selfremove_registry())
-    .peeler(Box::new(MockPeeler));
+    .peeler(Box::new(MOCK_PEELER));
     let engine = match clock {
         Some(clock) => builder.convergence_clock(clock),
         None => builder,
@@ -1318,6 +1229,76 @@ fn ring_oldest_raw_id(handle: &SqliteAccountStorage, group_id: &GroupId) -> Mess
         .id
 }
 
+#[track_caller]
+fn create_solo<S: StorageProvider + 'static>(
+    engine: &mut cgka_engine::Engine<S>,
+    name: impl Into<String>,
+    expected: &str,
+) -> GroupId {
+    let (id, created) = engine.create_group(group_request(name, vec![])).unwrap();
+    let SendResult::GroupCreated { pending, .. } = created else {
+        panic!("{expected}")
+    };
+    engine.confirm_published(pending).unwrap();
+    id
+}
+
+#[track_caller]
+fn join_legacy_pair<A: StorageProvider + 'static, B: StorageProvider + 'static>(
+    alice: &mut cgka_engine::Engine<A>,
+    bob: &mut cgka_engine::Engine<B>,
+    name: &str,
+    co_admin: bool,
+) -> GroupId {
+    let mut request = group_request(name, vec![bob.fresh_key_package().unwrap()]);
+    if co_admin {
+        request.initial_admins.push(bob.self_id());
+    }
+    let (id, created) = alice.create_group(request).unwrap();
+    let SendResult::GroupCreated { pending, welcomes } = created else {
+        panic!("expected GroupCreated, got {created:?}")
+    };
+    support::confirm_and_join(alice, bob, pending, &welcomes);
+    id
+}
+
+#[track_caller]
+fn stage_bob_removal(
+    alice: &mut cgka_engine::Engine<SqliteAccountStorage>,
+    bob: &cgka_engine::Engine<FaultStorage>,
+    group_id: &GroupId,
+) -> SendResult {
+    alice
+        .send(SendIntent::RemoveMembers {
+            group_id: group_id.clone(),
+            members: vec![bob.self_id()],
+        })
+        .unwrap()
+}
+
+fn fill_removed_ring(
+    alice: &mut cgka_engine::Engine<SqliteAccountStorage>,
+    bob: &mut cgka_engine::Engine<FaultStorage>,
+    bob_handle: &SqliteAccountStorage,
+    name: &str,
+) -> GroupId {
+    let group_id = join_legacy_pair(alice, bob, name, false);
+    let (msg, pending) = support::evolution(stage_bob_removal(alice, bob, &group_id));
+    alice.confirm_published(pending).unwrap();
+    let removal = routed(msg, &group_id);
+    alice.drain_events();
+    bob.ingest(removal).unwrap();
+    bob.converge_stored_openmls_messages_at(&group_id, 1_000_000)
+        .unwrap();
+    bob.drain_events();
+    assert!(bob_handle.get_group(&group_id).unwrap().removed);
+    // Fill the ring exactly to the bound: still no eviction owed.
+    while ring_raw_rows(bob_handle, &group_id) < REMOVED_RING_BOUND {
+        bob.ingest(next_routed_commit(alice, &group_id)).unwrap();
+    }
+    group_id
+}
+
 /// One more commit from `alice`, routed for group ingestion.
 fn next_routed_commit(
     alice: &mut cgka_engine::Engine<SqliteAccountStorage>,
@@ -1335,12 +1316,7 @@ fn next_routed_commit(
         }
         other => panic!("expected GroupEvolution, got {other:?}"),
     };
-    TransportMessage {
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-        ..msg
-    }
+    routed(msg, group_id)
 }
 
 /// Making room and inserting are one durable unit.
@@ -1354,71 +1330,14 @@ fn next_routed_commit(
 #[test]
 fn a_failed_ring_insert_rolls_back_the_room_it_made() {
     let insert_fault = LeaveWriteFault::default();
-    let mut alice = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
-        .legacy_compatibility_profile()
-        .identity(pad32(b"ring-insert-alice"))
-        .account_identity_proof_signer(proof_signer(b"ring-insert-alice"))
-        .feature_registry(selfremove_registry())
-        .peeler(Box::new(MockPeeler))
-        .build()
-        .unwrap();
+    let mut alice = build_selfremove_client(b"ring-insert-alice");
     let (mut bob, bob_handle) = build_release_fault_client(
         b"ring-insert-bob",
         LeaveWriteFault::default(),
         insert_fault.clone(),
     );
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "ring-insert".into(),
-            description: String::new(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let welcome = match create {
-        SendResult::GroupCreated { pending, welcomes } => {
-            let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).unwrap();
-            welcomes.remove(0)
-        }
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    join_raw(&mut bob, welcome).unwrap();
-
-    let removal = match alice
-        .send(SendIntent::RemoveMembers {
-            group_id: group_id.clone(),
-            members: vec![bob.self_id()],
-        })
-        .unwrap()
-    {
-        SendResult::GroupEvolution { msg, pending, .. } => {
-            alice.confirm_published(pending).unwrap();
-            msg
-        }
-        other => panic!("expected GroupEvolution, got {other:?}"),
-    };
-    alice.drain_events();
-    bob.ingest(TransportMessage {
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-        ..removal
-    })
-    .unwrap();
-    bob.converge_stored_openmls_messages_at(&group_id, 1_000_000)
-        .unwrap();
-    bob.drain_events();
-    assert!(bob_handle.get_group(&group_id).unwrap().removed);
-
-    while ring_raw_rows(&bob_handle, &group_id) < REMOVED_RING_BOUND {
-        let routed = next_routed_commit(&mut alice, &group_id);
-        bob.ingest(routed).unwrap();
-    }
+    let group_id = fill_removed_ring(&mut alice, &mut bob, &bob_handle, "ring-insert");
     let oldest = ring_oldest_raw_id(&bob_handle, &group_id);
 
     // The ring is full, so this delivery owes an eviction before its insert.
@@ -1443,14 +1362,7 @@ fn a_failed_ring_insert_rolls_back_the_room_it_made() {
 
     // Reopen over the same storage: durable state is the only witness left.
     drop(bob);
-    let mut reopened = EngineBuilder::new(bob_handle.clone())
-        .legacy_compatibility_profile()
-        .identity(pad32(b"ring-insert-bob"))
-        .account_identity_proof_signer(proof_signer(b"ring-insert-bob"))
-        .feature_registry(selfremove_registry())
-        .peeler(Box::new(MockPeeler))
-        .build()
-        .unwrap();
+    let mut reopened = build_selfremove_client_on_storage(b"ring-insert-bob", bob_handle.clone());
     reopened.hydrate_all_stored_groups().unwrap();
     reopened.drain_events();
 
@@ -1487,140 +1399,24 @@ fn a_failed_ring_insert_rolls_back_the_room_it_made() {
 #[test]
 fn a_failed_ring_eviction_drops_the_new_message_and_keeps_the_bound() {
     let release_fault = LeaveWriteFault::default();
-    let mut alice = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
-        .legacy_compatibility_profile()
-        .identity(pad32(b"ring-evict-alice"))
-        .account_identity_proof_signer(proof_signer(b"ring-evict-alice"))
-        .feature_registry(selfremove_registry())
-        .peeler(Box::new(MockPeeler))
-        .build()
-        .unwrap();
+    let mut alice = build_selfremove_client(b"ring-evict-alice");
     let (mut bob, bob_handle) = build_release_fault_client(
         b"ring-evict-bob",
         release_fault.clone(),
         LeaveWriteFault::default(),
     );
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "ring-evict".into(),
-            description: String::new(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let welcome = match create {
-        SendResult::GroupCreated { pending, welcomes } => {
-            let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).unwrap();
-            welcomes.remove(0)
-        }
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    join_raw(&mut bob, welcome).unwrap();
-
-    let removal = match alice
-        .send(SendIntent::RemoveMembers {
-            group_id: group_id.clone(),
-            members: vec![bob.self_id()],
-        })
-        .unwrap()
-    {
-        SendResult::GroupEvolution { msg, pending, .. } => {
-            alice.confirm_published(pending).unwrap();
-            msg
-        }
-        other => panic!("expected GroupEvolution, got {other:?}"),
-    };
-    alice.drain_events();
-    bob.ingest(TransportMessage {
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-        ..removal
-    })
-    .unwrap();
-    bob.converge_stored_openmls_messages_at(&group_id, 1_000_000)
-        .unwrap();
-    bob.drain_events();
-    assert!(bob_handle.get_group(&group_id).unwrap().removed);
-
-    let raw_rows = |handle: &SqliteAccountStorage| {
-        handle
-            .list_messages_in_states(&group_id, &[MessageState::Retryable], EpochId(0))
-            .unwrap()
-            .into_iter()
-            .filter(|record| {
-                cgka_traits::message::StoredMessagePayload::decode(&record.payload)
-                    .is_ok_and(|payload| payload.as_raw_transport().is_some())
-            })
-            .count()
-    };
-
-    let oldest_raw_id = || {
-        bob_handle
-            .list_messages_in_states(&group_id, &[MessageState::Retryable], EpochId(0))
-            .unwrap()
-            .into_iter()
-            .find(|record| {
-                cgka_traits::message::StoredMessagePayload::decode(&record.payload)
-                    .is_ok_and(|payload| payload.as_raw_transport().is_some())
-            })
-            .expect("a raw row")
-            .id
-    };
-
-    // Fill the ring exactly to the bound: still no eviction owed.
-    while raw_rows(&bob_handle) < REMOVED_RING_BOUND {
-        let commit = match alice
-            .send(SendIntent::SelfUpdate {
-                group_id: group_id.clone(),
-            })
-            .unwrap()
-        {
-            SendResult::GroupEvolution { msg, pending, .. } => {
-                alice.confirm_published(pending).unwrap();
-                msg
-            }
-            other => panic!("expected GroupEvolution, got {other:?}"),
-        };
-        let routed = TransportMessage {
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: group_id.as_slice().to_vec(),
-            },
-            ..commit
-        };
-        bob.ingest(routed).unwrap();
-    }
-    assert_eq!(raw_rows(&bob_handle), REMOVED_RING_BOUND);
-    let oldest = oldest_raw_id();
+    let group_id = fill_removed_ring(&mut alice, &mut bob, &bob_handle, "ring-evict");
+    assert_eq!(ring_raw_rows(&bob_handle, &group_id), REMOVED_RING_BOUND);
+    let oldest = ring_oldest_raw_id(&bob_handle, &group_id);
 
     // One more, with the release armed to fail. The refusal must still be a
     // refusal, not an error.
-    let overflow = match alice
-        .send(SendIntent::SelfUpdate {
-            group_id: group_id.clone(),
-        })
-        .unwrap()
-    {
-        SendResult::GroupEvolution { msg, pending, .. } => {
-            alice.confirm_published(pending).unwrap();
-            msg
-        }
-        other => panic!("expected GroupEvolution, got {other:?}"),
-    };
+    let overflow = next_routed_commit(&mut alice, &group_id);
     let overflow_id = overflow.id.clone();
     release_fault.arm_on_write(1);
     let outcome = bob
-        .ingest(TransportMessage {
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: group_id.as_slice().to_vec(),
-            },
-            ..overflow
-        })
+        .ingest(overflow)
         .expect("a failed eviction must not fail the ingest");
     assert!(
         matches!(
@@ -1648,59 +1444,25 @@ fn a_failed_ring_eviction_drops_the_new_message_and_keeps_the_bound() {
         ),
         "when no room can be made the new message is not retained: the bound is hard"
     );
-    assert_eq!(raw_rows(&bob_handle), REMOVED_RING_BOUND);
+    assert_eq!(ring_raw_rows(&bob_handle, &group_id), REMOVED_RING_BOUND);
 
     // A persistently failing journal: every further refusal is dropped and the
     // ring does not grow.
     for _ in 0..3 {
-        let dropped = match alice
-            .send(SendIntent::SelfUpdate {
-                group_id: group_id.clone(),
-            })
-            .unwrap()
-        {
-            SendResult::GroupEvolution { msg, pending, .. } => {
-                alice.confirm_published(pending).unwrap();
-                msg
-            }
-            other => panic!("expected GroupEvolution, got {other:?}"),
-        };
+        let dropped = next_routed_commit(&mut alice, &group_id);
         release_fault.arm_on_write(1);
-        bob.ingest(TransportMessage {
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: group_id.as_slice().to_vec(),
-            },
-            ..dropped
-        })
-        .unwrap();
+        bob.ingest(dropped).unwrap();
     }
     assert_eq!(
-        raw_rows(&bob_handle),
+        ring_raw_rows(&bob_handle, &group_id),
         REMOVED_RING_BOUND,
         "repeated release failures must not grow the ring"
     );
 
     // The journal recovers: the next refusal evicts the oldest and is retained.
-    let retry = match alice
-        .send(SendIntent::SelfUpdate {
-            group_id: group_id.clone(),
-        })
-        .unwrap()
-    {
-        SendResult::GroupEvolution { msg, pending, .. } => {
-            alice.confirm_published(pending).unwrap();
-            msg
-        }
-        other => panic!("expected GroupEvolution, got {other:?}"),
-    };
+    let retry = next_routed_commit(&mut alice, &group_id);
     let retry_id = retry.id.clone();
-    bob.ingest(TransportMessage {
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-        ..retry
-    })
-    .unwrap();
+    bob.ingest(retry).unwrap();
     assert!(
         matches!(bob_handle.get_message(&oldest), Err(StorageError::NotFound)),
         "the oldest row is released once the journal accepts it again"
@@ -1710,7 +1472,7 @@ fn a_failed_ring_eviction_drops_the_new_message_and_keeps_the_bound() {
         MessageState::Retryable,
         "and the message that made room is retained"
     );
-    assert_eq!(raw_rows(&bob_handle), REMOVED_RING_BOUND);
+    assert_eq!(ring_raw_rows(&bob_handle, &group_id), REMOVED_RING_BOUND);
 }
 
 /// Engine whose retained-row RELEASE (the `delete_message` the `MessageStorage`
@@ -1722,27 +1484,17 @@ fn build_release_fault_client(
 ) -> (cgka_engine::Engine<FaultStorage>, SqliteAccountStorage) {
     let inner = SqliteAccountStorage::in_memory_for_test().unwrap();
     let handle = inner.clone();
-    let engine = EngineBuilder::new(FaultStorage {
-        inner,
-        fault: PutGroupFault::default(),
-        leave_write_fault: insert_fault,
-        intent_write_fault: LeaveWriteFault::default(),
-        failed_state_fault: FailedStateWriteFault::default(),
-        release_fault,
-        preparation_delay: PreparationDelay::default(),
-        deferred_usage_read_fault: DeferredUsageReadFault::default(),
-        retained_anchor_rewinds: RetainedAnchorRewindCounter::default(),
-        apply_snapshots: ApplySnapshotCounter::default(),
-        termination_fault: LeaveWriteFault::default(),
-        post_commit_disband_read_fault: LeaveWriteFault::default(),
-        deferred_release_read_fault: DeferredReleaseReadFault::default(),
-        message_list_fault: LeaveWriteFault::default(),
-    })
+    let engine = builder(
+        FaultStorage {
+            leave_write_fault: insert_fault,
+            release_fault,
+            ..FaultStorage::new(inner)
+        },
+        id,
+    )
     .legacy_compatibility_profile()
-    .identity(pad32(id))
-    .account_identity_proof_signer(proof_signer(id))
     .feature_registry(selfremove_registry())
-    .peeler(Box::new(MockPeeler))
+    .peeler(Box::new(MOCK_PEELER))
     .build()
     .unwrap();
     (engine, handle)
@@ -1755,25 +1507,14 @@ fn build_leave_write_fault_client(
 ) -> (cgka_engine::Engine<FaultStorage>, SqliteAccountStorage) {
     let inner = SqliteAccountStorage::in_memory_for_test().unwrap();
     let handle = inner.clone();
-    let engine = EngineBuilder::new(FaultStorage {
-        inner,
-        fault: PutGroupFault::default(),
-        leave_write_fault,
-        intent_write_fault: LeaveWriteFault::default(),
-        failed_state_fault: FailedStateWriteFault::default(),
-        release_fault: LeaveWriteFault::default(),
-        preparation_delay: PreparationDelay::default(),
-        deferred_usage_read_fault: DeferredUsageReadFault::default(),
-        retained_anchor_rewinds: RetainedAnchorRewindCounter::default(),
-        apply_snapshots: ApplySnapshotCounter::default(),
-        termination_fault: LeaveWriteFault::default(),
-        post_commit_disband_read_fault: LeaveWriteFault::default(),
-        deferred_release_read_fault: DeferredReleaseReadFault::default(),
-        message_list_fault: LeaveWriteFault::default(),
-    })
+    let engine = builder(
+        FaultStorage {
+            leave_write_fault,
+            ..FaultStorage::new(inner)
+        },
+        identity,
+    )
     .legacy_compatibility_profile()
-    .identity(pad32(identity))
-    .account_identity_proof_signer(proof_signer(identity))
     .feature_registry(selfremove_registry())
     .peeler(peeler)
     .build()
@@ -1785,12 +1526,10 @@ fn build_selfremove_client_on_storage(
     identity: &[u8],
     storage: SqliteAccountStorage,
 ) -> cgka_engine::Engine<SqliteAccountStorage> {
-    EngineBuilder::new(storage)
+    builder(storage, identity)
         .legacy_compatibility_profile()
-        .identity(pad32(identity))
-        .account_identity_proof_signer(proof_signer(identity))
         .feature_registry(selfremove_registry())
-        .peeler(Box::new(MockPeeler))
+        .peeler(Box::new(MOCK_PEELER))
         .build()
         .expect("build engine")
 }
@@ -1813,26 +1552,7 @@ fn setup_leave_fault_case(
 ) {
     let mut alice = build_selfremove_client(b"alice-leave-write-atomic");
     let (mut bob, bob_storage) = build_leave_write_fault_client(identity, fault, peeler);
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "leave write atomicity".into(),
-            description: String::new(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let welcome = match create {
-        SendResult::GroupCreated { pending, welcomes } => {
-            let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).unwrap();
-            welcomes.remove(0)
-        }
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    join_raw(&mut bob, welcome).unwrap();
+    let group_id = join_legacy_pair(&mut alice, &mut bob, "leave write atomicity", false);
     (bob, bob_storage, group_id)
 }
 
@@ -1845,7 +1565,7 @@ fn leave_persistence_failure_rolls_back_every_transactional_write() {
         let identity = format!("bob-leave-write-{fail_on_write}");
         let fault = LeaveWriteFault::default();
         let (mut bob, bob_storage, group_id) =
-            setup_leave_fault_case(identity.as_bytes(), fault.clone(), Box::new(MockPeeler));
+            setup_leave_fault_case(identity.as_bytes(), fault.clone(), Box::new(MOCK_PEELER));
         let epoch = bob.epoch(&group_id).unwrap();
         let rows_before = bob_storage.list_messages(&group_id, EpochId(0)).unwrap();
 
@@ -1893,7 +1613,7 @@ fn leave_persistence_skips_duplicate_content_marker_write() {
     let (mut bob, bob_storage, group_id) = setup_leave_fault_case(
         b"bob-leave-content-id",
         fault.clone(),
-        Box::new(ContentIdPeeler),
+        Box::new(CONTENT_ID_PEELER),
     );
     let rows_before = bob_storage.list_messages(&group_id, EpochId(0)).unwrap();
 
@@ -1938,14 +1658,7 @@ fn welcome_record_failure_restores_key_package_for_retry() {
 
     let bob_kp = bob.fresh_key_package().unwrap();
     let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "welcome atomicity".into(),
-            description: String::new(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("welcome atomicity", vec![bob_kp]))
         .unwrap();
     let (pending, welcome) = match create {
         SendResult::GroupCreated { pending, welcomes } => {
@@ -2004,14 +1717,7 @@ fn auto_commit_record_write_failure_leaves_no_torn_group_record() {
     let bob_kp = bob.fresh_key_package().unwrap();
     let carol_kp = carol.fresh_key_package().unwrap();
     let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "aca".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("aca", vec![bob_kp, carol_kp]))
         .unwrap();
     let welcome_for_bob = match create {
         SendResult::GroupCreated { pending, welcomes } => {
@@ -2036,12 +1742,7 @@ fn auto_commit_record_write_failure_leaves_no_torn_group_record() {
         SendResult::Proposal { msg } => msg,
         other => panic!("expected Proposal, got {other:?}"),
     };
-    let routed = TransportMessage {
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-        ..proposal
-    };
+    let routed = routed(proposal, &group_id);
     let outcome = alice.ingest(routed).unwrap();
     assert!(matches!(outcome, IngestOutcome::Processed));
     assert!(alice.drain_auto_publish().is_empty());
@@ -2164,26 +1865,7 @@ fn concurrent_invite_fork(label: &str) -> ConcurrentInviteFork {
 
     // Alice and bob are co-admins at epoch 1, so both can publish a privileged
     // invite commit from the same epoch.
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: label.into(),
-            description: String::new(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![bob.self_id()],
-        })
-        .unwrap();
-    let welcome = match create {
-        SendResult::GroupCreated { pending, welcomes } => {
-            let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).unwrap();
-            welcomes.remove(0)
-        }
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    join_raw(&mut bob, welcome).unwrap();
+    let group_id = join_legacy_pair(&mut alice, &mut bob, label, true);
 
     // Concurrent invites at epoch 1: neither admin has seen the other's commit.
     let david_kp = david.fresh_key_package().unwrap();
@@ -2244,12 +1926,7 @@ fn concurrent_invite_fork(label: &str) -> ConcurrentInviteFork {
 
     // The winning rival routes into distributed convergence like any other
     // same-epoch fork commit.
-    let routed_winner = TransportMessage {
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-        ..winning_commit
-    };
+    let routed_winner = routed(winning_commit, &group_id);
     ConcurrentInviteFork {
         loser,
         loser_handle,
@@ -2380,7 +2057,7 @@ fn failed_canonical_apply_rolls_back_inside_a_committing_caller_without_a_full_s
         "the winning rival must enter convergence, got {ingested:?}"
     );
     let record_before = loser_handle.get_group(&group_id).unwrap();
-    let winner_row = MessageId::new(hex::decode(content_hex(&routed_winner)).unwrap());
+    let winner_row = sha256_id(&routed_winner.payload);
     let winner_state_before = loser_handle.get_message(&winner_row).unwrap().state;
 
     // Fail the selected branch's record write mid-apply, inside a caller
@@ -2502,12 +2179,7 @@ fn send_chat<S: StorageProvider + 'static>(
         })
         .unwrap()
     {
-        SendResult::ApplicationMessage { msg, .. } => TransportMessage {
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: group_id.as_slice().to_vec(),
-            },
-            ..msg
-        },
+        SendResult::ApplicationMessage { msg, .. } => routed(msg, group_id),
         other => panic!("expected an application message, got {other:?}"),
     }
 }
@@ -2570,7 +2242,7 @@ fn a_failed_generic_rewind_keeps_pending_app_output() {
     let sides = fault.clone();
     reorg_onto_a_legacy_full_anchor(
         "generic-faulted",
-        move |id: &[u8]| build_leave_write_fault_client(id, sides.clone(), Box::new(MockPeeler)),
+        move |id: &[u8]| build_leave_write_fault_client(id, sides.clone(), Box::new(MOCK_PEELER)),
         Some(&fault),
     );
 }
@@ -2586,23 +2258,15 @@ fn generic_rewind_puts_back_complete_pending_application_output() {
     let (mut alice, _) = sqlite_reorg_side(b"alice-generic-pending-output");
     let (mut bob, handle) = sqlite_reorg_side(b"bob-generic-pending-output");
     let sender = alice.self_id();
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "generic pending output".into(),
-            description: String::new(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
+    let request = group_request(
+        "generic pending output",
+        vec![bob.fresh_key_package().unwrap()],
+    );
+    let (group_id, created) = alice.create_group(request).unwrap();
     let SendResult::GroupCreated { pending, welcomes } = created else {
-        panic!("expected GroupCreated");
+        panic!("expected GroupCreated")
     };
-    let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcomes.remove(0)).unwrap();
+    support::confirm_and_join(&mut alice, &mut bob, pending, &welcomes);
     bob.drain_events();
 
     let snapshot = "test-generic-pending-output-anchor";
@@ -2617,7 +2281,7 @@ fn generic_rewind_puts_back_complete_pending_application_output() {
     .encode()
     .unwrap();
     let chat = send_chat(&mut alice, &group_id, "after the full snapshot");
-    let message_id = MessageId::new(hex::decode(content_hex(&chat)).unwrap());
+    let message_id = sha256_id(&chat.payload);
     assert!(matches!(
         bob.ingest(chat).unwrap(),
         IngestOutcome::Processed
@@ -2656,22 +2320,7 @@ fn generic_rewind_puts_back_complete_pending_application_output() {
     assert!(pending_before.iter().any(|event| event == &expected_output));
     drop(bob);
 
-    let generic = FaultStorage {
-        inner: handle.clone(),
-        fault: PutGroupFault::default(),
-        leave_write_fault: LeaveWriteFault::default(),
-        intent_write_fault: LeaveWriteFault::default(),
-        failed_state_fault: FailedStateWriteFault::default(),
-        release_fault: LeaveWriteFault::default(),
-        preparation_delay: PreparationDelay::default(),
-        deferred_usage_read_fault: DeferredUsageReadFault::default(),
-        retained_anchor_rewinds: RetainedAnchorRewindCounter::default(),
-        apply_snapshots: ApplySnapshotCounter::default(),
-        termination_fault: LeaveWriteFault::default(),
-        post_commit_disband_read_fault: LeaveWriteFault::default(),
-        deferred_release_read_fault: DeferredReleaseReadFault::default(),
-        message_list_fault: LeaveWriteFault::default(),
-    };
+    let generic = FaultStorage::new(handle.clone());
     generic
         .rollback_group_state_keeping_live_records(&group_id, snapshot)
         .unwrap();
@@ -2704,26 +2353,7 @@ fn reorg_onto_a_legacy_full_anchor<S: StorageProvider + 'static>(
     let mut david = build_selfremove_client(format!("david-{label}").as_bytes());
     let mut eve = build_selfremove_client(format!("eve-{label}").as_bytes());
 
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: label.into(),
-            description: String::new(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![bob.self_id()],
-        })
-        .unwrap();
-    let welcome = match create {
-        SendResult::GroupCreated { pending, welcomes } => {
-            let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).unwrap();
-            welcomes.remove(0)
-        }
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    join_raw(&mut bob, welcome).unwrap();
+    let group_id = join_legacy_pair(&mut alice, &mut bob, label, true);
 
     // Each co-admin sends an application at epoch 1, then commits an invite
     // from epoch 1 without seeing the other's commit.
@@ -2786,19 +2416,14 @@ fn reorg_onto_a_legacy_full_anchor<S: StorageProvider + 'static>(
 
     // The rival's epoch-1 application arrives after the capture. It is valid
     // on both branches, so the reorg keeps it delivered.
-    let late_app = MessageId::new(hex::decode(content_hex(&winner_app)).unwrap());
+    let late_app = sha256_id(&winner_app.payload);
     assert!(matches!(
         loser.ingest(winner_app).unwrap(),
         IngestOutcome::Processed
     ));
     assert!(pending_message_ids(&handle).contains(&late_app));
 
-    let routed_winner = TransportMessage {
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-        ..winner_commit
-    };
+    let routed_winner = routed(winner_commit, &group_id);
     assert!(matches!(
         loser.ingest(routed_winner.clone()).unwrap(),
         IngestOutcome::Buffered { .. }
@@ -2855,7 +2480,7 @@ fn reorg_onto_a_legacy_full_anchor<S: StorageProvider + 'static>(
         .expect("the late application has a complete pending output")
         .1
         .clone();
-    let winning_message_id = MessageId::new(hex::decode(content_hex(&routed_winner)).unwrap());
+    let winning_message_id = sha256_id(&routed_winner.payload);
     let winning_record_before = handle.get_message(&winning_message_id).unwrap();
 
     if let Some(fault) = fault_first_put {
@@ -2978,12 +2603,8 @@ fn update_group_data_record_write_failure_leaves_group_stable() {
 
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
-            name: "original".into(),
             description: "preserve me".into(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
+            ..group_request("original", vec![])
         })
         .unwrap();
     let pending = match create {
@@ -3059,7 +2680,7 @@ impl TransportPeeler for OpaquePeeler {
         payload: &EncryptedPayload,
         ctx: &GroupContextSnapshot,
     ) -> Result<TransportMessage, PeelerError> {
-        MockPeeler.wrap_group_message(payload, ctx)
+        MOCK_PEELER.wrap_group_message(payload, ctx)
     }
 }
 
@@ -3074,42 +2695,18 @@ fn slow_preparation_case(
 ) {
     let delay = PreparationDelay::default();
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let mut bob = EngineBuilder::new(FaultStorage {
-        inner: storage.clone(),
-        fault: PutGroupFault::default(),
-        leave_write_fault: LeaveWriteFault::default(),
-        intent_write_fault: LeaveWriteFault::default(),
-        failed_state_fault: FailedStateWriteFault::default(),
-        release_fault: LeaveWriteFault::default(),
-        preparation_delay: delay.clone(),
-        deferred_usage_read_fault: DeferredUsageReadFault::default(),
-        retained_anchor_rewinds: RetainedAnchorRewindCounter::default(),
-        apply_snapshots: ApplySnapshotCounter::default(),
-        termination_fault: LeaveWriteFault::default(),
-        post_commit_disband_read_fault: LeaveWriteFault::default(),
-        deferred_release_read_fault: DeferredReleaseReadFault::default(),
-        message_list_fault: LeaveWriteFault::default(),
-    })
+    let mut bob = builder(
+        FaultStorage {
+            preparation_delay: delay.clone(),
+            ..FaultStorage::new(storage.clone())
+        },
+        b"slow-preparation",
+    )
     .legacy_compatibility_profile()
-    .identity(pad32(b"slow-preparation"))
-    .account_identity_proof_signer(proof_signer(b"slow-preparation"))
     .peeler(Box::new(OpaquePeeler))
     .build()
     .unwrap();
-    let (group_id, created) = bob
-        .create_group(CreateGroupRequest {
-            name: "slow preparation".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let SendResult::GroupCreated { pending, .. } = created else {
-        panic!("group creation");
-    };
-    bob.confirm_published(pending).unwrap();
+    let group_id = create_solo(&mut bob, "slow preparation", "group creation");
     let message = TransportMessage {
         id: MessageId::new(b"slow-preparation-opaque".to_vec()),
         payload: vec![42; 32],
@@ -3150,42 +2747,18 @@ fn past_peel_backlog_case(
     let rewinds = RetainedAnchorRewindCounter::default();
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let handle = storage.clone();
-    let mut bob = EngineBuilder::new(FaultStorage {
-        inner: storage,
-        fault: PutGroupFault::default(),
-        leave_write_fault: LeaveWriteFault::default(),
-        intent_write_fault: LeaveWriteFault::default(),
-        failed_state_fault: FailedStateWriteFault::default(),
-        release_fault: LeaveWriteFault::default(),
-        preparation_delay: PreparationDelay::default(),
-        deferred_usage_read_fault: DeferredUsageReadFault::default(),
-        retained_anchor_rewinds: rewinds.clone(),
-        apply_snapshots: ApplySnapshotCounter::default(),
-        termination_fault: LeaveWriteFault::default(),
-        post_commit_disband_read_fault: LeaveWriteFault::default(),
-        deferred_release_read_fault: DeferredReleaseReadFault::default(),
-        message_list_fault: LeaveWriteFault::default(),
-    })
+    let mut bob = builder(
+        FaultStorage {
+            retained_anchor_rewinds: rewinds.clone(),
+            ..FaultStorage::new(storage)
+        },
+        b"past-peel-backlog",
+    )
     .legacy_compatibility_profile()
-    .identity(pad32(b"past-peel-backlog"))
-    .account_identity_proof_signer(proof_signer(b"past-peel-backlog"))
     .peeler(Box::new(OpaquePeeler))
     .build()
     .unwrap();
-    let (group_id, created) = bob
-        .create_group(CreateGroupRequest {
-            name: "past peel backlog".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let SendResult::GroupCreated { pending, .. } = created else {
-        panic!("group creation");
-    };
-    bob.confirm_published(pending).unwrap();
+    let group_id = create_solo(&mut bob, "past peel backlog", "group creation");
 
     // Each advance retains the epoch it leaves behind, so the sweep has
     // `anchors` historical peel contexts to offer every row.
@@ -3362,25 +2935,14 @@ fn deferred_account_reconstruction_retries_after_partial_scan_failure() {
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let scan_fault = DeferredUsageReadFault::default();
     let build = || {
-        EngineBuilder::new(FaultStorage {
-            inner: storage.clone(),
-            fault: PutGroupFault::default(),
-            leave_write_fault: LeaveWriteFault::default(),
-            intent_write_fault: LeaveWriteFault::default(),
-            failed_state_fault: FailedStateWriteFault::default(),
-            release_fault: LeaveWriteFault::default(),
-            preparation_delay: PreparationDelay::default(),
-            deferred_usage_read_fault: scan_fault.clone(),
-            retained_anchor_rewinds: RetainedAnchorRewindCounter::default(),
-            apply_snapshots: ApplySnapshotCounter::default(),
-            termination_fault: LeaveWriteFault::default(),
-            post_commit_disband_read_fault: LeaveWriteFault::default(),
-            deferred_release_read_fault: DeferredReleaseReadFault::default(),
-            message_list_fault: LeaveWriteFault::default(),
-        })
+        builder(
+            FaultStorage {
+                deferred_usage_read_fault: scan_fault.clone(),
+                ..FaultStorage::new(storage.clone())
+            },
+            b"partial-account-scan",
+        )
         .legacy_compatibility_profile()
-        .identity(pad32(b"partial-account-scan"))
-        .account_identity_proof_signer(proof_signer(b"partial-account-scan"))
         .peeler(Box::new(OpaquePeeler))
         .build()
         .unwrap()
@@ -3388,20 +2950,11 @@ fn deferred_account_reconstruction_retries_after_partial_scan_failure() {
     let mut engine = build();
     let mut retained = Vec::new();
     for index in 0..2 {
-        let (group_id, created) = engine
-            .create_group(CreateGroupRequest {
-                name: format!("partial account scan {index}"),
-                description: String::new(),
-                members: vec![],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            })
-            .unwrap();
-        let SendResult::GroupCreated { pending, .. } = created else {
-            panic!("expected genuine group creation");
-        };
-        engine.confirm_published(pending).unwrap();
+        let group_id = create_solo(
+            &mut engine,
+            format!("partial account scan {index}"),
+            "expected genuine group creation",
+        );
         let message = TransportMessage {
             id: MessageId::new(format!("partial-account-{index}").into_bytes()),
             payload: vec![42 + index; 32],
@@ -3596,13 +3149,7 @@ fn queued_output_preserves_background_recovery_allowance() {
                 .unwrap()
                 .is_some()
         );
-        assert_eq!(
-            storage
-                .list_queued_outbound_intents(&group_id)
-                .unwrap()
-                .len(),
-            1
-        );
+        assert_eq!(queued_intents(&storage, &group_id).len(), 1);
 
         // Complete with deterministic row slices. Wall-clock throughput is
         // host-dependent; the public entry point was exercised above.
@@ -3637,13 +3184,12 @@ fn queued_output_preserves_background_recovery_allowance() {
             "an in-flight queued result must not regenerate twice"
         );
         engine.confirm_queued_outbound_intent(&intent_id).unwrap();
-        assert!(
-            storage
-                .list_queued_outbound_intents(&group_id)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(queued_intents(&storage, &group_id).is_empty());
     }
+}
+
+fn queued_intents(storage: &SqliteAccountStorage, group_id: &GroupId) -> Vec<QueuedOutboundIntent> {
+    storage.list_queued_outbound_intents(group_id).unwrap()
 }
 
 fn setup_own_intent_fault_case(
@@ -3654,42 +3200,18 @@ fn setup_own_intent_fault_case(
     GroupId,
 ) {
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let mut engine = EngineBuilder::new(FaultStorage {
-        inner: storage.clone(),
-        fault: PutGroupFault::default(),
-        leave_write_fault: LeaveWriteFault::default(),
-        intent_write_fault: fault,
-        failed_state_fault: FailedStateWriteFault::default(),
-        release_fault: LeaveWriteFault::default(),
-        preparation_delay: PreparationDelay::default(),
-        deferred_usage_read_fault: DeferredUsageReadFault::default(),
-        retained_anchor_rewinds: RetainedAnchorRewindCounter::default(),
-        apply_snapshots: ApplySnapshotCounter::default(),
-        termination_fault: LeaveWriteFault::default(),
-        post_commit_disband_read_fault: LeaveWriteFault::default(),
-        deferred_release_read_fault: DeferredReleaseReadFault::default(),
-        message_list_fault: LeaveWriteFault::default(),
-    })
+    let mut engine = builder(
+        FaultStorage {
+            intent_write_fault: fault,
+            ..FaultStorage::new(storage.clone())
+        },
+        b"own-intent-fault",
+    )
     .legacy_compatibility_profile()
-    .identity(pad32(b"own-intent-fault"))
-    .account_identity_proof_signer(proof_signer(b"own-intent-fault"))
-    .peeler(Box::new(MockPeeler))
+    .peeler(Box::new(MOCK_PEELER))
     .build()
     .unwrap();
-    let (group_id, result) = engine
-        .create_group(CreateGroupRequest {
-            name: "intent retention".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let SendResult::GroupCreated { pending, .. } = result else {
-        panic!("create")
-    };
-    engine.confirm_published(pending).unwrap();
+    let group_id = create_solo(&mut engine, "intent retention", "create");
     (engine, storage, group_id)
 }
 
@@ -3755,10 +3277,7 @@ fn a_queued_intent_held_by_a_storage_failure_stays_queued() {
         Err(EngineError::Storage(StorageError::Busy(_)))
     ));
     assert_eq!(
-        storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
-            .len(),
+        queued_intents(&storage, &group_id).len(),
         1,
         "a storage failure keeps the intent queued"
     );
@@ -3776,13 +3295,134 @@ fn a_queued_intent_held_by_a_storage_failure_stays_queued() {
         panic!("the held edit stages on the next drain: {drained:?}")
     };
     engine.confirm_published(*pending).unwrap();
-    assert!(
-        storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(queued_intents(&storage, &group_id).is_empty());
     assert_eq!(engine.group_record(&group_id).unwrap().name, "held edit");
+}
+
+fn stage_fanout(
+    account_id: MemberId,
+    group_id: &GroupId,
+    msg: TransportMessage,
+    pending: cgka_traits::engine_state::PendingStateRef,
+    refusing: &TransportEndpoint,
+    dead: &TransportEndpoint,
+) -> OutboundFanout {
+    let TransportEnvelope::GroupMessage { transport_group_id } = &msg.envelope else {
+        panic!("a group commit: {:?}", msg.envelope)
+    };
+    let transport_group_id = transport_group_id.clone();
+    OutboundFanout::stage(
+        TransportPublishRequest {
+            account_id,
+            message: msg,
+            target: TransportPublishTarget::Group {
+                group_id: group_id.clone(),
+                transport_group_id,
+                endpoints: vec![refusing.clone(), dead.clone()],
+            },
+            required_acks: 1,
+        },
+        Some(pending),
+        Some(group_id.clone()),
+        0,
+    )
+    .unwrap()
+}
+
+fn failure(
+    endpoint: &TransportEndpoint,
+    kind: TransportEndpointFailureKind,
+    pre_send: bool,
+) -> TransportEndpointFailure {
+    TransportEndpointFailure {
+        endpoint: endpoint.clone(),
+        reason: "scripted answer".into(),
+        kind,
+        rejection_category: None,
+        size_class: None,
+        required_pow_difficulty: None,
+        pre_send,
+    }
+}
+
+fn fail_fanout<S: StorageProvider + 'static>(
+    engine: &cgka_engine::Engine<S>,
+    fanout: &mut OutboundFanout,
+    refusing: &TransportEndpoint,
+    dead: &TransportEndpoint,
+) {
+    for index in [0, 1] {
+        fanout.mark_attempt_started_at(index, 100).unwrap();
+    }
+    engine.put_outbound_fanout(fanout).unwrap();
+    fanout
+        .record_target_failure(
+            0,
+            failure(
+                refusing,
+                TransportEndpointFailureKind::TerminalRejected,
+                false,
+            ),
+        )
+        .unwrap();
+    fanout
+        .record_target_failure(
+            1,
+            failure(
+                dead,
+                TransportEndpointFailureKind::RetryableUnavailable,
+                true,
+            ),
+        )
+        .unwrap();
+    engine.put_outbound_fanout(fanout).unwrap();
+}
+
+#[track_caller]
+fn drain_rename<S: StorageProvider + 'static>(
+    engine: &mut cgka_engine::Engine<S>,
+    storage: &SqliteAccountStorage,
+    original: &str,
+    id: &[u8],
+    edit: &str,
+    resolution: Option<&dyn std::fmt::Debug>,
+) -> (
+    GroupId,
+    MessageId,
+    TransportMessage,
+    cgka_traits::engine_state::PendingStateRef,
+) {
+    let group_id = create_solo(engine, original, "create");
+    let intent_id = MessageId::new(id.to_vec());
+    storage
+        .put_queued_outbound_intent(&QueuedOutboundIntent {
+            id: intent_id.clone(),
+            group_id: group_id.clone(),
+            intent: SendIntent::UpdateGroupData {
+                group_id: group_id.clone(),
+                name: Some(edit.into()),
+                description: None,
+            },
+            created_at_ms: 0,
+            reissue_attempts: 0,
+        })
+        .unwrap();
+    let drained = engine
+        .converge_and_drain_queued_outbound_intents(&group_id, 1_000_000)
+        .unwrap();
+    let failed = |drained: &[SendResult]| -> ! {
+        if let Some(resolution) = resolution {
+            panic!("{resolution:?}: the queued edit stages: {drained:?}")
+        }
+        panic!("the queued edit stages: {drained:?}")
+    };
+    match <[_; 1]>::try_from(drained) {
+        Ok([SendResult::GroupEvolution { msg, pending, .. }]) => {
+            (group_id, intent_id, msg, pending)
+        }
+        Ok(other) => failed(&other),
+        Err(other) => failed(&other),
+    }
 }
 
 /// A queued intent whose drained commit fits none of its relays is retired in
@@ -3797,64 +3437,26 @@ fn a_too_large_queued_intent_is_retired_with_its_rollback() {
 
     let termination_fault = LeaveWriteFault::default();
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let mut engine = EngineBuilder::new(FaultStorage {
-        inner: storage.clone(),
-        fault: PutGroupFault::default(),
-        leave_write_fault: LeaveWriteFault::default(),
-        intent_write_fault: LeaveWriteFault::default(),
-        failed_state_fault: FailedStateWriteFault::default(),
-        release_fault: LeaveWriteFault::default(),
-        preparation_delay: PreparationDelay::default(),
-        deferred_usage_read_fault: DeferredUsageReadFault::default(),
-        retained_anchor_rewinds: RetainedAnchorRewindCounter::default(),
-        apply_snapshots: ApplySnapshotCounter::default(),
-        termination_fault: termination_fault.clone(),
-        post_commit_disband_read_fault: LeaveWriteFault::default(),
-        deferred_release_read_fault: DeferredReleaseReadFault::default(),
-        message_list_fault: LeaveWriteFault::default(),
-    })
+    let mut engine = builder(
+        FaultStorage {
+            termination_fault: termination_fault.clone(),
+            ..FaultStorage::new(storage.clone())
+        },
+        b"too-large-retirement",
+    )
     .legacy_compatibility_profile()
-    .identity(pad32(b"too-large-retirement"))
-    .account_identity_proof_signer(proof_signer(b"too-large-retirement"))
-    .peeler(Box::new(MockPeeler))
+    .peeler(Box::new(MOCK_PEELER))
     .build()
     .unwrap();
-    let (group_id, created) = engine
-        .create_group(CreateGroupRequest {
-            name: "too large".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let SendResult::GroupCreated { pending, .. } = created else {
-        panic!("create")
-    };
-    engine.confirm_published(pending).unwrap();
-    let intent_id = MessageId::new(b"queued-too-large-edit".to_vec());
-    storage
-        .put_queued_outbound_intent(&QueuedOutboundIntent {
-            id: intent_id.clone(),
-            group_id: group_id.clone(),
-            intent: SendIntent::UpdateGroupData {
-                group_id: group_id.clone(),
-                name: Some("too large edit".into()),
-                description: None,
-            },
-            created_at_ms: 0,
-            reissue_attempts: 0,
-        })
-        .unwrap();
-    let drained = engine
-        .converge_and_drain_queued_outbound_intents(&group_id, 1_000_000)
-        .unwrap();
-    let [SendResult::GroupEvolution { msg, pending, .. }] = drained.as_slice() else {
-        panic!("the queued edit stages: {drained:?}")
-    };
-    let pending = *pending;
-    let commit_id = msg.id.clone();
+    let (group_id, intent_id, msg, pending) = drain_rename(
+        &mut engine,
+        &storage,
+        "too large",
+        b"queued-too-large-edit",
+        "too large edit",
+        None,
+    );
+    let commit_id = msg.id;
     engine.drain_events();
 
     // The retirement's delete fails, then its not-delivered record's write.
@@ -3880,10 +3482,7 @@ fn a_too_large_queued_intent_is_retired_with_its_rollback() {
             engine.epoch_state(&group_id)
         );
         assert_eq!(
-            storage
-                .list_queued_outbound_intents(&group_id)
-                .unwrap()
-                .len(),
+            queued_intents(&storage, &group_id).len(),
             1,
             "a failed retirement leaves the intent queued"
         );
@@ -3906,12 +3505,7 @@ fn a_too_large_queued_intent_is_retired_with_its_rollback() {
             RollbackPass::Later,
         )
         .expect("the refusal runs again once storage recovers");
-    assert!(
-        storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(queued_intents(&storage, &group_id).is_empty());
     let events = engine.drain_events();
     let refusals: Vec<_> = events
         .iter()
@@ -3980,139 +3574,42 @@ fn a_too_large_queued_intent_is_retired_with_its_rollback() {
 /// hold is never rolled back, whoever asks (mdk#1577).
 #[test]
 fn a_queued_intent_whose_commit_reached_no_relay_is_retired_with_its_rollback() {
-    use cgka_traits::{
-        EpochState, TransportEndpoint, TransportEndpointFailure, TransportEndpointFailureKind,
-        TransportPublishRequest, TransportPublishTarget,
-    };
+    use cgka_traits::EpochState;
 
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let group_write_fault = PutGroupFault::default();
     let termination_fault = LeaveWriteFault::default();
-    let mut engine = EngineBuilder::new(FaultStorage {
-        inner: storage.clone(),
-        fault: group_write_fault.clone(),
-        leave_write_fault: LeaveWriteFault::default(),
-        intent_write_fault: LeaveWriteFault::default(),
-        failed_state_fault: FailedStateWriteFault::default(),
-        release_fault: LeaveWriteFault::default(),
-        preparation_delay: PreparationDelay::default(),
-        deferred_usage_read_fault: DeferredUsageReadFault::default(),
-        retained_anchor_rewinds: RetainedAnchorRewindCounter::default(),
-        apply_snapshots: ApplySnapshotCounter::default(),
-        termination_fault: termination_fault.clone(),
-        post_commit_disband_read_fault: LeaveWriteFault::default(),
-        deferred_release_read_fault: DeferredReleaseReadFault::default(),
-        message_list_fault: LeaveWriteFault::default(),
-    })
+    let mut engine = builder(
+        FaultStorage {
+            fault: group_write_fault.clone(),
+            termination_fault: termination_fault.clone(),
+            ..FaultStorage::new(storage.clone())
+        },
+        b"undelivered-retirement",
+    )
     .legacy_compatibility_profile()
-    .identity(pad32(b"undelivered-retirement"))
-    .account_identity_proof_signer(proof_signer(b"undelivered-retirement"))
-    .peeler(Box::new(MockPeeler))
+    .peeler(Box::new(MOCK_PEELER))
     .build()
     .unwrap();
-    let (group_id, created) = engine
-        .create_group(CreateGroupRequest {
-            name: "undelivered".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let SendResult::GroupCreated { pending, .. } = created else {
-        panic!("create")
-    };
-    engine.confirm_published(pending).unwrap();
-    let intent_id = MessageId::new(b"queued-undelivered-edit".to_vec());
-    storage
-        .put_queued_outbound_intent(&QueuedOutboundIntent {
-            id: intent_id.clone(),
-            group_id: group_id.clone(),
-            intent: SendIntent::UpdateGroupData {
-                group_id: group_id.clone(),
-                name: Some("undelivered edit".into()),
-                description: None,
-            },
-            created_at_ms: 0,
-            reissue_attempts: 0,
-        })
-        .unwrap();
-    let drained = engine
-        .converge_and_drain_queued_outbound_intents(&group_id, 1_000_000)
-        .unwrap();
-    let [SendResult::GroupEvolution { msg, pending, .. }] = drained.as_slice() else {
-        panic!("the queued edit stages: {drained:?}")
-    };
-    let pending = *pending;
+    let (group_id, intent_id, msg, pending) = drain_rename(
+        &mut engine,
+        &storage,
+        "undelivered",
+        b"queued-undelivered-edit",
+        "undelivered edit",
+        None,
+    );
     engine.drain_events();
-    let TransportEnvelope::GroupMessage { transport_group_id } = &msg.envelope else {
-        panic!("a group commit: {:?}", msg.envelope)
-    };
     let refusing = TransportEndpoint("wss://undelivered-refusing.example".into());
     let dead = TransportEndpoint("wss://undelivered-dead.example".into());
-    let mut fanout = OutboundFanout::stage(
-        TransportPublishRequest {
-            account_id: engine.self_id(),
-            message: msg.clone(),
-            target: TransportPublishTarget::Group {
-                group_id: group_id.clone(),
-                transport_group_id: transport_group_id.clone(),
-                endpoints: vec![refusing.clone(), dead.clone()],
-            },
-            required_acks: 1,
-        },
-        Some(pending),
-        Some(group_id.clone()),
-        0,
-    )
-    .unwrap();
-    let failure = |endpoint: &TransportEndpoint, kind, pre_send| TransportEndpointFailure {
-        endpoint: endpoint.clone(),
-        reason: "scripted answer".into(),
-        kind,
-        rejection_category: None,
-        size_class: None,
-        required_pow_difficulty: None,
-        pre_send,
-    };
+    let mut fanout = stage_fanout(engine.self_id(), &group_id, msg, pending, &refusing, &dead);
     engine.put_outbound_fanout(&fanout).unwrap();
-    for index in [0, 1] {
-        fanout.mark_attempt_started_at(index, 100).unwrap();
-    }
-    engine.put_outbound_fanout(&fanout).unwrap();
-    fanout
-        .record_target_failure(
-            0,
-            failure(
-                &refusing,
-                TransportEndpointFailureKind::TerminalRejected,
-                false,
-            ),
-        )
-        .unwrap();
-    fanout
-        .record_target_failure(
-            1,
-            failure(
-                &dead,
-                TransportEndpointFailureKind::RetryableUnavailable,
-                true,
-            ),
-        )
-        .unwrap();
-    engine.put_outbound_fanout(&fanout).unwrap();
+    fail_fanout(&engine, &mut fanout, &refusing, &dead);
     let still_pending = |engine: &cgka_engine::Engine<FaultStorage>| {
         matches!(
             engine.epoch_state(&group_id),
             Some(EpochState::PendingPublish { .. })
         )
-    };
-    let queued = |storage: &SqliteAccountStorage| {
-        storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
-            .len()
     };
     // The stored MLS group, which the rollback clears inside its transaction;
     // `still_pending` reads only the engine's memory.
@@ -4158,7 +3655,11 @@ fn a_queued_intent_whose_commit_reached_no_relay_is_retired_with_its_rollback() 
         still_pending(&engine),
         "the stale abandonment rewinds nothing"
     );
-    assert_eq!(queued(&storage), 1, "the stale abandonment retires nothing");
+    assert_eq!(
+        queued_intents(&storage, &group_id).len(),
+        1,
+        "the stale abandonment retires nothing"
+    );
     assert!(
         storage.changes_not_delivered(&group_id).unwrap().is_empty(),
         "the stale abandonment records nothing"
@@ -4219,7 +3720,7 @@ fn a_queued_intent_whose_commit_reached_no_relay_is_retired_with_its_rollback() 
             mls_commit_staged(&storage),
             "{case}: the MLS clear rolled back"
         );
-        assert_eq!(queued(&storage), 1, "{case}");
+        assert_eq!(queued_intents(&storage, &group_id).len(), 1, "{case}");
         assert!(
             storage.changes_not_delivered(&group_id).unwrap().is_empty(),
             "{case}"
@@ -4245,7 +3746,7 @@ fn a_queued_intent_whose_commit_reached_no_relay_is_retired_with_its_rollback() 
         engine.epoch_state(&group_id),
         Some(EpochState::Stable { .. })
     ));
-    assert_eq!(queued(&storage), 0);
+    assert_eq!(queued_intents(&storage, &group_id).len(), 0);
     let refusals: Vec<_> = engine
         .drain_events()
         .into_iter()
@@ -4306,10 +3807,7 @@ fn a_queued_intent_whose_commit_reached_no_relay_is_retired_with_its_rollback() 
 /// is no longer queued still confirms: deleting the missing row would fail.
 #[test]
 fn a_drained_commit_retires_its_queued_intent_after_a_restart() {
-    use cgka_traits::{
-        EpochState, EventSizeClass, OversizedArtifact, TransportEndpoint, TransportEndpointFailure,
-        TransportEndpointFailureKind, TransportPublishRequest, TransportPublishTarget,
-    };
+    use cgka_traits::{EpochState, EventSizeClass, OversizedArtifact};
 
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Resolution {
@@ -4328,75 +3826,28 @@ fn a_drained_commit_retires_its_queued_intent_after_a_restart() {
     ] {
         let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
         let build = || {
-            EngineBuilder::new(storage.clone())
+            builder(storage.clone(), b"queued-name-restart")
                 .legacy_compatibility_profile()
-                .identity(pad32(b"queued-name-restart"))
-                .account_identity_proof_signer(proof_signer(b"queued-name-restart"))
-                .peeler(Box::new(MockPeeler))
+                .peeler(Box::new(MOCK_PEELER))
                 .build()
                 .unwrap()
         };
         let mut engine = build();
-        let (group_id, created) = engine
-            .create_group(CreateGroupRequest {
-                name: "before".into(),
-                description: String::new(),
-                members: vec![],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            })
-            .unwrap();
-        let SendResult::GroupCreated { pending, .. } = created else {
-            panic!("create")
-        };
-        engine.confirm_published(pending).unwrap();
-        let intent_id = MessageId::new(b"queued-named-edit".to_vec());
-        storage
-            .put_queued_outbound_intent(&QueuedOutboundIntent {
-                id: intent_id.clone(),
-                group_id: group_id.clone(),
-                intent: SendIntent::UpdateGroupData {
-                    group_id: group_id.clone(),
-                    name: Some("queued edit".into()),
-                    description: None,
-                },
-                created_at_ms: 0,
-                reissue_attempts: 0,
-            })
-            .unwrap();
-        let drained = engine
-            .converge_and_drain_queued_outbound_intents(&group_id, 1_000_000)
-            .unwrap();
-        let [SendResult::GroupEvolution { msg, pending, .. }] = drained.as_slice() else {
-            panic!("{resolution:?}: the queued edit stages: {drained:?}")
-        };
-        let pending = *pending;
+        let (group_id, intent_id, msg, pending) = drain_rename(
+            &mut engine,
+            &storage,
+            "before",
+            b"queued-named-edit",
+            "queued edit",
+            Some(&resolution),
+        );
         assert_eq!(
             engine.drained_queued_intent_id(pending),
             Some(intent_id.clone())
         );
-        let TransportEnvelope::GroupMessage { transport_group_id } = &msg.envelope else {
-            panic!("a group commit: {:?}", msg.envelope)
-        };
         let refusing = TransportEndpoint("wss://queued-name-refusing.example".into());
         let dead = TransportEndpoint("wss://queued-name-dead.example".into());
-        let mut fanout = OutboundFanout::stage(
-            TransportPublishRequest {
-                account_id: engine.self_id(),
-                message: msg.clone(),
-                target: TransportPublishTarget::Group {
-                    group_id: group_id.clone(),
-                    transport_group_id: transport_group_id.clone(),
-                    endpoints: vec![refusing.clone(), dead.clone()],
-                },
-                required_acks: 1,
-            },
-            Some(pending),
-            Some(group_id.clone()),
-            0,
-        )
-        .unwrap();
+        let mut fanout = stage_fanout(engine.self_id(), &group_id, msg, pending, &refusing, &dead);
         if resolution != Resolution::StagedBeforeTheName {
             fanout.set_queued_intent(intent_id.clone()).unwrap();
         }
@@ -4417,42 +3868,9 @@ fn a_drained_commit_retires_its_queued_intent_after_a_restart() {
             "{resolution:?}"
         );
         let mut fanout = engine.outbound_fanouts().unwrap().remove(0);
-        let failure = |endpoint: &TransportEndpoint, kind, pre_send| TransportEndpointFailure {
-            endpoint: endpoint.clone(),
-            reason: "scripted answer".into(),
-            kind,
-            rejection_category: None,
-            size_class: None,
-            required_pow_difficulty: None,
-            pre_send,
-        };
         match resolution {
             Resolution::NotDelivered | Resolution::StagedBeforeTheName => {
-                for index in [0, 1] {
-                    fanout.mark_attempt_started_at(index, 100).unwrap();
-                }
-                engine.put_outbound_fanout(&fanout).unwrap();
-                fanout
-                    .record_target_failure(
-                        0,
-                        failure(
-                            &refusing,
-                            TransportEndpointFailureKind::TerminalRejected,
-                            false,
-                        ),
-                    )
-                    .unwrap();
-                fanout
-                    .record_target_failure(
-                        1,
-                        failure(
-                            &dead,
-                            TransportEndpointFailureKind::RetryableUnavailable,
-                            true,
-                        ),
-                    )
-                    .unwrap();
-                engine.put_outbound_fanout(&fanout).unwrap();
+                fail_fanout(&engine, &mut fanout, &refusing, &dead);
                 fanout.abandon_unsent_targets().unwrap();
                 engine
                     .publish_not_delivered(pending, &mut fanout, RollbackPass::Later)
@@ -4550,37 +3968,19 @@ fn a_queued_no_change_whose_retirement_fails_keeps_the_pass() {
 
     let termination_fault = LeaveWriteFault::default();
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let mut engine = EngineBuilder::new(FaultStorage {
-        inner: storage.clone(),
-        fault: PutGroupFault::default(),
-        leave_write_fault: LeaveWriteFault::default(),
-        intent_write_fault: LeaveWriteFault::default(),
-        failed_state_fault: FailedStateWriteFault::default(),
-        release_fault: LeaveWriteFault::default(),
-        preparation_delay: PreparationDelay::default(),
-        deferred_usage_read_fault: DeferredUsageReadFault::default(),
-        retained_anchor_rewinds: RetainedAnchorRewindCounter::default(),
-        apply_snapshots: ApplySnapshotCounter::default(),
-        termination_fault: termination_fault.clone(),
-        post_commit_disband_read_fault: LeaveWriteFault::default(),
-        deferred_release_read_fault: DeferredReleaseReadFault::default(),
-        message_list_fault: LeaveWriteFault::default(),
-    })
-    .identity(pad32(b"no-change-retirement"))
-    .account_identity_proof_signer(proof_signer(b"no-change-retirement"))
+    let mut engine = builder(
+        FaultStorage {
+            termination_fault: termination_fault.clone(),
+            ..FaultStorage::new(storage.clone())
+        },
+        b"no-change-retirement",
+    )
     .protocol_profile(ProtocolProfile::Current)
-    .peeler(Box::new(MockPeeler))
+    .peeler(Box::new(MOCK_PEELER))
     .build()
     .unwrap();
     let (group_id, _) = engine
-        .create_group(CreateGroupRequest {
-            name: "no change".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("no change", vec![]))
         .unwrap();
     let payload = MarmotAppEvent::new(
         hex::encode(engine.self_id().as_slice()),
@@ -4617,10 +4017,7 @@ fn a_queued_no_change_whose_retirement_fails_keeps_the_pass() {
         .unwrap();
     engine.confirm_queued_outbound_intent(&intent_id).unwrap();
     assert_eq!(
-        storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
-            .len(),
+        queued_intents(&storage, &group_id).len(),
         1,
         "the change already made waits for the next drain"
     );
@@ -4632,12 +4029,7 @@ fn a_queued_no_change_whose_retirement_fails_keeps_the_pass() {
         matches!(drained.as_slice(), [SendResult::NoChange { .. }]),
         "{drained:?}"
     );
-    assert!(
-        storage
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(queued_intents(&storage, &group_id).is_empty());
 }
 
 #[test]
@@ -4677,10 +4069,7 @@ fn superseded_own_intent_transfer_is_atomic_on_each_storage_failure() {
             "failed transfer must retain the source"
         );
         assert!(
-            storage
-                .list_queued_outbound_intents(&group_id)
-                .unwrap()
-                .is_empty(),
+            queued_intents(&storage, &group_id).is_empty(),
             "failed source deletion must roll back the queue write"
         );
         let report = engine
@@ -4701,13 +4090,7 @@ fn superseded_own_intent_transfer_is_atomic_on_each_storage_failure() {
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(
-            storage
-                .list_queued_outbound_intents(&group_id)
-                .unwrap()
-                .len(),
-            1
-        );
+        assert_eq!(queued_intents(&storage, &group_id).len(), 1);
     }
 }
 
@@ -4737,14 +4120,14 @@ impl TransportPeeler for MarkerOpaquePeeler {
             }
             return Err(PeelerError::DecryptFailed);
         }
-        MockPeeler.peel_group_message(msg, ctx)
+        MOCK_PEELER.peel_group_message(msg, ctx)
     }
     fn wrap_group_message(
         &self,
         payload: &EncryptedPayload,
         ctx: &GroupContextSnapshot,
     ) -> Result<TransportMessage, PeelerError> {
-        MockPeeler.wrap_group_message(payload, ctx)
+        MOCK_PEELER.wrap_group_message(payload, ctx)
     }
 }
 
@@ -4802,7 +4185,8 @@ enum DeferredRetirementCase {
 #[cfg(feature = "test-policy-overrides")]
 fn unseal_retirement_welcome(message: &TransportMessage, carrier_time: bool) -> PeeledMessage {
     let mut unsealed = support::raw_inbox::raw_unseal(message);
-    let PeeledContent::Welcome { created_at, .. } = &mut unsealed.content else {
+    let cgka_traits::ingest::PeeledContent::Welcome { created_at, .. } = &mut unsealed.content
+    else {
         panic!("raw inbox produces a Welcome");
     };
     *created_at = carrier_time.then_some(message.timestamp);
@@ -4819,25 +4203,15 @@ fn assert_deferred_retirement(case: DeferredRetirementCase) {
     let clock = cgka_engine::ManualConvergenceClock::new(1_000, 10_000);
     let inner = SqliteAccountStorage::in_memory_for_test().unwrap();
     let handle = inner.clone();
-    let mut carol = EngineBuilder::new(FaultStorage {
-        inner,
-        fault: PutGroupFault::default(),
-        leave_write_fault: LeaveWriteFault::default(),
-        intent_write_fault: LeaveWriteFault::default(),
-        failed_state_fault: failed_state_fault.clone(),
-        release_fault: LeaveWriteFault::default(),
-        preparation_delay: PreparationDelay::default(),
-        deferred_usage_read_fault: DeferredUsageReadFault::default(),
-        retained_anchor_rewinds: RetainedAnchorRewindCounter::default(),
-        apply_snapshots: ApplySnapshotCounter::default(),
-        termination_fault: LeaveWriteFault::default(),
-        post_commit_disband_read_fault: LeaveWriteFault::default(),
-        deferred_release_read_fault: deferred_release_read_fault.clone(),
-        message_list_fault: LeaveWriteFault::default(),
-    })
+    let mut carol = builder(
+        FaultStorage {
+            failed_state_fault: failed_state_fault.clone(),
+            deferred_release_read_fault: deferred_release_read_fault.clone(),
+            ..FaultStorage::new(inner)
+        },
+        b"carol-retire-atomic",
+    )
     .legacy_compatibility_profile()
-    .identity(pad32(b"carol-retire-atomic"))
-    .account_identity_proof_signer(proof_signer(b"carol-retire-atomic"))
     .feature_registry(selfremove_registry())
     .convergence_clock(Arc::new(clock.clone()))
     .peeler(Box::new(MarkerOpaquePeeler {
@@ -4856,12 +4230,8 @@ fn assert_deferred_retirement(case: DeferredRetirementCase) {
     let carol_kp = carol.fresh_key_package().unwrap();
     let (group_a, created) = alice
         .create_group(CreateGroupRequest {
-            name: "retire atomically".into(),
-            description: String::new(),
-            members: vec![carol_kp],
-            required_features: vec![],
-            app_components: vec![],
             initial_admins: vec![alice.self_id()],
+            ..group_request("retire atomically", vec![carol_kp])
         })
         .unwrap();
     let SendResult::GroupCreated { pending, welcomes } = created else {
@@ -4873,7 +4243,7 @@ fn assert_deferred_retirement(case: DeferredRetirementCase) {
         .iter()
         .find(|welcome| {
             matches!(&welcome.envelope, TransportEnvelope::Welcome { recipient }
-            if recipient == &MemberId::new(pad32(b"carol-retire-atomic")))
+            if recipient == &MemberId::new(support::pad32(b"carol-retire-atomic")))
         })
         .cloned()
         .expect("welcome for carol");
@@ -4909,20 +4279,7 @@ fn assert_deferred_retirement(case: DeferredRetirementCase) {
 
     // A live group of carol's own, so the shared account budget is observable
     // after group A goes terminal.
-    let (group_b, created_b) = carol
-        .create_group(CreateGroupRequest {
-            name: "carol's own".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let SendResult::GroupCreated { pending, .. } = created_b else {
-        panic!("group creation");
-    };
-    carol.confirm_published(pending).unwrap();
+    let group_b = create_solo(&mut carol, "carol's own", "group creation");
     // Exactly the two group-A rows' worth of account budget.
     carol.set_deferred_peel_limits_for_tests(512, usize::MAX, row_bytes.saturating_mul(2));
 
@@ -5088,7 +4445,7 @@ fn assert_deferred_retirement(case: DeferredRetirementCase) {
     let removal = match alice
         .send(SendIntent::RemoveMembers {
             group_id: group_a.clone(),
-            members: vec![MemberId::new(pad32(b"carol-retire-atomic"))],
+            members: vec![MemberId::new(support::pad32(b"carol-retire-atomic"))],
         })
         .unwrap()
     {
@@ -5166,6 +4523,69 @@ fn assert_deferred_retirement(case: DeferredRetirementCase) {
     );
 }
 
+fn evict_member(
+    termination_fault: LeaveWriteFault,
+    post_commit_disband_read_fault: LeaveWriteFault,
+) -> (
+    cgka_engine::Engine<SqliteAccountStorage>,
+    cgka_engine::Engine<FaultStorage>,
+    SqliteAccountStorage,
+    GroupId,
+) {
+    let handle = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let storage = FaultStorage {
+        termination_fault,
+        post_commit_disband_read_fault,
+        ..FaultStorage::new(handle.clone())
+    };
+    let mut bob = builder(storage, b"eviction-atomic-bob")
+        .legacy_compatibility_profile()
+        .feature_registry(selfremove_registry())
+        .peeler(Box::new(MOCK_PEELER))
+        .build()
+        .unwrap();
+    let mut alice = build_selfremove_client(b"eviction-atomic-alice");
+    let request = group_request("atomic eviction", vec![bob.fresh_key_package().unwrap()]);
+    let (group_id, created) = alice.create_group(request).unwrap();
+    let SendResult::GroupCreated { pending, welcomes } = created else {
+        panic!("group creation")
+    };
+    support::confirm_and_join(&mut alice, &mut bob, pending, &welcomes);
+    let SendResult::GroupEvolution { msg, pending, .. } =
+        stage_bob_removal(&mut alice, &bob, &group_id)
+    else {
+        panic!("removal commit")
+    };
+    alice.confirm_published(pending).unwrap();
+    let removal = routed(msg, &group_id);
+    bob.ingest(removal).unwrap();
+    (alice, bob, handle, group_id)
+}
+
+fn queue_eviction_work(handle: &SqliteAccountStorage, group_id: &GroupId, queued_count: usize) {
+    handle
+        .put_leave_request(&LeaveRequest {
+            group_id: group_id.clone(),
+            requested_at_ms: 1,
+            last_proposed_epoch: None,
+            blocked: None,
+        })
+        .unwrap();
+    for tag in 0..queued_count {
+        handle
+            .put_queued_outbound_intent(&QueuedOutboundIntent {
+                id: MessageId::new(vec![tag as u8; 32]),
+                group_id: group_id.clone(),
+                intent: SendIntent::SelfUpdate {
+                    group_id: group_id.clone(),
+                },
+                created_at_ms: 1,
+                reissue_attempts: 0,
+            })
+            .unwrap();
+    }
+}
+
 /// A copy that discovers its previously silent eviction must not commit its
 /// removed marker until every terminal cleanup write succeeds. Both a queued
 /// send and an empty queue must yield exactly one native termination on retry.
@@ -5173,66 +4593,8 @@ fn assert_deferred_retirement(case: DeferredRetirementCase) {
 fn eviction_realization_retries_all_cleanup_before_announcing_termination() {
     for (queued_count, fault_write) in [(1, 1), (1, 2), (0, 1)] {
         let termination_fault = LeaveWriteFault::default();
-        let inner = SqliteAccountStorage::in_memory_for_test().unwrap();
-        let handle = inner.clone();
-        let mut bob = EngineBuilder::new(FaultStorage {
-            inner,
-            fault: PutGroupFault::default(),
-            leave_write_fault: LeaveWriteFault::default(),
-            intent_write_fault: LeaveWriteFault::default(),
-            failed_state_fault: FailedStateWriteFault::default(),
-            release_fault: LeaveWriteFault::default(),
-            preparation_delay: PreparationDelay::default(),
-            deferred_usage_read_fault: DeferredUsageReadFault::default(),
-            retained_anchor_rewinds: RetainedAnchorRewindCounter::default(),
-            apply_snapshots: ApplySnapshotCounter::default(),
-            termination_fault: termination_fault.clone(),
-            post_commit_disband_read_fault: LeaveWriteFault::default(),
-            deferred_release_read_fault: DeferredReleaseReadFault::default(),
-            message_list_fault: LeaveWriteFault::default(),
-        })
-        .legacy_compatibility_profile()
-        .identity(pad32(b"eviction-atomic-bob"))
-        .account_identity_proof_signer(proof_signer(b"eviction-atomic-bob"))
-        .feature_registry(selfremove_registry())
-        .peeler(Box::new(MockPeeler))
-        .build()
-        .unwrap();
-        let mut alice = build_selfremove_client(b"eviction-atomic-alice");
-        let bob_kp = bob.fresh_key_package().unwrap();
-        let (group_id, created) = alice
-            .create_group(CreateGroupRequest {
-                name: "atomic eviction".into(),
-                description: String::new(),
-                members: vec![bob_kp],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            })
-            .unwrap();
-        let SendResult::GroupCreated { pending, welcomes } = created else {
-            panic!("group creation");
-        };
-        let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-        alice.confirm_published(pending).unwrap();
-        join_raw(&mut bob, welcomes.remove(0)).unwrap();
-        let SendResult::GroupEvolution { msg, pending, .. } = alice
-            .send(SendIntent::RemoveMembers {
-                group_id: group_id.clone(),
-                members: vec![bob.self_id()],
-            })
-            .unwrap()
-        else {
-            panic!("removal commit");
-        };
-        alice.confirm_published(pending).unwrap();
-        bob.ingest(TransportMessage {
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: group_id.as_slice().to_vec(),
-            },
-            ..msg
-        })
-        .unwrap();
+        let (mut alice, mut bob, handle, group_id) =
+            evict_member(termination_fault.clone(), LeaveWriteFault::default());
         bob.converge_stored_openmls_messages_at(&group_id, 1_000_000)
             .unwrap();
         assert!(handle.get_group(&group_id).unwrap().removed);
@@ -5247,27 +4609,7 @@ fn eviction_realization_retries_all_cleanup_before_announcing_termination() {
             credential: bob.self_id().as_slice().to_vec(),
         }];
         handle.put_group(&record).unwrap();
-        handle
-            .put_leave_request(&LeaveRequest {
-                group_id: group_id.clone(),
-                requested_at_ms: 1,
-                last_proposed_epoch: None,
-                blocked: None,
-            })
-            .unwrap();
-        for tag in 0..queued_count {
-            handle
-                .put_queued_outbound_intent(&QueuedOutboundIntent {
-                    id: MessageId::new(vec![tag as u8; 32]),
-                    group_id: group_id.clone(),
-                    intent: SendIntent::SelfUpdate {
-                        group_id: group_id.clone(),
-                    },
-                    created_at_ms: 1,
-                    reissue_attempts: 0,
-                })
-                .unwrap();
-        }
+        queue_eviction_work(&handle, &group_id, queued_count);
         let input = next_routed_commit(&mut alice, &group_id);
         termination_fault.arm_on_write(fault_write);
         let error = bob.ingest(input.clone()).unwrap_err();
@@ -5277,13 +4619,7 @@ fn eviction_realization_retries_all_cleanup_before_announcing_termination() {
             "failed cleanup must not suppress retry"
         );
         assert_eq!(handle.get_group(&group_id).unwrap().members, record.members);
-        assert_eq!(
-            handle
-                .list_queued_outbound_intents(&group_id)
-                .unwrap()
-                .len(),
-            queued_count
-        );
+        assert_eq!(queued_intents(&handle, &group_id).len(), queued_count);
         assert!(handle.leave_request(&group_id).unwrap().is_some());
         assert!(
             bob.drain_events().is_empty(),
@@ -5292,12 +4628,7 @@ fn eviction_realization_retries_all_cleanup_before_announcing_termination() {
 
         bob.ingest(input.clone()).unwrap();
         assert!(handle.get_group(&group_id).unwrap().removed);
-        assert!(
-            handle
-                .list_queued_outbound_intents(&group_id)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(queued_intents(&handle, &group_id).is_empty());
         assert!(handle.leave_request(&group_id).unwrap().is_none());
         let events = bob.drain_events();
         assert_eq!(events.iter().filter(|event| matches!(event,
@@ -5340,89 +4671,13 @@ fn convergence_membership_events_survive_post_commit_disband_read_failure() {
 fn assert_convergence_membership_fault(queued_count: usize, fault_write: usize, post_commit: bool) {
     let termination_fault = LeaveWriteFault::default();
     let post_commit_disband_read_fault = LeaveWriteFault::default();
-    let inner = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let handle = inner.clone();
-    let mut bob = EngineBuilder::new(FaultStorage {
-        inner,
-        fault: PutGroupFault::default(),
-        leave_write_fault: LeaveWriteFault::default(),
-        intent_write_fault: LeaveWriteFault::default(),
-        failed_state_fault: FailedStateWriteFault::default(),
-        release_fault: LeaveWriteFault::default(),
-        preparation_delay: PreparationDelay::default(),
-        deferred_usage_read_fault: DeferredUsageReadFault::default(),
-        retained_anchor_rewinds: RetainedAnchorRewindCounter::default(),
-        apply_snapshots: ApplySnapshotCounter::default(),
-        termination_fault: termination_fault.clone(),
-        post_commit_disband_read_fault: post_commit_disband_read_fault.clone(),
-        deferred_release_read_fault: DeferredReleaseReadFault::default(),
-        message_list_fault: LeaveWriteFault::default(),
-    })
-    .legacy_compatibility_profile()
-    .identity(pad32(b"eviction-atomic-bob"))
-    .account_identity_proof_signer(proof_signer(b"eviction-atomic-bob"))
-    .feature_registry(selfremove_registry())
-    .peeler(Box::new(MockPeeler))
-    .build()
-    .unwrap();
-    let mut alice = build_selfremove_client(b"eviction-atomic-alice");
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "atomic eviction".into(),
-            description: String::new(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let SendResult::GroupCreated { pending, welcomes } = created else {
-        panic!("group creation");
-    };
-    let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcomes.remove(0)).unwrap();
-    let SendResult::GroupEvolution { msg, pending, .. } = alice
-        .send(SendIntent::RemoveMembers {
-            group_id: group_id.clone(),
-            members: vec![bob.self_id()],
-        })
-        .unwrap()
-    else {
-        panic!("removal commit");
-    };
-    alice.confirm_published(pending).unwrap();
-    bob.ingest(TransportMessage {
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-        ..msg
-    })
-    .unwrap();
+    let (_alice, mut bob, handle, group_id) = evict_member(
+        termination_fault.clone(),
+        post_commit_disband_read_fault.clone(),
+    );
     bob.drain_events();
     let before = handle.get_group(&group_id).unwrap();
-    handle
-        .put_leave_request(&LeaveRequest {
-            group_id: group_id.clone(),
-            requested_at_ms: 1,
-            last_proposed_epoch: None,
-            blocked: None,
-        })
-        .unwrap();
-    for tag in 0..queued_count {
-        handle
-            .put_queued_outbound_intent(&QueuedOutboundIntent {
-                id: MessageId::new(vec![tag as u8; 32]),
-                group_id: group_id.clone(),
-                intent: SendIntent::SelfUpdate {
-                    group_id: group_id.clone(),
-                },
-                created_at_ms: 1,
-                reissue_attempts: 0,
-            })
-            .unwrap();
-    }
+    queue_eviction_work(&handle, &group_id, queued_count);
     if post_commit {
         post_commit_disband_read_fault.arm_on_write(1);
         let error = bob
@@ -5430,12 +4685,7 @@ fn assert_convergence_membership_fault(queued_count: usize, fault_write: usize, 
             .unwrap_err();
         assert!(format!("{error:?}").contains("injected post-commit disband read failure"));
         assert!(handle.get_group(&group_id).unwrap().removed);
-        assert!(
-            handle
-                .list_queued_outbound_intents(&group_id)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(queued_intents(&handle, &group_id).is_empty());
         assert!(handle.leave_request(&group_id).unwrap().is_none());
         let events = bob.drain_events();
         assert_eq!(
@@ -5473,13 +4723,7 @@ fn assert_convergence_membership_fault(queued_count: usize, fault_write: usize, 
     assert!(format!("{error:?}").contains("injected termination cleanup failure"));
     assert_eq!(handle.get_group(&group_id).unwrap(), before);
     assert_eq!(bob.epoch(&group_id).unwrap(), before.epoch);
-    assert_eq!(
-        handle
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
-            .len(),
-        queued_count
-    );
+    assert_eq!(queued_intents(&handle, &group_id).len(), queued_count);
     assert!(handle.leave_request(&group_id).unwrap().is_some());
     assert!(
         !handle
@@ -5492,12 +4736,7 @@ fn assert_convergence_membership_fault(queued_count: usize, fault_write: usize, 
     bob.converge_stored_openmls_messages_at(&group_id, 2_000_000)
         .unwrap();
     assert!(handle.get_group(&group_id).unwrap().removed);
-    assert!(
-        handle
-            .list_queued_outbound_intents(&group_id)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(queued_intents(&handle, &group_id).is_empty());
     assert!(handle.leave_request(&group_id).unwrap().is_none());
     let events = bob.drain_events();
     assert_eq!(
@@ -5519,48 +4758,34 @@ fn disband_cleanup_failure_preserves_earlier_canonical_activity_once() {
     use cgka_traits::group::ProtocolProfile;
 
     let clock = ManualConvergenceClock::new(0, 10_000);
-    let mut alice = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
-        .identity(pad32(b"alice-disband-cleanup"))
-        .account_identity_proof_signer(proof_signer(b"alice-disband-cleanup"))
-        .protocol_profile(ProtocolProfile::Current)
-        .convergence_clock(Arc::new(clock.clone()))
-        .peeler(Box::new(MockPeeler))
-        .build()
-        .unwrap();
+    let mut alice = builder(
+        SqliteAccountStorage::in_memory_for_test().unwrap(),
+        b"alice-disband-cleanup",
+    )
+    .protocol_profile(ProtocolProfile::Current)
+    .convergence_clock(Arc::new(clock.clone()))
+    .peeler(Box::new(MOCK_PEELER))
+    .build()
+    .unwrap();
     let termination_fault = LeaveWriteFault::default();
     let inner = SqliteAccountStorage::in_memory_for_test().unwrap();
     let handle = inner.clone();
-    let mut bob = EngineBuilder::new(FaultStorage {
-        inner,
-        fault: PutGroupFault::default(),
-        leave_write_fault: LeaveWriteFault::default(),
-        intent_write_fault: LeaveWriteFault::default(),
-        failed_state_fault: FailedStateWriteFault::default(),
-        release_fault: LeaveWriteFault::default(),
-        preparation_delay: PreparationDelay::default(),
-        deferred_usage_read_fault: DeferredUsageReadFault::default(),
-        retained_anchor_rewinds: RetainedAnchorRewindCounter::default(),
-        apply_snapshots: ApplySnapshotCounter::default(),
-        termination_fault: termination_fault.clone(),
-        post_commit_disband_read_fault: LeaveWriteFault::default(),
-        deferred_release_read_fault: DeferredReleaseReadFault::default(),
-        message_list_fault: LeaveWriteFault::default(),
-    })
-    .identity(pad32(b"bob-disband-cleanup"))
-    .account_identity_proof_signer(proof_signer(b"bob-disband-cleanup"))
+    let mut bob = builder(
+        FaultStorage {
+            termination_fault: termination_fault.clone(),
+            ..FaultStorage::new(inner)
+        },
+        b"bob-disband-cleanup",
+    )
     .protocol_profile(ProtocolProfile::Current)
-    .peeler(Box::new(MockPeeler))
+    .peeler(Box::new(MOCK_PEELER))
     .build()
     .unwrap();
     let (group_id, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "before rename".into(),
-            description: String::new(),
-            members: vec![bob.fresh_key_package().unwrap()],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request(
+            "before rename",
+            vec![bob.fresh_key_package().unwrap()],
+        ))
         .unwrap();
     let SendResult::FoundingGroupCreated { welcomes } = created else {
         panic!("current-profile founding group");
@@ -5691,10 +4916,8 @@ fn late_welcome_anchor_failure_restores_complete_join_across_reopen() {
     let key = storage_sqlite::SqlCipherKey::raw([0x97; 32]);
     let storage = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
     let build = |identity: &[u8], storage| {
-        EngineBuilder::new(storage)
-            .identity(pad32(identity))
-            .account_identity_proof_signer(proof_signer(identity))
-            .peeler(Box::new(MockPeeler))
+        builder(storage, identity)
+            .peeler(Box::new(MOCK_PEELER))
             .build()
             .unwrap()
     };
@@ -5704,14 +4927,10 @@ fn late_welcome_anchor_failure_restores_complete_join_across_reopen() {
     );
     let mut bob = build(b"late-anchor-bob", storage.clone());
     let (group_id, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "late anchor join".into(),
-            description: String::new(),
-            members: vec![bob.fresh_key_package().unwrap()],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request(
+            "late anchor join",
+            vec![bob.fresh_key_package().unwrap()],
+        ))
         .unwrap();
     let SendResult::FoundingGroupCreated { welcomes } = created else {
         panic!("expected Current founding")
@@ -5719,13 +4938,7 @@ fn late_welcome_anchor_failure_restores_complete_join_across_reopen() {
     let mut welcomes = seal_and_bind(&mut alice, &welcomes);
     let welcome = welcomes.remove(0);
     let read_rows = || {
-        let observer = rusqlite::Connection::open(&database).unwrap();
-        storage_sqlite::open_hardened_sqlcipher(
-            &observer,
-            &key,
-            storage_sqlite::SqlCipherHardening::live_cache(),
-        )
-        .unwrap();
+        let observer = open_observer(&database, &key);
         let tables = observer.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").unwrap()
             .query_map([], |row| row.get::<_, String>(0)).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
         tables
@@ -5750,13 +4963,7 @@ fn late_welcome_anchor_failure_restores_complete_join_across_reopen() {
             .collect::<std::collections::BTreeMap<_, _>>()
     };
     let before = read_rows();
-    let observer = rusqlite::Connection::open(&database).unwrap();
-    storage_sqlite::open_hardened_sqlcipher(
-        &observer,
-        &key,
-        storage_sqlite::SqlCipherHardening::live_cache(),
-    )
-    .unwrap();
+    let observer = open_observer(&database, &key);
     observer
         .execute_batch(
             "CREATE TRIGGER fail_joined_anchor BEFORE INSERT ON cgka_group_snapshots
@@ -5797,13 +5004,7 @@ fn late_welcome_anchor_failure_restores_complete_join_across_reopen() {
         "failed join changed after encrypted reopen"
     );
     let storage = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
-    let observer = rusqlite::Connection::open(&database).unwrap();
-    storage_sqlite::open_hardened_sqlcipher(
-        &observer,
-        &key,
-        storage_sqlite::SqlCipherHardening::live_cache(),
-    )
-    .unwrap();
+    let observer = open_observer(&database, &key);
     observer
         .execute_batch("DROP TRIGGER fail_joined_anchor")
         .unwrap();
@@ -5854,21 +5055,14 @@ fn ordinary_removal_late_projection_failure_rewinds_sent_artifacts() {
 }
 
 fn late_member_projection_failure(invite: bool) {
-    use storage_sqlite::{SqlCipherHardening, SqlCipherKey, open_hardened_sqlcipher};
+    use storage_sqlite::SqlCipherKey;
 
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("ordinary-invite-rollback.sqlite");
     let key = SqlCipherKey::raw([0x71; 32]);
-    let open_observer = || {
-        let connection = rusqlite::Connection::open(&database).unwrap();
-        open_hardened_sqlcipher(&connection, &key, SqlCipherHardening::live_cache()).unwrap();
-        connection
-    };
     let build = |identity: &[u8], storage| {
-        EngineBuilder::new(storage)
-            .identity(pad32(identity))
-            .account_identity_proof_signer(proof_signer(identity))
-            .peeler(Box::new(MockPeeler))
+        builder(storage, identity)
+            .peeler(Box::new(MOCK_PEELER))
             .build()
             .unwrap()
     };
@@ -5926,7 +5120,7 @@ fn late_member_projection_failure(invite: bool) {
     if invite {
         assert!(messages_before.is_empty());
     }
-    let observer = open_observer();
+    let observer = open_observer(&database, &key);
     let mls_rows = |connection: &rusqlite::Connection| {
         connection
             .prepare("SELECT storage_key, value FROM openmls_values ORDER BY storage_key")
@@ -5977,7 +5171,7 @@ fn late_member_projection_failure(invite: bool) {
     storage.close().unwrap();
     drop(storage);
     let storage = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
-    let observer = open_observer();
+    let observer = open_observer(&database, &key);
     assert!(mls_rows(&observer) == mls_before);
     assert_eq!(storage.get_group(&group_id).unwrap(), record_before);
     assert!(storage.list_messages(&group_id, EpochId(0)).unwrap() == messages_before);
@@ -6005,12 +5199,7 @@ fn late_member_projection_failure(invite: bool) {
             group_id
         );
     } else {
-        let routed = TransportMessage {
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: group_id.as_slice().to_vec(),
-            },
-            ..msg
-        };
+        let routed = routed(msg, &group_id);
         assert!(matches!(
             bob.ingest(routed).unwrap(),
             IngestOutcome::Buffered { .. }
@@ -6029,49 +5218,51 @@ fn late_member_projection_failure(invite: bool) {
     );
 }
 
-/// Backend failure while materializing an authentic branch must retain that
-/// branch, rather than use the Replay verdict for invalid peer input (mdk#3081).
-#[test]
-fn native_replay_storage_failure_retains_the_authenticated_commit_for_retry() {
-    use cgka_engine::{ConvergenceClock, ManualConvergenceClock};
-    use cgka_traits::message::StoredMessagePayload;
-    use storage_sqlite::{SqlCipherHardening, SqlCipherKey, open_hardened_sqlcipher};
+struct NativeInvite {
+    alice: cgka_engine::Engine<SqliteAccountStorage>,
+    bob: cgka_engine::Engine<SqliteAccountStorage>,
+    carol: cgka_engine::Engine<SqliteAccountStorage>,
+    group_id: GroupId,
+    commit: TransportMessage,
+}
 
-    let directory = tempfile::tempdir().unwrap();
-    let database = directory
-        .path()
-        .join("native-replay-storage-failure.sqlite");
-    let key = SqlCipherKey::raw([0x81; 32]);
-    let clock = ManualConvergenceClock::new(1_000_000, 1_700_000_000_000);
-    let build = |identity: &[u8], storage| {
-        EngineBuilder::new(storage)
-            .identity(pad32(identity))
-            .account_identity_proof_signer(proof_signer(identity))
-            .feature_registry(selfremove_registry())
-            .peeler(Box::new(MockPeeler))
-            .convergence_clock(Arc::new(clock.clone()))
-            .build()
-            .unwrap()
-    };
-    let storage = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
-    let mut carol = build(b"native-replay-carol", storage.clone());
-    let mut alice = build(
-        b"native-replay-alice",
+fn native_client(
+    identity: &[u8],
+    storage: SqliteAccountStorage,
+    clock: &cgka_engine::ManualConvergenceClock,
+) -> cgka_engine::Engine<SqliteAccountStorage> {
+    builder(storage, identity)
+        .feature_registry(selfremove_registry())
+        .peeler(Box::new(MOCK_PEELER))
+        .convergence_clock(Arc::new(clock.clone()))
+        .build()
+        .unwrap()
+}
+
+#[track_caller]
+fn native_invite(
+    storage: &SqliteAccountStorage,
+    clock: &cgka_engine::ManualConvergenceClock,
+    label: &str,
+    name: &str,
+    expected: &str,
+) -> NativeInvite {
+    let mut carol = native_client(format!("{label}-carol").as_bytes(), storage.clone(), clock);
+    let mut alice = native_client(
+        format!("{label}-alice").as_bytes(),
         SqliteAccountStorage::in_memory_for_test().unwrap(),
+        clock,
     );
-    let mut bob = build(
-        b"native-replay-bob",
+    let mut bob = native_client(
+        format!("{label}-bob").as_bytes(),
         SqliteAccountStorage::in_memory_for_test().unwrap(),
+        clock,
     );
     let (group_id, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "native replay backend".into(),
-            description: String::new(),
-            members: vec![carol.fresh_key_package().unwrap()],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request(
+            name,
+            vec![carol.fresh_key_package().unwrap()],
+        ))
         .unwrap();
     let SendResult::FoundingGroupCreated { welcomes } = created else {
         panic!("current founding result")
@@ -6091,24 +5282,94 @@ fn native_replay_storage_failure_retains_the_authenticated_commit_for_retry() {
         welcomes,
     } = added
     else {
-        panic!("actual peer invite")
+        panic!("{expected}")
     };
     let mut welcomes = seal_and_bind(&mut alice, &welcomes);
     alice.confirm_published(pending).unwrap();
     join_raw(&mut bob, welcomes.remove(0)).unwrap();
-    let commit = TransportMessage {
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-        ..commit
-    };
-    let content_id = MessageId::new(hex::decode(content_hex(&commit)).unwrap());
-    let open_observer = || {
-        let connection = rusqlite::Connection::open(&database).unwrap();
-        open_hardened_sqlcipher(&connection, &key, SqlCipherHardening::live_cache()).unwrap();
-        connection
-    };
-    let observer = open_observer();
+    NativeInvite {
+        alice,
+        bob,
+        carol,
+        group_id,
+        commit,
+    }
+}
+
+fn native_rows(connection: &rusqlite::Connection) -> Vec<Vec<rusqlite::types::Value>> {
+    let mut query = connection
+        .prepare("SELECT * FROM openmls_values ORDER BY provider_version, storage_key")
+        .unwrap();
+    let columns = query.column_count();
+    query
+        .query_map([], |row| {
+            (0..columns)
+                .map(|column| row.get::<_, rusqlite::types::Value>(column))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+}
+
+fn retained_commit(
+    storage: &SqliteAccountStorage,
+    content_id: &MessageId,
+    commit: &TransportMessage,
+) -> MessageRecord {
+    use cgka_traits::message::StoredMessagePayload;
+    let retained = storage.get_message(content_id).unwrap();
+    assert_eq!(retained.state, MessageState::Created);
+    assert_eq!(
+        StoredMessagePayload::decode(&retained.payload)
+            .unwrap()
+            .as_openmls_wire()
+            .unwrap()
+            .payload,
+        commit.payload
+    );
+    retained
+}
+
+fn assert_apply_retry(storage: &SqliteAccountStorage, group_id: &GroupId) {
+    let pass = storage.convergence_pass(group_id).unwrap().unwrap();
+    assert_eq!(
+        pass.retry.as_ref().unwrap().failed_step,
+        cgka_traits::ConvergencePassStep::Apply
+    );
+    assert_eq!(pass.retry.as_ref().unwrap().failed_attempts, 1);
+}
+
+/// Backend failure while materializing an authentic branch must retain that
+/// branch, rather than use the Replay verdict for invalid peer input (mdk#3081).
+#[test]
+fn native_replay_storage_failure_retains_the_authenticated_commit_for_retry() {
+    use cgka_engine::{ConvergenceClock, ManualConvergenceClock};
+    use storage_sqlite::SqlCipherKey;
+
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory
+        .path()
+        .join("native-replay-storage-failure.sqlite");
+    let key = SqlCipherKey::raw([0x81; 32]);
+    let clock = ManualConvergenceClock::new(1_000_000, 1_700_000_000_000);
+    let storage = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
+    let NativeInvite {
+        mut alice,
+        bob: _bob,
+        commit,
+        mut carol,
+        group_id,
+    } = native_invite(
+        &storage,
+        &clock,
+        "native-replay",
+        "native replay backend",
+        "actual peer invite",
+    );
+    let commit = routed(commit, &group_id);
+    let content_id = sha256_id(&commit.payload);
+    let observer = open_observer(&database, &key);
     let original_context: Vec<u8> = observer
         .query_row(
             "SELECT value FROM openmls_values WHERE CAST(label AS TEXT) = 'GroupContext'",
@@ -6144,16 +5405,7 @@ fn native_replay_storage_failure_retains_the_authenticated_commit_for_retry() {
         carol.ingest(commit.clone()).unwrap(),
         IngestOutcome::Buffered { .. }
     ));
-    let retained = storage.get_message(&content_id).unwrap();
-    assert_eq!(retained.state, MessageState::Created);
-    assert_eq!(
-        StoredMessagePayload::decode(&retained.payload)
-            .unwrap()
-            .as_openmls_wire()
-            .unwrap()
-            .payload,
-        commit.payload
-    );
+    let retained = retained_commit(&storage, &content_id, &commit);
     carol.drain_events();
     clock.advance_ms(10_000);
     let failed = carol.converge_stored_openmls_messages_at(&group_id, clock.now().monotonic_ms);
@@ -6164,12 +5416,7 @@ fn native_replay_storage_failure_retains_the_authenticated_commit_for_retry() {
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(1));
     assert_eq!(storage.get_message(&content_id).unwrap(), retained);
     assert!(carol.drain_events().is_empty());
-    let pass = storage.convergence_pass(&group_id).unwrap().unwrap();
-    assert_eq!(
-        pass.retry.as_ref().unwrap().failed_step,
-        cgka_traits::ConvergencePassStep::Apply
-    );
-    assert_eq!(pass.retry.as_ref().unwrap().failed_attempts, 1);
+    assert_apply_retry(&storage, &group_id);
 
     drop(carol);
     drop(observer);
@@ -6178,11 +5425,11 @@ fn native_replay_storage_failure_retains_the_authenticated_commit_for_retry() {
     let storage = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
     assert_eq!(storage.get_message(&content_id).unwrap(), retained);
     assert_eq!(storage.get_group(&group_id).unwrap().epoch, EpochId(1));
-    let observer = open_observer();
+    let observer = open_observer(&database, &key);
     observer
         .execute_batch("DROP TRIGGER fail_native_replay_context")
         .unwrap();
-    let mut carol = build(b"native-replay-carol", storage.clone());
+    let mut carol = native_client(b"native-replay-carol", storage.clone(), &clock);
     carol.hydrate_all_stored_groups().unwrap();
     clock.advance_ms(10_000);
     carol
@@ -6210,7 +5457,7 @@ fn native_replay_storage_failure_retains_the_authenticated_commit_for_retry() {
 #[test]
 fn native_proposal_store_failure_retains_the_authenticated_branch_for_retry() {
     use cgka_engine::{ConvergenceClock, ManualConvergenceClock};
-    use storage_sqlite::{SqlCipherHardening, SqlCipherKey, open_hardened_sqlcipher};
+    use storage_sqlite::SqlCipherKey;
 
     let directory = tempfile::tempdir().unwrap();
     let database = directory
@@ -6218,64 +5465,21 @@ fn native_proposal_store_failure_retains_the_authenticated_branch_for_retry() {
         .join("native-proposal-storage-failure.sqlite");
     let key = SqlCipherKey::raw([0x82; 32]);
     let clock = ManualConvergenceClock::new(1_000_000, 1_700_000_000_000);
-    let build = |identity: &[u8], storage| {
-        EngineBuilder::new(storage)
-            .identity(pad32(identity))
-            .account_identity_proof_signer(proof_signer(identity))
-            .feature_registry(selfremove_registry())
-            .peeler(Box::new(MockPeeler))
-            .convergence_clock(Arc::new(clock.clone()))
-            .build()
-            .unwrap()
-    };
     let storage = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
-    let mut carol = build(b"native-proposal-carol", storage.clone());
-    let mut alice = build(
-        b"native-proposal-alice",
-        SqliteAccountStorage::in_memory_for_test().unwrap(),
+    let NativeInvite {
+        mut alice,
+        mut bob,
+        commit: add_commit,
+        mut carol,
+        group_id,
+    } = native_invite(
+        &storage,
+        &clock,
+        "native-proposal",
+        "native proposal storage",
+        "real peer invite",
     );
-    let mut bob = build(
-        b"native-proposal-bob",
-        SqliteAccountStorage::in_memory_for_test().unwrap(),
-    );
-    let (group_id, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "native proposal storage".into(),
-            description: String::new(),
-            members: vec![carol.fresh_key_package().unwrap()],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let SendResult::FoundingGroupCreated { welcomes } = created else {
-        panic!("current founding result")
-    };
-    let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-    join_raw(&mut carol, welcomes.remove(0)).unwrap();
-    let SendResult::GroupEvolution {
-        msg: add_commit,
-        pending,
-        welcomes,
-    } = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![bob.fresh_key_package().unwrap()],
-            initial_admins: vec![],
-        })
-        .unwrap()
-    else {
-        panic!("real peer invite")
-    };
-    let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcomes.remove(0)).unwrap();
-    let add_commit = TransportMessage {
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-        ..add_commit
-    };
+    let add_commit = routed(add_commit, &group_id);
     carol.ingest(add_commit).unwrap();
     clock.advance_ms(10_000);
     carol
@@ -6290,17 +5494,12 @@ fn native_proposal_store_failure_retains_the_authenticated_branch_for_retry() {
     else {
         panic!("actual SelfRemove proposal")
     };
-    let proposal = TransportMessage {
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-        ..proposal
-    };
+    let proposal = routed(proposal, &group_id);
     assert!(matches!(
         carol.ingest(proposal.clone()).unwrap(),
         IngestOutcome::Processed
     ));
-    let proposal_id = MessageId::new(hex::decode(content_hex(&proposal)).unwrap());
+    let proposal_id = sha256_id(&proposal.payload);
     let retained_proposal = storage.get_message(&proposal_id).unwrap();
     // Alice ingests Bob's SelfRemove proposal and commits it by reference so
     // Carol's committing Apply pass must call `store_pending_proposal` before
@@ -6315,30 +5514,9 @@ fn native_proposal_store_failure_retains_the_authenticated_branch_for_retry() {
     assert_eq!(publications.len(), 1, "expected SelfRemove auto-commit");
     let publication = publications.remove(0);
     alice.confirm_published(publication.pending).unwrap();
-    let commit = TransportMessage {
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-        ..publication.msg
-    };
-    let content_id = MessageId::new(hex::decode(content_hex(&commit)).unwrap());
-    let observer = rusqlite::Connection::open(&database).unwrap();
-    open_hardened_sqlcipher(&observer, &key, SqlCipherHardening::live_cache()).unwrap();
-    let native_rows = |connection: &rusqlite::Connection| {
-        let mut query = connection
-            .prepare("SELECT * FROM openmls_values ORDER BY provider_version, storage_key")
-            .unwrap();
-        let columns = query.column_count();
-        query
-            .query_map([], |row| {
-                (0..columns)
-                    .map(|column| row.get::<_, rusqlite::types::Value>(column))
-                    .collect::<Result<Vec<_>, _>>()
-            })
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap()
-    };
+    let commit = routed(publication.msg, &group_id);
+    let content_id = sha256_id(&commit.payload);
+    let observer = open_observer(&database, &key);
     let native_before = native_rows(&observer);
     observer.execute_batch("CREATE TRIGGER fail_native_proposal_store BEFORE INSERT ON openmls_values WHEN CAST(NEW.label AS TEXT) = 'QueuedProposal' BEGIN SELECT RAISE(ABORT, 'native-proposal-store-fault'); END;").unwrap();
     // Speculative probes run in the in-memory COW overlay without writing to
@@ -6379,12 +5557,7 @@ fn native_proposal_store_failure_retains_the_authenticated_branch_for_retry() {
     );
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(2));
     assert!(carol.drain_events().is_empty());
-    let pass = storage.convergence_pass(&group_id).unwrap().unwrap();
-    assert_eq!(
-        pass.retry.as_ref().unwrap().failed_step,
-        cgka_traits::ConvergencePassStep::Apply
-    );
-    assert_eq!(pass.retry.as_ref().unwrap().failed_attempts, 1);
+    assert_apply_retry(&storage, &group_id);
     drop(carol);
     drop(observer);
     storage.close().unwrap();
@@ -6395,13 +5568,12 @@ fn native_proposal_store_failure_retains_the_authenticated_branch_for_retry() {
         storage.get_message(&proposal_id).unwrap(),
         retained_proposal
     );
-    let observer = rusqlite::Connection::open(&database).unwrap();
-    open_hardened_sqlcipher(&observer, &key, SqlCipherHardening::live_cache()).unwrap();
+    let observer = open_observer(&database, &key);
     assert_eq!(native_rows(&observer), native_before);
     observer
         .execute_batch("DROP TRIGGER fail_native_proposal_store")
         .unwrap();
-    let mut carol = build(b"native-proposal-carol", storage.clone());
+    let mut carol = native_client(b"native-proposal-carol", storage.clone(), &clock);
     carol.hydrate_all_stored_groups().unwrap();
     clock.advance_ms(10_000);
     carol
@@ -6424,8 +5596,7 @@ fn native_proposal_store_failure_retains_the_authenticated_branch_for_retry() {
 #[test]
 fn native_private_message_storage_failure_retains_the_authenticated_branch_for_retry() {
     use cgka_engine::{ConvergenceClock, ManualConvergenceClock};
-    use cgka_traits::message::StoredMessagePayload;
-    use storage_sqlite::{SqlCipherHardening, SqlCipherKey, open_hardened_sqlcipher};
+    use storage_sqlite::SqlCipherKey;
 
     let directory = tempfile::tempdir().unwrap();
     let database = directory
@@ -6433,59 +5604,20 @@ fn native_private_message_storage_failure_retains_the_authenticated_branch_for_r
         .join("native-private-storage-failure.sqlite");
     let key = SqlCipherKey::raw([0x83; 32]);
     let clock = ManualConvergenceClock::new(1_000_000, 1_700_000_000_000);
-    let build = |identity: &[u8], storage| {
-        EngineBuilder::new(storage)
-            .identity(pad32(identity))
-            .account_identity_proof_signer(proof_signer(identity))
-            .feature_registry(selfremove_registry())
-            .peeler(Box::new(MockPeeler))
-            .convergence_clock(Arc::new(clock.clone()))
-            .build()
-            .unwrap()
-    };
     let storage = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
-    let mut carol = build(b"native-private-carol", storage.clone());
-    let mut alice = build(
-        b"native-private-alice",
-        SqliteAccountStorage::in_memory_for_test().unwrap(),
+    let NativeInvite {
+        mut alice,
+        bob: _bob,
+        commit,
+        mut carol,
+        group_id,
+    } = native_invite(
+        &storage,
+        &clock,
+        "native-private",
+        "native replay backend",
+        "actual peer invite",
     );
-    let mut bob = build(
-        b"native-private-bob",
-        SqliteAccountStorage::in_memory_for_test().unwrap(),
-    );
-    let (group_id, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "native replay backend".into(),
-            description: String::new(),
-            members: vec![carol.fresh_key_package().unwrap()],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let SendResult::FoundingGroupCreated { welcomes } = created else {
-        panic!("current founding result")
-    };
-    let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-    join_raw(&mut carol, welcomes.remove(0)).unwrap();
-    let added = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![bob.fresh_key_package().unwrap()],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let SendResult::GroupEvolution {
-        msg: commit,
-        pending,
-        welcomes,
-    } = added
-    else {
-        panic!("actual peer invite")
-    };
-    let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcomes.remove(0)).unwrap();
     let expected_private_payload = cgka_traits::app_event::MarmotAppEvent::new(
         hex::encode(alice.self_id().as_slice()),
         1_700_000_000,
@@ -6496,35 +5628,10 @@ fn native_private_message_storage_failure_retains_the_authenticated_branch_for_r
     .encode()
     .unwrap();
     let private_application = send_chat(&mut alice, &group_id, "private ratchet replay");
-    let application_id = MessageId::new(hex::decode(content_hex(&private_application)).unwrap());
-    let commit = TransportMessage {
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-        ..commit
-    };
-    let content_id = MessageId::new(hex::decode(content_hex(&commit)).unwrap());
-    let open_observer = || {
-        let connection = rusqlite::Connection::open(&database).unwrap();
-        open_hardened_sqlcipher(&connection, &key, SqlCipherHardening::live_cache()).unwrap();
-        connection
-    };
-    let observer = open_observer();
-    let native_rows = |connection: &rusqlite::Connection| {
-        let mut query = connection
-            .prepare("SELECT * FROM openmls_values ORDER BY provider_version, storage_key")
-            .unwrap();
-        let columns = query.column_count();
-        query
-            .query_map([], |row| {
-                (0..columns)
-                    .map(|column| row.get::<_, rusqlite::types::Value>(column))
-                    .collect::<Result<Vec<_>, _>>()
-            })
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap()
-    };
+    let application_id = sha256_id(&private_application.payload);
+    let commit = routed(commit, &group_id);
+    let content_id = sha256_id(&commit.payload);
+    let observer = open_observer(&database, &key);
     let native_before = native_rows(&observer);
     assert!(matches!(
         carol.ingest(commit.clone()).unwrap(),
@@ -6568,16 +5675,7 @@ fn native_private_message_storage_failure_retains_the_authenticated_branch_for_r
     );
     assert_eq!(native_rows(&observer), native_before);
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(1));
-    let retained = storage.get_message(&content_id).unwrap();
-    assert_eq!(retained.state, MessageState::Created);
-    assert_eq!(
-        StoredMessagePayload::decode(&retained.payload)
-            .unwrap()
-            .as_openmls_wire()
-            .unwrap()
-            .payload,
-        commit.payload
-    );
+    let retained = retained_commit(&storage, &content_id, &commit);
     carol.drain_events();
     clock.advance_ms(10_000);
     let failed = carol.converge_stored_openmls_messages_at(&group_id, clock.now().monotonic_ms);
@@ -6597,12 +5695,7 @@ fn native_private_message_storage_failure_retains_the_authenticated_branch_for_r
         storage.list_pending_application_events().unwrap(),
         pending_before
     );
-    let pass = storage.convergence_pass(&group_id).unwrap().unwrap();
-    assert_eq!(
-        pass.retry.as_ref().unwrap().failed_step,
-        cgka_traits::ConvergencePassStep::Apply
-    );
-    assert_eq!(pass.retry.as_ref().unwrap().failed_attempts, 1);
+    assert_apply_retry(&storage, &group_id);
 
     drop(carol);
     drop(observer);
@@ -6619,12 +5712,12 @@ fn native_private_message_storage_failure_retains_the_authenticated_branch_for_r
         storage.list_pending_application_events().unwrap(),
         pending_before
     );
-    let observer = open_observer();
+    let observer = open_observer(&database, &key);
     assert_eq!(native_rows(&observer), native_before);
     observer
         .execute_batch("DROP TRIGGER fail_native_private_secrets")
         .unwrap();
-    let mut carol = build(b"native-private-carol", storage.clone());
+    let mut carol = native_client(b"native-private-carol", storage.clone(), &clock);
     carol.hydrate_all_stored_groups().unwrap();
     clock.advance_ms(10_000);
     carol
@@ -6705,37 +5798,20 @@ fn a_blocked_leave_retries_its_marker_and_cancel_after_storage_faults() {
     let leave_write_fault = LeaveWriteFault::default();
     let message_list_fault = LeaveWriteFault::default();
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let mut engine = EngineBuilder::new(FaultStorage {
-        inner: storage.clone(),
-        fault: PutGroupFault::default(),
-        leave_write_fault: leave_write_fault.clone(),
-        intent_write_fault: LeaveWriteFault::default(),
-        failed_state_fault: FailedStateWriteFault::default(),
-        release_fault: LeaveWriteFault::default(),
-        preparation_delay: PreparationDelay::default(),
-        deferred_usage_read_fault: DeferredUsageReadFault::default(),
-        retained_anchor_rewinds: RetainedAnchorRewindCounter::default(),
-        apply_snapshots: ApplySnapshotCounter::default(),
-        termination_fault: LeaveWriteFault::default(),
-        post_commit_disband_read_fault: LeaveWriteFault::default(),
-        deferred_release_read_fault: DeferredReleaseReadFault::default(),
-        message_list_fault: message_list_fault.clone(),
-    })
-    .identity(pad32(b"blocked-leave-faults"))
-    .account_identity_proof_signer(proof_signer(b"blocked-leave-faults"))
+    let mut engine = builder(
+        FaultStorage {
+            leave_write_fault: leave_write_fault.clone(),
+            message_list_fault: message_list_fault.clone(),
+            ..FaultStorage::new(storage.clone())
+        },
+        b"blocked-leave-faults",
+    )
     .protocol_profile(ProtocolProfile::Current)
-    .peeler(Box::new(MockPeeler))
+    .peeler(Box::new(MOCK_PEELER))
     .build()
     .unwrap();
     let (group_id, _) = engine
-        .create_group(CreateGroupRequest {
-            name: "last admin".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("last admin", vec![]))
         .unwrap();
     storage
         .put_leave_request(&LeaveRequest {
@@ -6803,37 +5879,19 @@ fn a_queued_admin_leave_hands_off_to_its_request_in_one_transaction() {
 
     let queue_delete_fault = LeaveWriteFault::default();
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let mut engine = EngineBuilder::new(FaultStorage {
-        inner: storage.clone(),
-        fault: PutGroupFault::default(),
-        leave_write_fault: LeaveWriteFault::default(),
-        intent_write_fault: LeaveWriteFault::default(),
-        failed_state_fault: FailedStateWriteFault::default(),
-        release_fault: LeaveWriteFault::default(),
-        preparation_delay: PreparationDelay::default(),
-        deferred_usage_read_fault: DeferredUsageReadFault::default(),
-        retained_anchor_rewinds: RetainedAnchorRewindCounter::default(),
-        apply_snapshots: ApplySnapshotCounter::default(),
-        termination_fault: queue_delete_fault.clone(),
-        post_commit_disband_read_fault: LeaveWriteFault::default(),
-        deferred_release_read_fault: DeferredReleaseReadFault::default(),
-        message_list_fault: LeaveWriteFault::default(),
-    })
-    .identity(pad32(b"queued-admin-leave"))
-    .account_identity_proof_signer(proof_signer(b"queued-admin-leave"))
+    let mut engine = builder(
+        FaultStorage {
+            termination_fault: queue_delete_fault.clone(),
+            ..FaultStorage::new(storage.clone())
+        },
+        b"queued-admin-leave",
+    )
     .protocol_profile(ProtocolProfile::Current)
-    .peeler(Box::new(MockPeeler))
+    .peeler(Box::new(MOCK_PEELER))
     .build()
     .unwrap();
     let (group_id, _) = engine
-        .create_group(CreateGroupRequest {
-            name: "last admin".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("last admin", vec![]))
         .unwrap();
     // The leave was queued while another admin remained, and the account is
     // the last admin by the time the drain reaches it.
