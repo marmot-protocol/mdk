@@ -94,24 +94,16 @@ fn own_thread<'a>(
     reply_to_message_id_hex: Option<&'a str>,
 ) -> Option<OwnThread<'a>> {
     let named_root = thread_root_tag(tags);
-    match kind {
-        NIP22_COMMENT_KIND => Some(OwnThread {
-            named_root,
-            parent: reply_to_message_id_hex?,
-        }),
+    let parent = match kind {
+        NIP22_COMMENT_KIND => reply_to_message_id_hex?,
         MARMOT_APP_EVENT_KIND_CHAT | MARMOT_APP_EVENT_KIND_POLL => {
             let root = named_root?;
-            Some(OwnThread {
-                named_root,
-                parent: reply_to_message_id_hex.unwrap_or(root),
-            })
+            reply_to_message_id_hex.unwrap_or(root)
         }
-        MARMOT_APP_EVENT_KIND_AGENT_ITEM => Some(OwnThread {
-            named_root,
-            parent: agent_item_thread_parent(tags)?,
-        }),
-        _ => None,
-    }
+        MARMOT_APP_EVENT_KIND_AGENT_ITEM => agent_item_thread_parent(tags)?,
+        _ => return None,
+    };
+    Some(OwnThread { named_root, parent })
 }
 
 /// The root of the thread `start` belongs to: the first stored ancestor that
