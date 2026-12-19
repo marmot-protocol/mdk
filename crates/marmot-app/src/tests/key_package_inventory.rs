@@ -15,6 +15,8 @@ use super::{
     MemberResolutionDirectoryFetcher, ScriptedPushRelayClient, fresh_key_package_for_account,
     key_package_cache_exists, write_key_package_cache,
 };
+use crate::AccountKeyPackageInventoryEntry;
+use crate::client::boxed;
 use crate::runtime::{AccountSetupReadiness, AccountSetupRequest, SignOutOptions};
 use crate::{
     AccountKeyPackageLocalState, KeyPackageDeletionTarget, MarmotApp, MarmotAppConfig,
@@ -29,18 +31,18 @@ fn endpoint(url: &str) -> TransportEndpoint {
     TransportEndpoint(url.to_owned())
 }
 
-pub(crate) fn key_package_event(
-    account: &AccountSummary,
+pub(super) fn slot_publication(
+    account_id_hex: &str,
     key_package: KeyPackage,
-    slot_id: &str,
-    created_at: u64,
-) -> NostrTransportEvent {
+    slot_id: String,
+    relay: &str,
+) -> transport_nostr_adapter::NostrKeyPackagePublication {
     let metadata = key_package_metadata(&key_package).unwrap();
     transport_nostr_adapter::NostrKeyPackagePublication {
         client_name: None,
-        account_id: MemberId::new(hex::decode(&account.account_id_hex).unwrap()),
+        account_id: MemberId::new(hex::decode(account_id_hex).unwrap()),
         key_package,
-        key_package_slot_id: slot_id.to_owned(),
+        key_package_slot_id: slot_id,
         key_package_ref: metadata.key_package_ref_hex,
         mls_ciphersuite: format!("0x{:04x}", metadata.ciphersuite),
         mls_extensions: metadata
@@ -60,8 +62,22 @@ pub(crate) fn key_package_event(
             .filter(|id| *id >= cgka_traits::app_components::PRIVATE_USE_APP_COMPONENT_ID_START)
             .map(|id| format!("0x{id:04x}"))
             .collect(),
-        publish_endpoints: vec![endpoint(DIRECTORY)],
+        publish_endpoints: vec![endpoint(relay)],
     }
+}
+
+pub(crate) fn key_package_event(
+    account: &AccountSummary,
+    key_package: KeyPackage,
+    slot_id: &str,
+    created_at: u64,
+) -> NostrTransportEvent {
+    slot_publication(
+        &account.account_id_hex,
+        key_package,
+        slot_id.to_owned(),
+        DIRECTORY,
+    )
     .to_event_at(created_at)
     .unwrap()
 }
@@ -113,32 +129,29 @@ fn seed_fetcher(
 fn seed_fetcher_by_endpoint(
     fetcher: &MemberResolutionDirectoryFetcher,
     account: &AccountSummary,
-    by_endpoint: HashMap<String, Vec<NostrTransportEvent>>,
+    mut by_endpoint: HashMap<String, Vec<NostrTransportEvent>>,
     relays: &[&str],
 ) {
     let lists = relay_list_events(&account.account_id_hex, relays);
-    let mut mapped = HashMap::new();
-    for (endpoint, mut events) in by_endpoint {
-        let mut with_lists = lists.clone();
-        with_lists.append(&mut events);
-        mapped.insert(endpoint, with_lists);
+    for events in by_endpoint.values_mut() {
+        events.splice(0..0, lists.iter().cloned());
     }
-    *fetcher.events_by_endpoint.lock().unwrap() = mapped;
+    *fetcher.events_by_endpoint.lock().unwrap() = by_endpoint;
 }
 
 fn assert_key_package_queries_use_limit_12(fetcher: &MemberResolutionDirectoryFetcher) {
-    let requests = fetcher.requests.lock().unwrap().clone();
-    let queries = requests
+    let requests = fetcher.requests.lock().unwrap();
+    let mut queries = requests
         .iter()
         .flat_map(|request| request.queries.iter())
         .filter(|query| query.kind == KIND_MARMOT_KEY_PACKAGE)
-        .collect::<Vec<_>>();
+        .peekable();
     assert!(
-        !queries.is_empty(),
+        queries.peek().is_some(),
         "listing must issue a KeyPackage directory query"
     );
     assert!(
-        queries.iter().all(|query| query.limit == 12),
+        queries.all(|query| query.limit == 12),
         "KeyPackage queries must keep the existing fetch budget"
     );
 }
@@ -150,17 +163,26 @@ fn kind5_targets(relay: &ScriptedPushRelayClient) -> Vec<String> {
         .unwrap()
         .iter()
         .filter(|event| event.kind == 5)
-        .filter_map(|event| {
-            event
-                .tags
-                .iter()
-                .find(|tag| tag.first().is_some_and(|name| name == "e"))
-                .and_then(|tag| tag.get(1).cloned())
-        })
+        .filter_map(|event| event.tag_value("e").map(str::to_owned))
         .collect()
 }
 
-async fn inventory_fixture() -> (
+fn inventory_app(
+    app: MarmotApp,
+    relay: &Arc<ScriptedPushRelayClient>,
+    fetcher: &Arc<MemberResolutionDirectoryFetcher>,
+) -> MarmotApp {
+    let mut app = app.with_test_relay_client(relay.clone());
+    app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
+        Some(Duration::from_secs(120)),
+        relay.clone(),
+        fetcher.clone(),
+        false,
+    );
+    app
+}
+
+fn inventory_fixture() -> (
     tempfile::TempDir,
     MarmotApp,
     AccountSummary,
@@ -172,39 +194,36 @@ async fn inventory_fixture() -> (
     let account = home.create_account("inventory").unwrap();
     let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let mut app =
-        MarmotApp::with_relay(directory.path(), DIRECTORY).with_test_relay_client(relay.clone());
-    app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
-        Some(Duration::from_secs(120)),
-        relay.clone(),
-        fetcher.clone(),
-        false,
+    let app = inventory_app(
+        MarmotApp::with_relay(directory.path(), DIRECTORY),
+        &relay,
+        &fetcher,
     );
     (directory, app, account, fetcher, relay)
 }
 
-async fn same_slot_events(
+fn same_slot_events(
     app: &MarmotApp,
     account: &AccountSummary,
-) -> (
-    NostrTransportEvent,
-    NostrTransportEvent,
-    NostrTransportEvent,
-) {
-    let older_pkg = fresh_key_package_for_account(app, account, false).await;
-    let newer_pkg = fresh_key_package_for_account(app, account, false).await;
-    let other_pkg = fresh_key_package_for_account(app, account, false).await;
-    (
-        key_package_event(account, older_pkg, SLOT, 10),
-        key_package_event(account, newer_pkg, SLOT, 20),
-        key_package_event(account, other_pkg, OTHER_SLOT, 15),
-    )
+) -> impl Future<Output = [NostrTransportEvent; 3]> {
+    boxed(move || async move {
+        let fresh = || boxed(|| fresh_key_package_for_account(app, account, false));
+        let older_pkg = fresh().await;
+        let newer_pkg = fresh().await;
+        let other_pkg = fresh().await;
+
+        [
+            key_package_event(account, older_pkg, SLOT, 10),
+            key_package_event(account, newer_pkg, SLOT, 20),
+            key_package_event(account, other_pkg, OTHER_SLOT, 15),
+        ]
+    })
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn account_key_package_records_collapses_lagging_relay_events() {
-    let (_dir, app, account, fetcher, relay) = inventory_fixture().await;
-    let (older, newer, other) = same_slot_events(&app, &account).await;
+    let (_dir, app, account, fetcher, relay) = inventory_fixture();
+    let [older, newer, other] = same_slot_events(&app, &account).await;
     let invalid = invalidate_key_package_event(key_package_event(
         &account,
         fresh_key_package_for_account(&app, &account, false).await,
@@ -281,8 +300,8 @@ async fn account_key_package_records_collapses_lagging_relay_events() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn relay_history_unions_duplicate_event_ids_across_endpoints() {
-    let (_dir, app, account, fetcher, _relay) = inventory_fixture().await;
-    let (older, newer, _other) = same_slot_events(&app, &account).await;
+    let (_dir, app, account, fetcher, _relay) = inventory_fixture();
+    let [older, newer, _other] = same_slot_events(&app, &account).await;
     const SECOND: &str = "wss://shared.example";
     let mut by_endpoint = HashMap::new();
     by_endpoint.insert(DIRECTORY.into(), vec![older.clone(), newer.clone()]);
@@ -317,8 +336,8 @@ async fn relay_history_unions_duplicate_event_ids_across_endpoints() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn superseded_key_package_event_remains_deletable() {
-    let (_dir, app, account, fetcher, relay) = inventory_fixture().await;
-    let (older, newer, _other) = same_slot_events(&app, &account).await;
+    let (_dir, app, account, fetcher, relay) = inventory_fixture();
+    let [older, newer, _other] = same_slot_events(&app, &account).await;
     seed_fetcher(
         &fetcher,
         &account,
@@ -394,42 +413,64 @@ fn slot_deletion_tags(account: &AccountSummary, slot_id: &str) -> Vec<Vec<String
     ]
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sign_out_deletes_this_devices_slot_with_every_version_in_it() {
-    let directory = tempfile::tempdir().unwrap();
-    let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    fetcher.serve_relay_lists_published_through(relay.clone());
-    let mut app = MarmotApp::with_relay_and_config(
-        directory.path(),
-        DIRECTORY,
-        // This device's one slot; the session owns withdrawing the
-        // derived post-quantum slot with it.
-        MarmotAppConfig::default()
-            .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID]),
-    )
-    .with_test_relay_client(relay.clone());
-    app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
-        Some(Duration::from_secs(120)),
-        relay.clone(),
-        fetcher.clone(),
-        false,
-    );
-    let runtime = MarmotAppRuntime::new(app.clone());
-    runtime.start().await.unwrap();
-    let created = runtime
-        .create_identity(AccountSetupRequest {
-            default_relays: vec![endpoint(DIRECTORY)],
-            bootstrap_relays: vec![endpoint(DIRECTORY)],
-            publish_initial_key_package: false,
-            ..AccountSetupRequest::default()
+fn inventory_setup() -> AccountSetupRequest {
+    AccountSetupRequest {
+        default_relays: vec![endpoint(DIRECTORY)],
+        bootstrap_relays: vec![endpoint(DIRECTORY)],
+        publish_initial_key_package: true,
+        ..AccountSetupRequest::default()
+    }
+}
+
+fn sign_out_fixture() -> impl Future<
+    Output = (
+        tempfile::TempDir,
+        MarmotApp,
+        MarmotAppRuntime,
+        AccountSummary,
+        Arc<MemberResolutionDirectoryFetcher>,
+        Arc<ScriptedPushRelayClient>,
+    ),
+> {
+    boxed(|| async {
+        let directory = tempfile::tempdir().unwrap();
+        let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        fetcher.serve_relay_lists_published_through(relay.clone());
+
+        let app = inventory_app(
+            MarmotApp::with_relay_and_config(
+                directory.path(),
+                DIRECTORY,
+                // This device's one slot; the session owns withdrawing the
+                // derived post-quantum slot with it.
+                MarmotAppConfig::default()
+                    .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID]),
+            ),
+            &relay,
+            &fetcher,
+        );
+        let runtime = MarmotAppRuntime::new(app.clone());
+        boxed(|| runtime.start()).await.unwrap();
+        let account = boxed(|| {
+            runtime.create_identity(AccountSetupRequest {
+                publish_initial_key_package: false,
+                ..inventory_setup()
+            })
         })
         .await
-        .unwrap();
-    let account = created.account;
-    // Other devices' publications of this account, in their own slots.
-    let (older, newer, other) = same_slot_events(&app, &account).await;
-    seed_fetcher(&fetcher, &account, vec![older, newer, other], &[DIRECTORY]);
+        .unwrap()
+        .account;
+        // Other devices' publications of this account, in their own slots.
+        let events = same_slot_events(&app, &account).await;
+        seed_fetcher(&fetcher, &account, events.into(), &[DIRECTORY]);
+        (directory, app, runtime, account, fetcher, relay)
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sign_out_deletes_this_devices_slot_with_every_version_in_it() {
+    let (_dir, _app, runtime, account, _fetcher, relay) = sign_out_fixture().await;
     // Two publications in this device's slot: a superseded one and the
     // current one.
     for _ in 0..2 {
@@ -469,50 +510,12 @@ async fn sign_out_deletes_this_devices_slot_with_every_version_in_it() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wipe_deletes_no_key_package_this_device_did_not_publish() {
-    let directory = tempfile::tempdir().unwrap();
-    let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    fetcher.serve_relay_lists_published_through(relay.clone());
-    let mut app = MarmotApp::with_relay_and_config(
-        directory.path(),
-        DIRECTORY,
-        // This device's one slot; the session owns withdrawing the
-        // derived post-quantum slot with it.
-        MarmotAppConfig::default()
-            .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID]),
-    )
-    .with_test_relay_client(relay.clone());
-    app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
-        Some(Duration::from_secs(120)),
-        relay.clone(),
-        fetcher.clone(),
-        false,
-    );
-    let runtime = MarmotAppRuntime::new(app.clone());
-    runtime.start().await.unwrap();
-    let created = runtime
-        .create_identity(AccountSetupRequest {
-            default_relays: vec![endpoint(DIRECTORY)],
-            bootstrap_relays: vec![endpoint(DIRECTORY)],
-            publish_initial_key_package: false,
-            ..AccountSetupRequest::default()
-        })
-        .await
-        .unwrap();
-    let account = created.account;
-    // Other devices' publications of this account, in their own slots.
-    let (older, newer, other) = same_slot_events(&app, &account).await;
-    seed_fetcher(&fetcher, &account, vec![older, newer, other], &[DIRECTORY]);
+    let (_dir, _app, runtime, account, _fetcher, relay) = sign_out_fixture().await;
     runtime
         .rotate_key_package(&account.account_id_hex)
         .await
         .unwrap();
-    let own_slot = runtime
-        .key_package_maintenance_status(&account.account_id_hex)
-        .await
-        .unwrap()
-        .unwrap()
-        .stable_slot_id;
+    let own_slot = primary_slot(&runtime, &account.account_id_hex).await;
     assert!(own_slot != SLOT && own_slot != OTHER_SLOT);
 
     let outcome = runtime
@@ -527,8 +530,8 @@ async fn wipe_deletes_no_key_package_this_device_did_not_publish() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn listing_does_not_publish_and_partial_deletion_still_uses_explicit_targets() {
-    let (_dir, app, account, fetcher, relay) = inventory_fixture().await;
-    let (older, newer, _other) = same_slot_events(&app, &account).await;
+    let (_dir, app, account, fetcher, relay) = inventory_fixture();
+    let [older, newer, _other] = same_slot_events(&app, &account).await;
     seed_fetcher(
         &fetcher,
         &account,
@@ -569,38 +572,33 @@ async fn listing_does_not_publish_and_partial_deletion_still_uses_explicit_targe
     assert!(results[1].result.is_err());
 }
 
-async fn runtime_inventory_fixture() -> (
-    tempfile::TempDir,
-    MarmotAppRuntime,
-    AccountSummary,
-    Arc<MemberResolutionDirectoryFetcher>,
-    Arc<ScriptedPushRelayClient>,
-) {
-    let directory = tempfile::tempdir().unwrap();
-    let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    fetcher.serve_relay_lists_published_through(relay.clone());
-    let mut app =
-        MarmotApp::with_relay(directory.path(), DIRECTORY).with_test_relay_client(relay.clone());
-    app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
-        Some(Duration::from_secs(120)),
-        relay.clone(),
-        fetcher.clone(),
-        false,
-    );
-    let runtime = MarmotAppRuntime::new(app);
-    runtime.start().await.unwrap();
-    let created = runtime
-        .create_identity(AccountSetupRequest {
-            default_relays: vec![endpoint(DIRECTORY)],
-            bootstrap_relays: vec![endpoint(DIRECTORY)],
-            publish_initial_key_package: true,
-            ..AccountSetupRequest::default()
-        })
-        .await
-        .unwrap();
-    fetcher.requests.lock().unwrap().clear();
-    (directory, runtime, created.account, fetcher, relay)
+fn runtime_inventory_fixture() -> impl Future<
+    Output = (
+        tempfile::TempDir,
+        MarmotAppRuntime,
+        AccountSummary,
+        Arc<MemberResolutionDirectoryFetcher>,
+        Arc<ScriptedPushRelayClient>,
+    ),
+> {
+    boxed(|| async {
+        let directory = tempfile::tempdir().unwrap();
+        let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        fetcher.serve_relay_lists_published_through(relay.clone());
+        let app = inventory_app(
+            MarmotApp::with_relay(directory.path(), DIRECTORY),
+            &relay,
+            &fetcher,
+        );
+        let runtime = MarmotAppRuntime::new(app);
+        boxed(|| runtime.start()).await.unwrap();
+        let created = boxed(|| runtime.create_identity(inventory_setup()))
+            .await
+            .unwrap();
+        fetcher.requests.lock().unwrap().clear();
+        (directory, runtime, created.account, fetcher, relay)
+    })
 }
 
 fn published_key_package_events(relay: &ScriptedPushRelayClient) -> Vec<NostrTransportEvent> {
@@ -633,7 +631,7 @@ fn key_package_fetches(fetcher: &MemberResolutionDirectoryFetcher) -> usize {
         .count()
 }
 
-fn assert_local_only_invariants(entries: &[crate::AccountKeyPackageInventoryEntry]) {
+fn assert_local_only_invariants(entries: &[AccountKeyPackageInventoryEntry]) {
     assert!(
         entries.iter().all(|entry| {
             entry.record.local
@@ -650,27 +648,46 @@ fn assert_local_only_invariants(entries: &[crate::AccountKeyPackageInventoryEntr
 /// KeyPackage and rotation (#3973); the coherence tests follow the primary.
 fn primary_entries(
     relay: &ScriptedPushRelayClient,
-    entries: Vec<crate::AccountKeyPackageInventoryEntry>,
-) -> Vec<crate::AccountKeyPackageInventoryEntry> {
-    let tag = |event: &NostrTransportEvent, name: &str| {
-        event
-            .tags
-            .iter()
-            .find(|tag| tag.first().is_some_and(|value| value == name))
-            .and_then(|tag| tag.get(1).cloned())
-    };
-    let primary: std::collections::BTreeSet<String> = published_key_package_events(relay)
+    entries: Vec<AccountKeyPackageInventoryEntry>,
+) -> Vec<AccountKeyPackageInventoryEntry> {
+    let published = relay.published_events.lock().unwrap();
+    let primary: BTreeSet<_> = published
         .iter()
-        .filter(|event| tag(event, "mls_ciphersuite").as_deref() == Some("0x0001"))
-        .filter_map(|event| tag(event, "i"))
+        .filter(|event| {
+            event.kind == KIND_MARMOT_KEY_PACKAGE
+                && event.tag_value("mls_ciphersuite") == Some("0x0001")
+        })
+        .filter_map(|event| event.tag_value("i"))
         .collect();
     entries
         .into_iter()
-        .filter(|entry| primary.contains(&entry.record.key_package_ref_hex))
+        .filter(|entry| primary.contains(entry.record.key_package_ref_hex.as_str()))
         .collect()
 }
 
-fn current_ref(entries: &[crate::AccountKeyPackageInventoryEntry]) -> Option<&str> {
+fn local_primary_entries(
+    runtime: &MarmotAppRuntime,
+    relay: &ScriptedPushRelayClient,
+    account_id: &str,
+) -> Vec<AccountKeyPackageInventoryEntry> {
+    primary_entries(
+        relay,
+        runtime.local_account_key_packages(account_id).unwrap(),
+    )
+}
+
+fn slot_entry<'a>(
+    entries: &'a [AccountKeyPackageInventoryEntry],
+    slot: &str,
+    state: AccountKeyPackageLocalState,
+) -> &'a AccountKeyPackageInventoryEntry {
+    entries
+        .iter()
+        .find(|entry| entry.local_state == state && entry.record.key_package_id == slot)
+        .unwrap_or_else(|| panic!("expected {state:?} in slot {slot}"))
+}
+
+fn current_ref(entries: &[AccountKeyPackageInventoryEntry]) -> Option<&str> {
     entries
         .iter()
         .find(|entry| entry.local_state == AccountKeyPackageLocalState::Current)
@@ -678,7 +695,7 @@ fn current_ref(entries: &[crate::AccountKeyPackageInventoryEntry]) -> Option<&st
 }
 
 fn is_mixed_retained_without_new_current(
-    entries: &[crate::AccountKeyPackageInventoryEntry],
+    entries: &[AccountKeyPackageInventoryEntry],
     previous_current_ref: &str,
 ) -> bool {
     let retained_previous = entries.iter().any(|entry| {
@@ -732,7 +749,7 @@ impl Drop for InventorySeamHandshake {
 }
 
 fn assert_coherent_rotation_inventory(
-    entries: &[crate::AccountKeyPackageInventoryEntry],
+    entries: &[AccountKeyPackageInventoryEntry],
     previous_current_ref: &str,
 ) {
     assert!(
@@ -771,12 +788,7 @@ fn assert_coherent_rotation_inventory(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_inventory_reports_current_then_retained_after_rotation() {
     let (_dir, runtime, account, fetcher, relay) = runtime_inventory_fixture().await;
-    let before = primary_entries(
-        &relay,
-        runtime
-            .local_account_key_packages(&account.account_id_hex)
-            .unwrap(),
-    );
+    let before = local_primary_entries(&runtime, &relay, &account.account_id_hex);
     assert_eq!(before.len(), 1);
     assert_eq!(before[0].local_state, AccountKeyPackageLocalState::Current);
     assert_local_only_invariants(&before);
@@ -788,12 +800,7 @@ async fn local_inventory_reports_current_then_retained_after_rotation() {
         .await
         .unwrap();
     fetcher.requests.lock().unwrap().clear();
-    let after = primary_entries(
-        &relay,
-        runtime
-            .local_account_key_packages(&account.account_id_hex)
-            .unwrap(),
-    );
+    let after = local_primary_entries(&runtime, &relay, &account.account_id_hex);
     assert_eq!(after.len(), 2);
     assert_local_only_invariants(&after);
     let current = after
@@ -877,25 +884,17 @@ async fn local_inventory_reports_signed_pending_replacement() {
     let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
     let relay = Arc::new(ScriptedPushRelayClient::default());
     relay.block_next_publish();
-    let mut app =
-        MarmotApp::with_relay(directory.path(), DIRECTORY).with_test_relay_client(relay.clone());
-    app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
-        Some(Duration::from_secs(120)),
-        relay.clone(),
-        fetcher.clone(),
-        false,
+    let app = inventory_app(
+        MarmotApp::with_relay(directory.path(), DIRECTORY),
+        &relay,
+        &fetcher,
     );
     let runtime = MarmotAppRuntime::new(app);
     runtime.start().await.unwrap();
     let create_runtime = runtime.clone();
     let mut create = tokio::spawn(async move {
         create_runtime
-            .create_identity_local_ready(AccountSetupRequest {
-                default_relays: vec![endpoint(DIRECTORY)],
-                bootstrap_relays: vec![endpoint(DIRECTORY)],
-                publish_initial_key_package: true,
-                ..AccountSetupRequest::default()
-            })
+            .create_identity_local_ready(inventory_setup())
             .await
     });
     relay.wait_for_blocked_publish().await;
@@ -923,7 +922,7 @@ async fn local_inventory_reports_signed_pending_replacement() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cache_metadata_without_owned_bundle_is_not_local() {
-    let (_dir, app, account, fetcher, _relay) = inventory_fixture().await;
+    let (_dir, app, account, fetcher, _relay) = inventory_fixture();
     write_key_package_cache(&app, &account, SLOT, "cache-only-ref", "event-cache");
     let runtime = MarmotAppRuntime::new(app);
     let listing = runtime.local_account_key_packages(&account.label).unwrap();
@@ -944,13 +943,7 @@ async fn refresh_merges_current_echo_and_keeps_retained_local_only() {
     // Rotation replaces the KeyPackage in each slot the device has one out
     // in (#3973); this test follows the primary slot's.
     let slot = primary_slot(&runtime, &account.account_id_hex).await;
-    let current = local
-        .iter()
-        .find(|entry| {
-            entry.local_state == AccountKeyPackageLocalState::Current
-                && entry.record.key_package_id == slot
-        })
-        .expect("current");
+    let current = slot_entry(&local, &slot, AccountKeyPackageLocalState::Current);
     let current_pkg = runtime
         .key_package_maintenance_status(&account.account_id_hex)
         .await
@@ -973,22 +966,14 @@ async fn refresh_merges_current_echo_and_keeps_retained_local_only() {
         .refresh_account_key_packages(&account.account_id_hex, vec![endpoint(DIRECTORY)])
         .await
         .unwrap();
-    let current_row = refreshed
-        .iter()
-        .find(|entry| {
-            entry.local_state == AccountKeyPackageLocalState::Current
-                && entry.record.key_package_id == slot
-        })
-        .expect("one current");
+    let current_row = slot_entry(&refreshed, &slot, AccountKeyPackageLocalState::Current);
     assert!(current_row.record.local && current_row.record.relay);
     assert_eq!(current_row.record.key_package_event_id, echo.id);
-    let retained = refreshed
-        .iter()
-        .find(|entry| {
-            entry.local_state == AccountKeyPackageLocalState::RetainedPrivateMaterial
-                && entry.record.key_package_id == slot
-        })
-        .expect("retained remains");
+    let retained = slot_entry(
+        &refreshed,
+        &slot,
+        AccountKeyPackageLocalState::RetainedPrivateMaterial,
+    );
     assert!(retained.record.local);
     assert!(!retained.record.relay);
     runtime.shutdown().await;
@@ -1084,21 +1069,13 @@ async fn concurrent_refresh_uses_post_rotation_local_snapshot() {
         }
     );
     let refreshed = refreshed.unwrap();
-    let current = refreshed
-        .iter()
-        .find(|entry| {
-            entry.local_state == AccountKeyPackageLocalState::Current
-                && entry.record.key_package_id == slot
-        })
-        .expect("post-rotation current");
+    let current = slot_entry(&refreshed, &slot, AccountKeyPackageLocalState::Current);
     assert_ne!(current.record.key_package_ref_hex, original_ref);
-    let retained = refreshed
-        .iter()
-        .find(|entry| {
-            entry.local_state == AccountKeyPackageLocalState::RetainedPrivateMaterial
-                && entry.record.key_package_id == slot
-        })
-        .expect("pre-rotation package is retained");
+    let retained = slot_entry(
+        &refreshed,
+        &slot,
+        AccountKeyPackageLocalState::RetainedPrivateMaterial,
+    );
     assert_eq!(retained.record.key_package_ref_hex, original_ref);
     runtime.shutdown().await;
 }
@@ -1190,7 +1167,7 @@ async fn rotate_while_inventory_snapshot_is_held(
 async fn interleave_local_at_inventory_seam(
     runtime: &MarmotAppRuntime,
     account_id: &str,
-) -> Vec<crate::AccountKeyPackageInventoryEntry> {
+) -> Vec<AccountKeyPackageInventoryEntry> {
     let seam = inventory_seam_handshake();
     runtime.set_inventory_snapshot_between_reads_for_test(Some(seam.hook.clone()));
     let local_account = account_id.to_owned();
@@ -1214,7 +1191,7 @@ async fn interleave_local_at_inventory_seam(
 async fn interleave_refresh_at_inventory_seam(
     runtime: &MarmotAppRuntime,
     account_id: &str,
-) -> Vec<crate::AccountKeyPackageInventoryEntry> {
+) -> Vec<AccountKeyPackageInventoryEntry> {
     let seam = inventory_seam_handshake();
     runtime.set_inventory_snapshot_between_reads_for_test(Some(seam.hook.clone()));
     let refresh_account = account_id.to_owned();
@@ -1242,23 +1219,15 @@ fn current_inventory_ref(
     relay: &ScriptedPushRelayClient,
     account_id: &str,
 ) -> String {
-    current_ref(&primary_entries(
-        relay,
-        runtime.local_account_key_packages(account_id).unwrap(),
-    ))
-    .expect("current after interleave")
-    .to_owned()
+    current_ref(&local_primary_entries(runtime, relay, account_id))
+        .expect("current after interleave")
+        .to_owned()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn inventory_stays_coherent_when_rotation_interleaves_ownership_and_lifecycle() {
     let (_dir, runtime, account, fetcher, relay) = runtime_inventory_fixture().await;
-    let before = primary_entries(
-        &relay,
-        runtime
-            .local_account_key_packages(&account.account_id_hex)
-            .unwrap(),
-    );
+    let before = local_primary_entries(&runtime, &relay, &account.account_id_hex);
     let original_ref = before[0].record.key_package_ref_hex.clone();
     let owned_before = runtime
         .app_for_test()
@@ -1289,12 +1258,7 @@ async fn inventory_stays_coherent_when_rotation_interleaves_ownership_and_lifecy
         "split ownership/lifecycle reads must be able to drop the new current package"
     );
 
-    let local_after_split = primary_entries(
-        &relay,
-        runtime
-            .local_account_key_packages(&account.account_id_hex)
-            .unwrap(),
-    );
+    let local_after_split = local_primary_entries(&runtime, &relay, &account.account_id_hex);
     assert_coherent_rotation_inventory(&local_after_split, &original_ref);
     assert_ne!(
         current_ref(&local_after_split).expect("snapshot current"),
@@ -1342,12 +1306,7 @@ async fn signed_out_and_unknown_account_local_reads() {
         .await
         .unwrap();
     fetcher.requests.lock().unwrap().clear();
-    let local = primary_entries(
-        &relay,
-        runtime
-            .local_account_key_packages(&account.account_id_hex)
-            .unwrap(),
-    );
+    let local = local_primary_entries(&runtime, &relay, &account.account_id_hex);
     assert_eq!(local.len(), 1);
     assert_eq!(local[0].local_state, AccountKeyPackageLocalState::Current);
     assert_eq!(key_package_fetches(&fetcher), 0);
@@ -1480,27 +1439,15 @@ async fn local_key_package_inventory_tracks_primary_and_secondary_ciphersuite_li
         .local_account_key_package_inventory_snapshot(&account.label)
         .unwrap();
     assert_eq!(snapshot.len(), 2);
-    let by_slot: HashMap<String, _> = snapshot
-        .into_iter()
-        .map(|entry| (entry.record.key_package_id.clone(), entry))
-        .collect();
-
-    let primary_entry = &by_slot[&primary_lifecycle.stable_slot_id];
-    assert_eq!(
-        primary_entry.local_state,
-        AccountKeyPackageLocalState::Current
-    );
-    assert_eq!(
-        primary_entry.record.key_package_event_id,
-        hex::encode(primary_lifecycle.authored_event_id.unwrap().as_slice())
-    );
-    let secondary_entry = &by_slot[&expected_secondary_slot];
-    assert_eq!(
-        secondary_entry.local_state,
-        AccountKeyPackageLocalState::Current
-    );
-    assert_eq!(
-        secondary_entry.record.key_package_event_id,
-        hex::encode(secondary_lifecycle.authored_event_id.unwrap().as_slice())
-    );
+    for lifecycle in [primary_lifecycle, secondary_lifecycle] {
+        let entry = snapshot
+            .iter()
+            .find(|entry| entry.record.key_package_id == lifecycle.stable_slot_id)
+            .unwrap();
+        assert_eq!(entry.local_state, AccountKeyPackageLocalState::Current);
+        assert_eq!(
+            entry.record.key_package_event_id,
+            hex::encode(lifecycle.authored_event_id.unwrap().as_slice())
+        );
+    }
 }

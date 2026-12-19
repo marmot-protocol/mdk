@@ -4,14 +4,68 @@
 
 use super::*;
 
+use crate::client::boxed;
+use cgka_traits::DEFAULT_CIPHERSUITE_ID;
+
+const PQ_128_ID: u16 = 0x0020;
+const RELAY: &str = "wss://relay.example";
+
+fn pq_config() -> MarmotAppConfig {
+    MarmotAppConfig::white_noise()
+        .with_dev_settlement_quiescence_ms(0)
+        .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_128_ID])
+}
+
+fn classical_config() -> MarmotAppConfig {
+    MarmotAppConfig::white_noise()
+        .with_dev_settlement_quiescence_ms(0)
+        .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID])
+}
+
+fn test_app(
+    dir: &tempfile::TempDir,
+    relay: &Arc<ScriptedPushRelayClient>,
+    config: MarmotAppConfig,
+) -> MarmotApp {
+    MarmotApp::with_relay_and_config(dir.path(), RELAY, config)
+        .with_test_relay_client(relay.clone())
+}
+
+fn published_client(app: &MarmotApp, label: &str) -> impl Future<Output = AppClient> {
+    boxed(move || async move {
+        let mut client = boxed(|| app.client(label)).await.unwrap();
+        boxed(|| client.run_due_maintenance()).await.unwrap();
+        client
+    })
+}
+
+fn create_chat(
+    client: &mut AppClient,
+    name: &str,
+    members: &[&str],
+) -> impl Future<Output = GroupId> {
+    boxed(move || async move {
+        boxed(|| client.create_group(name, members))
+            .await
+            .unwrap()
+            .operation
+            .unwrap_or_else(|| panic!("expected group {name}"))
+    })
+}
+
+#[track_caller]
+fn assert_suite(client: &AppClient, group: &GroupId, expected: u16) {
+    assert_eq!(
+        client.runtime.group_ciphersuite_id(group).unwrap(),
+        expected
+    );
+}
+
 /// The default configuration operates `0x0001` and `0x0020` (#3973): a
 /// creator founds on `0x0020` alone and stays on `0x0001` with peers that run
 /// only the classical suite, as older clients do.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn default_config_founds_post_quantum_and_stays_classical_with_classical_peers() {
-    use cgka_traits::DEFAULT_CIPHERSUITE_ID;
-    const PQ_128_ID: u16 = 0x0020;
-
     assert_eq!(DEFAULT_CIPHERSUITE_ID, 0x0001);
     assert_eq!(
         MarmotAppConfig::white_noise().supported_ciphersuites,
@@ -33,32 +87,19 @@ async fn default_config_founds_post_quantum_and_stays_classical_with_classical_p
         .unwrap();
 
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let classical_peer = |dir: &std::path::Path| {
-        MarmotApp::with_relay_and_config(
-            dir,
-            "wss://relay.example",
-            MarmotAppConfig::white_noise()
-                .with_dev_settlement_quiescence_ms(0)
-                .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID]),
-        )
-        .with_test_relay_client(relay.clone())
-    };
-    let alice_app = MarmotApp::with_relay_and_config(
-        alice_dir.path(),
-        "wss://relay.example",
+    let alice_app = test_app(
+        &alice_dir,
+        &relay,
         MarmotAppConfig::white_noise().with_dev_settlement_quiescence_ms(0),
-    )
-    .with_test_relay_client(relay.clone());
-    let bob_app = classical_peer(bob_dir.path());
-    let carol_app = classical_peer(carol_dir.path());
-    remember_test_member_inbox(&alice_app, &bob.account_id_hex, "wss://relay.example");
-    remember_test_member_inbox(&alice_app, &carol.account_id_hex, "wss://relay.example");
+    );
+    let bob_app = test_app(&bob_dir, &relay, classical_config());
+    let carol_app = test_app(&carol_dir, &relay, classical_config());
+    remember_test_member_inbox(&alice_app, &bob.account_id_hex, RELAY);
+    remember_test_member_inbox(&alice_app, &carol.account_id_hex, RELAY);
 
     {
-        let mut bob_client = bob_app.client("bob").await.unwrap();
-        bob_client.run_due_maintenance().await.unwrap();
-        let mut carol_client = carol_app.client("carol").await.unwrap();
-        carol_client.run_due_maintenance().await.unwrap();
+        let _bob_client = published_client(&bob_app, "bob").await;
+        let _carol_client = published_client(&carol_app, "carol").await;
     }
 
     {
@@ -67,30 +108,16 @@ async fn default_config_founds_post_quantum_and_stays_classical_with_classical_p
             alice.runtime.supported_ciphersuite_ids(),
             vec![DEFAULT_CIPHERSUITE_ID, PQ_128_ID],
         );
-        let solo = alice
-            .create_group("default solo", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("solo group created");
-        assert_eq!(
-            alice.runtime.group_ciphersuite_id(&solo).unwrap(),
-            PQ_128_ID
-        );
+        let solo = create_chat(&mut alice, "default solo", &[]).await;
+        assert_suite(&alice, &solo, PQ_128_ID);
 
-        let multi = alice
-            .create_group(
-                "classical peers",
-                &[&bob.account_id_hex, &carol.account_id_hex],
-            )
-            .await
-            .unwrap()
-            .operation
-            .expect("multi-member group created");
-        assert_eq!(
-            alice.runtime.group_ciphersuite_id(&multi).unwrap(),
-            DEFAULT_CIPHERSUITE_ID
-        );
+        let multi = create_chat(
+            &mut alice,
+            "classical peers",
+            &[&bob.account_id_hex, &carol.account_id_hex],
+        )
+        .await;
+        assert_suite(&alice, &multi, DEFAULT_CIPHERSUITE_ID);
     }
 
     let runtime = MarmotAppRuntime::new(alice_app.clone());
@@ -102,10 +129,7 @@ async fn default_config_founds_post_quantum_and_stays_classical_with_classical_p
     runtime.shutdown().await;
 
     let alice = alice_app.client("alice").await.unwrap();
-    assert_eq!(
-        alice.runtime.group_ciphersuite_id(&direct).unwrap(),
-        DEFAULT_CIPHERSUITE_ID
-    );
+    assert_suite(&alice, &direct, DEFAULT_CIPHERSUITE_ID);
 }
 
 /// A device with no device group, upgraded from a build that ran only
@@ -115,21 +139,13 @@ async fn default_config_founds_post_quantum_and_stays_classical_with_classical_p
 /// secondary KeyPackage goes out only once the primary advertises its suite.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn opening_after_an_upgrade_to_post_quantum_publishes_the_post_quantum_key_package() {
-    use cgka_traits::DEFAULT_CIPHERSUITE_ID;
-    const PQ_128_ID: u16 = 0x0020;
-
     let dir = tempfile::tempdir().unwrap();
     AccountHome::open(dir.path())
         .create_account("alice")
         .unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
     let app_with = |config: MarmotAppConfig| {
-        MarmotApp::with_relay_and_config(
-            dir.path(),
-            "wss://relay.example",
-            config.with_dev_settlement_quiescence_ms(0),
-        )
-        .with_test_relay_client(relay.clone())
+        test_app(&dir, &relay, config.with_dev_settlement_quiescence_ms(0))
     };
 
     {
@@ -137,8 +153,7 @@ async fn opening_after_an_upgrade_to_post_quantum_publishes_the_post_quantum_key
         let classical = app_with(
             MarmotAppConfig::white_noise().with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID]),
         );
-        let mut alice = classical.client("alice").await.unwrap();
-        alice.run_due_maintenance().await.unwrap();
+        let alice = published_client(&classical, "alice").await;
         let primary = alice
             .runtime
             .key_package_maintenance_status()
@@ -180,23 +195,17 @@ mod pq_suite_selection {
     use std::collections::{BTreeSet, HashMap};
     use std::sync::{Arc, Mutex};
 
-    use cgka_engine::account_identity_proof::{
-        AccountIdentityProofRequest, AccountIdentityProofSigner, account_identity_proof_component,
-    };
+    use crate::tests::key_package_selection::signed_leaf_extensions;
     use cgka_engine::provider::EngineOpenMlsProvider;
-    use cgka_traits::DEFAULT_CIPHERSUITE_ID;
     use cgka_traits::app_components::{
-        ACCOUNT_DEVICES_COMPONENT_ID, ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
-        APP_COMPONENTS_COMPONENT_ID, DeviceSlotId, SAFE_AAD_COMPONENT_ID, derive_suite_slot,
-        encode_components_list,
+        ACCOUNT_DEVICES_COMPONENT_ID, DeviceSlotId, derive_suite_slot,
     };
     use cgka_traits::ratchet_tree_reference::RATCHET_TREE_REFERENCE_EXTENSION_TYPE;
     use cgka_traits::{MemberId, StorageProvider as _, Timestamp};
     use nostr_sdk::prelude::{EventBuilder, FinalizeEvent as _, Keys, Kind, Tag};
-    use openmls::extensions::{AppDataDictionary, AppDataDictionaryExtension, Extension};
     use openmls::prelude::tls_codec::Serialize as _;
     use openmls::prelude::{
-        Capabilities, Ciphersuite, CredentialType, CredentialWithKey, ExtensionType, Extensions,
+        Capabilities, Ciphersuite, CredentialType, CredentialWithKey, ExtensionType,
         KeyPackage as MlsKeyPackage, Lifetime, MlsMessageOut, OpenMlsProvider, ProposalType,
     };
     use openmls_basic_credential::SignatureKeyPair;
@@ -204,12 +213,10 @@ mod pq_suite_selection {
     use sha2::{Digest, Sha256};
     use storage_sqlite::SqliteAccountStorage;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    use transport_nostr_adapter::NostrKeyPackagePublication;
     use transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE;
 
     use super::*;
 
-    const PQ_128_ID: u16 = 0x0020;
     const PQ_128_SUITE: Ciphersuite =
         Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
 
@@ -361,86 +368,38 @@ mod pq_suite_selection {
         }
     }
 
-    struct LocalProofSigner(Keys);
-
-    impl AccountIdentityProofSigner for LocalProofSigner {
-        fn sign_account_identity_proof(
-            &self,
-            request: &AccountIdentityProofRequest,
-        ) -> Result<[u8; 64], String> {
-            Ok(request
-                .proof_event()?
-                .finalize(&self.0)
-                .map_err(|err| err.to_string())?
-                .sig
-                .to_bytes())
-        }
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "test KeyPackage builder parameterizes ciphersuite, advertised suites, extensions, and components"
-    )]
     fn build_custom_key_package(
         keys: &Keys,
         account_id_hex: &str,
         provider: &impl OpenMlsProvider,
         sig_keys: &SignatureKeyPair,
-        suite: Ciphersuite,
-        advertised_suites: &[Ciphersuite],
         supported_components: &[u16],
-        with_0xf2e1: bool,
-        with_0x800d: bool,
+        extra_extensions: &[ExtensionType],
     ) -> KeyPackage {
         let account_bytes = hex::decode(account_id_hex).unwrap();
-        let proof = account_identity_proof_component(
-            &account_bytes,
-            sig_keys.public(),
-            suite,
-            suite.signature_algorithm(),
-            unix_now_seconds(),
-            &LocalProofSigner(keys.clone()),
-        )
-        .unwrap();
         let mut advertised: BTreeSet<u16> = supported_components.iter().copied().collect();
         advertised.remove(&cgka_traits::app_components::NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID);
         advertised.remove(&cgka_traits::app_components::ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID);
-        advertised.insert(APP_COMPONENTS_COMPONENT_ID);
-        advertised.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID);
-        if with_0x800d {
-            advertised.insert(ACCOUNT_DEVICES_COMPONENT_ID);
-        } else {
-            advertised.remove(&ACCOUNT_DEVICES_COMPONENT_ID);
-        }
-        let mut dict = AppDataDictionary::new();
-        dict.insert(
-            APP_COMPONENTS_COMPONENT_ID,
-            encode_components_list(&advertised),
+        advertised.insert(ACCOUNT_DEVICES_COMPONENT_ID);
+        let leaf_extensions = signed_leaf_extensions(
+            keys,
+            &account_bytes,
+            sig_keys.public(),
+            PQ_128_SUITE,
+            unix_now_seconds(),
+            advertised,
         );
-        dict.insert(
-            SAFE_AAD_COMPONENT_ID,
-            encode_components_list(&BTreeSet::new()),
-        );
-        dict.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, proof);
-        let leaf_extensions = Extensions::from_vec(vec![Extension::AppDataDictionary(
-            AppDataDictionaryExtension::new(dict),
-        )])
-        .unwrap();
 
         let mut supported_ext = vec![
             ExtensionType::AppDataDictionary,
             ExtensionType::Unknown(0xF2D1),
         ];
-        if with_0xf2e1 {
-            supported_ext.push(ExtensionType::Unknown(
-                RATCHET_TREE_REFERENCE_EXTENSION_TYPE,
-            ));
-        }
+        supported_ext.extend_from_slice(extra_extensions);
         supported_ext.sort();
         supported_ext.dedup();
         let capabilities = Capabilities::new(
             None,
-            Some(advertised_suites),
+            Some(&[PQ_128_SUITE]),
             Some(&supported_ext),
             Some(&[ProposalType::AppDataUpdate, ProposalType::from(10)]),
             Some(&[CredentialType::Basic]),
@@ -452,7 +411,7 @@ mod pq_suite_selection {
             .leaf_node_extensions(leaf_extensions)
             .mark_as_last_resort()
             .build(
-                suite,
+                PQ_128_SUITE,
                 provider,
                 &sig_keys.signer(provider.crypto()),
                 CredentialWithKey {
@@ -471,61 +430,25 @@ mod pq_suite_selection {
     fn sign_kp_event(
         keys: &Keys,
         account_id_hex: &str,
-        kp: &KeyPackage,
+        kp: KeyPackage,
         slot: DeviceSlotId,
         created_at: u64,
         publish_relay: &str,
     ) -> NostrTransportEvent {
-        use cgka_traits::app_components::PRIVATE_USE_APP_COMPONENT_ID_START;
-        use nostr_sdk::prelude::Timestamp as NostrTimestamp;
-
-        let account_bytes = hex::decode(account_id_hex).unwrap();
-        let meta = marmot_session::key_package_metadata(kp).unwrap();
-        let publication = NostrKeyPackagePublication {
-            client_name: None,
-            account_id: MemberId::new(account_bytes),
-            key_package: kp.clone(),
-            key_package_slot_id: hex::encode(slot),
-            key_package_ref: meta.key_package_ref_hex,
-            mls_ciphersuite: format!("0x{:04x}", meta.ciphersuite),
-            mls_extensions: meta
-                .mls_extensions
-                .iter()
-                .map(|id| format!("0x{id:04x}"))
-                .collect(),
-            mls_proposals: meta
-                .mls_proposals
-                .iter()
-                .map(|id| format!("0x{id:04x}"))
-                .collect(),
-            app_components: meta
-                .app_components
-                .iter()
-                .copied()
-                .filter(|id| *id >= PRIVATE_USE_APP_COMPONENT_ID_START)
-                .map(|id| format!("0x{id:04x}"))
-                .collect(),
-            publish_endpoints: vec![TransportEndpoint(publish_relay.into())],
-        };
-        let unsigned = publication.to_event_at(created_at).unwrap();
-        let signed = EventBuilder::new(Kind::from(unsigned.kind as u16), unsigned.content)
-            .tags(
-                unsigned
-                    .tags
-                    .into_iter()
-                    .map(|tag| Tag::parse(tag).unwrap()),
-            )
-            .custom_created_at(NostrTimestamp::from_secs(created_at))
-            .finalize(keys)
-            .unwrap();
-        NostrTransportEvent::from_nostr_event(&signed).unwrap()
+        let publication = crate::tests::key_package_inventory::slot_publication(
+            account_id_hex,
+            kp,
+            hex::encode(slot),
+            publish_relay,
+        );
+        sign_directory_fixture(keys, publication.to_event_at(created_at).unwrap())
     }
 
     fn sign_and_publish_kp(
         keys: &Keys,
         account_id_hex: &str,
         relay: &ScriptedPushRelayClient,
-        kp: &KeyPackage,
+        kp: KeyPackage,
         slot: DeviceSlotId,
         created_at: u64,
         publish_relay: &str,
@@ -535,80 +458,63 @@ mod pq_suite_selection {
     }
 
     fn signed_inbox_list_events(keys: &Keys, inbox_relay: &str) -> [NostrTransportEvent; 2] {
-        let nip65 = EventBuilder::new(Kind::from(KIND_NIP65_RELAY_LIST as u16), String::new())
-            .tags([Tag::parse(["r", inbox_relay]).unwrap()])
-            .finalize(keys)
-            .unwrap();
-        let inbox = EventBuilder::new(
-            Kind::from(KIND_MARMOT_INBOX_RELAY_LIST as u16),
-            String::new(),
-        )
-        .tags([Tag::parse(["relay", inbox_relay]).unwrap()])
-        .finalize(keys)
-        .unwrap();
         [
-            NostrTransportEvent::from_nostr_event(&nip65).unwrap(),
-            NostrTransportEvent::from_nostr_event(&inbox).unwrap(),
+            (KIND_NIP65_RELAY_LIST, "r"),
+            (KIND_MARMOT_INBOX_RELAY_LIST, "relay"),
         ]
+        .map(|(kind, tag)| {
+            let signed = EventBuilder::new(Kind::from(kind as u16), String::new())
+                .tags([Tag::parse([tag, inbox_relay]).unwrap()])
+                .finalize(keys)
+                .unwrap();
+            NostrTransportEvent::from_nostr_event(&signed).unwrap()
+        })
     }
 
-    fn publish_signed_inbox_lists(
-        keys: &Keys,
-        account_id_hex: &str,
-        relay: &ScriptedPushRelayClient,
-        inbox_relay: &str,
-    ) {
-        let [nip65, inbox] = signed_inbox_list_events(keys, inbox_relay);
-        let mut events = relay.published_events.lock().unwrap();
-        events.push(nip65);
-        events.push(inbox);
-        let _ = account_id_hex;
+    fn publish_signed_inbox_lists(keys: &Keys, relay: &ScriptedPushRelayClient, inbox_relay: &str) {
+        let lists = signed_inbox_list_events(keys, inbox_relay);
+        relay.published_events.lock().unwrap().extend(lists);
     }
 
-    /// Publishes `count` synthetic accounts, each with one `0x0020`
-    /// KeyPackage and an inbox route `creator_app` knows, and returns their
-    /// account ids.
-    fn publish_synthetic_pq_members(
+    /// Each id comes with a published `0x0020` KeyPackage and a known inbox route.
+    fn synthetic_pq_members(
         creator_app: &MarmotApp,
         relay: &ScriptedPushRelayClient,
         count: u8,
-    ) -> Vec<String> {
+        first_slot: u8,
+        inbox_relay: &str,
+    ) -> impl Iterator<Item = String> {
         let supported_components = creator_app.supported_app_component_ids();
-        (0..count)
-            .map(|idx| {
-                let keys = Keys::generate();
-                let acct_hex = keys.public_key().to_hex();
-                let provider = OpenMlsRustCrypto::default();
-                let sig_keys = SignatureKeyPair::generate(
-                    provider.crypto(),
-                    PQ_128_SUITE.signature_algorithm(),
-                )
-                .unwrap();
-                let kp = build_custom_key_package(
-                    &keys,
-                    &acct_hex,
-                    &provider,
-                    &sig_keys,
-                    PQ_128_SUITE,
-                    &[PQ_128_SUITE],
-                    &supported_components,
-                    true,
-                    true,
-                );
-                sign_and_publish_kp(
-                    &keys,
-                    &acct_hex,
-                    relay,
-                    &kp,
-                    [0x20u8.wrapping_add(idx); 32],
-                    unix_now_seconds(),
-                    "wss://relay.example",
-                );
-                publish_signed_inbox_lists(&keys, &acct_hex, relay, "wss://relay.example");
-                remember_test_member_inbox(creator_app, &acct_hex, "wss://relay.example");
-                acct_hex
-            })
-            .collect()
+        (0..count).map(move |idx| {
+            let keys = Keys::generate();
+            let acct_hex = keys.public_key().to_hex();
+            let provider = OpenMlsRustCrypto::default();
+            let sig_keys =
+                SignatureKeyPair::generate(provider.crypto(), PQ_128_SUITE.signature_algorithm())
+                    .unwrap();
+            let kp = build_custom_key_package(
+                &keys,
+                &acct_hex,
+                &provider,
+                &sig_keys,
+                &supported_components,
+                &[ExtensionType::Unknown(
+                    RATCHET_TREE_REFERENCE_EXTENSION_TYPE,
+                )],
+            );
+            sign_and_publish_kp(
+                &keys,
+                &acct_hex,
+                relay,
+                kp,
+                [first_slot.wrapping_add(idx); 32],
+                unix_now_seconds(),
+                inbox_relay,
+            );
+            publish_signed_inbox_lists(&keys, relay, inbox_relay);
+            remember_test_member_inbox(creator_app, &acct_hex, inbox_relay);
+            acct_hex
+        })
     }
 
     async fn deliver_to(client: &mut AppClient, relay: &ScriptedPushRelayClient) {
@@ -677,25 +583,10 @@ mod pq_suite_selection {
         home.create_account("alice_128").unwrap();
         let relay = Arc::new(ScriptedPushRelayClient::default());
 
-        let app_128 = MarmotApp::with_relay_and_config(
-            dir.path(),
-            "wss://relay.example",
-            MarmotAppConfig::white_noise()
-                .with_dev_settlement_quiescence_ms(0)
-                .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_128_ID]),
-        )
-        .with_test_relay_client(relay);
+        let app_128 = test_app(&dir, &relay, pq_config());
         let mut c128 = app_128.client("alice_128").await.unwrap();
-        let solo_128 = c128
-            .create_group("solo pq 128", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("solo 128 group created");
-        assert_eq!(
-            c128.runtime.group_ciphersuite_id(&solo_128).unwrap(),
-            PQ_128_ID
-        );
+        let solo_128 = create_chat(&mut c128, "solo pq 128", &[]).await;
+        assert_suite(&c128, &solo_128, PQ_128_ID);
     }
 
     /// mdk#4236: a device registered with a push server it holds no
@@ -707,14 +598,11 @@ mod pq_suite_selection {
         let dir = tempfile::tempdir().unwrap();
         let home = AccountHome::open(dir.path());
         home.create_account("alice").unwrap();
-        let app = MarmotApp::with_relay_and_config(
-            dir.path(),
-            "wss://relay.example",
-            MarmotAppConfig::white_noise()
-                .with_dev_settlement_quiescence_ms(0)
-                .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_128_ID]),
-        )
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+        let app = test_app(
+            &dir,
+            &Arc::new(ScriptedPushRelayClient::default()),
+            pq_config(),
+        );
         let mut alice = app.client("alice").await.unwrap();
         let server_hex = Keys::generate().public_key().to_hex();
         app.set_native_push_enabled("alice", true).unwrap();
@@ -726,16 +614,8 @@ mod pq_suite_selection {
             None,
         )
         .unwrap();
-        let held = alice
-            .create_group("held", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("group created");
-        assert_eq!(
-            alice.runtime.group_ciphersuite_id(&held).unwrap(),
-            DEFAULT_CIPHERSUITE_ID
-        );
+        let held = create_chat(&mut alice, "held", &[]).await;
+        assert_suite(&alice, &held, DEFAULT_CIPHERSUITE_ID);
 
         // Any valid key: this test never decrypts.
         let kem_pk =
@@ -745,16 +625,8 @@ mod pq_suite_selection {
             .set_push_server_kem_public_key(&server_hex, &kem_pk)
             .await
             .unwrap();
-        let released = alice
-            .create_group("released", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("group created");
-        assert_eq!(
-            alice.runtime.group_ciphersuite_id(&released).unwrap(),
-            PQ_128_ID
-        );
+        let released = create_chat(&mut alice, "released", &[]).await;
+        assert_suite(&alice, &released, PQ_128_ID);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -779,68 +651,30 @@ mod pq_suite_selection {
         let dave_refused = dave_refused_home.create_account("dave_refused").unwrap();
 
         let relay = Arc::new(ScriptedPushRelayClient::default());
-        let pq_cfg = MarmotAppConfig::white_noise()
-            .with_dev_settlement_quiescence_ms(0)
-            .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_128_ID]);
-        // Classical pin: the classical-only peer this test mixes in.
-        let classical_cfg = MarmotAppConfig::white_noise()
-            .with_dev_settlement_quiescence_ms(0)
-            .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID]);
-
-        let alice_app =
-            MarmotApp::with_relay_and_config(dirs[0].path(), "wss://relay.example", pq_cfg.clone())
-                .with_test_relay_client(relay.clone());
-        let bob_app =
-            MarmotApp::with_relay_and_config(dirs[1].path(), "wss://relay.example", pq_cfg.clone())
-                .with_test_relay_client(relay.clone());
-        let bob_upgrade_classical_app = MarmotApp::with_relay_and_config(
-            dirs[2].path(),
-            "wss://relay.example",
-            classical_cfg.clone(),
-        )
-        .with_test_relay_client(relay.clone());
-        let bob_upgrade_pq_app =
-            MarmotApp::with_relay_and_config(dirs[2].path(), "wss://relay.example", pq_cfg.clone())
-                .with_test_relay_client(relay.clone());
-        let carol_app =
-            MarmotApp::with_relay_and_config(dirs[3].path(), "wss://relay.example", pq_cfg.clone())
-                .with_test_relay_client(relay.clone());
-        let dave_app = MarmotApp::with_relay_and_config(
-            dirs[4].path(),
-            "wss://relay.example",
-            classical_cfg.clone(),
-        )
-        .with_test_relay_client(relay.clone());
-        let dave_refused_app =
-            MarmotApp::with_relay_and_config(dirs[5].path(), "wss://relay.example", classical_cfg)
-                .with_test_relay_client(relay.clone());
-
-        for account in [&bob, &bob_upgrade, &carol, &dave] {
-            remember_test_member_inbox(&alice_app, &account.account_id_hex, "wss://relay.example");
-        }
+        let open_alice = || test_app(&dirs[0], &relay, pq_config());
+        let alice_app = open_alice();
+        let bob_app = test_app(&dirs[1], &relay, pq_config());
+        let bob_upgrade_classical_app = test_app(&dirs[2], &relay, classical_config());
+        let bob_upgrade_pq_app = test_app(&dirs[2], &relay, pq_config());
+        let carol_app = test_app(&dirs[3], &relay, pq_config());
+        let dave_app = test_app(&dirs[4], &relay, classical_config());
+        let dave_refused_app = test_app(&dirs[5], &relay, classical_config());
+        let remember_peers = |app: &MarmotApp| {
+            for account in [&bob, &bob_upgrade, &carol, &dave] {
+                remember_test_member_inbox(app, &account.account_id_hex, RELAY);
+            }
+        };
+        remember_peers(&alice_app);
 
         // Bob and Carol publish [0x0001, 0x0020]; bob_upgrade, Dave, and dave_refused start on [0x0001] only.
         {
-            let mut c = bob_app.client("bob").await.unwrap();
-            c.run_due_maintenance().await.unwrap();
-            let mut c = carol_app.client("carol").await.unwrap();
-            c.run_due_maintenance().await.unwrap();
-            let mut c = bob_upgrade_classical_app
-                .client("bob_upgrade")
-                .await
-                .unwrap();
-            c.run_due_maintenance().await.unwrap();
-            let mut c = dave_app.client("dave").await.unwrap();
-            c.run_due_maintenance().await.unwrap();
-            let mut c = dave_refused_app.client("dave_refused").await.unwrap();
-            c.run_due_maintenance().await.unwrap();
+            let _bob = published_client(&bob_app, "bob").await;
+            let _carol = published_client(&carol_app, "carol").await;
+            let _before_upgrade = published_client(&bob_upgrade_classical_app, "bob_upgrade").await;
+            let _dave = published_client(&dave_app, "dave").await;
+            let _refused = published_client(&dave_refused_app, "dave_refused").await;
             let dave_refused_keys = dave_refused_home.load_signing_keys("dave_refused").unwrap();
-            publish_signed_inbox_lists(
-                &dave_refused_keys,
-                &dave_refused.account_id_hex,
-                &relay,
-                "wss://relay.example",
-            );
+            publish_signed_inbox_lists(&dave_refused_keys, &relay, RELAY);
         }
 
         // 1. PQ Alice + PQ Bob start_direct_conversation -> 0x0020 direct conversation, reused on repeat call.
@@ -863,22 +697,11 @@ mod pq_suite_selection {
             .unwrap();
         runtime.shutdown().await;
 
-        let alice_app_after_rt1 =
-            MarmotApp::with_relay_and_config(dirs[0].path(), "wss://relay.example", pq_cfg.clone())
-                .with_test_relay_client(relay.clone());
+        let alice_app_after_rt1 = open_alice();
         {
             let mut alice = alice_app_after_rt1.client("alice").await.unwrap();
-            assert_eq!(
-                alice.runtime.group_ciphersuite_id(&pq_direct).unwrap(),
-                PQ_128_ID
-            );
-            assert_eq!(
-                alice
-                    .runtime
-                    .group_ciphersuite_id(&classical_direct)
-                    .unwrap(),
-                DEFAULT_CIPHERSUITE_ID
-            );
+            assert_suite(&alice, &pq_direct, PQ_128_ID);
+            assert_suite(&alice, &classical_direct, DEFAULT_CIPHERSUITE_ID);
             alice
                 .send(&pq_direct, b"pq direct roundtrip")
                 .await
@@ -887,10 +710,7 @@ mod pq_suite_selection {
         {
             let mut bob_client = bob_app.client("bob").await.unwrap();
             deliver_to(&mut bob_client, &relay).await;
-            assert_eq!(
-                bob_client.runtime.group_ciphersuite_id(&pq_direct).unwrap(),
-                PQ_128_ID
-            );
+            assert_suite(&bob_client, &pq_direct, PQ_128_ID);
             let msgs = bob_app.messages("bob").unwrap();
             assert!(
                 msgs.iter().any(|m| m.plaintext == "pq direct roundtrip"
@@ -901,15 +721,10 @@ mod pq_suite_selection {
 
         // bob_upgrade now publishes 0x0020; starting a direct conversation reuses `classical_direct`.
         {
-            let mut upgraded = bob_upgrade_pq_app.client("bob_upgrade").await.unwrap();
-            upgraded.run_due_maintenance().await.unwrap();
+            let _upgraded = published_client(&bob_upgrade_pq_app, "bob_upgrade").await;
         }
-        let alice_app2 =
-            MarmotApp::with_relay_and_config(dirs[0].path(), "wss://relay.example", pq_cfg.clone())
-                .with_test_relay_client(relay.clone());
-        for account in [&bob, &bob_upgrade, &carol, &dave] {
-            remember_test_member_inbox(&alice_app2, &account.account_id_hex, "wss://relay.example");
-        }
+        let alice_app2 = open_alice();
+        remember_peers(&alice_app2);
         let runtime2 = MarmotAppRuntime::new(alice_app2);
         runtime2.start().await.unwrap();
         let reused_after_upgrade = runtime2
@@ -921,31 +736,15 @@ mod pq_suite_selection {
 
         // 3. invite_members on existing groups stays strictly pinned to each group's ciphersuite.
         {
-            let mut bob_c = bob_app.client("bob").await.unwrap();
-            bob_c.run_due_maintenance().await.unwrap();
-            let mut carol_c = carol_app.client("carol").await.unwrap();
-            carol_c.run_due_maintenance().await.unwrap();
+            let _bob_c = published_client(&bob_app, "bob").await;
+            let _carol_c = published_client(&carol_app, "carol").await;
         }
-        let alice_app3 =
-            MarmotApp::with_relay_and_config(dirs[0].path(), "wss://relay.example", pq_cfg)
-                .with_test_relay_client(relay.clone());
-        for account in [&bob, &bob_upgrade, &carol, &dave] {
-            remember_test_member_inbox(&alice_app3, &account.account_id_hex, "wss://relay.example");
-        }
+        let alice_app3 = open_alice();
+        remember_peers(&alice_app3);
         let mut alice = alice_app3.client("alice").await.unwrap();
-        let classical_group = alice
-            .create_group("existing classical", &[&dave.account_id_hex])
-            .await
-            .unwrap()
-            .operation
-            .unwrap();
-        assert_eq!(
-            alice
-                .runtime
-                .group_ciphersuite_id(&classical_group)
-                .unwrap(),
-            DEFAULT_CIPHERSUITE_ID
-        );
+        let classical_group =
+            create_chat(&mut alice, "existing classical", &[&dave.account_id_hex]).await;
+        assert_suite(&alice, &classical_group, DEFAULT_CIPHERSUITE_ID);
         let invited_carol_to_classical = alice
             .invite_members(&classical_group, &[&carol.account_id_hex])
             .await
@@ -954,24 +753,10 @@ mod pq_suite_selection {
             invited_carol_to_classical.member_outcomes[0].status,
             MemberResolutionStatus::Selected
         );
-        assert_eq!(
-            alice
-                .runtime
-                .group_ciphersuite_id(&classical_group)
-                .unwrap(),
-            DEFAULT_CIPHERSUITE_ID
-        );
+        assert_suite(&alice, &classical_group, DEFAULT_CIPHERSUITE_ID);
 
-        let pq_group = alice
-            .create_group("existing pq", &[&carol.account_id_hex])
-            .await
-            .unwrap()
-            .operation
-            .unwrap();
-        assert_eq!(
-            alice.runtime.group_ciphersuite_id(&pq_group).unwrap(),
-            PQ_128_ID
-        );
+        let pq_group = create_chat(&mut alice, "existing pq", &[&carol.account_id_hex]).await;
+        assert_suite(&alice, &pq_group, PQ_128_ID);
         let refused_classical_dave = alice
             .invite_members_with_plan(
                 &pq_group,
@@ -986,10 +771,7 @@ mod pq_suite_selection {
             MemberResolutionStatus::IncompatibleKeyPackage,
             "0x0020 group must reject 0x0001-only invitee without suite mismatch"
         );
-        assert_eq!(
-            alice.runtime.group_ciphersuite_id(&pq_group).unwrap(),
-            PQ_128_ID
-        );
+        assert_suite(&alice, &pq_group, PQ_128_ID);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1003,61 +785,35 @@ mod pq_suite_selection {
 
         let relay = Arc::new(ScriptedPushRelayClient::default());
         let blossom = MiniBlossomServer::start();
-        let deployment = MarmotDeployment {
-            new_group_media_endpoints: vec![blossom.base_url.clone()],
-            ..MarmotDeployment::white_noise()
-        };
-        let pq_cfg = MarmotAppConfig::white_noise()
-            .with_deployment(deployment)
-            .with_dev_settlement_quiescence_ms(0)
-            .with_allow_loopback_blob_endpoints(true)
-            .with_allow_loopback_relay_endpoints(true)
-            .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_128_ID]);
-
-        let alice_app =
-            MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", pq_cfg.clone())
-                .with_test_relay_client(relay.clone());
-        let peer_app = MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", pq_cfg)
-            .with_test_relay_client(relay.clone());
+        let alice_app = test_app(&dir, &relay, pq_media_config(&blossom));
+        let peer_app = test_app(&dir, &relay, pq_media_config(&blossom));
         for account in [&bob, &carol, &erin] {
-            remember_test_member_inbox(&alice_app, &account.account_id_hex, "wss://relay.example");
+            remember_test_member_inbox(&alice_app, &account.account_id_hex, RELAY);
         }
 
-        let mut bob_c = peer_app.client("bob").await.unwrap();
-        bob_c.run_due_maintenance().await.unwrap();
-        let mut carol_c = peer_app.client("carol").await.unwrap();
-        carol_c.run_due_maintenance().await.unwrap();
-        let mut erin_c = peer_app.client("erin").await.unwrap();
-        erin_c.run_due_maintenance().await.unwrap();
+        let mut bob_c = published_client(&peer_app, "bob").await;
+        let mut carol_c = published_client(&peer_app, "carol").await;
+        let mut erin_c = published_client(&peer_app, "erin").await;
 
         // 1. 3-member PQ group -> 0x0020 and both join.
         let mut alice = alice_app.client("alice").await.unwrap();
-        let small_gid = alice
-            .create_group("3-member pq", &[&bob.account_id_hex, &carol.account_id_hex])
-            .await
-            .unwrap()
-            .operation
-            .expect("3-member pq group created");
-        assert_eq!(
-            alice.runtime.group_ciphersuite_id(&small_gid).unwrap(),
-            PQ_128_ID
-        );
+        let small_gid = create_chat(
+            &mut alice,
+            "3-member pq",
+            &[&bob.account_id_hex, &carol.account_id_hex],
+        )
+        .await;
+        assert_suite(&alice, &small_gid, PQ_128_ID);
         deliver_to(&mut bob_c, &relay).await;
         deliver_to(&mut carol_c, &relay).await;
         let _ = bob_c.drive_ratchet_tree_fetches_for_test().await;
         let _ = carol_c.drive_ratchet_tree_fetches_for_test().await;
-        assert_eq!(
-            bob_c.runtime.group_ciphersuite_id(&small_gid).unwrap(),
-            PQ_128_ID
-        );
-        assert_eq!(
-            carol_c.runtime.group_ciphersuite_id(&small_gid).unwrap(),
-            PQ_128_ID
-        );
+        assert_suite(&bob_c, &small_gid, PQ_128_ID);
+        assert_suite(&carol_c, &small_gid, PQ_128_ID);
 
         // 2. Large >64 KiB PQ founding group -> Blossom external ratchet tree + 0xF2E1 Welcome.
         let mut large_members = vec![erin.account_id_hex.clone()];
-        large_members.extend(publish_synthetic_pq_members(&alice_app, &relay, 24));
+        large_members.extend(synthetic_pq_members(&alice_app, &relay, 24, 0x20, RELAY));
         let refs: Vec<&str> = large_members.iter().map(String::as_str).collect();
         let puts_before = blossom.put_count();
         let large_created = alice.create_group("large pq >64k", &refs).await.unwrap();
@@ -1074,19 +830,13 @@ mod pq_suite_selection {
             blossom.put_count() > puts_before,
             ">64 KiB PQ founding commit must upload external ratchet tree to Blossom"
         );
-        assert_eq!(
-            alice.runtime.group_ciphersuite_id(&large_gid).unwrap(),
-            PQ_128_ID
-        );
+        assert_suite(&alice, &large_gid, PQ_128_ID);
         deliver_to(&mut erin_c, &relay).await;
         assert!(
             erin_c.drive_ratchet_tree_fetches_for_test().await.unwrap() >= 1,
             "erin must fetch external ratchet tree from Blossom"
         );
-        assert_eq!(
-            erin_c.runtime.group_ciphersuite_id(&large_gid).unwrap(),
-            PQ_128_ID
-        );
+        assert_suite(&erin_c, &large_gid, PQ_128_ID);
     }
 
     fn timeline_record(
@@ -1134,24 +884,13 @@ mod pq_suite_selection {
         let bob = home.create_account("bob").unwrap();
         let relay = Arc::new(ScriptedPushRelayClient::default());
         let blossom = MiniBlossomServer::start();
-        let app = MarmotApp::with_relay_and_config(
-            dir.path(),
-            "wss://relay.example",
-            pq_media_config(&blossom),
-        )
-        .with_test_relay_client(relay.clone());
-        remember_test_member_inbox(&app, &bob.account_id_hex, "wss://relay.example");
-        let mut bob_c = app.client("bob").await.unwrap();
-        bob_c.run_due_maintenance().await.unwrap();
+        let app = test_app(&dir, &relay, pq_media_config(&blossom));
+        remember_test_member_inbox(&app, &bob.account_id_hex, RELAY);
+        let mut bob_c = published_client(&app, "bob").await;
 
         let mut alice = app.client("alice").await.unwrap();
-        let gid = alice
-            .create_group("pq media", &[&bob.account_id_hex])
-            .await
-            .unwrap()
-            .operation
-            .expect("pq media group created");
-        assert_eq!(alice.runtime.group_ciphersuite_id(&gid).unwrap(), PQ_128_ID);
+        let gid = create_chat(&mut alice, "pq media", &[&bob.account_id_hex]).await;
+        assert_suite(&alice, &gid, PQ_128_ID);
         assert!(
             alice
                 .group_mls_state(&gid)
@@ -1162,7 +901,7 @@ mod pq_suite_selection {
         );
         deliver_to(&mut bob_c, &relay).await;
         bob_c.accept_group_invite(&gid).unwrap();
-        assert_eq!(bob_c.runtime.group_ciphersuite_id(&gid).unwrap(), PQ_128_ID);
+        assert_suite(&bob_c, &gid, PQ_128_ID);
 
         let plaintext = b"post-quantum attachment".to_vec();
         let uploaded = alice
@@ -1240,22 +979,15 @@ mod pq_suite_selection {
         let carol = home.create_account("carol").unwrap();
         let relay = Arc::new(ScriptedPushRelayClient::default());
         let blossom = MiniBlossomServer::start();
-        let app = MarmotApp::with_relay_and_config(
-            dir.path(),
-            "wss://relay.example",
-            pq_media_config(&blossom),
-        )
-        .with_test_relay_client(relay.clone());
+        let app = test_app(&dir, &relay, pq_media_config(&blossom));
         for account in [&bob, &carol] {
-            remember_test_member_inbox(&app, &account.account_id_hex, "wss://relay.example");
+            remember_test_member_inbox(&app, &account.account_id_hex, RELAY);
         }
-        let mut bob_c = app.client("bob").await.unwrap();
-        bob_c.run_due_maintenance().await.unwrap();
-        let mut carol_c = app.client("carol").await.unwrap();
-        carol_c.run_due_maintenance().await.unwrap();
+        let mut bob_c = published_client(&app, "bob").await;
+        let mut carol_c = published_client(&app, "carol").await;
 
         let mut alice = app.client("alice").await.unwrap();
-        let synthetic = publish_synthetic_pq_members(&app, &relay, 62);
+        let synthetic: Vec<_> = synthetic_pq_members(&app, &relay, 62, 0x20, RELAY).collect();
         let mut founding = vec![bob.account_id_hex.as_str()];
         founding.extend(synthetic.iter().map(String::as_str));
         let created = alice.create_group("pq 64", &founding).await.unwrap();
@@ -1268,13 +1000,13 @@ mod pq_suite_selection {
             created.member_outcomes
         );
         let gid = created.operation.expect("64-member pq group created");
-        assert_eq!(alice.runtime.group_ciphersuite_id(&gid).unwrap(), PQ_128_ID);
+        assert_suite(&alice, &gid, PQ_128_ID);
         assert_eq!(alice.members(&gid).unwrap().len(), 64);
 
         deliver_to(&mut bob_c, &relay).await;
         assert!(bob_c.drive_ratchet_tree_fetches_for_test().await.unwrap() >= 1);
         bob_c.accept_group_invite(&gid).unwrap();
-        assert_eq!(bob_c.runtime.group_ciphersuite_id(&gid).unwrap(), PQ_128_ID);
+        assert_suite(&bob_c, &gid, PQ_128_ID);
         assert_eq!(bob_c.members(&gid).unwrap().len(), 64);
         let from_bob = send_text(&mut bob_c, &gid, "hello from bob").await;
         deliver_to(&mut alice, &relay).await;
@@ -1350,52 +1082,28 @@ mod pq_suite_selection {
         let carol = home.create_account("carol").unwrap();
 
         let relay = Arc::new(ScriptedPushRelayClient::default());
-        let pq_cfg = MarmotAppConfig::white_noise()
-            .with_dev_settlement_quiescence_ms(0)
-            .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_128_ID]);
-        // Classical pin: the classical-only peer this test mixes in.
-        let classical_cfg = MarmotAppConfig::white_noise()
-            .with_dev_settlement_quiescence_ms(0)
-            .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID]);
+        let alice_app = test_app(&dir, &relay, pq_config());
+        let bob_app = test_app(&dir, &relay, pq_config());
+        let carol_app = test_app(&dir, &relay, classical_config());
+        remember_test_member_inbox(&alice_app, &bob.account_id_hex, RELAY);
+        remember_test_member_inbox(&alice_app, &carol.account_id_hex, RELAY);
 
-        let alice_app =
-            MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", pq_cfg.clone())
-                .with_test_relay_client(relay.clone());
-        let bob_app = MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", pq_cfg)
-            .with_test_relay_client(relay.clone());
-        let carol_app =
-            MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", classical_cfg)
-                .with_test_relay_client(relay.clone());
-        remember_test_member_inbox(&alice_app, &bob.account_id_hex, "wss://relay.example");
-        remember_test_member_inbox(&alice_app, &carol.account_id_hex, "wss://relay.example");
-
-        let mut bob_c = bob_app.client("bob").await.unwrap();
-        bob_c.run_due_maintenance().await.unwrap();
-        let mut carol_c = carol_app.client("carol").await.unwrap();
-        carol_c.run_due_maintenance().await.unwrap();
+        let mut bob_c = published_client(&bob_app, "bob").await;
+        let mut carol_c = published_client(&carol_app, "carol").await;
 
         let mut alice = alice_app.client("alice").await.unwrap();
-        let gid = alice
-            .create_group("mixed group", &[&bob.account_id_hex, &carol.account_id_hex])
-            .await
-            .unwrap()
-            .operation
-            .expect("mixed group created");
-        assert_eq!(
-            alice.runtime.group_ciphersuite_id(&gid).unwrap(),
-            DEFAULT_CIPHERSUITE_ID
-        );
+        let gid = create_chat(
+            &mut alice,
+            "mixed group",
+            &[&bob.account_id_hex, &carol.account_id_hex],
+        )
+        .await;
+        assert_suite(&alice, &gid, DEFAULT_CIPHERSUITE_ID);
 
         deliver_to(&mut bob_c, &relay).await;
         deliver_to(&mut carol_c, &relay).await;
-        assert_eq!(
-            bob_c.runtime.group_ciphersuite_id(&gid).unwrap(),
-            DEFAULT_CIPHERSUITE_ID
-        );
-        assert_eq!(
-            carol_c.runtime.group_ciphersuite_id(&gid).unwrap(),
-            DEFAULT_CIPHERSUITE_ID
-        );
+        assert_suite(&bob_c, &gid, DEFAULT_CIPHERSUITE_ID);
+        assert_suite(&carol_c, &gid, DEFAULT_CIPHERSUITE_ID);
 
         bob_c.accept_group_invite(&gid).unwrap();
         carol_c.accept_group_invite(&gid).unwrap();
@@ -1443,35 +1151,13 @@ mod pq_suite_selection {
         crate::tests::share_account_pq_key(&bob_home, &bob_d2_home, "bob");
 
         let relay = Arc::new(ScriptedPushRelayClient::default());
-        let pq_cfg = MarmotAppConfig::white_noise()
-            .with_dev_settlement_quiescence_ms(0)
-            .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_128_ID]);
-        // Classical pin: the classical-only peer this test mixes in.
-        let classical_cfg = MarmotAppConfig::white_noise()
-            .with_dev_settlement_quiescence_ms(0)
-            .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID]);
+        let alice_app = test_app(&alice_dir, &relay, pq_config());
+        let bob_d1_app = test_app(&bob_d1_dir, &relay, pq_config());
+        let bob_d2_app = test_app(&bob_d2_dir, &relay, classical_config());
+        remember_test_member_inbox(&alice_app, &bob.account_id_hex, RELAY);
 
-        let alice_app = MarmotApp::with_relay_and_config(
-            alice_dir.path(),
-            "wss://relay.example",
-            pq_cfg.clone(),
-        )
-        .with_test_relay_client(relay.clone());
-        let bob_d1_app =
-            MarmotApp::with_relay_and_config(bob_d1_dir.path(), "wss://relay.example", pq_cfg)
-                .with_test_relay_client(relay.clone());
-        let bob_d2_app = MarmotApp::with_relay_and_config(
-            bob_d2_dir.path(),
-            "wss://relay.example",
-            classical_cfg,
-        )
-        .with_test_relay_client(relay.clone());
-        remember_test_member_inbox(&alice_app, &bob.account_id_hex, "wss://relay.example");
-
-        let mut bob_d1 = bob_d1_app.client("bob").await.unwrap();
-        bob_d1.run_due_maintenance().await.unwrap();
-        let mut bob_d2 = bob_d2_app.client("bob").await.unwrap();
-        bob_d2.run_due_maintenance().await.unwrap();
+        let mut bob_d1 = published_client(&bob_d1_app, "bob").await;
+        let mut bob_d2 = published_client(&bob_d2_app, "bob").await;
 
         let mut alice = alice_app.client("alice").await.unwrap();
         let created = alice
@@ -1488,14 +1174,8 @@ mod pq_suite_selection {
 
         deliver_to(&mut bob_d1, &relay).await;
         deliver_to(&mut bob_d2, &relay).await;
-        assert_eq!(
-            bob_d1.runtime.group_ciphersuite_id(&gid).unwrap(),
-            DEFAULT_CIPHERSUITE_ID
-        );
-        assert_eq!(
-            bob_d2.runtime.group_ciphersuite_id(&gid).unwrap(),
-            DEFAULT_CIPHERSUITE_ID
-        );
+        assert_suite(&bob_d1, &gid, DEFAULT_CIPHERSUITE_ID);
+        assert_suite(&bob_d2, &gid, DEFAULT_CIPHERSUITE_ID);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1522,42 +1202,14 @@ mod pq_suite_selection {
         let bob3 = bob3_home.create_account("bob3").unwrap();
 
         let relay = Arc::new(ScriptedPushRelayClient::default());
-        let pq_cfg = MarmotAppConfig::white_noise()
-            .with_dev_settlement_quiescence_ms(0)
-            .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_128_ID]);
-        let alice_app = MarmotApp::with_relay_and_config(
-            alice_dir.path(),
-            "wss://relay.example",
-            pq_cfg.clone(),
-        )
-        .with_test_relay_client(relay.clone());
-        let bob1_app = MarmotApp::with_relay_and_config(
-            bob1_dir.path(),
-            "wss://relay.example",
-            pq_cfg.clone(),
-        )
-        .with_test_relay_client(relay.clone());
-        let bob2_app = MarmotApp::with_relay_and_config(
-            bob2_dir.path(),
-            "wss://relay.example",
-            pq_cfg.clone(),
-        )
-        .with_test_relay_client(relay.clone());
-        let bob3_app =
-            MarmotApp::with_relay_and_config(bob3_dir.path(), "wss://relay.example", pq_cfg)
-                .with_test_relay_client(relay.clone());
-        let carol_app = MarmotApp::with_relay_and_config(
-            carol_dir.path(),
-            "wss://relay.example",
-            // Classical pin: a classical-only peer.
-            MarmotAppConfig::white_noise()
-                .with_dev_settlement_quiescence_ms(0)
-                .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID]),
-        )
-        .with_test_relay_client(relay.clone());
+        let alice_app = test_app(&alice_dir, &relay, pq_config());
+        let bob1_app = test_app(&bob1_dir, &relay, pq_config());
+        let bob2_app = test_app(&bob2_dir, &relay, pq_config());
+        let bob3_app = test_app(&bob3_dir, &relay, pq_config());
+        let carol_app = test_app(&carol_dir, &relay, classical_config());
 
         for acct in [&bob1, &bob2, &carol, &bob3] {
-            remember_test_member_inbox(&alice_app, &acct.account_id_hex, "wss://relay.example");
+            remember_test_member_inbox(&alice_app, &acct.account_id_hex, RELAY);
         }
 
         let now = unix_now_seconds();
@@ -1565,170 +1217,50 @@ mod pq_suite_selection {
 
         // Carol: fresh 0x0001 only.
         {
-            let mut carol_c = carol_app.client("carol").await.unwrap();
-            carol_c.run_due_maintenance().await.unwrap();
+            let _carol_c = published_client(&carol_app, "carol").await;
         }
 
-        // Bob1: fresh 0x0001 primary + stale 0x0020 secondary -> picks 0x0001.
-        {
-            let keys = bob1_home.load_signing_keys("bob1").unwrap();
-            let slot1 = [0x31u8; 32];
-            let slot1_pq = derive_suite_slot(&slot1, PQ_128_ID);
-            let mut c = bob1_app.client("bob1").await.unwrap();
-            let primary = c
-                .runtime
-                .session_mut()
+        for (account, home, app, slot, primary_at, pq_at) in [
+            (&bob1, &bob1_home, &bob1_app, [0x31; 32], now, stale_at),
+            (&bob2, &bob2_home, &bob2_app, [0x32; 32], stale_at, now),
+            (&bob3, &bob3_home, &bob3_app, [0x33; 32], stale_at, stale_at),
+        ] {
+            let keys = home.load_signing_keys(&account.label).unwrap();
+            let pq_slot = derive_suite_slot(&slot, PQ_128_ID);
+            let mut client = boxed(|| app.client(&account.label)).await.unwrap();
+            let session = client.runtime.session_mut();
+            let primary = session
                 .fresh_key_package_for_ciphersuite(DEFAULT_CIPHERSUITE_ID)
                 .unwrap();
-            let pq = c
-                .runtime
-                .session_mut()
+            let pq = session
                 .fresh_key_package_for_ciphersuite(PQ_128_ID)
                 .unwrap();
+            let id = &account.account_id_hex;
             relay
                 .published_events
                 .lock()
                 .unwrap()
-                .retain(|ev| ev.pubkey != bob1.account_id_hex);
-            sign_and_publish_kp(
-                &keys,
-                &bob1.account_id_hex,
-                &relay,
-                &primary,
-                slot1,
-                now,
-                "wss://relay.example",
-            );
-            sign_and_publish_kp(
-                &keys,
-                &bob1.account_id_hex,
-                &relay,
-                &pq,
-                slot1_pq,
-                stale_at,
-                "wss://relay.example",
-            );
-            publish_signed_inbox_lists(&keys, &bob1.account_id_hex, &relay, "wss://relay.example");
-        }
-
-        // Bob2: fresh 0x0020 + stale 0x0001 (alongside 0x0001-only Carol) -> falls back to 0x0001.
-        {
-            let keys = bob2_home.load_signing_keys("bob2").unwrap();
-            let slot2 = [0x32u8; 32];
-            let slot2_pq = derive_suite_slot(&slot2, PQ_128_ID);
-            let mut c = bob2_app.client("bob2").await.unwrap();
-            let primary = c
-                .runtime
-                .session_mut()
-                .fresh_key_package_for_ciphersuite(DEFAULT_CIPHERSUITE_ID)
-                .unwrap();
-            let pq = c
-                .runtime
-                .session_mut()
-                .fresh_key_package_for_ciphersuite(PQ_128_ID)
-                .unwrap();
-            relay
-                .published_events
-                .lock()
-                .unwrap()
-                .retain(|ev| ev.pubkey != bob2.account_id_hex);
-            sign_and_publish_kp(
-                &keys,
-                &bob2.account_id_hex,
-                &relay,
-                &primary,
-                slot2,
-                stale_at,
-                "wss://relay.example",
-            );
-            sign_and_publish_kp(
-                &keys,
-                &bob2.account_id_hex,
-                &relay,
-                &pq,
-                slot2_pq,
-                now,
-                "wss://relay.example",
-            );
-            publish_signed_inbox_lists(&keys, &bob2.account_id_hex, &relay, "wss://relay.example");
-        }
-
-        // Bob3: stale-only 0x0020 + stale-only 0x0001 -> picks 0x0020.
-        {
-            let keys = bob3_home.load_signing_keys("bob3").unwrap();
-            let slot3 = [0x33u8; 32];
-            let slot3_pq = derive_suite_slot(&slot3, PQ_128_ID);
-            let mut c = bob3_app.client("bob3").await.unwrap();
-            let primary = c
-                .runtime
-                .session_mut()
-                .fresh_key_package_for_ciphersuite(DEFAULT_CIPHERSUITE_ID)
-                .unwrap();
-            let pq = c
-                .runtime
-                .session_mut()
-                .fresh_key_package_for_ciphersuite(PQ_128_ID)
-                .unwrap();
-            relay
-                .published_events
-                .lock()
-                .unwrap()
-                .retain(|ev| ev.pubkey != bob3.account_id_hex);
-            sign_and_publish_kp(
-                &keys,
-                &bob3.account_id_hex,
-                &relay,
-                &primary,
-                slot3,
-                stale_at,
-                "wss://relay.example",
-            );
-            sign_and_publish_kp(
-                &keys,
-                &bob3.account_id_hex,
-                &relay,
-                &pq,
-                slot3_pq,
-                stale_at,
-                "wss://relay.example",
-            );
-            publish_signed_inbox_lists(&keys, &bob3.account_id_hex, &relay, "wss://relay.example");
+                .retain(|ev| ev.pubkey != *id);
+            sign_and_publish_kp(&keys, id, &relay, primary, slot, primary_at, RELAY);
+            sign_and_publish_kp(&keys, id, &relay, pq, pq_slot, pq_at, RELAY);
+            publish_signed_inbox_lists(&keys, &relay, RELAY);
         }
 
         let mut alice = alice_app.client("alice").await.unwrap();
 
-        let g1 = alice
-            .create_group("fresh 0001 stale 0020", &[&bob1.account_id_hex])
-            .await
-            .unwrap()
-            .operation
-            .unwrap();
-        assert_eq!(
-            alice.runtime.group_ciphersuite_id(&g1).unwrap(),
-            DEFAULT_CIPHERSUITE_ID
-        );
+        let g1 = create_chat(&mut alice, "fresh 0001 stale 0020", &[&bob1.account_id_hex]).await;
+        assert_suite(&alice, &g1, DEFAULT_CIPHERSUITE_ID);
 
-        let g2 = alice
-            .create_group(
-                "fresh pq stale 0001 + carol",
-                &[&bob2.account_id_hex, &carol.account_id_hex],
-            )
-            .await
-            .unwrap()
-            .operation
-            .unwrap();
-        assert_eq!(
-            alice.runtime.group_ciphersuite_id(&g2).unwrap(),
-            DEFAULT_CIPHERSUITE_ID
-        );
+        let g2 = create_chat(
+            &mut alice,
+            "fresh pq stale 0001 + carol",
+            &[&bob2.account_id_hex, &carol.account_id_hex],
+        )
+        .await;
+        assert_suite(&alice, &g2, DEFAULT_CIPHERSUITE_ID);
 
-        let g3 = alice
-            .create_group("stale only", &[&bob3.account_id_hex])
-            .await
-            .unwrap()
-            .operation
-            .unwrap();
-        assert_eq!(alice.runtime.group_ciphersuite_id(&g3).unwrap(), PQ_128_ID);
+        let g3 = create_chat(&mut alice, "stale only", &[&bob3.account_id_hex]).await;
+        assert_suite(&alice, &g3, PQ_128_ID);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1760,41 +1292,27 @@ mod pq_suite_selection {
             .with_allow_loopback_relay_endpoints(true)
             .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_128_ID]);
 
-        let alice_app =
-            MarmotApp::with_relay_and_config(dirs[0].path(), "wss://relay.example", pq_cfg.clone())
-                .with_test_relay_client(relay.clone());
+        let alice_app = test_app(&dirs[0], &relay, pq_cfg.clone());
         let cap_app = MarmotApp::with_relay_and_config(
             dirs[1].path(),
             "wss://cap-tight.example",
             pq_cfg.clone(),
         )
         .with_test_relay_client(relay.clone());
-        let leg_app =
-            MarmotApp::with_relay_and_config(dirs[2].path(), "wss://relay.example", pq_cfg)
-                .with_test_relay_client(relay.clone());
+        let leg_app = test_app(&dirs[2], &relay, pq_cfg);
 
         remember_test_member_inbox(
             &alice_app,
             &cap_pq_acc.account_id_hex,
             "wss://cap-tight.example",
         );
-        remember_test_member_inbox(
-            &alice_app,
-            &leg_pq_acc.account_id_hex,
-            "wss://relay.example",
-        );
+        remember_test_member_inbox(&alice_app, &leg_pq_acc.account_id_hex, RELAY);
 
-        let mut cap_client = cap_app.client("cap_pq").await.unwrap();
-        cap_client.run_due_maintenance().await.unwrap();
+        let mut cap_client = published_client(&cap_app, "cap_pq").await;
         let cap_keys = AccountHome::open(dirs[1].path())
             .load_signing_keys("cap_pq")
             .unwrap();
-        publish_signed_inbox_lists(
-            &cap_keys,
-            &cap_pq_acc.account_id_hex,
-            &relay,
-            "wss://cap-tight.example",
-        );
+        publish_signed_inbox_lists(&cap_keys, &relay, "wss://cap-tight.example");
 
         // Publish a valid 0x0020 KeyPackage for leg_pq that omits 0xF2E1 so Decision 9 defers it.
         let mut leg_client = leg_app.client("leg_pq").await.unwrap();
@@ -1821,11 +1339,8 @@ mod pq_suite_selection {
             &leg_pq_acc.account_id_hex,
             &leg_provider,
             &leg_sig,
-            PQ_128_SUITE,
-            &[PQ_128_SUITE],
             &supported_components,
-            false,
-            true,
+            &[],
         );
         let leg_primary_kp = leg_client
             .runtime
@@ -1841,62 +1356,33 @@ mod pq_suite_selection {
             &leg_keys,
             &leg_pq_acc.account_id_hex,
             &relay,
-            &leg_primary_kp,
+            leg_primary_kp,
             leg_slot,
             unix_now_seconds(),
-            "wss://relay.example",
+            RELAY,
         );
         sign_and_publish_kp(
             &leg_keys,
             &leg_pq_acc.account_id_hex,
             &relay,
-            &leg_pq_kp_no_ref,
+            leg_pq_kp_no_ref,
             leg_pq_slot,
             unix_now_seconds(),
-            "wss://relay.example",
+            RELAY,
         );
-        publish_signed_inbox_lists(
-            &leg_keys,
-            &leg_pq_acc.account_id_hex,
-            &relay,
-            "wss://relay.example",
-        );
+        publish_signed_inbox_lists(&leg_keys, &relay, RELAY);
 
         let mut all_members = vec![
             cap_pq_acc.account_id_hex.clone(),
             leg_pq_acc.account_id_hex.clone(),
         ];
-        for idx in 0..10 {
-            let keys = Keys::generate();
-            let acct_hex = keys.public_key().to_hex();
-            let provider = OpenMlsRustCrypto::default();
-            let sig_keys =
-                SignatureKeyPair::generate(provider.crypto(), PQ_128_SUITE.signature_algorithm())
-                    .unwrap();
-            let kp = build_custom_key_package(
-                &keys,
-                &acct_hex,
-                &provider,
-                &sig_keys,
-                PQ_128_SUITE,
-                &[PQ_128_SUITE],
-                &supported_components,
-                true,
-                true,
-            );
-            sign_and_publish_kp(
-                &keys,
-                &acct_hex,
-                &relay,
-                &kp,
-                [0x50u8 + idx; 32],
-                unix_now_seconds(),
-                "wss://cap-tight.example",
-            );
-            publish_signed_inbox_lists(&keys, &acct_hex, &relay, "wss://cap-tight.example");
-            remember_test_member_inbox(&alice_app, &acct_hex, "wss://cap-tight.example");
-            all_members.push(acct_hex);
-        }
+        all_members.extend(synthetic_pq_members(
+            &alice_app,
+            &relay,
+            10,
+            0x50,
+            "wss://cap-tight.example",
+        ));
 
         let refs: Vec<&str> = all_members.iter().map(String::as_str).collect();
         let mut alice = alice_app.client("alice").await.unwrap();
@@ -1912,7 +1398,7 @@ mod pq_suite_selection {
         let gid = created.operation.expect("Decision 9 PQ group created");
 
         assert!(blossom.put_count() >= 1);
-        assert_eq!(alice.runtime.group_ciphersuite_id(&gid).unwrap(), PQ_128_ID);
+        assert_suite(&alice, &gid, PQ_128_ID);
         let plans = alice.invite_plans(Some(&gid)).unwrap();
         assert_eq!(plans.len(), 1);
         assert_eq!(plans[0].source, crate::AppInvitePlanSource::FoundingCreate);
@@ -1926,17 +1412,11 @@ mod pq_suite_selection {
                 .unwrap()
                 >= 1
         );
-        assert_eq!(
-            cap_client.runtime.group_ciphersuite_id(&gid).unwrap(),
-            PQ_128_ID
-        );
+        assert_suite(&cap_client, &gid, PQ_128_ID);
 
         deliver_to(&mut leg_client, &relay).await;
         let _ = leg_client.drive_ratchet_tree_fetches_for_test().await;
-        assert_eq!(
-            leg_client.runtime.group_ciphersuite_id(&gid).unwrap(),
-            PQ_128_ID
-        );
+        assert_suite(&leg_client, &gid, PQ_128_ID);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1951,35 +1431,20 @@ mod pq_suite_selection {
         let bob_keys = bob_home.load_signing_keys("bob").unwrap();
 
         let relay = Arc::new(ScriptedPushRelayClient::default());
-        let pq_cfg = MarmotAppConfig::white_noise()
-            .with_dev_settlement_quiescence_ms(0)
-            .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_128_ID]);
-
-        let alice_app =
-            MarmotApp::with_relay_and_config(alice_dir.path(), "wss://relay.example", pq_cfg)
-                .with_test_relay_client(relay.clone());
-        let bob_d1_app = MarmotApp::with_relay_and_config(
-            bob_dir.path(),
-            "wss://relay.example",
+        let alice_app = test_app(&alice_dir, &relay, pq_config());
+        let bob_d1_app = test_app(
+            &bob_dir,
+            &relay,
             MarmotAppConfig::white_noise()
                 .with_dev_settlement_quiescence_ms(0)
                 .with_supported_ciphersuites([PQ_128_ID]),
-        )
-        .with_test_relay_client(relay.clone());
+        );
         let bob_d2_dir = tempfile::tempdir().unwrap();
         AccountHome::open(bob_d2_dir.path())
             .import_account("bob", &bob_keys.secret_key().to_secret_hex())
             .unwrap();
-        let bob_d2_app = MarmotApp::with_relay_and_config(
-            bob_d2_dir.path(),
-            "wss://relay.example",
-            // Classical pin: a classical-only peer.
-            MarmotAppConfig::white_noise()
-                .with_dev_settlement_quiescence_ms(0)
-                .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID]),
-        )
-        .with_test_relay_client(relay.clone());
-        remember_test_member_inbox(&alice_app, &bob.account_id_hex, "wss://relay.example");
+        let bob_d2_app = test_app(&bob_d2_dir, &relay, classical_config());
+        remember_test_member_inbox(&alice_app, &bob.account_id_hex, RELAY);
 
         let d1_kp = bob_d1_app
             .client("bob")
@@ -2010,26 +1475,21 @@ mod pq_suite_selection {
             &bob_keys,
             &bob.account_id_hex,
             &relay,
-            &d1_kp,
+            d1_kp,
             [0x51u8; 32],
             now,
-            "wss://relay.example",
+            RELAY,
         );
         sign_and_publish_kp(
             &bob_keys,
             &bob.account_id_hex,
             &relay,
-            &d2_kp,
+            d2_kp,
             [0x52u8; 32],
             now - 1,
-            "wss://relay.example",
+            RELAY,
         );
-        publish_signed_inbox_lists(
-            &bob_keys,
-            &bob.account_id_hex,
-            &relay,
-            "wss://relay.example",
-        );
+        publish_signed_inbox_lists(&bob_keys, &relay, RELAY);
 
         let mut alice_c = alice_app.client("alice").await.unwrap();
         assert!(
@@ -2145,7 +1605,7 @@ mod pq_suite_selection {
         let bob_pq_event = sign_kp_event(
             &bob_keys,
             &bob.account_id_hex,
-            &bob_pq,
+            bob_pq,
             slot_b1_pq,
             now,
             DIRECTORY_RELAY,
@@ -2153,7 +1613,7 @@ mod pq_suite_selection {
         let bob_primary_event = sign_kp_event(
             &bob_keys,
             &bob.account_id_hex,
-            &bob_primary,
+            bob_primary,
             slot_b1,
             stale_at,
             DIRECTORY_RELAY,
@@ -2161,7 +1621,7 @@ mod pq_suite_selection {
         let carol_primary_event = sign_kp_event(
             &carol_keys,
             &carol.account_id_hex,
-            &carol_primary,
+            carol_primary,
             slot_c1,
             now,
             PRIMARY_RELAY,
@@ -2211,21 +1671,12 @@ mod pq_suite_selection {
                 .unwrap_or_else(|| panic!("missing outcome for {account_id}"));
             assert_eq!(outcome.status, MemberResolutionStatus::Selected);
         }
-        assert_eq!(
-            alice_c.runtime.group_ciphersuite_id(&gid).unwrap(),
-            DEFAULT_CIPHERSUITE_ID
-        );
+        assert_suite(&alice_c, &gid, DEFAULT_CIPHERSUITE_ID);
 
         deliver_to(&mut bob_c, &relay).await;
         deliver_to(&mut carol_c, &relay).await;
-        assert_eq!(
-            bob_c.runtime.group_ciphersuite_id(&gid).unwrap(),
-            DEFAULT_CIPHERSUITE_ID
-        );
-        assert_eq!(
-            carol_c.runtime.group_ciphersuite_id(&gid).unwrap(),
-            DEFAULT_CIPHERSUITE_ID
-        );
+        assert_suite(&bob_c, &gid, DEFAULT_CIPHERSUITE_ID);
+        assert_suite(&carol_c, &gid, DEFAULT_CIPHERSUITE_ID);
 
         let requests = fetcher.requests.lock().unwrap();
         let dir_endpoint = TransportEndpoint(DIRECTORY_RELAY.into());
@@ -2255,15 +1706,11 @@ mod pq_suite_selection {
 
 #[cfg(feature = "test-policy-overrides")]
 mod linked_sibling_selection {
-    use cgka_traits::DEFAULT_CIPHERSUITE_ID;
 
     use super::*;
-    use crate::client::boxed;
     use crate::tests::canonical_membership::deliver_new;
     use crate::tests::device_group::deliver_all;
     use crate::{DeviceLinkChoices, DeviceLinkOp, DeviceLinkPromptState, NewDeviceLinkState};
-
-    const PQ_128_ID: u16 = 0x0020;
 
     fn primary_slot_hex(app: &MarmotApp) -> String {
         app.account_storage("alice")
@@ -2361,10 +1808,7 @@ mod linked_sibling_selection {
             .unwrap()
             .expect("d1 trusted device group");
         assert_eq!(d2.trusted_device_group().unwrap(), Some(dg.clone()));
-        assert_eq!(
-            d1.runtime.group_ciphersuite_id(&dg).unwrap(),
-            expected_dg_suite
-        );
+        assert_suite(d1, &dg, expected_dg_suite);
 
         for _ in 0..4 {
             boxed(|| d2.run_due_maintenance()).await.unwrap();
@@ -2392,9 +1836,7 @@ mod linked_sibling_selection {
         dg
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn pq_creator_with_classical_linked_sibling_falls_back_to_classical_and_includes_sibling()
-    {
+    fn sibling_accounts() -> ([tempfile::TempDir; 3], String, AccountSummary) {
         let dirs: [tempfile::TempDir; 3] = std::array::from_fn(|_| tempfile::tempdir().unwrap());
         let d1_home = AccountHome::open(dirs[0].path());
         let alice_id = d1_home.create_account("alice").unwrap().account_id_hex;
@@ -2410,19 +1852,31 @@ mod linked_sibling_selection {
             .create_account("bob")
             .unwrap();
 
-        let relay = Arc::new(ScriptedPushRelayClient::default());
-        let blossom = super::pq_suite_selection::MiniBlossomServer::start();
+        (dirs, alice_id, bob)
+    }
+
+    fn linked_config(blossom: &super::pq_suite_selection::MiniBlossomServer) -> MarmotAppConfig {
         let deployment = MarmotDeployment {
             new_group_media_endpoints: vec![blossom.base_url.clone()],
             ..MarmotDeployment::white_noise()
         };
-        let pq_cfg = MarmotAppConfig::white_noise()
+        MarmotAppConfig::white_noise()
             .with_deployment(deployment)
             .with_dev_settlement_quiescence_ms(0)
             .with_dev_scheduled_convergence_delay_ms(0)
             .with_allow_loopback_blob_endpoints(true)
             .with_device_groups(true)
-            .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_128_ID]);
+            .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_128_ID])
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pq_creator_with_classical_linked_sibling_falls_back_to_classical_and_includes_sibling()
+    {
+        let (dirs, alice_id, bob) = sibling_accounts();
+
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let blossom = super::pq_suite_selection::MiniBlossomServer::start();
+        let pq_cfg = linked_config(&blossom);
         // Classical pin: the classical linked sibling this test is about.
         let classical_cfg = MarmotAppConfig::white_noise()
             .with_dev_settlement_quiescence_ms(0)
@@ -2432,28 +1886,22 @@ mod linked_sibling_selection {
 
         // d1 founds the classical device group before it enables
         // post-quantum: a post-quantum device founds none (mdk#4237).
-        let d1_app = MarmotApp::with_relay_and_config(
-            dirs[0].path(),
-            "wss://relay.example",
+        let d1_app = test_app(
+            &dirs[0],
+            &relay,
             pq_cfg
                 .clone()
                 .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID]),
-        )
-        .with_test_relay_client(relay.clone());
-        let d2_app =
-            MarmotApp::with_relay_and_config(dirs[1].path(), "wss://relay.example", classical_cfg)
-                .with_test_relay_client(relay.clone());
-        let bob_app =
-            MarmotApp::with_relay_and_config(dirs[2].path(), "wss://relay.example", pq_cfg.clone())
-                .with_test_relay_client(relay.clone());
-        remember_test_member_inbox(&d1_app, &alice_id, "wss://relay.example");
-        remember_test_member_inbox(&d2_app, &alice_id, "wss://relay.example");
-        remember_test_member_inbox(&d1_app, &bob.account_id_hex, "wss://relay.example");
+        );
+        let d2_app = test_app(&dirs[1], &relay, classical_cfg);
+        let bob_app = test_app(&dirs[2], &relay, pq_cfg.clone());
+        remember_test_member_inbox(&d1_app, &alice_id, RELAY);
+        remember_test_member_inbox(&d2_app, &alice_id, RELAY);
+        remember_test_member_inbox(&d1_app, &bob.account_id_hex, RELAY);
 
         let mut d1 = boxed(|| d1_app.client("alice")).await.unwrap();
         let mut d2 = boxed(|| d2_app.client("alice")).await.unwrap();
-        let mut bob_c = boxed(|| bob_app.client("bob")).await.unwrap();
-        boxed(|| bob_c.run_due_maintenance()).await.unwrap();
+        let mut bob_c = published_client(&bob_app, "bob").await;
 
         pair_and_stock_linked_devices(
             &relay,
@@ -2466,11 +1914,9 @@ mod linked_sibling_selection {
         .await;
         drop(d1);
         drop(d1_app);
-        let d1_app =
-            MarmotApp::with_relay_and_config(dirs[0].path(), "wss://relay.example", pq_cfg)
-                .with_test_relay_client(relay.clone());
-        remember_test_member_inbox(&d1_app, &alice_id, "wss://relay.example");
-        remember_test_member_inbox(&d1_app, &bob.account_id_hex, "wss://relay.example");
+        let d1_app = test_app(&dirs[0], &relay, pq_cfg);
+        remember_test_member_inbox(&d1_app, &alice_id, RELAY);
+        remember_test_member_inbox(&d1_app, &bob.account_id_hex, RELAY);
         let mut d1 = boxed(|| d1_app.client("alice")).await.unwrap();
 
         let bob_members = [bob.account_id_hex.as_str()];
@@ -2479,10 +1925,7 @@ mod linked_sibling_selection {
             .unwrap()
             .operation
             .expect("chat created");
-        assert_eq!(
-            d1.runtime.group_ciphersuite_id(&chat).unwrap(),
-            DEFAULT_CIPHERSUITE_ID
-        );
+        assert_suite(&d1, &chat, DEFAULT_CIPHERSUITE_ID);
         assert_eq!(
             d1.runtime.members(&chat).unwrap().len(),
             3,
@@ -2492,64 +1935,27 @@ mod linked_sibling_selection {
         boxed(|| d2.run_due_maintenance()).await.unwrap();
         deliver_all(&mut bob_c, &relay).await;
         boxed(|| bob_c.sync()).await.unwrap();
-        assert_eq!(
-            d2.runtime.group_ciphersuite_id(&chat).unwrap(),
-            DEFAULT_CIPHERSUITE_ID
-        );
-        assert_eq!(
-            bob_c.runtime.group_ciphersuite_id(&chat).unwrap(),
-            DEFAULT_CIPHERSUITE_ID
-        );
+        assert_suite(&d2, &chat, DEFAULT_CIPHERSUITE_ID);
+        assert_suite(&bob_c, &chat, DEFAULT_CIPHERSUITE_ID);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pq_creator_with_pq_linked_sibling_creates_pq_group_and_includes_sibling() {
-        let dirs: [tempfile::TempDir; 3] = std::array::from_fn(|_| tempfile::tempdir().unwrap());
-        let d1_home = AccountHome::open(dirs[0].path());
-        let alice_id = d1_home.create_account("alice").unwrap().account_id_hex;
-        let secret = d1_home
-            .load_signing_keys("alice")
-            .unwrap()
-            .secret_key()
-            .to_secret_hex();
-        AccountHome::open(dirs[1].path())
-            .import_account("alice", &secret)
-            .unwrap();
-        let bob = AccountHome::open(dirs[2].path())
-            .create_account("bob")
-            .unwrap();
+        let (dirs, alice_id, bob) = sibling_accounts();
 
         let relay = Arc::new(ScriptedPushRelayClient::default());
         let blossom = super::pq_suite_selection::MiniBlossomServer::start();
-        let deployment = MarmotDeployment {
-            new_group_media_endpoints: vec![blossom.base_url.clone()],
-            ..MarmotDeployment::white_noise()
-        };
-        let pq_cfg = MarmotAppConfig::white_noise()
-            .with_deployment(deployment)
-            .with_dev_settlement_quiescence_ms(0)
-            .with_dev_scheduled_convergence_delay_ms(0)
-            .with_allow_loopback_blob_endpoints(true)
-            .with_device_groups(true)
-            .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_128_ID]);
-
-        let d1_app =
-            MarmotApp::with_relay_and_config(dirs[0].path(), "wss://relay.example", pq_cfg.clone())
-                .with_test_relay_client(relay.clone());
-        let d2_app =
-            MarmotApp::with_relay_and_config(dirs[1].path(), "wss://relay.example", pq_cfg.clone())
-                .with_test_relay_client(relay.clone());
-        let bob_app =
-            MarmotApp::with_relay_and_config(dirs[2].path(), "wss://relay.example", pq_cfg)
-                .with_test_relay_client(relay.clone());
-        remember_test_member_inbox(&d1_app, &alice_id, "wss://relay.example");
-        remember_test_member_inbox(&d2_app, &alice_id, "wss://relay.example");
-        remember_test_member_inbox(&d1_app, &bob.account_id_hex, "wss://relay.example");
+        let pq_cfg = linked_config(&blossom);
+        let d1_app = test_app(&dirs[0], &relay, pq_cfg.clone());
+        let d2_app = test_app(&dirs[1], &relay, pq_cfg.clone());
+        let bob_app = test_app(&dirs[2], &relay, pq_cfg);
+        remember_test_member_inbox(&d1_app, &alice_id, RELAY);
+        remember_test_member_inbox(&d2_app, &alice_id, RELAY);
+        remember_test_member_inbox(&d1_app, &bob.account_id_hex, RELAY);
 
         let mut d1 = boxed(|| d1_app.client("alice")).await.unwrap();
         let mut d2 = boxed(|| d2_app.client("alice")).await.unwrap();
-        let mut bob_c = boxed(|| bob_app.client("bob")).await.unwrap();
-        boxed(|| bob_c.run_due_maintenance()).await.unwrap();
+        let mut bob_c = published_client(&bob_app, "bob").await;
 
         pair_and_stock_linked_devices(&relay, &d1_app, &mut d1, &d2_app, &mut d2, PQ_128_ID).await;
 
@@ -2559,7 +1965,7 @@ mod linked_sibling_selection {
             .unwrap()
             .operation
             .expect("pq sibling chat created");
-        assert_eq!(d1.runtime.group_ciphersuite_id(&chat).unwrap(), PQ_128_ID);
+        assert_suite(&d1, &chat, PQ_128_ID);
         assert_eq!(
             d1.runtime.members(&chat).unwrap().len(),
             3,
@@ -2571,10 +1977,7 @@ mod linked_sibling_selection {
         deliver_all(&mut bob_c, &relay).await;
         let _ = boxed(|| bob_c.drive_ratchet_tree_fetches_for_test()).await;
         boxed(|| bob_c.sync()).await.unwrap();
-        assert_eq!(d2.runtime.group_ciphersuite_id(&chat).unwrap(), PQ_128_ID);
-        assert_eq!(
-            bob_c.runtime.group_ciphersuite_id(&chat).unwrap(),
-            PQ_128_ID
-        );
+        assert_suite(&d2, &chat, PQ_128_ID);
+        assert_suite(&bob_c, &chat, PQ_128_ID);
     }
 }
