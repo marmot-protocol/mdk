@@ -192,7 +192,10 @@ fn signed_unknown_group_event(created_at: u64) -> NostrTransportEvent {
 /// group on an incoming push while decrypting/projecting its notification and
 /// preserving the frozen cursor, reuse that group on a second push, ignore
 /// unknown-group traffic without hydrating unrelated groups, and leave normal
-/// `CursorPersistence::Advance` open behavior unchanged.
+/// `CursorPersistence::Advance` open behavior unchanged. Each test-injected
+/// push is awaited on the live worker before starting the wake because
+/// `ScriptedPushRelayClient` does not replay events across a Frozen wake's
+/// fresh activation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn frozen_runtime_hydrates_only_pushed_group_and_preserves_cursor_and_notification() {
     let mut fx = setup_three_groups_for_alice_and_bob().await;

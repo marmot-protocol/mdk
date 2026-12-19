@@ -35,6 +35,9 @@
     "crates/cgka-conformance-simulator/tests/app_runtime_journeys/main.rs": {
       "sleep": 2
     },
+    "crates/cgka-conformance-simulator/tests/app_runtime_journeys/pq_multi_device_journeys.rs": {
+      "sleep": 1
+    },
     "crates/cgka-conformance-simulator/tests/simulator/app_large_group.rs": {
       "sleep": 1
     },

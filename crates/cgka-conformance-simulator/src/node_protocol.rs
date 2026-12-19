@@ -1016,8 +1016,18 @@ impl NodeServer {
                     .health
                     .directory_inflight_fetches
                     > 0
-                    && tokio::time::Instant::now() < deadline
                 {
+                    if tokio::time::Instant::now() >= deadline {
+                        let _ = state.runtime.resume_maintenance(&state.account_id).await;
+                        return Err(NodeErrorV1 {
+                            code: "directory_fetch_drain_timed_out".into(),
+                            category: SubjectFailureCategory::Environment,
+                            retryable: true,
+                            message:
+                                "in-flight directory fetches did not drain after pausing maintenance"
+                                    .into(),
+                        });
+                    }
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
                 Ok(ack(action_id, 0, None))

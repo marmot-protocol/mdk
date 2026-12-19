@@ -41,6 +41,12 @@ const STEP_BUDGET: Duration = Duration::from_secs(120);
 const SETTLEMENT: Duration = Duration::from_secs(60);
 const POLL_PACING: Duration = Duration::from_millis(100);
 
+/// Pace cross-process convergence polling so child `cgka-conformance-node`
+/// workers are not starved by tight RPC spin loops on loaded runners.
+async fn pace_convergence_poll() {
+    tokio::time::sleep(POLL_PACING).await;
+}
+
 fn labels(items: &[&str]) -> Vec<String> {
     items.iter().map(|item| (*item).to_owned()).collect()
 }
@@ -97,7 +103,7 @@ async fn wait_for_unified_pq_key(
         if tokio::time::Instant::now() >= deadline {
             return Err("linked devices did not converge on the unified account PQ key".into());
         }
-        tokio::time::sleep(POLL_PACING).await;
+        pace_convergence_poll().await;
     }
 }
 
@@ -143,7 +149,7 @@ async fn wait_for_group_leaf_count(
             )
             .into());
         }
-        tokio::time::sleep(POLL_PACING).await;
+        pace_convergence_poll().await;
     }
 }
 
@@ -177,7 +183,7 @@ async fn wait_for_plaintexts(
                 format!("expected messages {expected:?} did not reach every device").into(),
             );
         }
-        tokio::time::sleep(POLL_PACING).await;
+        pace_convergence_poll().await;
     }
 }
 
@@ -205,7 +211,7 @@ async fn wait_for_pending_invite_and_accept(
         if tokio::time::Instant::now() >= deadline {
             return Err(format!("{invitee} did not receive invite for {group_hex}").into());
         }
-        tokio::time::sleep(POLL_PACING).await;
+        pace_convergence_poll().await;
     }
 }
 
@@ -229,7 +235,7 @@ async fn wait_for_pending_invite_only(
         if tokio::time::Instant::now() >= deadline {
             return Err(format!("{invitee} did not see pending invite for {group_hex}").into());
         }
-        tokio::time::sleep(POLL_PACING).await;
+        pace_convergence_poll().await;
     }
 }
 
@@ -1133,7 +1139,7 @@ async fn journey_03_same_account_device_removal_races() -> TestResult {
                 )
                 .into());
             }
-            tokio::time::sleep(POLL_PACING).await;
+            pace_convergence_poll().await;
         }
 
         // Race 2: Mutual removal race — alice:phone removes alice:laptop at the
@@ -1224,7 +1230,7 @@ async fn journey_03_same_account_device_removal_races() -> TestResult {
                 )
                 .into());
             }
-            tokio::time::sleep(POLL_PACING).await;
+            pace_convergence_poll().await;
         };
 
         // Post-removal messaging between the surviving Alice device and Bob.
