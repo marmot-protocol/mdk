@@ -1,10 +1,14 @@
 use super::invite_recovery::package_expiring_at;
 use super::*;
+use crate::client::boxed;
 use crate::key_package_records::select_key_packages_from_records;
+use cgka_engine::key_package::KeyPackageRequirements;
 use nostr_directory::{
-    FollowAvailabilityState, KEY_PACKAGE_FRESHNESS, KeyPackageSelection,
-    MAX_KEY_PACKAGES_PER_ACCOUNT,
+    Directory, FollowAvailabilityPage, FollowAvailabilityRefreshStatus, FollowAvailabilityState,
+    KEY_PACKAGE_FRESHNESS, KeyPackageSelection, MAX_KEY_PACKAGES_PER_ACCOUNT,
+    ResolvedMemberKeyPackages,
 };
+use openmls::prelude::{Ciphersuite, Extensions, LeafNode};
 use std::collections::BTreeMap;
 
 fn candidate(
@@ -26,6 +30,35 @@ fn candidate(
 /// A package for a new device: its own leaf signature key, valid for the test.
 fn device_package(app: &MarmotApp, account: &AccountSummary, last_resort: bool) -> KeyPackage {
     package_expiring_at(app, account, unix_now_seconds() + 3_000, last_resort)
+}
+
+fn device_event(
+    app: &MarmotApp,
+    account: &AccountSummary,
+    slot: &str,
+    at: u64,
+) -> NostrTransportEvent {
+    candidate(account, device_package(app, account, true), slot, None, at)
+}
+
+fn first_event(events: &[NostrTransportEvent], kind: u64) -> &NostrTransportEvent {
+    events.iter().find(|event| event.kind == kind).unwrap()
+}
+
+fn source_id(package: &KeyPackage) -> String {
+    hex::encode(package.source.as_ref().unwrap().event_id.as_slice())
+}
+
+fn source_ids(packages: &[KeyPackage]) -> Vec<String> {
+    packages.iter().map(source_id).collect()
+}
+
+fn clear_packages(fetcher: &MemberResolutionDirectoryFetcher) {
+    fetcher
+        .events
+        .lock()
+        .unwrap()
+        .retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE);
 }
 
 fn select(
@@ -65,10 +98,41 @@ fn ids(events: &[&NostrTransportEvent]) -> Vec<String> {
     events.iter().map(|event| event.id.clone()).collect()
 }
 
-fn selection_availability_states(
+fn remember_follows(app: &MarmotApp, owner: &AccountSummary, follows: Vec<String>) {
+    app.directory()
+        .remember_directory_follow_list_for_test(
+            &owner.account_id_hex,
+            &nostr_directory::FetchedFollowList {
+                follows,
+                source_relays: Vec::new(),
+                created_at: 0,
+            },
+        )
+        .unwrap();
+}
+
+fn availability_owner(app: &MarmotApp, account: &AccountSummary) -> AccountSummary {
+    let owner = app
+        .account_home()
+        .create_account("availability-owner")
+        .unwrap();
+    remember_follows(app, &owner, vec![account.account_id_hex.clone()]);
+    owner
+}
+
+fn refresh_availability(
     app: &MarmotApp,
     owner: &AccountSummary,
-) -> BTreeMap<String, FollowAvailabilityState> {
+) -> impl Future<Output = FollowAvailabilityRefreshStatus> {
+    boxed(move || async move {
+        app.directory()
+            .refresh_follow_availability(&crate::directory_resources::directory_account(owner))
+            .await
+            .unwrap()
+    })
+}
+
+fn availability_page(app: &MarmotApp, owner: &AccountSummary) -> FollowAvailabilityPage {
     app.directory()
         .follow_availability_page(
             &crate::directory_resources::directory_account(owner),
@@ -76,6 +140,13 @@ fn selection_availability_states(
             100,
         )
         .unwrap()
+}
+
+fn selection_availability_states(
+    app: &MarmotApp,
+    owner: &AccountSummary,
+) -> BTreeMap<String, FollowAvailabilityState> {
+    availability_page(app, owner)
         .rows
         .into_iter()
         .map(|row| (row.account_id_hex, row.state))
@@ -106,16 +177,28 @@ fn signed(
     account: &AccountSummary,
     event: NostrTransportEvent,
 ) -> NostrTransportEvent {
-    let signed = EventBuilder::new(Kind::from(event.kind as u16), event.content)
-        .tags(event.tags.into_iter().map(|tag| Tag::parse(tag).unwrap()))
-        .custom_created_at(NostrTimestamp::from_secs(event.created_at))
-        .finalize(
-            &app.account_home()
-                .load_signing_keys(&account.label)
-                .unwrap(),
-        )
+    let keys = app
+        .account_home()
+        .load_signing_keys(&account.label)
         .unwrap();
-    NostrTransportEvent::from_nostr_event(&signed).unwrap()
+    sign_directory_fixture(&keys, event)
+}
+
+fn delete_publication(
+    app: &MarmotApp,
+    account: &AccountSummary,
+    event_id: String,
+    at: u64,
+) -> NostrTransportEvent {
+    signed_deletion(
+        app,
+        account,
+        vec![
+            vec!["e".into(), event_id],
+            vec!["k".into(), KIND_MARMOT_KEY_PACKAGE.to_string()],
+        ],
+        at,
+    )
 }
 
 /// Opens `account` so it publishes its own KeyPackage now, not when a later
@@ -173,34 +256,16 @@ async fn every_fresh_device_slot_is_selected_newest_first() {
         Some("whitenoise"),
         now - 10,
     );
-    let tablet = candidate(
-        account,
-        device_package(&app, account, true),
-        "tablet",
-        None,
-        now - 20,
-    );
+    let tablet = device_event(&app, account, "tablet", now - 20);
     let expected = ids(&[&phone, &laptop, &tablet]);
     assert_eq!(
         selected(&app, account, &[&tablet, &phone, &laptop]),
         expected
     );
     // Malformed and future-dated slots are skipped, not fatal.
-    let mut malformed = candidate(
-        account,
-        device_package(&app, account, true),
-        "malformed",
-        None,
-        now,
-    );
+    let mut malformed = device_event(&app, account, "malformed", now);
     malformed.content = "not base64".into();
-    let mut future = candidate(
-        account,
-        device_package(&app, account, true),
-        "future",
-        None,
-        now,
-    );
+    let mut future = device_event(&app, account, "future", now);
     future.created_at = u64::MAX;
     assert_eq!(
         selected(
@@ -218,15 +283,7 @@ async fn selection_keeps_the_highest_ranked_slots_up_to_the_cap() {
     let account = &accounts[0];
     let now = unix_now_seconds();
     let events = (0..MAX_KEY_PACKAGES_PER_ACCOUNT as u64 + 5)
-        .map(|age| {
-            candidate(
-                account,
-                device_package(&app, account, true),
-                &format!("device-{age}"),
-                None,
-                now - age,
-            )
-        })
+        .map(|age| device_event(&app, account, &format!("device-{age}"), now - age))
         .collect::<Vec<_>>();
     let all = events.iter().rev().collect::<Vec<_>>();
     assert_eq!(
@@ -248,24 +305,15 @@ async fn the_account_slot_read_keeps_every_valid_slot() {
     let account = &accounts[0];
     let now = unix_now_seconds();
     let mut events = (0..MAX_KEY_PACKAGES_PER_ACCOUNT as u64 + 2)
-        .map(|age| {
-            candidate(
-                account,
-                device_package(&app, account, true),
-                &format!("device-{age}"),
-                None,
-                now - age,
-            )
-        })
+        .map(|age| device_event(&app, account, &format!("device-{age}"), now - age))
         .collect::<Vec<_>>();
     let package = device_package(&app, account, true);
     events.push(candidate(account, package.clone(), "first", None, now));
     events.push(candidate(account, package, "copy", None, now - 10));
-    let stale = candidate(
+    let stale = device_event(
+        &app,
         account,
-        device_package(&app, account, true),
         "stale",
-        None,
         now - KEY_PACKAGE_FRESHNESS.as_secs() - 60,
     );
     let records = events
@@ -313,9 +361,7 @@ async fn the_own_slot_read_takes_each_relays_current_publication() {
     let account = &accounts[0];
     let now = unix_now_seconds();
     let own = "own-slot";
-    let published = |slot: &str, at: u64| {
-        candidate(account, device_package(&app, account, true), slot, None, at)
-    };
+    let published = |slot: &str, at: u64| device_event(&app, account, slot, at);
     let older = published(own, now - 10);
     let newer = published(own, now);
     let other_slot = published("other", now + 50);
@@ -386,15 +432,7 @@ async fn only_a_finished_read_finds_the_own_slot_empty() {
     let account = &accounts[0];
     let now = unix_now_seconds();
     let own = "own-slot";
-    let published = |slot: &str| {
-        candidate(
-            account,
-            device_package(&app, account, true),
-            slot,
-            None,
-            now,
-        )
-    };
+    let published = |slot: &str| device_event(&app, account, slot, now);
     let in_slot = published(own);
     let other_slot = published("other");
     let mut someone_else = published(own);
@@ -444,25 +482,11 @@ async fn stale_slots_are_a_single_fallback_only_when_none_is_fresh() {
     let account = &accounts[0];
     let stale_at = unix_now_seconds() - KEY_PACKAGE_FRESHNESS.as_secs() - 60;
     let stale = (0..3)
-        .map(|age| {
-            candidate(
-                account,
-                device_package(&app, account, true),
-                &format!("stale-{age}"),
-                None,
-                stale_at - age,
-            )
-        })
+        .map(|age| device_event(&app, account, &format!("stale-{age}"), stale_at - age))
         .collect::<Vec<_>>();
     let all = stale.iter().collect::<Vec<_>>();
     assert_eq!(selected(&app, account, &all), ids(&[&stale[0]]));
-    let fresh = candidate(
-        account,
-        device_package(&app, account, true),
-        "fresh",
-        None,
-        unix_now_seconds() - 60,
-    );
+    let fresh = device_event(&app, account, "fresh", unix_now_seconds() - 60);
     let mut with_fresh = all.clone();
     with_fresh.push(&fresh);
     assert_eq!(selected(&app, account, &with_fresh), ids(&[&fresh]));
@@ -473,34 +497,10 @@ async fn deletion_by_slot_address_or_event_id_skips_a_slot() {
     let (_dir, app, accounts, _) = member_resolution_fixture(1, false).await;
     let account = &accounts[0];
     let now = unix_now_seconds();
-    let phone = candidate(
-        account,
-        device_package(&app, account, true),
-        "phone",
-        None,
-        now,
-    );
-    let older_laptop = candidate(
-        account,
-        device_package(&app, account, true),
-        "laptop",
-        None,
-        now - 40,
-    );
-    let laptop = candidate(
-        account,
-        device_package(&app, account, true),
-        "laptop",
-        None,
-        now - 10,
-    );
-    let tablet = candidate(
-        account,
-        device_package(&app, account, true),
-        "tablet",
-        None,
-        now - 20,
-    );
+    let phone = device_event(&app, account, "phone", now);
+    let older_laptop = device_event(&app, account, "laptop", now - 40);
+    let laptop = device_event(&app, account, "laptop", now - 10);
+    let tablet = device_event(&app, account, "tablet", now - 20);
     let slots = [&phone, &older_laptop, &laptop, &tablet];
     let with = |deletion: &NostrTransportEvent| {
         let mut events = slots.to_vec();
@@ -684,13 +684,7 @@ async fn last_resort_packages_rank_after_the_rest() {
     let (_dir, app, accounts, _) = member_resolution_fixture(1, false).await;
     let account = &accounts[0];
     let now = unix_now_seconds();
-    let last_resort = candidate(
-        account,
-        device_package(&app, account, true),
-        "last-resort",
-        None,
-        now,
-    );
+    let last_resort = device_event(&app, account, "last-resort", now);
     let single_use = candidate(
         account,
         device_package(&app, account, false),
@@ -722,13 +716,7 @@ async fn one_device_in_several_slots_is_selected_once() {
     let package = device_package(&app, account, true);
     let newest = candidate(account, package.clone(), "first", None, now);
     let older = candidate(account, package, "second", None, now - 10);
-    let other = candidate(
-        account,
-        device_package(&app, account, true),
-        "other",
-        None,
-        now - 20,
-    );
+    let other = device_event(&app, account, "other", now - 20);
     // A Commit cannot add two leaves with one signature key.
     assert_eq!(
         selected(&app, account, &[&older, &other, &newest]),
@@ -741,20 +729,8 @@ async fn equal_timestamps_rank_by_key_package_ref_and_replace_by_lower_event_id(
     let (_dir, app, accounts, _) = member_resolution_fixture(1, false).await;
     let account = &accounts[0];
     let now = unix_now_seconds();
-    let first = candidate(
-        account,
-        device_package(&app, account, true),
-        "first",
-        None,
-        now,
-    );
-    let second = candidate(
-        account,
-        device_package(&app, account, true),
-        "second",
-        None,
-        now,
-    );
+    let first = device_event(&app, account, "first", now);
+    let second = device_event(&app, account, "second", now);
     let reference = |event: &NostrTransportEvent| event.tag_value("i").unwrap().to_owned();
     let mut expected = [&first, &second];
     expected.sort_by_key(|event| reference(event));
@@ -840,11 +816,7 @@ async fn every_device_is_resolved_from_a_single_author_read() {
             .reject_multi_author
             .store(reject_batch, std::sync::atomic::Ordering::SeqCst);
         let mut expected = Vec::new();
-        fetcher
-            .events
-            .lock()
-            .unwrap()
-            .retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE);
+        clear_packages(&fetcher);
         for account in &accounts {
             let now = unix_now_seconds();
             let older = candidate(
@@ -862,13 +834,7 @@ async fn every_device_is_resolved_from_a_single_author_read() {
                 now,
             );
             // Deleted by a request that arrives only with the KeyPackage read.
-            let deleted = candidate(
-                account,
-                device_package(&app, account, true),
-                "deleted",
-                None,
-                now,
-            );
+            let deleted = device_event(&app, account, "deleted", now);
             let deletion = signed_deletion(
                 &app,
                 account,
@@ -921,13 +887,7 @@ async fn every_device_is_resolved_from_a_single_author_read() {
             }));
         }
         drop(requests);
-        assert_eq!(
-            actual
-                .iter()
-                .map(|kp| hex::encode(kp.source.as_ref().unwrap().event_id.as_slice()))
-                .collect::<Vec<_>>(),
-            expected
-        );
+        assert_eq!(source_ids(&actual), expected);
     }
 }
 
@@ -1012,15 +972,12 @@ async fn failed_single_author_refetch_preserves_only_usable_current_batch_packag
         }
         *fetcher.failing_single_author.lock().unwrap() = Some(account.account_id_hex.clone());
         fetcher.requests.lock().unwrap().clear();
-        let result = app
-            .directory()
-            .resolve_compatible_member_key_packages(
-                refs.iter().map(|member| (*member).to_owned()).collect(),
-                &requirements,
-                nostr_directory::MemberResolutionPurpose::Commit,
-                nostr_directory::MemberResolutionPolicy::Atomic,
-            )
-            .await;
+        let result = commit_lookup(
+            &app.directory(),
+            refs.iter().map(|member| (*member).to_owned()).collect(),
+            &requirements,
+        )
+        .await;
         assert!(fetcher.requests.lock().unwrap().iter().any(|request| {
             request.queries.iter().any(|query| {
                 query.kind == KIND_MARMOT_KEY_PACKAGE
@@ -1030,17 +987,7 @@ async fn failed_single_author_refetch_preserves_only_usable_current_batch_packag
         if batch_case == "valid" {
             let resolved = result.unwrap();
             assert_eq!(resolved.key_packages.len(), 2);
-            assert_eq!(
-                hex::encode(
-                    resolved.key_packages[0]
-                        .source
-                        .as_ref()
-                        .unwrap()
-                        .event_id
-                        .as_slice()
-                ),
-                expected
-            );
+            assert_eq!(source_id(&resolved.key_packages[0]), expected);
         } else {
             let error = result
                 .err()
@@ -1060,11 +1007,7 @@ async fn failed_single_author_refetch_preserves_only_usable_current_batch_packag
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn per_author_refetch_preserves_slot_replacements_seen_in_batch() {
     let (_dir, app, accounts, fetcher) = member_resolution_fixture(2, false).await;
-    fetcher
-        .events
-        .lock()
-        .unwrap()
-        .retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE);
+    clear_packages(&fetcher);
     let mut expected = Vec::new();
     for account in &accounts {
         let package = fresh_key_package_for_account(&app, account, false).await;
@@ -1105,64 +1048,94 @@ async fn per_author_refetch_preserves_slot_replacements_seen_in_batch() {
         .resolve_member_key_packages(&refs)
         .await
         .unwrap();
-    assert_eq!(
-        actual
-            .iter()
-            .map(|kp| hex::encode(kp.source.as_ref().unwrap().event_id.as_slice()))
-            .collect::<Vec<_>>(),
-        expected
-    );
+    assert_eq!(source_ids(&actual), expected);
 }
 
 const UPDATED_DIRECT_OUTBOX: &str = "wss://new-outbox.example";
 
-async fn direct_start_outbox_fixture() -> (
+fn without_retention(
+    app: &MarmotApp,
+    account: &AccountSummary,
+) -> impl Future<Output = KeyPackage> {
+    boxed(move || {
+        fresh_key_package_with_components(
+            app,
+            account,
+            false,
+            app.supported_app_component_ids()
+                .into_iter()
+                .filter(|id| {
+                    *id != cgka_traits::app_components::GROUP_MESSAGE_RETENTION_COMPONENT_ID
+                })
+                .collect(),
+        )
+    })
+}
+
+fn prewarm(app: &MarmotApp, account: &AccountSummary) -> impl Future<Output = ()> {
+    boxed(move || async move {
+        app.directory()
+            .prewarm_group_member_key_packages(&[account.account_id_hex.as_str()])
+            .await
+            .unwrap();
+    })
+}
+
+fn write_relay_list(bob: &AccountSummary, relays: &[&str], at: u64) -> NostrTransportEvent {
+    NostrTransportEvent::new_unsigned_at(
+        bob.account_id_hex.clone(),
+        KIND_NIP65_RELAY_LIST,
+        relays
+            .iter()
+            .map(|relay| vec!["r".into(), (*relay).into(), "write".into()])
+            .collect(),
+        String::new(),
+        at,
+    )
+}
+
+type MemberFixture = (
     tempfile::TempDir,
     MarmotApp,
     AccountSummary,
     Arc<MemberResolutionDirectoryFetcher>,
-) {
-    let (dir, app, accounts, fetcher) = member_resolution_fixture(1, false).await;
-    let bob = accounts.into_iter().next().unwrap();
-    app.account_home().create_account("alice").unwrap();
-    let limited = fresh_key_package_with_components(
-        &app,
-        &bob,
-        false,
-        app.supported_app_component_ids()
-            .into_iter()
-            .filter(|id| *id != cgka_traits::app_components::GROUP_MESSAGE_RETENTION_COMPONENT_ID)
-            .collect(),
-    )
-    .await;
-    let mut known_records = fetcher.events.lock().unwrap().clone();
-    known_records.retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE);
-    known_records.push(candidate(
-        &bob,
-        limited,
-        "limited",
-        None,
-        unix_now_seconds(),
-    ));
-    let mut new_outbox_records = known_records
-        .iter()
-        .filter(|event| event.kind == KIND_MARMOT_INBOX_RELAY_LIST)
-        .cloned()
-        .collect::<Vec<_>>();
-    new_outbox_records.push(candidate(
-        &bob,
-        fresh_key_package_for_account(&app, &bob, false).await,
-        "compatible",
-        None,
-        unix_now_seconds(),
-    ));
-    fetcher.events_by_endpoint.lock().unwrap().extend([
-        ("wss://directory.example".into(), known_records.clone()),
-        ("wss://shared.example".into(), known_records),
-        (UPDATED_DIRECT_OUTBOX.into(), new_outbox_records),
-    ]);
-    retire_journaled_key_packages(&app, &bob).await;
-    (dir, app, bob, fetcher)
+);
+
+fn direct_start_outbox_fixture() -> impl Future<Output = MemberFixture> {
+    boxed(|| async {
+        let (dir, app, accounts, fetcher) = boxed(|| member_resolution_fixture(1, false)).await;
+        let bob = accounts.into_iter().next().unwrap();
+        app.account_home().create_account("alice").unwrap();
+        let limited = without_retention(&app, &bob).await;
+        let mut known_records = fetcher.events.lock().unwrap().clone();
+        known_records.retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE);
+        known_records.push(candidate(
+            &bob,
+            limited,
+            "limited",
+            None,
+            unix_now_seconds(),
+        ));
+        let mut new_outbox_records = known_records
+            .iter()
+            .filter(|event| event.kind == KIND_MARMOT_INBOX_RELAY_LIST)
+            .cloned()
+            .collect::<Vec<_>>();
+        new_outbox_records.push(candidate(
+            &bob,
+            fresh_key_package_for_account(&app, &bob, false).await,
+            "compatible",
+            None,
+            unix_now_seconds(),
+        ));
+        fetcher.events_by_endpoint.lock().unwrap().extend([
+            ("wss://directory.example".into(), known_records.clone()),
+            ("wss://shared.example".into(), known_records),
+            (UPDATED_DIRECT_OUTBOX.into(), new_outbox_records),
+        ]);
+        retire_journaled_key_packages(&app, &bob).await;
+        (dir, app, bob, fetcher)
+    })
 }
 
 fn advertise_updated_direct_outbox(
@@ -1176,16 +1149,7 @@ fn advertise_updated_direct_outbox(
         .iter_mut()
         .find(|event| event.kind == KIND_NIP65_RELAY_LIST)
         .unwrap();
-    *outbox = NostrTransportEvent::new_unsigned_at(
-        bob.account_id_hex.clone(),
-        KIND_NIP65_RELAY_LIST,
-        write_relays
-            .iter()
-            .map(|relay| vec!["r".into(), (*relay).into(), "write".into()])
-            .collect(),
-        String::new(),
-        outbox.created_at + 1,
-    );
+    *outbox = write_relay_list(bob, write_relays, outbox.created_at + 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1231,11 +1195,7 @@ async fn incomplete_relay_lists_cannot_confirm_key_package_absence() {
     for relay in ["wss://directory.example", "wss://shared.example"] {
         let (_dir, app, accounts, fetcher) = member_resolution_fixture(1, false).await;
         let member = accounts[0].account_id_hex.as_str();
-        fetcher
-            .events
-            .lock()
-            .unwrap()
-            .retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE);
+        clear_packages(&fetcher);
         *fetcher.incomplete_query_kind.lock().unwrap() = Some(KIND_NIP65_RELAY_LIST);
         *fetcher.incomplete_endpoint.lock().unwrap() = Some(relay.into());
 
@@ -1313,11 +1273,7 @@ async fn direct_start_requires_complete_discovery_for_incompatibility() {
     {
         let mut by_endpoint = fetcher.events_by_endpoint.lock().unwrap();
         let records = by_endpoint.get_mut("wss://directory.example").unwrap();
-        let published_at = records
-            .iter()
-            .find(|event| event.kind == KIND_MARMOT_KEY_PACKAGE)
-            .unwrap()
-            .created_at;
+        let published_at = first_event(records, KIND_MARMOT_KEY_PACKAGE).created_at;
         records.retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE);
         records.push(signed_deletion(
             &app,
@@ -1353,24 +1309,8 @@ async fn a_deleted_incompatible_slot_leaves_the_next_one_to_decide() {
     let (_dir, app, bob, fetcher) = direct_start_outbox_fixture().await;
     let requirements = retention_requirements(&app).await;
     let directory = app.directory();
-    let resolve = || {
-        directory.resolve_compatible_member_key_packages(
-            vec![bob.account_id_hex.clone()],
-            &requirements,
-            nostr_directory::MemberResolutionPurpose::Commit,
-            nostr_directory::MemberResolutionPolicy::Atomic,
-        )
-    };
-    let older = fresh_key_package_with_components(
-        &app,
-        &bob,
-        false,
-        app.supported_app_component_ids()
-            .into_iter()
-            .filter(|id| *id != cgka_traits::app_components::GROUP_MESSAGE_RETENTION_COMPONENT_ID)
-            .collect(),
-    )
-    .await;
+    let resolve = || commit_lookup(&directory, vec![bob.account_id_hex.clone()], &requirements);
+    let older = without_retention(&app, &bob).await;
     let now = unix_now_seconds();
     let older = candidate(&bob, older, "older", None, now - 60);
     let delete = |slot: &str| {
@@ -1422,12 +1362,7 @@ async fn a_deleted_incompatible_slot_leaves_the_next_one_to_decide() {
     assert_eq!((proof_reads("limited"), proof_reads("older")), (1, 1));
 
     delete("older");
-    let deleted = resolve().await;
-    assert!(
-        matches!(deleted, Err(DirectoryError::MissingKeyPackage { .. })),
-        "{:?}",
-        deleted.err()
-    );
+    assert_missing(resolve().await);
     app.close_storage().unwrap();
 }
 
@@ -1438,10 +1373,7 @@ async fn direct_start_after_prewarm_finds_a_moved_outbox() {
     let old_outbox = "wss://shared.example";
     for old_outbox_incomplete in [false, true] {
         let (_dir, app, bob, fetcher) = direct_start_outbox_fixture().await;
-        app.directory()
-            .prewarm_group_member_key_packages(&[bob.account_id_hex.as_str()])
-            .await
-            .unwrap();
+        prewarm(&app, &bob).await;
         if old_outbox_incomplete {
             // The recipient keeps the old outbox alongside the new one.
             advertise_updated_direct_outbox(&fetcher, &bob, &[old_outbox, UPDATED_DIRECT_OUTBOX]);
@@ -1487,10 +1419,7 @@ async fn direct_start_after_prewarm_finds_a_moved_outbox() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_start_after_prewarm_reports_incompatibility_on_first_attempt() {
     let (_dir, app, bob, _fetcher) = direct_start_outbox_fixture().await;
-    app.directory()
-        .prewarm_group_member_key_packages(&[bob.account_id_hex.as_str()])
-        .await
-        .unwrap();
+    prewarm(&app, &bob).await;
     let runtime = MarmotAppRuntime::new(app.clone());
     let error = runtime
         .start_direct_conversation_with_options(
@@ -1525,10 +1454,7 @@ async fn direct_start_after_prewarm_reads_relay_lists() {
     let (_dir, app, accounts, fetcher) = member_resolution_fixture(1, false).await;
     app.account_home().create_account("alice").unwrap();
     let bob = &accounts[0];
-    app.directory()
-        .prewarm_group_member_key_packages(&[bob.account_id_hex.as_str()])
-        .await
-        .unwrap();
+    prewarm(&app, bob).await;
     fetcher.requests.lock().unwrap().clear();
     let runtime = MarmotAppRuntime::new(app.clone());
     let created = runtime
@@ -1713,10 +1639,7 @@ async fn group_create_after_prewarm_decides_on_current_routes() {
         MemberResolutionStatus::Incomplete,
     ] {
         let (_dir, app, bob, fetcher) = direct_start_outbox_fixture().await;
-        app.directory()
-            .prewarm_group_member_key_packages(&[bob.account_id_hex.as_str()])
-            .await
-            .unwrap();
+        prewarm(&app, &bob).await;
         let selected = status == MemberResolutionStatus::Selected;
         if selected {
             advertise_updated_direct_outbox(&fetcher, &bob, &[UPDATED_DIRECT_OUTBOX]);
@@ -1758,26 +1681,85 @@ async fn group_create_after_prewarm_decides_on_current_routes() {
     }
 }
 
+fn commit_lookup(
+    directory: &Directory<MarmotApp>,
+    members: Vec<String>,
+    requirements: &KeyPackageRequirements,
+) -> impl Future<Output = Result<ResolvedMemberKeyPackages, DirectoryError>> {
+    boxed(move || {
+        directory.resolve_compatible_member_key_packages(
+            members,
+            requirements,
+            nostr_directory::MemberResolutionPurpose::Commit,
+            nostr_directory::MemberResolutionPolicy::Atomic,
+        )
+    })
+}
+
+#[track_caller]
+fn assert_incompatible(result: Result<ResolvedMemberKeyPackages, DirectoryError>) {
+    assert!(
+        matches!(result, Err(DirectoryError::KeyPackageRequirements(_))),
+        "{:?}",
+        result.err()
+    );
+}
+
+#[track_caller]
+fn assert_missing(result: Result<ResolvedMemberKeyPackages, DirectoryError>) {
+    assert!(
+        matches!(result, Err(DirectoryError::MissingKeyPackage { .. })),
+        "{:?}",
+        result.err()
+    );
+}
+
+#[track_caller]
+fn assert_incomplete_for(
+    result: Result<ResolvedMemberKeyPackages, DirectoryError>,
+    member: &AccountSummary,
+) {
+    assert!(
+        matches!(&result, Err(DirectoryError::DirectoryLookupIncomplete(account)) if account == &member.account_id_hex),
+        "{:?}",
+        result.err()
+    );
+}
+
 /// Requirements for a new chat with a five-minute message timer.
-async fn retention_requirements(
+fn retention_requirements(app: &MarmotApp) -> impl Future<Output = KeyPackageRequirements> {
+    creation_requirements(
+        app,
+        "alice",
+        "retention",
+        vec![
+            crate::AppGroupMessageRetentionComponent::new(300)
+                .to_app_component_data()
+                .unwrap(),
+        ],
+    )
+}
+
+fn creation_requirements(
     app: &MarmotApp,
-) -> cgka_engine::key_package::KeyPackageRequirements {
-    client_on_app_relay_plane(app, "alice")
-        .await
-        .runtime
-        .create_key_package_requirements(&cgka_traits::engine::CreateGroupRequest {
-            name: "retention".into(),
-            description: String::new(),
-            members: Vec::new(),
-            required_features: Vec::new(),
-            app_components: vec![
-                crate::AppGroupMessageRetentionComponent::new(300)
-                    .to_app_component_data()
-                    .unwrap(),
-            ],
-            initial_admins: Vec::new(),
-        })
-        .unwrap()
+    label: &str,
+    name: &str,
+    app_components: Vec<cgka_traits::app_components::AppComponentData>,
+) -> impl Future<Output = KeyPackageRequirements> {
+    boxed(move || async move {
+        boxed(|| client_on_app_relay_plane(app, label))
+            .await
+            .runtime
+            .create_key_package_requirements(&cgka_traits::engine::CreateGroupRequest {
+                name: name.into(),
+                description: String::new(),
+                members: Vec::new(),
+                required_features: Vec::new(),
+                app_components,
+                initial_admins: Vec::new(),
+            })
+            .unwrap()
+    })
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1789,25 +1771,9 @@ async fn unread_outbox_defers_verdict() {
         let compatible_id = {
             let mut by_endpoint = fetcher.events_by_endpoint.lock().unwrap();
             let directory = &by_endpoint["wss://directory.example"];
-            let listed = directory
-                .iter()
-                .find(|event| event.kind == KIND_NIP65_RELAY_LIST)
-                .unwrap()
-                .created_at;
-            let incompatible = directory
-                .iter()
-                .find(|event| event.kind == KIND_MARMOT_KEY_PACKAGE)
-                .unwrap()
-                .clone();
-            let relay_list = |relay: &str, timestamp| {
-                NostrTransportEvent::new_unsigned_at(
-                    bob.account_id_hex.clone(),
-                    KIND_NIP65_RELAY_LIST,
-                    vec![vec!["r".into(), relay.into(), "write".into()]],
-                    String::new(),
-                    timestamp,
-                )
-            };
+            let listed = first_event(directory, KIND_NIP65_RELAY_LIST).created_at;
+            let incompatible = first_event(directory, KIND_MARMOT_KEY_PACKAGE).clone();
+            let relay_list = |relay: &str, timestamp| write_relay_list(&bob, &[relay], timestamp);
             let old_outbox = by_endpoint.get_mut("wss://shared.example").unwrap();
             old_outbox.retain(|event| event.kind != KIND_NIP65_RELAY_LIST);
             old_outbox.push(relay_list(UPDATED_DIRECT_OUTBOX, listed + 1));
@@ -1832,14 +1798,7 @@ async fn unread_outbox_defers_verdict() {
             compatible_id
         };
         let directory = app.directory();
-        let resolve = || {
-            directory.resolve_compatible_member_key_packages(
-                vec![bob.account_id_hex.clone()],
-                &requirements,
-                nostr_directory::MemberResolutionPurpose::Commit,
-                nostr_directory::MemberResolutionPolicy::Atomic,
-            )
-        };
+        let resolve = || commit_lookup(&directory, vec![bob.account_id_hex.clone()], &requirements);
         let result = resolve().await;
         assert!(
             matches!(
@@ -1877,18 +1836,12 @@ async fn a_moved_outbox_cannot_revive_a_package_prewarm_saw_replaced() {
             *event = signed(&app, &bob, event.clone());
         }
     }
-    app.directory()
-        .prewarm_group_member_key_packages(&[bob.account_id_hex.as_str()])
-        .await
-        .unwrap();
+    prewarm(&app, &bob).await;
     let compatible = fresh_key_package_for_account(&app, &bob, false).await;
     {
         let mut by_endpoint = fetcher.events_by_endpoint.lock().unwrap();
         let records = by_endpoint.get_mut("wss://directory.example").unwrap();
-        let incompatible = records
-            .iter()
-            .find(|event| event.kind == KIND_MARMOT_KEY_PACKAGE)
-            .unwrap();
+        let incompatible = first_event(records, KIND_MARMOT_KEY_PACKAGE);
         let stale = candidate(
             &bob,
             compatible,
@@ -1900,17 +1853,7 @@ async fn a_moved_outbox_cannot_revive_a_package_prewarm_saw_replaced() {
             .iter_mut()
             .find(|event| event.kind == KIND_NIP65_RELAY_LIST)
             .unwrap();
-        *outbox = NostrTransportEvent::new_unsigned_at(
-            bob.account_id_hex.clone(),
-            KIND_NIP65_RELAY_LIST,
-            vec![vec![
-                "r".into(),
-                UPDATED_DIRECT_OUTBOX.into(),
-                "write".into(),
-            ]],
-            String::new(),
-            outbox.created_at + 1,
-        );
+        *outbox = write_relay_list(&bob, &[UPDATED_DIRECT_OUTBOX], outbox.created_at + 1);
         // The incompatible replacement is visible only on the old outbox.
         records.retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE);
         let updated = by_endpoint.get_mut(UPDATED_DIRECT_OUTBOX).unwrap();
@@ -1984,10 +1927,7 @@ async fn a_replacement_only_the_journal_knows_decides_no_incompatibility() {
     }
     let older = fresh_key_package_for_account(&app, &bob, false).await;
     retire_journaled_key_packages(&app, &bob).await;
-    app.directory()
-        .prewarm_group_member_key_packages(&[bob.account_id_hex.as_str()])
-        .await
-        .unwrap();
+    prewarm(&app, &bob).await;
     let limited = {
         let mut by_endpoint = fetcher.events_by_endpoint.lock().unwrap();
         let records = by_endpoint.get_mut("wss://directory.example").unwrap();
@@ -2003,17 +1943,7 @@ async fn a_replacement_only_the_journal_knows_decides_no_incompatibility() {
             .iter_mut()
             .find(|event| event.kind == KIND_NIP65_RELAY_LIST)
             .unwrap();
-        *outbox = NostrTransportEvent::new_unsigned_at(
-            bob.account_id_hex.clone(),
-            KIND_NIP65_RELAY_LIST,
-            vec![vec![
-                "r".into(),
-                UPDATED_DIRECT_OUTBOX.into(),
-                "write".into(),
-            ]],
-            String::new(),
-            outbox.created_at + 1,
-        );
+        *outbox = write_relay_list(&bob, &[UPDATED_DIRECT_OUTBOX], outbox.created_at + 1);
         records.retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE);
         let updated = by_endpoint.get_mut(UPDATED_DIRECT_OUTBOX).unwrap();
         updated.retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE);
@@ -2071,15 +2001,7 @@ async fn a_replacement_only_the_journal_knows_decides_no_incompatibility() {
             .into_iter()
             .find(|publication| publication.key_package_id == slot)
             .unwrap();
-        signed_deletion(
-            &app,
-            &bob,
-            vec![
-                vec!["e".into(), journaled.event_id_hex],
-                vec!["k".into(), KIND_MARMOT_KEY_PACKAGE.to_string()],
-            ],
-            unix_now_seconds(),
-        )
+        delete_publication(&app, &bob, journaled.event_id_hex, unix_now_seconds())
     };
     serve(deletion_of_journaled("x"));
     serve(limited.clone());
@@ -2134,10 +2056,7 @@ async fn a_journaled_package_past_the_freshness_window_still_blocks_a_verdict() 
             .unwrap()
             .push(aged.clone());
     }
-    app.directory()
-        .prewarm_group_member_key_packages(&[bob.account_id_hex.as_str()])
-        .await
-        .unwrap();
+    prewarm(&app, &bob).await;
     assert!(
         app.shared_storage()
             .unwrap()
@@ -2217,15 +2136,7 @@ async fn a_package_the_lookup_read_and_dropped_is_not_an_unread_one() {
             now,
         ),
     );
-    let deletion = signed_deletion(
-        &app,
-        bob,
-        vec![
-            vec!["e".into(), package.id.clone()],
-            vec!["k".into(), KIND_MARMOT_KEY_PACKAGE.to_string()],
-        ],
-        now + 24 * 60 * 60,
-    );
+    let deletion = delete_publication(&app, bob, package.id.clone(), now + 24 * 60 * 60);
     {
         let mut events = fetcher.events.lock().unwrap();
         events.retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE);
@@ -2306,12 +2217,7 @@ async fn a_deletion_only_the_proof_read_finds_accounts_for_another_slot() {
     let deletion_id = deletion.id.clone();
     {
         let mut by_endpoint = fetcher.events_by_endpoint.lock().unwrap();
-        for relay in ["wss://shared.example", "wss://directory.example"] {
-            by_endpoint
-                .get_mut(relay)
-                .unwrap()
-                .retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE);
-        }
+        clear_known_packages(&mut by_endpoint);
         // The outbox holds nothing, so recovery's read of the directory
         // relay finds the package and proves it.
         by_endpoint
@@ -2319,19 +2225,13 @@ async fn a_deletion_only_the_proof_read_finds_accounts_for_another_slot() {
             .unwrap()
             .extend([served, deletion]);
     }
-    let result = app
-        .directory()
-        .resolve_compatible_member_key_packages(
+    assert_missing(
+        commit_lookup(
+            &app.directory(),
             vec![bob.account_id_hex.clone()],
             &requirements,
-            nostr_directory::MemberResolutionPurpose::Commit,
-            nostr_directory::MemberResolutionPolicy::Atomic,
         )
-        .await;
-    assert!(
-        matches!(result, Err(DirectoryError::MissingKeyPackage { .. })),
-        "{:?}",
-        result.err()
+        .await,
     );
     // The journal recorded nothing for the request.
     assert!(
@@ -2353,11 +2253,7 @@ async fn a_deletion_only_the_proof_read_finds_accounts_for_another_slot() {
 async fn a_package_evicted_to_the_journals_marker_still_blocks_a_verdict() {
     let (_dir, app, accounts, fetcher) = member_resolution_fixture(1, false).await;
     let bob = &accounts[0];
-    fetcher
-        .events
-        .lock()
-        .unwrap()
-        .retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE);
+    clear_packages(&fetcher);
     let storage = app.shared_storage().unwrap();
     let now = unix_now_seconds();
     let evicted = "cd".repeat(32);
@@ -2444,11 +2340,7 @@ async fn a_package_evicted_to_the_journals_marker_still_blocks_a_verdict() {
 async fn an_evicted_address_deletion_still_settles_its_slot() {
     let (_dir, app, accounts, fetcher) = member_resolution_fixture(1, false).await;
     let bob = &accounts[0];
-    fetcher
-        .events
-        .lock()
-        .unwrap()
-        .retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE);
+    clear_packages(&fetcher);
     let storage = app.shared_storage().unwrap();
     let now = unix_now_seconds();
     let deleted = candidate(
@@ -2519,6 +2411,29 @@ async fn an_evicted_address_deletion_still_settles_its_slot() {
     app.close_storage().unwrap();
 }
 
+fn clear_known_packages(
+    by_endpoint: &mut std::collections::HashMap<String, Vec<NostrTransportEvent>>,
+) {
+    for relay in ["wss://shared.example", "wss://directory.example"] {
+        by_endpoint
+            .get_mut(relay)
+            .unwrap()
+            .retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE);
+    }
+}
+
+fn serve_on_tied_relay(
+    fetcher: &MemberResolutionDirectoryFetcher,
+    relay: &str,
+) -> NostrTransportEvent {
+    let mut by_endpoint = fetcher.events_by_endpoint.lock().unwrap();
+    let compatible =
+        first_event(&by_endpoint[UPDATED_DIRECT_OUTBOX], KIND_MARMOT_KEY_PACKAGE).clone();
+    clear_known_packages(&mut by_endpoint);
+    by_endpoint.insert(relay.into(), vec![compatible.clone()]);
+    compatible
+}
+
 /// Points the directory's relay list for `bob` at `relays`, keeping its
 /// timestamp, and drops the old outbox's own copy of the list.
 fn tie_directory_relay_list(
@@ -2533,16 +2448,7 @@ fn tie_directory_relay_list(
         .iter_mut()
         .find(|event| event.kind == KIND_NIP65_RELAY_LIST)
         .unwrap();
-    *listed = NostrTransportEvent::new_unsigned_at(
-        bob.account_id_hex.clone(),
-        KIND_NIP65_RELAY_LIST,
-        relays
-            .iter()
-            .map(|relay| vec!["r".into(), (*relay).into(), "write".into()])
-            .collect(),
-        String::new(),
-        listed.created_at,
-    );
+    *listed = write_relay_list(bob, relays, listed.created_at);
     by_endpoint
         .get_mut("wss://shared.example")
         .unwrap()
@@ -2558,45 +2464,33 @@ async fn a_tied_relay_list_is_read_but_decides_nothing() {
     let (_dir, app, bob, fetcher) = direct_start_outbox_fixture().await;
     let requirements = retention_requirements(&app).await;
     // The first lookup remembers the list naming the old outbox.
-    let first = app
-        .directory()
-        .resolve_compatible_member_key_packages(
+    assert_incompatible(
+        commit_lookup(
+            &app.directory(),
             vec![bob.account_id_hex.clone()],
             &requirements,
-            nostr_directory::MemberResolutionPurpose::Commit,
-            nostr_directory::MemberResolutionPolicy::Atomic,
         )
-        .await;
-    assert!(
-        matches!(first, Err(DirectoryError::KeyPackageRequirements(_))),
-        "{:?}",
-        first.err()
+        .await,
     );
 
     tie_directory_relay_list(&fetcher, &bob, &["wss://shared.example/"]);
-    let same_relay = app
-        .directory()
-        .resolve_compatible_member_key_packages(
+    assert_incompatible(
+        commit_lookup(
+            &app.directory(),
             vec![bob.account_id_hex.clone()],
             &requirements,
-            nostr_directory::MemberResolutionPurpose::Commit,
-            nostr_directory::MemberResolutionPolicy::Atomic,
         )
-        .await;
-    assert!(
-        matches!(same_relay, Err(DirectoryError::KeyPackageRequirements(_))),
-        "{:?}",
-        same_relay.err()
+        .await,
     );
 
     tie_directory_relay_list(&fetcher, &bob, &[UPDATED_DIRECT_OUTBOX]);
     let compatible = {
         let mut by_endpoint = fetcher.events_by_endpoint.lock().unwrap();
-        let incompatible = by_endpoint["wss://shared.example"]
-            .iter()
-            .find(|event| event.kind == KIND_MARMOT_KEY_PACKAGE)
-            .unwrap()
-            .clone();
+        let incompatible = first_event(
+            &by_endpoint["wss://shared.example"],
+            KIND_MARMOT_KEY_PACKAGE,
+        )
+        .clone();
         let new_outbox = by_endpoint.get_mut(UPDATED_DIRECT_OUTBOX).unwrap();
         let position = new_outbox
             .iter()
@@ -2605,22 +2499,14 @@ async fn a_tied_relay_list_is_read_but_decides_nothing() {
         std::mem::replace(&mut new_outbox[position], incompatible)
     };
     // With only incompatible packages on both outboxes, the tie decides nothing.
-    let unresolved = app
-        .directory()
-        .resolve_compatible_member_key_packages(
+    assert_incomplete_for(
+        commit_lookup(
+            &app.directory(),
             vec![bob.account_id_hex.clone()],
             &requirements,
-            nostr_directory::MemberResolutionPurpose::Commit,
-            nostr_directory::MemberResolutionPolicy::Atomic,
         )
-        .await;
-    assert!(
-        matches!(
-            &unresolved,
-            Err(DirectoryError::DirectoryLookupIncomplete(account)) if account == &bob.account_id_hex
-        ),
-        "{:?}",
-        unresolved.err()
+        .await,
+        &bob,
     );
     {
         let mut by_endpoint = fetcher.events_by_endpoint.lock().unwrap();
@@ -2629,24 +2515,14 @@ async fn a_tied_relay_list_is_read_but_decides_nothing() {
         new_outbox.push(compatible.clone());
     }
     let compatible = compatible.id;
-    let resolved = app
-        .directory()
-        .resolve_compatible_member_key_packages(
-            vec![bob.account_id_hex.clone()],
-            &requirements,
-            nostr_directory::MemberResolutionPurpose::Commit,
-            nostr_directory::MemberResolutionPolicy::Atomic,
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        resolved
-            .key_packages
-            .iter()
-            .map(|package| hex::encode(package.source.as_ref().unwrap().event_id.as_slice()))
-            .collect::<Vec<_>>(),
-        vec![compatible]
-    );
+    let resolved = commit_lookup(
+        &app.directory(),
+        vec![bob.account_id_hex.clone()],
+        &requirements,
+    )
+    .await
+    .unwrap();
+    assert_eq!(source_ids(&resolved.key_packages), vec![compatible]);
     app.close_storage().unwrap();
 }
 
@@ -2683,42 +2559,26 @@ async fn a_losing_same_second_relay_list_is_still_a_tie() {
         let requirements = retention_requirements(&app).await;
         let compatible = {
             let mut by_endpoint = fetcher.events_by_endpoint.lock().unwrap();
-            let listed = by_endpoint["wss://directory.example"]
-                .iter()
-                .find(|event| event.kind == KIND_NIP65_RELAY_LIST)
-                .unwrap()
-                .clone();
+            let listed = first_event(
+                &by_endpoint["wss://directory.example"],
+                KIND_NIP65_RELAY_LIST,
+            )
+            .clone();
             let old_outbox = by_endpoint.get_mut("wss://shared.example").unwrap();
             old_outbox.retain(|event| event.kind != KIND_NIP65_RELAY_LIST);
             old_outbox.push(losing_relay_list(&listed, UPDATED_DIRECT_OUTBOX, marker));
-            by_endpoint[UPDATED_DIRECT_OUTBOX]
-                .iter()
-                .find(|event| event.kind == KIND_MARMOT_KEY_PACKAGE)
-                .unwrap()
+            first_event(&by_endpoint[UPDATED_DIRECT_OUTBOX], KIND_MARMOT_KEY_PACKAGE)
                 .id
                 .clone()
         };
-        let result = app
-            .directory()
-            .resolve_compatible_member_key_packages(
-                vec![bob.account_id_hex.clone()],
-                &requirements,
-                nostr_directory::MemberResolutionPurpose::Commit,
-                nostr_directory::MemberResolutionPolicy::Atomic,
-            )
-            .await;
+        let result = commit_lookup(
+            &app.directory(),
+            vec![bob.account_id_hex.clone()],
+            &requirements,
+        )
+        .await;
         if marker == "write" {
-            assert_eq!(
-                result
-                    .unwrap()
-                    .key_packages
-                    .iter()
-                    .map(|package| hex::encode(
-                        package.source.as_ref().unwrap().event_id.as_slice()
-                    ))
-                    .collect::<Vec<_>>(),
-                vec![compatible]
-            );
+            assert_eq!(source_ids(&result.unwrap().key_packages), vec![compatible]);
         } else {
             assert!(
                 matches!(
@@ -2743,11 +2603,8 @@ async fn a_tied_outbox_does_not_displace_the_directory_relays() {
     let requirements = retention_requirements(&app).await;
     let compatible = {
         let mut by_endpoint = fetcher.events_by_endpoint.lock().unwrap();
-        let compatible = by_endpoint[UPDATED_DIRECT_OUTBOX]
-            .iter()
-            .find(|event| event.kind == KIND_MARMOT_KEY_PACKAGE)
-            .unwrap()
-            .clone();
+        let compatible =
+            first_event(&by_endpoint[UPDATED_DIRECT_OUTBOX], KIND_MARMOT_KEY_PACKAGE).clone();
         let directory = by_endpoint.get_mut("wss://directory.example").unwrap();
         let position = directory
             .iter()
@@ -2773,24 +2630,14 @@ async fn a_tied_outbox_does_not_displace_the_directory_relays() {
     };
     *fetcher.incomplete_endpoint.lock().unwrap() = Some("wss://offline.example".into());
     *fetcher.incomplete_query_kind.lock().unwrap() = Some(KIND_MARMOT_KEY_PACKAGE);
-    let resolved = app
-        .directory()
-        .resolve_compatible_member_key_packages(
-            vec![bob.account_id_hex.clone()],
-            &requirements,
-            nostr_directory::MemberResolutionPurpose::Commit,
-            nostr_directory::MemberResolutionPolicy::Atomic,
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        resolved
-            .key_packages
-            .iter()
-            .map(|package| hex::encode(package.source.as_ref().unwrap().event_id.as_slice()))
-            .collect::<Vec<_>>(),
-        vec![compatible]
-    );
+    let resolved = commit_lookup(
+        &app.directory(),
+        vec![bob.account_id_hex.clone()],
+        &requirements,
+    )
+    .await
+    .unwrap();
+    assert_eq!(source_ids(&resolved.key_packages), vec![compatible]);
     app.close_storage().unwrap();
 }
 
@@ -2804,21 +2651,9 @@ async fn a_tied_relay_list_too_long_to_add_still_reads_the_remembered_outbox() {
     let (_dir, app, bob, fetcher) = direct_start_outbox_fixture().await;
     let requirements = retention_requirements(&app).await;
     let directory = app.directory();
-    let resolve = || {
-        directory.resolve_compatible_member_key_packages(
-            vec![bob.account_id_hex.clone()],
-            &requirements,
-            nostr_directory::MemberResolutionPurpose::Commit,
-            nostr_directory::MemberResolutionPolicy::Atomic,
-        )
-    };
+    let resolve = || commit_lookup(&directory, vec![bob.account_id_hex.clone()], &requirements);
     // The first lookup remembers the list naming the old outbox.
-    let first = resolve().await;
-    assert!(
-        matches!(first, Err(DirectoryError::KeyPackageRequirements(_))),
-        "{:?}",
-        first.err()
-    );
+    assert_incompatible(resolve().await);
     let tied = (0..16)
         .map(|relay| format!("wss://tied-{relay}.example"))
         .collect::<Vec<_>>();
@@ -2827,31 +2662,8 @@ async fn a_tied_relay_list_too_long_to_add_still_reads_the_remembered_outbox() {
         &bob,
         &tied.iter().map(String::as_str).collect::<Vec<_>>(),
     );
-    let compatible = {
-        let mut by_endpoint = fetcher.events_by_endpoint.lock().unwrap();
-        let compatible = by_endpoint[UPDATED_DIRECT_OUTBOX]
-            .iter()
-            .find(|event| event.kind == KIND_MARMOT_KEY_PACKAGE)
-            .unwrap()
-            .clone();
-        for relay in ["wss://shared.example", "wss://directory.example"] {
-            by_endpoint
-                .get_mut(relay)
-                .unwrap()
-                .retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE);
-        }
-        by_endpoint.insert(tied[0].clone(), vec![compatible.clone()]);
-        compatible
-    };
-    let skipped = resolve().await;
-    assert!(
-        matches!(
-            &skipped,
-            Err(DirectoryError::DirectoryLookupIncomplete(account)) if account == &bob.account_id_hex
-        ),
-        "{:?}",
-        skipped.err()
-    );
+    let compatible = serve_on_tied_relay(&fetcher, &tied[0]);
+    assert_incomplete_for(resolve().await, &bob);
     fetcher
         .events_by_endpoint
         .lock()
@@ -2861,14 +2673,7 @@ async fn a_tied_relay_list_too_long_to_add_still_reads_the_remembered_outbox() {
         .push(compatible.clone());
     let compatible = compatible.id;
     let resolved = resolve().await.unwrap();
-    assert_eq!(
-        resolved
-            .key_packages
-            .iter()
-            .map(|package| hex::encode(package.source.as_ref().unwrap().event_id.as_slice()))
-            .collect::<Vec<_>>(),
-        vec![compatible]
-    );
+    assert_eq!(source_ids(&resolved.key_packages), vec![compatible]);
     app.close_storage().unwrap();
 }
 
@@ -2881,14 +2686,7 @@ async fn a_tied_outbox_recovery_reads_leaves_absence_decided() {
     let (_dir, app, bob, fetcher) = direct_start_outbox_fixture().await;
     let requirements = retention_requirements(&app).await;
     let directory = app.directory();
-    let resolve = || {
-        directory.resolve_compatible_member_key_packages(
-            vec![bob.account_id_hex.clone()],
-            &requirements,
-            nostr_directory::MemberResolutionPurpose::Commit,
-            nostr_directory::MemberResolutionPolicy::Atomic,
-        )
-    };
+    let resolve = || commit_lookup(&directory, vec![bob.account_id_hex.clone()], &requirements);
     for events in fetcher.events_by_endpoint.lock().unwrap().values_mut() {
         events.retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE);
     }
@@ -2902,19 +2700,9 @@ async fn a_tied_outbox_recovery_reads_leaves_absence_decided() {
         &bob,
         &listed.iter().map(String::as_str).collect::<Vec<_>>(),
     );
-    let first = resolve().await;
-    assert!(
-        matches!(first, Err(DirectoryError::MissingKeyPackage { .. })),
-        "{:?}",
-        first.err()
-    );
+    assert_missing(resolve().await);
     tie_directory_relay_list(&fetcher, &bob, &["wss://directory.example"]);
-    let tied = resolve().await;
-    assert!(
-        matches!(tied, Err(DirectoryError::MissingKeyPackage { .. })),
-        "{:?}",
-        tied.err()
-    );
+    assert_missing(resolve().await);
     app.close_storage().unwrap();
 }
 
@@ -2926,21 +2714,9 @@ async fn a_tied_list_repeating_a_listed_relay_does_not_use_up_the_route_limit() 
     let (_dir, app, bob, fetcher) = direct_start_outbox_fixture().await;
     let requirements = retention_requirements(&app).await;
     let directory = app.directory();
-    let resolve = || {
-        directory.resolve_compatible_member_key_packages(
-            vec![bob.account_id_hex.clone()],
-            &requirements,
-            nostr_directory::MemberResolutionPurpose::Commit,
-            nostr_directory::MemberResolutionPolicy::Atomic,
-        )
-    };
+    let resolve = || commit_lookup(&directory, vec![bob.account_id_hex.clone()], &requirements);
     // The first lookup remembers the list naming the old outbox.
-    let first = resolve().await;
-    assert!(
-        matches!(first, Err(DirectoryError::KeyPackageRequirements(_))),
-        "{:?}",
-        first.err()
-    );
+    assert_incompatible(resolve().await);
     let added = (0..15)
         .map(|relay| format!("wss://tied-{relay}.example"))
         .collect::<Vec<_>>();
@@ -2948,31 +2724,9 @@ async fn a_tied_list_repeating_a_listed_relay_does_not_use_up_the_route_limit() 
         .chain(added.iter().map(String::as_str))
         .collect::<Vec<_>>();
     tie_directory_relay_list(&fetcher, &bob, &tied);
-    let compatible = {
-        let mut by_endpoint = fetcher.events_by_endpoint.lock().unwrap();
-        let compatible = by_endpoint[UPDATED_DIRECT_OUTBOX]
-            .iter()
-            .find(|event| event.kind == KIND_MARMOT_KEY_PACKAGE)
-            .unwrap()
-            .clone();
-        for relay in ["wss://shared.example", "wss://directory.example"] {
-            by_endpoint
-                .get_mut(relay)
-                .unwrap()
-                .retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE);
-        }
-        by_endpoint.insert(added[0].clone(), vec![compatible.clone()]);
-        compatible.id
-    };
+    let compatible = serve_on_tied_relay(&fetcher, &added[0]).id;
     let resolved = resolve().await.unwrap();
-    assert_eq!(
-        resolved
-            .key_packages
-            .iter()
-            .map(|package| hex::encode(package.source.as_ref().unwrap().event_id.as_slice()))
-            .collect::<Vec<_>>(),
-        vec![compatible]
-    );
+    assert_eq!(source_ids(&resolved.key_packages), vec![compatible]);
     app.close_storage().unwrap();
 }
 
@@ -2984,14 +2738,7 @@ async fn a_relay_listed_twice_counts_once_toward_the_route_limit() {
     let (_dir, app, bob, fetcher) = direct_start_outbox_fixture().await;
     let requirements = retention_requirements(&app).await;
     let directory = app.directory();
-    let resolve = || {
-        directory.resolve_compatible_member_key_packages(
-            vec![bob.account_id_hex.clone()],
-            &requirements,
-            nostr_directory::MemberResolutionPurpose::Commit,
-            nostr_directory::MemberResolutionPolicy::Atomic,
-        )
-    };
+    let resolve = || commit_lookup(&directory, vec![bob.account_id_hex.clone()], &requirements);
     let more = (0..14)
         .map(|relay| format!("wss://listed-{relay}.example"))
         .collect::<Vec<_>>();
@@ -3001,38 +2748,11 @@ async fn a_relay_listed_twice_counts_once_toward_the_route_limit() {
         .collect::<Vec<_>>();
     advertise_updated_direct_outbox(&fetcher, &bob, &listed);
     // The first lookup remembers that list.
-    let first = resolve().await;
-    assert!(
-        matches!(first, Err(DirectoryError::KeyPackageRequirements(_))),
-        "{:?}",
-        first.err()
-    );
+    assert_incompatible(resolve().await);
     tie_directory_relay_list(&fetcher, &bob, &["wss://tied.example"]);
-    let compatible = {
-        let mut by_endpoint = fetcher.events_by_endpoint.lock().unwrap();
-        let compatible = by_endpoint[UPDATED_DIRECT_OUTBOX]
-            .iter()
-            .find(|event| event.kind == KIND_MARMOT_KEY_PACKAGE)
-            .unwrap()
-            .clone();
-        for relay in ["wss://shared.example", "wss://directory.example"] {
-            by_endpoint
-                .get_mut(relay)
-                .unwrap()
-                .retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE);
-        }
-        by_endpoint.insert("wss://tied.example".into(), vec![compatible.clone()]);
-        compatible.id
-    };
+    let compatible = serve_on_tied_relay(&fetcher, "wss://tied.example").id;
     let resolved = resolve().await.unwrap();
-    assert_eq!(
-        resolved
-            .key_packages
-            .iter()
-            .map(|package| hex::encode(package.source.as_ref().unwrap().event_id.as_slice()))
-            .collect::<Vec<_>>(),
-        vec![compatible]
-    );
+    assert_eq!(source_ids(&resolved.key_packages), vec![compatible]);
     app.close_storage().unwrap();
 }
 
@@ -3051,19 +2771,13 @@ async fn a_full_route_list_naming_one_relay_twice_is_still_read() {
         .chain(more.iter().map(String::as_str))
         .collect::<Vec<_>>();
     advertise_updated_direct_outbox(&fetcher, &bob, &listed);
-    let result = app
-        .directory()
-        .resolve_compatible_member_key_packages(
+    assert_incompatible(
+        commit_lookup(
+            &app.directory(),
             vec![bob.account_id_hex.clone()],
             &requirements,
-            nostr_directory::MemberResolutionPurpose::Commit,
-            nostr_directory::MemberResolutionPolicy::Atomic,
         )
-        .await;
-    assert!(
-        matches!(result, Err(DirectoryError::KeyPackageRequirements(_))),
-        "{:?}",
-        result.err()
+        .await,
     );
     app.close_storage().unwrap();
 }
@@ -3091,35 +2805,18 @@ async fn a_relay_list_only_an_indexer_serves_decides_no_incompatibility() {
             .filter(|event| event.kind == KIND_MARMOT_KEY_PACKAGE)
             .cloned()
             .collect::<Vec<_>>();
-        let listed_at = known
-            .iter()
-            .find(|event| event.kind == KIND_NIP65_RELAY_LIST)
-            .unwrap()
-            .created_at;
-        let newer = NostrTransportEvent::new_unsigned_at(
-            bob.account_id_hex.clone(),
-            KIND_NIP65_RELAY_LIST,
-            vec![vec![
-                "r".into(),
-                "wss://elsewhere.example".into(),
-                "write".into(),
-            ]],
-            String::new(),
-            listed_at + 1,
-        );
+        let listed_at = first_event(known, KIND_NIP65_RELAY_LIST).created_at;
+        let newer = write_relay_list(&bob, &["wss://elsewhere.example"], listed_at + 1);
         by_endpoint.insert("wss://indexer.example".into(), vec![newer]);
         by_endpoint.insert("wss://elsewhere.example".into(), limited);
     }
 
-    let result = app
-        .directory()
-        .resolve_compatible_member_key_packages(
-            vec![bob.account_id_hex.clone()],
-            &requirements,
-            nostr_directory::MemberResolutionPurpose::Commit,
-            nostr_directory::MemberResolutionPolicy::Atomic,
-        )
-        .await;
+    let result = commit_lookup(
+        &app.directory(),
+        vec![bob.account_id_hex.clone()],
+        &requirements,
+    )
+    .await;
     assert!(
         matches!(result, Err(DirectoryError::DirectoryLookupIncomplete(_))),
         "{:?}",
@@ -3149,13 +2846,7 @@ fn relist_with_a_root_slash(
         .iter_mut()
         .find(|event| event.kind == KIND_NIP65_RELAY_LIST)
         .unwrap();
-    *listed = NostrTransportEvent::new_unsigned_at(
-        bob.account_id_hex.clone(),
-        KIND_NIP65_RELAY_LIST,
-        vec![vec!["r".into(), slashed.clone(), "write".into()]],
-        String::new(),
-        listed.created_at + 1,
-    );
+    *listed = write_relay_list(bob, &[&slashed], listed.created_at + 1);
     let served = by_endpoint[relay].clone();
     by_endpoint.insert(slashed, served);
 }
@@ -3184,19 +2875,13 @@ async fn an_outbox_relisted_with_a_root_slash_was_already_read() {
         "wss://shared.example",
         "wss://shared.example",
     );
-    let result = app
-        .directory()
-        .resolve_compatible_member_key_packages(
+    assert_incompatible(
+        commit_lookup(
+            &app.directory(),
             vec![bob.account_id_hex.clone()],
             &requirements,
-            nostr_directory::MemberResolutionPurpose::Commit,
-            nostr_directory::MemberResolutionPolicy::Atomic,
         )
-        .await;
-    assert!(
-        matches!(result, Err(DirectoryError::KeyPackageRequirements(_))),
-        "{:?}",
-        result.err()
+        .await,
     );
     assert!(relay_lists_were_read_from(&fetcher, "wss://shared.example"));
     app.close_storage().unwrap();
@@ -3215,19 +2900,13 @@ async fn a_directory_relay_listed_with_a_root_slash_is_not_read_again() {
         "wss://directory.example",
         "wss://directory.example",
     );
-    let result = app
-        .directory()
-        .resolve_compatible_member_key_packages(
+    assert_incompatible(
+        commit_lookup(
+            &app.directory(),
             vec![bob.account_id_hex.clone()],
             &requirements,
-            nostr_directory::MemberResolutionPurpose::Commit,
-            nostr_directory::MemberResolutionPolicy::Atomic,
         )
-        .await;
-    assert!(
-        matches!(result, Err(DirectoryError::KeyPackageRequirements(_))),
-        "{:?}",
-        result.err()
+        .await,
     );
     assert!(relay_lists_were_read_from(
         &fetcher,
@@ -3252,16 +2931,7 @@ async fn what_only_an_unfinished_batch_returned_decides_nothing() {
     app.account_home().create_account("alice").unwrap();
     let requirements = retention_requirements(&app).await;
     let (bob, carol) = (&accounts[0], &accounts[1]);
-    let limited = fresh_key_package_with_components(
-        &app,
-        bob,
-        false,
-        app.supported_app_component_ids()
-            .into_iter()
-            .filter(|id| *id != cgka_traits::app_components::GROUP_MESSAGE_RETENTION_COMPONENT_ID)
-            .collect(),
-    )
-    .await;
+    let limited = without_retention(&app, bob).await;
     let mut events = fetcher.events.lock().unwrap().clone();
     events.retain(|event| {
         event.kind != KIND_MARMOT_KEY_PACKAGE || event.pubkey != bob.account_id_hex
@@ -3287,32 +2957,21 @@ async fn what_only_an_unfinished_batch_returned_decides_nothing() {
     ]);
     let directory = app.directory();
     let resolve = || {
-        directory.resolve_compatible_member_key_packages(
+        commit_lookup(
+            &directory,
             vec![bob.account_id_hex.clone(), carol.account_id_hex.clone()],
             &requirements,
-            nostr_directory::MemberResolutionPurpose::Commit,
-            nostr_directory::MemberResolutionPolicy::Atomic,
         )
     };
     // Complete reads make the incompatible package the verdict.
-    let complete = resolve().await;
-    assert!(
-        matches!(complete, Err(DirectoryError::KeyPackageRequirements(_))),
-        "{:?}",
-        complete.err()
-    );
+    assert_incompatible(resolve().await);
 
     // Batches that stop early alone decide nothing: the retries serve the
     // list and the package again.
     fetcher
         .closed_multi_author_reads
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    let retried = resolve().await;
-    assert!(
-        matches!(retried, Err(DirectoryError::KeyPackageRequirements(_))),
-        "{:?}",
-        retried.err()
-    );
+    assert_incompatible(resolve().await);
 
     let future_replacement = candidate(
         bob,
@@ -3337,29 +2996,19 @@ async fn what_only_an_unfinished_batch_returned_decides_nothing() {
                 events.push(replacement.clone());
             }
         }
-        let unfinished = resolve().await;
-        assert!(
-            matches!(
-                &unfinished,
-                Err(DirectoryError::DirectoryLookupIncomplete(account)) if account == &bob.account_id_hex
-            ),
-            "{:?}",
-            unfinished.err()
-        );
+        assert_incomplete_for(resolve().await, bob);
     }
+    let signed_legacy = async |slot: &str| {
+        let package = fresh_key_package_for_account(&app, bob, true).await;
+        signed(
+            &app,
+            bob,
+            candidate(bob, package, slot, None, unix_now_seconds()),
+        )
+    };
     // A legacy package only the unfinished batch returned decides no
     // absence either.
-    let legacy = signed(
-        &app,
-        bob,
-        candidate(
-            bob,
-            fresh_key_package_for_account(&app, bob, true).await,
-            "legacy",
-            None,
-            unix_now_seconds(),
-        ),
-    );
+    let legacy = signed_legacy("legacy").await;
     for events in fetcher.events_by_endpoint.lock().unwrap().values_mut() {
         events.retain(|event| {
             event.kind != KIND_MARMOT_KEY_PACKAGE || event.pubkey != bob.account_id_hex
@@ -3367,28 +3016,12 @@ async fn what_only_an_unfinished_batch_returned_decides_nothing() {
         events.push(legacy.clone());
     }
     *fetcher.events_only_in_multi_author.lock().unwrap() = [legacy.id.clone()].into();
-    let obsolete = resolve().await;
-    assert!(
-        matches!(
-            &obsolete,
-            Err(DirectoryError::DirectoryLookupIncomplete(account)) if account == &bob.account_id_hex
-        ),
-        "{:?}",
-        obsolete.err()
-    );
+    assert_incomplete_for(resolve().await, bob);
 
     // A deletion request the completed retry returns accounts for that
     // package, so the recipient has none. The journal records this request
     // too; the post-dated one below is the case only the lookup holds.
-    let deletion = signed_deletion(
-        &app,
-        bob,
-        vec![
-            vec!["e".into(), legacy.id],
-            vec!["k".into(), KIND_MARMOT_KEY_PACKAGE.to_string()],
-        ],
-        unix_now_seconds(),
-    );
+    let deletion = delete_publication(&app, bob, legacy.id, unix_now_seconds());
     fetcher
         .events_only_in_single_author
         .lock()
@@ -3397,78 +3030,26 @@ async fn what_only_an_unfinished_batch_returned_decides_nothing() {
     for events in fetcher.events_by_endpoint.lock().unwrap().values_mut() {
         events.push(deletion.clone());
     }
-    let deleted = resolve().await;
-    assert!(
-        matches!(deleted, Err(DirectoryError::MissingKeyPackage { .. })),
-        "{:?}",
-        deleted.err()
-    );
+    assert_missing(resolve().await);
 
     // So does a deletion the journal already holds and no read returns.
-    let journaled = signed(
-        &app,
-        bob,
-        candidate(
-            bob,
-            fresh_key_package_for_account(&app, bob, true).await,
-            "journaled",
-            None,
-            unix_now_seconds(),
-        ),
-    );
+    let journaled = signed_legacy("journaled").await;
     for events in fetcher.events_by_endpoint.lock().unwrap().values_mut() {
         events.push(journaled.clone());
     }
     *fetcher.events_only_in_multi_author.lock().unwrap() = [journaled.id.clone()].into();
-    let unconfirmed = resolve().await;
-    assert!(
-        matches!(
-            &unconfirmed,
-            Err(DirectoryError::DirectoryLookupIncomplete(account)) if account == &bob.account_id_hex
-        ),
-        "{:?}",
-        unconfirmed.err()
-    );
+    assert_incomplete_for(resolve().await, bob);
     let now = unix_now_seconds();
-    app.shared_storage()
-        .unwrap()
-        .put_public_key_package_barrier(&storage_sqlite::PublicKeyPackageBarrierRecord {
-            account_id_hex: bob.account_id_hex.clone(),
-            key_package_id: "journaled".into(),
-            event_id_hex: "ab".repeat(32),
-            deleted_event_id: Some(journaled.id),
-            event_created_at: now,
-            observed_at: now,
-            kind: storage_sqlite::PublicKeyPackageBarrierKind::Deletion,
-        })
-        .unwrap();
-    let barred = resolve().await;
-    assert!(
-        matches!(barred, Err(DirectoryError::MissingKeyPackage { .. })),
-        "{:?}",
-        barred.err()
-    );
+    journal_deletion(&app, bob, "journaled", journaled.id, now);
+    assert_missing(resolve().await);
 
     // And so does a request selection honors but the journal does not
     // record, because it is dated past the clock-skew allowance.
-    let postdated = signed(
+    let postdated = signed_legacy("postdated").await;
+    let deletion = delete_publication(
         &app,
         bob,
-        candidate(
-            bob,
-            fresh_key_package_for_account(&app, bob, true).await,
-            "postdated",
-            None,
-            unix_now_seconds(),
-        ),
-    );
-    let deletion = signed_deletion(
-        &app,
-        bob,
-        vec![
-            vec!["e".into(), postdated.id.clone()],
-            vec!["k".into(), KIND_MARMOT_KEY_PACKAGE.to_string()],
-        ],
+        postdated.id.clone(),
         unix_now_seconds() + 24 * 60 * 60,
     );
     fetcher
@@ -3480,12 +3061,7 @@ async fn what_only_an_unfinished_batch_returned_decides_nothing() {
     for events in fetcher.events_by_endpoint.lock().unwrap().values_mut() {
         events.extend([postdated.clone(), deletion.clone()]);
     }
-    let unrecorded = resolve().await;
-    assert!(
-        matches!(unrecorded, Err(DirectoryError::MissingKeyPackage { .. })),
-        "{:?}",
-        unrecorded.err()
-    );
+    assert_missing(resolve().await);
     app.close_storage().unwrap();
 }
 
@@ -3498,21 +3074,9 @@ async fn an_unconfirmed_remembered_relay_list_decides_no_incompatibility() {
         let (_dir, app, bob, fetcher) = direct_start_outbox_fixture().await;
         let requirements = retention_requirements(&app).await;
         let directory = app.directory();
-        let resolve = || {
-            directory.resolve_compatible_member_key_packages(
-                vec![bob.account_id_hex.clone()],
-                &requirements,
-                nostr_directory::MemberResolutionPurpose::Commit,
-                nostr_directory::MemberResolutionPolicy::Atomic,
-            )
-        };
+        let resolve = || commit_lookup(&directory, vec![bob.account_id_hex.clone()], &requirements);
         if remembered {
-            let first = resolve().await;
-            assert!(
-                matches!(first, Err(DirectoryError::KeyPackageRequirements(_))),
-                "{:?}",
-                first.err()
-            );
+            assert_incompatible(resolve().await);
         }
         for relays in fetcher.events_by_endpoint.lock().unwrap().values_mut() {
             relays.retain(|event| event.kind != KIND_NIP65_RELAY_LIST);
@@ -3543,10 +3107,7 @@ async fn direct_start_reads_a_prewarmed_outbox_when_discovery_fails() {
         .get_mut("wss://directory.example")
         .unwrap()
         .retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE);
-    app.directory()
-        .prewarm_group_member_key_packages(&[bob.account_id_hex.as_str()])
-        .await
-        .unwrap();
+    prewarm(&app, &bob).await;
     *fetcher.failing_endpoint.lock().unwrap() = Some("wss://directory.example".into());
     *fetcher.failing_endpoint_kind.lock().unwrap() = Some(KIND_NIP65_RELAY_LIST);
     let runtime = MarmotAppRuntime::new(app.clone());
@@ -3562,16 +3123,45 @@ async fn direct_start_reads_a_prewarmed_outbox_when_discovery_fails() {
     app.close_storage().unwrap();
 }
 
+fn journal_deletion(app: &MarmotApp, bob: &AccountSummary, slot: &str, event_id: String, now: u64) {
+    app.shared_storage()
+        .unwrap()
+        .put_public_key_package_barrier(&storage_sqlite::PublicKeyPackageBarrierRecord {
+            account_id_hex: bob.account_id_hex.clone(),
+            key_package_id: slot.into(),
+            event_id_hex: "ab".repeat(32),
+            deleted_event_id: Some(event_id),
+            event_created_at: now,
+            observed_at: now,
+            kind: storage_sqlite::PublicKeyPackageBarrierKind::Deletion,
+        })
+        .unwrap();
+}
+
+fn spawn_commit_lookup(
+    app: &MarmotApp,
+    bob: &AccountSummary,
+    requirements: KeyPackageRequirements,
+) -> tokio::task::JoinHandle<Result<(), DirectoryError>> {
+    let app = app.clone();
+    let bob = bob.account_id_hex.clone();
+    tokio::spawn(async move {
+        commit_lookup(&app.directory(), vec![bob], &requirements)
+            .await
+            .map(|_| ())
+    })
+}
+
 /// A deletion another lookup journals while this one waits on a slow relay
 /// still bars the package that relay then returns.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deletion_journaled_during_the_read_bars_the_package() {
     let (_dir, app, bob, fetcher) = direct_start_outbox_fixture().await;
-    let package = fetcher.events_by_endpoint.lock().unwrap()["wss://shared.example"]
-        .iter()
-        .find(|event| event.kind == KIND_MARMOT_KEY_PACKAGE)
-        .unwrap()
-        .clone();
+    let package = first_event(
+        &fetcher.events_by_endpoint.lock().unwrap()["wss://shared.example"],
+        KIND_MARMOT_KEY_PACKAGE,
+    )
+    .clone();
     let (entered, release) = fetcher.hold_fetches();
     let lookup = {
         let app = app.clone();
@@ -3585,18 +3175,13 @@ async fn a_deletion_journaled_during_the_read_bars_the_package() {
     };
     entered.notified().await;
     let now = unix_now_seconds();
-    app.shared_storage()
-        .unwrap()
-        .put_public_key_package_barrier(&storage_sqlite::PublicKeyPackageBarrierRecord {
-            account_id_hex: bob.account_id_hex.clone(),
-            key_package_id: package.tag_value("d").unwrap().to_owned(),
-            event_id_hex: "ab".repeat(32),
-            deleted_event_id: Some(package.id.clone()),
-            event_created_at: now,
-            observed_at: now,
-            kind: storage_sqlite::PublicKeyPackageBarrierKind::Deletion,
-        })
-        .unwrap();
+    journal_deletion(
+        &app,
+        &bob,
+        package.tag_value("d").unwrap(),
+        package.id.clone(),
+        now,
+    );
     release.notify_one();
     let result = lookup.await.unwrap();
     assert!(
@@ -3620,28 +3205,14 @@ async fn a_deletion_journaled_during_the_supplementary_read_bars_the_package() {
             .get_mut("wss://shared.example")
             .unwrap()
             .retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE);
-        by_endpoint["wss://directory.example"]
-            .iter()
-            .find(|event| event.kind == KIND_MARMOT_KEY_PACKAGE)
-            .unwrap()
-            .clone()
+        first_event(
+            &by_endpoint["wss://directory.example"],
+            KIND_MARMOT_KEY_PACKAGE,
+        )
+        .clone()
     };
     let (mut entered, mut release) = fetcher.hold_fetches();
-    let lookup = {
-        let app = app.clone();
-        let bob = bob.account_id_hex.clone();
-        tokio::spawn(async move {
-            app.directory()
-                .resolve_compatible_member_key_packages(
-                    vec![bob],
-                    &requirements,
-                    nostr_directory::MemberResolutionPurpose::Commit,
-                    nostr_directory::MemberResolutionPolicy::Atomic,
-                )
-                .await
-                .map(|_| ())
-        })
-    };
+    let lookup = spawn_commit_lookup(&app, &bob, requirements);
     // The batch and single-author reads of the outbox find nothing, so
     // recovery's read of the directory relay is the third KeyPackage read.
     for _ in 0..2 {
@@ -3652,18 +3223,13 @@ async fn a_deletion_journaled_during_the_supplementary_read_bars_the_package() {
     }
     entered.notified().await;
     let now = unix_now_seconds();
-    app.shared_storage()
-        .unwrap()
-        .put_public_key_package_barrier(&storage_sqlite::PublicKeyPackageBarrierRecord {
-            account_id_hex: bob.account_id_hex.clone(),
-            key_package_id: package.tag_value("d").unwrap().to_owned(),
-            event_id_hex: "ab".repeat(32),
-            deleted_event_id: Some(package.id.clone()),
-            event_created_at: now,
-            observed_at: now,
-            kind: storage_sqlite::PublicKeyPackageBarrierKind::Deletion,
-        })
-        .unwrap();
+    journal_deletion(
+        &app,
+        &bob,
+        package.tag_value("d").unwrap(),
+        package.id.clone(),
+        now,
+    );
     release.notify_one();
     let result = lookup.await.unwrap();
     assert!(
@@ -3686,12 +3252,7 @@ async fn a_deletion_journaled_during_the_proof_leaves_an_unproven_alternate() {
     let preferred = candidate(&bob, package.clone(), "preferred", None, now);
     {
         let mut by_endpoint = fetcher.events_by_endpoint.lock().unwrap();
-        for relay in ["wss://shared.example", "wss://directory.example"] {
-            by_endpoint
-                .get_mut(relay)
-                .unwrap()
-                .retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE);
-        }
+        clear_known_packages(&mut by_endpoint);
         by_endpoint
             .get_mut("wss://directory.example")
             .unwrap()
@@ -3701,21 +3262,7 @@ async fn a_deletion_journaled_during_the_proof_leaves_an_unproven_alternate() {
             ]);
     }
     let (mut entered, mut release) = fetcher.hold_fetches();
-    let lookup = {
-        let app = app.clone();
-        let bob = bob.account_id_hex.clone();
-        tokio::spawn(async move {
-            app.directory()
-                .resolve_compatible_member_key_packages(
-                    vec![bob],
-                    &requirements,
-                    nostr_directory::MemberResolutionPurpose::Commit,
-                    nostr_directory::MemberResolutionPolicy::Atomic,
-                )
-                .await
-                .map(|_| ())
-        })
-    };
+    let lookup = spawn_commit_lookup(&app, &bob, requirements);
     // The batch and single-author reads of the outbox find nothing and
     // recovery's read of the directory relay finds both slots, so the
     // deletion proof is the fourth read that asks for deletion requests.
@@ -3730,18 +3277,7 @@ async fn a_deletion_journaled_during_the_proof_leaves_an_unproven_alternate() {
         (entered, release) = next;
     }
     entered.notified().await;
-    app.shared_storage()
-        .unwrap()
-        .put_public_key_package_barrier(&storage_sqlite::PublicKeyPackageBarrierRecord {
-            account_id_hex: bob.account_id_hex.clone(),
-            key_package_id: "preferred".into(),
-            event_id_hex: "ab".repeat(32),
-            deleted_event_id: Some(preferred.id.clone()),
-            event_created_at: now,
-            observed_at: now,
-            kind: storage_sqlite::PublicKeyPackageBarrierKind::Deletion,
-        })
-        .unwrap();
+    journal_deletion(&app, &bob, "preferred", preferred.id, now);
     release.notify_one();
     let result = lookup.await.unwrap();
     assert!(
@@ -3768,11 +3304,7 @@ async fn a_lost_early_package_leaves_no_incompatibility_verdict() {
         let by_endpoint = fetcher.events_by_endpoint.lock().unwrap();
         [UPDATED_DIRECT_OUTBOX, "wss://directory.example"]
             .map(|relay| RelayEventRecord {
-                event: by_endpoint[relay]
-                    .iter()
-                    .find(|event| event.kind == KIND_MARMOT_KEY_PACKAGE)
-                    .unwrap()
-                    .clone(),
+                event: first_event(&by_endpoint[relay], KIND_MARMOT_KEY_PACKAGE).clone(),
                 endpoints: vec![],
             })
             .to_vec()
@@ -3813,11 +3345,11 @@ async fn a_lost_proven_package_decides_nothing_beside_an_unserved_hint() {
     let (_dir, app, bob, fetcher) = direct_start_outbox_fixture().await;
     let requirements = retention_requirements(&app).await;
     let hint = RelayEventRecord {
-        event: fetcher.events_by_endpoint.lock().unwrap()["wss://directory.example"]
-            .iter()
-            .find(|event| event.kind == KIND_MARMOT_KEY_PACKAGE)
-            .unwrap()
-            .clone(),
+        event: first_event(
+            &fetcher.events_by_endpoint.lock().unwrap()["wss://directory.example"],
+            KIND_MARMOT_KEY_PACKAGE,
+        )
+        .clone(),
         endpoints: vec![],
     };
     let result = app
@@ -3874,11 +3406,7 @@ async fn incompatible_slot_is_skipped_for_create_and_invite() {
         Some("amethyst"),
         unix_now_seconds() - 10,
     );
-    fetcher
-        .events
-        .lock()
-        .unwrap()
-        .retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE);
+    clear_packages(&fetcher);
     fetcher
         .events
         .lock()
@@ -3914,17 +3442,7 @@ async fn incompatible_slot_is_skipped_for_create_and_invite() {
         )
         .await
         .unwrap();
-    assert_eq!(
-        hex::encode(
-            reinvite.key_packages[0]
-                .source
-                .as_ref()
-                .unwrap()
-                .event_id
-                .as_slice()
-        ),
-        fallback.id
-    );
+    assert_eq!(source_id(&reinvite.key_packages[0]), fallback.id);
     alice
         .invite_members(&empty, &[bob.account_id_hex.as_str()])
         .await
@@ -3952,13 +3470,10 @@ async fn incompatible_slot_is_skipped_for_create_and_invite() {
         (true, MemberResolutionStatus::IncompatibleKeyPackage),
     ] {
         if deleted {
-            fetcher.events.lock().unwrap().push(signed_deletion(
+            fetcher.events.lock().unwrap().push(delete_publication(
                 &app,
                 bob,
-                vec![
-                    vec!["e".into(), fallback.id.clone()],
-                    vec!["k".into(), KIND_MARMOT_KEY_PACKAGE.to_string()],
-                ],
+                fallback.id.clone(),
                 unix_now_seconds(),
             ));
         }
@@ -3994,33 +3509,31 @@ fn mdk_0_8_publication(
     NostrTransportEvent::new_unsigned_at(event.pubkey, event.kind, tags, event.content, timestamp)
 }
 
-async fn legacy_only_fixture() -> (
-    tempfile::TempDir,
-    MarmotApp,
-    AccountSummary,
-    Arc<MemberResolutionDirectoryFetcher>,
-) {
-    let (dir, app, mut accounts, fetcher) = member_resolution_fixture(1, false).await;
-    let account = accounts.remove(0);
-    let now = unix_now_seconds();
-    let mdk_0_8 = mdk_0_8_publication(
-        &account,
-        fresh_key_package_for_account(&app, &account, true).await,
-        "mdk-0-8",
-        now - 20,
-    );
-    let tagged = candidate(
-        &account,
-        fresh_key_package_for_account(&app, &account, true).await,
-        "tagged-legacy",
-        None,
-        now - 10,
-    );
-    let mut events = fetcher.events.lock().unwrap();
-    events.retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE);
-    events.extend([mdk_0_8, tagged]);
-    drop(events);
-    (dir, app, account, fetcher)
+fn legacy_only_fixture() -> impl Future<Output = MemberFixture> {
+    boxed(|| async {
+        let (dir, app, mut accounts, fetcher) = boxed(|| member_resolution_fixture(1, false)).await;
+        let account = accounts.remove(0);
+        let now = unix_now_seconds();
+        let mdk_0_8 = mdk_0_8_publication(
+            &account,
+            fresh_key_package_for_account(&app, &account, true).await,
+            "mdk-0-8",
+            now - 20,
+        );
+        let tagged = candidate(
+            &account,
+            fresh_key_package_for_account(&app, &account, true).await,
+            "tagged-legacy",
+            None,
+            now - 10,
+        );
+        let mut events = fetcher.events.lock().unwrap();
+        events.retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE);
+        events.extend([mdk_0_8, tagged]);
+        drop(events);
+
+        (dir, app, account, fetcher)
+    })
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4122,20 +3635,7 @@ async fn legacy_slots_never_select_or_mask_current_slots() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn availability_expired() {
     let (_root, app, accounts, fetcher) = member_resolution_fixture(1, false).await;
-    let owner = app
-        .account_home()
-        .create_account("availability-owner")
-        .unwrap();
-    app.directory()
-        .remember_directory_follow_list_for_test(
-            &owner.account_id_hex,
-            &nostr_directory::FetchedFollowList {
-                follows: vec![accounts[0].account_id_hex.clone()],
-                source_relays: Vec::new(),
-                created_at: 0,
-            },
-        )
-        .unwrap();
+    let owner = availability_owner(&app, &accounts[0]);
     let expired = package_expiring_at(&app, &accounts[0], unix_now_seconds() - 1, false);
     let mut publication = member_resolution_key_package_event(
         &accounts[0],
@@ -4143,32 +3643,14 @@ async fn availability_expired() {
     );
     publication.content = BASE64_STANDARD.encode(expired.bytes());
     publication.id = "ee".repeat(32);
-    fetcher
-        .events
-        .lock()
-        .unwrap()
-        .retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE);
+    clear_packages(&fetcher);
     fetcher.events.lock().unwrap().push(publication);
 
-    let status = app
-        .directory()
-        .refresh_follow_availability(&crate::directory_resources::directory_account(&owner))
-        .await
-        .unwrap();
+    let status = refresh_availability(&app, &owner).await;
     assert_eq!(status.ready, 0);
     assert_eq!(status.unknown, 1);
-    let page = app
-        .directory()
-        .follow_availability_page(
-            &crate::directory_resources::directory_account(&owner),
-            None,
-            100,
-        )
-        .unwrap();
-    assert_eq!(
-        page.rows[0].state,
-        nostr_directory::FollowAvailabilityState::Unknown
-    );
+    let page = availability_page(&app, &owner);
+    assert_eq!(page.rows[0].state, FollowAvailabilityState::Unknown);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4177,20 +3659,7 @@ async fn availability_obsolete_only() {
     let now = unix_now_seconds();
     let clock = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(now));
     app.inner_mut().directory_test_clock = Some(clock.clone());
-    let owner = app
-        .account_home()
-        .create_account("availability-owner")
-        .unwrap();
-    app.directory()
-        .remember_directory_follow_list_for_test(
-            &owner.account_id_hex,
-            &nostr_directory::FetchedFollowList {
-                follows: vec![account.account_id_hex.clone()],
-                source_relays: Vec::new(),
-                created_at: 0,
-            },
-        )
-        .unwrap();
+    let owner = availability_owner(&app, &account);
 
     let (entered, release) = fetcher.hold_fetches();
     let task_app = app.clone();
@@ -4210,19 +3679,9 @@ async fn availability_obsolete_only() {
     assert_eq!(status.not_found, 1, "{status:?}");
     assert_eq!(
         selection_availability_states(&app, &owner)[&account.account_id_hex],
-        nostr_directory::FollowAvailabilityState::NotFound
+        FollowAvailabilityState::NotFound
     );
-    let checked_at = app
-        .directory()
-        .follow_availability_page(
-            &crate::directory_resources::directory_account(&owner),
-            None,
-            100,
-        )
-        .unwrap()
-        .rows[0]
-        .checked_at
-        .unwrap();
+    let checked_at = availability_page(&app, &owner).rows[0].checked_at.unwrap();
     app.shared_storage()
         .unwrap()
         .put_public_key_package_replacement(&storage_sqlite::PublicKeyPackageReplacementRecord {
@@ -4235,7 +3694,7 @@ async fn availability_obsolete_only() {
         .unwrap();
     assert_eq!(
         selection_availability_states(&app, &owner)[&account.account_id_hex],
-        nostr_directory::FollowAvailabilityState::Unknown,
+        FollowAvailabilityState::Unknown,
         "evidence written at the completion second invalidates the negative"
     );
 }
@@ -4243,20 +3702,7 @@ async fn availability_obsolete_only() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn availability_multi_slot() {
     let (_root, app, accounts, fetcher) = member_resolution_fixture(1, false).await;
-    let owner = app
-        .account_home()
-        .create_account("availability-owner")
-        .unwrap();
-    app.directory()
-        .remember_directory_follow_list_for_test(
-            &owner.account_id_hex,
-            &nostr_directory::FetchedFollowList {
-                follows: vec![accounts[0].account_id_hex.clone()],
-                source_relays: Vec::new(),
-                created_at: 0,
-            },
-        )
-        .unwrap();
+    let owner = availability_owner(&app, &accounts[0]);
     let last_resort = package_expiring_at(&app, &accounts[0], unix_now_seconds() + 3_000, true);
     let mut publication = member_resolution_key_package_event(&accounts[0], last_resort);
     publication.id = "bb".repeat(32);
@@ -4279,23 +3725,12 @@ async fn availability_multi_slot() {
     };
     assert_eq!(selected.value.len(), 1);
 
-    let status = app
-        .directory()
-        .refresh_follow_availability(&crate::directory_resources::directory_account(&owner))
-        .await
-        .unwrap();
+    let status = refresh_availability(&app, &owner).await;
     assert_eq!(status.ready, 1, "{status:?}");
-    let page = app
-        .directory()
-        .follow_availability_page(
-            &crate::directory_resources::directory_account(&owner),
-            None,
-            100,
-        )
-        .unwrap();
+    let page = availability_page(&app, &owner);
     assert_eq!(
         page.rows[0].state,
-        nostr_directory::FollowAvailabilityState::Ready,
+        FollowAvailabilityState::Ready,
         "a newer last-resort publication must not hide the preferred slot"
     );
 }
@@ -4303,48 +3738,20 @@ async fn availability_multi_slot() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn availability_fenced_first_slot_uses_alternative() {
     let (_root, app, accounts, fetcher) = member_resolution_fixture(1, false).await;
-    let owner = app
-        .account_home()
-        .create_account("availability-owner")
-        .unwrap();
-    app.directory()
-        .remember_directory_follow_list_for_test(
-            &owner.account_id_hex,
-            &nostr_directory::FetchedFollowList {
-                follows: vec![accounts[0].account_id_hex.clone()],
-                source_relays: Vec::new(),
-                created_at: 0,
-            },
-        )
-        .unwrap();
-    let first = fetcher
-        .events
-        .lock()
-        .unwrap()
-        .iter()
-        .find(|event| event.kind == KIND_MARMOT_KEY_PACKAGE)
-        .unwrap()
-        .clone();
-    let mut second = member_resolution_key_package_event(
-        &accounts[0],
-        device_package(&app, &accounts[0], false),
+    let owner = availability_owner(&app, &accounts[0]);
+    let first = first_event(&fetcher.events.lock().unwrap(), KIND_MARMOT_KEY_PACKAGE).clone();
+    let account = &accounts[0];
+    let second = signed(
+        &app,
+        account,
+        candidate(
+            account,
+            device_package(&app, account, false),
+            "second-slot",
+            None,
+            first.created_at.saturating_sub(1),
+        ),
     );
-    second.tags.iter_mut().find(|tag| tag[0] == "d").unwrap()[1] = "second-slot".into();
-    let second = EventBuilder::new(
-        Kind::Custom(KIND_MARMOT_KEY_PACKAGE as u16),
-        second.content.clone(),
-    )
-    .tags(second.tags.into_iter().map(|tag| Tag::parse(tag).unwrap()))
-    .custom_created_at(NostrTimestamp::from_secs(
-        first.created_at.saturating_sub(1),
-    ))
-    .finalize(
-        &app.account_home()
-            .load_signing_keys(&accounts[0].label)
-            .unwrap(),
-    )
-    .unwrap();
-    let second = NostrTransportEvent::from_nostr_event(&second).unwrap();
     let second_id = second.id.clone();
     fetcher.events.lock().unwrap().push(second);
     let now = unix_now_seconds();
@@ -4359,24 +3766,10 @@ async fn availability_fenced_first_slot_uses_alternative() {
         })
         .unwrap();
 
-    let status = app
-        .directory()
-        .refresh_follow_availability(&crate::directory_resources::directory_account(&owner))
-        .await
-        .unwrap();
+    let status = refresh_availability(&app, &owner).await;
     assert_eq!(status.ready, 1, "{status:?}");
-    let page = app
-        .directory()
-        .follow_availability_page(
-            &crate::directory_resources::directory_account(&owner),
-            None,
-            100,
-        )
-        .unwrap();
-    assert_eq!(
-        page.rows[0].state,
-        nostr_directory::FollowAvailabilityState::Ready
-    );
+    let page = availability_page(&app, &owner);
+    assert_eq!(page.rows[0].state, FollowAvailabilityState::Ready);
     assert_eq!(
         page.rows[0].key_package_event_id.as_deref(),
         Some(second_id.as_str())
@@ -4386,49 +3779,19 @@ async fn availability_fenced_first_slot_uses_alternative() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn availability_recovery_stays_bounded() {
     let (_root, app, accounts, fetcher) = member_resolution_fixture(1, false).await;
-    let owner = app
-        .account_home()
-        .create_account("availability-owner")
-        .unwrap();
-    app.directory()
-        .remember_directory_follow_list_for_test(
-            &owner.account_id_hex,
-            &nostr_directory::FetchedFollowList {
-                follows: vec![accounts[0].account_id_hex.clone()],
-                source_relays: Vec::new(),
-                created_at: 0,
-            },
-        )
-        .unwrap();
+    let owner = availability_owner(&app, &accounts[0]);
 
-    let omitted = fetcher
-        .events
-        .lock()
-        .unwrap()
-        .iter()
-        .find(|event| event.kind == KIND_MARMOT_KEY_PACKAGE)
-        .unwrap()
-        .clone();
+    let omitted = first_event(&fetcher.events.lock().unwrap(), KIND_MARMOT_KEY_PACKAGE).clone();
     for event in fetcher.events.lock().unwrap().iter_mut() {
-        if event.kind == transport_nostr_adapter::KIND_NIP65_RELAY_LIST
-            && event.pubkey == accounts[0].account_id_hex
-        {
+        if event.kind == KIND_NIP65_RELAY_LIST && event.pubkey == accounts[0].account_id_hex {
             event.tags = (0..20)
                 .map(|index| vec!["r".into(), format!("wss://outbox-{index}.example")])
                 .collect();
         }
     }
-    let relay_list = fetcher
-        .events
-        .lock()
-        .unwrap()
-        .iter()
-        .find(|event| event.kind == transport_nostr_adapter::KIND_NIP65_RELAY_LIST)
-        .unwrap()
-        .clone();
+    let relay_list = first_event(&fetcher.events.lock().unwrap(), KIND_NIP65_RELAY_LIST).clone();
     fetcher.events.lock().unwrap().retain(|event| {
-        event.kind != KIND_MARMOT_KEY_PACKAGE
-            && event.kind != transport_nostr_adapter::KIND_NIP65_RELAY_LIST
+        event.kind != KIND_MARMOT_KEY_PACKAGE && event.kind != KIND_NIP65_RELAY_LIST
     });
     {
         let mut by_endpoint = fetcher.events_by_endpoint.lock().unwrap();
@@ -4439,11 +3802,7 @@ async fn availability_recovery_stays_bounded() {
         by_endpoint.insert("wss://outbox-4.example".into(), vec![omitted]);
     }
 
-    let status = app
-        .directory()
-        .refresh_follow_availability(&crate::directory_resources::directory_account(&owner))
-        .await
-        .unwrap();
+    let status = refresh_availability(&app, &owner).await;
     assert_eq!(status.unknown, 1, "{status:?}");
     assert_eq!(status.not_found, 0, "{status:?}");
     let requests = fetcher.requests.lock().unwrap();
@@ -4455,17 +3814,10 @@ async fn availability_recovery_stays_bounded() {
     );
     drop(requests);
 
-    let page = app
-        .directory()
-        .follow_availability_page(
-            &crate::directory_resources::directory_account(&owner),
-            None,
-            100,
-        )
-        .unwrap();
+    let page = availability_page(&app, &owner);
     assert_eq!(
         page.rows[0].state,
-        nostr_directory::FollowAvailabilityState::Unknown,
+        FollowAvailabilityState::Unknown,
         "a package on an omitted relay cannot support a clean negative"
     );
 }
@@ -4480,32 +3832,15 @@ async fn availability_discovery_is_bounded() {
             .collect(),
     )
     .await;
-    let owner = app
-        .account_home()
-        .create_account("availability-owner")
-        .unwrap();
-    app.directory()
-        .remember_directory_follow_list_for_test(
-            &owner.account_id_hex,
-            &nostr_directory::FetchedFollowList {
-                follows: vec![accounts[0].account_id_hex.clone()],
-                source_relays: Vec::new(),
-                created_at: 0,
-            },
-        )
-        .unwrap();
-    let status = app
-        .directory()
-        .refresh_follow_availability(&crate::directory_resources::directory_account(&owner))
-        .await
-        .unwrap();
+    let owner = availability_owner(&app, &accounts[0]);
+    let status = refresh_availability(&app, &owner).await;
     assert_eq!(status.ready, 1, "{status:?}");
     let requests = fetcher.requests.lock().unwrap();
     assert!(requests.iter().any(|request| {
         request
             .queries
             .iter()
-            .any(|query| query.kind == transport_nostr_adapter::KIND_NIP65_RELAY_LIST)
+            .any(|query| query.kind == KIND_NIP65_RELAY_LIST)
     }));
     assert!(
         requests.iter().all(|request| request.endpoints.len()
@@ -4522,23 +3857,10 @@ async fn availability_unusable_cached_route_rediscovers() {
         .create_account("availability-owner")
         .unwrap();
     let account = &accounts[0];
-    let mut relay_list = fetcher
-        .events
-        .lock()
-        .unwrap()
-        .iter()
-        .find(|event| event.kind == transport_nostr_adapter::KIND_NIP65_RELAY_LIST)
-        .unwrap()
-        .clone();
+    let mut relay_list =
+        first_event(&fetcher.events.lock().unwrap(), KIND_NIP65_RELAY_LIST).clone();
     relay_list.tags = vec![vec!["r".into(), "ws://127.0.0.1:9999".into()]];
-    let package = fetcher
-        .events
-        .lock()
-        .unwrap()
-        .iter()
-        .find(|event| event.kind == KIND_MARMOT_KEY_PACKAGE)
-        .unwrap()
-        .clone();
+    let package = first_event(&fetcher.events.lock().unwrap(), KIND_MARMOT_KEY_PACKAGE).clone();
     *fetcher.events.lock().unwrap() = vec![relay_list.clone()];
     app.directory()
         .fetch_account_relay_list_status_for_account_id(&account.account_id_hex, Vec::new())
@@ -4552,21 +3874,8 @@ async fn availability_unusable_cached_route_rediscovers() {
         by_endpoint.insert("wss://directory.example".into(), vec![relay_list]);
         by_endpoint.insert("wss://usable.example".into(), vec![package]);
     }
-    app.directory()
-        .remember_directory_follow_list_for_test(
-            &owner.account_id_hex,
-            &nostr_directory::FetchedFollowList {
-                follows: vec![account.account_id_hex.clone()],
-                source_relays: Vec::new(),
-                created_at: 0,
-            },
-        )
-        .unwrap();
-    let status = app
-        .directory()
-        .refresh_follow_availability(&crate::directory_resources::directory_account(&owner))
-        .await
-        .unwrap();
+    remember_follows(&app, &owner, vec![account.account_id_hex.clone()]);
+    let status = refresh_availability(&app, &owner).await;
     assert_eq!(status.ready, 1, "{status:?}");
 }
 
@@ -4577,32 +3886,16 @@ async fn availability_live_deletions_are_fenced() {
         .account_home()
         .create_account("availability-live-delete-owner")
         .unwrap();
-    app.directory()
-        .remember_directory_follow_list_for_test(
-            &owner.account_id_hex,
-            &nostr_directory::FetchedFollowList {
-                follows: accounts
-                    .iter()
-                    .map(|account| account.account_id_hex.clone())
-                    .collect(),
-                source_relays: Vec::new(),
-                created_at: 0,
-            },
-        )
-        .unwrap();
-    app.directory()
-        .refresh_follow_availability(&crate::directory_resources::directory_account(&owner))
-        .await
-        .unwrap();
-    let rows = app
-        .directory()
-        .follow_availability_page(
-            &crate::directory_resources::directory_account(&owner),
-            None,
-            100,
-        )
-        .unwrap()
-        .rows;
+    remember_follows(
+        &app,
+        &owner,
+        accounts
+            .iter()
+            .map(|account| account.account_id_hex.clone())
+            .collect(),
+    );
+    refresh_availability(&app, &owner).await;
+    let rows = availability_page(&app, &owner).rows;
     let selected = |index: usize| {
         rows.iter()
             .find(|row| row.account_id_hex == accounts[index].account_id_hex)
@@ -4642,7 +3935,7 @@ async fn availability_live_deletions_are_fenced() {
     for account in accounts {
         assert_eq!(
             states[&account.account_id_hex],
-            nostr_directory::FollowAvailabilityState::Unknown
+            FollowAvailabilityState::Unknown
         );
     }
 }
@@ -4650,53 +3943,23 @@ async fn availability_live_deletions_are_fenced() {
 #[tokio::test]
 async fn availability_deleted_stays_not_found() {
     let (_root, app, accounts, fetcher) = member_resolution_fixture(1, false).await;
-    let owner = app
-        .account_home()
-        .create_account("availability-owner")
-        .unwrap();
-    app.directory()
-        .remember_directory_follow_list_for_test(
-            &owner.account_id_hex,
-            &nostr_directory::FetchedFollowList {
-                follows: vec![accounts[0].account_id_hex.clone()],
-                source_relays: Vec::new(),
-                created_at: 0,
-            },
-        )
-        .unwrap();
-    app.directory()
-        .refresh_follow_availability(&crate::directory_resources::directory_account(&owner))
-        .await
-        .unwrap();
+    let owner = availability_owner(&app, &accounts[0]);
+    refresh_availability(&app, &owner).await;
 
-    let selected = app
-        .directory()
-        .follow_availability_page(
-            &crate::directory_resources::directory_account(&owner),
-            None,
-            100,
-        )
-        .unwrap()
-        .rows[0]
+    let selected = availability_page(&app, &owner).rows[0]
         .key_package_event_id
         .clone()
         .unwrap();
-    let deletion = signed_deletion(
+    let deletion = delete_publication(
         &app,
         &accounts[0],
-        vec![
-            vec!["e".into(), selected.clone()],
-            vec!["k".into(), KIND_MARMOT_KEY_PACKAGE.to_string()],
-        ],
+        selected.clone(),
         unix_now_seconds() + 10,
     );
     fetcher.events.lock().unwrap().push(deletion.clone());
     app.directory()
         .reset_availability_for_test(&owner.account_id_hex);
-    app.directory()
-        .refresh_follow_availability(&crate::directory_resources::directory_account(&owner))
-        .await
-        .unwrap();
+    refresh_availability(&app, &owner).await;
     let shared_revision = app
         .shared_storage()
         .unwrap()
@@ -4712,7 +3975,7 @@ async fn availability_deleted_stays_not_found() {
     assert_eq!(stored_revision, shared_revision);
     assert_eq!(
         selection_availability_states(&app, &owner)[&accounts[0].account_id_hex],
-        nostr_directory::FollowAvailabilityState::NotFound
+        FollowAvailabilityState::NotFound
     );
 
     app.directory()
@@ -4723,7 +3986,7 @@ async fn availability_deleted_stays_not_found() {
         .unwrap();
     assert_eq!(
         selection_availability_states(&app, &owner)[&accounts[0].account_id_hex],
-        nostr_directory::FollowAvailabilityState::NotFound,
+        FollowAvailabilityState::NotFound,
         "replaying the same deletion must not invalidate the negative"
     );
 
@@ -4735,83 +3998,85 @@ async fn availability_deleted_stays_not_found() {
     app.drop_account_caches(&owner.label);
     app.directory()
         .reset_availability_for_test(&owner.account_id_hex);
-    app.directory()
-        .refresh_follow_availability(&crate::directory_resources::directory_account(&owner))
-        .await
-        .unwrap();
+    refresh_availability(&app, &owner).await;
     assert_eq!(
         selection_availability_states(&app, &owner)[&accounts[0].account_id_hex],
-        nostr_directory::FollowAvailabilityState::Unknown,
+        FollowAvailabilityState::Unknown,
         "a stale relay cannot resurrect a deleted package"
     );
 }
 
-fn suite_key_package_event(
-    app: &MarmotApp,
-    account: &AccountSummary,
-    suite: openmls::prelude::Ciphersuite,
-    advertised_ciphersuites: &[openmls::prelude::Ciphersuite],
-    slot_hex: &str,
+const CLASSICAL: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
+const PQ: Ciphersuite = Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
+const BOTH: &[Ciphersuite] = &[CLASSICAL, PQ];
+
+fn suite_slots(primary: cgka_traits::app_components::DeviceSlotId) -> (String, String) {
+    (
+        hex::encode(primary),
+        cgka_traits::derive_suite_slot_hex(&primary, u16::from(PQ)),
+    )
+}
+
+fn shared_relay_lists(account: &AccountSummary, at: u64) -> [NostrTransportEvent; 2] {
+    [
+        (KIND_NIP65_RELAY_LIST, "r"),
+        (KIND_MARMOT_INBOX_RELAY_LIST, "relay"),
+    ]
+    .map(|(kind, tag)| {
+        NostrTransportEvent::new_unsigned_at(
+            account.account_id_hex.clone(),
+            kind,
+            vec![vec![tag.into(), "wss://shared.example".into()]],
+            String::new(),
+            at,
+        )
+    })
+}
+
+pub(super) fn signed_leaf_extensions(
+    keys: &Keys,
+    account_bytes: &[u8],
+    signature_key: &[u8],
+    suite: Ciphersuite,
     created_at: u64,
-    last_resort: bool,
-) -> NostrTransportEvent {
+    mut advertised: std::collections::BTreeSet<u16>,
+) -> Extensions<LeafNode> {
     use cgka_engine::account_identity_proof::{
         AccountIdentityProofRequest, AccountIdentityProofSigner, account_identity_proof_component,
     };
     use cgka_traits::app_components::{
-        ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, APP_COMPONENTS_COMPONENT_ID,
-        PRIVATE_USE_APP_COMPONENT_ID_START, SAFE_AAD_COMPONENT_ID, default_group_components,
+        ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, APP_COMPONENTS_COMPONENT_ID, SAFE_AAD_COMPONENT_ID,
         encode_components_list,
     };
-    use cgka_traits::group::ProtocolProfile;
+
     use nostr::prelude::FinalizeEvent;
     use openmls::extensions::{AppDataDictionary, AppDataDictionaryExtension, Extension};
-    use openmls::prelude::{
-        BasicCredential, Capabilities, CredentialType, CredentialWithKey, ExtensionType,
-        Extensions, KeyPackage as MlsKeyPackage, Lifetime, MlsMessageOut, OpenMlsProvider as _,
-        ProposalType,
-    };
-    use openmls_basic_credential::SignatureKeyPair;
-    use openmls_rust_crypto::OpenMlsRustCrypto;
-    use std::collections::BTreeSet;
-    use tls_codec::Serialize as _;
-    use transport_nostr_adapter::NostrKeyPackagePublication;
 
-    struct AccountHomeProofSigner(nostr::prelude::Keys);
-    impl AccountIdentityProofSigner for AccountHomeProofSigner {
+    use std::collections::BTreeSet;
+    struct AccountHomeProofSigner<'a>(&'a Keys);
+    impl AccountIdentityProofSigner for AccountHomeProofSigner<'_> {
         fn sign_account_identity_proof(
             &self,
             request: &AccountIdentityProofRequest,
         ) -> Result<[u8; 64], String> {
             Ok(request
                 .proof_event()?
-                .finalize(&self.0)
+                .finalize(self.0)
                 .map_err(|e| e.to_string())?
                 .sig
                 .to_bytes())
         }
     }
 
-    let keys = app
-        .account_home()
-        .load_signing_keys(&account.label)
-        .unwrap();
-    let proof_signer = AccountHomeProofSigner(keys);
-    let account_bytes = hex::decode(&account.account_id_hex).unwrap();
-    let crypto = OpenMlsRustCrypto::default();
-    let kp_signer =
-        SignatureKeyPair::generate(crypto.crypto(), suite.signature_algorithm()).unwrap();
     let proof = account_identity_proof_component(
-        &account_bytes,
-        kp_signer.public(),
+        account_bytes,
+        signature_key,
         suite,
         suite.signature_algorithm(),
         created_at,
-        &proof_signer,
+        &AccountHomeProofSigner(keys),
     )
     .unwrap();
-
-    let mut advertised: BTreeSet<u16> = default_group_components().into_iter().collect();
     advertised.insert(APP_COMPONENTS_COMPONENT_ID);
     advertised.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID);
     let mut dict = AppDataDictionary::new();
@@ -4824,11 +4089,46 @@ fn suite_key_package_event(
         encode_components_list(&BTreeSet::new()),
     );
     dict.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, proof);
-    let leaf_extensions = Extensions::from_vec(vec![Extension::AppDataDictionary(
+    Extensions::from_vec(vec![Extension::AppDataDictionary(
         AppDataDictionaryExtension::new(dict),
     )])
-    .unwrap();
+    .unwrap()
+}
 
+fn suite_key_package_event(
+    app: &MarmotApp,
+    account: &AccountSummary,
+    suite: openmls::prelude::Ciphersuite,
+    advertised_ciphersuites: &[openmls::prelude::Ciphersuite],
+    slot_hex: &str,
+    created_at: u64,
+    last_resort: bool,
+) -> NostrTransportEvent {
+    use cgka_traits::app_components::default_group_components;
+    use cgka_traits::group::ProtocolProfile;
+    use openmls::prelude::{
+        BasicCredential, Capabilities, CredentialType, CredentialWithKey, ExtensionType,
+        KeyPackage as MlsKeyPackage, Lifetime, MlsMessageOut, OpenMlsProvider as _, ProposalType,
+    };
+    use openmls_basic_credential::SignatureKeyPair;
+    use openmls_rust_crypto::OpenMlsRustCrypto;
+    use tls_codec::Serialize as _;
+    let keys = app
+        .account_home()
+        .load_signing_keys(&account.label)
+        .unwrap();
+    let account_bytes = hex::decode(&account.account_id_hex).unwrap();
+    let crypto = OpenMlsRustCrypto::default();
+    let kp_signer =
+        SignatureKeyPair::generate(crypto.crypto(), suite.signature_algorithm()).unwrap();
+    let leaf_extensions = signed_leaf_extensions(
+        &keys,
+        &account_bytes,
+        kp_signer.public(),
+        suite,
+        created_at,
+        default_group_components(),
+    );
     let caps = Capabilities::new(
         None,
         Some(advertised_ciphersuites),
@@ -4849,7 +4149,7 @@ fn suite_key_package_event(
             &crypto,
             &kp_signer.signer(crypto.crypto()),
             CredentialWithKey {
-                credential: BasicCredential::new(account_bytes.clone()).into(),
+                credential: BasicCredential::new(account_bytes).into(),
                 signature_key: kp_signer.public().into(),
             },
         )
@@ -4858,82 +4158,31 @@ fn suite_key_package_event(
         .tls_serialize_detached()
         .unwrap();
     let kp = KeyPackage::new(kp_bytes).with_protocol_profile(ProtocolProfile::Current);
-    let meta = cgka_engine::key_package::key_package_metadata(&kp).unwrap();
-    let publication = NostrKeyPackagePublication {
-        client_name: None,
-        account_id: MemberId::new(account_bytes),
-        key_package: kp,
-        key_package_slot_id: slot_hex.to_owned(),
-        key_package_ref: meta.key_package_ref_hex,
-        mls_ciphersuite: format!("0x{:04x}", meta.ciphersuite),
-        mls_extensions: meta
-            .mls_extensions
-            .iter()
-            .map(|id| format!("0x{id:04x}"))
-            .collect(),
-        mls_proposals: meta
-            .mls_proposals
-            .iter()
-            .map(|id| format!("0x{id:04x}"))
-            .collect(),
-        app_components: meta
-            .app_components
-            .iter()
-            .copied()
-            .filter(|id| *id >= PRIVATE_USE_APP_COMPONENT_ID_START)
-            .map(|id| format!("0x{id:04x}"))
-            .collect(),
-        publish_endpoints: vec![TransportEndpoint("wss://shared.example".into())],
-    };
-    let unsigned = publication.to_event_at(created_at).unwrap();
-    signed(app, account, unsigned)
+    let publication = super::key_package_inventory::slot_publication(
+        &account.account_id_hex,
+        kp,
+        slot_hex.to_owned(),
+        "wss://shared.example",
+    );
+    signed(app, account, publication.to_event_at(created_at).unwrap())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn multi_suite_logical_device_dedup_selects_one_candidate_per_device() {
-    use openmls::prelude::Ciphersuite;
-
     let (_dir, app, accounts, _) = member_resolution_fixture(1, false).await;
     let bob = &accounts[0];
     let now = unix_now_seconds();
     let stale_at = now - KEY_PACKAGE_FRESHNESS.as_secs() - 60;
-    let suite_c = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
-    let suite_pq = Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
 
-    let d_p: cgka_traits::app_components::DeviceSlotId = [0x11; 32];
-    let d_p_hex = hex::encode(d_p);
-    let d_s_hex = cgka_traits::derive_suite_slot_hex(&d_p, u16::from(suite_pq));
+    let (d_p_hex, d_s_hex) = suite_slots([0x11; 32]);
     let d_other_hex = hex::encode([0x22; 32]);
 
     // All fresh across two logical devices: paired `d_p`/`d_s` collapse to `d_s`
     // (newest) while the second device `d_other` stays an independent candidate.
-    let kp_p_fresh = suite_key_package_event(
-        &app,
-        bob,
-        suite_c,
-        &[suite_c, suite_pq],
-        &d_p_hex,
-        now - 20,
-        true,
-    );
-    let kp_s_newer = suite_key_package_event(
-        &app,
-        bob,
-        suite_pq,
-        &[suite_c, suite_pq],
-        &d_s_hex,
-        now,
-        true,
-    );
-    let kp_other_device = suite_key_package_event(
-        &app,
-        bob,
-        suite_c,
-        &[suite_c, suite_pq],
-        &d_other_hex,
-        now - 10,
-        true,
-    );
+    let kp_p_fresh = suite_key_package_event(&app, bob, CLASSICAL, BOTH, &d_p_hex, now - 20, true);
+    let kp_s_newer = suite_key_package_event(&app, bob, PQ, BOTH, &d_s_hex, now, true);
+    let kp_other_device =
+        suite_key_package_event(&app, bob, CLASSICAL, BOTH, &d_other_hex, now - 10, true);
     assert_eq!(
         selected(&app, bob, &[&kp_p_fresh, &kp_s_newer, &kp_other_device]),
         ids(&[&kp_s_newer, &kp_other_device]),
@@ -4943,15 +4192,8 @@ async fn multi_suite_logical_device_dedup_selects_one_candidate_per_device() {
     // Non-last-resort stale primary sorts BEFORE last-resort fresh secondary, yet
     // freshness filtering (`has_fresh`) must keep `d_s` rather than dropping the
     // logical device when the stale primary sorts first.
-    let kp_p_stale_non_last_resort = suite_key_package_event(
-        &app,
-        bob,
-        suite_c,
-        &[suite_c, suite_pq],
-        &d_p_hex,
-        stale_at,
-        false,
-    );
+    let kp_p_stale_non_last_resort =
+        suite_key_package_event(&app, bob, CLASSICAL, BOTH, &d_p_hex, stale_at, false);
     assert_eq!(
         selected(&app, bob, &[&kp_p_stale_non_last_resort, &kp_s_newer]),
         ids(&[&kp_s_newer]),
@@ -4963,24 +4205,18 @@ async fn multi_suite_logical_device_dedup_selects_one_candidate_per_device() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unadvertised_derived_secondary_does_not_pair_or_eclipse_primary() {
-    use openmls::prelude::Ciphersuite;
-
     let (_dir, app, accounts, _) = member_resolution_fixture(2, false).await;
     let alice = &accounts[0];
     let bob = &accounts[1];
     let now = unix_now_seconds();
-    let suite_c = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
-    let suite_pq = Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
 
-    let d_p: cgka_traits::app_components::DeviceSlotId = [0x33; 32];
-    let d_p_hex = hex::encode(d_p);
-    let d_s_hex = cgka_traits::derive_suite_slot_hex(&d_p, u16::from(suite_pq));
+    let (d_p_hex, d_s_hex) = suite_slots([0x33; 32]);
 
     // Primary advertises only 0x0001, so a newer 0x0020 publication at `derive_suite_slot(d_p, 0x0020)`
     // must NOT pair with `d_p` or suppress `d_p` under unparameterized selection.
     let kp_p_classical_only =
-        suite_key_package_event(&app, bob, suite_c, &[suite_c], &d_p_hex, now - 10, true);
-    let kp_s_rogue = suite_key_package_event(&app, bob, suite_pq, &[suite_pq], &d_s_hex, now, true);
+        suite_key_package_event(&app, bob, CLASSICAL, &[CLASSICAL], &d_p_hex, now - 10, true);
+    let kp_s_rogue = suite_key_package_event(&app, bob, PQ, &[PQ], &d_s_hex, now, true);
     let picked = selected(&app, bob, &[&kp_p_classical_only, &kp_s_rogue]);
     assert_eq!(
         picked,
@@ -4988,28 +4224,11 @@ async fn unadvertised_derived_secondary_does_not_pair_or_eclipse_primary() {
         "unadvertised secondary slot must remain an independent candidate and never eclipse d_p"
     );
 
-    let req_0001 = client_on_app_relay_plane(&app, &alice.label)
-        .await
-        .runtime
-        .create_key_package_requirements(&cgka_traits::engine::CreateGroupRequest {
-            name: "classical".into(),
-            description: String::new(),
-            members: Vec::new(),
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
-        .unwrap();
-    let records = vec![
-        RelayEventRecord {
-            event: kp_p_classical_only.clone(),
-            endpoints: vec![],
-        },
-        RelayEventRecord {
-            event: kp_s_rogue,
-            endpoints: vec![],
-        },
-    ];
+    let req_0001 = creation_requirements(&app, &alice.label, "classical", Vec::new()).await;
+    let records = [kp_p_classical_only.clone(), kp_s_rogue].map(|event| RelayEventRecord {
+        event,
+        endpoints: vec![],
+    });
     let filtered = select_key_packages_from_records(
         &bob.account_id_hex,
         &records,
@@ -5028,8 +4247,6 @@ async fn unadvertised_derived_secondary_does_not_pair_or_eclipse_primary() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn primary_a_tag_deletion_propagates_to_derived_secondary_across_selectors() {
-    use openmls::prelude::Ciphersuite;
-
     let (_dir, app, accounts, _) = member_resolution_fixture(2, false).await;
     let alice = &accounts[0];
     let bob = &accounts[1];
@@ -5037,27 +4254,18 @@ async fn primary_a_tag_deletion_propagates_to_derived_secondary_across_selectors
     let t_old = now - 30;
     let t_del = now - 20;
     let t_new = now - 10;
-    let suite_pq = Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
 
-    let d_p: cgka_traits::app_components::DeviceSlotId = [0x44; 32];
-    let d_p_hex = hex::encode(d_p);
-    let d_s_hex = cgka_traits::derive_suite_slot_hex(&d_p, u16::from(suite_pq));
+    let (d_p_hex, d_s_hex) = suite_slots([0x44; 32]);
 
-    let kp_s_old = suite_key_package_event(&app, bob, suite_pq, &[suite_pq], &d_s_hex, t_old, true);
-    let kp_s_new = suite_key_package_event(&app, bob, suite_pq, &[suite_pq], &d_s_hex, t_new, true);
+    let kp_s_old = suite_key_package_event(&app, bob, PQ, &[PQ], &d_s_hex, t_old, true);
+    let kp_s_new = suite_key_package_event(&app, bob, PQ, &[PQ], &d_s_hex, t_new, true);
     let deletion_primary = signed_deletion(&app, bob, vec![slot_address(bob, &d_p_hex)], t_del);
 
     let freshness = app.directory().directory_freshness_for_test();
-    let old_records = vec![
-        RelayEventRecord {
-            event: kp_s_old.clone(),
-            endpoints: vec![],
-        },
-        RelayEventRecord {
-            event: deletion_primary.clone(),
-            endpoints: vec![],
-        },
-    ];
+    let old_records = [kp_s_old, deletion_primary.clone()].map(|event| RelayEventRecord {
+        event,
+        endpoints: vec![],
+    });
     assert!(
         select_key_packages_from_records(&bob.account_id_hex, &old_records, freshness, None)
             .unwrap()
@@ -5066,18 +4274,7 @@ async fn primary_a_tag_deletion_propagates_to_derived_secondary_across_selectors
         "primary address deletion must cascade to derived secondary before t_del"
     );
 
-    let req_0001 = client_on_app_relay_plane(&app, &alice.label)
-        .await
-        .runtime
-        .create_key_package_requirements(&cgka_traits::engine::CreateGroupRequest {
-            name: "classical".into(),
-            description: String::new(),
-            members: Vec::new(),
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
-        .unwrap();
+    let req_0001 = creation_requirements(&app, &alice.label, "classical", Vec::new()).await;
     let typed = select_key_packages_from_records(
         &bob.account_id_hex,
         &old_records,
@@ -5102,16 +4299,10 @@ async fn primary_a_tag_deletion_propagates_to_derived_secondary_across_selectors
     assert!(slots.current_slots.is_empty());
 
     // Newer derived secondary published strictly after t_del survives.
-    let new_records = vec![
-        RelayEventRecord {
-            event: kp_s_new.clone(),
-            endpoints: vec![],
-        },
-        RelayEventRecord {
-            event: deletion_primary,
-            endpoints: vec![],
-        },
-    ];
+    let new_records = [kp_s_new.clone(), deletion_primary].map(|event| RelayEventRecord {
+        event,
+        endpoints: vec![],
+    });
     let selected_new =
         select_key_packages_from_records(&bob.account_id_hex, &new_records, freshness, None)
             .unwrap();
@@ -5123,24 +4314,17 @@ async fn primary_a_tag_deletion_propagates_to_derived_secondary_across_selectors
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn primary_address_deletion_barrier_fences_cached_and_fetched_derived_secondary() {
-    use openmls::prelude::Ciphersuite;
-
     let (_dir, app, _, fetcher) = member_resolution_fixture(0, false).await;
     let bob = app.account_home().create_account("bob").unwrap();
     let now = unix_now_seconds();
     let t_old = now - 30;
     let t_del = now - 20;
     let t_new = now - 10;
-    let suite_pq = Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
 
-    let d_p: cgka_traits::app_components::DeviceSlotId = [0x55; 32];
-    let d_p_hex = hex::encode(d_p);
-    let d_s_hex = cgka_traits::derive_suite_slot_hex(&d_p, u16::from(suite_pq));
+    let (d_p_hex, d_s_hex) = suite_slots([0x55; 32]);
 
-    let kp_s_old =
-        suite_key_package_event(&app, &bob, suite_pq, &[suite_pq], &d_s_hex, t_old, true);
-    let kp_s_new =
-        suite_key_package_event(&app, &bob, suite_pq, &[suite_pq], &d_s_hex, t_new, true);
+    let kp_s_old = suite_key_package_event(&app, &bob, PQ, &[PQ], &d_s_hex, t_old, true);
+    let kp_s_new = suite_key_package_event(&app, &bob, PQ, &[PQ], &d_s_hex, t_new, true);
 
     let fetched_s_old = nostr_directory::key_package_from_record(RelayEventRecord {
         event: kp_s_old.clone(),
@@ -5180,20 +4364,7 @@ async fn primary_address_deletion_barrier_fences_cached_and_fetched_derived_seco
         "primary address-deletion barrier must invalidate cached derived secondary at read time"
     );
 
-    let nip65 = NostrTransportEvent::new_unsigned_at(
-        bob.account_id_hex.clone(),
-        KIND_NIP65_RELAY_LIST,
-        vec![vec!["r".into(), "wss://shared.example".into()]],
-        String::new(),
-        t_old,
-    );
-    let inbox = NostrTransportEvent::new_unsigned_at(
-        bob.account_id_hex.clone(),
-        KIND_MARMOT_INBOX_RELAY_LIST,
-        vec![vec!["relay".into(), "wss://shared.example".into()]],
-        String::new(),
-        t_old,
-    );
+    let [nip65, inbox] = shared_relay_lists(&bob, t_old);
     *fetcher.events.lock().unwrap() = vec![nip65.clone(), inbox.clone(), kp_s_old.clone()];
     let blocked = app
         .directory()
@@ -5224,8 +4395,6 @@ async fn primary_address_deletion_barrier_fences_cached_and_fetched_derived_seco
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn availability_primary_deletion_invalidates_derived_secondary_across_stale_refresh() {
-    use openmls::prelude::Ciphersuite;
-
     let (_dir, app, _, fetcher) = member_resolution_fixture(0, false).await;
     let owner = app
         .account_home()
@@ -5239,46 +4408,16 @@ async fn availability_primary_deletion_invalidates_derived_secondary_across_stal
     let t_old = now - 30;
     let t_del = now - 20;
     let t_new = now - 10;
-    let suite_pq = Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
 
-    let d_p: cgka_traits::app_components::DeviceSlotId = [0x66; 32];
-    let d_p_hex = hex::encode(d_p);
-    let d_s_hex = cgka_traits::derive_suite_slot_hex(&d_p, u16::from(suite_pq));
+    let (d_p_hex, d_s_hex) = suite_slots([0x66; 32]);
 
-    let kp_s_old =
-        suite_key_package_event(&app, &bob, suite_pq, &[suite_pq], &d_s_hex, t_old, true);
-    let kp_s_new =
-        suite_key_package_event(&app, &bob, suite_pq, &[suite_pq], &d_s_hex, t_new, true);
-    let nip65 = NostrTransportEvent::new_unsigned_at(
-        bob.account_id_hex.clone(),
-        KIND_NIP65_RELAY_LIST,
-        vec![vec!["r".into(), "wss://shared.example".into()]],
-        String::new(),
-        t_old,
-    );
-    let inbox = NostrTransportEvent::new_unsigned_at(
-        bob.account_id_hex.clone(),
-        KIND_MARMOT_INBOX_RELAY_LIST,
-        vec![vec!["relay".into(), "wss://shared.example".into()]],
-        String::new(),
-        t_old,
-    );
+    let kp_s_old = suite_key_package_event(&app, &bob, PQ, &[PQ], &d_s_hex, t_old, true);
+    let kp_s_new = suite_key_package_event(&app, &bob, PQ, &[PQ], &d_s_hex, t_new, true);
+    let [nip65, inbox] = shared_relay_lists(&bob, t_old);
     *fetcher.events.lock().unwrap() = vec![nip65.clone(), inbox.clone(), kp_s_old.clone()];
 
-    app.directory()
-        .remember_directory_follow_list_for_test(
-            &owner.account_id_hex,
-            &nostr_directory::FetchedFollowList {
-                follows: vec![bob.account_id_hex.clone()],
-                source_relays: Vec::new(),
-                created_at: 0,
-            },
-        )
-        .unwrap();
-    app.directory()
-        .refresh_follow_availability(&crate::directory_resources::directory_account(&owner))
-        .await
-        .unwrap();
+    remember_follows(&app, &owner, vec![bob.account_id_hex.clone()]);
+    refresh_availability(&app, &owner).await;
     assert_eq!(
         selection_availability_states(&app, &owner)[&bob.account_id_hex],
         FollowAvailabilityState::Ready
@@ -5302,10 +4441,7 @@ async fn availability_primary_deletion_invalidates_derived_secondary_across_stal
     // deletion must stay Unknown, never resurrecting Ready.
     app.directory()
         .reset_availability_for_test(&owner.account_id_hex);
-    app.directory()
-        .refresh_follow_availability(&crate::directory_resources::directory_account(&owner))
-        .await
-        .unwrap();
+    refresh_availability(&app, &owner).await;
     assert_eq!(
         selection_availability_states(&app, &owner)[&bob.account_id_hex],
         FollowAvailabilityState::Unknown,
@@ -5316,10 +4452,7 @@ async fn availability_primary_deletion_invalidates_derived_secondary_across_stal
     *fetcher.events.lock().unwrap() = vec![nip65, inbox, kp_s_new];
     app.directory()
         .reset_availability_for_test(&owner.account_id_hex);
-    app.directory()
-        .refresh_follow_availability(&crate::directory_resources::directory_account(&owner))
-        .await
-        .unwrap();
+    refresh_availability(&app, &owner).await;
     assert_eq!(
         selection_availability_states(&app, &owner)[&bob.account_id_hex],
         FollowAvailabilityState::Ready
@@ -5330,8 +4463,6 @@ async fn availability_primary_deletion_invalidates_derived_secondary_across_stal
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn availability_falls_back_to_same_device_sibling_when_newer_slot_is_journal_fenced() {
-    use openmls::prelude::Ciphersuite;
-
     let (_dir, app, _, fetcher) = member_resolution_fixture(0, false).await;
     let owner = app
         .account_home()
@@ -5349,86 +4480,25 @@ async fn availability_falls_back_to_same_device_sibling_when_newer_slot_is_journ
     let t_old = now - 30;
     let t_new = now - 10;
     let t_del = now - 5;
-    let suite_c = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
-    let suite_pq = Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
 
     // Follow 1 (bob): older primary `d_p`, newer derived secondary `d_s`, live kind-5 `a`-tag deletion on `d_s`.
-    let d_p_bob: cgka_traits::app_components::DeviceSlotId = [0x71; 32];
-    let d_p_bob_hex = hex::encode(d_p_bob);
-    let d_s_bob_hex = cgka_traits::derive_suite_slot_hex(&d_p_bob, u16::from(suite_pq));
-    let kp_p_bob = suite_key_package_event(
-        &app,
-        &bob,
-        suite_c,
-        &[suite_c, suite_pq],
-        &d_p_bob_hex,
-        t_old,
-        true,
-    );
-    let kp_s_bob = suite_key_package_event(
-        &app,
-        &bob,
-        suite_pq,
-        &[suite_c, suite_pq],
-        &d_s_bob_hex,
-        t_new,
-        true,
-    );
+    let (d_p_bob_hex, d_s_bob_hex) = suite_slots([0x71; 32]);
+    let kp_p_bob = suite_key_package_event(&app, &bob, CLASSICAL, BOTH, &d_p_bob_hex, t_old, true);
+    let kp_s_bob = suite_key_package_event(&app, &bob, PQ, BOTH, &d_s_bob_hex, t_new, true);
 
     // Follow 2 (carol): older derived secondary `d_s2`, newer primary `d_p2`, live kind-5 `e`-tag deletion on `kp_p_carol`.
-    let d_p_carol: cgka_traits::app_components::DeviceSlotId = [0x72; 32];
-    let d_p_carol_hex = hex::encode(d_p_carol);
-    let d_s_carol_hex = cgka_traits::derive_suite_slot_hex(&d_p_carol, u16::from(suite_pq));
-    let kp_s_carol = suite_key_package_event(
-        &app,
-        &carol,
-        suite_pq,
-        &[suite_c, suite_pq],
-        &d_s_carol_hex,
-        t_old,
-        true,
-    );
-    let kp_p_carol = suite_key_package_event(
-        &app,
-        &carol,
-        suite_c,
-        &[suite_c, suite_pq],
-        &d_p_carol_hex,
-        t_new,
-        true,
-    );
+    let (d_p_carol_hex, d_s_carol_hex) = suite_slots([0x72; 32]);
+    let kp_s_carol = suite_key_package_event(&app, &carol, PQ, BOTH, &d_s_carol_hex, t_old, true);
+    let kp_p_carol =
+        suite_key_package_event(&app, &carol, CLASSICAL, BOTH, &d_p_carol_hex, t_new, true);
 
-    let relay_tag = vec![vec!["r".into(), "wss://shared.example".into()]];
-    let inbox_tag = vec![vec!["relay".into(), "wss://shared.example".into()]];
+    let [bob_outbox, bob_inbox] = shared_relay_lists(&bob, t_old);
+    let [carol_outbox, carol_inbox] = shared_relay_lists(&carol, t_old);
     *fetcher.events.lock().unwrap() = vec![
-        NostrTransportEvent::new_unsigned_at(
-            bob.account_id_hex.clone(),
-            KIND_NIP65_RELAY_LIST,
-            relay_tag.clone(),
-            String::new(),
-            t_old,
-        ),
-        NostrTransportEvent::new_unsigned_at(
-            bob.account_id_hex.clone(),
-            KIND_MARMOT_INBOX_RELAY_LIST,
-            inbox_tag.clone(),
-            String::new(),
-            t_old,
-        ),
-        NostrTransportEvent::new_unsigned_at(
-            carol.account_id_hex.clone(),
-            KIND_NIP65_RELAY_LIST,
-            relay_tag,
-            String::new(),
-            t_old,
-        ),
-        NostrTransportEvent::new_unsigned_at(
-            carol.account_id_hex.clone(),
-            KIND_MARMOT_INBOX_RELAY_LIST,
-            inbox_tag,
-            String::new(),
-            t_old,
-        ),
+        bob_outbox,
+        bob_inbox,
+        carol_outbox,
+        carol_inbox,
         kp_p_bob.clone(),
         kp_s_bob,
         kp_s_carol.clone(),
@@ -5437,15 +4507,7 @@ async fn availability_falls_back_to_same_device_sibling_when_newer_slot_is_journ
 
     // Live journal deletions unseen by the stale mock relay.
     let del_bob_s = signed_deletion(&app, &bob, vec![slot_address(&bob, &d_s_bob_hex)], t_del);
-    let del_carol_p = signed_deletion(
-        &app,
-        &carol,
-        vec![
-            vec!["e".into(), kp_p_carol.id.clone()],
-            vec!["k".into(), KIND_MARMOT_KEY_PACKAGE.to_string()],
-        ],
-        t_del,
-    );
+    let del_carol_p = delete_publication(&app, &carol, kp_p_carol.id.clone(), t_del);
     for event in [del_bob_s, del_carol_p] {
         app.directory()
             .ingest_directory_relay_event(transport_nostr::DirectoryRelayEventRecord {
@@ -5455,29 +4517,14 @@ async fn availability_falls_back_to_same_device_sibling_when_newer_slot_is_journ
             .unwrap();
     }
 
-    app.directory()
-        .remember_directory_follow_list_for_test(
-            &owner.account_id_hex,
-            &nostr_directory::FetchedFollowList {
-                follows: vec![bob.account_id_hex.clone(), carol.account_id_hex.clone()],
-                source_relays: Vec::new(),
-                created_at: 0,
-            },
-        )
-        .unwrap();
-    app.directory()
-        .refresh_follow_availability(&crate::directory_resources::directory_account(&owner))
-        .await
-        .unwrap();
+    remember_follows(
+        &app,
+        &owner,
+        vec![bob.account_id_hex.clone(), carol.account_id_hex.clone()],
+    );
+    refresh_availability(&app, &owner).await;
 
-    let rows: BTreeMap<_, _> = app
-        .directory()
-        .follow_availability_page(
-            &crate::directory_resources::directory_account(&owner),
-            None,
-            100,
-        )
-        .unwrap()
+    let rows: BTreeMap<_, _> = availability_page(&app, &owner)
         .rows
         .into_iter()
         .map(|row| (row.account_id_hex.clone(), row))
