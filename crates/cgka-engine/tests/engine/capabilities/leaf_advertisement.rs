@@ -13,94 +13,30 @@
 //!   and a peer accepts the refreshed leaf.
 //! - A leaf is reported stale only while a self-update would change it.
 
-use cgka_engine::feature_registry::FeatureRegistry;
-use cgka_engine::{Engine, EngineBuilder};
+use cgka_engine::Engine;
 use cgka_traits::app_components::{
     APP_COMPONENTS_COMPONENT_ID, AppComponentId, GROUP_AVATAR_URL_COMPONENT_ID,
     decode_components_list, default_group_components,
 };
-use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, RequirementLevel};
-use cgka_traits::engine::{CgkaEngine, CreateGroupRequest, SendIntent, SendResult};
-use cgka_traits::error::PeelerError;
+use cgka_traits::engine::{CgkaEngine, SendIntent, SendResult};
 use cgka_traits::group::ProtocolProfile;
-use cgka_traits::group_context::GroupContextSnapshot;
-use cgka_traits::ingest::{PeeledContent, PeeledMessage};
-use cgka_traits::peeler::TransportPeeler;
-use cgka_traits::transport::{
-    EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage, TransportSource,
-};
 use cgka_traits::types::{GroupId, MemberId, MessageId};
 use sha2::{Digest, Sha256};
 use storage_sqlite::SqliteAccountStorage;
 
-use crate::support::proof_signer;
-use crate::support::raw_inbox::{join_raw, seal_and_bind};
+use super::fixtures::{
+    MockPeeler, builder, found_group, group_request, pad32, publish, self_remove_registry,
+};
+use crate::support::raw_inbox::join_raw;
 
-fn pad32(name: &[u8]) -> Vec<u8> {
-    use k256::schnorr::SigningKey;
-    let mut counter = 0u64;
-    loop {
-        let mut material = [0u8; 32];
-        let mut hasher = Sha256::new();
-        hasher.update(b"cgka-engine-test-identity-v1");
-        hasher.update(name);
-        hasher.update(counter.to_be_bytes());
-        material.copy_from_slice(&hasher.finalize());
-        if let Ok(sk) = SigningKey::from_slice(&material) {
-            return sk.verifying_key().to_bytes().to_vec();
-        }
-        counter += 1;
-    }
-}
-
-struct MockPeeler;
-
-impl TransportPeeler for MockPeeler {
-    fn peel_group_message(
-        &self,
-        msg: &cgka_traits::peeler::PreparedGroupMessage<'_>,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<PeeledMessage, PeelerError> {
-        Ok(PeeledMessage {
-            id: msg.message.id.clone(),
-            group_id: None,
-            sender: None,
-            content: PeeledContent::MlsMessage {
-                bytes: msg.message.payload.clone(),
-            },
-            origin: msg.message.clone(),
-        })
-    }
-
-    fn wrap_group_message(
-        &self,
-        payload: &EncryptedPayload,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<TransportMessage, PeelerError> {
-        Ok(TransportMessage {
-            id: MessageId::new(Sha256::digest(&payload.ciphertext).to_vec()),
-            payload: payload.ciphertext.clone(),
-            timestamp: Timestamp(0),
-            causal_deps: vec![],
-            source: TransportSource("mock".into()),
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: vec![],
-            },
-        })
-    }
-}
-
-fn registry() -> FeatureRegistry {
-    let mut r = FeatureRegistry::new();
-    r.register(
-        Feature("self-remove"),
-        CapabilityRequirement {
-            requires: Capability::Proposal(10),
-            level: RequirementLevel::Required,
-            description: "MIP-03",
-        },
-    );
-    r
+fn leaf_builder(
+    id: &[u8],
+    storage: SqliteAccountStorage,
+    supported: Vec<AppComponentId>,
+) -> cgka_engine::EngineBuilder<SqliteAccountStorage> {
+    let peeler = MockPeeler(|bytes: &[u8]| MessageId::new(Sha256::digest(bytes).to_vec()));
+    builder(id, storage, self_remove_registry(), Box::new(peeler))
+        .supported_app_components(supported)
 }
 
 const NEW: AppComponentId = GROUP_AVATAR_URL_COMPONENT_ID;
@@ -122,13 +58,8 @@ fn open(
     supported: Vec<AppComponentId>,
     clock: &cgka_engine::ManualConvergenceClock,
 ) -> Engine<SqliteAccountStorage> {
-    let mut engine = EngineBuilder::new(storage)
-        .identity(pad32(id))
-        .account_identity_proof_signer(proof_signer(id))
+    let mut engine = leaf_builder(id, storage, supported)
         .protocol_profile(ProtocolProfile::Current)
-        .feature_registry(registry())
-        .supported_app_components(supported)
-        .peeler(Box::new(MockPeeler))
         .convergence_clock(std::sync::Arc::new(clock.clone()))
         .build()
         .unwrap();
@@ -166,23 +97,11 @@ impl Device {
 /// Alice is the creator and only admin.
 fn old_group(alice: &mut Device, bob: &mut Device) -> GroupId {
     let bob_kp = bob.engine.fresh_key_package().unwrap();
-    let (gid, create) = alice
-        .engine
-        .create_group(CreateGroupRequest {
-            name: "predates the component".into(),
-            description: String::new(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let welcomes = match create {
-        SendResult::FoundingGroupCreated { welcomes } => welcomes,
-        other => panic!("expected FoundingGroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice.engine, &welcomes);
-    join_raw(&mut bob.engine, welcomes.into_iter().next().unwrap()).unwrap();
+    let (gid, mut welcomes) = found_group(
+        &mut alice.engine,
+        group_request("predates the component", vec![bob_kp]),
+    );
+    join_raw(&mut bob.engine, welcomes.remove(0)).unwrap();
     assert!(
         !required_components(&alice.engine, &gid).contains(&NEW),
         "the vehicle group must not require the component yet"
@@ -213,11 +132,7 @@ fn commit_and_deliver(
     intent: SendIntent,
     clock: &cgka_engine::ManualConvergenceClock,
 ) {
-    let (commit, pending) = match from.send(intent).unwrap() {
-        SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
-        other => panic!("expected GroupEvolution, got {other:?}"),
-    };
-    from.confirm_published(pending).unwrap();
+    let commit = publish(from, intent);
     let target = from.epoch(gid).unwrap();
     to.ingest(commit).unwrap();
     for _ in 0..24 {
@@ -292,13 +207,8 @@ fn a_legacy_profile_leaf_is_refreshed_once_not_on_every_cycle() {
     // them and the report clears; it must not stay stale and re-arm forever.
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let build = |storage: SqliteAccountStorage, supported: Vec<AppComponentId>| {
-        let mut engine = EngineBuilder::new(storage)
+        let mut engine = leaf_builder(b"legacy-leaf", storage, supported)
             .legacy_compatibility_profile()
-            .identity(pad32(b"legacy-leaf"))
-            .account_identity_proof_signer(proof_signer(b"legacy-leaf"))
-            .feature_registry(registry())
-            .supported_app_components(supported)
-            .peeler(Box::new(MockPeeler))
             .build()
             .unwrap();
         engine.hydrate_all_stored_groups().unwrap();
@@ -306,14 +216,7 @@ fn a_legacy_profile_leaf_is_refreshed_once_not_on_every_cycle() {
     };
     let mut engine = build(storage.clone(), old_components());
     let (gid, created) = engine
-        .create_group(CreateGroupRequest {
-            name: "legacy".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("legacy", vec![]))
         .unwrap();
     if let SendResult::GroupCreated { pending, .. } = created {
         engine.confirm_published(pending).unwrap();
@@ -329,17 +232,12 @@ fn a_legacy_profile_leaf_is_refreshed_once_not_on_every_cycle() {
             .collect::<Vec<_>>(),
         vec![NEW]
     );
-    match engine
-        .send(SendIntent::SelfUpdate {
+    publish(
+        &mut engine,
+        SendIntent::SelfUpdate {
             group_id: gid.clone(),
-        })
-        .unwrap()
-    {
-        SendResult::GroupEvolution { pending, .. } => {
-            engine.confirm_published(pending).unwrap();
-        }
-        other => panic!("expected GroupEvolution, got {other:?}"),
-    }
+        },
+    );
     assert!(
         engine
             .own_leaf_missing_app_components(&gid)

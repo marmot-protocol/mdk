@@ -13,25 +13,18 @@
 
 use cgka_engine::canonicalization::DroppedMessageReason;
 use cgka_engine::commit_class::classify_staged_commit;
-use cgka_engine::feature_registry::FeatureRegistry;
 use cgka_engine::provider::{EngineCrypto, EngineOpenMlsProvider, new_crypto};
-use cgka_engine::{DEFAULT_CIPHERSUITE, Engine, EngineBuilder};
+use cgka_engine::{DEFAULT_CIPHERSUITE, Engine};
 use cgka_traits::app_components::{
     AppComponentData, GROUP_ADMIN_POLICY_COMPONENT_ID, GROUP_PROFILE_COMPONENT_ID,
     encode_component_vectors, encode_quic_varint,
 };
-use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, RequirementLevel};
+use cgka_traits::capabilities::Feature;
 use cgka_traits::engine::{CgkaEngine, CreateGroupRequest, SendIntent, SendResult};
-use cgka_traits::error::PeelerError;
-use cgka_traits::group::ProtocolProfile;
-use cgka_traits::group_context::GroupContextSnapshot;
-use cgka_traits::ingest::{IngestOutcome, PeeledContent, PeeledMessage, ProposalRejectionCategory};
+use cgka_traits::ingest::{IngestOutcome, ProposalRejectionCategory};
 use cgka_traits::message::MessageState;
-use cgka_traits::peeler::TransportPeeler;
-use cgka_traits::storage::{AccountDeviceSignerStorage, MessageStorage, StorageProvider};
-use cgka_traits::transport::{
-    EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage, TransportSource,
-};
+use cgka_traits::storage::{MessageStorage, StorageProvider};
+use cgka_traits::transport::{TransportEnvelope, TransportMessage};
 use cgka_traits::types::{GroupId, MemberId, MessageId};
 use openmls::group::MlsGroup;
 use openmls::messages::external_proposals::JoinProposal;
@@ -48,41 +41,13 @@ use sha2::Digest as _;
 use storage_sqlite::SqliteAccountStorage;
 use tls_codec::{Deserialize as _, Serialize as _};
 
-use crate::support;
-use support::proof_signer;
-use support::raw_inbox::{join_raw, seal_and_bind};
-
-fn pad32(name: &[u8]) -> Vec<u8> {
-    // Marmot credential identities MUST be a valid 32-byte x-only secp256k1
-    // public key (spec/foundation/identity.md). Derive one deterministically
-    // from the ergonomic label so admin/member tracking stays stable across a
-    // run while the engine accepts the identity.
-    use k256::schnorr::SigningKey;
-    use sha2::{Digest, Sha256};
-    let mut counter = 0u64;
-    loop {
-        let mut material = [0u8; 32];
-        let mut hasher = Sha256::new();
-        hasher.update(b"cgka-engine-test-identity-v1");
-        hasher.update(name);
-        hasher.update(counter.to_be_bytes());
-        material.copy_from_slice(&hasher.finalize());
-        if let Ok(sk) = SigningKey::from_slice(&material) {
-            return sk.verifying_key().to_bytes().to_vec();
-        }
-        counter += 1;
-    }
-}
-
-struct MockPeeler;
-
-fn hash_id(b: &[u8]) -> MessageId {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut h = DefaultHasher::new();
-    b.hash(&mut h);
-    MessageId::new(h.finish().to_be_bytes().to_vec())
-}
+use crate::capabilities::fixtures::{
+    builder, confirm_legacy_group, create_legacy_group, current, current_builder,
+    current_with_storage, found_group, group_request, legacy, legacy_builder, legacy_with_storage,
+    load_group_and_signer, memory, mock_peeler, pad32, publish, publish_invite, routed,
+    self_remove_registry,
+};
+use crate::support::raw_inbox::join_raw;
 
 fn canonicalization_message_id(msg: &TransportMessage) -> String {
     // Stored OpenMLS canonicalization keys commit candidates by MLS payload
@@ -91,108 +56,11 @@ fn canonicalization_message_id(msg: &TransportMessage) -> String {
     hex::encode(Sha256::digest(&msg.payload))
 }
 
-impl TransportPeeler for MockPeeler {
-    fn peel_group_message(
-        &self,
-        msg: &cgka_traits::peeler::PreparedGroupMessage<'_>,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<PeeledMessage, PeelerError> {
-        Ok(PeeledMessage {
-            id: msg.message.id.clone(),
-            group_id: None,
-            sender: None,
-            content: PeeledContent::MlsMessage {
-                bytes: msg.message.payload.clone(),
-            },
-            origin: msg.message.clone(),
-        })
-    }
-    fn wrap_group_message(
-        &self,
-        payload: &EncryptedPayload,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<TransportMessage, PeelerError> {
-        Ok(TransportMessage {
-            id: hash_id(&payload.ciphertext),
-            payload: payload.ciphertext.clone(),
-            timestamp: Timestamp(0),
-            causal_deps: vec![],
-            source: TransportSource("mock".into()),
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: vec![],
-            },
-        })
-    }
-}
-
-fn registry() -> FeatureRegistry {
-    let mut r = FeatureRegistry::new();
-    r.register(
-        Feature("self-remove"),
-        CapabilityRequirement {
-            requires: Capability::Proposal(10),
-            level: RequirementLevel::Required,
-            description: "MIP-03",
-        },
-    );
-    r
-}
-
-fn build(id: &[u8]) -> Engine<SqliteAccountStorage> {
-    EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
-        .legacy_compatibility_profile()
-        .identity(pad32(id))
-        .account_identity_proof_signer(proof_signer(id))
-        .feature_registry(registry())
-        .peeler(Box::new(MockPeeler))
-        .build()
-        .unwrap()
-}
-
-fn build_with_storage(id: &[u8]) -> (Engine<SqliteAccountStorage>, SqliteAccountStorage) {
-    let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let engine = EngineBuilder::new(storage.clone())
-        .legacy_compatibility_profile()
-        .identity(pad32(id))
-        .account_identity_proof_signer(proof_signer(id))
-        .feature_registry(registry())
-        .peeler(Box::new(MockPeeler))
-        .build()
-        .unwrap();
-    (engine, storage)
-}
-
-fn build_current_with_storage(id: &[u8]) -> (Engine<SqliteAccountStorage>, SqliteAccountStorage) {
-    let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let engine = EngineBuilder::new(storage.clone())
-        .identity(pad32(id))
-        .account_identity_proof_signer(proof_signer(id))
-        .protocol_profile(ProtocolProfile::Current)
-        .feature_registry(registry())
-        .peeler(Box::new(MockPeeler))
-        .build()
-        .unwrap();
-    (engine, storage)
-}
-
-fn proposal_transport(
-    message: MlsMessageOut,
-    group_id: &GroupId,
-    source: &str,
-) -> TransportMessage {
+fn raw_message(message: MlsMessageOut, group_id: &GroupId, source: &str) -> TransportMessage {
     let payload = message
         .tls_serialize_detached()
-        .expect("serialize raw proposal");
-    TransportMessage {
-        id: hash_id(&payload),
-        payload,
-        timestamp: Timestamp(0),
-        causal_deps: vec![],
-        source: TransportSource(source.into()),
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-    }
+        .expect("serialize OpenMLS message");
+    crate::capabilities::fixtures::raw_message(payload, group_id, source)
 }
 
 fn self_update_proposal(
@@ -203,11 +71,11 @@ fn self_update_proposal(
 ) -> TransportMessage {
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(crypto, storage.mls_storage());
-    let (mut group, signer) = load_group_and_signer(storage, crypto, sender, group_id);
+    let (mut group, signer) = load_group_and_signer(storage, sender, group_id);
     let (message, _) = group
         .propose_self_update(&provider, &signer, LeafNodeParameters::default())
         .expect("build valid self-update proposal");
-    proposal_transport(message, group_id, "raw-self-update")
+    raw_message(message, group_id, "raw-self-update")
 }
 
 fn app_data_update_proposal(
@@ -219,7 +87,7 @@ fn app_data_update_proposal(
 ) -> TransportMessage {
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(crypto, storage.mls_storage());
-    let (mut group, signer) = load_group_and_signer(storage, crypto, sender, group_id);
+    let (mut group, signer) = load_group_and_signer(storage, sender, group_id);
     let (message, _) = group
         .propose_app_data_update(
             &provider,
@@ -228,7 +96,7 @@ fn app_data_update_proposal(
             AppDataUpdateOperation::Update(data.into()),
         )
         .expect("build AppDataUpdate proposal");
-    proposal_transport(message, group_id, "raw-app-data-update")
+    raw_message(message, group_id, "raw-app-data-update")
 }
 
 fn unsupported_psk_proposal(
@@ -239,12 +107,12 @@ fn unsupported_psk_proposal(
 ) -> TransportMessage {
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(crypto, storage.mls_storage());
-    let (mut group, signer) = load_group_and_signer(storage, crypto, sender, group_id);
+    let (mut group, signer) = load_group_and_signer(storage, sender, group_id);
     let psk_id = PreSharedKeyId::external(vec![9u8; 32], vec![0u8; 32]);
     let (message, _) = group
         .propose_pre_shared_key(&provider, &signer, psk_id)
         .expect("build unsupported PSK proposal");
-    proposal_transport(message, group_id, "raw-psk")
+    raw_message(message, group_id, "raw-psk")
 }
 
 fn raw_self_remove_proposal(
@@ -255,11 +123,11 @@ fn raw_self_remove_proposal(
 ) -> TransportMessage {
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(crypto, storage.mls_storage());
-    let (mut group, signer) = load_group_and_signer(storage, crypto, sender, group_id);
+    let (mut group, signer) = load_group_and_signer(storage, sender, group_id);
     let message = group
         .leave_group_via_self_remove(&provider, &signer)
         .expect("build raw SelfRemove proposal");
-    proposal_transport(message, group_id, "raw-self-remove")
+    raw_message(message, group_id, "raw-self-remove")
 }
 
 fn establish_current_group(
@@ -270,51 +138,27 @@ fn establish_current_group(
 ) -> GroupId {
     let invitee_id = invitee.self_id();
     let invitee_kp = invitee.fresh_key_package().unwrap();
-    let (group_id, create) = creator
-        .create_group(CreateGroupRequest {
-            name: name.into(),
-            description: String::new(),
-            members: vec![invitee_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: invitee_is_admin.then_some(invitee_id).into_iter().collect(),
-        })
-        .unwrap();
-    let welcome = match create {
-        SendResult::FoundingGroupCreated { welcomes } => {
-            seal_and_bind(creator, &welcomes).remove(0)
-        }
-        other => panic!("expected FoundingGroupCreated, got {other:?}"),
+    let request = CreateGroupRequest {
+        initial_admins: invitee_is_admin.then_some(invitee_id).into_iter().collect(),
+        ..group_request(name, vec![invitee_kp])
     };
-    join_raw(invitee, welcome).unwrap();
+    let (group_id, mut welcomes) = found_group(creator, request);
+    join_raw(invitee, welcomes.remove(0)).unwrap();
     group_id
 }
 
-/// Load the engine's underlying OpenMLS group + signer for `member` so a test
-/// can construct raw commits of arbitrary shape against the real group state.
-fn load_group_and_signer<'a>(
-    storage: &'a SqliteAccountStorage,
-    crypto: &'a EngineCrypto,
-    member: &MemberId,
+fn invite_carol(
+    alice: &mut Engine<SqliteAccountStorage>,
+    bob: &mut Engine<SqliteAccountStorage>,
+    carol: &mut Engine<SqliteAccountStorage>,
     group_id: &GroupId,
-) -> (MlsGroup, SignatureKeyPair) {
-    let provider =
-        EngineOpenMlsProvider::<SqliteAccountStorage>::new(crypto, storage.mls_storage());
-    let mls_gid = openmls::group::GroupId::from_slice(group_id.as_slice());
-    let mls_group = MlsGroup::load(provider.storage(), &mls_gid)
-        .expect("load group")
-        .expect("group present");
-    let binding = storage
-        .account_device_signer(member)
-        .expect("signer binding")
-        .expect("signer binding present");
-    let signer = SignatureKeyPair::read(
-        storage.mls_storage(),
-        &binding.mls_signature_public_key,
-        DEFAULT_CIPHERSUITE.signature_algorithm(),
-    )
-    .expect("signer present");
-    (mls_group, signer)
+) {
+    let (commit, mut welcomes) =
+        publish_invite(alice, group_id, carol.fresh_key_package().unwrap());
+    bob.ingest(commit).unwrap();
+    bob.converge_stored_openmls_messages_at(group_id, 1_000_000)
+        .expect("bob applies Carol's invite");
+    join_raw(carol, welcomes.remove(0)).unwrap();
 }
 
 /// Stage a commit carrying exactly `proposals` (by value) against `mls_group`
@@ -350,6 +194,16 @@ fn requires_admin_for_proposals(
     requires_admin
 }
 
+fn spoofed_leaf(signer: &SignatureKeyPair, victim: &MemberId) -> LeafNodeParameters {
+    let spoofed_credential = CredentialWithKey {
+        credential: BasicCredential::new(victim.as_slice().to_vec()).into(),
+        signature_key: signer.public().into(),
+    };
+    LeafNodeParameters::builder()
+        .with_credential_with_key(spoofed_credential)
+        .build()
+}
+
 fn spoofed_self_update_commit(
     storage: &SqliteAccountStorage,
     crypto: &EngineCrypto,
@@ -359,32 +213,13 @@ fn spoofed_self_update_commit(
 ) -> TransportMessage {
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(crypto, storage.mls_storage());
-    let (mut mls_group, signer) = load_group_and_signer(storage, crypto, attacker, group_id);
-    let spoofed_credential = CredentialWithKey {
-        credential: BasicCredential::new(victim.as_slice().to_vec()).into(),
-        signature_key: signer.public().into(),
-    };
-    let leaf_node_parameters = LeafNodeParameters::builder()
-        .with_credential_with_key(spoofed_credential)
-        .build();
+    let (mut mls_group, signer) = load_group_and_signer(storage, attacker, group_id);
+    let leaf_node_parameters = spoofed_leaf(&signer, victim);
     let commit_bundle = mls_group
         .self_update(&provider, &signer, leaf_node_parameters)
         .expect("attacker can build spoofed self-update at OpenMLS layer");
     let (commit_out, _welcome_opt, _group_info) = commit_bundle.into_contents();
-    let commit_bytes = commit_out
-        .tls_serialize_detached()
-        .expect("serialize spoofed self-update commit");
-
-    TransportMessage {
-        id: hash_id(&commit_bytes),
-        payload: commit_bytes,
-        timestamp: Timestamp(0),
-        causal_deps: vec![],
-        source: TransportSource("malicious-openmls".into()),
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-    }
+    raw_message(commit_out, group_id, "malicious-openmls")
 }
 
 fn spoofed_update_proposal(
@@ -396,31 +231,12 @@ fn spoofed_update_proposal(
 ) -> TransportMessage {
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(crypto, storage.mls_storage());
-    let (mut mls_group, signer) = load_group_and_signer(storage, crypto, attacker, group_id);
-    let spoofed_credential = CredentialWithKey {
-        credential: BasicCredential::new(victim.as_slice().to_vec()).into(),
-        signature_key: signer.public().into(),
-    };
-    let leaf_node_parameters = LeafNodeParameters::builder()
-        .with_credential_with_key(spoofed_credential)
-        .build();
+    let (mut mls_group, signer) = load_group_and_signer(storage, attacker, group_id);
+    let leaf_node_parameters = spoofed_leaf(&signer, victim);
     let (proposal_out, _proposal_ref) = mls_group
         .propose_self_update(&provider, &signer, leaf_node_parameters)
         .expect("attacker can build spoofed update proposal at OpenMLS layer");
-    let proposal_bytes = proposal_out
-        .tls_serialize_detached()
-        .expect("serialize spoofed update proposal");
-
-    TransportMessage {
-        id: hash_id(&proposal_bytes),
-        payload: proposal_bytes,
-        timestamp: Timestamp(0),
-        causal_deps: vec![],
-        source: TransportSource("malicious-openmls-proposal".into()),
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-    }
+    raw_message(proposal_out, group_id, "malicious-openmls-proposal")
 }
 
 fn commit_pending_proposals(
@@ -433,24 +249,11 @@ fn commit_pending_proposals(
     store_pending_proposal(storage, crypto, committer, group_id, proposal);
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(crypto, storage.mls_storage());
-    let (mut mls_group, signer) = load_group_and_signer(storage, crypto, committer, group_id);
+    let (mut mls_group, signer) = load_group_and_signer(storage, committer, group_id);
     let (commit_out, _welcome_opt, _group_info) = mls_group
         .commit_to_pending_proposals(&provider, &signer)
         .expect("committer can build by-reference update commit");
-    let commit_bytes = commit_out
-        .tls_serialize_detached()
-        .expect("serialize by-reference update commit");
-
-    TransportMessage {
-        id: hash_id(&commit_bytes),
-        payload: commit_bytes,
-        timestamp: Timestamp(0),
-        causal_deps: vec![],
-        source: TransportSource("raw-openmls-commit".into()),
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-    }
+    raw_message(commit_out, group_id, "raw-openmls-commit")
 }
 
 fn store_pending_proposal(
@@ -462,7 +265,7 @@ fn store_pending_proposal(
 ) {
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(crypto, storage.mls_storage());
-    let (mut mls_group, _) = load_group_and_signer(storage, crypto, member, group_id);
+    let (mut mls_group, _) = load_group_and_signer(storage, member, group_id);
     // Re-process and store the by-reference proposal into the committer's live
     // OpenMLS proposal store so `commit_to_pending_proposals` can pick it up.
     //
@@ -538,19 +341,7 @@ fn external_join_proposal_with_signature(
         proposal_signer,
     )
     .expect("build external join proposal");
-    let proposal_bytes = proposal_out
-        .tls_serialize_detached()
-        .expect("serialize external join proposal");
-    TransportMessage {
-        id: hash_id(&proposal_bytes),
-        payload: proposal_bytes,
-        timestamp: Timestamp(0),
-        causal_deps: vec![],
-        source: TransportSource("external-join-proposal".into()),
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-    }
+    raw_message(proposal_out, group_id, "external-join-proposal")
 }
 
 #[test]
@@ -560,29 +351,15 @@ fn inbound_self_update_rejects_account_identity_spoofing() {
     // Without Marmot's per-update validation, OpenMLS accepts a self-update that
     // keeps Bob's MLS signature key while changing the credential identity to
     // Alice's admin account pubkey.
-    let (mut alice, _alice_storage) = build_with_storage(b"alice");
-    let (mut bob, bob_storage) = build_with_storage(b"bob");
+    let mut alice = legacy(b"alice");
+    let (mut bob, bob_storage) = legacy_with_storage(b"bob");
     let bob_kp = bob.fresh_key_package().unwrap();
 
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "spoofed-self-update".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let welcome_for_bob = match create {
-        SendResult::GroupCreated { pending, welcomes } => {
-            let welcome = seal_and_bind(&mut alice, &welcomes).remove(0);
-            alice.confirm_published(pending).unwrap();
-            welcome
-        }
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    join_raw(&mut bob, welcome_for_bob).unwrap();
+    let (group_id, mut welcomes) = create_legacy_group(
+        &mut alice,
+        group_request("spoofed-self-update", vec![bob_kp]),
+    );
+    join_raw(&mut bob, welcomes.remove(0)).unwrap();
 
     let before_epoch = alice.epoch(&group_id).expect("alice has group");
     let crypto = new_crypto();
@@ -626,32 +403,18 @@ fn inbound_by_reference_update_rejects_account_identity_spoofing() {
     // Keep the real inputs rather than constructing an accepted spoof.
     // Bob's standalone spoof fails first; Alice's later real by-reference
     // commit must stay refused across the recipient's durable reconstruction.
-    let (mut alice, alice_storage) = build_with_storage(b"alice");
-    let (mut bob, bob_storage) = build_with_storage(b"bob");
-    let (mut carol, carol_storage) = build_with_storage(b"carol");
+    let (mut alice, alice_storage) = legacy_with_storage(b"alice");
+    let (mut bob, bob_storage) = legacy_with_storage(b"bob");
+    let (mut carol, carol_storage) = legacy_with_storage(b"carol");
     let bob_kp = bob.fresh_key_package().unwrap();
     let carol_kp = carol.fresh_key_package().unwrap();
 
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "spoofed-by-reference-update".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (welcome_for_bob, welcome_for_carol) = match create {
-        SendResult::GroupCreated { pending, welcomes } => {
-            let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).unwrap();
-            (welcomes.remove(0), welcomes.remove(0))
-        }
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    join_raw(&mut bob, welcome_for_bob).unwrap();
-    join_raw(&mut carol, welcome_for_carol).unwrap();
+    let (group_id, mut welcomes) = create_legacy_group(
+        &mut alice,
+        group_request("spoofed-by-reference-update", vec![bob_kp, carol_kp]),
+    );
+    join_raw(&mut bob, welcomes.remove(0)).unwrap();
+    join_raw(&mut carol, welcomes.remove(0)).unwrap();
 
     let crypto = new_crypto();
     let spoofed_proposal = spoofed_update_proposal(
@@ -724,13 +487,14 @@ fn inbound_by_reference_update_rejects_account_identity_spoofing() {
     // A rejected proposal is terminal durable input, not pending work that a
     // restart can accidentally hydrate or schedule.
     drop(carol);
-    let mut reopened = EngineBuilder::new(carol_storage.clone())
-        .identity(pad32(b"carol"))
-        .account_identity_proof_signer(proof_signer(b"carol"))
-        .feature_registry(registry())
-        .peeler(Box::new(MockPeeler))
-        .build()
-        .unwrap();
+    let mut reopened = builder(
+        b"carol",
+        carol_storage.clone(),
+        self_remove_registry(),
+        mock_peeler(),
+    )
+    .build()
+    .unwrap();
     reopened
         .hydrate_all_stored_groups()
         .expect("reopen after rejected proposal");
@@ -746,32 +510,11 @@ fn inbound_by_reference_update_rejects_account_identity_spoofing() {
 
 #[test]
 fn current_by_reference_non_admin_update_is_rejected_at_commit() {
-    let (mut alice, alice_storage) = build_current_with_storage(b"alice-by-ref-current");
-    let (mut bob, bob_storage) = build_current_with_storage(b"bob-by-ref-current");
-    let (mut carol, carol_storage) = build_current_with_storage(b"carol-by-ref-current");
+    let (mut alice, alice_storage) = current_with_storage(b"alice-by-ref-current");
+    let (mut bob, bob_storage) = current_with_storage(b"bob-by-ref-current");
+    let (mut carol, carol_storage) = current_with_storage(b"carol-by-ref-current");
     let group_id = establish_current_group(&mut alice, &mut bob, false, "current-by-reference");
-    let carol_kp = carol.fresh_key_package().unwrap();
-    let invite = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![carol_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (commit, pending, welcomes) = match invite {
-        SendResult::GroupEvolution {
-            msg,
-            pending,
-            welcomes,
-        } => (msg, pending, welcomes),
-        other => panic!("expected GroupEvolution, got {other:?}"),
-    };
-    let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    bob.ingest(commit).unwrap();
-    bob.converge_stored_openmls_messages_at(&group_id, 1_000_000)
-        .expect("bob applies Carol's invite");
-    join_raw(&mut carol, welcomes.remove(0)).unwrap();
+    invite_carol(&mut alice, &mut bob, &mut carol, &group_id);
 
     let crypto = new_crypto();
     let proposal = self_update_proposal(&bob_storage, &crypto, &bob.self_id(), &group_id);
@@ -825,43 +568,17 @@ fn a_non_admin_committing_an_admins_proposal_fails_authorization_on_replay() {
     let audit_dir = tempfile::TempDir::new().unwrap();
     let audit_path = audit_dir.path().join("committer-check.jsonl");
     let recorder = JsonlRecorder::open(&audit_path, "committer-check-test".to_string()).unwrap();
-    let (mut alice, alice_storage) = build_current_with_storage(b"alice-committer-check");
-    let (mut bob, bob_storage) = build_current_with_storage(b"bob-committer-check");
-    let mut carol = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
-        .identity(pad32(b"carol-committer-check"))
-        .account_identity_proof_signer(proof_signer(b"carol-committer-check"))
-        .protocol_profile(ProtocolProfile::Current)
-        .feature_registry(registry())
-        .peeler(Box::new(MockPeeler))
+    let (mut alice, alice_storage) = current_with_storage(b"alice-committer-check");
+    let (mut bob, bob_storage) = current_with_storage(b"bob-committer-check");
+    let mut carol = current_builder(b"carol-committer-check", memory())
         .recorder(Box::new(recorder))
         .build()
         .unwrap();
     let group_id = establish_current_group(&mut alice, &mut bob, false, "committer-check");
-    let invite = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![carol.fresh_key_package().unwrap()],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let SendResult::GroupEvolution {
-        msg,
-        pending,
-        welcomes,
-    } = invite
-    else {
-        panic!("expected GroupEvolution, got {invite:?}");
-    };
-    let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    bob.ingest(msg).unwrap();
-    bob.converge_stored_openmls_messages_at(&group_id, 1_000_000)
-        .expect("bob applies Carol's invite");
-    join_raw(&mut carol, welcomes.remove(0)).unwrap();
+    invite_carol(&mut alice, &mut bob, &mut carol, &group_id);
 
     let crypto = new_crypto();
-    let dave_kp = build_current_with_storage(b"dave-committer-check")
-        .0
+    let dave_kp = current(b"dave-committer-check")
         .fresh_key_package()
         .unwrap();
     let MlsMessageBodyIn::KeyPackage(dave_kp) =
@@ -877,14 +594,14 @@ fn a_non_admin_committing_an_admins_proposal_fails_authorization_on_replay() {
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, alice_storage.mls_storage());
     let (mut alice_group, alice_signer) =
-        load_group_and_signer(&alice_storage, &crypto, &alice.self_id(), &group_id);
+        load_group_and_signer(&alice_storage, &alice.self_id(), &group_id);
     let (add, _) = alice_group
         .propose_add_member(&provider, &alice_signer, &dave_kp)
         .expect("raw OpenMLS builds the Add proposal");
     alice_group
         .clear_pending_proposals(provider.storage())
         .unwrap();
-    let proposal = proposal_transport(add, &group_id, "raw-add");
+    let proposal = raw_message(add, &group_id, "raw-add");
     let outcome = carol.ingest(proposal.clone()).unwrap();
     assert!(
         matches!(outcome, IngestOutcome::Processed),
@@ -932,8 +649,8 @@ fn a_non_admin_committing_an_admins_proposal_fails_authorization_on_replay() {
 
 #[test]
 fn standalone_update_authorization_is_profile_specific() {
-    let (mut alice, _alice_storage) = build_current_with_storage(b"alice-current");
-    let (mut bob, bob_storage) = build_current_with_storage(b"bob-current");
+    let mut alice = current(b"alice-current");
+    let (mut bob, bob_storage) = current_with_storage(b"bob-current");
     let group_id = establish_current_group(&mut alice, &mut bob, false, "current-proposal-policy");
 
     let crypto = new_crypto();
@@ -953,28 +670,14 @@ fn standalone_update_authorization_is_profile_specific() {
     // Existing legacy groups keep the deployed ordinary MLS member-update
     // proposal flow. This is deliberately not inferred from the new-engine
     // default; it follows the group's independently classified wire profile.
-    let (mut legacy_alice, _legacy_alice_storage) = build_with_storage(b"alice-legacy");
-    let (mut legacy_bob, legacy_bob_storage) = build_with_storage(b"bob-legacy");
+    let mut legacy_alice = legacy(b"alice-legacy");
+    let (mut legacy_bob, legacy_bob_storage) = legacy_with_storage(b"bob-legacy");
     let legacy_bob_kp = legacy_bob.fresh_key_package().unwrap();
-    let (legacy_group_id, create) = legacy_alice
-        .create_group(CreateGroupRequest {
-            name: "legacy-proposal-policy".into(),
-            description: String::new(),
-            members: vec![legacy_bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let welcome = match create {
-        SendResult::GroupCreated { pending, welcomes } => {
-            let welcome = seal_and_bind(&mut legacy_alice, &welcomes).remove(0);
-            legacy_alice.confirm_published(pending).unwrap();
-            welcome
-        }
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    join_raw(&mut legacy_bob, welcome).unwrap();
+    let (legacy_group_id, mut welcomes) = create_legacy_group(
+        &mut legacy_alice,
+        group_request("legacy-proposal-policy", vec![legacy_bob_kp]),
+    );
+    join_raw(&mut legacy_bob, welcomes.remove(0)).unwrap();
     let legacy_update = self_update_proposal(
         &legacy_bob_storage,
         &crypto,
@@ -994,20 +697,15 @@ fn standalone_proposal_gate_distinguishes_authorization_encoding_support_and_sig
     let audit_dir = tempfile::TempDir::new().unwrap();
     let audit_path = audit_dir.path().join("proposal-rejections.jsonl");
     let recorder = JsonlRecorder::open(&audit_path, "proposal-gate-test".to_string()).unwrap();
-    let alice_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let mut alice = EngineBuilder::new(alice_storage.clone())
-        .identity(pad32(b"alice-proposal-gate"))
-        .account_identity_proof_signer(proof_signer(b"alice-proposal-gate"))
-        .protocol_profile(ProtocolProfile::Current)
-        .feature_registry(registry())
-        .peeler(Box::new(MockPeeler))
+    let alice_storage = memory();
+    let mut alice = current_builder(b"alice-proposal-gate", alice_storage.clone())
         .recorder(Box::new(recorder))
         .build()
         .unwrap();
-    let (mut bob, bob_storage) = build_current_with_storage(b"bob-proposal-gate");
-    let (mut carol, carol_storage) = build_current_with_storage(b"carol-proposal-gate");
-    let (mut dave, dave_storage) = build_current_with_storage(b"dave-proposal-gate");
-    let (mut frank, frank_storage) = build_current_with_storage(b"frank-proposal-gate");
+    let (mut bob, bob_storage) = current_with_storage(b"bob-proposal-gate");
+    let (mut carol, carol_storage) = current_with_storage(b"carol-proposal-gate");
+    let (mut dave, dave_storage) = current_with_storage(b"dave-proposal-gate");
+    let (mut frank, frank_storage) = current_with_storage(b"frank-proposal-gate");
     let invalid_group = establish_current_group(&mut alice, &mut bob, true, "invalid-component");
     let unauthorized_group =
         establish_current_group(&mut alice, &mut carol, false, "unauthorized-component");
@@ -1104,24 +802,13 @@ fn standalone_proposal_gate_distinguishes_authorization_encoding_support_and_sig
 
 #[test]
 fn external_join_proposal_is_rejected_before_pending_state() {
-    let (mut alice, alice_storage) = build_with_storage(b"alice-external-join");
-    let mut bob = build(b"bob-external-join");
+    let (mut alice, alice_storage) = legacy_with_storage(b"alice-external-join");
+    let mut bob = legacy(b"bob-external-join");
     let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "external-join-rejection".into(),
-            description: String::new(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let pending = match create {
-        SendResult::GroupCreated { pending, .. } => pending,
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    alice.confirm_published(pending).unwrap();
+    let group_id = confirm_legacy_group(
+        &mut alice,
+        group_request("external-join-rejection", vec![bob_kp]),
+    );
 
     let proposal =
         external_join_proposal_with_signature(&group_id, alice.epoch(&group_id).unwrap().0, true);
@@ -1148,34 +835,25 @@ fn external_join_proposal_is_rejected_before_pending_state() {
 #[test]
 fn stale_standalone_proposal_never_schedules_or_reenters_pending_state() {
     let clock = cgka_engine::ManualConvergenceClock::new(1_000, 10_000);
-    let alice_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let mut alice = EngineBuilder::new(alice_storage.clone())
-        .identity(pad32(b"alice-stale-proposal"))
-        .account_identity_proof_signer(proof_signer(b"alice-stale-proposal"))
-        .protocol_profile(ProtocolProfile::Current)
-        .feature_registry(registry())
-        .peeler(Box::new(MockPeeler))
+    let alice_storage = memory();
+    let mut alice = current_builder(b"alice-stale-proposal", alice_storage.clone())
         .convergence_clock(std::sync::Arc::new(clock.clone()))
         .build()
         .unwrap();
-    let (mut bob, bob_storage) = build_current_with_storage(b"bob-stale-proposal");
+    let (mut bob, bob_storage) = current_with_storage(b"bob-stale-proposal");
     let group_id = establish_current_group(&mut alice, &mut bob, false, "stale-proposal");
     let crypto = new_crypto();
     let stale_self_remove =
         raw_self_remove_proposal(&bob_storage, &crypto, &bob.self_id(), &group_id);
 
-    let update = alice
-        .send(SendIntent::UpdateGroupData {
+    publish(
+        &mut alice,
+        SendIntent::UpdateGroupData {
             group_id: group_id.clone(),
             name: Some("advanced".into()),
             description: None,
-        })
-        .unwrap();
-    let pending = match update {
-        SendResult::GroupEvolution { pending, .. } => pending,
-        other => panic!("expected GroupEvolution, got {other:?}"),
-    };
-    alice.confirm_published(pending).unwrap();
+        },
+    );
 
     let outcome = alice.ingest(stale_self_remove).unwrap();
     assert!(
@@ -1236,46 +914,34 @@ fn carol_holding_a_parent_dependent_fork_proposal() -> (
     TransportMessage,
     TransportMessage,
 ) {
-    let (mut alice, _alice_storage) = build_with_storage(b"alice-parent-dependent");
-    let (mut bob, _bob_storage) = build_with_storage(b"bob-parent-dependent");
-    let (mut carol, carol_storage) = build_with_storage(b"carol-parent-dependent");
-    let (mut david, _david_storage) = build_with_storage(b"david-parent-dependent");
-    let (mut eve, _eve_storage) = build_with_storage(b"eve-parent-dependent");
+    let mut alice = legacy(b"alice-parent-dependent");
+    let mut bob = legacy(b"bob-parent-dependent");
+    let (mut carol, carol_storage) = legacy_with_storage(b"carol-parent-dependent");
+    let mut david = legacy(b"david-parent-dependent");
+    let mut eve = legacy(b"eve-parent-dependent");
 
     let bob_kp = bob.fresh_key_package().unwrap();
     let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "parent-dependent-proposal".into(),
-            description: String::new(),
-            members: vec![bob_kp, carol_kp],
+    let (group_id, mut welcomes) = create_legacy_group(
+        &mut alice,
+        CreateGroupRequest {
             required_features: vec![Feature("self-remove")],
-            app_components: vec![],
             initial_admins: vec![bob.self_id()],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcomes[0].clone()).unwrap();
-    join_raw(&mut carol, welcomes[1].clone()).unwrap();
+            ..group_request("parent-dependent-proposal", vec![bob_kp, carol_kp])
+        },
+    );
+    join_raw(&mut bob, welcomes.remove(0)).unwrap();
+    join_raw(&mut carol, welcomes.remove(0)).unwrap();
 
     let david_kp = david.fresh_key_package().unwrap();
-    let alice_invite = alice
-        .send(SendIntent::Invite {
+    let alice_commit = publish(
+        &mut alice,
+        SendIntent::Invite {
             group_id: group_id.clone(),
             key_packages: vec![david_kp],
             initial_admins: vec![],
-        })
-        .unwrap();
-    let (alice_commit, alice_pending) = match alice_invite {
-        SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
-        other => panic!("expected GroupEvolution, got {other:?}"),
-    };
-    alice.confirm_published(alice_pending).unwrap();
+        },
+    );
     carol
         .buffer_openmls_convergence_message_at(&group_id, alice_commit, 1_000)
         .expect("buffer alice branch commit");
@@ -1285,23 +951,7 @@ fn carol_holding_a_parent_dependent_fork_proposal() -> (
     assert_eq!(carol.epoch(&group_id).unwrap().0, 2);
 
     let eve_kp = eve.fresh_key_package().unwrap();
-    let bob_invite = bob
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![eve_kp],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (bob_commit, bob_pending, bob_welcomes) = match bob_invite {
-        SendResult::GroupEvolution {
-            msg,
-            pending,
-            welcomes,
-        } => (msg, pending, welcomes),
-        other => panic!("expected GroupEvolution, got {other:?}"),
-    };
-    let bob_welcomes = seal_and_bind(&mut bob, &bob_welcomes);
-    bob.confirm_published(bob_pending).unwrap();
+    let (bob_commit, bob_welcomes) = publish_invite(&mut bob, &group_id, eve_kp);
     let eve_welcome = bob_welcomes
         .into_iter()
         .find(|welcome| {
@@ -1443,31 +1093,22 @@ fn a_retained_wrapper_is_retired_when_its_proposal_waits_for_its_fork_parent() {
 fn ordinary_commit_allowlist_accepts_self_update_and_requires_admin_for_psk() {
     // This classifier boundary covers pure SelfUpdate and repeated PSK
     // preparation. The real SelfRemove-only shape has its own test below.
-    let (mut alice, alice_storage) = build_with_storage(b"alice");
-    let mut bob = build(b"bob");
-    let mut carol = build(b"carol");
+    let (mut alice, alice_storage) = legacy_with_storage(b"alice");
+    let mut bob = legacy(b"bob");
+    let mut carol = legacy(b"carol");
     let bob_kp = bob.fresh_key_package().unwrap();
     let carol_kp = carol.fresh_key_package().unwrap();
 
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "allowlist".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
+    let group_id = confirm_legacy_group(
+        &mut alice,
+        CreateGroupRequest {
             required_features: vec![Feature("self-remove")],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let pending = match create {
-        SendResult::GroupCreated { pending, .. } => pending,
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    alice.confirm_published(pending).unwrap();
+            ..group_request("allowlist", vec![bob_kp, carol_kp])
+        },
+    );
 
     let crypto = new_crypto();
-    let (mut group, signer) =
-        load_group_and_signer(&alice_storage, &crypto, &alice.self_id(), &group_id);
+    let (mut group, signer) = load_group_and_signer(&alice_storage, &alice.self_id(), &group_id);
 
     // (a) Pure self-update: no by-reference proposals, just a path. ACCEPTED.
     assert!(
@@ -1521,39 +1162,24 @@ fn non_admin_commit_allowlist_accepts_self_remove_only_commit() {
     // commit) and assert the allowlist classifies that staged commit as
     // not-admin-required.
     let clock = cgka_engine::ManualConvergenceClock::new(1_000, 10_000);
-    let alice_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let mut alice = EngineBuilder::new(alice_storage.clone())
-        .legacy_compatibility_profile()
-        .identity(pad32(b"alice"))
-        .account_identity_proof_signer(proof_signer(b"alice"))
-        .feature_registry(registry())
-        .peeler(Box::new(MockPeeler))
+    let alice_storage = memory();
+    let mut alice = legacy_builder(b"alice", alice_storage.clone())
         .convergence_clock(std::sync::Arc::new(clock.clone()))
         .build()
         .unwrap();
-    let mut bob = build(b"bob");
-    let mut carol = build(b"carol");
+    let mut bob = legacy(b"bob");
+    let mut carol = legacy(b"carol");
     let bob_kp = bob.fresh_key_package().unwrap();
     let carol_kp = carol.fresh_key_package().unwrap();
 
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "self-remove-only".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
+    let (group_id, mut welcomes) = create_legacy_group(
+        &mut alice,
+        CreateGroupRequest {
             required_features: vec![Feature("self-remove")],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    let welcome_bob = welcomes.remove(0);
-    join_raw(&mut bob, welcome_bob).unwrap();
+            ..group_request("self-remove-only", vec![bob_kp, carol_kp])
+        },
+    );
+    join_raw(&mut bob, welcomes.remove(0)).unwrap();
 
     // Bob (non-admin) self-removes -> SelfRemove proposal.
     let leave = bob
@@ -1565,12 +1191,7 @@ fn non_admin_commit_allowlist_accepts_self_remove_only_commit() {
         SendResult::Proposal { msg } => msg,
         other => panic!("expected SelfRemove proposal, got {other:?}"),
     };
-    let routed = TransportMessage {
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-        ..proposal
-    };
+    let routed = routed(proposal, &group_id);
     // Alice ingests bob's SelfRemove and schedules the deferred auto-commit.
     let outcome = alice.ingest(routed).unwrap();
     assert!(matches!(outcome, IngestOutcome::Processed));
@@ -1615,29 +1236,14 @@ fn own_selfremove_echo_is_ignored_without_auto_commit() {
     // A locally sent SelfRemove returning as a transport echo is classified
     // OwnEcho before MLS/proposal policy. This checks that echo filter and no
     // auto-published commit, not auto_committer's we_are_target decision.
-    let mut alice = build(b"alice");
-    let mut bob = build(b"bob");
-    let mut carol = build(b"carol");
+    let mut alice = legacy(b"alice");
+    let mut bob = legacy(b"bob");
+    let mut carol = legacy(b"carol");
     let bob_kp = bob.fresh_key_package().unwrap();
     let carol_kp = carol.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "guards".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (welcome_for_bob, _welcome_for_carol) = match create {
-        SendResult::GroupCreated { pending, welcomes } => {
-            let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).unwrap();
-            (welcomes.remove(0), welcomes.remove(0))
-        }
-        _ => unreachable!(),
-    };
+    let (group_id, mut welcomes) =
+        create_legacy_group(&mut alice, group_request("guards", vec![bob_kp, carol_kp]));
+    let (welcome_for_bob, _welcome_for_carol) = (welcomes.remove(0), welcomes.remove(0));
     join_raw(&mut bob, welcome_for_bob).unwrap();
 
     // Bob produces his own SelfRemove proposal.
@@ -1654,12 +1260,7 @@ fn own_selfremove_echo_is_ignored_without_auto_commit() {
     // Bob ingests his own proposal (e.g. transport echo). The OwnEcho
     // path takes precedence (we filter via sent_message_ids before MLS
     // sees it). No commit should be produced.
-    let routed = TransportMessage {
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-        ..proposal
-    };
+    let routed = routed(proposal, &group_id);
     let outcome = bob.ingest(routed).unwrap();
     assert!(
         matches!(
@@ -1684,25 +1285,10 @@ fn own_selfremove_echo_is_ignored_without_auto_commit() {
 fn admin_cannot_self_remove_when_only_admin() {
     // Alice creates a group with Bob. Alice is sole admin by creator policy,
     // so her attempt to leave is rejected.
-    let mut alice = build(b"alice");
-    let mut bob = build(b"bob");
+    let mut alice = legacy(b"alice");
+    let mut bob = legacy(b"bob");
     let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "alone".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    match create {
-        SendResult::GroupCreated { pending, .. } => {
-            alice.confirm_published(pending).unwrap();
-        }
-        _ => unreachable!(),
-    }
+    let group_id = confirm_legacy_group(&mut alice, group_request("alone", vec![bob_kp]));
     let err = alice
         .send(SendIntent::Leave {
             group_id: group_id.clone(),
@@ -1723,25 +1309,13 @@ fn sole_admin_emptying_the_admin_policy_is_refused_as_admin_depletion() {
     // §150 has to hold on that route too: the sole admin's demotion leaves
     // the group with no admin at all. The refusal is a policy verdict and must
     // name itself as one, not as a malformed payload.
-    let mut alice = build(b"alice");
-    let mut bob = build(b"bob");
+    let mut alice = legacy(b"alice");
+    let mut bob = legacy(b"bob");
     let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "sole-admin-self-demote".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    match create {
-        SendResult::GroupCreated { pending, .. } => {
-            alice.confirm_published(pending).unwrap();
-        }
-        other => panic!("expected GroupCreated, got {other:?}"),
-    }
+    let group_id = confirm_legacy_group(
+        &mut alice,
+        group_request("sole-admin-self-demote", vec![bob_kp]),
+    );
 
     let mut empty_admin_policy = Vec::new();
     encode_quic_varint(0, &mut empty_admin_policy).unwrap();
@@ -1768,31 +1342,20 @@ fn admin_cannot_self_remove_even_when_co_admin_present() {
     // Alice creates a group with bob, bootstrapping bob as a co-admin.
     // The Marmot admin policy now requires admins to leave the admin set
     // before sending a SelfRemove proposal.
-    let mut alice = build(b"alice");
-    let mut bob = build(b"bob");
-    let mut carol = build(b"carol");
+    let mut alice = legacy(b"alice");
+    let mut bob = legacy(b"bob");
+    let mut carol = legacy(b"carol");
     let bob_kp = bob.fresh_key_package().unwrap();
     let carol_kp = carol.fresh_key_package().unwrap();
     let bob_id = bob.self_id();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "co-admins".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
+    let (group_id, mut welcomes) = create_legacy_group(
+        &mut alice,
+        CreateGroupRequest {
             initial_admins: vec![bob_id],
-        })
-        .unwrap();
-
-    let (welcome_for_bob, _welcome_for_carol) = match create {
-        SendResult::GroupCreated { pending, welcomes } => {
-            let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).unwrap();
-            (welcomes.remove(0), welcomes.remove(0))
-        }
-        _ => unreachable!(),
-    };
+            ..group_request("co-admins", vec![bob_kp, carol_kp])
+        },
+    );
+    let (welcome_for_bob, _welcome_for_carol) = (welcomes.remove(0), welcomes.remove(0));
     join_raw(&mut bob, welcome_for_bob).unwrap();
 
     let res = alice.send(SendIntent::Leave {
@@ -1811,23 +1374,16 @@ fn admin_cannot_self_remove_even_when_co_admin_present() {
 #[test]
 fn compact_authority_tracks_self_demotion_only_after_canonical_acceptance() {
     use cgka_traits::GroupLifecycleState;
-    let (mut alice, _) = build_with_storage(b"alice");
-    let mut bob = build(b"bob");
+    let mut alice = legacy(b"alice");
+    let mut bob = legacy(b"bob");
     let bob_id = bob.self_id();
-    let (group_id, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "authority demotion".into(),
-            description: String::new(),
-            members: vec![bob.fresh_key_package().unwrap()],
-            required_features: vec![],
-            app_components: vec![],
+    let group_id = confirm_legacy_group(
+        &mut alice,
+        CreateGroupRequest {
             initial_admins: vec![bob_id.clone()],
-        })
-        .unwrap();
-    let SendResult::GroupCreated { pending, .. } = created else {
-        panic!("founding commit");
-    };
-    alice.confirm_published(pending).unwrap();
+            ..group_request("authority demotion", vec![bob.fresh_key_package().unwrap()])
+        },
+    );
     let initial = alice.group_authority(&group_id).unwrap();
     assert!(initial.facts.is_admin);
     assert_eq!(initial.facts.admin_count, 2);

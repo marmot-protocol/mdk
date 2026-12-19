@@ -5,9 +5,8 @@
     reason = "tests read stored records and OpenMLS state directly to assert what the engine persisted"
 )]
 
-use cgka_engine::canonicalization::ConvergenceStatus;
+use cgka_engine::Engine;
 use cgka_engine::feature_registry::FeatureRegistry;
-use cgka_engine::{Engine, EngineBuilder};
 use cgka_traits::EngineError;
 use cgka_traits::app_components::{
     AppComponentData, GROUP_ADMIN_POLICY_COMPONENT_ID, GROUP_PROFILE_COMPONENT_ID,
@@ -16,104 +15,342 @@ use cgka_traits::app_components::{
 use cgka_traits::capabilities::{
     Capability, CapabilityRequirement, Feature, FeatureStatus, RequirementLevel,
 };
-use cgka_traits::engine::{CgkaEngine, CreateGroupRequest, SendResult};
-use cgka_traits::error::PeelerError;
-use cgka_traits::group_context::GroupContextSnapshot;
-use cgka_traits::ingest::{PeeledContent, PeeledMessage};
-use cgka_traits::peeler::TransportPeeler;
+use cgka_traits::engine::{CgkaEngine, CreateGroupRequest, KeyPackage, SendIntent, SendResult};
 use cgka_traits::storage::GroupStorage;
-use cgka_traits::transport::{
-    EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage, TransportSource,
-};
-use cgka_traits::types::{GroupId, MemberId, MessageId};
+use cgka_traits::transport::TransportMessage;
+use cgka_traits::types::{GroupId, MemberId};
 use storage_sqlite::SqliteAccountStorage;
 
 #[path = "capabilities/leaf_advertisement.rs"]
 mod leaf_advertisement;
 
-use crate::support;
-use support::proof_signer;
-use support::raw_inbox::{join_raw, seal_and_bind};
+use crate::support::raw_inbox::join_raw;
+use fixtures::{
+    apply, builder, confirm_legacy_group, create_legacy_group, group_request, memory, mock_peeler,
+    publish, publish_invite, routed, self_remove_registry,
+};
 
-fn pad32(name: &[u8]) -> Vec<u8> {
-    // Marmot credential identities MUST be a valid 32-byte x-only secp256k1
-    // public key (spec/foundation/identity.md). Derive one deterministically
-    // from the ergonomic label so admin/member tracking stays stable across a
-    // run while the engine accepts the identity.
-    use k256::schnorr::SigningKey;
-    use sha2::{Digest, Sha256};
-    let mut counter = 0u64;
-    loop {
-        let mut material = [0u8; 32];
-        let mut hasher = Sha256::new();
-        hasher.update(b"cgka-engine-test-identity-v1");
-        hasher.update(name);
-        hasher.update(counter.to_be_bytes());
-        material.copy_from_slice(&hasher.finalize());
-        if let Ok(sk) = SigningKey::from_slice(&material) {
-            return sk.verifying_key().to_bytes().to_vec();
+pub(super) mod fixtures {
+    use crate::support::{proof_signer, raw_inbox::seal_and_bind};
+    use cgka_engine::canonicalization::ConvergenceStatus;
+    use cgka_engine::feature_registry::FeatureRegistry;
+    use cgka_engine::{DEFAULT_CIPHERSUITE, Engine, EngineBuilder};
+    use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, RequirementLevel};
+    use cgka_traits::engine::{CgkaEngine, CreateGroupRequest, KeyPackage, SendIntent, SendResult};
+    use cgka_traits::engine_state::PendingStateRef;
+    use cgka_traits::error::PeelerError;
+    use cgka_traits::group::ProtocolProfile;
+    use cgka_traits::group_context::GroupContextSnapshot;
+    use cgka_traits::ingest::{PeeledContent, PeeledMessage};
+    use cgka_traits::peeler::{PreparedGroupMessage, TransportPeeler};
+    use cgka_traits::storage::{AccountDeviceSignerStorage, StorageProvider};
+    use cgka_traits::transport::{
+        EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage, TransportSource,
+    };
+    use cgka_traits::types::{GroupId, MemberId, MessageId};
+    use openmls::group::MlsGroup;
+    use openmls_basic_credential::SignatureKeyPair;
+    use storage_sqlite::SqliteAccountStorage;
+
+    pub fn pad32(name: &[u8]) -> Vec<u8> {
+        // Marmot credential identities MUST be a valid 32-byte x-only secp256k1
+        // public key (spec/foundation/identity.md). Derive one deterministically
+        // from the ergonomic label so admin/member tracking stays stable across a
+        // run while the engine accepts the identity.
+        use k256::schnorr::SigningKey;
+        use sha2::{Digest, Sha256};
+        let mut counter = 0u64;
+        loop {
+            let mut material = [0u8; 32];
+            let mut hasher = Sha256::new();
+            hasher.update(b"cgka-engine-test-identity-v1");
+            hasher.update(name);
+            hasher.update(counter.to_be_bytes());
+            material.copy_from_slice(&hasher.finalize());
+            if let Ok(sk) = SigningKey::from_slice(&material) {
+                return sk.verifying_key().to_bytes().to_vec();
+            }
+            counter += 1;
         }
-        counter += 1;
     }
-}
 
-struct MockPeeler;
+    pub fn hash_id(bytes: &[u8]) -> MessageId {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        bytes.hash(&mut h);
+        MessageId::new(h.finish().to_be_bytes().to_vec())
+    }
 
-fn hash_id(bytes: &[u8]) -> MessageId {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut h = DefaultHasher::new();
-    bytes.hash(&mut h);
-    MessageId::new(h.finish().to_be_bytes().to_vec())
-}
-
-impl TransportPeeler for MockPeeler {
-    fn peel_group_message(
-        &self,
-        msg: &cgka_traits::peeler::PreparedGroupMessage<'_>,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<PeeledMessage, PeelerError> {
-        Ok(PeeledMessage {
-            id: msg.message.id.clone(),
+    pub fn peel(msg: &TransportMessage) -> PeeledMessage {
+        PeeledMessage {
+            id: msg.id.clone(),
             group_id: None,
             sender: None,
             content: PeeledContent::MlsMessage {
-                bytes: msg.message.payload.clone(),
+                bytes: msg.payload.clone(),
             },
-            origin: msg.message.clone(),
-        })
+            origin: msg.clone(),
+        }
     }
-    fn wrap_group_message(
-        &self,
-        payload: &EncryptedPayload,
-        _ctx: &GroupContextSnapshot,
-    ) -> Result<TransportMessage, PeelerError> {
-        Ok(TransportMessage {
-            id: hash_id(&payload.ciphertext),
-            payload: payload.ciphertext.clone(),
+
+    pub struct MockPeeler<F>(pub F);
+
+    impl<F: Fn(&[u8]) -> MessageId + Send + Sync> TransportPeeler for MockPeeler<F> {
+        fn peel_group_message(
+            &self,
+            prepared: &PreparedGroupMessage<'_>,
+            _ctx: &GroupContextSnapshot,
+        ) -> Result<PeeledMessage, PeelerError> {
+            Ok(peel(prepared.message))
+        }
+
+        fn wrap_group_message(
+            &self,
+            payload: &EncryptedPayload,
+            _ctx: &GroupContextSnapshot,
+        ) -> Result<TransportMessage, PeelerError> {
+            Ok(TransportMessage {
+                id: (self.0)(&payload.ciphertext),
+                payload: payload.ciphertext.clone(),
+                timestamp: Timestamp(0),
+                causal_deps: vec![],
+                source: TransportSource("mock".into()),
+                envelope: TransportEnvelope::GroupMessage {
+                    transport_group_id: vec![],
+                },
+            })
+        }
+    }
+
+    pub fn mock_peeler() -> Box<dyn TransportPeeler> {
+        Box::new(MockPeeler(hash_id))
+    }
+
+    pub fn raw_message(payload: Vec<u8>, group_id: &GroupId, source: &str) -> TransportMessage {
+        TransportMessage {
+            id: hash_id(&payload),
+            payload,
             timestamp: Timestamp(0),
             causal_deps: vec![],
-            source: TransportSource("mock".into()),
+            source: TransportSource(source.into()),
             envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: vec![],
+                transport_group_id: group_id.as_slice().to_vec(),
             },
-        })
+        }
+    }
+
+    pub fn routed(msg: TransportMessage, group_id: &GroupId) -> TransportMessage {
+        TransportMessage {
+            envelope: TransportEnvelope::GroupMessage {
+                transport_group_id: group_id.as_slice().to_vec(),
+            },
+            ..msg
+        }
+    }
+
+    pub fn self_remove_registry() -> FeatureRegistry {
+        let mut r = FeatureRegistry::new();
+        r.register(
+            Feature("self-remove"),
+            CapabilityRequirement {
+                requires: Capability::Proposal(10),
+                level: RequirementLevel::Required,
+                description: "MIP-03",
+            },
+        );
+        r
+    }
+
+    pub fn memory() -> SqliteAccountStorage {
+        SqliteAccountStorage::in_memory_for_test().unwrap()
+    }
+
+    pub fn builder(
+        id: &[u8],
+        storage: SqliteAccountStorage,
+        registry: FeatureRegistry,
+        peeler: Box<dyn TransportPeeler>,
+    ) -> EngineBuilder<SqliteAccountStorage> {
+        EngineBuilder::new(storage)
+            .identity(pad32(id))
+            .account_identity_proof_signer(proof_signer(id))
+            .feature_registry(registry)
+            .peeler(peeler)
+    }
+
+    pub fn legacy_builder(
+        id: &[u8],
+        storage: SqliteAccountStorage,
+    ) -> EngineBuilder<SqliteAccountStorage> {
+        builder(id, storage, self_remove_registry(), mock_peeler()).legacy_compatibility_profile()
+    }
+
+    pub fn current_builder(
+        id: &[u8],
+        storage: SqliteAccountStorage,
+    ) -> EngineBuilder<SqliteAccountStorage> {
+        builder(id, storage, self_remove_registry(), mock_peeler())
+            .protocol_profile(ProtocolProfile::Current)
+    }
+
+    pub fn legacy(id: &[u8]) -> Engine<SqliteAccountStorage> {
+        legacy_builder(id, memory()).build().unwrap()
+    }
+
+    pub fn current(id: &[u8]) -> Engine<SqliteAccountStorage> {
+        current_builder(id, memory()).build().unwrap()
+    }
+
+    pub fn legacy_with_storage(id: &[u8]) -> (Engine<SqliteAccountStorage>, SqliteAccountStorage) {
+        let storage = memory();
+        (
+            legacy_builder(id, storage.clone()).build().unwrap(),
+            storage,
+        )
+    }
+
+    pub fn current_with_storage(id: &[u8]) -> (Engine<SqliteAccountStorage>, SqliteAccountStorage) {
+        let storage = memory();
+        (
+            current_builder(id, storage.clone()).build().unwrap(),
+            storage,
+        )
+    }
+
+    pub fn group_request(name: &str, members: Vec<KeyPackage>) -> CreateGroupRequest {
+        CreateGroupRequest {
+            name: name.into(),
+            description: String::new(),
+            members,
+            required_features: vec![],
+            app_components: vec![],
+            initial_admins: vec![],
+        }
+    }
+
+    pub fn create_legacy_group(
+        creator: &mut Engine<SqliteAccountStorage>,
+        request: CreateGroupRequest,
+    ) -> (GroupId, Vec<TransportMessage>) {
+        let (gid, created) = creator.create_group(request).unwrap();
+        let SendResult::GroupCreated { pending, welcomes } = created else {
+            panic!("expected GroupCreated, got {created:?}");
+        };
+        let welcomes = seal_and_bind(creator, &welcomes);
+        creator.confirm_published(pending).unwrap();
+        (gid, welcomes)
+    }
+
+    pub fn confirm_legacy_group(
+        creator: &mut Engine<SqliteAccountStorage>,
+        request: CreateGroupRequest,
+    ) -> GroupId {
+        let (gid, created) = creator.create_group(request).unwrap();
+        let SendResult::GroupCreated { pending, .. } = created else {
+            panic!("expected GroupCreated, got {created:?}");
+        };
+        creator.confirm_published(pending).unwrap();
+        gid
+    }
+
+    pub fn found_group(
+        creator: &mut Engine<SqliteAccountStorage>,
+        request: CreateGroupRequest,
+    ) -> (GroupId, Vec<TransportMessage>) {
+        let (gid, created) = creator.create_group(request).unwrap();
+        let SendResult::FoundingGroupCreated { welcomes } = created else {
+            panic!("expected FoundingGroupCreated, got {created:?}");
+        };
+        (gid, seal_and_bind(creator, &welcomes))
+    }
+
+    pub fn stage(
+        sender: &mut Engine<SqliteAccountStorage>,
+        intent: SendIntent,
+    ) -> (TransportMessage, PendingStateRef) {
+        match sender.send(intent).unwrap() {
+            SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
+            other => panic!("expected GroupEvolution, got {other:?}"),
+        }
+    }
+
+    pub fn publish(
+        sender: &mut Engine<SqliteAccountStorage>,
+        intent: SendIntent,
+    ) -> TransportMessage {
+        let (msg, pending) = stage(sender, intent);
+        sender.confirm_published(pending).unwrap();
+        msg
+    }
+
+    pub fn publish_invite(
+        sender: &mut Engine<SqliteAccountStorage>,
+        gid: &GroupId,
+        kp: KeyPackage,
+    ) -> (TransportMessage, Vec<TransportMessage>) {
+        let invite = sender
+            .send(SendIntent::Invite {
+                group_id: gid.clone(),
+                key_packages: vec![kp],
+                initial_admins: vec![],
+            })
+            .unwrap();
+        let SendResult::GroupEvolution {
+            msg,
+            pending,
+            welcomes,
+        } = invite
+        else {
+            panic!("expected GroupEvolution, got {invite:?}");
+        };
+        let welcomes = seal_and_bind(sender, &welcomes);
+        sender.confirm_published(pending).unwrap();
+        (msg, welcomes)
+    }
+
+    pub fn apply(engine: &mut Engine<SqliteAccountStorage>, group_id: &GroupId) {
+        let result = engine
+            .converge_stored_openmls_messages_at(group_id, 1_000_000)
+            .expect("buffered commit converges");
+        assert_eq!(result.convergence_status, ConvergenceStatus::Settled);
+    }
+
+    pub fn read_signer(storage: &SqliteAccountStorage, key: &[u8]) -> SignatureKeyPair {
+        SignatureKeyPair::read(
+            storage.mls_storage(),
+            key,
+            DEFAULT_CIPHERSUITE.signature_algorithm(),
+        )
+        .expect("signer present")
+    }
+
+    pub fn account_signer(storage: &SqliteAccountStorage, member: &MemberId) -> SignatureKeyPair {
+        let binding = storage
+            .account_device_signer(member)
+            .expect("signer binding")
+            .expect("signer binding present");
+        read_signer(storage, &binding.mls_signature_public_key)
+    }
+
+    pub fn load_group_and_signer(
+        storage: &SqliteAccountStorage,
+        member: &MemberId,
+        group_id: &GroupId,
+    ) -> (MlsGroup, SignatureKeyPair) {
+        let mls_gid = openmls::group::GroupId::from_slice(group_id.as_slice());
+        let group = MlsGroup::load(storage.mls_storage(), &mls_gid)
+            .expect("load group")
+            .expect("group present");
+        (group, account_signer(storage, member))
     }
 }
 
 const REACTIONS_PROPOSAL: u16 = 0xFF01;
 const TEST_APP_COMPONENT: u16 = 0x8101;
 
-fn registry_selfremove_required_and_reactions_optional() -> FeatureRegistry {
-    let mut r = FeatureRegistry::new();
-    r.register(
-        Feature("self-remove"),
-        CapabilityRequirement {
-            requires: Capability::Proposal(10),
-            level: RequirementLevel::Required,
-            description: "MIP-03",
-        },
-    );
+fn reactions_registry() -> FeatureRegistry {
+    let mut r = self_remove_registry();
     r.register(
         Feature("reactions"),
         CapabilityRequirement {
@@ -125,21 +362,8 @@ fn registry_selfremove_required_and_reactions_optional() -> FeatureRegistry {
     r
 }
 
-fn registry_selfremove_only() -> FeatureRegistry {
-    let mut r = FeatureRegistry::new();
-    r.register(
-        Feature("self-remove"),
-        CapabilityRequirement {
-            requires: Capability::Proposal(10),
-            level: RequirementLevel::Required,
-            description: "MIP-03",
-        },
-    );
-    r
-}
-
-fn registry_selfremove_required_and_component_optional() -> FeatureRegistry {
-    let mut r = registry_selfremove_only();
+fn component_registry() -> FeatureRegistry {
+    let mut r = self_remove_registry();
     r.register(
         Feature("test-app-component"),
         CapabilityRequirement {
@@ -152,59 +376,29 @@ fn registry_selfremove_required_and_component_optional() -> FeatureRegistry {
 }
 
 fn build_client(id: &[u8], registry: FeatureRegistry) -> Engine<SqliteAccountStorage> {
-    EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
+    builder(id, memory(), registry, mock_peeler())
         .legacy_compatibility_profile()
-        .identity(pad32(id))
-        .account_identity_proof_signer(proof_signer(id))
-        .feature_registry(registry)
-        .peeler(Box::new(MockPeeler))
         .build()
         .unwrap()
 }
 
-fn build_engine_with_components(
-    id: &[u8],
-    components: impl IntoIterator<Item = u16>,
-) -> Engine<SqliteAccountStorage> {
-    EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
-        .legacy_compatibility_profile()
-        .identity(pad32(id))
-        .account_identity_proof_signer(proof_signer(id))
-        .supported_app_components(components)
-        .peeler(Box::new(MockPeeler))
-        .build()
-        .unwrap()
-}
-
-fn build_engine_with_registry_and_components(
+fn legacy_with_components(
     id: &[u8],
     registry: FeatureRegistry,
     components: impl IntoIterator<Item = u16>,
 ) -> Engine<SqliteAccountStorage> {
-    EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
-        .legacy_compatibility_profile()
-        .identity(pad32(id))
-        .account_identity_proof_signer(proof_signer(id))
-        .feature_registry(registry)
-        .supported_app_components(components)
-        .peeler(Box::new(MockPeeler))
-        .build()
-        .unwrap()
+    legacy_on(id, memory(), registry, components)
 }
 
-fn build_engine_on_storage_with_registry_and_components(
+fn legacy_on(
     id: &[u8],
     storage: SqliteAccountStorage,
     registry: FeatureRegistry,
     components: impl IntoIterator<Item = u16>,
 ) -> Engine<SqliteAccountStorage> {
-    EngineBuilder::new(storage)
+    builder(id, storage, registry, mock_peeler())
         .legacy_compatibility_profile()
-        .identity(pad32(id))
-        .account_identity_proof_signer(proof_signer(id))
-        .feature_registry(registry)
         .supported_app_components(components)
-        .peeler(Box::new(MockPeeler))
         .build()
         .unwrap()
 }
@@ -219,8 +413,9 @@ fn group_creation_retains_non_negotiable_mandatory_components() {
     // creator merely supports but does not require is not forced in.
     let mut alice_supported = default_group_components();
     alice_supported.insert(TEST_APP_COMPONENT);
-    let mut alice = build_engine_with_components(b"alice", alice_supported);
-    let mut bob = build_engine_with_components(b"bob", default_group_components());
+    let mut alice = legacy_with_components(b"alice", FeatureRegistry::new(), alice_supported);
+    let mut bob =
+        legacy_with_components(b"bob", FeatureRegistry::new(), default_group_components());
     let bob_kp = bob.fresh_key_package().unwrap();
 
     let constructable = alice
@@ -239,12 +434,8 @@ fn group_creation_retains_non_negotiable_mandatory_components() {
 
     let (group_id, _result) = alice
         .create_group(CreateGroupRequest {
-            name: "components".into(),
             description: "intersection".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
+            ..group_request("components", vec![bob_kp])
         })
         .unwrap();
 
@@ -271,10 +462,11 @@ fn group_creation_retains_non_negotiable_mandatory_components() {
 
 #[test]
 fn constructable_capabilities_include_creator_support() {
-    let alice = build_engine_with_components(b"alice", default_group_components());
+    let alice =
+        legacy_with_components(b"alice", FeatureRegistry::new(), default_group_components());
     let mut bob_supported = default_group_components();
     bob_supported.insert(TEST_APP_COMPONENT);
-    let mut bob = build_engine_with_components(b"bob", bob_supported);
+    let mut bob = legacy_with_components(b"bob", FeatureRegistry::new(), bob_supported);
     let bob_kp = bob.fresh_key_package().unwrap();
 
     let constructable = alice
@@ -291,21 +483,15 @@ fn constructable_capabilities_include_creator_support() {
 fn optional_initial_component_state_is_not_a_membership_requirement() {
     let mut alice_supported = default_group_components();
     alice_supported.insert(TEST_APP_COMPONENT);
-    let mut alice = build_engine_with_components(b"alice", alice_supported);
-    let mut bob = build_engine_with_components(b"bob", default_group_components());
+    let mut alice = legacy_with_components(b"alice", FeatureRegistry::new(), alice_supported);
+    let mut bob =
+        legacy_with_components(b"bob", FeatureRegistry::new(), default_group_components());
     let bob_kp = bob.fresh_key_package().unwrap();
     let state = vec![0x01, 0x02, 0x03];
 
     let (group_id, _) = alice
         .create_group_with_optional_app_components(
-            CreateGroupRequest {
-                name: "optional-state".into(),
-                description: String::new(),
-                members: vec![bob_kp],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            },
+            group_request("optional-state", vec![bob_kp]),
             vec![AppComponentData {
                 component_id: TEST_APP_COMPONENT,
                 data: state.clone(),
@@ -331,19 +517,12 @@ fn batched_app_components_match_per_id_reads() {
     const ABSENT_COMPONENT: u16 = 0x8102;
     let mut supported = default_group_components();
     supported.insert(TEST_APP_COMPONENT);
-    let mut alice = build_engine_with_components(b"alice", supported);
+    let mut alice = legacy_with_components(b"alice", FeatureRegistry::new(), supported);
     let state = vec![0x01, 0x02, 0x03];
 
     let (group_id, _) = alice
         .create_group_with_optional_app_components(
-            CreateGroupRequest {
-                name: "batched-reads".into(),
-                description: String::new(),
-                members: vec![],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            },
+            group_request("batched-reads", vec![]),
             vec![AppComponentData {
                 component_id: TEST_APP_COMPONENT,
                 data: state.clone(),
@@ -381,26 +560,17 @@ fn batched_app_components_match_per_id_reads() {
 fn group_creation_rejects_component_duplicated_across_required_and_optional_state() {
     let mut supported = default_group_components();
     supported.insert(TEST_APP_COMPONENT);
-    let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let mut alice = build_engine_on_storage_with_registry_and_components(
-        b"alice",
-        storage.clone(),
-        FeatureRegistry::new(),
-        supported,
-    );
+    let storage = memory();
+    let mut alice = legacy_on(b"alice", storage.clone(), FeatureRegistry::new(), supported);
 
     let error = alice
         .create_group_with_optional_app_components(
             CreateGroupRequest {
-                name: "duplicate-component-state".into(),
-                description: String::new(),
-                members: vec![],
-                required_features: vec![],
                 app_components: vec![AppComponentData {
                     component_id: TEST_APP_COMPONENT,
                     data: vec![0x01],
                 }],
-                initial_admins: vec![],
+                ..group_request("duplicate-component-state", vec![])
             },
             vec![AppComponentData {
                 component_id: TEST_APP_COMPONENT,
@@ -415,11 +585,6 @@ fn group_creation_rejects_component_duplicated_across_required_and_optional_stat
     );
     let error = alice
         .create_group(CreateGroupRequest {
-            name: "duplicate-required-state".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            initial_admins: vec![],
             app_components: vec![
                 AppComponentData {
                     component_id: TEST_APP_COMPONENT,
@@ -430,6 +595,7 @@ fn group_creation_rejects_component_duplicated_across_required_and_optional_stat
                     data: vec![2],
                 },
             ],
+            ..group_request("duplicate-required-state", vec![])
         })
         .unwrap_err();
     assert!(
@@ -442,34 +608,17 @@ fn group_creation_rejects_component_duplicated_across_required_and_optional_stat
 fn upgrade_group_capabilities_rejects_app_component_without_group_state() {
     let mut supported = default_group_components();
     supported.insert(TEST_APP_COMPONENT);
-    let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let mut alice = build_engine_on_storage_with_registry_and_components(
+    let storage = memory();
+    let mut alice = legacy_on(
         b"alice",
         storage.clone(),
-        registry_selfremove_required_and_component_optional(),
+        component_registry(),
         supported.clone(),
     );
-    let mut bob = build_engine_with_registry_and_components(
-        b"bob",
-        registry_selfremove_required_and_component_optional(),
-        supported,
-    );
+    let mut bob = legacy_with_components(b"bob", component_registry(), supported);
     let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "component-upgrade".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let pending = match create {
-        SendResult::GroupCreated { pending, .. } => pending,
-        _ => unreachable!(),
-    };
-    alice.confirm_published(pending).unwrap();
+    let group_id =
+        confirm_legacy_group(&mut alice, group_request("component-upgrade", vec![bob_kp]));
 
     assert!(matches!(
         alice
@@ -532,38 +681,25 @@ fn upgrade_group_capabilities_rejects_app_component_without_group_state() {
             .contains(TEST_APP_COMPONENT)
     );
     let epoch = alice.epoch(&group_id).unwrap();
-    let update = alice
-        .send(cgka_traits::engine::SendIntent::SelfUpdate {
+    publish(
+        &mut alice,
+        SendIntent::SelfUpdate {
             group_id: group_id.clone(),
-        })
-        .unwrap();
-    let SendResult::GroupEvolution { pending, .. } = update else {
-        panic!("self-update");
-    };
-    alice.confirm_published(pending).unwrap();
+        },
+    );
     assert_eq!(alice.epoch(&group_id).unwrap().0, epoch.0 + 1);
 }
 
 #[test]
 fn create_group_requested_optional_feature_becomes_required() {
-    let mut alice = build_client(
-        b"alice",
-        registry_selfremove_required_and_reactions_optional(),
-    );
-    let mut bob = build_client(
-        b"bob",
-        registry_selfremove_required_and_reactions_optional(),
-    );
+    let mut alice = build_client(b"alice", reactions_registry());
+    let mut bob = build_client(b"bob", reactions_registry());
     let bob_kp = bob.fresh_key_package().unwrap();
 
     let (group_id, _result) = alice
         .create_group(CreateGroupRequest {
-            name: "x".into(),
-            description: "".into(),
-            members: vec![bob_kp],
             required_features: vec![Feature("reactions")],
-            app_components: vec![],
-            initial_admins: vec![],
+            ..group_request("x", vec![bob_kp])
         })
         .unwrap();
 
@@ -575,21 +711,14 @@ fn create_group_requested_optional_feature_becomes_required() {
 
 #[test]
 fn create_group_rejects_invitee_missing_requested_optional_feature() {
-    let mut alice = build_client(
-        b"alice",
-        registry_selfremove_required_and_reactions_optional(),
-    );
-    let mut bob = build_client(b"bob", registry_selfremove_only());
+    let mut alice = build_client(b"alice", reactions_registry());
+    let mut bob = build_client(b"bob", self_remove_registry());
     let bob_kp = bob.fresh_key_package().unwrap();
 
     let err = alice
         .create_group(CreateGroupRequest {
-            name: "x".into(),
-            description: "".into(),
-            members: vec![bob_kp],
             required_features: vec![Feature("reactions")],
-            app_components: vec![],
-            initial_admins: vec![],
+            ..group_request("x", vec![bob_kp])
         })
         .expect_err("bob lacks reactions");
 
@@ -601,25 +730,10 @@ fn create_group_rejects_invitee_missing_requested_optional_feature() {
 
 #[test]
 fn upgradeable_capabilities_lists_universally_supported() {
-    let mut alice = build_client(
-        b"alice",
-        registry_selfremove_required_and_reactions_optional(),
-    );
-    let mut bob = build_client(
-        b"bob",
-        registry_selfremove_required_and_reactions_optional(),
-    );
+    let mut alice = build_client(b"alice", reactions_registry());
+    let mut bob = build_client(b"bob", reactions_registry());
     let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, _) = alice
-        .create_group(CreateGroupRequest {
-            name: "".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
+    let (group_id, _) = alice.create_group(group_request("", vec![bob_kp])).unwrap();
     let up = alice.upgradeable_capabilities(&group_id).unwrap();
     assert!(up.proposals.contains(&REACTIONS_PROPOSAL));
     // self-remove is `Required` level in the registry, so
@@ -661,16 +775,7 @@ fn transport_required_when_transport_inactive_behaves_like_optional() {
     let mut alice = build_client(b"a", r.clone());
     let mut bob = build_client(b"b", r);
     let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, _) = alice
-        .create_group(CreateGroupRequest {
-            name: "".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
+    let (group_id, _) = alice.create_group(group_request("", vec![bob_kp])).unwrap();
     // Both members advertise the extension; transport not active → not
     // Required. So feature_status is Upgradeable.
     let st = alice
@@ -727,17 +832,7 @@ const FEATURE_UNDER_TEST: Feature = Feature("matrix-feat");
 const FEATURE_CAP_PROPOSAL: u16 = 0xF301;
 
 fn registry_for(level: Level, supports_feat: bool) -> FeatureRegistry {
-    let mut r = FeatureRegistry::new();
-    // Always register self-remove required so the engine has a non-trivial
-    // baseline (mirrors how every real registry pins SelfRemove).
-    r.register(
-        Feature("self-remove"),
-        CapabilityRequirement {
-            requires: Capability::Proposal(10),
-            level: RequirementLevel::Required,
-            description: "MIP-03",
-        },
-    );
+    let mut r = self_remove_registry();
     if supports_feat {
         r.register(
             FEATURE_UNDER_TEST,
@@ -753,41 +848,23 @@ fn registry_for(level: Level, supports_feat: bool) -> FeatureRegistry {
                 description: "matrix",
             },
         );
-    } else {
-        // Member doesn't advertise the feature at all (plain SelfRemove
-        // registry).
     }
     r
 }
 
 /// Build N invitee KeyPackages. `coverage` controls how many of them
 /// advertise the feature under test.
-fn invitee_kps(
-    n_invitees: usize,
-    feature_level: Level,
-    coverage: Coverage,
-) -> Vec<cgka_traits::engine::KeyPackage> {
-    let supports: Vec<bool> = match coverage {
-        Coverage::Universal => vec![true; n_invitees],
-        Coverage::Partial => {
-            // "Partial" requires at least one missing leaf. With only one
-            // invitee that's necessarily None; with >= 2 invitees we get
-            // [false, true, true, ...] so the missing leaf forces the
-            // expected behavior (Required → reject; Optional → Unavailable).
-            let mut v = vec![true; n_invitees];
-            if n_invitees > 0 {
-                v[0] = false;
-            }
-            v
-        }
-        Coverage::None => vec![false; n_invitees],
-    };
+fn invitee_kps(n_invitees: usize, feature_level: Level, coverage: Coverage) -> Vec<KeyPackage> {
     let mut out = Vec::with_capacity(n_invitees);
-    for (i, sup) in supports.iter().enumerate() {
+    for i in 0..n_invitees {
+        let supports = match coverage {
+            Coverage::Universal => true,
+            Coverage::Partial => i != 0,
+            Coverage::None => false,
+        };
         let id = format!("invitee-{i}");
-        let mut client = build_client(id.as_bytes(), registry_for(feature_level, *sup));
-        let kp = client.fresh_key_package().unwrap();
-        out.push(kp);
+        let mut client = build_client(id.as_bytes(), registry_for(feature_level, supports));
+        out.push(client.fresh_key_package().unwrap());
     }
     out
 }
@@ -811,14 +888,7 @@ fn capability_matrix_36_cells() {
                 let mut alice = build_client(b"alice", registry_for(*level, true));
                 let kps = invitee_kps(n_invitees, *level, *coverage);
 
-                let create_res = alice.create_group(CreateGroupRequest {
-                    name: "matrix".into(),
-                    description: "".into(),
-                    members: kps,
-                    required_features: vec![],
-                    app_components: vec![],
-                    initial_admins: vec![],
-                });
+                let create_res = alice.create_group(group_request("matrix", kps));
 
                 let cell = format!("level={level:?} coverage={coverage:?} n={n}");
 
@@ -903,7 +973,7 @@ fn upgrade_group_capabilities_promotes_optional_to_required() {
     // Both alice and bob support reactions; the feature is Optional.
     // After upgrade, reactions becomes part of the group's RequiredCaps,
     // so feature_status returns Available instead of Upgradeable.
-    let mut registry = registry_selfremove_required_and_reactions_optional();
+    let mut registry = reactions_registry();
     registry.register(
         Feature("optional-extension"),
         CapabilityRequirement {
@@ -915,21 +985,8 @@ fn upgrade_group_capabilities_promotes_optional_to_required() {
     let mut alice = build_client(b"alice", registry.clone());
     let mut bob = build_client(b"bob", registry);
     let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "u".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let SendResult::GroupCreated { pending, welcomes } = create else {
-        panic!("legacy create");
-    };
-    let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
+    let (group_id, mut welcomes) =
+        create_legacy_group(&mut alice, group_request("u", vec![bob_kp]));
     join_raw(&mut bob, welcomes.remove(0)).unwrap();
     assert!(matches!(
         alice
@@ -966,10 +1023,7 @@ fn upgrade_group_capabilities_promotes_optional_to_required() {
         if transition.from == "PendingPublish" && transition.to == "Upgrade" && transition.reason == "upgrade requires Stable"));
     alice.confirm_published(pending).unwrap();
     bob.ingest(commit).unwrap();
-    let result = bob
-        .converge_stored_openmls_messages_at(&group_id, 1_000_000)
-        .unwrap();
-    assert_eq!(result.convergence_status, ConvergenceStatus::Settled);
+    apply(&mut bob, &group_id);
     for engine in [&alice, &bob] {
         let required = engine
             .group_record(&group_id)
@@ -996,34 +1050,11 @@ fn upgrade_group_capabilities_promotes_optional_to_required() {
 
 #[test]
 fn non_admin_cannot_upgrade_group_capabilities() {
-    let mut alice = build_client(
-        b"alice",
-        registry_selfremove_required_and_reactions_optional(),
-    );
-    let mut bob = build_client(
-        b"bob",
-        registry_selfremove_required_and_reactions_optional(),
-    );
+    let mut alice = build_client(b"alice", reactions_registry());
+    let mut bob = build_client(b"bob", reactions_registry());
     let bob_kp = bob.fresh_key_package().unwrap();
-    let (_group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "u".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let welcome_for_bob = match create {
-        SendResult::GroupCreated { pending, welcomes } => {
-            let welcome = seal_and_bind(&mut alice, &welcomes).remove(0);
-            alice.confirm_published(pending).unwrap();
-            welcome
-        }
-        _ => unreachable!(),
-    };
-    let group_id = join_raw(&mut bob, welcome_for_bob).unwrap();
+    let (_, mut welcomes) = create_legacy_group(&mut alice, group_request("u", vec![bob_kp]));
+    let group_id = join_raw(&mut bob, welcomes.remove(0)).unwrap();
 
     let err = bob.upgrade_group_capabilities(&group_id).err().unwrap();
 
@@ -1031,22 +1062,6 @@ fn non_admin_cannot_upgrade_group_capabilities() {
 }
 
 // ── B1 regression: convergence-side capability upgrade ────────────────────
-
-fn build_concrete_with_storage(
-    id: &[u8],
-    registry: FeatureRegistry,
-) -> (Engine<SqliteAccountStorage>, SqliteAccountStorage) {
-    let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let engine = EngineBuilder::new(storage.clone())
-        .legacy_compatibility_profile()
-        .identity(pad32(id))
-        .account_identity_proof_signer(proof_signer(id))
-        .feature_registry(registry)
-        .peeler(Box::new(MockPeeler))
-        .build()
-        .unwrap();
-    (engine, storage)
-}
 
 /// When a capability upgrade commit lands on the recipient via the
 /// convergence path (not via `confirm_published`), the recipient's
@@ -1057,34 +1072,20 @@ fn build_concrete_with_storage(
 /// truth said `Available`.
 #[test]
 fn convergence_refreshes_recipient_required_capabilities_on_upgrade() {
-    let (mut alice, _alice_storage) = build_concrete_with_storage(
-        b"alice",
-        registry_selfremove_required_and_reactions_optional(),
-    );
-    let (mut bob, bob_storage) = build_concrete_with_storage(
+    let mut alice = build_client(b"alice", reactions_registry());
+    let bob_storage = memory();
+    let mut bob = builder(
         b"bob",
-        registry_selfremove_required_and_reactions_optional(),
-    );
-
+        bob_storage.clone(),
+        reactions_registry(),
+        mock_peeler(),
+    )
+    .legacy_compatibility_profile()
+    .build()
+    .unwrap();
     let bob_kp = bob.fresh_key_package().unwrap();
-    let (gid, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "g".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (alice_pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        _ => unreachable!(),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(alice_pending).unwrap();
-    let welcome = welcomes.into_iter().next().unwrap();
-    join_raw(&mut bob, welcome).unwrap();
+    let (gid, mut welcomes) = create_legacy_group(&mut alice, group_request("g", vec![bob_kp]));
+    join_raw(&mut bob, welcomes.remove(0)).unwrap();
 
     // Reactions is Optional and not required pre-upgrade.
     let bob_pre = bob_storage.get_group(&gid).unwrap();
@@ -1102,17 +1103,8 @@ fn convergence_refreshes_recipient_required_capabilities_on_upgrade() {
     alice.confirm_published(alice_pending).unwrap();
 
     // Bob ingests via convergence — NOT via confirm.
-    let routed = TransportMessage {
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: gid.as_slice().to_vec(),
-        },
-        ..commit
-    };
-    bob.ingest(routed).unwrap();
-    let result = bob
-        .converge_stored_openmls_messages_at(&gid, 1_000_000)
-        .unwrap();
-    assert_eq!(result.convergence_status, ConvergenceStatus::Settled);
+    bob.ingest(routed(commit, &gid)).unwrap();
+    apply(&mut bob, &gid);
 
     // Bob's Marmot record now reflects the upgraded RequiredCapabilities.
     // Pre-fix: `required_capabilities` was stale; reactions still missing.
@@ -1144,7 +1136,7 @@ use cgka_traits::agent_text_stream::{
 /// a KeyPackage minted with it carries the `receive`/`send`/`fanout` backing
 /// extension types.
 fn registry_with_agent_stream_roles() -> FeatureRegistry {
-    let mut r = registry_selfremove_only();
+    let mut r = self_remove_registry();
     for (feature, capability) in [
         (
             AGENT_TEXT_STREAM_QUIC_RECEIVE_FEATURE,
@@ -1171,23 +1163,34 @@ fn registry_with_agent_stream_roles() -> FeatureRegistry {
     r
 }
 
-fn agent_stream_component() -> Vec<cgka_traits::app_components::AppComponentData> {
-    // user_to_agent_default has required_member_roles = receive.
-    vec![
+fn stream_request(member: KeyPackage) -> CreateGroupRequest {
+    let app_components = vec![
         AgentTextStreamQuicPolicyV1::user_to_agent_default()
             .to_app_component_data()
             .expect("default agent stream policy encodes"),
-    ]
+    ];
+    CreateGroupRequest {
+        app_components,
+        ..group_request("agent-stream", vec![member])
+    }
 }
 
 /// Supported component ids for an agent-stream participant: the default group
 /// components (so admin-policy/profile work normally) plus `0x8006`. This
 /// isolates the role-capability check — every client here understands the
 /// component; the test varies only whether they advertise the role capability.
-fn agent_stream_supported_components() -> Vec<u16> {
+fn stream_client(id: &[u8], registry: FeatureRegistry) -> Engine<SqliteAccountStorage> {
+    stream_client_on(id, memory(), registry)
+}
+
+fn stream_client_on(
+    id: &[u8],
+    storage: SqliteAccountStorage,
+    registry: FeatureRegistry,
+) -> Engine<SqliteAccountStorage> {
     let mut ids = default_group_components();
     ids.insert(AGENT_TEXT_STREAM_QUIC_COMPONENT_ID);
-    ids.into_iter().collect()
+    legacy_on(id, storage, registry, ids)
 }
 
 /// A group carrying the agent-text-stream-QUIC component with
@@ -1198,28 +1201,13 @@ fn agent_stream_supported_components() -> Vec<u16> {
 #[test]
 fn create_group_rejects_invitee_missing_required_role_capability() {
     // Alice supports the component and advertises every role.
-    let mut alice = build_engine_with_registry_and_components(
-        b"alice",
-        registry_with_agent_stream_roles(),
-        agent_stream_supported_components(),
-    );
+    let mut alice = stream_client(b"alice", registry_with_agent_stream_roles());
     // Bob supports the component but does NOT advertise any role capability
     // (registry without the role features), so his KeyPackage lacks `receive`.
-    let mut bob = build_engine_with_registry_and_components(
-        b"bob",
-        registry_selfremove_only(),
-        agent_stream_supported_components(),
-    );
+    let mut bob = stream_client(b"bob", self_remove_registry());
     let bob_kp = bob.fresh_key_package().unwrap();
 
-    let request = CreateGroupRequest {
-        name: "agent-stream".into(),
-        description: "".into(),
-        members: vec![bob_kp.clone()],
-        required_features: vec![],
-        app_components: agent_stream_component(),
-        initial_admins: vec![],
-    };
+    let request = stream_request(bob_kp.clone());
     let requirements = alice.create_key_package_requirements(&request).unwrap();
     assert!(
         !requirements
@@ -1238,24 +1226,13 @@ fn create_group_rejects_invitee_missing_required_role_capability() {
     );
 
     // Carol supports the component AND advertises every role: accepted.
-    let mut carol = build_engine_with_registry_and_components(
-        b"carol",
-        registry_with_agent_stream_roles(),
-        agent_stream_supported_components(),
-    );
+    let mut carol = stream_client(b"carol", registry_with_agent_stream_roles());
     let carol_kp = carol.fresh_key_package().unwrap();
     assert!(
         requirements
             .supports_metadata(&cgka_engine::key_package::key_package_metadata(&carol_kp).unwrap())
     );
-    let created = alice.create_group(CreateGroupRequest {
-        name: "agent-stream".into(),
-        description: "".into(),
-        members: vec![carol_kp],
-        required_features: vec![],
-        app_components: agent_stream_component(),
-        initial_admins: vec![],
-    });
+    let created = alice.create_group(stream_request(carol_kp));
     assert!(
         created.is_ok(),
         "carol advertises the receive role and must be accepted, got {created:?}"
@@ -1266,39 +1243,20 @@ fn create_group_rejects_invitee_missing_required_role_capability() {
 /// reject an invitee KeyPackage that does not advertise it (#177).
 #[test]
 fn invite_rejects_member_missing_required_role_capability() {
-    let mut alice = build_engine_with_registry_and_components(
-        b"alice",
-        registry_with_agent_stream_roles(),
-        agent_stream_supported_components(),
-    );
-    let mut carol = build_engine_with_registry_and_components(
-        b"carol",
-        registry_with_agent_stream_roles(),
-        agent_stream_supported_components(),
-    );
+    let mut alice = stream_client(b"alice", registry_with_agent_stream_roles());
+    let mut carol = stream_client(b"carol", registry_with_agent_stream_roles());
     let carol_kp = carol.fresh_key_package().unwrap();
 
     // Create the group with the role-requiring component and one valid member.
     let (group_id, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "agent-stream".into(),
-            description: "".into(),
-            members: vec![carol_kp],
-            required_features: vec![],
-            app_components: agent_stream_component(),
-            initial_admins: vec![],
-        })
+        .create_group(stream_request(carol_kp))
         .expect("group with valid initial member creates");
     if let SendResult::GroupCreated { pending, .. } = created {
         alice.confirm_published(pending).unwrap();
     }
 
     // Bob supports the component but advertises no role capability.
-    let mut bob = build_engine_with_registry_and_components(
-        b"bob",
-        registry_selfremove_only(),
-        agent_stream_supported_components(),
-    );
+    let mut bob = stream_client(b"bob", self_remove_registry());
     let bob_kp = bob.fresh_key_package().unwrap();
 
     let requirements = alice.invite_key_package_requirements(&group_id).unwrap();
@@ -1312,7 +1270,7 @@ fn invite_rejects_member_missing_required_role_capability() {
     ));
 
     let err = alice
-        .send(cgka_traits::engine::SendIntent::Invite {
+        .send(SendIntent::Invite {
             group_id,
             key_packages: vec![bob_kp],
 
@@ -1333,49 +1291,23 @@ fn invite_rejects_member_missing_required_role_capability() {
 /// the receive role before consuming the welcome.
 #[test]
 fn join_welcome_self_check_rejects_local_member_missing_required_role() {
-    let mut alice = build_engine_with_registry_and_components(
-        b"alice",
-        registry_with_agent_stream_roles(),
-        agent_stream_supported_components(),
-    );
-    let bob_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let mut bob = build_engine_on_storage_with_registry_and_components(
+    let mut alice = stream_client(b"alice", registry_with_agent_stream_roles());
+    let bob_storage = memory();
+    let mut bob = stream_client_on(
         b"bob",
         bob_storage.clone(),
         registry_with_agent_stream_roles(),
-        agent_stream_supported_components(),
     );
     let bob_kp = bob.fresh_key_package().unwrap();
 
-    let (_group_id, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "agent-stream".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: agent_stream_component(),
-            initial_admins: vec![],
-        })
-        .expect("group with role-advertising bob creates");
-    let welcome = match created {
-        SendResult::GroupCreated { welcomes, pending } => {
-            let welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).unwrap();
-            welcomes.into_iter().next().unwrap()
-        }
-        _ => unreachable!(),
-    };
+    let (_, mut welcomes) = create_legacy_group(&mut alice, stream_request(bob_kp));
+    let welcome = welcomes.remove(0);
     drop(bob);
 
     // Rebuild bob on the same storage (same identity + KeyPackage key material)
     // but with a registry that no longer advertises any agent-stream role, so
     // his runtime support lacks the receive role the group requires.
-    let mut downgraded_bob = build_engine_on_storage_with_registry_and_components(
-        b"bob",
-        bob_storage,
-        registry_selfremove_only(),
-        agent_stream_supported_components(),
-    );
+    let mut downgraded_bob = stream_client_on(b"bob", bob_storage, self_remove_registry());
     let err = join_raw(&mut downgraded_bob, welcome)
         .expect_err("downgraded bob no longer advertises the required receive role");
     assert!(
@@ -1403,12 +1335,8 @@ fn device_on(
     if supports_test_component {
         supported.insert(TEST_APP_COMPONENT);
     }
-    let mut engine = EngineBuilder::new(storage)
-        .identity(pad32(account))
-        .account_identity_proof_signer(proof_signer(account))
-        .feature_registry(registry_selfremove_required_and_component_optional())
+    let mut engine = builder(account, storage, component_registry(), mock_peeler())
         .supported_app_components(supported)
-        .peeler(Box::new(MockPeeler))
         .build()
         .unwrap();
     engine.hydrate_stable_groups_from_storage().unwrap();
@@ -1426,22 +1354,6 @@ fn restart(
     let mut engine = device_on(account, storage.clone(), supports_test_component);
     engine.ensure_hydrated(group_id).unwrap();
     engine
-}
-
-fn routed(msg: TransportMessage, group_id: &GroupId) -> TransportMessage {
-    TransportMessage {
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-        ..msg
-    }
-}
-
-fn apply(engine: &mut Engine<SqliteAccountStorage>, group_id: &GroupId) {
-    let result = engine
-        .converge_stored_openmls_messages_at(group_id, 1_000_000)
-        .expect("buffered commit converges");
-    assert_eq!(result.convergence_status, ConvergenceStatus::Settled);
 }
 
 /// Every engine reports the test component the same way: upgradeable and
@@ -1490,33 +1402,21 @@ struct MixedDeviceGroup {
 }
 
 fn mixed_device_group() -> MixedDeviceGroup {
-    let alice_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let alice_storage = memory();
     let mut alice = device_on(b"alice", alice_storage.clone(), true);
-    let carol_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let carol_storage = memory();
     let mut carol = device_on(b"carol", carol_storage.clone(), true);
-    let mut bob = device_on(
-        b"bob",
-        SqliteAccountStorage::in_memory_for_test().unwrap(),
-        true,
-    );
-    let bob_sibling_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let mut bob = device_on(b"bob", memory(), true);
+    let bob_sibling_storage = memory();
     let mut bob_sibling = device_on(b"bob", bob_sibling_storage.clone(), false);
 
     // One invitee per Welcome: the mock peeler names a Welcome by its bytes.
-    let (group_id, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "mixed devices".into(),
-            description: "".into(),
-            members: vec![carol.fresh_key_package().unwrap()],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![carol.self_id()],
-        })
-        .unwrap();
-    let SendResult::FoundingGroupCreated { welcomes } = created else {
-        panic!("current-profile founding group")
+    let carol_kp = carol.fresh_key_package().unwrap();
+    let request = CreateGroupRequest {
+        initial_admins: vec![carol.self_id()],
+        ..group_request("mixed devices", vec![carol_kp])
     };
-    let mut welcomes = seal_and_bind(&mut alice, &welcomes);
+    let (group_id, mut welcomes) = fixtures::found_group(&mut alice, request);
     join_raw(&mut carol, welcomes.remove(0)).unwrap();
     assert_test_component(&[&alice, &carol], &group_id, true);
 
@@ -1524,22 +1424,8 @@ fn mixed_device_group() -> MixedDeviceGroup {
     // advertises the component.
     let mut joined = vec![&mut carol];
     for device in [&mut bob_sibling, &mut bob] {
-        let SendResult::GroupEvolution {
-            msg,
-            pending,
-            welcomes,
-        } = alice
-            .send(cgka_traits::engine::SendIntent::Invite {
-                group_id: group_id.clone(),
-                key_packages: vec![device.fresh_key_package().unwrap()],
-                initial_admins: vec![],
-            })
-            .unwrap()
-        else {
-            panic!("device invitation")
-        };
-        let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-        alice.confirm_published(pending).unwrap();
+        let (msg, mut welcomes) =
+            publish_invite(&mut alice, &group_id, device.fresh_key_package().unwrap());
         join_raw(device, welcomes.remove(0)).unwrap();
         for member in &mut joined {
             member.ingest(routed(msg.clone(), &group_id)).unwrap();
@@ -1599,15 +1485,12 @@ fn a_device_that_lacks_a_capability_withholds_it_until_its_leaf_advertises_it() 
     // The lacking device upgrades, restarts, and replaces its leaf.
     drop(bob_sibling);
     let mut bob_sibling = restart(b"bob", &bob_sibling_storage, true, &group_id);
-    let SendResult::GroupEvolution { msg, pending, .. } = bob_sibling
-        .send(cgka_traits::engine::SendIntent::SelfUpdate {
+    let msg = publish(
+        &mut bob_sibling,
+        SendIntent::SelfUpdate {
             group_id: group_id.clone(),
-        })
-        .unwrap()
-    else {
-        panic!("self-update commit")
-    };
-    bob_sibling.confirm_published(pending).unwrap();
+        },
+    );
     for member in [&mut alice, &mut carol, &mut bob] {
         member.ingest(routed(msg.clone(), &group_id)).unwrap();
         apply(member, &group_id);
@@ -1663,28 +1546,13 @@ fn raw_remove_leaf_commit(
     leaf: u32,
 ) -> TransportMessage {
     use cgka_engine::provider::{EngineOpenMlsProvider, new_crypto};
-    use cgka_traits::storage::{AccountDeviceSignerStorage, StorageProvider};
-    use openmls::group::MlsGroup;
-    use openmls_basic_credential::SignatureKeyPair;
-    use openmls_traits::OpenMlsProvider as _;
+    use cgka_traits::storage::StorageProvider;
     use tls_codec::Serialize as _;
 
     let crypto = new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, storage.mls_storage());
-    let mut mls_group = MlsGroup::load(
-        provider.storage(),
-        &openmls::group::GroupId::from_slice(group_id.as_slice()),
-    )
-    .unwrap()
-    .unwrap();
-    let binding = storage.account_device_signer(sender).unwrap().unwrap();
-    let signer = SignatureKeyPair::read(
-        storage.mls_storage(),
-        &binding.mls_signature_public_key,
-        cgka_engine::DEFAULT_CIPHERSUITE.signature_algorithm(),
-    )
-    .unwrap();
+    let (mut mls_group, signer) = fixtures::load_group_and_signer(storage, sender, group_id);
     let (commit, _welcome, _group_info) = mls_group
         .remove_members(
             &provider,
@@ -1693,51 +1561,26 @@ fn raw_remove_leaf_commit(
         )
         .unwrap();
     let payload = commit.tls_serialize_detached().unwrap();
-    TransportMessage {
-        id: hash_id(&payload),
-        payload,
-        timestamp: Timestamp(0),
-        causal_deps: vec![],
-        source: TransportSource("raw-openmls-leaf-remove".into()),
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-    }
+    fixtures::raw_message(payload, group_id, "raw-openmls-leaf-remove")
 }
 
 /// While an invite is pending, the leaf it adds counts, as the invitee counts
 /// in `members()`; a failed publish drops it again.
 #[test]
 fn a_pending_invite_counts_the_leaf_it_adds_until_its_publish_fails() {
-    let mut alice = device_on(
-        b"alice",
-        SqliteAccountStorage::in_memory_for_test().unwrap(),
-        true,
-    );
-    let mut carol = device_on(
-        b"carol",
-        SqliteAccountStorage::in_memory_for_test().unwrap(),
-        true,
-    );
-    let mut dave = device_on(
-        b"dave",
-        SqliteAccountStorage::in_memory_for_test().unwrap(),
-        false,
-    );
+    let mut alice = device_on(b"alice", memory(), true);
+    let mut carol = device_on(b"carol", memory(), true);
+    let mut dave = device_on(b"dave", memory(), false);
     let (group_id, _) = alice
-        .create_group(CreateGroupRequest {
-            name: "pending invite".into(),
-            description: "".into(),
-            members: vec![carol.fresh_key_package().unwrap()],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request(
+            "pending invite",
+            vec![carol.fresh_key_package().unwrap()],
+        ))
         .unwrap();
     assert_test_component(&[&alice], &group_id, true);
 
     let SendResult::GroupEvolution { pending, .. } = alice
-        .send(cgka_traits::engine::SendIntent::Invite {
+        .send(SendIntent::Invite {
             group_id: group_id.clone(),
             key_packages: vec![dave.fresh_key_package().unwrap()],
             initial_admins: vec![],
@@ -1756,21 +1599,9 @@ fn a_pending_invite_counts_the_leaf_it_adds_until_its_publish_fails() {
 /// several of one account: bob's second device lacks the component.
 #[test]
 fn every_key_package_of_an_account_bounds_what_a_new_group_can_require() {
-    let mut alice = device_on(
-        b"alice",
-        SqliteAccountStorage::in_memory_for_test().unwrap(),
-        true,
-    );
-    let mut bob = device_on(
-        b"bob",
-        SqliteAccountStorage::in_memory_for_test().unwrap(),
-        true,
-    );
-    let mut bob_sibling = device_on(
-        b"bob",
-        SqliteAccountStorage::in_memory_for_test().unwrap(),
-        false,
-    );
+    let mut alice = device_on(b"alice", memory(), true);
+    let mut bob = device_on(b"bob", memory(), true);
+    let mut bob_sibling = device_on(b"bob", memory(), false);
     let bob_kp = bob.fresh_key_package().unwrap();
     let bob_sibling_kp = bob_sibling.fresh_key_package().unwrap();
 
@@ -1792,12 +1623,8 @@ fn every_key_package_of_an_account_bounds_what_a_new_group_can_require() {
 
     let error = alice
         .create_group(CreateGroupRequest {
-            name: "requires the component".into(),
-            description: "".into(),
-            members: both,
             required_features: vec![TEST_COMPONENT_FEATURE],
-            app_components: vec![],
-            initial_admins: vec![],
+            ..group_request("requires the component", both)
         })
         .expect_err("bob's second device cannot process the component");
     assert!(
@@ -1809,8 +1636,7 @@ fn every_key_package_of_an_account_bounds_what_a_new_group_can_require() {
 #[test]
 fn account_devices_becomes_eligible_only_for_explicit_activation() {
     use cgka_traits::app_components::ACCOUNT_DEVICES_COMPONENT_ID;
-    use cgka_traits::engine::SendIntent;
-    let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let storage = memory();
     let open = |supports: bool| {
         let mut supported = default_group_components();
         if supports {
@@ -1825,27 +1651,21 @@ fn account_devices_becomes_eligible_only_for_explicit_activation() {
                 description: "explicit activation",
             },
         );
-        let mut engine = EngineBuilder::new(storage.clone())
-            .identity(pad32(b"explicit-activation"))
-            .account_identity_proof_signer(proof_signer(b"explicit-activation"))
-            .feature_registry(registry)
-            .supported_app_components(supported)
-            .peeler(Box::new(MockPeeler))
-            .build()
-            .unwrap();
+        let mut engine = builder(
+            b"explicit-activation",
+            storage.clone(),
+            registry,
+            mock_peeler(),
+        )
+        .supported_app_components(supported)
+        .build()
+        .unwrap();
         engine.hydrate_all_stored_groups().unwrap();
         engine
     };
     let mut engine = open(false);
     let (gid, created) = engine
-        .create_group(CreateGroupRequest {
-            name: "old supported set".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("old supported set", vec![]))
         .unwrap();
     assert!(matches!(created, SendResult::FoundingGroupCreated { .. }));
     assert!(
@@ -1864,15 +1684,12 @@ fn account_devices_becomes_eligible_only_for_explicit_activation() {
             .unwrap()
             .contains(ACCOUNT_DEVICES_COMPONENT_ID)
     );
-    let update = engine
-        .send(SendIntent::SelfUpdate {
+    publish(
+        &mut engine,
+        SendIntent::SelfUpdate {
             group_id: gid.clone(),
-        })
-        .unwrap();
-    let SendResult::GroupEvolution { pending, .. } = update else {
-        panic!("self-update");
-    };
-    engine.confirm_published(pending).unwrap();
+        },
+    );
     assert!(
         engine
             .own_leaf_missing_app_components(&gid)
@@ -1904,7 +1721,7 @@ fn account_devices_becomes_eligible_only_for_explicit_activation() {
 /// default advertisements, and retains the requirement owner's profile/suite.
 #[test]
 fn key_package_metadata_filter_keeps_implicit_defaults_profile_and_suite() {
-    let mut registry = registry_selfremove_only();
+    let mut registry = self_remove_registry();
     for (feature, requires) in [
         (Feature("implicit-extension"), Capability::Extension(1)),
         (Feature("implicit-proposal"), Capability::Proposal(1)),
@@ -1918,18 +1735,10 @@ fn key_package_metadata_filter_keeps_implicit_defaults_profile_and_suite() {
             },
         );
     }
-    let mut alice =
-        build_engine_with_registry_and_components(b"alice", registry, default_group_components());
+    let mut alice = legacy_with_components(b"alice", registry, default_group_components());
     let package = alice.fresh_key_package().unwrap();
     let requirements = alice
-        .create_key_package_requirements(&CreateGroupRequest {
-            name: "defaults".into(),
-            description: String::new(),
-            members: Vec::new(),
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
+        .create_key_package_requirements(&group_request("defaults", vec![]))
         .unwrap();
     let metadata = cgka_engine::key_package::key_package_metadata(&package).unwrap();
     assert!(!metadata.mls_extensions.contains(&1));
