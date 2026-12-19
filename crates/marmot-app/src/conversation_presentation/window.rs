@@ -550,51 +550,191 @@ mod budget_tests {
 
     #[test]
     fn conversation_field_limits_bound_escaped_output_without_runtime_encoding() {
-        let id = "a".repeat(64);
-        // Quotes maximize JSON expansion for sanitized names and normalized
-        // URLs (neither contains ASCII controls). This synthetic URL is a
-        // conservative byte bound, not a valid contact descriptor.
-        let avatar = SelectedAvatar::RemoteImage {
-            url: "\"".repeat(cgka_traits::app_components::GROUP_AVATAR_URL_MAX_LEN),
-            cache_key: id.clone(),
+        use storage_sqlite::{
+            ChatListAvatar, StoredAppEvent, TimelinePage, TimelineReactionSummary,
+            TimelineReplyPreview, TimelineUserReaction,
         };
-        let identity = ConversationIdentity {
-            avatar_asset: None,
-            account_id_hex: id.clone(),
-            display_name: "\"".repeat(MAX_NAME_BYTES),
-            avatar: avatar.clone(),
-            has_cached_profile: false,
+
+        let dir = tempfile::tempdir().unwrap();
+        let account = marmot_account::AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
+        app.ensure_account_state("alice").unwrap();
+        let store = app.account_storage("alice").unwrap();
+
+        let quote_sender = "bb".repeat(32);
+        let emoji_sender = "cc".repeat(32);
+        let max_avatar_url = format!(
+            "https://example.com/{}",
+            "a".repeat(
+                cgka_traits::app_components::GROUP_AVATAR_URL_MAX_LEN
+                    - "https://example.com/".len()
+            )
+        );
+        let save_profile = |id: &str, display_name: String| {
+            let mut record = app.directory().empty_directory_record_for_test(id);
+            record.profile = Some(crate::UserProfileMetadata {
+                display_name: Some(display_name),
+                picture: Some(max_avatar_url.clone()),
+                created_at: 1,
+                ..Default::default()
+            });
+            app.directory()
+                .save_directory_entry_for_test(&record)
+                .unwrap();
         };
-        let row = ConversationMessageReferences {
-            message_id_hex: "\u{0000}".repeat(MAX_REFERENCE_BYTES),
-            sender: Some(id.clone()),
-            reply_author: Some(id.clone()),
-            mentions: vec![id.clone(); MAX_CONVERSATION_MENTIONS],
-            mentions_truncated: false,
-            mentions_viewer: true,
-            reply_mentions: vec![id.clone(); MAX_CONVERSATION_MENTIONS],
-            reply_mentions_truncated: false,
-            system: Some(ConversationSystemReferences {
-                system_type: "\u{0000}".repeat(MAX_NAME_BYTES),
-                actor: Some(id.clone()),
-                subject: Some(id.clone()),
+        // Hostile oversized profiles: quotes (2x JSON expansion) and 4-byte UTF-8
+        // with ASCII controls + bidi override that must be stripped before bounding.
+        save_profile(
+            &quote_sender,
+            format!("\u{0000}\u{202e}{}", "\"".repeat(MAX_NAME_BYTES * 2)),
+        );
+        save_profile(
+            &emoji_sender,
+            format!("\u{0000}\u{202e}{}", "🦫".repeat(300)),
+        );
+
+        let group_id_hex = "11".repeat(16);
+        let chat_message_id_hex = "a".repeat(MAX_REFERENCE_BYTES);
+        let mut by_emoji = BTreeMap::new();
+        let mut user_reactions = Vec::new();
+        for kind_idx in 0..(MAX_CONVERSATION_REACTION_KINDS + 3) {
+            let prefix = format!("{kind_idx:02}-");
+            let emoji = format!("{prefix}{}", "\"".repeat(MAX_NAME_BYTES - prefix.len()));
+            let reactors = (0..(MAX_CONVERSATION_REACTOR_PREVIEWS + 3))
+                .map(|r| format!("{:064x}", 1_000 + kind_idx * 16 + r))
+                .collect();
+            user_reactions.push(TimelineUserReaction {
+                reaction_message_id_hex: format!("{:064x}", 5_000 + kind_idx),
+                target_message_id_hex: chat_message_id_hex.clone(),
+                sender: account.account_id_hex.clone(),
+                emoji: emoji.clone(),
+                reacted_at: 1,
+            });
+            by_emoji.insert(emoji, reactors);
+        }
+        // Oversized reaction key must be omitted from projected reaction items.
+        by_emoji.insert(
+            "x".repeat(MAX_NAME_BYTES + 1),
+            vec![quote_sender.clone(); 50],
+        );
+
+        let mut tags = Vec::new();
+        for idx in 0..(MAX_CONVERSATION_MENTIONS + 5) {
+            tags.push(vec!["p".into(), format!("{:064x}", 100 + idx)]);
+        }
+        let reply_mention_ids: Vec<String> = (0..(MAX_CONVERSATION_MENTIONS + 5))
+            .map(|idx| format!("{:064x}", 200 + idx))
+            .collect();
+        let reply_plaintext = reply_mention_ids
+            .iter()
+            .map(|id| format!("nostr:{}", crate::npub_for_account_id(id).unwrap()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let reply_tags = reply_mention_ids
+            .iter()
+            .map(|id| vec!["p".into(), id.clone()])
+            .collect();
+        let chat_row = TimelineMessageRecord {
+            client_token: None,
+            has_reports: false,
+            group_system: None,
+            poll: None,
+            edit: None,
+            message_id_hex: chat_message_id_hex,
+            source_message_id_hex: Some("02".repeat(32)),
+            source_epoch: Some(1),
+            retention_seconds: None,
+            retention_expires_at: None,
+            direction: "received".into(),
+            group_id_hex: group_id_hex.clone(),
+            sender: quote_sender.clone(),
+            plaintext: "hello".into(),
+            kind: 9,
+            tags,
+            timeline_at: 1,
+            received_at: 1,
+            reply_to_message_id_hex: None,
+            reply_preview: Some(TimelineReplyPreview {
+                message_id_hex: "03".repeat(32),
+                reply_to_message_id_hex: None,
+                sender: emoji_sender.clone(),
+                plaintext: reply_plaintext,
+                tags: reply_tags,
+                kind: 9,
+                source_epoch: Some(1),
+                retention_seconds: None,
+                retention_expires_at: None,
+                media: None,
+                deleted: false,
+                deletion_source: Default::default(),
+                invalidation_status: None,
+                thread: None,
             }),
-            reactions: ConversationReactions {
-                total_count: usize::MAX,
-                total_kinds: usize::MAX,
-                omitted_kinds: usize::MAX,
-                items: vec![
-                    ConversationReaction {
-                        emoji: "\u{0000}".repeat(MAX_NAME_BYTES),
-                        count: usize::MAX,
-                        viewer_reacted: true,
-                        reactors: vec![id.clone(); MAX_CONVERSATION_REACTOR_PREVIEWS],
-                        reaction_message_id_hex: Some("\u{0000}".repeat(MAX_REFERENCE_BYTES)),
-                    };
-                    MAX_CONVERSATION_REACTION_KINDS
-                ],
+            thread: None,
+            media: None,
+            reactions: TimelineReactionSummary {
+                by_emoji,
+                user_reactions,
             },
+            deleted: false,
+            deletion_source: Default::default(),
+            deleted_by_message_id_hex: None,
+            invalidation_status: None,
+            recipient_confirmed: false,
+            imported_from: None,
+            history_import_provenance: None,
+            agent_item: None,
+            timeline_order_seq: 0,
+            lineage_hop_index: 0,
+            agent_item_first_event_missing: false,
         };
+
+        let oversized_system_type = "s".repeat(MAX_NAME_BYTES * 2);
+        let system_plaintext = format!(
+            r#"{{"v":1,"system_type":"{oversized_system_type}","text":"sys","data":{{"actor":"{quote_sender}","subject":"{emoji_sender}"}}}}"#
+        );
+        let system_row = TimelineMessageRecord {
+            message_id_hex: "b".repeat(MAX_REFERENCE_BYTES),
+            source_message_id_hex: None,
+            direction: "system".into(),
+            sender: emoji_sender.clone(),
+            plaintext: system_plaintext.clone(),
+            kind: cgka_traits::app_event::MARMOT_APP_EVENT_KIND_GROUP_SYSTEM,
+            tags: vec![],
+            reply_preview: None,
+            reactions: TimelineReactionSummary::default(),
+            ..chat_row.clone()
+        };
+        store
+            .app_storage()
+            .record_app_event(&StoredAppEvent {
+                group_id_hex: group_id_hex.clone(),
+                message_id_hex: system_row.message_id_hex.clone(),
+                source_message_id_hex: None,
+                source_epoch: system_row.source_epoch,
+                direction: system_row.direction.clone(),
+                sender: system_row.sender.clone(),
+                plaintext: system_plaintext,
+                kind: system_row.kind,
+                tags: vec![],
+                recorded_at: 1,
+                received_at: 1,
+                origin_commit_id: Some("aa".repeat(32)),
+                moderation_grant: false,
+            })
+            .unwrap();
+
+        let page = TimelinePage {
+            messages: vec![chat_row, system_row],
+            has_more_before: false,
+            has_more_after: false,
+        };
+        let prepared = store
+            .app_storage()
+            .conversation_presentation_page(page)
+            .unwrap();
         let authority = ConversationAuthority {
             is_member: true,
             self_membership: crate::SelfMembership::Member,
@@ -610,54 +750,109 @@ mod budget_tests {
             has_disbanding_blockers: false,
             admin_leave_steps_down: false,
         };
-        let header = ConversationHeader {
-            avatar_asset: None,
-            selected: ConversationPresentation {
-                // safe_name takes <=4096 Unicode scalars (<=16384 UTF-8
-                // bytes), with <=2x escaping after stripping controls.
-                title: crate::PresentationText::Literal("\"".repeat(4096 * 4)),
-                avatar,
-                title_source: crate::PresentationSource::UnknownFallback,
-                avatar_source: crate::PresentationSource::UnknownFallback,
-                peer_id: Some(id.clone()),
-                resolution: crate::PresentationResolution::Fallback,
-            },
-            member_count: Some(u64::MAX),
+        let header_state = ConversationHeaderState {
+            authority,
             archived: false,
             epoch: Some(u64::MAX),
-            lifecycle: AppGroupLifecycleState::Unrecoverable,
-            disbanding: false,
-            unrecoverable: false,
-            capabilities: authority.capabilities(),
         };
-        let identity_bytes = serde_json::to_vec(&identity).unwrap().len() + id.len() + 4;
-        let row_bytes = serde_json::to_vec(&row).unwrap().len() + 1;
-        // Fixed slack covers outer field names and enum spelling differences.
+        let mut input = ChatPresentationInput {
+            group_id_hex,
+            source_version: store.app_storage().chat_presentation_version().unwrap(),
+            row_epoch: vec![1; 16],
+            group_name: format!("\u{0000}\u{202e}{}", "\"".repeat(5_000)),
+            member_count: Some(u64::MAX),
+            self_membership: crate::SelfMembership::Member,
+            members: vec![account.account_id_hex, quote_sender.clone()],
+            avatar_url: Some(max_avatar_url),
+            avatar: None,
+            group_description: String::new(),
+            search_peer_names: Vec::new(),
+        };
+
+        let remote = app
+            .conversation_window_presentation("alice", &input, header_state, &prepared)
+            .unwrap();
+
+        // Verify production projection caps every oversized/hostile field.
+        let crate::PresentationText::Literal(title) = &remote.header.selected.title else {
+            panic!("expected literal custom title");
+        };
+        assert_eq!(title.chars().count(), 4096);
+        assert!(title.chars().all(|c| c == '"'));
+
+        assert!(matches!(
+            &remote.header.selected.avatar,
+            SelectedAvatar::RemoteImage { url, .. }
+                if url.len() == cgka_traits::app_components::GROUP_AVATAR_URL_MAX_LEN
+        ));
+
+        let projected_quote = &remote.identities[&quote_sender];
+        assert_eq!(projected_quote.display_name.len(), MAX_NAME_BYTES);
+        assert!(projected_quote.display_name.chars().all(|c| c == '"'));
+        assert!(matches!(
+            &projected_quote.avatar,
+            SelectedAvatar::RemoteImage { url, .. }
+                if url.len() == cgka_traits::app_components::GROUP_AVATAR_URL_MAX_LEN
+        ));
+
+        let projected_emoji = &remote.identities[&emoji_sender];
+        assert_eq!(projected_emoji.display_name.len(), MAX_NAME_BYTES);
+        assert!(projected_emoji.display_name.chars().all(|c| c == '🦫'));
+
+        let projected_chat = &remote.messages[0];
+        assert!(projected_chat.mentions_truncated);
+        assert_eq!(projected_chat.mentions.len(), MAX_CONVERSATION_MENTIONS);
+        assert!(projected_chat.reply_mentions_truncated);
+        assert_eq!(
+            projected_chat.reply_mentions.len(),
+            MAX_CONVERSATION_MENTIONS
+        );
+        assert_eq!(
+            projected_chat.reactions.items.len(),
+            MAX_CONVERSATION_REACTION_KINDS
+        );
+        assert!(projected_chat.reactions.items.iter().all(|item| {
+            item.emoji.len() <= MAX_NAME_BYTES
+                && item.reactors.len() == MAX_CONVERSATION_REACTOR_PREVIEWS
+                && item.reaction_message_id_hex.is_some()
+        }));
+        let projected_system = remote.messages[1]
+            .system
+            .as_ref()
+            .expect("authenticated system event");
+        assert_eq!(projected_system.system_type.len(), MAX_NAME_BYTES);
+
+        // Extrapolate worst-case escaped JSON byte budget from real projected shapes.
+        let identity_bytes =
+            serde_json::to_vec(projected_quote).unwrap().len() + quote_sender.len() + 4;
+        let row_bytes = serde_json::to_vec(projected_chat)
+            .unwrap()
+            .len()
+            .max(serde_json::to_vec(&remote.messages[1]).unwrap().len())
+            + 1;
+        let remote_header_bytes = serde_json::to_vec(&remote.header).unwrap().len();
         let bound = identity_bytes * MAX_CONVERSATION_IDENTITIES
             + row_bytes * crate::MAX_TIMELINE_LIMIT
-            + serde_json::to_vec(&header).unwrap().len()
+            + remote_header_bytes
             + 1024;
         assert!(bound < MAX_CONVERSATION_PRESENTATION_BYTES, "{bound}");
-        // The other header avatar variant is smaller, even with max escaping
-        // in its separately capped media type.
-        let encrypted = SelectedAvatar::EncryptedGroupImage {
-            cache_key: id.clone(),
-            image: storage_sqlite::ChatListAvatar {
-                image_hash_hex: id.clone(),
-                image_key_hex: id.clone(),
-                image_nonce_hex: "a".repeat(24),
-                image_upload_key_hex: id,
-                media_type: Some("\u{0000}".repeat(MAX_IMAGE_MEDIA_TYPE_BYTES)),
-            },
-        };
-        assert!(
-            serde_json::to_vec(&encrypted).unwrap().len()
-                < serde_json::to_vec(&identity.avatar).unwrap().len()
-        );
-        let name = safe_name(&format!("\u{0000}\u{202e}{}", "🦫".repeat(300))).unwrap();
-        let bounded = bounded_text(&name, MAX_NAME_BYTES);
-        assert_eq!(bounded.len(), MAX_NAME_BYTES);
-        assert!(bounded.chars().all(|c| c == '🦫'));
+
+        // Encrypted group avatar header stays smaller than a maximal remote URL header.
+        input.avatar = Some(ChatListAvatar {
+            image_hash_hex: "11".repeat(32),
+            image_key_hex: "22".repeat(32),
+            image_nonce_hex: "a".repeat(24),
+            image_upload_key_hex: "33".repeat(32),
+            media_type: Some("\"".repeat(MAX_IMAGE_MEDIA_TYPE_BYTES)),
+        });
+        let encrypted = app
+            .conversation_window_presentation("alice", &input, header_state, &prepared)
+            .unwrap();
+        assert!(matches!(
+            encrypted.header.selected.avatar,
+            SelectedAvatar::EncryptedGroupImage { .. }
+        ));
+        assert!(serde_json::to_vec(&encrypted.header).unwrap().len() < remote_header_bytes);
     }
 
     #[test]

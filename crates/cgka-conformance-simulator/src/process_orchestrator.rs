@@ -2850,13 +2850,41 @@ mod tests {
 
     #[test]
     fn process_report_round_trip_preserves_canonical_schedule() {
+        use crate::{ScenarioInputFormatV1, SubjectCapability};
+
         let report = ProcessScenarioReportV1 {
             schema_version: PROCESS_SCENARIO_REPORT_SCHEMA_VERSION.into(),
             scenario_name: "round-trip".into(),
-            input_provenance: None,
-            executed_scenario_ir_sha256: None,
+            input_provenance: Some(ScenarioInputProvenanceV1 {
+                schema_version: "1".into(),
+                format: ScenarioInputFormatV1::CanonicalScenarioIr,
+                source_sha256: "11".repeat(32),
+                canonical_ir_sha256: "22".repeat(32),
+                generated: None,
+            }),
+            executed_scenario_ir_sha256: Some("22".repeat(32)),
             expected_outcomes: Vec::new(),
-            canonical_schedule: Vec::new(),
+            canonical_schedule: vec![
+                ScenarioActionScheduleV2 {
+                    action_id: "create".into(),
+                    source_step_index: 0,
+                    action_type: "create_group".into(),
+                    scenario_group: Some("main".into()),
+                    declared_virtual_time_ms: 0,
+                    required_capabilities: BTreeSet::from([SubjectCapability::GroupMutation]),
+                },
+                ScenarioActionScheduleV2 {
+                    action_id: "send".into(),
+                    source_step_index: 2,
+                    action_type: "send_application".into(),
+                    scenario_group: None,
+                    declared_virtual_time_ms: 1_500,
+                    required_capabilities: BTreeSet::from([
+                        SubjectCapability::ApplicationMessaging,
+                        SubjectCapability::VirtualTime,
+                    ]),
+                },
+            ],
             actions: Vec::new(),
             observations: Vec::new(),
             assertion_observations: Vec::new(),
@@ -2864,13 +2892,41 @@ mod tests {
             failure_capsules: Vec::new(),
             completed: true,
         };
-        assert_eq!(
-            serde_json::from_slice::<ProcessScenarioReportV1>(
-                &serde_json::to_vec(&report).unwrap()
-            )
-            .unwrap(),
-            report
-        );
+
+        let encoded = serde_json::to_vec(&report).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+        let schedule = json["canonical_schedule"].as_array().unwrap();
+        assert_eq!(schedule.len(), 2);
+        assert_eq!(schedule[0]["action_id"], "create");
+        assert_eq!(schedule[0]["scenario_group"], "main");
+        assert_eq!(schedule[1]["action_id"], "send");
+        assert_eq!(schedule[1]["declared_virtual_time_ms"], 1_500);
+        assert!(schedule[1].get("scenario_group").is_none());
+        assert!(json.get("expected_outcomes").is_none());
+        assert!(json.get("assertion_observations").is_none());
+
+        let decoded: ProcessScenarioReportV1 = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded, report);
+
+        // Minimal report without optional skip_serializing_if keys defaults cleanly.
+        let minimal_json = serde_json::json!({
+            "schema_version": PROCESS_SCENARIO_REPORT_SCHEMA_VERSION,
+            "scenario_name": "minimal",
+            "canonical_schedule": [],
+            "actions": [],
+            "observations": [],
+            "lifecycle": [],
+            "failure_capsules": [],
+            "completed": true
+        });
+        let minimal: ProcessScenarioReportV1 = serde_json::from_value(minimal_json).unwrap();
+        assert!(minimal.input_provenance.is_none());
+        assert!(minimal.executed_scenario_ir_sha256.is_none());
+        assert!(minimal.expected_outcomes.is_empty());
+        assert!(minimal.assertion_observations.is_empty());
+        let minimal_encoded = serde_json::to_value(&minimal).unwrap();
+        assert!(minimal_encoded.get("input_provenance").is_none());
+        assert!(minimal_encoded.get("executed_scenario_ir_sha256").is_none());
     }
 
     #[test]

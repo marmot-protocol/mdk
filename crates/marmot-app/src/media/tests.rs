@@ -19,13 +19,13 @@ use super::blossom::{
 use super::host_safety::validate_blossom_fetch_url;
 
 #[test]
-fn encrypted_media_blob_limit_supports_large_application_artifacts() {
-    assert_eq!(MAX_ENCRYPTED_MEDIA_BLOB_BYTES, 512 * 1024 * 1024);
-}
-
-#[test]
 fn media_plaintext_limit_accounts_for_the_aead_tag_without_allocating_the_boundary() {
-    let max_plaintext = MAX_ENCRYPTED_MEDIA_BLOB_BYTES - 16;
+    assert_eq!(
+        MAX_ENCRYPTED_MEDIA_BLOB_BYTES,
+        storage_sqlite::MAX_RETAINED_ATTACHMENT_BYTES as u64,
+        "media blob limit must agree with SQLite retained attachment CHECK constraints"
+    );
+    let max_plaintext = 512 * 1024 * 1024 - 16;
     assert!(validate_media_plaintext_len(max_plaintext).is_ok());
     assert!(validate_media_plaintext_len(max_plaintext + 1).is_err());
 }

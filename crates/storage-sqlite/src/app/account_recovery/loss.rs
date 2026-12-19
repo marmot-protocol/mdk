@@ -979,7 +979,10 @@ mod tests {
             .recovery_loss_snapshot("alice", RecoveryLossCause::Queue)
             .unwrap();
         assert_eq!(before.rows, 512);
-        assert_eq!(std::mem::size_of_val(&before), 40);
+        const {
+            assert!(!std::mem::needs_drop::<RecoveryLossSnapshot>());
+            assert!(std::mem::size_of::<RecoveryLossSnapshot>() == 40);
+        }
         assert!(
             app.recovery_loss_snapshot("alice", RecoveryLossCause::Queue)
                 .unwrap()

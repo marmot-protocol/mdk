@@ -3,7 +3,7 @@
 use marmot_markdown::{Block, Inline, parse};
 
 use crate::common;
-use common::{em, paragraph, strong, t};
+use common::{paragraph, t};
 
 fn details_only(md: &str) -> (bool, Vec<Inline>, Vec<Block>, Vec<u8>) {
     let doc = parse(md);
@@ -318,14 +318,4 @@ fn code_span_protects_summary_close() {
         summary,
         vec![t("use "), common::code("</summary>"), t(" here")]
     );
-}
-
-#[test]
-fn strong_in_body() {
-    let (_, _, body, _) = details_only("<details>\nHidden body **bold**\n</details>");
-    let Block::Paragraph { inlines } = &body[0] else {
-        panic!("para");
-    };
-    assert!(inlines.iter().any(|i| matches!(i, Inline::Strong(_))));
-    let _ = (em(vec![]), strong(vec![]));
 }

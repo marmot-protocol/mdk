@@ -718,10 +718,16 @@ fn account_home_rejects_control_characters_in_labels() {
 #[test]
 fn account_home_can_derive_identity_before_importing_secret() {
     let nsec = "nsec1j4c6269y9w0q2er2xjw8sv2ehyrtfxq3jwgdlxj6qfn8z4gjsq5qfvfk99";
+    let expected_pubkey_hex = "aa4fc8665f5696e33db7e1a572e3b0f5b3d615837b0f362dcb1c8068b098c7b4";
 
     let account_id = AccountHome::account_id_for_secret(nsec).unwrap();
 
-    assert_eq!(account_id.len(), 64);
+    assert_eq!(account_id, expected_pubkey_hex);
+    let dir = tempfile::tempdir().unwrap();
+    let imported = AccountHome::open(dir.path())
+        .import_nostr_account(nsec)
+        .unwrap();
+    assert_eq!(imported.account_id_hex, account_id);
 }
 
 #[test]
