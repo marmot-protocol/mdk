@@ -550,6 +550,9 @@ async fn publish_socket_isolation() {
     );
 }
 
+#[path = "support/sticker_pack.rs"]
+mod sticker_pack;
+
 #[path = "support/limited_relay.rs"]
 mod limited_relay;
 use limited_relay::{TestRelay, app_relay_builder, mock_relay};
@@ -4001,39 +4004,10 @@ async fn tagged_poll_sticker_peer() {
     }
 
     // Fetch a signed pack through the public path so sticker authorization is real.
-    use sonar_stickers::{PackAddress, Sticker, StickerPack, build_pack_tags};
     let author = Keys::generate();
     let coordinate = format!("30031:{}:context", author.public_key().to_hex());
     let hash = "11".repeat(32);
-    let pack = StickerPack::new(
-        PackAddress::new(author.public_key().to_hex(), "context").unwrap(),
-        "Context",
-        None,
-        None,
-        vec![
-            Sticker::new(
-                "wave",
-                format!("https://cdn.example/{hash}.png"),
-                hash.clone(),
-                "image/png",
-                Some(32),
-                Some(32),
-                None,
-                None,
-            )
-            .unwrap(),
-        ],
-        None,
-    )
-    .unwrap();
-    let pack_tags = build_pack_tags(&pack)
-        .into_iter()
-        .map(|tag| {
-            let fields: Vec<String> =
-                serde_json::from_str(&serde_json::to_string(&tag).unwrap()).unwrap();
-            Tag::parse(fields).unwrap()
-        })
-        .collect::<Vec<_>>();
+    let pack_tags = sticker_pack::pack_tags("context", "Context", "wave");
     let signed = EventBuilder::new(Kind::Custom(30031), "")
         .tags(pack_tags)
         .finalize(&author)

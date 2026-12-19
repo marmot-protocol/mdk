@@ -277,39 +277,9 @@ async fn failed_installed_list_refresh_blocks_stale_publication_until_rebase() {
     runtime.shutdown().await;
 }
 
-fn pack_tags(author: &Keys, identifier: &str, title: &str, shortcode: &str) -> Vec<Tag> {
-    use sonar_stickers::{PackAddress, Sticker, StickerPack, build_pack_tags};
-    let hash = "11".repeat(32);
-    let pack = StickerPack::new(
-        PackAddress::new(author.public_key().to_hex(), identifier.to_owned()).unwrap(),
-        title.to_owned(),
-        None,
-        None,
-        vec![
-            Sticker::new(
-                shortcode.to_owned(),
-                format!("https://cdn.example/{hash}.png"),
-                hash.clone(),
-                "image/png".to_owned(),
-                Some(32),
-                Some(32),
-                None,
-                None,
-            )
-            .unwrap(),
-        ],
-        None,
-    )
-    .unwrap();
-    build_pack_tags(&pack)
-        .into_iter()
-        .map(|tag| {
-            let fields: Vec<String> =
-                serde_json::from_str(&serde_json::to_string(&tag).unwrap()).unwrap();
-            Tag::parse(fields).unwrap()
-        })
-        .collect()
-}
+#[path = "../support/sticker_pack.rs"]
+mod sticker_pack;
+use sticker_pack::pack_tags;
 
 fn pack_naddr(author: &Keys, identifier: &str, hint: &str) -> String {
     let mut coordinate = nostr::nips::nip01::Coordinate::new(
@@ -353,7 +323,7 @@ async fn relay_hint_cannot_hide_a_newer_pack_on_account_relays() {
         &hint_url,
         &author,
         pack_kind,
-        pack_tags(&author, "cats", "Old", "wave"),
+        pack_tags("cats", "Old", "wave"),
         now - 100,
     )
     .await;
@@ -361,7 +331,7 @@ async fn relay_hint_cannot_hide_a_newer_pack_on_account_relays() {
         &account_url,
         &author,
         pack_kind,
-        pack_tags(&author, "cats", "New", "wave"),
+        pack_tags("cats", "New", "wave"),
         now - 50,
     )
     .await;
@@ -369,7 +339,7 @@ async fn relay_hint_cannot_hide_a_newer_pack_on_account_relays() {
         &hint_url,
         &author,
         pack_kind,
-        pack_tags(&author, "dogs", "Hinted", "wave"),
+        pack_tags("dogs", "Hinted", "wave"),
         now - 50,
     )
     .await;
@@ -377,7 +347,7 @@ async fn relay_hint_cannot_hide_a_newer_pack_on_account_relays() {
         &account_url,
         &author,
         pack_kind,
-        pack_tags(&author, "birds", "Old", "wave"),
+        pack_tags("birds", "Old", "wave"),
         now - 100,
     )
     .await;
@@ -385,7 +355,7 @@ async fn relay_hint_cannot_hide_a_newer_pack_on_account_relays() {
         &hint_url,
         &author,
         pack_kind,
-        pack_tags(&author, "birds", "New", "wave"),
+        pack_tags("birds", "New", "wave"),
         now - 50,
     )
     .await;
@@ -465,7 +435,7 @@ async fn relay_hint_cannot_hide_a_newer_pack_on_account_relays() {
         &account_url,
         &author,
         pack_kind,
-        pack_tags(&author, "birds", "Newest", "wave"),
+        pack_tags("birds", "Newest", "wave"),
         now - 10,
     )
     .await;
@@ -506,7 +476,7 @@ async fn sync_refreshes_installed_packs() {
         &url,
         &author,
         pack_kind,
-        pack_tags(&author, "installed", "Original", "wave"),
+        pack_tags("installed", "Original", "wave"),
         now - 300,
     )
     .await;
@@ -547,7 +517,7 @@ async fn sync_refreshes_installed_packs() {
         &url,
         &author,
         pack_kind,
-        pack_tags(&author, "installed", "Replacement", "dance"),
+        pack_tags("installed", "Replacement", "dance"),
         now - 200,
     )
     .await;
@@ -558,7 +528,7 @@ async fn sync_refreshes_installed_packs() {
             &url,
             &author,
             pack_kind,
-            pack_tags(&author, &format!("filler-{index}"), "Filler", "wave"),
+            pack_tags(&format!("filler-{index}"), "Filler", "wave"),
             now - 100 + index,
         )
         .await;
@@ -717,7 +687,7 @@ async fn configured_relays_serve_pack_reads_but_not_the_installed_list() {
             &configured_url,
             &author,
             pack_kind,
-            pack_tags(&author, identifier, identifier, "wave"),
+            pack_tags(identifier, identifier, "wave"),
             now - 100,
         )
         .await;
@@ -726,7 +696,7 @@ async fn configured_relays_serve_pack_reads_but_not_the_installed_list() {
         &account_urls[7],
         &author,
         pack_kind,
-        pack_tags(&author, "eighth", "eighth", "wave"),
+        pack_tags("eighth", "eighth", "wave"),
         now - 100,
     )
     .await;
@@ -804,7 +774,7 @@ async fn newest_pack_version_wins_across_account_and_configured_relays() {
             older_url,
             &author,
             pack_kind,
-            pack_tags(&author, identifier, "Old", "wave"),
+            pack_tags(identifier, "Old", "wave"),
             now - 100,
         )
         .await;
@@ -812,7 +782,7 @@ async fn newest_pack_version_wins_across_account_and_configured_relays() {
             newer_url,
             &author,
             pack_kind,
-            pack_tags(&author, identifier, "New", "wave"),
+            pack_tags(identifier, "New", "wave"),
             now - 50,
         )
         .await;
