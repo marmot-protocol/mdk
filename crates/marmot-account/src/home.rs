@@ -484,6 +484,16 @@ struct StoredKeySecurity {
     key_security_byte: u8,
 }
 
+/// Whether `dir` holds nothing but the key-security marker.
+fn holds_only_key_security(dir: &Path) -> AccountHomeResult<bool> {
+    for entry in fs::read_dir(dir)? {
+        if entry?.file_name() != ACCOUNT_KEY_SECURITY_FILE {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn external_database_credential(account: &AccountSummary) -> AccountSummary {
     synthetic_credential(account, EXTERNAL_DATABASE_CREDENTIAL_PREFIX)
 }
@@ -2607,6 +2617,10 @@ impl AccountHome {
                     inventory.incomplete_labels.insert(dir_label);
                 }
                 inventory.accounts.push(account);
+            } else if holds_only_key_security(&entry.path())? {
+                // The reset and a failed import leave `key-security.json` behind
+                // on purpose. A directory with nothing else is no unfinished
+                // setup, and must not shield a label's credential from cleanup.
             } else {
                 inventory.incomplete_labels.insert(dir_label.clone());
                 if validate_existing_account_label(&dir_label).is_ok()

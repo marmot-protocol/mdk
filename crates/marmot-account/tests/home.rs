@@ -4256,3 +4256,30 @@ fn account_home_failed_import_cleanup_keeps_the_restored_key_security_marker() {
         0x00
     );
 }
+
+/// When the signing credential cannot be deleted during the reset, the cleanup
+/// stays pending. The marker-only directory the reset restores must not make
+/// the reconciliation drop that cleanup, or the surviving credential blocks the
+/// recovery import with `AccountExists`.
+#[test]
+fn account_home_reset_retries_a_failed_credential_cleanup_despite_the_restored_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(MemorySecretStore::default());
+    let home = AccountHome::open_with_secret_store(dir.path(), store.clone());
+    let created = home.create_nostr_account().unwrap();
+    let nsec = home.reveal_nsec(&created.account_id_hex).unwrap();
+
+    store.fail_remove.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        home.reset_incomplete_setup_preserving_credential(&created.label),
+        Err(AccountHomeError::SecretStore(_))
+    ));
+    store.fail_remove.store(false, Ordering::SeqCst);
+    let reimported = home.import_nostr_account_idempotent(&nsec).unwrap();
+
+    assert_eq!(
+        home.key_security_byte(&reimported.account().account_id_hex)
+            .unwrap(),
+        0x00
+    );
+}
