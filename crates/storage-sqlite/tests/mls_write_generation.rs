@@ -67,6 +67,14 @@ impl traits::GroupState<CURRENT_VERSION> for TestValue {}
 impl traits::SignaturePublicKey<CURRENT_VERSION> for TestValue {}
 impl traits::SignatureKeyPair<CURRENT_VERSION> for TestValue {}
 
+fn write_state(store: &SqliteAccountStorage, id: &GroupId, value: u8) {
+    let mls_id = openmls::group::GroupId::from_slice(id.as_slice());
+    store
+        .mls_storage()
+        .write_group_state(&mls_id, &TestValue(vec![value]))
+        .unwrap();
+}
+
 #[test]
 fn a_group_generation_moves_for_its_own_writes_and_for_writes_that_reach_every_group() {
     let dir = tempfile::tempdir().unwrap();
@@ -80,13 +88,6 @@ fn a_group_generation_moves_for_its_own_writes_and_for_writes_that_reach_every_g
             .put_group_keeping_roster(&sample_group_with_id(id.clone()))
             .unwrap();
     }
-    let mls_id = |id: &GroupId| openmls::group::GroupId::from_slice(id.as_slice());
-    let write_state = |store: &SqliteAccountStorage, id: &GroupId, value: u8| {
-        store
-            .mls_storage()
-            .write_group_state(&mls_id(id), &TestValue(vec![value]))
-            .unwrap();
-    };
     let generations = || [&a, &b].map(|id| store.mls_group_write_generation(id).unwrap());
     let assert_moved = |before: [u64; 2], moved: [bool; 2], step: &str| {
         let after = generations();
@@ -237,12 +238,7 @@ fn app_writes_on_sibling_connection_keep_mls_and_past_peel_generations_stable() 
     let after_sibling_proto = engine_side.mls_write_generation().unwrap();
     let _: Result<(), StorageError> = engine_side.with_transaction(|s| {
         let _: Result<(), StorageError> = s.with_group_savepoint(&group_id, "sp", |s| {
-            s.mls_storage()
-                .write_group_state(
-                    &openmls::group::GroupId::from_slice(group_id.as_slice()),
-                    &TestValue(vec![42]),
-                )
-                .unwrap();
+            write_state(s, &group_id, 42);
             Err(StorageError::Backend("rollback savepoint".into()))
         });
         Ok(())
@@ -265,13 +261,7 @@ fn app_writes_on_sibling_connection_keep_mls_and_past_peel_generations_stable() 
     // An own protocol write that commits must also leave the foreign half
     // unchanged, even when followed by another sibling app-table write.
     let before_own_write = engine_side.mls_write_generation().unwrap();
-    engine_side
-        .mls_storage()
-        .write_group_state(
-            &openmls::group::GroupId::from_slice(group_id.as_slice()),
-            &TestValue(vec![99]),
-        )
-        .unwrap();
+    write_state(&engine_side, &group_id, 99);
     let after_own_write = engine_side.mls_write_generation().unwrap();
     assert_eq!(
         after_own_write >> 32,
@@ -291,12 +281,7 @@ fn app_writes_on_sibling_connection_keep_mls_and_past_peel_generations_stable() 
     // together so no drift occurs.
     let before_rollback = engine_side.mls_write_generation().unwrap();
     let rolled_back: Result<(), StorageError> = engine_side.with_transaction(|s| {
-        s.mls_storage()
-            .write_group_state(
-                &openmls::group::GroupId::from_slice(group_id.as_slice()),
-                &TestValue(vec![100]),
-            )
-            .unwrap();
+        write_state(s, &group_id, 100);
         Err(StorageError::Backend("rollback outer tx".into()))
     });
     assert!(rolled_back.is_err());

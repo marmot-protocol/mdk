@@ -27,109 +27,36 @@ pub(super) fn create_state_scoped(
     capture::create(store, group_id, name, capture::SnapshotScope::GroupState)
 }
 
-pub(super) fn list(store: &SqliteAccountStorage, group_id: &GroupId) -> StorageResult<Vec<String>> {
-    lifecycle::list(store, group_id)
-}
-
-pub(crate) fn list_with_prefixes(
-    store: &SqliteAccountStorage,
-    prefixes: &[&str],
-) -> StorageResult<Vec<(GroupId, String)>> {
-    lifecycle::list_with_prefixes(store, prefixes)
-}
-
-pub(super) fn rollback(
-    store: &SqliteAccountStorage,
-    group_id: &GroupId,
-    name: &str,
-) -> StorageResult<()> {
-    restore::rollback(store, group_id, name)
-}
-
-pub(super) fn rollback_group_state(
-    store: &SqliteAccountStorage,
-    group_id: &GroupId,
-    name: &str,
-) -> StorageResult<()> {
-    restore::rollback_group_state(store, group_id, name)
-}
-
-pub(crate) fn load_group_state_readonly(
-    store: &SqliteAccountStorage,
-    group_id: &GroupId,
-    name: &str,
-) -> StorageResult<
-    cgka_traits::storage::GroupStateImage<crate::protocol::openmls_storage::SqliteOpenMlsStorage>,
-> {
-    restore::load_group_state_readonly(store, group_id, name)
-}
-
-pub(crate) fn load_group_state_checkpoint_readonly(
-    store: &SqliteAccountStorage,
-    group_id: &GroupId,
-    checkpoint_id: &str,
-) -> StorageResult<
-    cgka_traits::storage::GroupCheckpointImage<
-        crate::protocol::openmls_storage::SqliteOpenMlsStorage,
-    >,
-> {
-    checkpoints::load_group_state_checkpoint_readonly(store, group_id, checkpoint_id)
-}
-
-pub(super) fn release(
-    store: &SqliteAccountStorage,
-    group_id: &GroupId,
-    name: &str,
-) -> StorageResult<()> {
-    lifecycle::release(store, group_id, name)
-}
-
-pub(super) fn create_group_state_checkpoint(
-    store: &SqliteAccountStorage,
-    group_id: &GroupId,
-    checkpoint: &cgka_traits::storage::GroupStateCheckpointRef,
-) -> StorageResult<()> {
-    checkpoints::create_group_state_checkpoint(store, group_id, checkpoint)
-}
-
-pub(super) fn restore_group_state_checkpoint(
-    store: &SqliteAccountStorage,
-    group_id: &GroupId,
-    checkpoint_id: &str,
-) -> StorageResult<()> {
-    checkpoints::restore_group_state_checkpoint(store, group_id, checkpoint_id)
-}
-
-pub(super) fn list_group_state_checkpoints(
-    store: &SqliteAccountStorage,
-    group_id: &GroupId,
-) -> StorageResult<Vec<cgka_traits::storage::GroupStateCheckpointRef>> {
-    checkpoints::list_group_state_checkpoints(store, group_id)
-}
-
-pub(super) fn release_group_state_checkpoint(
-    store: &SqliteAccountStorage,
-    group_id: &GroupId,
-    checkpoint_id: &str,
-) -> StorageResult<()> {
-    checkpoints::release_group_state_checkpoint(store, group_id, checkpoint_id)
-}
-
 #[cfg(feature = "test-conformance-replay")]
-pub(crate) fn export_replay(
-    store: &SqliteAccountStorage,
-    group_id: &GroupId,
-) -> StorageResult<Vec<u8>> {
-    capture::export(store, group_id)
-}
-
+pub(crate) use capture::export_replay;
+pub(crate) use checkpoints::load_group_state_checkpoint_readonly;
+pub(super) use checkpoints::{
+    create_group_state_checkpoint, list_group_state_checkpoints, release_group_state_checkpoint,
+    restore_group_state_checkpoint,
+};
+pub(crate) use lifecycle::list_with_prefixes;
+pub(super) use lifecycle::{list, release};
 #[cfg(feature = "test-conformance-replay")]
-pub(crate) fn import_replay(
-    store: &SqliteAccountStorage,
+pub(crate) use restore::import_replay;
+pub(crate) use restore::load_group_state_readonly;
+pub(super) use restore::{rollback, rollback_group_state};
+
+fn read_blob(
+    conn: &rusqlite::Connection,
+    sql: &str,
     group_id: &GroupId,
-    snapshot: &[u8],
-) -> StorageResult<()> {
-    restore::import(store, group_id, snapshot)
+    name: &str,
+) -> StorageResult<crate::base::codec::SensitiveBytes> {
+    use crate::SqliteResultExt;
+    use crate::base::connection::CachedSql;
+    use rusqlite::OptionalExtension;
+    conn.query_row_cached(sql, rusqlite::params![group_id.as_slice(), name], |row| {
+        row.get(0)
+    })
+    .optional()
+    .storage()?
+    .map(crate::base::codec::SensitiveBytes::new)
+    .ok_or_else(|| cgka_traits::storage::StorageError::SnapshotMissing(name.to_owned()))
 }
 
 #[cfg(test)]
@@ -144,8 +71,36 @@ mod tests {
         MemberValidationCacheStorage, MessageStorage, OutboundIntentStorage, StorageError,
         StorageProvider,
     };
-    use cgka_traits::types::{EpochId, MemberId};
+    use cgka_traits::types::EpochId;
     use openmls_traits::storage::StorageProvider as OpenMlsStorageProvider;
+
+    fn write_state(store: &SqliteAccountStorage, id: &openmls::group::GroupId, state: &[u8]) {
+        store
+            .mls_storage()
+            .write_group_state(id, &TestGroupState(state.to_vec()))
+            .unwrap();
+    }
+
+    fn seed_history(
+        store: &SqliteAccountStorage,
+        group: &cgka_traits::group::Group,
+        mls_id: &openmls::group::GroupId,
+    ) {
+        store
+            .put_message(&sample_message(mid(1), group.id.clone(), 0))
+            .unwrap();
+        store
+            .put_queued_outbound_intent(&sample_queued_intent(mid(10), group.id.clone()))
+            .unwrap();
+        write_state(store, mls_id, b"epoch-0");
+    }
+
+    fn checkpoint(id: &str) -> GroupStateCheckpointRef {
+        GroupStateCheckpointRef {
+            id: id.into(),
+            resulting_epoch: EpochId(1),
+        }
+    }
 
     #[test]
     fn replay_fingerprint_ignores_foreign_work_writes_but_tracks_secret_state() {
@@ -157,10 +112,7 @@ mod tests {
         let group = sample_group(gid(1), 1, 1);
         store.put_group(&group).unwrap();
         let mls_id = openmls::group::GroupId::from_slice(group.id.as_slice());
-        store
-            .mls_storage()
-            .write_group_state(&mls_id, &TestGroupState(vec![1]))
-            .unwrap();
+        write_state(&store, &mls_id, &[1]);
         store
             .create_group_state_snapshot(&group.id, "anchor")
             .unwrap();
@@ -179,10 +131,7 @@ mod tests {
         writer.put_group(&sample_group(gid(2), 1, 1)).unwrap();
         assert_ne!(generation, store.mls_write_generation());
         assert!(fingerprint == store.group_replay_state_fingerprint(&group.id).unwrap());
-        writer
-            .mls_storage()
-            .write_group_state(&mls_id, &TestGroupState(vec![2]))
-            .unwrap();
+        write_state(&writer, &mls_id, &[2]);
         assert!(fingerprint != store.group_replay_state_fingerprint(&group.id).unwrap());
         store
             .rollback_group_state_to_snapshot(&group.id, "anchor")
@@ -227,43 +176,27 @@ mod tests {
         store
             .create_group_state_snapshot(&group.id, "anchor")
             .unwrap();
-        let checkpoint = GroupStateCheckpointRef {
-            id: "own-commit".into(),
-            resulting_epoch: EpochId(1),
-        };
+        let checkpoint = checkpoint("own-commit");
         store
             .create_group_state_checkpoint(&group.id, &checkpoint)
             .unwrap();
         let baseline = store.group_replay_state_fingerprint(&group.id).unwrap();
-        store
-            .lock()
-            .unwrap()
-            .execute("UPDATE cgka_group_snapshots SET snapshot = x'01'", [])
-            .unwrap();
-        let changed_anchor = store.group_replay_state_fingerprint(&group.id).unwrap();
+        let change_fingerprint = |sql: &str| {
+            store.lock().unwrap().execute(sql, []).unwrap();
+            store.group_replay_state_fingerprint(&group.id).unwrap()
+        };
+        let changed_anchor = change_fingerprint("UPDATE cgka_group_snapshots SET snapshot = x'01'");
         assert!(
             baseline != changed_anchor,
             "same snapshot name must not hide replacement bytes"
         );
-        store
-            .lock()
-            .unwrap()
-            .execute(
-                "UPDATE cgka_group_state_checkpoints SET resulting_epoch = 2",
-                [],
-            )
-            .unwrap();
-        let changed_epoch = store.group_replay_state_fingerprint(&group.id).unwrap();
+        let changed_epoch =
+            change_fingerprint("UPDATE cgka_group_state_checkpoints SET resulting_epoch = 2");
         assert!(changed_anchor != changed_epoch);
-        store
-            .lock()
-            .unwrap()
-            .execute(
-                "UPDATE cgka_group_state_checkpoints SET checkpoint = x'02'",
-                [],
-            )
-            .unwrap();
-        assert!(changed_epoch != store.group_replay_state_fingerprint(&group.id).unwrap());
+        assert!(
+            changed_epoch
+                != change_fingerprint("UPDATE cgka_group_state_checkpoints SET checkpoint = x'02'")
+        );
     }
 
     #[test]
@@ -331,17 +264,8 @@ mod tests {
         store
             .put_validated_tree_marker(&other.id, b"other-marker")
             .unwrap();
-        store
-            .put_message(&sample_message(mid(1), g0.id.clone(), 0))
-            .unwrap();
-        store
-            .put_queued_outbound_intent(&sample_queued_intent(mid(10), g0.id.clone()))
-            .unwrap();
         let mls_group_id = openmls::group::GroupId::from_slice(g0.id.as_slice());
-        store
-            .mls_storage()
-            .write_group_state(&mls_group_id, &TestGroupState(b"epoch-0".to_vec()))
-            .unwrap();
+        seed_history(&store, &g0, &mls_group_id);
 
         store.create_group_snapshot(&g0.id, "pre-commit").unwrap();
 
@@ -352,24 +276,15 @@ mod tests {
             .unwrap();
         for message_id in [mid(1), mid(2)] {
             store
-                .put_pending_application_event(&GroupEvent::MessageReceived {
-                    authority: None,
-                    group_id: g0.id.clone(),
+                .put_pending_application_event(&super::super::message_event(
+                    g0.id.clone(),
                     message_id,
-                    sender: MemberId::new(vec![7; 32]),
-                    sender_leaf_index: None,
-                    epoch: EpochId(0),
-                    payload: b"authenticated chat".to_vec(),
-                    retention: None,
-                    encrypted_media_secret: None,
-                })
+                    0,
+                ))
                 .unwrap();
         }
         store.delete_queued_outbound_intent(&mid(10)).unwrap();
-        store
-            .mls_storage()
-            .write_group_state(&mls_group_id, &TestGroupState(b"epoch-1".to_vec()))
-            .unwrap();
+        write_state(&store, &mls_group_id, b"epoch-1");
         store.put_convergence_policy(&g0.id, b"policy-v2").unwrap();
         store
             .put_validated_tree_marker(&g0.id, b"marker-v2")
@@ -511,17 +426,8 @@ mod tests {
         let store = SqliteAccountStorage::in_memory().unwrap();
         let g0 = sample_group(gid(1), 0, 1);
         store.put_group(&g0).unwrap();
-        store
-            .put_message(&sample_message(mid(1), g0.id.clone(), 0))
-            .unwrap();
-        store
-            .put_queued_outbound_intent(&sample_queued_intent(mid(10), g0.id.clone()))
-            .unwrap();
         let mls_group_id = openmls::group::GroupId::from_slice(g0.id.as_slice());
-        store
-            .mls_storage()
-            .write_group_state(&mls_group_id, &TestGroupState(b"epoch-0".to_vec()))
-            .unwrap();
+        seed_history(&store, &g0, &mls_group_id);
 
         store
             .create_group_state_snapshot(&g0.id, "retained-anchor")
@@ -535,10 +441,7 @@ mod tests {
         store.delete_queued_outbound_intent(&mid(10)).unwrap();
         let live_queued = sample_queued_intent(mid(11), g0.id.clone());
         store.put_queued_outbound_intent(&live_queued).unwrap();
-        store
-            .mls_storage()
-            .write_group_state(&mls_group_id, &TestGroupState(b"epoch-1".to_vec()))
-            .unwrap();
+        write_state(&store, &mls_group_id, b"epoch-1");
 
         store
             .rollback_group_to_snapshot(&g0.id, "retained-anchor")
@@ -617,42 +520,24 @@ mod tests {
             let g0 = sample_group(gid(1), 0, 1);
             let mls_group_id = openmls::group::GroupId::from_slice(g0.id.as_slice());
             store.put_group(&g0).unwrap();
-            store
-                .put_message(&sample_message(mid(1), g0.id.clone(), 0))
-                .unwrap();
-            store
-                .put_queued_outbound_intent(&sample_queued_intent(mid(10), g0.id.clone()))
-                .unwrap();
-            store
-                .mls_storage()
-                .write_group_state(&mls_group_id, &TestGroupState(b"epoch-0".to_vec()))
-                .unwrap();
+            seed_history(&store, &g0, &mls_group_id);
             store
                 .create_group_state_snapshot(&g0.id, anchors[0])
                 .unwrap();
             store.create_group_snapshot(&g0.id, anchors[1]).unwrap();
 
             store.put_group(&sample_group(gid(1), 1, 2)).unwrap();
-            store
-                .mls_storage()
-                .write_group_state(&mls_group_id, &TestGroupState(b"epoch-1".to_vec()))
-                .unwrap();
+            write_state(&store, &mls_group_id, b"epoch-1");
             for n in 0..history {
                 let message =
                     sample_message(MessageId::new(n.to_be_bytes().to_vec()), g0.id.clone(), 1);
                 store.put_message(&message).unwrap();
                 store
-                    .put_pending_application_event(&GroupEvent::MessageReceived {
-                        authority: None,
-                        group_id: g0.id.clone(),
-                        message_id: message.id,
-                        sender: MemberId::new(vec![7; 32]),
-                        sender_leaf_index: None,
-                        epoch: EpochId(1),
-                        payload: b"authenticated chat".to_vec(),
-                        retention: None,
-                        encrypted_media_secret: None,
-                    })
+                    .put_pending_application_event(&super::super::message_event(
+                        g0.id.clone(),
+                        message.id,
+                        1,
+                    ))
                     .unwrap();
             }
             store.delete_queued_outbound_intent(&mid(10)).unwrap();
@@ -757,17 +642,11 @@ mod tests {
         let g1 = sample_group(gid(1), 1, 1);
         store.put_group(&g1).unwrap();
         let mls_group_id = openmls::group::GroupId::from_slice(g1.id.as_slice());
-        store
-            .mls_storage()
-            .write_group_state(&mls_group_id, &TestGroupState(b"branch-a".to_vec()))
-            .unwrap();
+        write_state(&store, &mls_group_id, b"branch-a");
         store
             .put_validated_tree_marker(&g1.id, b"branch-a-marker")
             .unwrap();
-        let checkpoint = GroupStateCheckpointRef {
-            id: "own-commit-a".into(),
-            resulting_epoch: EpochId(1),
-        };
+        let checkpoint = checkpoint("own-commit-a");
         store
             .create_group_state_checkpoint(&g1.id, &checkpoint)
             .unwrap();
@@ -793,10 +672,7 @@ mod tests {
         let live_queue = sample_queued_intent(mid(10), g2.id.clone());
         store.put_message(&live_message).unwrap();
         store.put_queued_outbound_intent(&live_queue).unwrap();
-        store
-            .mls_storage()
-            .write_group_state(&mls_group_id, &TestGroupState(b"branch-b".to_vec()))
-            .unwrap();
+        write_state(&store, &mls_group_id, b"branch-b");
         store
             .put_validated_tree_marker(&g2.id, b"branch-b-marker")
             .unwrap();
@@ -827,10 +703,7 @@ mod tests {
         let store = SqliteAccountStorage::in_memory().unwrap();
         let g1 = sample_group(gid(1), 1, 1);
         store.put_group(&g1).unwrap();
-        let checkpoint = GroupStateCheckpointRef {
-            id: "own-commit-a".into(),
-            resulting_epoch: EpochId(1),
-        };
+        let checkpoint = checkpoint("own-commit-a");
         store
             .create_group_state_checkpoint(&g1.id, &checkpoint)
             .unwrap();
@@ -866,8 +739,7 @@ mod tests {
         .unwrap()
     }
 
-    #[test]
-    fn legacy_json_group_state_checkpoint_remains_restorable() {
+    fn store_with_legacy_checkpoint() -> (SqliteAccountStorage, cgka_traits::group::Group) {
         let store = SqliteAccountStorage::in_memory().unwrap();
         let anchor = sample_group(gid(1), 1, 1);
         store.put_group(&anchor).unwrap();
@@ -882,6 +754,12 @@ mod tests {
                 rusqlite::params![anchor.id.as_slice(), legacy],
             )
             .unwrap();
+        (store, anchor)
+    }
+
+    #[test]
+    fn legacy_json_group_state_checkpoint_remains_restorable() {
+        let (store, anchor) = store_with_legacy_checkpoint();
 
         store
             .put_group(&sample_group(anchor.id.clone(), 2, 2))
@@ -895,29 +773,10 @@ mod tests {
 
     #[test]
     fn identical_legacy_json_group_state_checkpoint_retry_is_idempotent() {
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        let anchor = sample_group(gid(1), 1, 1);
-        store.put_group(&anchor).unwrap();
-        let legacy = legacy_json_checkpoint(&anchor);
-        store
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO cgka_group_state_checkpoints
-                    (group_id, checkpoint_id, resulting_epoch, checkpoint)
-                 VALUES (?1, 'legacy-json', 1, ?2)",
-                rusqlite::params![anchor.id.as_slice(), legacy],
-            )
-            .unwrap();
+        let (store, anchor) = store_with_legacy_checkpoint();
 
         store
-            .create_group_state_checkpoint(
-                &anchor.id,
-                &GroupStateCheckpointRef {
-                    id: "legacy-json".into(),
-                    resulting_epoch: EpochId(1),
-                },
-            )
+            .create_group_state_checkpoint(&anchor.id, &checkpoint("legacy-json"))
             .expect("logical equality must be format-independent");
     }
 
@@ -926,10 +785,7 @@ mod tests {
         let store = SqliteAccountStorage::in_memory().unwrap();
         let group = sample_group(gid(1), 1, 1);
         store.put_group(&group).unwrap();
-        let checkpoint = GroupStateCheckpointRef {
-            id: "own-commit-a".into(),
-            resulting_epoch: EpochId(1),
-        };
+        let checkpoint = checkpoint("own-commit-a");
         store
             .create_group_state_checkpoint(&group.id, &checkpoint)
             .unwrap();
@@ -1110,10 +966,7 @@ mod tests {
             .put_message(&sample_message(mid(7), group.id.clone(), 3))
             .unwrap();
         let mls_group_id = openmls::group::GroupId::from_slice(group.id.as_slice());
-        source
-            .mls_storage()
-            .write_group_state(&mls_group_id, &TestGroupState(b"captured-state".to_vec()))
-            .unwrap();
+        write_state(&source, &mls_group_id, b"captured-state");
         let pass = DurableConvergencePass {
             group_id: group.id.clone(),
             generation: 9,
@@ -1177,10 +1030,7 @@ mod tests {
         let group = sample_group(gid(1), 2, 1);
         store.put_group(&group).unwrap();
         let mls_id = openmls::group::GroupId::from_slice(group.id.as_slice());
-        store
-            .mls_storage()
-            .write_group_state(&mls_id, &TestGroupState(vec![1, 2, 3]))
-            .unwrap();
+        write_state(&store, &mls_id, &[1, 2, 3]);
 
         let observer = rusqlite::Connection::open(&path).unwrap();
         crate::open_hardened_sqlcipher(&observer, &key, crate::SqlCipherHardening::live_cache())
@@ -1212,20 +1062,19 @@ mod tests {
                 .unwrap()
         };
 
+        let anchor = "openmls-retained-anchor-2";
+        let capture = || {
+            store
+                .create_group_state_snapshot(&group.id, anchor)
+                .unwrap()
+        };
         // 1. First capture writes the row once.
-        store
-            .create_group_state_snapshot(&group.id, "openmls-retained-anchor-2")
-            .unwrap();
-        assert_eq!(
-            drain_writes(),
-            vec![("INSERT".into(), "openmls-retained-anchor-2".into())]
-        );
+        capture();
+        assert_eq!(drain_writes(), vec![("INSERT".into(), anchor.into())]);
 
         // 2. Identical state skips INSERT OR REPLACE completely (0 SQLite commits).
         let ver_before = data_version();
-        store
-            .create_group_state_snapshot(&group.id, "openmls-retained-anchor-2")
-            .unwrap();
+        capture();
         assert_eq!(
             data_version(),
             ver_before,
@@ -1237,16 +1086,8 @@ mod tests {
         );
 
         // 3. Any OpenMLS state change causes the snapshot to refresh.
-        store
-            .mls_storage()
-            .write_group_state(&mls_id, &TestGroupState(vec![1, 2, 4]))
-            .unwrap();
-        store
-            .create_group_state_snapshot(&group.id, "openmls-retained-anchor-2")
-            .unwrap();
-        assert_eq!(
-            drain_writes(),
-            vec![("INSERT".into(), "openmls-retained-anchor-2".into())]
-        );
+        write_state(&store, &mls_id, &[1, 2, 4]);
+        capture();
+        assert_eq!(drain_writes(), vec![("INSERT".into(), anchor.into())]);
     }
 }

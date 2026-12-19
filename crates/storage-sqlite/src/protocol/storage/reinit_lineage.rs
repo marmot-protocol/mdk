@@ -156,18 +156,7 @@ pub(crate) fn has_reinitialized_state_tx(
     if reinit_successor_tx(conn, group_id)?.is_some() {
         return Ok(true);
     }
-    let record: Option<Vec<u8>> = conn
-        .query_row_cached(
-            "SELECT record FROM cgka_groups WHERE id = ?1",
-            params![group_id.as_slice()],
-            |row| row.get(0),
-        )
-        .optional()
-        .storage()?;
-    let Some(record) = record else {
-        return Ok(false);
-    };
-    Ok(super::record_codec::decode_group(&record).is_ok_and(|group| group.reinitialized.is_some()))
+    Ok(reinit_tombstone(conn, group_id)?.is_some())
 }
 
 /// `group_id`'s `ReInit` tombstone, without its secrets, while this device
@@ -180,6 +169,13 @@ pub(crate) fn reinit_tombstone_awaiting_successor_tx(
     if reinit_successor_tx(conn, group_id)?.is_some() {
         return Ok(None);
     }
+    Ok(reinit_tombstone(conn, group_id)?.map(cgka_traits::group::ReInitTombstone::without_secrets))
+}
+
+fn reinit_tombstone(
+    conn: &Connection,
+    group_id: &GroupId,
+) -> StorageResult<Option<cgka_traits::group::ReInitTombstone>> {
     let record: Option<Vec<u8>> = conn
         .query_row_cached(
             "SELECT record FROM cgka_groups WHERE id = ?1",
@@ -190,8 +186,7 @@ pub(crate) fn reinit_tombstone_awaiting_successor_tx(
         .storage()?;
     Ok(record
         .and_then(|record| super::record_codec::decode_group(&record).ok())
-        .and_then(|group| group.reinitialized)
-        .map(cgka_traits::group::ReInitTombstone::without_secrets))
+        .and_then(|group| group.reinitialized))
 }
 
 pub(crate) fn record(

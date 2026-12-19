@@ -2,7 +2,7 @@ use crate::base::connection::CachedSql;
 use crate::{SqliteAccountStorage, SqliteResultExt, deserialize, serialize};
 use cgka_traits::storage::{LeaveRequest, LeaveRequestStorage, StorageResult};
 use cgka_traits::types::GroupId;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 use std::collections::HashMap;
 
 /// Every durable leave request keyed by lowercase hex group id.
@@ -20,19 +20,7 @@ use std::collections::HashMap;
 pub(crate) fn pending_leave_requests_by_group_hex_tx(
     tx: &Connection,
 ) -> StorageResult<HashMap<String, LeaveRequest>> {
-    let mut statement = tx
-        .prepare_cached("SELECT group_id, record FROM cgka_leave_requests")
-        .storage()?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
-        })
-        .storage()?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .storage()?;
-    rows.into_iter()
-        .map(|(group_id, record)| Ok((hex::encode(group_id), deserialize(&record)?)))
-        .collect()
+    super::requests_by_group_hex(tx, "SELECT group_id, record FROM cgka_leave_requests")
 }
 
 impl SqliteAccountStorage {
@@ -51,15 +39,12 @@ pub(crate) fn leave_request_tx(
     conn: &Connection,
     group_id: &GroupId,
 ) -> StorageResult<Option<LeaveRequest>> {
-    conn.query_row_cached(
+    super::read_record(
+        conn,
         "SELECT record FROM cgka_leave_requests WHERE group_id = ?1",
         params![group_id.as_slice()],
-        |row| row.get::<_, Vec<u8>>(0),
+        deserialize,
     )
-    .optional()
-    .storage()?
-    .map(|bytes| deserialize(&bytes))
-    .transpose()
 }
 
 impl LeaveRequestStorage for SqliteAccountStorage {

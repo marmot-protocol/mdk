@@ -347,10 +347,17 @@ impl SqliteAccountStorage {
             .storage()?;
             delete_message_on_connection(&conn, &record.id)
         };
+        self.write_message_transaction(release)
+    }
+
+    fn write_message_transaction(
+        &self,
+        write: impl Fn() -> StorageResult<()>,
+    ) -> StorageResult<()> {
         if self.connection.is_current_thread_transaction_owner() {
-            release()
+            write()
         } else {
-            retry_on_busy(|| self.connection.with_transaction(release))
+            retry_on_busy(|| self.connection.with_transaction(&write))
         }
     }
 }
@@ -372,23 +379,15 @@ impl MessageStorage for SqliteAccountStorage {
                     )
                 })
             };
-            return if self.connection.is_current_thread_transaction_owner() {
-                write()
-            } else {
-                retry_on_busy(write)
-            };
+            return self.retry_write(write);
         }
         let write = || {
             let conn = self.lock()?;
             put_message_on_connection(&conn, None, record)
         };
-        if self.connection.is_current_thread_transaction_owner() {
-            write()
-        } else {
-            // Single autocommit statement: safe to retry as a complete unit on
-            // transient lock contention (issue #484).
-            retry_on_busy(write)
-        }
+        // Single autocommit statement: safe to retry as a complete unit on
+        // transient lock contention (issue #484).
+        self.retry_write(write)
     }
 
     fn get_message(&self, id: &MessageId) -> StorageResult<MessageRecord> {
@@ -437,20 +436,7 @@ impl MessageStorage for SqliteAccountStorage {
     }
 
     fn delete_message(&self, id: &MessageId) -> StorageResult<()> {
-        if self.connection.is_current_thread_transaction_owner() {
-            let conn = self.lock()?;
-            delete_message_on_connection(&conn, id)
-        } else {
-            retry_on_busy(|| {
-                let mut conn = self.lock()?;
-                let tx = conn
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .storage()?;
-                delete_message_on_connection(&tx, id)?;
-                tx.commit().storage()?;
-                Ok(())
-            })
-        }
+        self.with_immediate_write(|conn| delete_message_on_connection(conn, id))
     }
 
     fn release_message_for_replay(&self, record: &MessageRecord) -> StorageResult<()> {
@@ -465,29 +451,7 @@ impl MessageStorage for SqliteAccountStorage {
     }
 
     fn update_message_state(&self, id: &MessageId, new_state: MessageState) -> StorageResult<()> {
-        // #424: when this runs inside an engine `with_transaction` (convergence
-        // apply path), the outer SQL transaction is already open and owns
-        // commit/rollback, so we must not start a nested one. Mirror the
-        // openmls value-store pattern: operate directly on the locked
-        // connection when we're the transaction owner, otherwise wrap our own.
-        if self.connection.is_current_thread_transaction_owner() {
-            let conn = self.lock()?;
-            update_message_state_on_connection(&conn, id, new_state)
-        } else {
-            // #484: own a fresh transaction here, so retry the whole
-            // read-modify-write on transient lock contention. SQLite rolls the
-            // transaction back on SQLITE_BUSY, so re-running from BEGIN is safe
-            // and idempotent.
-            retry_on_busy(|| {
-                let mut conn = self.lock()?;
-                let tx = conn
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .storage()?;
-                update_message_state_on_connection(&tx, id, new_state)?;
-                tx.commit().storage()?;
-                Ok(())
-            })
-        }
+        self.with_immediate_write(|conn| update_message_state_on_connection(conn, id, new_state))
     }
 
     fn list_messages(
@@ -788,28 +752,17 @@ impl MessageStorage for SqliteAccountStorage {
             }
             Ok(())
         };
-        if self.connection.is_current_thread_transaction_owner() {
-            write()
-        } else {
-            retry_on_busy(|| self.connection.with_transaction(write))
-        }
+        self.write_message_transaction(write)
     }
 
     fn list_pending_application_events(&self) -> StorageResult<Vec<GroupEvent>> {
-        let conn = self.lock()?;
-        let mut statement = conn
-            .prepare_cached(
-                "SELECT record
+        self.list_records(
+            "SELECT record
                  FROM pending_application_events
                  ORDER BY message_insert_order, message_id",
-            )
-            .storage()?;
-        let rows = statement
-            .query_map([], |row| row.get::<_, Vec<u8>>(0))
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?;
-        rows.iter().map(|event| deserialize(event)).collect()
+            [],
+            deserialize,
+        )
     }
 
     fn pending_application_authority_batch(
@@ -842,11 +795,7 @@ impl MessageStorage for SqliteAccountStorage {
             }
             Ok(())
         };
-        if self.connection.is_current_thread_transaction_owner() {
-            delete()
-        } else {
-            retry_on_busy(|| self.connection.with_transaction(delete))
-        }
+        self.write_message_transaction(delete)
     }
 
     fn create_group_state_checkpoint(
@@ -922,11 +871,7 @@ impl MessageStorage for SqliteAccountStorage {
             let conn = self.lock()?;
             put_processed_transport_id_on_connection(&conn, group_id, transport_id)
         };
-        if self.connection.is_current_thread_transaction_owner() {
-            write()
-        } else {
-            retry_on_busy(write)
-        }
+        self.retry_write(write)
     }
 
     fn has_processed_transport_id(&self, transport_id: &MessageId) -> StorageResult<bool> {
@@ -1522,12 +1467,81 @@ mod tests {
     use crate::base::test_support::{gid, mid, sample_group, sample_message};
     use crate::{SqliteAccountStorage, serialize};
     use cgka_traits::engine::GroupEvent;
-    use cgka_traits::message::{DeferredPeelLifecycle, MessageState};
+    use cgka_traits::message::{DeferredPeelLifecycle, MessageRecord, MessageState};
     use cgka_traits::storage::{
         GroupStorage, MessageStorage, StorageError, StorageProvider, StorageResult,
     };
-    use cgka_traits::types::{EpochId, MemberId, MessageId};
+    use cgka_traits::types::{EpochId, MessageId};
     use rusqlite::params;
+
+    fn app_store(epoch: u64) -> SqliteAccountStorage {
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        store
+            .app_storage()
+            .ensure_account_projection("app-owner")
+            .unwrap();
+        store.put_group(&sample_group(gid(1), epoch, 0)).unwrap();
+        store
+    }
+
+    fn put_deferred(store: &SqliteAccountStorage, id: MessageId, epoch: u64) -> MessageRecord {
+        let mut record = sample_message(id, gid(1), epoch);
+        record.state = MessageState::PeelDeferred;
+        store.put_message(&record).unwrap();
+        record
+    }
+
+    fn stalled_epochs(store: &SqliteAccountStorage) -> Vec<u64> {
+        store
+            .app_storage()
+            .pending_epoch_backfill_intents()
+            .unwrap()
+            .into_iter()
+            .map(|intent| intent.stalled_epoch)
+            .collect()
+    }
+
+    fn count_rows(store: &SqliteAccountStorage, table: &str) -> i64 {
+        store
+            .lock()
+            .unwrap()
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    }
+
+    fn insert_legacy(
+        store: &SqliteAccountStorage,
+        id: &MessageId,
+        epoch: i64,
+        state: i64,
+        record: &[u8],
+    ) {
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO cgka_messages (id, group_id, epoch, state, record)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id.as_slice(), gid(1).as_slice(), epoch, state, record],
+            )
+            .unwrap();
+    }
+
+    fn peel_lifecycle(attempts: u32, fingerprint: u8) -> DeferredPeelLifecycle {
+        DeferredPeelLifecycle {
+            first_observed_wall_ms: 10_000,
+            wall_high_water_ms: 10_400,
+            clock_instance_id: 7,
+            residence_deadline_monotonic_ms: 2_000,
+            residence_deadline_wall_ms: 11_000,
+            distinct_context_attempts: attempts,
+            last_context_fingerprint: Some([fingerprint; 32]),
+            live_context_attempts: attempts,
+            last_live_context_fingerprint: Some([fingerprint; 32]),
+        }
+    }
 
     #[test]
     fn state_filtered_visitor_stops_before_reading_remaining_payloads() {
@@ -1553,34 +1567,27 @@ mod tests {
         }
         super::FULL_MESSAGE_READS.with(|stats| stats.set((0, 0)));
         let mut visited = Vec::new();
-        store
-            .visit_messages_in_states(
-                &gid(1),
-                &[MessageState::Created],
-                EpochId(1),
-                &mut |record| {
-                    visited.push(record.id);
-                    false
-                },
-            )
-            .unwrap();
+        let visit = |visited: &mut Vec<MessageId>, keep_going| {
+            store
+                .visit_messages_in_states(
+                    &gid(1),
+                    &[MessageState::Created],
+                    EpochId(1),
+                    &mut |record| {
+                        visited.push(record.id);
+                        keep_going
+                    },
+                )
+                .unwrap();
+        };
+        visit(&mut visited, false);
         assert_eq!(visited, expected[..1]);
         assert_eq!(
             super::FULL_MESSAGE_READS.with(|stats| stats.get()),
             (1, 4096)
         );
         visited.clear();
-        store
-            .visit_messages_in_states(
-                &gid(1),
-                &[MessageState::Created],
-                EpochId(1),
-                &mut |record| {
-                    visited.push(record.id);
-                    true
-                },
-            )
-            .unwrap();
+        visit(&mut visited, true);
         assert_eq!(visited, expected);
         store
             .visit_messages_in_states(&gid(1), &[], EpochId(0), &mut |_| {
@@ -1628,15 +1635,8 @@ mod tests {
 
     #[test]
     fn released_transport_receipt_journal_tracks_app_without_persisted_receipts() {
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        store
-            .app_storage()
-            .ensure_account_projection("app-owner")
-            .unwrap();
-        store.put_group(&sample_group(gid(1), 0, 0)).unwrap();
-        let mut record = sample_message(mid(1), gid(1), 0);
-        record.state = MessageState::PeelDeferred;
-        store.put_message(&record).unwrap();
+        let store = app_store(0);
+        let record = put_deferred(&store, mid(1), 0);
         // Neither receipt table has ever been populated. Ownership alone must
         // preserve the evidence needed by an app with unsaved seen entries.
         store.release_message_for_replay(&record).unwrap();
@@ -1660,9 +1660,7 @@ mod tests {
             .ensure_account_projection("app-owner")
             .unwrap();
         releaser.put_group(&sample_group(gid(1), 0, 0)).unwrap();
-        let mut record = sample_message(MessageId::new(vec![42; 32]), gid(1), 3);
-        record.state = MessageState::PeelDeferred;
-        releaser.put_message(&record).unwrap();
+        let record = put_deferred(&releaser, MessageId::new(vec![42; 32]), 3);
         let seed_receipts = |store: &SqliteAccountStorage| {
             let conn = store.lock().unwrap();
             conn.execute(
@@ -1674,15 +1672,7 @@ mod tests {
                 VALUES(1, ?1, ?2, 1)", params![vec![9_u8; 32], record.id.as_slice()]).unwrap();
         };
         let receipt_rows = |store: &SqliteAccountStorage| {
-            ["seen_events", "transport_reconciliation_items"].map(|table| {
-                store
-                    .lock()
-                    .unwrap()
-                    .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
-                        row.get::<_, i64>(0)
-                    })
-                    .unwrap()
-            })
+            ["seen_events", "transport_reconciliation_items"].map(|table| count_rows(store, table))
         };
         seed_receipts(&releaser);
         releaser.release_message_for_replay(&record).unwrap();
@@ -1732,9 +1722,7 @@ mod tests {
             .app_storage()
             .ensure_account_projection("app-owner")
             .unwrap();
-        let mut record = sample_message(MessageId::new(vec![42; 32]), gid(1), 3);
-        record.state = MessageState::PeelDeferred;
-        releaser.put_message(&record).unwrap();
+        let record = put_deferred(&releaser, MessageId::new(vec![42; 32]), 3);
         inventory(&releaser, &record.id);
         releaser
             .release_message_for_replay_without_stall_evidence(&record)
@@ -1744,15 +1732,6 @@ mod tests {
             Err(StorageError::NotFound)
         ));
         // Model an old app checkpoint written before the journal is consumed.
-        let seen = |store: &SqliteAccountStorage| {
-            store
-                .lock()
-                .unwrap()
-                .query_row("SELECT count(*) FROM seen_events", [], |row| {
-                    row.get::<_, i64>(0)
-                })
-                .unwrap()
-        };
         releaser
             .lock()
             .unwrap()
@@ -1769,16 +1748,12 @@ mod tests {
             vec![record.id.clone()],
             "the id is still eligible for redelivery"
         );
-        assert_eq!(seen(&reopened), 0, "its stale receipt is retired");
-        let obligations: i64 = reopened
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT count(*) FROM account_recovery_epoch_gaps",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+        assert_eq!(
+            count_rows(&reopened, "seen_events"),
+            0,
+            "its stale receipt is retired"
+        );
+        let obligations = count_rows(&reopened, "account_recovery_epoch_gaps");
         assert_eq!(obligations, 0, "no epoch gap is armed");
     }
 
@@ -1787,18 +1762,11 @@ mod tests {
     #[test]
     fn a_released_id_is_stall_evidence_when_any_of_its_releases_was() {
         for evidence_first in [true, false] {
-            let store = SqliteAccountStorage::in_memory().unwrap();
-            store
-                .app_storage()
-                .ensure_account_projection("app-owner")
-                .unwrap();
-            store.put_group(&sample_group(gid(1), 5, 0)).unwrap();
+            let store = app_store(5);
             let id = MessageId::new(vec![1; 32]);
             for evidence in [evidence_first, !evidence_first] {
                 let epoch = if evidence { 2 } else { 5 };
-                let mut record = sample_message(id.clone(), gid(1), epoch);
-                record.state = MessageState::PeelDeferred;
-                store.put_message(&record).unwrap();
+                let record = put_deferred(&store, id.clone(), epoch);
                 inventory(&store, &id);
                 if evidence {
                     store.release_message_for_replay(&record).unwrap();
@@ -1812,14 +1780,11 @@ mod tests {
                 store.consume_released_transport_receipts().unwrap(),
                 vec![id]
             );
-            let armed: Vec<_> = store
-                .app_storage()
-                .pending_epoch_backfill_intents()
-                .unwrap()
-                .into_iter()
-                .map(|intent| intent.stalled_epoch)
-                .collect();
-            assert_eq!(armed, vec![2], "evidence first: {evidence_first}");
+            assert_eq!(
+                stalled_epochs(&store),
+                vec![2],
+                "evidence first: {evidence_first}"
+            );
         }
     }
 
@@ -1845,15 +1810,8 @@ mod tests {
     /// release the engine judged not to be stall evidence.
     #[test]
     fn a_release_no_inventory_placed_still_arms_its_epoch_gap() {
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        store
-            .app_storage()
-            .ensure_account_projection("app-owner")
-            .unwrap();
-        store.put_group(&sample_group(gid(1), 3, 0)).unwrap();
-        let mut record = sample_message(MessageId::new(vec![1; 32]), gid(1), 3);
-        record.state = MessageState::PeelDeferred;
-        store.put_message(&record).unwrap();
+        let store = app_store(3);
+        let record = put_deferred(&store, MessageId::new(vec![1; 32]), 3);
         store
             .release_message_for_replay_without_stall_evidence(&record)
             .unwrap();
@@ -1861,27 +1819,13 @@ mod tests {
             store.consume_released_transport_receipts().unwrap(),
             vec![record.id]
         );
-        let armed: Vec<_> = store
-            .app_storage()
-            .pending_epoch_backfill_intents()
-            .unwrap()
-            .into_iter()
-            .map(|intent| intent.stalled_epoch)
-            .collect();
-        assert_eq!(armed, vec![3]);
+        assert_eq!(stalled_epochs(&store), vec![3]);
     }
 
     #[test]
     fn released_transport_receipt_transaction_rolls_back_with_raw_bytes() {
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        store
-            .app_storage()
-            .ensure_account_projection("app-owner")
-            .unwrap();
-        store.put_group(&sample_group(gid(1), 0, 0)).unwrap();
-        let mut record = sample_message(mid(1), gid(1), 0);
-        record.state = MessageState::PeelDeferred;
-        store.put_message(&record).unwrap();
+        let store = app_store(0);
+        let record = put_deferred(&store, mid(1), 0);
         let result: StorageResult<()> = store.with_transaction(|storage| {
             storage.release_message_for_replay(&record)?;
             Err(StorageError::Backend("injected interruption".into()))
@@ -1931,12 +1875,7 @@ mod tests {
 
     #[test]
     fn released_transport_receipt_capacity_never_drops_replay_evidence_or_raw_bytes() {
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        store
-            .app_storage()
-            .ensure_account_projection("app-owner")
-            .unwrap();
-        store.put_group(&sample_group(gid(1), 0, 0)).unwrap();
+        let store = app_store(0);
         store
             .with_transaction(|storage| -> StorageResult<()> {
                 let conn = storage.lock()?;
@@ -1955,18 +1894,7 @@ mod tests {
         store.put_message(&record).unwrap();
         assert!(store.release_message_for_replay(&record).is_err());
         assert_eq!(store.get_message(&record.id).unwrap(), record);
-        assert_eq!(
-            store
-                .lock()
-                .unwrap()
-                .query_row(
-                    "SELECT count(*) FROM cgka_released_transport_receipts",
-                    [],
-                    |row| row.get::<_, i64>(0)
-                )
-                .unwrap(),
-            8192
-        );
+        assert_eq!(count_rows(&store, "cgka_released_transport_receipts"), 8192);
         store.delete_group(&gid(1)).unwrap();
         assert!(
             store
@@ -2016,33 +1944,15 @@ mod tests {
             let mut message = sample_message(mid(id), gid(1), u64::from(id));
             message.state = MessageState::PeelDeferred;
             message.payload = vec![id; 1024 + index];
-            message.deferred_peel = Some(DeferredPeelLifecycle {
-                first_observed_wall_ms: 10_000,
-                wall_high_water_ms: 10_400,
-                clock_instance_id: 7,
-                residence_deadline_monotonic_ms: 2_000,
-                residence_deadline_wall_ms: 11_000,
-                distinct_context_attempts: index as u32,
-                last_context_fingerprint: Some([id; 32]),
-                live_context_attempts: index as u32,
-                last_live_context_fingerprint: Some([id; 32]),
-            });
+            message.deferred_peel = Some(peel_lifecycle(index as u32, id));
             if index == 1 {
-                store
-                    .lock()
-                    .unwrap()
-                    .execute(
-                        "INSERT INTO cgka_messages (id, group_id, epoch, state, record)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                        rusqlite::params![
-                            message.id.as_slice(),
-                            message.group_id.as_slice(),
-                            message.epoch.0 as i64,
-                            super::message_state_to_i64(message.state),
-                            serialize(&message).unwrap()
-                        ],
-                    )
-                    .unwrap();
+                insert_legacy(
+                    &store,
+                    &message.id,
+                    message.epoch.0 as i64,
+                    super::message_state_to_i64(message.state),
+                    &serialize(&message).unwrap(),
+                );
             } else {
                 store.put_message(&message).unwrap();
             }
@@ -2164,17 +2074,7 @@ mod tests {
     }
 
     fn application_event(message_id: cgka_traits::MessageId) -> GroupEvent {
-        GroupEvent::MessageReceived {
-            authority: None,
-            group_id: gid(1),
-            message_id,
-            sender: MemberId::new(vec![7; 32]),
-            sender_leaf_index: None,
-            epoch: EpochId(0),
-            payload: b"authenticated chat".to_vec(),
-            retention: None,
-            encrypted_media_secret: None,
-        }
+        super::super::message_event(gid(1), message_id, 0)
     }
 
     /// The `state` column holds a fixed integer per state. Older databases and
@@ -2220,15 +2120,7 @@ mod tests {
         let message = sample_message(mid(1), group.id.clone(), 0);
         let record = serialize(&message).unwrap();
         store.put_group(&group).unwrap();
-        store
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO cgka_messages (id, group_id, epoch, state, record)
-                 VALUES (?1, ?2, 0, 0, ?3)",
-                rusqlite::params![message.id.as_slice(), group.id.as_slice(), record],
-            )
-            .unwrap();
+        insert_legacy(&store, &message.id, 0, 0, &record);
         store
             .create_group_snapshot(&group.id, "legacy-size")
             .unwrap();
@@ -2251,31 +2143,25 @@ mod tests {
         let message = sample_message(mid(1), gid(1), 0);
         store.put_message(&message).unwrap();
 
-        let before: (i64, bool, Vec<u8>) = store
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT storage_format, record IS NULL, payload
+        let read_payload = || -> (i64, bool, Vec<u8>) {
+            store
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT storage_format, record IS NULL, payload
                  FROM cgka_messages WHERE id = ?1",
-                rusqlite::params![message.id.as_slice()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .unwrap();
+                    rusqlite::params![message.id.as_slice()],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap()
+        };
+        let before = read_payload();
         assert_eq!(before, (2, true, message.payload.clone()));
 
         store
             .update_message_state(&message.id, MessageState::Processed)
             .unwrap();
-        let after: (i64, bool, Vec<u8>) = store
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT storage_format, record IS NULL, payload
-                 FROM cgka_messages WHERE id = ?1",
-                rusqlite::params![message.id.as_slice()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .unwrap();
+        let after = read_payload();
         assert_eq!(after, before, "state update must not rewrite payload bytes");
     }
 
@@ -2284,19 +2170,7 @@ mod tests {
         let store = SqliteAccountStorage::in_memory().unwrap();
         store.put_group(&sample_group(gid(1), 0, 0)).unwrap();
         let message = sample_message(mid(1), gid(1), 0);
-        store
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO cgka_messages (id, group_id, epoch, state, record)
-                 VALUES (?1, ?2, 0, 1, ?3)",
-                rusqlite::params![
-                    message.id.as_slice(),
-                    message.group_id.as_slice(),
-                    serialize(&message).unwrap(),
-                ],
-            )
-            .unwrap();
+        insert_legacy(&store, &message.id, 0, 1, &serialize(&message).unwrap());
         assert_eq!(store.get_message(&message.id).unwrap(), message);
 
         store
@@ -2324,42 +2198,15 @@ mod tests {
         store.put_group(&sample_group(gid(1), 0, 0)).unwrap();
         for index in 1..=3 {
             let message = sample_message(mid(index), gid(1), 0);
-            store
-                .lock()
-                .unwrap()
-                .execute(
-                    "INSERT INTO cgka_messages (id, group_id, epoch, state, record)
-                     VALUES (?1, ?2, 0, 1, ?3)",
-                    rusqlite::params![
-                        message.id.as_slice(),
-                        message.group_id.as_slice(),
-                        serialize(&message).unwrap(),
-                    ],
-                )
-                .unwrap();
+            insert_legacy(&store, &message.id, 0, 1, &serialize(&message).unwrap());
         }
 
-        assert_eq!(
-            store.promote_legacy_message_rows(2).unwrap(),
-            super::MessageFormatPromotionProgress {
-                promoted: 2,
-                has_more: true,
-            }
-        );
-        assert_eq!(
-            store.promote_legacy_message_rows(2).unwrap(),
-            super::MessageFormatPromotionProgress {
-                promoted: 1,
-                has_more: false,
-            }
-        );
-        assert_eq!(
-            store.promote_legacy_message_rows(2).unwrap(),
-            super::MessageFormatPromotionProgress {
-                promoted: 0,
-                has_more: false,
-            }
-        );
+        for (promoted, has_more) in [(2, true), (1, false), (0, false)] {
+            assert_eq!(
+                store.promote_legacy_message_rows(2).unwrap(),
+                super::MessageFormatPromotionProgress { promoted, has_more }
+            );
+        }
     }
 
     #[test]
@@ -2371,15 +2218,7 @@ mod tests {
             (mid(1), serialize(&valid).unwrap()),
             (mid(2), b"not-json".to_vec()),
         ] {
-            store
-                .lock()
-                .unwrap()
-                .execute(
-                    "INSERT INTO cgka_messages (id, group_id, epoch, state, record)
-                     VALUES (?1, ?2, 0, 1, ?3)",
-                    rusqlite::params![id.as_slice(), gid(1).as_slice(), record],
-                )
-                .unwrap();
+            insert_legacy(&store, &id, 0, 1, &record);
         }
 
         assert!(store.promote_legacy_message_rows(2).is_err());
@@ -2401,17 +2240,7 @@ mod tests {
         store.put_group(&sample_group(gid(1), 0, 0)).unwrap();
         let mut message = sample_message(mid(1), gid(1), 0);
         message.state = MessageState::PeelDeferred;
-        message.deferred_peel = Some(DeferredPeelLifecycle {
-            first_observed_wall_ms: 10_000,
-            wall_high_water_ms: 10_400,
-            clock_instance_id: 7,
-            residence_deadline_monotonic_ms: 2_000,
-            residence_deadline_wall_ms: 11_000,
-            distinct_context_attempts: 3,
-            last_context_fingerprint: Some([0xA5; 32]),
-            live_context_attempts: 3,
-            last_live_context_fingerprint: Some([0xA5; 32]),
-        });
+        message.deferred_peel = Some(peel_lifecycle(3, 0xA5));
         store.put_message(&message).unwrap();
         assert_eq!(store.get_message(&message.id).unwrap(), message);
 
@@ -2788,30 +2617,21 @@ mod tests {
             }
             store.put_pending_application_event(&event).unwrap();
         }
-        let requests = store
-            .pending_application_authority_batch(None, 100)
-            .unwrap();
+        let pending = || {
+            store
+                .pending_application_authority_batch(None, 100)
+                .unwrap()
+        };
+        let requests = pending();
         assert_eq!(requests.len(), 2);
-        assert_eq!(
-            requests
-                .iter()
-                .map(|r| r.message_id.clone())
-                .collect::<Vec<_>>(),
-            vec![mid(6), mid(7)]
-        );
-        // Acknowledging the app output must not discard unresolved evidence.
         let ids = requests
             .iter()
             .map(|r| r.message_id.clone())
             .collect::<Vec<_>>();
+        assert_eq!(ids, vec![mid(6), mid(7)]);
+        // Acknowledging the app output must not discard unresolved evidence.
         store.delete_pending_application_events(&ids).unwrap();
-        assert_eq!(
-            store
-                .pending_application_authority_batch(None, 100)
-                .unwrap()
-                .len(),
-            2
-        );
+        assert_eq!(pending().len(), 2);
         let result: StorageResult<()> = store.with_transaction(|storage| {
             storage.delete_message(&ids[0])?;
             Err(StorageError::Backend("rollback source pruning".into()))
@@ -2820,70 +2640,42 @@ mod tests {
             matches!(&result, Err(StorageError::Backend(message)) if message == "rollback source pruning"),
             "{result:?}"
         );
-        assert_eq!(
-            store
-                .pending_application_authority_batch(None, 100)
-                .unwrap()
-                .len(),
-            2
-        );
+        assert_eq!(pending().len(), 2);
         for id in &ids {
             store.delete_message(id).unwrap();
         }
-        assert!(
-            store
-                .pending_application_authority_batch(None, 100)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(pending().is_empty());
     }
 
     #[test]
     fn named_snapshot_fingerprint_tracks_replacement_not_live_message_traffic() {
         let store = SqliteAccountStorage::in_memory().unwrap();
-        let group = sample_group(gid(1), 0, 0);
+        let mut group = sample_group(gid(1), 0, 0);
         store.put_group(&group).unwrap();
-        assert_eq!(
+        let fingerprint = || {
             store
                 .group_snapshot_fingerprint(&group.id, "source")
-                .unwrap(),
-            None
-        );
-        store
-            .create_group_state_snapshot(&group.id, "source")
-            .unwrap();
-        let before = store
-            .group_snapshot_fingerprint(&group.id, "source")
-            .unwrap();
+                .unwrap()
+        };
+        let capture = || {
+            store
+                .create_group_state_snapshot(&group.id, "source")
+                .unwrap()
+        };
+        assert_eq!(fingerprint(), None);
+        capture();
+        let before = fingerprint();
         assert!(before.is_some());
         store
             .put_message(&sample_message(mid(1), gid(1), 0))
             .unwrap();
-        assert_eq!(
-            before,
-            store
-                .group_snapshot_fingerprint(&group.id, "source")
-                .unwrap()
-        );
-        let mut group = group;
+        assert_eq!(before, fingerprint());
         group.name = "new policy".into();
         store.put_group(&group).unwrap();
-        store
-            .create_group_state_snapshot(&group.id, "source")
-            .unwrap();
-        assert_ne!(
-            before,
-            store
-                .group_snapshot_fingerprint(&group.id, "source")
-                .unwrap()
-        );
+        capture();
+        assert_ne!(before, fingerprint());
         store.release_group_snapshot(&group.id, "source").unwrap();
-        assert_eq!(
-            store
-                .group_snapshot_fingerprint(&group.id, "source")
-                .unwrap(),
-            None
-        );
+        assert_eq!(fingerprint(), None);
     }
 
     #[test]

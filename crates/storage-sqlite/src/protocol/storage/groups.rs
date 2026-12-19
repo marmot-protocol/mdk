@@ -172,16 +172,11 @@ impl GroupStorage for SqliteAccountStorage {
     }
 
     fn list_group_records(&self) -> StorageResult<Vec<Group>> {
-        let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare_cached("SELECT record FROM cgka_groups ORDER BY id")
-            .storage()?;
-        let records = stmt
-            .query_map([], |row| row.get::<_, Vec<u8>>(0))
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?;
-        records.iter().map(|record| decode_group(record)).collect()
+        self.list_records(
+            "SELECT record FROM cgka_groups ORDER BY id",
+            [],
+            decode_group,
+        )
     }
 
     fn put_transport_group_route(
@@ -302,7 +297,6 @@ mod tests {
     };
     use crate::{SqliteAccountStorage, TransportReconciliationItem, TransportReconciliationRoute};
     use cgka_traits::capabilities::Capability;
-    use cgka_traits::engine::GroupEvent;
     use cgka_traits::group::{DisbandTombstone, ProtocolProfile};
     use cgka_traits::storage::{
         ConvergencePolicyStorage, GroupStorage, MessageStorage, OutboundIntentStorage,
@@ -386,6 +380,17 @@ mod tests {
         }
     }
 
+    fn put_route(
+        store: &SqliteAccountStorage,
+        route: u8,
+        group: &cgka_traits::types::GroupId,
+        epoch: u64,
+    ) {
+        store
+            .put_transport_group_route(&[route; 32], group, EpochId(epoch))
+            .unwrap();
+    }
+
     fn sorted_routes(store: &SqliteAccountStorage) -> Vec<TransportGroupRoute> {
         let mut routes = store.list_transport_group_routes().unwrap();
         routes.sort_by(|a, b| a.transport_group_id.cmp(&b.transport_group_id));
@@ -442,12 +447,8 @@ mod tests {
 
         // Rotation overlap (mdk#740): both the prior and the current route
         // resolve to the group until the prior route is retired.
-        store
-            .put_transport_group_route(&[0xAA; 32], &group.id, EpochId(3))
-            .unwrap();
-        store
-            .put_transport_group_route(&[0xBB; 32], &group.id, EpochId(4))
-            .unwrap();
+        put_route(&store, 0xAA, &group.id, 3);
+        put_route(&store, 0xBB, &group.id, 4);
         assert_eq!(
             sorted_routes(&store),
             vec![
@@ -460,9 +461,7 @@ mod tests {
         // source epoch, matching the in-memory index's insert semantics.
         let other = sample_group(gid(2), 1, 1);
         store.put_group(&other).unwrap();
-        store
-            .put_transport_group_route(&[0xBB; 32], &other.id, EpochId(9))
-            .unwrap();
+        put_route(&store, 0xBB, &other.id, 9);
         assert_eq!(
             sorted_routes(&store),
             vec![
@@ -485,18 +484,10 @@ mod tests {
         let bystander = sample_group(gid(2), 1, 1);
         store.put_group(&bystander).unwrap();
 
-        store
-            .put_transport_group_route(&[0x01; 32], &group.id, EpochId(2))
-            .unwrap();
-        store
-            .put_transport_group_route(&[0x02; 32], &group.id, EpochId(7))
-            .unwrap();
-        store
-            .put_transport_group_route(&[0x03; 32], &group.id, EpochId(12))
-            .unwrap();
-        store
-            .put_transport_group_route(&[0x04; 32], &bystander.id, EpochId(1))
-            .unwrap();
+        put_route(&store, 0x01, &group.id, 2);
+        put_route(&store, 0x02, &group.id, 7);
+        put_route(&store, 0x03, &group.id, 12);
+        put_route(&store, 0x04, &bystander.id, 1);
         for route_id in [[0x01; 32], [0x02; 32], [0x03; 32], [0x04; 32]] {
             record_reconciliation_item(&store, route_id, route_id);
         }
@@ -535,9 +526,7 @@ mod tests {
         let store = SqliteAccountStorage::in_memory().unwrap();
         let group = sample_group(gid(1), 1, 1);
         store.put_group(&group).unwrap();
-        store
-            .put_transport_group_route(&[0xAA; 32], &group.id, EpochId(1))
-            .unwrap();
+        put_route(&store, 0xAA, &group.id, 1);
         record_reconciliation_item(&store, [0xAA; 32], [0xBB; 32]);
 
         let result: Result<(), StorageError> = store.with_transaction(|storage| {
@@ -581,12 +570,13 @@ mod tests {
         assert_eq!(store.get_group(&group.id).unwrap(), group);
     }
 
-    #[test]
-    fn pre_profile_group_record_reopens_as_legacy() {
+    fn group_with_profile(
+        edit: impl FnOnce(&mut serde_json::Value),
+    ) -> (SqliteAccountStorage, cgka_traits::group::Group) {
         let store = SqliteAccountStorage::in_memory().unwrap();
         let group = sample_group(gid(1), 7, 3);
         let mut record = serde_json::to_value(&group).unwrap();
-        record.as_object_mut().unwrap().remove("protocol_profile");
+        edit(&mut record);
         let bytes = serde_json::to_vec(&record).unwrap();
         store
             .lock()
@@ -596,6 +586,14 @@ mod tests {
                 rusqlite::params![group.id.as_slice(), 7, bytes],
             )
             .unwrap();
+        (store, group)
+    }
+
+    #[test]
+    fn pre_profile_group_record_reopens_as_legacy() {
+        let (store, group) = group_with_profile(|record| {
+            record.as_object_mut().unwrap().remove("protocol_profile");
+        });
 
         let reopened = store.get_group(&group.id).unwrap();
         assert_eq!(reopened, group);
@@ -603,19 +601,9 @@ mod tests {
 
     #[test]
     fn corrupt_present_group_profile_fails_closed() {
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        let group = sample_group(gid(1), 7, 3);
-        let mut record = serde_json::to_value(&group).unwrap();
-        record["protocol_profile"] = serde_json::json!("nope");
-        let bytes = serde_json::to_vec(&record).unwrap();
-        store
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO cgka_groups (id, epoch, record) VALUES (?1, ?2, ?3)",
-                rusqlite::params![group.id.as_slice(), 7, bytes],
-            )
-            .unwrap();
+        let (store, group) = group_with_profile(|record| {
+            record["protocol_profile"] = serde_json::json!("nope");
+        });
 
         let error = store
             .get_group(&group.id)
@@ -626,30 +614,29 @@ mod tests {
         );
     }
 
-    #[test]
-    fn group_update_preserves_foreign_key_owned_rows() {
+    fn group_with_dependents() -> (SqliteAccountStorage, cgka_traits::group::Group) {
         let store = SqliteAccountStorage::in_memory().unwrap();
         let group = sample_group(gid(1), 0, 1);
         store.put_group(&group).unwrap();
         let message = sample_message(mid(1), group.id.clone(), 0);
         store.put_message(&message).unwrap();
         store
-            .put_pending_application_event(&GroupEvent::MessageReceived {
-                authority: None,
-                group_id: group.id.clone(),
-                message_id: message.id.clone(),
-                sender: MemberId::new(vec![7; 32]),
-                sender_leaf_index: None,
-                epoch: EpochId(0),
-                payload: b"authenticated chat".to_vec(),
-                retention: None,
-                encrypted_media_secret: None,
-            })
+            .put_pending_application_event(&super::super::message_event(
+                group.id.clone(),
+                message.id,
+                0,
+            ))
             .unwrap();
         store
             .put_queued_outbound_intent(&sample_queued_intent(mid(2), group.id.clone()))
             .unwrap();
         store.put_convergence_policy(&group.id, b"policy").unwrap();
+        (store, group)
+    }
+
+    #[test]
+    fn group_update_preserves_foreign_key_owned_rows() {
+        let (store, group) = group_with_dependents();
         store.create_group_snapshot(&group.id, "anchor").unwrap();
 
         store.put_group(&sample_group(gid(1), 1, 1)).unwrap();
@@ -668,37 +655,13 @@ mod tests {
 
     #[test]
     fn group_delete_cascades_messages_queued_policy_and_openmls_group_state() {
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        let group = sample_group(gid(1), 0, 1);
-        store.put_group(&group).unwrap();
-        store
-            .put_message(&sample_message(mid(1), group.id.clone(), 0))
-            .unwrap();
-        store
-            .put_pending_application_event(&GroupEvent::MessageReceived {
-                authority: None,
-                group_id: group.id.clone(),
-                message_id: mid(1),
-                sender: MemberId::new(vec![7; 32]),
-                sender_leaf_index: None,
-                epoch: EpochId(0),
-                payload: b"authenticated chat".to_vec(),
-                retention: None,
-                encrypted_media_secret: None,
-            })
-            .unwrap();
-        store
-            .put_queued_outbound_intent(&sample_queued_intent(mid(2), group.id.clone()))
-            .unwrap();
-        store.put_convergence_policy(&group.id, b"policy").unwrap();
+        let (store, group) = group_with_dependents();
         let mls_group_id = openmls::group::GroupId::from_slice(group.id.as_slice());
         store
             .mls_storage()
             .write_group_state(&mls_group_id, &TestGroupState(b"epoch-0".to_vec()))
             .unwrap();
-        store
-            .put_transport_group_route(&[0xCC; 32], &group.id, EpochId(1))
-            .unwrap();
+        put_route(&store, 0xCC, &group.id, 1);
         record_reconciliation_item(&store, [0xCC; 32], [0xDD; 32]);
 
         store.delete_group(&group.id).unwrap();
@@ -782,15 +745,18 @@ mod tests {
             .unwrap();
         store.put_group(&binary_group).unwrap();
 
-        let stored_binary: Vec<u8> = store
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT record FROM cgka_groups WHERE id = ?1",
-                rusqlite::params![binary_group.id.as_slice()],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let stored_record = |id: &cgka_traits::types::GroupId| -> Vec<u8> {
+            store
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT record FROM cgka_groups WHERE id = ?1",
+                    [id.as_slice()],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        let stored_binary = stored_record(&binary_group.id);
         assert!(stored_binary.starts_with(b"MDKGR\0\x01"));
 
         assert_eq!(store.get_group(&legacy_group.id).unwrap(), legacy_group);
@@ -818,15 +784,7 @@ mod tests {
             .rollback_group_to_snapshot(&legacy_group.id, "from-legacy")
             .unwrap();
         assert_eq!(store.get_group(&legacy_group.id).unwrap(), legacy_group);
-        let upgraded: Vec<u8> = store
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT record FROM cgka_groups WHERE id = ?1",
-                rusqlite::params![legacy_group.id.as_slice()],
-                |row| row.get(0),
-            )
-            .unwrap();
+        let upgraded = stored_record(&legacy_group.id);
         assert!(upgraded.starts_with(b"MDKGR\0\x01"));
 
         // Wipe/reinit checks decode binary group records cleanly.
