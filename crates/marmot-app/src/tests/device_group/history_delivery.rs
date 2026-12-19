@@ -491,6 +491,17 @@ async fn history_devices() -> (Devices, GroupId, GroupId, String) {
     (devices, group, chat, first)
 }
 
+fn parked_fetch_attempts(storage: &SqliteAppStorage, chat: &str) -> u64 {
+    let deliveries = storage.parked_history_deliveries(chat).unwrap();
+    let [delivery] = deliveries.as_slice() else {
+        panic!("expected one parked delivery, got {}", deliveries.len());
+    };
+    match &delivery.bundle {
+        ParkedBundle::Blossom { fetch_attempts, .. } => *fetch_attempts,
+        ParkedBundle::Inline(_) => panic!("expected a Blossom delivery"),
+    }
+}
+
 /// A real longer non-user branch drops the phone's local edit. None edits
 /// only the label; Some changes the history flag. No maintenance replays it.
 async fn lose_phone_edit(devices: &mut Devices, group: &GroupId, history: Option<bool>) {
@@ -1478,11 +1489,7 @@ async fn a_failed_blossom_upload_or_fetch_tries_again_later() {
     let (hash, blob) = blossom.blobs.lock().unwrap().drain().next().unwrap();
     deliver_all(&mut devices.laptop, &devices.relay).await;
     let laptop_storage = storage(&devices.laptop_app);
-    let fetch_attempts =
-        || match &laptop_storage.parked_history_deliveries(&chat_hex).unwrap()[0].bundle {
-            ParkedBundle::Blossom { fetch_attempts, .. } => *fetch_attempts,
-            ParkedBundle::Inline(_) => panic!("a Blossom delivery"),
-        };
+    let fetch_attempts = || parked_fetch_attempts(&laptop_storage, &chat_hex);
     devices.laptop.drive_history_blobs().await;
     assert_eq!(fetch_attempts(), 1, "the blob is gone");
     let parked = laptop_storage.parked_history_deliveries(&chat_hex).unwrap()[0].clone();
@@ -1550,12 +1557,9 @@ async fn a_blossom_delivery_read_before_the_chat_is_fetched_once_the_sibling_joi
     devices.phone.drive_history_blobs().await;
     deliver_all(&mut devices.laptop, &devices.relay).await;
     let laptop_storage = storage(&devices.laptop_app);
-    let fetch_attempts =
-        || match &laptop_storage.parked_history_deliveries(&chat_hex).unwrap()[0].bundle {
-            ParkedBundle::Blossom { fetch_attempts, .. } => *fetch_attempts,
-            ParkedBundle::Inline(_) => panic!("a Blossom delivery"),
-        };
+    let fetch_attempts = || parked_fetch_attempts(&laptop_storage, &chat_hex);
     devices.laptop.drive_history_blobs().await;
+    assert!(blossom.reads.lock().unwrap().is_empty(), "GET before join");
     assert_eq!(fetch_attempts(), 0, "no fetch before the chat is held");
     device_group_seam(&mut devices.laptop);
     assert!(history_state(&devices.laptop, &chat).is_empty());
@@ -1569,6 +1573,7 @@ async fn a_blossom_delivery_read_before_the_chat_is_fetched_once_the_sibling_joi
     );
     assert!(!device_group_seam(&mut devices.laptop), "nothing new");
     devices.laptop.drive_history_blobs().await;
+    assert_eq!(blossom.reads.lock().unwrap().len(), 1, "GET after join");
     assert!(device_group_seam(&mut devices.laptop));
     assert!(matches!(
         history_state(&devices.laptop, &chat)[..],
@@ -1748,14 +1753,26 @@ async fn a_long_history_of_a_chat_with_no_blossom_endpoint_is_forgotten() {
         add_laptop(&mut devices, &chat).await;
         let before = published_count(&devices.relay);
         devices.phone.drive_history_deliveries().await;
+        assert_eq!(
+            storage(&devices.phone_app)
+                .unsent_history_deliveries()
+                .unwrap()
+                .len(),
+            1,
+            "expected pending upload for {locator_kind} at {server}"
+        );
         devices.phone.drive_history_blobs().await;
-        assert_eq!(published_count(&devices.relay), before);
+        assert_eq!(
+            published_count(&devices.relay),
+            before,
+            "{locator_kind} at {server}"
+        );
         assert!(
             storage(&devices.phone_app)
                 .unsent_history_deliveries()
                 .unwrap()
                 .is_empty(),
-            "a chat with no transport-eligible server must not keep unsendable history owed"
+            "unsendable history still owed for {locator_kind} at {server}"
         );
     }
 }

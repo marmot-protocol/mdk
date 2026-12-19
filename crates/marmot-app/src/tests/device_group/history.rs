@@ -316,32 +316,26 @@ async fn a_member_who_joined_later_imports_the_history_it_missed() {
             .unwrap()
             .is_some()
     );
-    assert!(
-        storage
-            .timeline_message(&chat_hex, &forged.id)
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        storage
-            .timeline_message(&chat_hex, &device_group_control.id)
-            .unwrap()
-            .is_none(),
-        "history never projects a device-group control as a chat event"
-    );
-    assert_eq!(
-        storage
-            .app_event_import_provenance(&chat_hex, &device_group_control.id)
-            .unwrap(),
-        None
-    );
-    assert!(
-        storage
-            .timeline_message(&chat_hex, &rejected_comment.id)
-            .unwrap()
-            .is_none(),
-        "comments obey the live path's message-fatal legacy media validation"
-    );
+    for (case, event) in [
+        ("rewritten event", &forged),
+        ("device-group control", &device_group_control),
+        ("malformed comment attachment", &rejected_comment),
+    ] {
+        assert!(
+            storage
+                .timeline_message(&chat_hex, &event.id)
+                .unwrap()
+                .is_none(),
+            "projected {case}"
+        );
+        assert_eq!(
+            storage
+                .app_event_import_provenance(&chat_hex, &event.id)
+                .unwrap(),
+            None,
+            "recorded provenance for {case}"
+        );
+    }
     for event in custom_events {
         let imported = storage
             .timeline_message(&chat_hex, &event.id)
