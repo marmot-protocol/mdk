@@ -197,6 +197,74 @@ fn charged(storage: &SqliteAppStorage) -> u64 {
         .attempts
 }
 
+fn cover_route(
+    storage: &SqliteAppStorage,
+    route: &TransportReconciliationRoute,
+    relay: &str,
+    now: u64,
+) {
+    storage
+        .record_recovery_coverage(
+            &[RecoveryCoverageSlice {
+                route,
+                relay,
+                since_seconds: 0,
+                until_seconds: now + DAY,
+                proof: RecoveryCoverageProof::Comparison,
+            }],
+            now + DAY,
+        )
+        .unwrap();
+}
+
+fn widen_goals(
+    client: &AppClient,
+    storage: &SqliteAppStorage,
+    now: u64,
+) -> Vec<super::super::RunnerRoute> {
+    let routes = client.recovery_runner_routes();
+    storage
+        .widen_recovery_coverage_goals(
+            &routes
+                .iter()
+                .map(|route| route.route.clone())
+                .collect::<Vec<_>>(),
+            now - DAY,
+            storage_sqlite::CopyFloorReason::Clamp,
+        )
+        .unwrap();
+    routes
+}
+
+fn settle_attempt(
+    client: &AppClient,
+    storage: &SqliteAppStorage,
+    route: &TransportReconciliationRoute,
+    outcome: RecoveryUnitOutcome,
+) -> (storage_sqlite::RecoveryUnit, u64) {
+    let relay = client
+        .recovery_runner_routes()
+        .into_iter()
+        .find(|candidate| &candidate.route == route)
+        .unwrap()
+        .required
+        .remove(0);
+    let now = unix_now_seconds();
+    storage
+        .begin_recovery_unit_attempt(route, &relay, None, now)
+        .unwrap();
+    let unit = storage
+        .settle_recovery_unit(
+            route,
+            &relay,
+            outcome,
+            &RecoveryRunnerPolicy::default().unit,
+            now,
+        )
+        .unwrap();
+    (unit, now)
+}
+
 /// The inbox owes nothing on its relays, so only the group's debt runs.
 fn cover_inbox(client: &AppClient, storage: &SqliteAppStorage) {
     let now = unix_now_seconds();
@@ -206,18 +274,7 @@ fn cover_inbox(client: &AppClient, storage: &SqliteAppStorage) {
         .filter(|route| route.route == TransportReconciliationRoute::Inbox)
     {
         for relay in &route.required {
-            storage
-                .record_recovery_coverage(
-                    &[RecoveryCoverageSlice {
-                        route: &route.route,
-                        relay,
-                        since_seconds: 0,
-                        until_seconds: now + DAY,
-                        proof: RecoveryCoverageProof::Comparison,
-                    }],
-                    now + DAY,
-                )
-                .unwrap();
+            cover_route(storage, &route.route, relay, now);
         }
     }
 }
@@ -230,26 +287,7 @@ async fn a_repair_re_arms_and_covers_the_window_then_ends_below_it() {
     let sweeps = Sweeps::default();
     let (_dir, _relay, mut client, storage, route) = client(&sweeps).await;
     assert!(client.repairs_through_runner(None));
-    let relay = client
-        .recovery_runner_routes()
-        .into_iter()
-        .find(|candidate| candidate.route == route)
-        .unwrap()
-        .required
-        .remove(0);
-    let now = unix_now_seconds();
-    storage
-        .begin_recovery_unit_attempt(&route, &relay, None, now)
-        .unwrap();
-    storage
-        .settle_recovery_unit(
-            &route,
-            &relay,
-            RecoveryUnitOutcome::Refused,
-            &RecoveryRunnerPolicy::default().unit,
-            now,
-        )
-        .unwrap();
+    settle_attempt(&client, &storage, &route, RecoveryUnitOutcome::Refused);
     assert_eq!(storage.parked_recovery_routes().unwrap().len(), 1);
 
     let result = client
@@ -284,26 +322,8 @@ async fn a_repair_re_arms_and_covers_the_window_then_ends_below_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_repair_serves_a_unit_that_was_backing_off() {
     let (_dir, _relay, mut client, storage, route) = client(&Sweeps::default()).await;
-    let relay = client
-        .recovery_runner_routes()
-        .into_iter()
-        .find(|candidate| candidate.route == route)
-        .unwrap()
-        .required
-        .remove(0);
-    let now = unix_now_seconds();
-    storage
-        .begin_recovery_unit_attempt(&route, &relay, None, now)
-        .unwrap();
-    let backing_off = storage
-        .settle_recovery_unit(
-            &route,
-            &relay,
-            RecoveryUnitOutcome::NoProgress,
-            &RecoveryRunnerPolicy::default().unit,
-            now,
-        )
-        .unwrap();
+    let (backing_off, now) =
+        settle_attempt(&client, &storage, &route, RecoveryUnitOutcome::NoProgress);
     assert!(backing_off.next_attempt_at_seconds > now);
 
     let result = client
@@ -319,32 +339,11 @@ async fn a_repair_serves_a_unit_that_was_backing_off() {
 async fn a_refused_inbox_is_never_a_covered_window() {
     let (_dir, _relay, client, storage, route) = client(&Sweeps::default()).await;
     let now = unix_now_seconds();
-    let routes = client.recovery_runner_routes();
-    storage
-        .widen_recovery_coverage_goals(
-            &routes
-                .iter()
-                .map(|route| route.route.clone())
-                .collect::<Vec<_>>(),
-            now - DAY,
-            storage_sqlite::CopyFloorReason::Clamp,
-        )
-        .unwrap();
+    let routes = widen_goals(&client, &storage, now);
     for candidate in &routes {
         for relay in &candidate.required {
             if candidate.route == route {
-                storage
-                    .record_recovery_coverage(
-                        &[RecoveryCoverageSlice {
-                            route: &candidate.route,
-                            relay,
-                            since_seconds: 0,
-                            until_seconds: now + DAY,
-                            proof: RecoveryCoverageProof::Comparison,
-                        }],
-                        now + DAY,
-                    )
-                    .unwrap();
+                cover_route(&storage, &candidate.route, relay, now);
             } else {
                 storage
                     .begin_recovery_unit_attempt(&candidate.route, relay, None, now)
@@ -384,31 +383,10 @@ async fn a_refused_inbox_is_never_a_covered_window() {
 async fn an_unadmitted_staged_event_is_never_a_covered_window() {
     let (_dir, _relay, client, storage, route) = client(&Sweeps::default()).await;
     let now = unix_now_seconds();
-    let routes = client.recovery_runner_routes();
-    storage
-        .widen_recovery_coverage_goals(
-            &routes
-                .iter()
-                .map(|route| route.route.clone())
-                .collect::<Vec<_>>(),
-            now - DAY,
-            storage_sqlite::CopyFloorReason::Clamp,
-        )
-        .unwrap();
+    let routes = widen_goals(&client, &storage, now);
     for candidate in &routes {
         for relay in &candidate.required {
-            storage
-                .record_recovery_coverage(
-                    &[RecoveryCoverageSlice {
-                        route: &candidate.route,
-                        relay,
-                        since_seconds: 0,
-                        until_seconds: now + DAY,
-                        proof: RecoveryCoverageProof::Comparison,
-                    }],
-                    now + DAY,
-                )
-                .unwrap();
+            cover_route(&storage, &candidate.route, relay, now);
         }
     }
     assert!(client.repaired_window(&storage, now).await.unwrap());
@@ -816,26 +794,7 @@ async fn a_repair_cancelled_before_it_starts_re_arms_nothing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_repair_before_any_runner_re_arms_nothing() {
     let (_dir, _relay, client, storage, route) = client(&Sweeps::default()).await;
-    let relay = client
-        .recovery_runner_routes()
-        .into_iter()
-        .find(|candidate| candidate.route == route)
-        .unwrap()
-        .required
-        .remove(0);
-    let now = unix_now_seconds();
-    storage
-        .begin_recovery_unit_attempt(&route, &relay, None, now)
-        .unwrap();
-    storage
-        .settle_recovery_unit(
-            &route,
-            &relay,
-            RecoveryUnitOutcome::Refused,
-            &RecoveryRunnerPolicy::default().unit,
-            now,
-        )
-        .unwrap();
+    settle_attempt(&client, &storage, &route, RecoveryUnitOutcome::Refused);
     let app = client.app.clone();
     app.inner
         .relay_plane

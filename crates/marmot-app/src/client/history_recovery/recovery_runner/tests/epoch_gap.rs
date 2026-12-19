@@ -2,15 +2,67 @@
 
 use super::*;
 
-/// Eight quiet relays answer in turn while the wall clock moves. With no live
-/// tail to cap history, the next second must not keep this visit fetching.
-#[tokio::test(start_paused = true)]
-async fn epoch_gap_empty_sweeps_finish_as_the_clock_advances() {
+fn account_at_epoch_one() -> Account {
     let account = account();
     account
         .fault_connection()
         .execute_batch("INSERT INTO cgka_groups (id,epoch,record) VALUES (x'0a',1,x'00');")
         .unwrap();
+    account
+}
+
+fn arm_gap(account: &Account) {
+    account
+        .app
+        .arm_epoch_backfill_intents(&[storage_sqlite::StoredEpochBackfillIntent {
+            group_id_hex: "0a".into(),
+            stalled_epoch: 1,
+        }])
+        .unwrap();
+}
+
+fn open_final_visit(
+    account: &Account,
+    route: &Route,
+    ticket: storage_sqlite::RecoveryDemandTicket,
+    start: u64,
+    max_visits: u64,
+) {
+    let scopes = [storage_sqlite::RecoveryEpochGapScope {
+        route,
+        since_seconds: start - 100,
+        relays: &[RELAY.to_owned(), OTHER_RELAY.to_owned()],
+    }];
+
+    // Advance durable visit count to the final exhausting visit (`visits == max_visits`)
+    // pinned to `visit_until_seconds = start`.
+    for visit in 1..max_visits {
+        assert!(
+            account
+                .app
+                .begin_recovery_epoch_gap_retry_scoped(ticket, &scopes, start)
+                .unwrap()
+        );
+        assert!(
+            account
+                .app
+                .finish_recovery_epoch_gap_retry(ticket, visit, start, 0, false)
+                .unwrap()
+        );
+    }
+    assert!(
+        account
+            .app
+            .begin_recovery_epoch_gap_retry_scoped(ticket, &scopes, start)
+            .unwrap()
+    );
+}
+
+/// Eight quiet relays answer in turn while the wall clock moves. With no live
+/// tail to cap history, the next second must not keep this visit fetching.
+#[tokio::test(start_paused = true)]
+async fn epoch_gap_empty_sweeps_finish_as_the_clock_advances() {
+    let account = account_at_epoch_one();
     let clock = Clock::new();
     let route = group(1);
     let start = clock.now();
@@ -29,13 +81,7 @@ async fn epoch_gap_empty_sweeps_finish_as_the_clock_advances() {
     owned.group_id = Some(vec![0x0a]);
     let relays = endpoints.map(|url| ModelRelay::new(url, caps(500, false)).build());
     let host = TestHost::new(&account, &clock, vec![owned], &relays.each_ref());
-    account
-        .app
-        .arm_epoch_backfill_intents(&[storage_sqlite::StoredEpochBackfillIntent {
-            group_id_hex: "0a".into(),
-            stalled_epoch: 1,
-        }])
-        .unwrap();
+    arm_gap(&account);
     let ticket = account.app.pending_recovery_demands().unwrap()[0].ticket;
     let (mut owner, _) = runner(&host, test_policy());
     for _ in &relays {
@@ -84,22 +130,12 @@ async fn epoch_gap_empty_sweeps_finish_as_the_clock_advances() {
 // Paused time tests local-drain pacing without waiting on wall time.
 #[tokio::test(start_paused = true)]
 async fn epoch_gap_visit_waits_for_its_releasable_history() {
-    let account = account();
-    account
-        .fault_connection()
-        .execute_batch("INSERT INTO cgka_groups (id,epoch,record) VALUES (x'0a',1,x'00');")
-        .unwrap();
+    let account = account_at_epoch_one();
     let clock = Clock::new();
     let now = clock.now();
     let route = group(1);
     account.goal(&route, now - 100);
-    account
-        .app
-        .arm_epoch_backfill_intents(&[storage_sqlite::StoredEpochBackfillIntent {
-            group_id_hex: "0a".into(),
-            stalled_epoch: 1,
-        }])
-        .unwrap();
+    arm_gap(&account);
     let ticket = account.app.pending_recovery_demands().unwrap()[0].ticket;
     account
         .app
@@ -167,22 +203,12 @@ async fn epoch_gap_visit_waits_for_its_releasable_history() {
 // Paused time covers an outage longer than the entire ordinary visit schedule.
 #[tokio::test(start_paused = true)]
 async fn epoch_gap_outage_does_not_spend_unanswered_visit_budget() {
-    let account = account();
-    account
-        .fault_connection()
-        .execute_batch("INSERT INTO cgka_groups (id,epoch,record) VALUES (x'0a',1,x'00');")
-        .unwrap();
+    let account = account_at_epoch_one();
     let clock = Clock::new();
     let now = clock.now();
     let route = group(1);
     account.goal(&route, now - 100);
-    account
-        .app
-        .arm_epoch_backfill_intents(&[storage_sqlite::StoredEpochBackfillIntent {
-            group_id_hex: "0a".into(),
-            stalled_epoch: 1,
-        }])
-        .unwrap();
+    arm_gap(&account);
     let ticket = account.app.pending_recovery_demands().unwrap()[0].ticket;
     let mut owned = required(&route, &[RELAY]);
     owned.group_id = Some(vec![0x0a]);
@@ -231,11 +257,7 @@ async fn epoch_gap_outage_does_not_spend_unanswered_visit_budget() {
 #[tokio::test(start_paused = true)]
 async fn ready_history_admission_does_not_wait_for_newer_network_debt() {
     for (gap_pending, turn_ms) in [(false, 0), (true, 0), (false, 100), (true, 100)] {
-        let account = account();
-        account
-            .fault_connection()
-            .execute_batch("INSERT INTO cgka_groups (id,epoch,record) VALUES (x'0a',1,x'00');")
-            .unwrap();
+        let account = account_at_epoch_one();
         let clock = Clock::new();
         let now = clock.now();
         let route = group(1);
@@ -244,13 +266,7 @@ async fn ready_history_admission_does_not_wait_for_newer_network_debt() {
         let since = now - test_policy().admission_per_turn as u64 * 16 - 20;
         account.goal(&route, since);
         if gap_pending {
-            account
-                .app
-                .arm_epoch_backfill_intents(&[storage_sqlite::StoredEpochBackfillIntent {
-                    group_id_hex: "0a".into(),
-                    stalled_epoch: 1,
-                }])
-                .unwrap();
+            arm_gap(&account);
             let ticket = account.app.pending_recovery_demands().unwrap()[0].ticket;
             account
                 .app
@@ -294,11 +310,7 @@ async fn ready_history_admission_does_not_wait_for_newer_network_debt() {
 // Paused time exercises relay backoff without waiting on wall time.
 #[tokio::test(start_paused = true)]
 async fn epoch_gap_revisits_a_healthy_source_while_another_is_unreachable() {
-    let account = account();
-    account
-        .fault_connection()
-        .execute_batch("INSERT INTO cgka_groups (id,epoch,record) VALUES (x'0a',1,x'00');")
-        .unwrap();
+    let account = account_at_epoch_one();
     let clock = Clock::new();
     let now = clock.now();
     let route = group(1);
@@ -312,13 +324,7 @@ async fn epoch_gap_revisits_a_healthy_source_while_another_is_unreachable() {
     let host = TestHost::new(&account, &clock, vec![owned], &[&healthy, &unavailable]);
     host.tails.stand(&route, RELAY, now);
     host.tails.stand(&route, OTHER_RELAY, now);
-    account
-        .app
-        .arm_epoch_backfill_intents(&[storage_sqlite::StoredEpochBackfillIntent {
-            group_id_hex: "0a".into(),
-            stalled_epoch: 1,
-        }])
-        .unwrap();
+    arm_gap(&account);
     let (mut owner, _) = runner(&host, test_policy());
     for _ in 0..16 {
         if healthy.requests.load(Ordering::SeqCst) >= 2 {
@@ -345,22 +351,12 @@ async fn epoch_gap_revisits_a_healthy_source_while_another_is_unreachable() {
 // Paused time makes admission cost observable without waiting on wall time.
 #[tokio::test(start_paused = true)]
 async fn epoch_gap_retry_is_not_starved_by_a_large_staged_admission() {
-    let account = account();
-    account
-        .fault_connection()
-        .execute_batch("INSERT INTO cgka_groups (id,epoch,record) VALUES (x'0a',1,x'00');")
-        .unwrap();
+    let account = account_at_epoch_one();
     let clock = Clock::new();
     let now = clock.now();
     let route = group(1);
     account.goal(&route, now - 100);
-    account
-        .app
-        .arm_epoch_backfill_intents(&[storage_sqlite::StoredEpochBackfillIntent {
-            group_id_hex: "0a".into(),
-            stalled_epoch: 1,
-        }])
-        .unwrap();
+    arm_gap(&account);
     let ticket = account
         .app
         .pending_recovery_demands()
@@ -442,11 +438,7 @@ async fn epoch_gap_retry_is_not_starved_by_a_large_staged_admission() {
 #[tokio::test(start_paused = true)]
 async fn unresolved_epoch_gap_revisits_are_paced_bounded_and_suspendable() {
     for resolve_early in [false, true] {
-        let account = account();
-        account
-            .fault_connection()
-            .execute_batch("INSERT INTO cgka_groups (id,epoch,record) VALUES (x'0a',1,x'00');")
-            .unwrap();
+        let account = account_at_epoch_one();
         let route = group(1);
         let clock = Clock::new();
         let now = clock.now();
@@ -561,22 +553,12 @@ async fn unresolved_epoch_gap_revisits_are_paced_bounded_and_suspendable() {
 // Paused time steps through admission's holds without waiting on wall time.
 #[tokio::test(start_paused = true)]
 async fn a_refused_epoch_gap_is_visited_on_the_runners_schedule_and_never_while_held() {
-    let account = account();
-    account
-        .fault_connection()
-        .execute_batch("INSERT INTO cgka_groups (id,epoch,record) VALUES (x'0a',1,x'00');")
-        .unwrap();
+    let account = account_at_epoch_one();
     let clock = Clock::new();
     let now = clock.now();
     let route = group(1);
     account.goal(&route, now - 100);
-    account
-        .app
-        .arm_epoch_backfill_intents(&[storage_sqlite::StoredEpochBackfillIntent {
-            group_id_hex: "0a".into(),
-            stalled_epoch: 1,
-        }])
-        .unwrap();
+    arm_gap(&account);
     let ticket = account.app.pending_recovery_demands().unwrap()[0].ticket;
     // The refusal's arm begins the first visit.
     account
@@ -686,11 +668,7 @@ async fn a_refused_epoch_gap_is_visited_on_the_runners_schedule_and_never_while_
 /// not from the older goal.
 #[tokio::test(start_paused = true)]
 async fn a_rejoined_copys_epoch_gap_visit_starts_at_its_floor() {
-    let account = account();
-    account
-        .fault_connection()
-        .execute_batch("INSERT INTO cgka_groups (id,epoch,record) VALUES (x'0a',1,x'00');")
-        .unwrap();
+    let account = account_at_epoch_one();
     let clock = Clock::new();
     let now = clock.now();
     let route = group(1);
@@ -709,13 +687,7 @@ async fn a_rejoined_copys_epoch_gap_visit_starts_at_its_floor() {
             .unwrap()
     );
     let before = account.app.recovery_unit_spans(&route, RELAY).unwrap();
-    account
-        .app
-        .arm_epoch_backfill_intents(&[storage_sqlite::StoredEpochBackfillIntent {
-            group_id_hex: "0a".into(),
-            stalled_epoch: 1,
-        }])
-        .unwrap();
+    arm_gap(&account);
     let ticket = account.app.pending_recovery_demands().unwrap()[0].ticket;
     let mut owned = required(&route, &[RELAY]);
     owned.group_id = Some(vec![0x0a]);
@@ -762,11 +734,7 @@ async fn a_rejoined_copys_epoch_gap_visit_starts_at_its_floor() {
 /// required relays and all proved history on best-effort relays stay covered.
 #[tokio::test(start_paused = true)]
 async fn epoch_gap_visit_preserves_older_proved_coverage_and_best_effort_relays() {
-    let account = account();
-    account
-        .fault_connection()
-        .execute_batch("INSERT INTO cgka_groups (id,epoch,record) VALUES (x'0a',1,x'00');")
-        .unwrap();
+    let account = account_at_epoch_one();
     let clock = Clock::new();
     let now = clock.now();
     let route = group(1);
@@ -775,13 +743,7 @@ async fn epoch_gap_visit_preserves_older_proved_coverage_and_best_effort_relays(
     account.swept(&route, RELAY, &[], thirty_days_ago, now - 1);
     account.swept(&route, OTHER_RELAY, &[], thirty_days_ago, now - 1);
 
-    account
-        .app
-        .arm_epoch_backfill_intents(&[storage_sqlite::StoredEpochBackfillIntent {
-            group_id_hex: "0a".into(),
-            stalled_epoch: 1,
-        }])
-        .unwrap();
+    arm_gap(&account);
     let mut owned = required(&route, &[RELAY]);
     owned.best_effort = vec![OTHER_RELAY.to_owned()];
     owned.group_id = Some(vec![0x0a]);
@@ -830,11 +792,7 @@ async fn epoch_gap_visit_preserves_older_proved_coverage_and_best_effort_relays(
 /// untouched.
 #[tokio::test(start_paused = true)]
 async fn epoch_gap_return_visits_widen_to_full_goal_window_before_parking() {
-    let account = account();
-    account
-        .fault_connection()
-        .execute_batch("INSERT INTO cgka_groups (id,epoch,record) VALUES (x'0a',1,x'00');")
-        .unwrap();
+    let account = account_at_epoch_one();
     let clock = Clock::new();
     let start = clock.now();
     let day = crate::client::history_recovery::recovery_coverage::EPOCH_GAP_UNCOVER_LOOKBACK_SECS;
@@ -844,13 +802,7 @@ async fn epoch_gap_return_visits_widen_to_full_goal_window_before_parking() {
     account.swept(&route, RELAY, &[], fifteen_days_ago, start - 1);
     account.swept(&route, OTHER_RELAY, &[], fifteen_days_ago, start - 1);
 
-    account
-        .app
-        .arm_epoch_backfill_intents(&[storage_sqlite::StoredEpochBackfillIntent {
-            group_id_hex: "0a".into(),
-            stalled_epoch: 1,
-        }])
-        .unwrap();
+    arm_gap(&account);
     // Pin opened_at_ms to `start` (matching the synthetic clock) so lookback
     // expectations are deterministic.
     account
@@ -932,11 +884,7 @@ async fn epoch_gap_return_visits_widen_to_full_goal_window_before_parking() {
 /// return visit on the group's servable route.
 #[tokio::test(start_paused = true)]
 async fn epoch_gap_visits_servable_route_despite_empty_required_retained_route() {
-    let account = account();
-    account
-        .fault_connection()
-        .execute_batch("INSERT INTO cgka_groups (id,epoch,record) VALUES (x'0a',1,x'00');")
-        .unwrap();
+    let account = account_at_epoch_one();
     let clock = Clock::new();
     let now = clock.now();
     let retained_route = group(1);
@@ -945,13 +893,7 @@ async fn epoch_gap_visits_servable_route_despite_empty_required_retained_route()
     account.goal(&current_route, now - 100);
     account.swept(&current_route, RELAY, &[], now - 100, now - 1);
 
-    account
-        .app
-        .arm_epoch_backfill_intents(&[storage_sqlite::StoredEpochBackfillIntent {
-            group_id_hex: "0a".into(),
-            stalled_epoch: 1,
-        }])
-        .unwrap();
+    arm_gap(&account);
     let ticket = account.app.pending_recovery_demands().unwrap()[0].ticket;
 
     let mut retained = required(&retained_route, &[]);
@@ -982,22 +924,12 @@ async fn epoch_gap_visits_servable_route_despite_empty_required_retained_route()
 /// instead of staying frozen `in_progress = true` forever.
 #[tokio::test(start_paused = true)]
 async fn epoch_gap_finishes_and_parks_when_all_required_sources_stop_pursuing() {
-    let account = account();
-    account
-        .fault_connection()
-        .execute_batch("INSERT INTO cgka_groups (id,epoch,record) VALUES (x'0a',1,x'00');")
-        .unwrap();
+    let account = account_at_epoch_one();
     let clock = Clock::new();
     let now = clock.now();
     let route = group(1);
     account.goal(&route, now - 100);
-    account
-        .app
-        .arm_epoch_backfill_intents(&[storage_sqlite::StoredEpochBackfillIntent {
-            group_id_hex: "0a".into(),
-            stalled_epoch: 1,
-        }])
-        .unwrap();
+    arm_gap(&account);
     let ticket = account.app.pending_recovery_demands().unwrap()[0].ticket;
 
     let mut owned = required(&route, &[RELAY]);
@@ -1043,11 +975,7 @@ async fn epoch_gap_finishes_and_parks_when_all_required_sources_stop_pursuing() 
 /// finishes cleanly without wedging `in_progress`.
 #[tokio::test(start_paused = true)]
 async fn epoch_gap_pursues_retired_source_with_servable_debt_then_finishes() {
-    let account = account();
-    account
-        .fault_connection()
-        .execute_batch("INSERT INTO cgka_groups (id,epoch,record) VALUES (x'0a',1,x'00');")
-        .unwrap();
+    let account = account_at_epoch_one();
     let clock = Clock::new();
     let now = clock.now();
     let route = group(1);
@@ -1089,13 +1017,7 @@ async fn epoch_gap_pursues_retired_source_with_servable_debt_then_finishes() {
         "retired unit must still owe debt outside its retired span"
     );
 
-    account
-        .app
-        .arm_epoch_backfill_intents(&[storage_sqlite::StoredEpochBackfillIntent {
-            group_id_hex: "0a".into(),
-            stalled_epoch: 1,
-        }])
-        .unwrap();
+    arm_gap(&account);
     let ticket = account.app.pending_recovery_demands().unwrap()[0].ticket;
 
     let mut owned = required(&route, &[RELAY]);
@@ -1132,11 +1054,7 @@ async fn epoch_gap_pursues_retired_source_with_servable_debt_then_finishes() {
 /// `answered` while the group's active relays are unreachable.
 #[tokio::test(start_paused = true)]
 async fn epoch_gap_empty_retained_route_interval_does_not_certify_outage_as_answered() {
-    let account = account();
-    account
-        .fault_connection()
-        .execute_batch("INSERT INTO cgka_groups (id,epoch,record) VALUES (x'0a',1,x'00');")
-        .unwrap();
+    let account = account_at_epoch_one();
     let clock = Clock::new();
     let now = clock.now();
     let old_route = group(1);
@@ -1154,13 +1072,7 @@ async fn epoch_gap_empty_retained_route_interval_does_not_certify_outage_as_answ
     );
     account.goal(&current_route, now - 100);
 
-    account
-        .app
-        .arm_epoch_backfill_intents(&[storage_sqlite::StoredEpochBackfillIntent {
-            group_id_hex: "0a".into(),
-            stalled_epoch: 1,
-        }])
-        .unwrap();
+    arm_gap(&account);
     let ticket = account.app.pending_recovery_demands().unwrap()[0].ticket;
 
     let mut retained = required(&old_route, &[RELAY]);
@@ -1200,11 +1112,7 @@ async fn epoch_gap_empty_retained_route_interval_does_not_certify_outage_as_answ
 /// groups on the same relay still batch together in one REQ.
 #[tokio::test(start_paused = true)]
 async fn epoch_gap_group_is_excluded_from_quiet_sweep_batches() {
-    let account = account();
-    account
-        .fault_connection()
-        .execute_batch("INSERT INTO cgka_groups (id,epoch,record) VALUES (x'0a',1,x'00');")
-        .unwrap();
+    let account = account_at_epoch_one();
     let clock = Clock::new();
     let now = clock.now();
     let floor = now - HOUR;
@@ -1215,13 +1123,7 @@ async fn epoch_gap_group_is_excluded_from_quiet_sweep_batches() {
     for route in [&gap_route, &quiet_a, &quiet_b] {
         account.goal(route, floor);
     }
-    account
-        .app
-        .arm_epoch_backfill_intents(&[storage_sqlite::StoredEpochBackfillIntent {
-            group_id_hex: "0a".into(),
-            stalled_epoch: 1,
-        }])
-        .unwrap();
+    arm_gap(&account);
 
     let mut gap_owned = required(&gap_route, &[RELAY]);
     gap_owned.group_id = Some(vec![0x0a]);
@@ -1275,21 +1177,11 @@ async fn epoch_gap_group_is_excluded_from_quiet_sweep_batches() {
     // Now test the peer-exclusion direction: give `quiet_a` smaller debt so it
     // is picked as primary ahead of `gap_route`, and verify `gap_route` is NOT
     // pulled in as a batch peer while `quiet_b` IS batched with `quiet_a`.
-    let account2 = super::account();
-    account2
-        .fault_connection()
-        .execute_batch("INSERT INTO cgka_groups (id,epoch,record) VALUES (x'0a',1,x'00');")
-        .unwrap();
+    let account2 = account_at_epoch_one();
     account2.goal(&gap_route, now - 2 * HOUR);
     account2.goal(&quiet_a, floor);
     account2.goal(&quiet_b, floor);
-    account2
-        .app
-        .arm_epoch_backfill_intents(&[storage_sqlite::StoredEpochBackfillIntent {
-            group_id_hex: "0a".into(),
-            stalled_epoch: 1,
-        }])
-        .unwrap();
+    arm_gap(&account2);
     let mut gap_owned2 = required(&gap_route, &[RELAY]);
     gap_owned2.group_id = Some(vec![0x0a]);
     let mut quiet_a_owned2 = required(&quiet_a, &[RELAY]);
@@ -1331,22 +1223,12 @@ async fn epoch_gap_group_is_excluded_from_quiet_sweep_batches() {
 #[tokio::test(start_paused = true)]
 async fn final_epoch_gap_visit_waits_for_cooling_sibling_relay_before_parking() {
     for other_recovers in [true, false] {
-        let account = account();
-        account
-            .fault_connection()
-            .execute_batch("INSERT INTO cgka_groups (id,epoch,record) VALUES (x'0a',1,x'00');")
-            .unwrap();
+        let account = account_at_epoch_one();
         let clock = Clock::new();
         let start = clock.now();
         let route = group(1);
         account.goal(&route, start - 100);
-        account
-            .app
-            .arm_epoch_backfill_intents(&[storage_sqlite::StoredEpochBackfillIntent {
-                group_id_hex: "0a".into(),
-                stalled_epoch: 1,
-            }])
-            .unwrap();
+        arm_gap(&account);
         let ticket = account.app.pending_recovery_demands().unwrap()[0].ticket;
 
         let mut owned = required(&route, &[RELAY, OTHER_RELAY]);
@@ -1540,54 +1422,17 @@ async fn final_epoch_gap_visit_waits_for_cooling_sibling_relay_before_parking() 
 /// `visit_until_seconds`.
 #[tokio::test(start_paused = true)]
 async fn final_epoch_gap_visit_ignores_newer_debt_past_visit_ceiling_when_window_is_retired() {
-    let account = account();
-    account
-        .fault_connection()
-        .execute_batch("INSERT INTO cgka_groups (id,epoch,record) VALUES (x'0a',1,x'00');")
-        .unwrap();
+    let account = account_at_epoch_one();
     let clock = Clock::new();
     let start = clock.now();
     let route = group(1);
     account.goal(&route, start - 100);
-    account
-        .app
-        .arm_epoch_backfill_intents(&[storage_sqlite::StoredEpochBackfillIntent {
-            group_id_hex: "0a".into(),
-            stalled_epoch: 1,
-        }])
-        .unwrap();
+    arm_gap(&account);
     let ticket = account.app.pending_recovery_demands().unwrap()[0].ticket;
 
     let policy = test_policy();
     let max_visits = u64::from(policy.unit.break_after_no_progress);
-    let scopes = [storage_sqlite::RecoveryEpochGapScope {
-        route: &route,
-        since_seconds: start - 100,
-        relays: &[RELAY.to_owned(), OTHER_RELAY.to_owned()],
-    }];
-
-    // Advance durable visit count to the final exhausting visit (`visits == max_visits`)
-    // pinned to `visit_until_seconds = start`.
-    for visit in 1..max_visits {
-        assert!(
-            account
-                .app
-                .begin_recovery_epoch_gap_retry_scoped(ticket, &scopes, start)
-                .unwrap()
-        );
-        assert!(
-            account
-                .app
-                .finish_recovery_epoch_gap_retry(ticket, visit, start, 0, false)
-                .unwrap()
-        );
-    }
-    assert!(
-        account
-            .app
-            .begin_recovery_epoch_gap_retry_scoped(ticket, &scopes, start)
-            .unwrap()
-    );
+    open_final_visit(&account, &route, ticket, start, max_visits);
 
     // Retire `[start - 100, start]` on `OTHER_RELAY` so its visit window is
     // uncovered (`recovery_coverage_covers == false`) yet owes zero servable
@@ -1677,52 +1522,17 @@ async fn final_epoch_gap_visit_ignores_newer_debt_past_visit_ceiling_when_window
 #[tokio::test(start_paused = true)]
 async fn final_epoch_gap_visit_parks_after_backoff_cap_when_sibling_stays_unreachable() {
     for healthy_answers in [true, false] {
-        let account = account();
-        account
-            .fault_connection()
-            .execute_batch("INSERT INTO cgka_groups (id,epoch,record) VALUES (x'0a',1,x'00');")
-            .unwrap();
+        let account = account_at_epoch_one();
         let clock = Clock::new();
         let start = clock.now();
         let route = group(1);
         account.goal(&route, start - 100);
-        account
-            .app
-            .arm_epoch_backfill_intents(&[storage_sqlite::StoredEpochBackfillIntent {
-                group_id_hex: "0a".into(),
-                stalled_epoch: 1,
-            }])
-            .unwrap();
+        arm_gap(&account);
         let ticket = account.app.pending_recovery_demands().unwrap()[0].ticket;
 
         let policy = test_policy();
         let max_visits = u64::from(policy.unit.break_after_no_progress);
-        let scopes = [storage_sqlite::RecoveryEpochGapScope {
-            route: &route,
-            since_seconds: start - 100,
-            relays: &[RELAY.to_owned(), OTHER_RELAY.to_owned()],
-        }];
-
-        for visit in 1..max_visits {
-            assert!(
-                account
-                    .app
-                    .begin_recovery_epoch_gap_retry_scoped(ticket, &scopes, start)
-                    .unwrap()
-            );
-            assert!(
-                account
-                    .app
-                    .finish_recovery_epoch_gap_retry(ticket, visit, start, 0, false)
-                    .unwrap()
-            );
-        }
-        assert!(
-            account
-                .app
-                .begin_recovery_epoch_gap_retry_scoped(ticket, &scopes, start)
-                .unwrap()
-        );
+        open_final_visit(&account, &route, ticket, start, max_visits);
         let deadline = start + policy.unit.backoff_cap_seconds;
 
         let mut owned = required(&route, &[RELAY, OTHER_RELAY]);

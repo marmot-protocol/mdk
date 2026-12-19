@@ -425,42 +425,9 @@ async fn member_recovery_journals_malformed_replacement() {
         .await
         .unwrap();
 
-    let replacement = {
-        let mut replacement = fetcher
-            .events
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|event| {
-                event.kind == transport_nostr_adapter::KIND_MARMOT_KEY_PACKAGE
-                    && event.pubkey == accounts[0].account_id_hex
-            })
-            .unwrap()
-            .clone();
-        replacement.id = "ff".repeat(32);
-        replacement.created_at = replacement.created_at.saturating_add(1);
-        replacement.content = "not-base64".into();
-        let signed = nostr_sdk::prelude::EventBuilder::new(
-            nostr_sdk::prelude::Kind::from(replacement.kind as u16),
-            replacement.content.clone(),
-        )
-        .tags(
-            replacement
-                .tags
-                .iter()
-                .map(|tag| nostr_sdk::prelude::Tag::parse(tag.clone()).unwrap()),
-        )
-        .custom_created_at(nostr_sdk::prelude::Timestamp::from_secs(
-            replacement.created_at,
-        ))
-        .finalize(
-            &app.account_home()
-                .load_signing_keys(&accounts[0].label)
-                .unwrap(),
-        )
-        .unwrap();
-        transport_nostr_peeler::NostrTransportEvent::from_nostr_event(&signed).unwrap()
-    };
+    let source =
+        super::availability::replacement_source(&fetcher.events.lock().unwrap(), &accounts[0]);
+    let replacement = super::availability::malformed_replacement(&app, &accounts[0], source);
     fetcher.events.lock().unwrap().push(replacement.clone());
     let _ = app
         .directory()

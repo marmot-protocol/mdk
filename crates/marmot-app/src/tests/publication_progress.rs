@@ -134,23 +134,6 @@ async fn queued_publication_projects_first_message_before_later_publish_finishes
     assert_eq!(updates.lock().unwrap().len(), 2);
 }
 
-fn projection_connection(app: &MarmotApp) -> rusqlite::Connection {
-    let path = app.account_storage_path("alice");
-    let keys = app.account_home().load_signing_keys("alice").unwrap();
-    let key = app
-        .sqlcipher_key("alice", &keys, &path, SqlcipherDatabaseKind::Session)
-        .unwrap();
-    storage_sqlite::expect_uncounted_writes_for_test(&path);
-    let connection = rusqlite::Connection::open(path).unwrap();
-    storage_sqlite::open_hardened_sqlcipher(
-        &connection,
-        &key,
-        storage_sqlite::SqlCipherHardening::cipher_only(),
-    )
-    .unwrap();
-    connection
-}
-
 /// Projection failure cannot discard the unstaged publication tail. Retained
 /// receipts repair both rows after reopen without publishing their bytes again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -163,7 +146,7 @@ async fn queued_publication_projection_failure_reopens_without_republishing() {
     let app = MarmotApp::with_relay(dir.path(), "wss://progress.example")
         .with_test_relay_client(relay.clone());
     let (mut client, group, ids) = queued_messages(&app).await;
-    let connection = projection_connection(&app);
+    let connection = fault_connection(&app);
     connection
         .execute_batch(
             "CREATE TRIGGER fail_projection BEFORE UPDATE ON app_events
@@ -301,7 +284,7 @@ async fn queued_publication_progress_does_not_revive_deleted_or_withdrawn_rows()
     let app =
         MarmotApp::with_relay(dir.path(), "wss://progress.example").with_test_relay_client(relay);
     let (mut client, group, ids) = queued_messages(&app).await;
-    let connection = projection_connection(&app);
+    let connection = fault_connection(&app);
     connection
         .execute(
             "DELETE FROM app_events WHERE message_id_hex = ?1",

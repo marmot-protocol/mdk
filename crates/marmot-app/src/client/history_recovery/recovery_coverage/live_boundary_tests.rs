@@ -1079,6 +1079,31 @@ async fn empty_slice_live_coverage_fast_path_skips_second_observation_and_honors
     );
 }
 
+fn wait_for_inbox_admission(client: &mut crate::client::AppClient) -> impl Future<Output = ()> {
+    crate::client::boxed(move || async move {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                client.synchronize_native_replay().await.unwrap();
+                let observation = client.adapter.replay_admission().await;
+                if client
+                    .recovery_owner
+                    .native_replay_authorizes(observation.generation())
+                    && observation.sources().next().is_some()
+                    && observation
+                        .sources()
+                        .all(|source| source.endpoints().all(|endpoint| endpoint.admitted()))
+                {
+                    break;
+                }
+                drop(observation);
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("inbox source reaches admission");
+    })
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn observe_live_counts_requires_both_placement_flags_and_masks_unvouched_sent_nothing() {
     use std::sync::atomic::Ordering::SeqCst;
@@ -1104,26 +1129,7 @@ async fn observe_live_counts_requires_both_placement_flags_and_masks_unvouched_s
         );
     relay_mock.connect_relays(&[RELAY]).await;
     let mut client = client_on_app_relay_plane(&app, "alice").await;
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            client.synchronize_native_replay().await.unwrap();
-            let observation = client.adapter.replay_admission().await;
-            if client
-                .recovery_owner
-                .native_replay_authorizes(observation.generation())
-                && observation.sources().next().is_some()
-                && observation
-                    .sources()
-                    .all(|source| source.endpoints().all(|endpoint| endpoint.admitted()))
-            {
-                break;
-            }
-            drop(observation);
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("inbox source reaches admission");
+    wait_for_inbox_admission(&mut client).await;
 
     let mut observation = client.adapter.replay_admission().await;
     assert!(!observation.pending && !observation.spill_pending);
@@ -1180,26 +1186,7 @@ async fn record_native_coverage_honors_delivery_loss_guards_and_matches_streamin
     app_handle.save_state(&state).unwrap();
     relay_mock.connect_relays(&[RELAY]).await;
     let mut client = client_on_app_relay_plane(&app_handle, "alice").await;
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            client.synchronize_native_replay().await.unwrap();
-            let observation = client.adapter.replay_admission().await;
-            if client
-                .recovery_owner
-                .native_replay_authorizes(observation.generation())
-                && observation.sources().next().is_some()
-                && observation
-                    .sources()
-                    .all(|source| source.endpoints().all(|endpoint| endpoint.admitted()))
-            {
-                break;
-            }
-            drop(observation);
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("inbox source reaches admission");
+    wait_for_inbox_admission(&mut client).await;
 
     let app = app_handle.account_storage("alice").unwrap().app_storage();
     let later = unix_now_seconds() + HOUR;

@@ -5,7 +5,6 @@
 //! invite that key, holds its invite, and flags a Commit that adds it, until
 //! she confirms it, which adds it to the keys she pinned for Bob.
 
-use super::invite_plans::deliver_new;
 use super::*;
 use crate::PeerPqKeyAlertSource;
 use cgka_traits::app_components::{ML_DSA_44_PUBLIC_KEY_LEN, pq_pubkey_hash};
@@ -74,7 +73,7 @@ impl Fixture {
             .unwrap()
             .operation
             .expect("alice is invited");
-        deliver_new(alice, &self.relay, cursor).await;
+        deliver_publications(alice, &self.relay, cursor).await;
         alice.accept_group_invite(&group).unwrap();
         assert!(alice.peer_pq_key_alerts().unwrap().is_empty());
         group
@@ -115,7 +114,7 @@ async fn a_changed_peer_key_is_not_invited_and_holds_its_invite_until_confirmed(
         .expect("alice is invited");
     let changed = leaf_key_hash_hex(&other_bob, &held, &fixture.bob_id);
     assert_ne!(changed, pinned);
-    deliver_new(&mut alice, &fixture.relay, &mut cursor).await;
+    deliver_publications(&mut alice, &fixture.relay, &mut cursor).await;
     assert!(matches!(
         alice.accept_group_invite(&held),
         Err(AppError::PeerPqKeyUnconfirmed)
@@ -203,7 +202,7 @@ async fn a_commit_adding_a_changed_peer_key_raises_an_alert_until_dismissed() {
         .operation
         .expect("carol is invited");
     let mut carol_cursor = 0;
-    deliver_new(&mut carol, &fixture.relay, &mut carol_cursor).await;
+    deliver_publications(&mut carol, &fixture.relay, &mut carol_cursor).await;
     carol.accept_group_invite(&others).unwrap();
 
     // Carol makes a group with Alice, then adds Bob: his new key.
@@ -214,7 +213,7 @@ async fn a_commit_adding_a_changed_peer_key_raises_an_alert_until_dismissed() {
         .unwrap()
         .operation
         .expect("alice is invited");
-    deliver_new(&mut alice, &fixture.relay, &mut cursor).await;
+    deliver_publications(&mut alice, &fixture.relay, &mut cursor).await;
     alice.accept_group_invite(&group).unwrap();
     other_bob.publish_key_package().await.unwrap();
     carol
@@ -223,7 +222,7 @@ async fn a_commit_adding_a_changed_peer_key_raises_an_alert_until_dismissed() {
         .unwrap()
         .operation
         .expect("bob is invited");
-    deliver_new(&mut alice, &fixture.relay, &mut cursor).await;
+    deliver_publications(&mut alice, &fixture.relay, &mut cursor).await;
     alice.sync().await.unwrap();
 
     let alerts = alice.peer_pq_key_alerts().unwrap();

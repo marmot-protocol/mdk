@@ -63,31 +63,33 @@ fn sustained_command_traffic_does_not_starve_the_hydration_pipeline() {
 /// the account-devices activation status. Its read-queue series proves every
 /// flood read reached the worker; if that read moves too, this test fails
 /// until it floods with another one.
-async fn sustained_traffic_body() {
-    let relay = crate::limited_relay::app_relay().await;
-    let url = relay.url().await.to_string();
-
+async fn publish_donor_key_package(url: &str) -> (tempfile::TempDir, String) {
     let dir_donor = tempfile::tempdir().unwrap();
     let home_donor = AccountHome::open(dir_donor.path());
     home_donor.create_account("donor").unwrap();
     let donor_id = home_donor.account("donor").unwrap().account_id_hex;
     {
-        let app_donor = open_store(&dir_donor, &url, None);
+        let app_donor = open_store(&dir_donor, url, None);
         let mut donor = app_donor.client("donor").await.unwrap();
         donor.publish_key_package().await.unwrap();
     }
+    (dir_donor, donor_id)
+}
 
-    let dir = tempfile::tempdir().unwrap();
-    let home = AccountHome::open(dir.path());
-    home.create_account(BENCH_ACCOUNT).unwrap();
-    let mut group_ids = Vec::new();
+async fn create_groups(
+    dir: &tempfile::TempDir,
+    url: &str,
+    donor_id: &str,
+    prefix: &str,
+) -> Vec<GroupId> {
+    let mut group_ids = Vec::with_capacity(GROUP_COUNT);
     {
-        let app_fixture = open_store(&dir, &url, None);
+        let app_fixture = open_store(dir, url, None);
         let mut client = app_fixture.client(BENCH_ACCOUNT).await.unwrap();
         for group in 0..GROUP_COUNT {
             group_ids.push(
                 client
-                    .create_group(&format!("flooded group {group}"), &[donor_id.as_str()])
+                    .create_group(&format!("{prefix} group {group}"), &[donor_id])
                     .await
                     .unwrap()
                     .operation
@@ -95,6 +97,19 @@ async fn sustained_traffic_body() {
             );
         }
     }
+    group_ids
+}
+
+async fn sustained_traffic_body() {
+    let relay = crate::limited_relay::app_relay().await;
+    let url = relay.url().await.to_string();
+
+    let (_dir_donor, donor_id) = publish_donor_key_package(&url).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    home.create_account(BENCH_ACCOUNT).unwrap();
+    let group_ids = create_groups(&dir, &url, &donor_id, "flooded").await;
 
     // Slow the pipeline down (200ms per batch, GROUP_COUNT groups over
     // batches of 4 => >= 2 batches) so the flood overlaps it.
@@ -179,36 +194,14 @@ async fn held_hydration_body() {
     let url = relay.url().await.to_string();
 
     // --- one member key-package donor in its own store ---
-    let dir_donor = tempfile::tempdir().unwrap();
-    let home_donor = AccountHome::open(dir_donor.path());
-    home_donor.create_account("donor").unwrap();
-    let donor_id = home_donor.account("donor").unwrap().account_id_hex;
-    {
-        let app_donor = open_store(&dir_donor, &url, None);
-        let mut donor = app_donor.client("donor").await.unwrap();
-        donor.publish_key_package().await.unwrap();
-    }
+    let (_dir_donor, donor_id) = publish_donor_key_package(&url).await;
 
     // --- fixture store with GROUP_COUNT groups ---
     let dir = tempfile::tempdir().unwrap();
     let home = AccountHome::open(dir.path());
     home.create_account(BENCH_ACCOUNT).unwrap();
     let creator_id = home.account(BENCH_ACCOUNT).unwrap().account_id_hex;
-    let mut group_ids = Vec::new();
-    {
-        let app_fixture = open_store(&dir, &url, None);
-        let mut client = app_fixture.client(BENCH_ACCOUNT).await.unwrap();
-        for group in 0..GROUP_COUNT {
-            group_ids.push(
-                client
-                    .create_group(&format!("held group {group}"), &[donor_id.as_str()])
-                    .await
-                    .unwrap()
-                    .operation
-                    .expect("eligible fixture members"),
-            );
-        }
-    }
+    let group_ids = create_groups(&dir, &url, &donor_id, "held").await;
 
     // --- boot 1: hydration held; readiness and the chat list must not wait ---
     let app = open_store(&dir, &url, Some(BATCH_HOLD_MS));
@@ -402,15 +395,7 @@ async fn held_direct_conversation_index_body() {
     let relay = crate::limited_relay::app_relay().await;
     let url = relay.url().await.to_string();
 
-    let dir_donor = tempfile::tempdir().unwrap();
-    let home_donor = AccountHome::open(dir_donor.path());
-    home_donor.create_account("donor").unwrap();
-    let donor_id = home_donor.account("donor").unwrap().account_id_hex;
-    {
-        let app_donor = open_store(&dir_donor, &url, None);
-        let mut donor = app_donor.client("donor").await.unwrap();
-        donor.publish_key_package().await.unwrap();
-    }
+    let (_dir_donor, donor_id) = publish_donor_key_package(&url).await;
 
     let dir = tempfile::tempdir().unwrap();
     let home = AccountHome::open(dir.path());

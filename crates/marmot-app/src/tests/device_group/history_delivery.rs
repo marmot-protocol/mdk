@@ -426,7 +426,7 @@ fn phone_named(devices: &Devices, label: &str) -> HistoryImportSource {
 /// `chat`; the laptop joins. A post-quantum chat takes the laptop's
 /// KeyPackage at its derived suite slot, as the app's own sibling Adds do.
 pub(super) async fn add_laptop(devices: &mut Devices, chat: &GroupId) {
-    let mut cursor = published_count(&devices.relay);
+    let cursor = published_count(&devices.relay);
     let suite = devices.phone.runtime.group_ciphersuite_id(chat).unwrap();
     // The laptop publishes as a host does, so its announcement moves the
     // device group on; the phone invites the KeyPackage at the chat's suite.
@@ -446,6 +446,15 @@ pub(super) async fn add_laptop(devices: &mut Devices, chat: &GroupId) {
         );
         key_package
     };
+    invite_laptop(devices, chat, key_package, cursor).await;
+}
+
+pub(super) async fn invite_laptop(
+    devices: &mut Devices,
+    chat: &GroupId,
+    key_package: cgka_traits::KeyPackage,
+    mut cursor: usize,
+) {
     let effects = devices
         .phone
         .runtime
@@ -1902,6 +1911,35 @@ async fn an_add_to_the_device_group_owes_no_history() {
     );
 }
 
+fn sealed_phone_history(
+    devices: &Devices,
+    chat: &GroupId,
+) -> crate::history_bundle::SealedHistoryBundle {
+    let bundle = devices
+        .phone
+        .export_chat_history(chat, None, INLINE_BUNDLE_MAX_PLAINTEXT)
+        .unwrap()
+        .unwrap();
+    crate::history_bundle::seal_history_bundle(&bundle.bundle).unwrap()
+}
+
+fn import_phone_history(
+    devices: &mut Devices,
+    chat: &GroupId,
+) -> Option<crate::AppProjectionUpdate> {
+    let sealed = sealed_phone_history(devices, chat);
+    devices
+        .laptop
+        .import_history_bundle(
+            chat,
+            &slot_of(&devices.phone),
+            &sealed.key,
+            &sealed.ciphertext_sha256,
+            &sealed.ciphertext,
+        )
+        .unwrap()
+}
+
 /// Exercise the existing native paired fixture's read failure and actual
 /// history import, then restore the same group without generating a roster event.
 async fn import_while_roster_read_fails(devices: &mut Devices, group: &GroupId, chat: &GroupId) {
@@ -1930,22 +1968,7 @@ async fn import_while_roster_read_fails(devices: &mut Devices, group: &GroupId, 
     ));
 
     let during_failure = send_text(&mut devices.phone, chat, "import during roster failure").await;
-    let bundle = devices
-        .phone
-        .export_chat_history(chat, None, INLINE_BUNDLE_MAX_PLAINTEXT)
-        .unwrap()
-        .unwrap();
-    let sealed = crate::history_bundle::seal_history_bundle(&bundle.bundle).unwrap();
-    let imported = devices
-        .laptop
-        .import_history_bundle(
-            chat,
-            &slot_of(&devices.phone),
-            &sealed.key,
-            &sealed.ciphertext_sha256,
-            &sealed.ciphertext,
-        )
-        .unwrap()
+    let imported = import_phone_history(devices, chat)
         .expect("the real chat's new history imports despite the unreadable roster");
     assert_eq!(
         imported
@@ -1966,23 +1989,8 @@ async fn import_while_roster_read_fails(devices: &mut Devices, group: &GroupId, 
     // No worker seam or new roster event intervenes: the import itself must
     // retry the failed roster read before returning its new timeline rows.
     let after_recovery = send_text(&mut devices.phone, chat, "import after roster recovery").await;
-    let bundle = devices
-        .phone
-        .export_chat_history(chat, None, INLINE_BUNDLE_MAX_PLAINTEXT)
-        .unwrap()
-        .unwrap();
-    let sealed = crate::history_bundle::seal_history_bundle(&bundle.bundle).unwrap();
-    let imported = devices
-        .laptop
-        .import_history_bundle(
-            chat,
-            &slot_of(&devices.phone),
-            &sealed.key,
-            &sealed.ciphertext_sha256,
-            &sealed.ciphertext,
-        )
-        .unwrap()
-        .expect("new history imports after the roster recovers");
+    let imported =
+        import_phone_history(devices, chat).expect("new history imports after the roster recovers");
     assert_eq!(
         imported
             .timeline_messages
@@ -1999,12 +2007,7 @@ async fn import_while_roster_read_fails(devices: &mut Devices, group: &GroupId, 
 /// device-group receiver. The parked delivery makes the latest answer
 /// Receiving, independently of the names on already-imported timeline rows.
 async fn park_history_from_phone(devices: &mut Devices, group: &GroupId, chat: &GroupId) {
-    let bundle = devices
-        .phone
-        .export_chat_history(chat, None, INLINE_BUNDLE_MAX_PLAINTEXT)
-        .unwrap()
-        .unwrap();
-    let sealed = crate::history_bundle::seal_history_bundle(&bundle.bundle).unwrap();
+    let sealed = sealed_phone_history(devices, chat);
     let blossom = local_blossom();
     blossom.blobs.lock().unwrap().insert(
         hex::encode(sealed.ciphertext_sha256),

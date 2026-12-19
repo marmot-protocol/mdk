@@ -1,5 +1,5 @@
 use super::*;
-use crate::runtime::account_worker::{ManagedAccountWorker, ReadReply};
+use crate::runtime::account_worker::{ManagedAccountWorker, ReadReply, WorkerCommands};
 use marmot_account::AccountHome;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use storage_sqlite::{SqliteAccountStorage, StoredAppEvent};
@@ -210,6 +210,73 @@ impl Fixture {
             .save_message_draft("alice", &self.group_hex(), text, None, vec![])
             .unwrap();
     }
+    async fn latest_window(
+        &self,
+        limit: usize,
+    ) -> (
+        ConversationWindowSnapshot,
+        WorkerCommands,
+        ConversationWindowQuery,
+        Vec<u8>,
+    ) {
+        let initial = self
+            .open(ConversationOpenTarget::Latest, limit)
+            .await
+            .snapshot;
+        let worker = self.runtime.accounts.workers.lock().await[&self.account]
+            .commands
+            .clone();
+        let query = ConversationWindowQuery {
+            opening: ConversationOpenQuery {
+                target: ConversationOpenTarget::Latest,
+                limit,
+            },
+            before_anchor: None,
+        };
+        let epoch = self
+            .store
+            .app_storage()
+            .chat_presentation_version()
+            .unwrap()
+            .store_epoch;
+        (initial, worker, query, epoch)
+    }
+
+    fn reader_and_sources(
+        &self,
+        worker: WorkerCommands,
+        epoch: Vec<u8>,
+        telemetry: PerformanceRecorder,
+        capture: Arc<SendCapture>,
+    ) -> (Reader, Sources) {
+        let reader = Reader {
+            telemetry,
+            authority_ready: None,
+            send_ready: None,
+            app: self.app.clone(),
+            label: "alice".into(),
+            account_id: self.account.clone(),
+            group: self.group.clone(),
+            store_epoch: epoch,
+            worker: watch::channel(Some(Ok(worker.into()))).1,
+            send_capture: capture,
+        };
+        let sources = Sources {
+            avatars: self.app.inner.presentation_signals.avatars.subscribe(),
+            events: self.runtime.events.subscribe(),
+            profiles: self
+                .app
+                .inner
+                .presentation_signals
+                .profile_updates
+                .subscribe(),
+            presentation: self.app.inner.presentation_signals.updates.subscribe(),
+            drafts: self.app.inner.presentation_signals.drafts.subscribe(),
+            stopping: self.runtime.shared.lifecycle().subscribe_shutdown(),
+        };
+        (reader, sources)
+    }
+
     async fn open(
         &self,
         target: ConversationOpenTarget,
@@ -1745,23 +1812,7 @@ async fn an_open_window_hints_its_groups_recovery_routes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn checkpoint_older_than_drained_draft_invalidation_is_followed_by_a_fresh_read() {
     let f = Fixture::new(5).await;
-    let initial = f.open(ConversationOpenTarget::Latest, 5).await.snapshot;
-    let worker = f.runtime.accounts.workers.lock().await[&f.account]
-        .commands
-        .clone();
-    let query = ConversationWindowQuery {
-        opening: ConversationOpenQuery {
-            target: ConversationOpenTarget::Latest,
-            limit: 5,
-        },
-        before_anchor: None,
-    };
-    let epoch = f
-        .store
-        .app_storage()
-        .chat_presentation_version()
-        .unwrap()
-        .store_epoch;
+    let (initial, worker, query, epoch) = f.latest_window(5).await;
     let (respond, response) = ReadReply::unobserved();
     worker
         .send(AccountWorkerCommand::CaptureConversation {
@@ -1781,26 +1832,12 @@ async fn checkpoint_older_than_drained_draft_invalidation_is_followed_by_a_fresh
         query.clone(),
     ));
     capture.state.lock().unwrap().pending = Some(checkpoint);
-    let reader = Reader {
-        telemetry: f.runtime.shared.observer.performance().clone(),
-        authority_ready: None,
-        send_ready: None,
-        app: f.app.clone(),
-        label: "alice".into(),
-        account_id: f.account.clone(),
-        group: f.group.clone(),
-        store_epoch: epoch,
-        worker: watch::channel(Some(Ok(worker.into()))).1,
-        send_capture: capture,
-    };
-    let sources = Sources {
-        avatars: f.app.inner.presentation_signals.avatars.subscribe(),
-        events: f.runtime.events.subscribe(),
-        profiles: f.app.inner.presentation_signals.profile_updates.subscribe(),
-        presentation: f.app.inner.presentation_signals.updates.subscribe(),
-        drafts: f.app.inner.presentation_signals.drafts.subscribe(),
-        stopping: f.runtime.shared.lifecycle().subscribe_shutdown(),
-    };
+    let (reader, sources) = f.reader_and_sources(
+        worker,
+        epoch,
+        f.runtime.shared.observer.performance().clone(),
+        capture,
+    );
     let resets = f.app.inner.presentation_signals.account_resets.subscribe();
     // Deliberately enqueue this between the checkpoint and run's first drain.
     // No subsequent invalidation or send completion will rescue a stale read.
@@ -2260,23 +2297,7 @@ fn return_to_latest_reuses_checkpoint_when_background_presentation_is_cancelled(
         .unwrap()
         .block_on(async {
             let f = Fixture::new(5).await;
-            let initial = f.open(ConversationOpenTarget::Latest, 5).await.snapshot;
-            let worker = f.runtime.accounts.workers.lock().await[&f.account]
-                .commands
-                .clone();
-            let query = ConversationWindowQuery {
-                opening: ConversationOpenQuery {
-                    target: ConversationOpenTarget::Latest,
-                    limit: 5,
-                },
-                before_anchor: None,
-            };
-            let epoch = f
-                .store
-                .app_storage()
-                .chat_presentation_version()
-                .unwrap()
-                .store_epoch;
+            let (initial, worker, query, epoch) = f.latest_window(5).await;
             f.draft("checkpoint composer");
             let (respond, response) = ReadReply::unobserved();
             worker
@@ -2300,26 +2321,8 @@ fn return_to_latest_reuses_checkpoint_when_background_presentation_is_cancelled(
             // Any fallback worker read stays blocked, like relay publication.
             f.mode.store(5, Ordering::SeqCst);
             let telemetry = f.runtime.shared.observer.performance().clone();
-            let reader = Reader {
-                telemetry: telemetry.clone(),
-                authority_ready: None,
-                send_ready: None,
-                app: f.app.clone(),
-                label: "alice".into(),
-                account_id: f.account.clone(),
-                group: f.group.clone(),
-                store_epoch: epoch,
-                worker: watch::channel(Some(Ok(worker.into()))).1,
-                send_capture: capture.clone(),
-            };
-            let sources = Sources {
-                avatars: f.app.inner.presentation_signals.avatars.subscribe(),
-                events: f.runtime.events.subscribe(),
-                profiles: f.app.inner.presentation_signals.profile_updates.subscribe(),
-                presentation: f.app.inner.presentation_signals.updates.subscribe(),
-                drafts: f.app.inner.presentation_signals.drafts.subscribe(),
-                stopping: f.runtime.shared.lifecycle().subscribe_shutdown(),
-            };
+            let (reader, sources) =
+                f.reader_and_sources(worker, epoch, telemetry.clone(), capture.clone());
             let resets = f.app.inner.presentation_signals.account_resets.subscribe();
             let (commands, command_rx) = mpsc::channel(8);
             let (updates, changes) = watch::channel(Ok(initial.clone()));
@@ -2624,23 +2627,7 @@ async fn publication_checkpoint_refreshes_epoch_and_dirty_rows_without_reviving_
 /// so timer postponement cannot be mistaken for a slow producer or relay.
 async fn assert_hot_checkpoints_do_not_postpone_refresh(prior_not_ready: bool) {
     let f = Fixture::new(5).await;
-    let initial = f.open(ConversationOpenTarget::Latest, 50).await.snapshot;
-    let worker = f.runtime.accounts.workers.lock().await[&f.account]
-        .commands
-        .clone();
-    let query = ConversationWindowQuery {
-        opening: ConversationOpenQuery {
-            target: ConversationOpenTarget::Latest,
-            limit: 50,
-        },
-        before_anchor: None,
-    };
-    let epoch = f
-        .store
-        .app_storage()
-        .chat_presentation_version()
-        .unwrap()
-        .store_epoch;
+    let (initial, worker, query, epoch) = f.latest_window(50).await;
     f.add(99);
     let (respond, response) = ReadReply::unobserved();
     worker
@@ -2690,26 +2677,7 @@ async fn assert_hot_checkpoints_do_not_postpone_refresh(prior_not_ready: bool) {
     };
     let before_not_ready = not_ready_count();
     f.mode.store(1, Ordering::SeqCst);
-    let reader = Reader {
-        telemetry: telemetry.clone(),
-        authority_ready: None,
-        send_ready: None,
-        app: f.app.clone(),
-        label: "alice".into(),
-        account_id: f.account.clone(),
-        group: f.group.clone(),
-        store_epoch: epoch,
-        worker: watch::channel(Some(Ok(worker.into()))).1,
-        send_capture: capture.clone(),
-    };
-    let sources = Sources {
-        avatars: f.app.inner.presentation_signals.avatars.subscribe(),
-        events: f.runtime.events.subscribe(),
-        profiles: f.app.inner.presentation_signals.profile_updates.subscribe(),
-        presentation: f.app.inner.presentation_signals.updates.subscribe(),
-        drafts: f.app.inner.presentation_signals.drafts.subscribe(),
-        stopping: f.runtime.shared.lifecycle().subscribe_shutdown(),
-    };
+    let (reader, sources) = f.reader_and_sources(worker, epoch, telemetry.clone(), capture.clone());
     let resets = f.app.inner.presentation_signals.account_resets.subscribe();
     let (commands, command_rx) = mpsc::channel(8);
     let (updates, mut changes) = watch::channel(Ok(initial.clone()));

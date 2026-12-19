@@ -3141,41 +3141,10 @@ pub(super) fn build_test_key_package(
     advertised_ciphersuites: &[u16],
     created_at: u64,
 ) -> cgka_traits::KeyPackage {
-    use cgka_engine::account_identity_proof::{
-        AccountIdentityProofRequest, AccountIdentityProofSigner, account_identity_proof_component,
-    };
     use cgka_traits::app_components::{
-        ACCOUNT_DEVICES_COMPONENT_ID, ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
-        APP_COMPONENTS_COMPONENT_ID, DEVICE_ROSTER_COMPONENT_ID, NOSTR_ROUTING_COMPONENT_ID,
-        SAFE_AAD_COMPONENT_ID, default_group_components, encode_components_list,
+        ACCOUNT_DEVICES_COMPONENT_ID, DEVICE_ROSTER_COMPONENT_ID, NOSTR_ROUTING_COMPONENT_ID,
     };
-    use cgka_traits::group::ProtocolProfile;
-    use nostr::prelude::FinalizeEvent;
-    use openmls::extensions::{AppDataDictionary, AppDataDictionaryExtension, Extension};
-    use openmls::prelude::{
-        BasicCredential, Capabilities, Ciphersuite, CredentialType, CredentialWithKey,
-        ExtensionType, Extensions, KeyPackage as MlsKeyPackage, Lifetime, MlsMessageOut,
-        OpenMlsProvider as _, ProposalType,
-    };
-    use openmls_basic_credential::SignatureKeyPair;
-    use openmls_rust_crypto::OpenMlsRustCrypto;
-    use std::collections::BTreeSet;
-    use tls_codec::Serialize as _;
-
-    struct AccountHomeProofSigner(nostr::prelude::Keys);
-    impl AccountIdentityProofSigner for AccountHomeProofSigner {
-        fn sign_account_identity_proof(
-            &self,
-            request: &AccountIdentityProofRequest,
-        ) -> Result<[u8; 64], String> {
-            Ok(request
-                .proof_event()?
-                .finalize(&self.0)
-                .map_err(|e| e.to_string())?
-                .sig
-                .to_bytes())
-        }
-    }
+    use openmls::prelude::Ciphersuite;
 
     let suite = Ciphersuite::try_from(ciphersuite_id).unwrap();
     let advertised_suites: Vec<Ciphersuite> = advertised_ciphersuites
@@ -3184,68 +3153,19 @@ pub(super) fn build_test_key_package(
         .collect();
     let account = app.account_home().account(account_label).unwrap();
     let keys = app.account_home().load_signing_keys(account_label).unwrap();
-    let proof_signer = AccountHomeProofSigner(keys);
-    let account_bytes = hex::decode(&account.account_id_hex).unwrap();
-    let crypto = OpenMlsRustCrypto::default();
-    let kp_signer =
-        SignatureKeyPair::generate(crypto.crypto(), suite.signature_algorithm()).unwrap();
-    let proof = account_identity_proof_component(
-        &account_bytes,
-        kp_signer.public(),
+    package_for_suite(
+        &keys,
+        &hex::decode(&account.account_id_hex).unwrap(),
         suite,
-        suite.signature_algorithm(),
+        &advertised_suites,
         created_at,
-        &proof_signer,
+        true,
+        &[
+            ACCOUNT_DEVICES_COMPONENT_ID,
+            DEVICE_ROSTER_COMPONENT_ID,
+            NOSTR_ROUTING_COMPONENT_ID,
+        ],
     )
-    .unwrap();
-
-    let mut advertised: BTreeSet<u16> = default_group_components().into_iter().collect();
-    advertised.insert(APP_COMPONENTS_COMPONENT_ID);
-    advertised.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID);
-    advertised.insert(ACCOUNT_DEVICES_COMPONENT_ID);
-    advertised.insert(DEVICE_ROSTER_COMPONENT_ID);
-    advertised.insert(NOSTR_ROUTING_COMPONENT_ID);
-    let mut dict = AppDataDictionary::new();
-    dict.insert(
-        APP_COMPONENTS_COMPONENT_ID,
-        encode_components_list(&advertised),
-    );
-    dict.insert(
-        SAFE_AAD_COMPONENT_ID,
-        encode_components_list(&BTreeSet::new()),
-    );
-    dict.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, proof);
-    let leaf_extensions = Extensions::from_vec(vec![Extension::AppDataDictionary(
-        AppDataDictionaryExtension::new(dict),
-    )])
-    .unwrap();
-
-    let caps = Capabilities::new(
-        None,
-        Some(advertised_suites.as_slice()),
-        Some(&[ExtensionType::AppDataDictionary, ExtensionType::LastResort]),
-        Some(&[ProposalType::AppDataUpdate, ProposalType::from(10)]),
-        Some(&[CredentialType::Basic]),
-    );
-    let bundle = MlsKeyPackage::builder()
-        .key_package_lifetime(Lifetime::new(30 * 24 * 60 * 60))
-        .leaf_node_capabilities(caps)
-        .leaf_node_extensions(leaf_extensions)
-        .mark_as_last_resort()
-        .build(
-            suite,
-            &crypto,
-            &kp_signer.signer(crypto.crypto()),
-            CredentialWithKey {
-                credential: BasicCredential::new(account_bytes).into(),
-                signature_key: kp_signer.public().into(),
-            },
-        )
-        .unwrap();
-    let kp_bytes = MlsMessageOut::from(bundle.key_package().clone())
-        .tls_serialize_detached()
-        .unwrap();
-    cgka_traits::KeyPackage::new(kp_bytes).with_protocol_profile(ProtocolProfile::Current)
 }
 
 /// Sign and publish `kp` to `relay.published_events` for `account_label` under
@@ -3258,41 +3178,14 @@ pub(super) fn sign_and_publish_key_package_event(
     slot: [u8; 32],
     created_at: u64,
 ) -> (cgka_traits::KeyPackage, [u8; 32], Vec<u8>) {
-    use cgka_traits::app_components::PRIVATE_USE_APP_COMPONENT_ID_START;
     use nostr::prelude::{EventBuilder, FinalizeEvent, Kind, Tag, Timestamp as NostrTimestamp};
-    use transport_nostr_adapter::NostrKeyPackagePublication;
 
     let account = app.account_home().account(account_label).unwrap();
     let keys = app.account_home().load_signing_keys(account_label).unwrap();
     let account_bytes = hex::decode(&account.account_id_hex).unwrap();
-    let meta = marmot_session::key_package_metadata(&kp).unwrap();
-    let kp_ref_bytes = hex::decode(&meta.key_package_ref_hex).unwrap();
-    let publication = NostrKeyPackagePublication {
-        client_name: None,
-        account_id: cgka_traits::MemberId::new(account_bytes),
-        key_package: kp.clone(),
-        key_package_slot_id: hex::encode(slot),
-        key_package_ref: meta.key_package_ref_hex,
-        mls_ciphersuite: format!("0x{:04x}", meta.ciphersuite),
-        mls_extensions: meta
-            .mls_extensions
-            .iter()
-            .map(|id| format!("0x{id:04x}"))
-            .collect(),
-        mls_proposals: meta
-            .mls_proposals
-            .iter()
-            .map(|id| format!("0x{id:04x}"))
-            .collect(),
-        app_components: meta
-            .app_components
-            .iter()
-            .copied()
-            .filter(|id| *id >= PRIVATE_USE_APP_COMPONENT_ID_START)
-            .map(|id| format!("0x{id:04x}"))
-            .collect(),
-        publish_endpoints: vec![cgka_traits::TransportEndpoint("wss://relay.example".into())],
-    };
+    let publication =
+        package_publication(account_bytes, kp, hex::encode(slot), "wss://relay.example");
+    let kp_ref_bytes = hex::decode(&publication.key_package_ref).unwrap();
     let unsigned = publication.to_event_at(created_at).unwrap();
     let signed = EventBuilder::new(Kind::from(unsigned.kind as u16), unsigned.content)
         .tags(
@@ -3307,7 +3200,7 @@ pub(super) fn sign_and_publish_key_package_event(
     let event = NostrTransportEvent::from_nostr_event(&signed).unwrap();
     let event_id_bytes: [u8; 32] = hex::decode(&event.id).unwrap().try_into().unwrap();
     relay.published_events.lock().unwrap().push(event);
-    (kp, event_id_bytes, kp_ref_bytes)
+    (publication.key_package, event_id_bytes, kp_ref_bytes)
 }
 
 /// Publish a standalone signed `0x0020` (ML-DSA-44 + ML-KEM-768) last-resort
@@ -3399,10 +3292,7 @@ async fn create_device_group_refuses_unsupported_ciphersuite_without_creating_ro
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pq_device_group_founds_under_canonical_primary_slot_and_admits_welcome() {
-    const PQ_SUITE: u16 = 0x0020;
-
+fn sibling_homes() -> ([tempfile::TempDir; 2], String) {
     let dirs: [tempfile::TempDir; 2] = std::array::from_fn(|_| tempfile::tempdir().unwrap());
     let home = AccountHome::open(dirs[0].path());
     let alice_id = home.create_account("alice").unwrap().account_id_hex;
@@ -3414,6 +3304,48 @@ async fn pq_device_group_founds_under_canonical_primary_slot_and_admits_welcome(
     AccountHome::open(dirs[1].path())
         .import_account("alice", &secret)
         .unwrap();
+    (dirs, alice_id)
+}
+
+fn assert_pq_welcome<'a>(
+    phone: &'a AppClient,
+    laptop: &'a mut AppClient,
+    relay: &'a ScriptedPushRelayClient,
+    group_id: &'a GroupId,
+    d_primary: [u8; 32],
+    d_s: [u8; 32],
+) -> impl Future<Output = ()> + 'a {
+    boxed(move || async move {
+        const PQ_SUITE: u16 = 0x0020;
+        assert_eq!(
+            phone.runtime.group_ciphersuite_id(group_id).unwrap(),
+            PQ_SUITE
+        );
+        let roster_bytes = phone
+            .runtime
+            .app_component(group_id, DEVICE_ROSTER_COMPONENT_ID)
+            .unwrap()
+            .unwrap();
+        let roster = decode_device_roster_v1(&roster_bytes).unwrap();
+        assert!(roster.devices.contains_key(&d_primary));
+        assert!(!roster.devices.contains_key(&d_s));
+
+        let mut laptop_cursor = 0;
+        boxed(|| deliver_new(laptop, relay, &mut laptop_cursor)).await;
+        boxed(|| laptop.sync()).await.unwrap();
+        assert_eq!(trust(&laptop.app, group_id), Some(DeviceGroupTrust::Linked));
+        assert_eq!(
+            laptop.runtime.group_ciphersuite_id(group_id).unwrap(),
+            PQ_SUITE
+        );
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pq_device_group_founds_under_canonical_primary_slot_and_admits_welcome() {
+    const PQ_SUITE: u16 = 0x0020;
+
+    let (dirs, alice_id) = sibling_homes();
 
     let relay = Arc::new(ScriptedPushRelayClient::default());
     let cfg = MarmotAppConfig::default()
@@ -3500,30 +3432,7 @@ async fn pq_device_group_founds_under_canonical_primary_slot_and_admits_welcome(
         trust(&phone_app, &group_id),
         Some(DeviceGroupTrust::Created)
     );
-    assert_eq!(
-        phone.runtime.group_ciphersuite_id(&group_id).unwrap(),
-        PQ_SUITE
-    );
-    let roster_bytes = phone
-        .runtime
-        .app_component(&group_id, DEVICE_ROSTER_COMPONENT_ID)
-        .unwrap()
-        .unwrap();
-    let roster = decode_device_roster_v1(&roster_bytes).unwrap();
-    assert!(roster.devices.contains_key(&d_primary));
-    assert!(!roster.devices.contains_key(&d_s));
-
-    let mut laptop_cursor = 0;
-    boxed(|| deliver_new(&mut laptop, &relay, &mut laptop_cursor)).await;
-    boxed(|| laptop.sync()).await.unwrap();
-    assert_eq!(
-        trust(&laptop_app, &group_id),
-        Some(DeviceGroupTrust::Linked)
-    );
-    assert_eq!(
-        laptop.runtime.group_ciphersuite_id(&group_id).unwrap(),
-        PQ_SUITE
-    );
+    assert_pq_welcome(&phone, &mut laptop, &relay, &group_id, d_primary, d_s).await;
 
     boxed(|| laptop.drive_device_pairing_at(unix_now_seconds())).await;
     boxed(|| laptop.run_due_maintenance()).await.unwrap();
@@ -3688,21 +3597,71 @@ pub(super) fn remember_test_member_relay_lists(app: &MarmotApp, account_id_hex: 
         .unwrap();
 }
 
+pub(super) fn age_primary_beyond_first_page(
+    relay: &ScriptedPushRelayClient,
+    phone_app: &MarmotApp,
+    laptop_app: &MarmotApp,
+    alice_id: &str,
+    d_primary: [u8; 32],
+) -> String {
+    let d_primary_hex = hex::encode(d_primary);
+    // Move Laptop's primary 0x0001 event to an older timestamp and surround it
+    // with 15 newer dummy slots so a 12-publication fetch omits it.
+    let now = unix_now_seconds();
+    let old_primary_event = {
+        let mut events = relay.published_events.lock().unwrap();
+        let pos = events
+            .iter()
+            .position(|event| {
+                event.kind == KIND_MARMOT_KEY_PACKAGE
+                    && event.pubkey == alice_id
+                    && event.tag_value("d") == Some(d_primary_hex.as_str())
+            })
+            .expect("laptop primary KeyPackage event");
+        events.remove(pos)
+    };
+    let primary_kp =
+        nostr_directory::key_package_from_record(transport_nostr::DirectoryRelayEventRecord {
+            endpoints: vec![cgka_traits::TransportEndpoint("wss://relay.example".into())],
+            event: old_primary_event,
+        })
+        .unwrap()
+        .key_package;
+    let (_kp, aged_primary_event_id, _ref) = sign_and_publish_key_package_event(
+        laptop_app,
+        "alice",
+        relay,
+        primary_kp,
+        d_primary,
+        now - 120,
+    );
+    let aged_primary_event_id_hex = hex::encode(aged_primary_event_id);
+
+    for idx in 0..15u8 {
+        let filler_kp = build_test_key_package(
+            phone_app,
+            "alice",
+            cgka_traits::DEFAULT_CIPHERSUITE_ID,
+            &[cgka_traits::DEFAULT_CIPHERSUITE_ID],
+            now - 60 + u64::from(idx),
+        );
+        let _ = sign_and_publish_key_package_event(
+            phone_app,
+            "alice",
+            relay,
+            filler_kp,
+            [0x70 + idx; 32],
+            now - 60 + u64::from(idx),
+        );
+    }
+    aged_primary_event_id_hex
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pq_create_device_group_handles_paged_and_incomplete_primary_discovery() {
     const PQ_SUITE: u16 = 0x0020;
 
-    let dirs: [tempfile::TempDir; 2] = std::array::from_fn(|_| tempfile::tempdir().unwrap());
-    let home = AccountHome::open(dirs[0].path());
-    let alice_id = home.create_account("alice").unwrap().account_id_hex;
-    let secret = home
-        .load_signing_keys("alice")
-        .unwrap()
-        .secret_key()
-        .to_secret_hex();
-    AccountHome::open(dirs[1].path())
-        .import_account("alice", &secret)
-        .unwrap();
+    let (dirs, alice_id) = sibling_homes();
 
     let relay = Arc::new(ScriptedPushRelayClient::default());
     let fetcher = Arc::new(LimitAndCompletionDirectoryFetcher::new(relay.clone()));
@@ -3733,59 +3692,11 @@ async fn pq_create_device_group_handles_paged_and_incomplete_primary_discovery()
     boxed(|| laptop.run_due_maintenance()).await.unwrap();
 
     let d_primary = slot_of(&laptop);
-    let d_primary_hex = hex::encode(d_primary);
     let d_s = cgka_traits::app_components::derive_suite_slot(&d_primary, PQ_SUITE);
     let d_s_hex = hex::encode(d_s);
 
-    // Move Laptop's primary 0x0001 event to an older timestamp and surround it
-    // with 15 newer dummy slots so a 12-publication fetch omits it.
-    let now = unix_now_seconds();
-    let old_primary_event = {
-        let mut events = relay.published_events.lock().unwrap();
-        let pos = events
-            .iter()
-            .position(|event| {
-                event.kind == KIND_MARMOT_KEY_PACKAGE
-                    && event.pubkey == alice_id
-                    && event.tag_value("d") == Some(d_primary_hex.as_str())
-            })
-            .expect("laptop primary KeyPackage event");
-        events.remove(pos)
-    };
-    let primary_kp =
-        nostr_directory::key_package_from_record(transport_nostr::DirectoryRelayEventRecord {
-            endpoints: vec![cgka_traits::TransportEndpoint("wss://relay.example".into())],
-            event: old_primary_event,
-        })
-        .unwrap()
-        .key_package;
-    let (_kp, aged_primary_event_id, _ref) = sign_and_publish_key_package_event(
-        &laptop_app,
-        "alice",
-        &relay,
-        primary_kp,
-        d_primary,
-        now - 120,
-    );
-    let aged_primary_event_id_hex = hex::encode(aged_primary_event_id);
-
-    for idx in 0..15u8 {
-        let filler_kp = build_test_key_package(
-            &phone_app,
-            "alice",
-            cgka_traits::DEFAULT_CIPHERSUITE_ID,
-            &[cgka_traits::DEFAULT_CIPHERSUITE_ID],
-            now - 60 + u64::from(idx),
-        );
-        let _ = sign_and_publish_key_package_event(
-            &phone_app,
-            "alice",
-            &relay,
-            filler_kp,
-            [0x70 + idx; 32],
-            now - 60 + u64::from(idx),
-        );
-    }
+    let aged_primary_event_id_hex =
+        age_primary_beyond_first_page(&relay, &phone_app, &laptop_app, &alice_id, d_primary);
 
     let pq_event = relay
         .published_events
@@ -3853,28 +3764,5 @@ async fn pq_create_device_group_handles_paged_and_incomplete_primary_discovery()
         .await
         .unwrap();
     assert_eq!(group_id, link.device_group_id);
-    assert_eq!(
-        phone.runtime.group_ciphersuite_id(&group_id).unwrap(),
-        PQ_SUITE
-    );
-    let roster_bytes = phone
-        .runtime
-        .app_component(&group_id, DEVICE_ROSTER_COMPONENT_ID)
-        .unwrap()
-        .unwrap();
-    let roster = decode_device_roster_v1(&roster_bytes).unwrap();
-    assert!(roster.devices.contains_key(&d_primary));
-    assert!(!roster.devices.contains_key(&d_s));
-
-    let mut laptop_cursor = 0;
-    boxed(|| deliver_new(&mut laptop, &relay, &mut laptop_cursor)).await;
-    boxed(|| laptop.sync()).await.unwrap();
-    assert_eq!(
-        trust(&laptop_app, &group_id),
-        Some(DeviceGroupTrust::Linked)
-    );
-    assert_eq!(
-        laptop.runtime.group_ciphersuite_id(&group_id).unwrap(),
-        PQ_SUITE
-    );
+    assert_pq_welcome(&phone, &mut laptop, &relay, &group_id, d_primary, d_s).await;
 }

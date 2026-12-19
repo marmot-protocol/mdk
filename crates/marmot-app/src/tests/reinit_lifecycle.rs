@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use super::reinit_continuity::synthetic_reinit_tombstone;
 use super::*;
 use crate::conversation_presentation::{ConversationAuthority, ConversationParticipation};
 use cgka_traits::DEFAULT_CIPHERSUITE_ID;
@@ -13,7 +14,7 @@ use cgka_traits::app_components::{
     AppComponentData, NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1, encode_nostr_routing_v1,
 };
 use cgka_traits::engine::{CreateGroupRequest, GroupEvent, GroupStateChange};
-use cgka_traits::group::{Group, GroupReInitLineage, GroupReInitLineageEdge, ReInitTombstone};
+use cgka_traits::group::{GroupReInitLineage, GroupReInitLineageEdge, ReInitTombstone};
 use cgka_traits::storage::GroupStorage as _;
 use cgka_traits::types::{EpochId, GroupId, MemberId, MessageId};
 use marmot_session::AccountDeviceEffects;
@@ -24,37 +25,6 @@ const RELAY: &str = "wss://relay.example";
 
 fn hex_of(group_id: &GroupId) -> String {
     hex::encode(group_id.as_slice())
-}
-
-fn synthetic_reinit_tombstone(
-    old_group: &Group,
-    new_group_id: &GroupId,
-    new_ciphersuite: u16,
-) -> ReInitTombstone {
-    ReInitTombstone {
-        old_group_epoch: old_group.epoch,
-        old_ciphersuite: DEFAULT_CIPHERSUITE_ID,
-        new_group_id: new_group_id.clone(),
-        new_version: 1,
-        new_ciphersuite,
-        new_extensions_tls: Vec::new(),
-        primary_creator: MemberId::new(vec![0x11; 32]),
-        old_creator_leaf_index: 0,
-        primary_creator_signature_key: vec![0x22; 32],
-        local_was_committer_leaf: true,
-        old_leaf_keys: Vec::new(),
-        former_members: old_group.members.clone(),
-        origin_commit_id: None,
-        commit_digest: [0x33; 32],
-        openmls_reinit_info: None,
-        resumption_psk_erased: true,
-        staged_creator_offers: None,
-        settled_at: unix_now_seconds(),
-        abandonment_deadline: unix_now_seconds().saturating_add(7 * 24 * 60 * 60),
-        dismissed: false,
-        announced: true,
-        accepted_reinit_welcomes: Vec::new(),
-    }
 }
 
 fn stamp_authenticated_reinit_edge(

@@ -393,6 +393,28 @@ async fn recovery_runner_rechecks_twenty_four_hours_after_a_full_pass_and_at_onc
     );
 }
 
+fn recheck_host(
+    account: &Account,
+    clock: &Clock,
+    route: &Route,
+    t0: u64,
+    older: (u64, u64),
+    newer: (u64, u64),
+) -> (Arc<ModelRelay>, Arc<TestHost>) {
+    let held = every([1; 32], older.0, t0, HOUR);
+    account.hold(route, &held);
+    let relay = ModelRelay::new(RELAY, caps(500, true))
+        .with_events(held)
+        .build();
+    let host = TestHost::new(account, clock, vec![required(route, &[RELAY])], &[&relay]);
+    account.goal(route, newer.0);
+    account.live_boundary(route, RELAY, older.0, older.1);
+    account.live_boundary(route, RELAY, newer.0, newer.1);
+    host.tails.stand(route, RELAY, t0);
+    account.record_caps(RELAY, caps(500, true), t0);
+    (relay, host)
+}
+
 /// A pass the relay fails mid-way keeps every range covered and resumes
 /// where it got to, not from the window's floor.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -406,22 +428,7 @@ async fn recovery_runner_resumes_a_failed_recheck_pass_and_uncovers_nothing() {
     // calls in one pass.
     let older = (floor, floor + HOUR - 1);
     let newer = (floor + 2 * HOUR, t0 - 1);
-    let held = every([1; 32], floor, t0, HOUR);
-    account.hold(&route, &held);
-    let relay = ModelRelay::new(RELAY, caps(500, true))
-        .with_events(held)
-        .build();
-    let host = TestHost::new(
-        &account,
-        &clock,
-        vec![required(&route, &[RELAY])],
-        &[&relay],
-    );
-    account.goal(&route, newer.0);
-    account.live_boundary(&route, RELAY, older.0, older.1);
-    account.live_boundary(&route, RELAY, newer.0, newer.1);
-    host.tails.stand(&route, RELAY, t0);
-    account.record_caps(RELAY, caps(500, true), t0);
+    let (relay, host) = recheck_host(&account, &clock, &route, t0, older, newer);
     let still_covered = |account: &Account| {
         [older, newer].iter().all(|&(since, until)| {
             account
@@ -580,22 +587,7 @@ async fn recovery_runner_reruns_a_recheck_pass_made_due_mid_quantum() {
     let floor = t0 - DAY;
     let older = (floor, floor + HOUR - 1);
     let newer = (floor + 2 * HOUR, t0 - 1);
-    let held = every([1; 32], floor, t0, HOUR);
-    account.hold(&route, &held);
-    let relay = ModelRelay::new(RELAY, caps(500, true))
-        .with_events(held)
-        .build();
-    let host = TestHost::new(
-        &account,
-        &clock,
-        vec![required(&route, &[RELAY])],
-        &[&relay],
-    );
-    account.goal(&route, newer.0);
-    account.live_boundary(&route, RELAY, older.0, older.1);
-    account.live_boundary(&route, RELAY, newer.0, newer.1);
-    host.tails.stand(&route, RELAY, t0);
-    account.record_caps(RELAY, caps(500, true), t0);
+    let (relay, host) = recheck_host(&account, &clock, &route, t0, older, newer);
     let (mut runner, _handle) = runner(&host, test_policy());
 
     // Fresh LiveBoundary coverage defers the first periodic re-check; arm the

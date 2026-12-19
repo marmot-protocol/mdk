@@ -261,28 +261,7 @@ async fn a_client_replacement_reads_again_for_a_waiting_host_check() {
         ..
     } = held_scheduled_read(&dir).await;
     let check = host_check(&runtime, &group).await;
-    let mut events = runtime.subscribe();
-    runtime
-        .shared_services()
-        .relay_plane()
-        .simulate_notification_consumer_exit_for_test();
-    timeout(SETTLE, async {
-        loop {
-            match events.recv().await {
-                Ok(MarmotAppEvent::AccountError(error))
-                    if error.message.starts_with("runtime receive failed") =>
-                {
-                    break;
-                }
-                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                    panic!("runtime events closed before the failed receive")
-                }
-            }
-        }
-    })
-    .await
-    .expect("the consumer exit fails the worker's receive");
+    let _events = super::writer_hold_tests::fail_worker_receive(&runtime).await;
     // The next client reads again. The relay plane coalesces its slot
     // fetch with the one the dropped read began, which the relays still
     // hold; once they answer, the next client's read answers the check.

@@ -300,6 +300,23 @@ async fn a_request_draws_replies_from_at_most_the_top_three_leaves_body() {
     assert_eq!(repliers, order[..3].iter().copied().collect());
 }
 
+fn request_from_dave(fx: &mut Fixture) -> impl Future<Output = Vec<&mut Device>> {
+    crate::client::boxed(move || async move {
+        let requested = send_447(&mut fx.dave, &fx.group, request()).await;
+        let order = ranked(
+            &[&fx.alice, &fx.bob, &fx.carol, &fx.dave],
+            &fx.group,
+            &requested,
+            fx.dave.leaf(&fx.group).1,
+        );
+        by_rank(
+            vec![&mut fx.alice, &mut fx.bob, &mut fx.carol],
+            &fx.group,
+            &order,
+        )
+    })
+}
+
 /// A lower rank waits its slots, and cancels once a higher rank's reply,
 /// carried in the announce's epoch or later, covers what it would send.
 #[test]
@@ -313,19 +330,7 @@ fn a_lower_rank_cancels_when_a_higher_ranks_reply_covers_it() {
 async fn a_lower_rank_cancels_when_a_higher_ranks_reply_covers_it_body() {
     let mut fx = four_members().await;
     let relay = fx.relay.clone();
-    let group = fx.group.clone();
-    let requested = send_447(&mut fx.dave, &group, request()).await;
-    let order = ranked(
-        &[&fx.alice, &fx.bob, &fx.carol, &fx.dave],
-        &group,
-        &requested,
-        fx.dave.leaf(&group).1,
-    );
-    let mut ranks = by_rank(
-        vec![&mut fx.alice, &mut fx.bob, &mut fx.carol],
-        &group,
-        &order,
-    );
+    let mut ranks = request_from_dave(&mut fx).await;
     let marks = ranks
         .iter()
         .map(|device| gossip_sent(device))
@@ -375,22 +380,10 @@ fn a_newer_entry_than_a_cover_is_still_sent() {
 async fn a_newer_entry_than_a_cover_is_still_sent_body() {
     let mut fx = four_members().await;
     let relay = fx.relay.clone();
-    let group = fx.group.clone();
     let group_hex = fx.group_hex();
     let server = fx.server.clone();
     let alice_hex = fx.alice.account_id_hex.clone();
-    let requested = send_447(&mut fx.dave, &group, request()).await;
-    let order = ranked(
-        &[&fx.alice, &fx.bob, &fx.carol, &fx.dave],
-        &group,
-        &requested,
-        fx.dave.leaf(&group).1,
-    );
-    let mut ranks = by_rank(
-        vec![&mut fx.alice, &mut fx.bob, &mut fx.carol],
-        &group,
-        &order,
-    );
+    let mut ranks = request_from_dave(&mut fx).await;
     for device in ranks.iter_mut() {
         device.client.push_announce_timing.repair_slot = Duration::from_secs(3_600);
         device.client.push_announce_timing.repair_jitter_max = Duration::ZERO;
@@ -442,19 +435,7 @@ fn a_device_catching_up_decides_after_its_backlog() {
 async fn a_device_catching_up_decides_after_its_backlog_body() {
     let mut fx = four_members().await;
     let relay = fx.relay.clone();
-    let group = fx.group.clone();
-    let requested = send_447(&mut fx.dave, &group, request()).await;
-    let order = ranked(
-        &[&fx.alice, &fx.bob, &fx.carol, &fx.dave],
-        &group,
-        &requested,
-        fx.dave.leaf(&group).1,
-    );
-    let mut ranks = by_rank(
-        vec![&mut fx.alice, &mut fx.bob, &mut fx.carol],
-        &group,
-        &order,
-    );
+    let mut ranks = request_from_dave(&mut fx).await;
 
     // Rank 0 is offline; rank 1 replies.
     let from = gossip_sent(ranks[1]);
@@ -498,19 +479,7 @@ fn a_repair_decision_waits_for_a_fresh_watch_after_a_suspend() {
 async fn a_repair_decision_waits_for_a_fresh_watch_after_a_suspend_body() {
     let mut fx = four_members().await;
     let relay = fx.relay.clone();
-    let group = fx.group.clone();
-    let requested = send_447(&mut fx.dave, &group, request()).await;
-    let order = ranked(
-        &[&fx.alice, &fx.bob, &fx.carol, &fx.dave],
-        &group,
-        &requested,
-        fx.dave.leaf(&group).1,
-    );
-    let mut ranks = by_rank(
-        vec![&mut fx.alice, &mut fx.bob, &mut fx.carol],
-        &group,
-        &order,
-    );
+    let mut ranks = request_from_dave(&mut fx).await;
     let first = &mut ranks[0];
 
     // Settled: watched for the settle time at the test's clock.
@@ -736,19 +705,7 @@ async fn a_repair_reply_settles_no_announce_owed_body() {
 async fn rank_zero_repair_waits_for_randomized_jitter_before_replying() {
     let mut fx = four_members().await;
     let relay = fx.relay.clone();
-    let group = fx.group.clone();
-    let requested = send_447(&mut fx.dave, &group, request()).await;
-    let order = ranked(
-        &[&fx.alice, &fx.bob, &fx.carol, &fx.dave],
-        &group,
-        &requested,
-        fx.dave.leaf(&group).1,
-    );
-    let mut ranks = by_rank(
-        vec![&mut fx.alice, &mut fx.bob, &mut fx.carol],
-        &group,
-        &order,
-    );
+    let mut ranks = request_from_dave(&mut fx).await;
     let now_ms = notifications::unix_now_ms();
     let marks = ranks
         .iter()
@@ -795,19 +752,7 @@ async fn rank_zero_repair_waits_for_randomized_jitter_before_replying() {
 async fn next_push_job_deadline_never_spins_on_overdue_or_held_repair_reply() {
     let mut fx = four_members().await;
     let relay = fx.relay.clone();
-    let group = fx.group.clone();
-    let requested = send_447(&mut fx.dave, &group, request()).await;
-    let order = ranked(
-        &[&fx.alice, &fx.bob, &fx.carol, &fx.dave],
-        &group,
-        &requested,
-        fx.dave.leaf(&group).1,
-    );
-    let mut ranks = by_rank(
-        vec![&mut fx.alice, &mut fx.bob, &mut fx.carol],
-        &group,
-        &order,
-    );
+    let mut ranks = request_from_dave(&mut fx).await;
     let now_ms = notifications::unix_now_ms();
     ranks[0].client.push_announce_timing.repair_slot = Duration::from_secs(30);
     ranks[0].client.test_push_now_ms = Some(now_ms);

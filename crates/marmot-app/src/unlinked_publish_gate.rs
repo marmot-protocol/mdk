@@ -648,17 +648,17 @@ mod tests {
         assert!(refused > 0, "some batches were decided while stopped");
     }
 
-    /// A handle handed out during a transient storage/filesystem lookup failure
-    /// must share `entry.stop` so publishing recovers once the error clears or
-    /// `lift_failed_link_publish_stop` runs, and subsequent lookups reuse the
-    /// cached per-account entry without rescanning `account.json` from disk.
     #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn publish_gate_recovers_after_transient_error_and_caches_resolved_state() {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let dir = tempfile::tempdir().unwrap();
-        let relay = Arc::new(ScriptedPushRelayClient::default());
+    fn publisher_fixture(
+        dir: &tempfile::TempDir,
+        relay: &Arc<ScriptedPushRelayClient>,
+    ) -> (
+        crate::MarmotApp,
+        marmot_account::AccountSummary,
+        marmot_account::AccountSummary,
+        NostrTransportEvent,
+        Vec<TransportEndpoint>,
+    ) {
         let app = crate::MarmotApp::with_relay_and_config(
             dir.path(),
             "wss://relay.example",
@@ -677,6 +677,21 @@ mod tests {
             &cgka_traits::SystemWallClock,
         );
         let endpoints = vec![TransportEndpoint("wss://relay.example".to_owned())];
+        (app, alice, bob, sample_event, endpoints)
+    }
+
+    /// A handle handed out during a transient storage/filesystem lookup failure
+    /// must share `entry.stop` so publishing recovers once the error clears or
+    /// `lift_failed_link_publish_stop` runs, and subsequent lookups reuse the
+    /// cached per-account entry without rescanning `account.json` from disk.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn publish_gate_recovers_after_transient_error_and_caches_resolved_state() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let (app, alice, bob, sample_event, endpoints) = publisher_fixture(&dir, &relay);
 
         // 1. Transient failure on alice: symlink loop makes DB existence check fail.
         let alice_db = app.account_storage_path(&alice.label);
@@ -763,24 +778,7 @@ mod tests {
     async fn same_publisher_recovers_on_retry_and_clean_removal_probe_after_transient_error() {
         let dir = tempfile::tempdir().unwrap();
         let relay = Arc::new(ScriptedPushRelayClient::default());
-        let app = crate::MarmotApp::with_relay_and_config(
-            dir.path(),
-            "wss://relay.example",
-            crate::MarmotAppConfig::white_noise()
-                .with_allow_loopback_relay_endpoints(true)
-                .with_device_groups(true),
-        )
-        .with_test_relay_client(relay.clone());
-        let alice = app.account_home().create_account("alice").unwrap();
-        let bob = app.account_home().create_account("bob").unwrap();
-        let sample_event = NostrTransportEvent::new_unsigned(
-            "00".repeat(32),
-            1,
-            Vec::new(),
-            String::new(),
-            &cgka_traits::SystemWallClock,
-        );
-        let endpoints = vec![TransportEndpoint("wss://relay.example".to_owned())];
+        let (app, alice, bob, sample_event, endpoints) = publisher_fixture(&dir, &relay);
 
         // 1. Same publisher adapter retries after transient lookup failure.
         let alice_db = app.account_storage_path(&alice.label);

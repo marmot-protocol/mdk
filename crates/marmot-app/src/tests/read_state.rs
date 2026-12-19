@@ -339,6 +339,40 @@ async fn a_key_package_write_rebuilds_the_account_answers_of_a_scoped_build() {
     );
 }
 
+fn owed_fanout(
+    dir: &tempfile::TempDir,
+    name: &str,
+) -> impl Future<Output = (MarmotApp, AppClient, GroupId)> {
+    crate::client::boxed(move || async move {
+        AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let app = MarmotApp::with_relays(
+            dir.path(),
+            vec![
+                "wss://relay-a.example".to_owned(),
+                "wss://relay-b.example".to_owned(),
+            ],
+        )
+        .with_test_relay_client(relay.clone());
+        let mut client = app.client("alice").await.unwrap();
+        let group = client
+            .create_group(name, &[])
+            .await
+            .unwrap()
+            .operation
+            .unwrap();
+        relay.make_endpoints_unavailable(&["wss://relay-b.example"]);
+        client
+            .update_group_profile(&group, Some("owed"), None)
+            .await
+            .unwrap();
+        client.start_read_state(read_state_channel().0, UploadsInFlight::default());
+        (app, client, group)
+    })
+}
+
 /// Commit delivery reads only the group's outbound fanouts, so retiring the
 /// fanout of a commit a relay still owes is a write to nothing else the
 /// entry holds. The publish after it rebuilds the entry, and the oracle that
@@ -346,31 +380,7 @@ async fn a_key_package_write_rebuilds_the_account_answers_of_a_scoped_build() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fanout_write_alone_rebuilds_the_group_entry() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relays(
-        dir.path(),
-        vec![
-            "wss://relay-a.example".to_owned(),
-            "wss://relay-b.example".to_owned(),
-        ],
-    )
-    .with_test_relay_client(relay.clone());
-    let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("owed", &[])
-        .await
-        .unwrap()
-        .operation
-        .unwrap();
-    relay.make_endpoints_unavailable(&["wss://relay-b.example"]);
-    client
-        .update_group_profile(&group, Some("owed"), None)
-        .await
-        .unwrap();
-    client.start_read_state(read_state_channel().0, UploadsInFlight::default());
+    let (_app, client, group) = owed_fanout(&dir, "owed").await;
     let state = client.subscribe_read_state().unwrap();
     let (_, owed) = entry(&state, &group);
     assert!(
@@ -398,31 +408,7 @@ async fn a_fanout_write_alone_rebuilds_the_group_entry() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rebuild_that_finds_the_published_answers_keeps_the_version() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relays(
-        dir.path(),
-        vec![
-            "wss://relay-a.example".to_owned(),
-            "wss://relay-b.example".to_owned(),
-        ],
-    )
-    .with_test_relay_client(relay.clone());
-    let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("rewritten", &[])
-        .await
-        .unwrap()
-        .operation
-        .unwrap();
-    relay.make_endpoints_unavailable(&["wss://relay-b.example"]);
-    client
-        .update_group_profile(&group, Some("owed"), None)
-        .await
-        .unwrap();
-    client.start_read_state(read_state_channel().0, UploadsInFlight::default());
+    let (app, client, group) = owed_fanout(&dir, "rewritten").await;
     let state = client.subscribe_read_state().unwrap();
     let (version, owed) = entry(&state, &group);
     let generation = |client: &AppClient| {

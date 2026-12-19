@@ -21,6 +21,46 @@ fn grouped(route: &Route, relays: &[&str]) -> RunnerRoute {
     }
 }
 
+fn changes(host: &TestHost) -> Vec<(Option<Vec<u8>>, RecoveryRunnerChange)> {
+    host.take_audited()
+        .into_iter()
+        .filter_map(|(group, kind)| match kind {
+            AuditEventKind::RecoveryRunnerChanged { change, .. } => Some((group, change)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn suspended_host(
+    account: &Account,
+    clock: &Clock,
+    route: &Route,
+    relay: &Arc<ModelRelay>,
+    t0: u64,
+) -> Arc<TestHost> {
+    let host = TestHost::new(
+        account,
+        clock,
+        vec![RunnerRoute {
+            unrecoverable: true,
+            ..grouped(route, &[RELAY])
+        }],
+        &[relay],
+    );
+    account.goal(route, t0 - HOUR);
+    host.tails.stand(route, RELAY, t0);
+    host
+}
+
+fn stalling_host(account: &Account, clock: &Clock, route: &Route, t0: u64) -> Arc<TestHost> {
+    let floor = t0 - HOUR;
+    let relay = stalling_relay([1; 32], floor).build();
+    let host = TestHost::new(account, clock, vec![grouped(route, &[RELAY])], &[&relay]);
+    account.goal(route, floor);
+    host.tails.stand(route, RELAY, t0);
+    host
+}
+
 /// The fetch rows recorded so far, each with its group, taken with every
 /// other row.
 fn fetched(host: &TestHost) -> Vec<(Option<Vec<u8>>, AuditEventKind)> {
@@ -153,11 +193,7 @@ async fn recovery_runner_audits_a_unit_breaking_and_parking() {
     let clock = Clock::new();
     let t0 = clock.now();
     let route = group(1);
-    let floor = t0 - HOUR;
-    let relay = stalling_relay([1; 32], floor).build();
-    let host = TestHost::new(&account, &clock, vec![grouped(&route, &[RELAY])], &[&relay]);
-    account.goal(&route, floor);
-    host.tails.stand(&route, RELAY, t0);
+    let host = stalling_host(&account, &clock, &route, t0);
     let (mut runner, _handle) = runner(&host, test_policy());
     let broken = RecoveryUnitState::Broken(RecoveryUnitBreak::NoProgress);
     while account
@@ -283,27 +319,8 @@ async fn recovery_runner_audits_a_route_suspended_and_resumed() {
     let relay = ModelRelay::new(RELAY, caps(500, false))
         .with_events(every([1; 32], t0 - HOUR, t0, 60))
         .build();
-    let host = TestHost::new(
-        &account,
-        &clock,
-        vec![RunnerRoute {
-            unrecoverable: true,
-            ..grouped(&route, &[RELAY])
-        }],
-        &[&relay],
-    );
-    account.goal(&route, t0 - HOUR);
-    host.tails.stand(&route, RELAY, t0);
+    let host = suspended_host(&account, &clock, &route, &relay, t0);
     let (mut runner, _handle) = runner(&host, test_policy());
-    let changes = |host: &TestHost| {
-        host.take_audited()
-            .into_iter()
-            .filter_map(|(group, kind)| match kind {
-                AuditEventKind::RecoveryRunnerChanged { change, .. } => Some((group, change)),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-    };
 
     idle(runner.step().await);
     idle(runner.step().await);
@@ -330,17 +347,7 @@ async fn recovery_runner_writes_a_suspension_once_when_its_survey_turn_fails() {
     let t0 = clock.now();
     let route = group(1);
     let relay = ModelRelay::new(RELAY, caps(500, false)).build();
-    let host = TestHost::new(
-        &account,
-        &clock,
-        vec![RunnerRoute {
-            unrecoverable: true,
-            ..grouped(&route, &[RELAY])
-        }],
-        &[&relay],
-    );
-    account.goal(&route, t0 - HOUR);
-    host.tails.stand(&route, RELAY, t0);
+    let host = suspended_host(&account, &clock, &route, &relay, t0);
     let (mut runner, _handle) = runner(&host, test_policy());
 
     // The step's admission turn comes first; its survey turn fails.
@@ -349,16 +356,8 @@ async fn recovery_runner_writes_a_suspension_once_when_its_survey_turn_fails() {
     assert_eq!(host.debt_turns(), 2);
     clock.advance(DAY);
     idle(runner.step().await);
-    let changes = host
-        .take_audited()
-        .into_iter()
-        .filter_map(|(group, kind)| match kind {
-            AuditEventKind::RecoveryRunnerChanged { change, .. } => Some((group, change)),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
     assert_eq!(
-        changes,
+        changes(&host),
         [(Some(GROUP_ID.to_vec()), RecoveryRunnerChange::Suspended)]
     );
 }
@@ -372,33 +371,15 @@ async fn recovery_runner_records_a_suspension_found_before_audit_recording_began
     let t0 = clock.now();
     let route = group(1);
     let relay = ModelRelay::new(RELAY, caps(500, false)).build();
-    let host = TestHost::new(
-        &account,
-        &clock,
-        vec![RunnerRoute {
-            unrecoverable: true,
-            ..grouped(&route, &[RELAY])
-        }],
-        &[&relay],
-    );
-    account.goal(&route, t0 - HOUR);
-    host.tails.stand(&route, RELAY, t0);
+    let host = suspended_host(&account, &clock, &route, &relay, t0);
     let (mut runner, _handle) = runner(&host, test_policy());
 
     host.audits.store(false, Ordering::SeqCst);
     idle(runner.step().await);
     host.audits.store(true, Ordering::SeqCst);
     idle(runner.step().await);
-    let changes = host
-        .take_audited()
-        .into_iter()
-        .filter_map(|(group, kind)| match kind {
-            AuditEventKind::RecoveryRunnerChanged { change, .. } => Some((group, change)),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
     assert_eq!(
-        changes,
+        changes(&host),
         [(Some(GROUP_ID.to_vec()), RecoveryRunnerChange::Suspended)]
     );
 }
@@ -515,11 +496,7 @@ async fn recovery_runner_never_marks_a_best_effort_fetch_as_a_probe() {
     let clock = Clock::new();
     let t0 = clock.now();
     let route = group(1);
-    let floor = t0 - HOUR;
-    let relay = stalling_relay([1; 32], floor).build();
-    let host = TestHost::new(&account, &clock, vec![grouped(&route, &[RELAY])], &[&relay]);
-    account.goal(&route, floor);
-    host.tails.stand(&route, RELAY, t0);
+    let host = stalling_host(&account, &clock, &route, t0);
     let (mut runner, _handle) = runner(&host, test_policy());
     let broken = RecoveryUnitState::Broken(RecoveryUnitBreak::NoProgress);
     while account

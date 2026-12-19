@@ -1168,34 +1168,25 @@ async fn unauthenticated_backup_index_never_condemns_or_deletes_blobs() {
     );
 }
 
-/// Partial relay discovery (`any_complete` only, where one relay completes empty
-/// while another holding the active pointer does not complete) must fail the pass
-/// without deleting live blobs, condemning blobs, or publishing a truncated pointer.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn partial_relay_discovery_never_condemns_deletes_or_truncates_pointer() {
-    let blossom = local_blossom();
-    let (mut devices, _chat, words) = lone_writer(&blossom).await;
-    devices.phone.drive_backup_pass().await;
-    let first = pointer(&devices.relay, &words.public).remove(0);
-    let live_blobs = held(&blossom);
-    // Condemn one of the live backup's blobs as if an older pass queued it:
-    // on an authoritative pointer listing `first`, it would be spared, whereas
-    // an empty partial view would have deleted it!
-    let live_blob_hash = first.head.sha256.clone();
+fn condemn_live_head(
+    devices: &Devices,
+    first: &PointerEntry,
+    words: &Words,
+    blossom: &LocalBlossom,
+) {
     let live_backup_id: [u8; 16] = hex::decode(&first.id).unwrap().try_into().unwrap();
     storage(&devices.phone_app)
         .condemn_backup_blobs(
             &words.public,
             &live_backup_id,
-            &[(live_blob_hash.clone(), blossom.url.clone())],
+            &[(first.head.sha256.clone(), blossom.url.clone())],
             1,
             0,
         )
         .unwrap();
-    // Age the live pointer so a pass would also try to write and publish a new
-    // pointer if it accepted the empty partial view.
-    age_backups(&devices.phone, &devices.relay, &words.public, 2 * DAY).await;
+}
 
+fn remember_partial_discovery_relays(devices: &Devices) {
     let account = devices.phone_app.account_home().account("alice").unwrap();
     let directory = devices.phone_app.directory();
     let mut entry = directory
@@ -1209,6 +1200,27 @@ async fn partial_relay_discovery_never_condemns_deletes_or_truncates_pointer() {
     ];
     entry.relay_lists.refresh();
     directory.save_directory_entry_for_test(&entry).unwrap();
+}
+
+/// Partial relay discovery (`any_complete` only, where one relay completes empty
+/// while another holding the active pointer does not complete) must fail the pass
+/// without deleting live blobs, condemning blobs, or publishing a truncated pointer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn partial_relay_discovery_never_condemns_deletes_or_truncates_pointer() {
+    let blossom = local_blossom();
+    let (mut devices, _chat, words) = lone_writer(&blossom).await;
+    devices.phone.drive_backup_pass().await;
+    let first = pointer(&devices.relay, &words.public).remove(0);
+    let live_blobs = held(&blossom);
+    // Condemn one of the live backup's blobs as if an older pass queued it:
+    // on an authoritative pointer listing `first`, it would be spared, whereas
+    // an empty partial view would have deleted it!
+    condemn_live_head(&devices, &first, &words, &blossom);
+    // Age the live pointer so a pass would also try to write and publish a new
+    // pointer if it accepted the empty partial view.
+    age_backups(&devices.phone, &devices.relay, &words.public, 2 * DAY).await;
+
+    remember_partial_discovery_relays(&devices);
 
     devices.phone.app.inner_mut().relay_plane =
         MarmotRelayPlane::new_with_directory_fetcher_for_test(
@@ -1290,16 +1302,7 @@ async fn failed_backup_discovery_honors_retry_backoff_with_due_condemned_blobs()
     let (mut devices, _chat, words) = lone_writer(&blossom).await;
     devices.phone.drive_backup_pass().await;
     let first = pointer(&devices.relay, &words.public).remove(0);
-    let live_backup_id: [u8; 16] = hex::decode(&first.id).unwrap().try_into().unwrap();
-    storage(&devices.phone_app)
-        .condemn_backup_blobs(
-            &words.public,
-            &live_backup_id,
-            &[(first.head.sha256.clone(), blossom.url.clone())],
-            1,
-            0,
-        )
-        .unwrap();
+    condemn_live_head(&devices, &first, &words, &blossom);
 
     // First verify normal succeeded schedule (failed_passes == 0) keeps due-delete
     // wakeups and admission working while next_pass_at is far in the future.
@@ -1319,19 +1322,7 @@ async fn failed_backup_discovery_honors_retry_backoff_with_due_condemned_blobs()
         "normal succeeded schedule must still admit due-delete passes"
     );
 
-    let account = devices.phone_app.account_home().account("alice").unwrap();
-    let directory = devices.phone_app.directory();
-    let mut entry = directory
-        .directory_entry_for_account_id(&account.account_id_hex)
-        .unwrap()
-        .unwrap_or_else(|| directory.empty_directory_record_for_test(&account.account_id_hex));
-    entry.relay_lists.nip65.created_at = unix_now_seconds();
-    entry.relay_lists.nip65.relays = vec![
-        "wss://completed-empty.example".into(),
-        "wss://unfinished-pointer.example".into(),
-    ];
-    entry.relay_lists.refresh();
-    directory.save_directory_entry_for_test(&entry).unwrap();
+    remember_partial_discovery_relays(&devices);
 
     let fetches = Arc::new(AtomicUsize::new(0));
     let failing_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(

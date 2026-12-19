@@ -12,14 +12,8 @@ fn app_with_event_limits(
     app_with_config_and_event_limits(dir, relay, limits, MarmotAppConfig::white_noise())
 }
 
-/// [`app_with_event_limits`] built from `config`.
-fn app_with_config_and_event_limits(
-    dir: &tempfile::TempDir,
-    relay: Arc<ScriptedPushRelayClient>,
-    limits: &[(&str, u64)],
-    config: MarmotAppConfig,
-) -> MarmotApp {
-    let deployment = MarmotDeployment {
+fn deployment_with_event_limits(limits: &[(&str, u64)]) -> MarmotDeployment {
+    MarmotDeployment {
         // Clearing media endpoints keeps > 64 KiB founding creates inline and
         // offline for the fixture boundary checks instead of uploading
         // ratchet-tree blobs to White Noise's live Blossom servers (#3516).
@@ -32,7 +26,17 @@ fn app_with_config_and_event_limits(
             })
             .collect(),
         ..MarmotDeployment::white_noise()
-    };
+    }
+}
+
+/// [`app_with_event_limits`] built from `config`.
+fn app_with_config_and_event_limits(
+    dir: &tempfile::TempDir,
+    relay: Arc<ScriptedPushRelayClient>,
+    limits: &[(&str, u64)],
+    config: MarmotAppConfig,
+) -> MarmotApp {
+    let deployment = deployment_with_event_limits(limits);
     MarmotApp::with_relays_and_config(
         dir.path(),
         vec!["wss://relay.example".into()],
@@ -643,20 +647,7 @@ fn queueing_app_with_event_limits(
     limits: &[(&str, u64)],
     quiescence_ms: u64,
 ) -> MarmotApp {
-    let deployment = MarmotDeployment {
-        // Clearing media endpoints keeps > 64 KiB founding creates inline and
-        // offline for the fixture boundary checks instead of uploading
-        // ratchet-tree blobs to White Noise's live Blossom servers (#3516).
-        new_group_media_endpoints: Vec::new(),
-        relay_event_limits: limits
-            .iter()
-            .map(|(relay, max_event_bytes)| RelayEventLimit {
-                relay: (*relay).to_owned(),
-                max_event_bytes: *max_event_bytes,
-            })
-            .collect(),
-        ..MarmotDeployment::white_noise()
-    };
+    let deployment = deployment_with_event_limits(limits);
     MarmotApp::with_relay_and_config(
         dir.path(),
         "wss://relay.example",

@@ -443,32 +443,12 @@ fn sign_key_package_publication(
     created_at: u64,
     inbox_relay: &str,
 ) -> NostrTransportEvent {
-    let metadata = key_package_metadata(&kp).unwrap();
-    let unsigned = NostrKeyPackagePublication {
-        client_name: None,
-        account_id: MemberId::new(hex::decode(account_id_hex).unwrap()),
-        key_package: kp,
-        key_package_slot_id: slot_id.to_owned(),
-        key_package_ref: metadata.key_package_ref_hex,
-        mls_ciphersuite: format!("0x{:04x}", metadata.ciphersuite),
-        mls_extensions: metadata
-            .mls_extensions
-            .iter()
-            .map(|id| format!("0x{id:04x}"))
-            .collect(),
-        mls_proposals: metadata
-            .mls_proposals
-            .iter()
-            .map(|id| format!("0x{id:04x}"))
-            .collect(),
-        app_components: metadata
-            .app_components
-            .iter()
-            .filter(|id| **id >= PRIVATE_USE_APP_COMPONENT_ID_START)
-            .map(|id| format!("0x{id:04x}"))
-            .collect(),
-        publish_endpoints: vec![TransportEndpoint(inbox_relay.to_owned())],
-    }
+    let unsigned = package_publication(
+        hex::decode(account_id_hex).unwrap(),
+        kp,
+        slot_id.to_owned(),
+        inbox_relay,
+    )
     .to_event_at(created_at)
     .unwrap();
     let signed = EventBuilder::new(
@@ -1797,44 +1777,80 @@ async fn pq_welcome_442_identity_free_held_sub_bound_isolates_sender_identified_
     );
 }
 
+struct ReinvitePair {
+    alice: AppClient,
+    bob: AppClient,
+    bob_id: String,
+    alice_app: MarmotApp,
+    bob_app: MarmotApp,
+    relay: Arc<ScriptedPushRelayClient>,
+    fetcher: Arc<MemberResolutionDirectoryFetcher>,
+    dirs: (tempfile::TempDir, tempfile::TempDir),
+}
+
+fn reinvite_pair() -> impl std::future::Future<Output = ReinvitePair> {
+    crate::client::boxed(|| async {
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
+
+        let alice_dir = tempfile::tempdir().unwrap();
+        let alice_home = AccountHome::open(alice_dir.path());
+        let alice_acc = alice_home.create_account("alice").unwrap();
+        let alice_id = alice_acc.account_id_hex.clone();
+        let alice_app = app_with_shared_plane(
+            &alice_dir,
+            relay.clone(),
+            fetcher.clone(),
+            MarmotDeployment::neutral(),
+            WelcomeReceivePolicy::Transitional,
+        );
+
+        let bob_dir = tempfile::tempdir().unwrap();
+        let bob_home = AccountHome::open(bob_dir.path());
+        let bob_acc = bob_home.create_account("bob").unwrap();
+        let bob_id = bob_acc.account_id_hex.clone();
+        let bob_app = app_with_shared_plane(
+            &bob_dir,
+            relay.clone(),
+            fetcher.clone(),
+            MarmotDeployment::neutral(),
+            WelcomeReceivePolicy::Transitional,
+        );
+
+        remember_test_member_inbox(&alice_app, &bob_id, "wss://relay.example");
+        remember_test_member_inbox(&bob_app, &alice_id, "wss://relay.example");
+
+        let alice = crate::client::boxed(|| alice_app.client("alice"))
+            .await
+            .unwrap();
+        let bob = crate::client::boxed(|| bob_app.client("bob"))
+            .await
+            .unwrap();
+        ReinvitePair {
+            alice,
+            bob,
+            bob_id,
+            alice_app,
+            bob_app,
+            relay,
+            fetcher,
+            dirs: (alice_dir, bob_dir),
+        }
+    })
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn forget_group_local_rotates_0x8014_key_package_so_post_forget_kind_442_reinvite_joins() {
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
-
-    let alice_dir = tempfile::tempdir().unwrap();
-    let alice_home = AccountHome::open(alice_dir.path());
-    let alice_acc = alice_home.create_account("alice").unwrap();
-    let alice_id = alice_acc.account_id_hex.clone();
-    let alice_app = app_with_shared_plane(
-        &alice_dir,
-        relay.clone(),
-        fetcher.clone(),
-        MarmotDeployment::neutral(),
-        WelcomeReceivePolicy::Transitional,
-    );
-
-    let bob_dir = tempfile::tempdir().unwrap();
-    let bob_home = AccountHome::open(bob_dir.path());
-    let bob_acc = bob_home.create_account("bob").unwrap();
-    let bob_id = bob_acc.account_id_hex.clone();
-    let bob_app = app_with_shared_plane(
-        &bob_dir,
-        relay.clone(),
-        fetcher.clone(),
-        MarmotDeployment::neutral(),
-        WelcomeReceivePolicy::Transitional,
-    );
-
-    remember_test_member_inbox(&alice_app, &bob_id, "wss://relay.example");
-    remember_test_member_inbox(&bob_app, &alice_id, "wss://relay.example");
-
-    let mut alice = crate::client::boxed(|| alice_app.client("alice"))
-        .await
-        .unwrap();
-    let mut bob = crate::client::boxed(|| bob_app.client("bob"))
-        .await
-        .unwrap();
+    let ReinvitePair {
+        mut alice,
+        mut bob,
+        bob_id,
+        alice_app: _alice_app,
+        bob_app,
+        relay,
+        fetcher,
+        dirs: _dirs,
+    } = reinvite_pair().await;
 
     let kp_initial = bob.publish_key_package().await.unwrap();
     sync_directory_from_relay(&relay, &fetcher);
@@ -2085,42 +2101,16 @@ async fn forget_group_local_rotates_0x8014_key_package_so_post_forget_kind_442_r
 #[cfg(feature = "test-policy-overrides")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pq_welcome_readd_system_row_uses_join_time_while_preserving_lower_bound_history_floor() {
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
-
-    let alice_dir = tempfile::tempdir().unwrap();
-    let alice_home = AccountHome::open(alice_dir.path());
-    let alice_acc = alice_home.create_account("alice").unwrap();
-    let alice_id = alice_acc.account_id_hex.clone();
-    let alice_app = app_with_shared_plane(
-        &alice_dir,
-        relay.clone(),
-        fetcher.clone(),
-        MarmotDeployment::neutral(),
-        WelcomeReceivePolicy::Transitional,
-    );
-
-    let bob_dir = tempfile::tempdir().unwrap();
-    let bob_home = AccountHome::open(bob_dir.path());
-    let bob_acc = bob_home.create_account("bob").unwrap();
-    let bob_id = bob_acc.account_id_hex.clone();
-    let bob_app = app_with_shared_plane(
-        &bob_dir,
-        relay.clone(),
-        fetcher.clone(),
-        MarmotDeployment::neutral(),
-        WelcomeReceivePolicy::Transitional,
-    );
-
-    remember_test_member_inbox(&alice_app, &bob_id, "wss://relay.example");
-    remember_test_member_inbox(&bob_app, &alice_id, "wss://relay.example");
-
-    let mut alice = crate::client::boxed(|| alice_app.client("alice"))
-        .await
-        .unwrap();
-    let mut bob = crate::client::boxed(|| bob_app.client("bob"))
-        .await
-        .unwrap();
+    let ReinvitePair {
+        mut alice,
+        mut bob,
+        bob_id,
+        alice_app: _alice_app,
+        bob_app,
+        relay,
+        fetcher,
+        dirs: _dirs,
+    } = reinvite_pair().await;
 
     bob.publish_key_package().await.unwrap();
     sync_directory_from_relay(&relay, &fetcher);
@@ -2767,11 +2757,105 @@ async fn reinit_offer_forget_group_local_workerless_and_strict_pq_policy_for_del
     assert_eq!(wl_storage.stored_key_package_bundles().unwrap().len(), 2);
 }
 
+const REINIT_PQ_SUITE_ID: u16 = 0x0020;
+
+fn reinit_engine(
+    storage: SqliteAccountStorage,
+    identity: Vec<u8>,
+    signer: Arc<CountingExternalSigner>,
+    components: impl IntoIterator<Item = u16>,
+) -> cgka_engine::Engine<SqliteAccountStorage> {
+    use cgka_engine::{EngineBuilder, OsEntropy};
+    use cgka_traits::{DEFAULT_CIPHERSUITE_ID, SystemWallClock, group::ProtocolProfile};
+    use transport_nostr_peeler::NostrMlsPeeler;
+
+    EngineBuilder::new(storage)
+        .identity(identity)
+        .account_identity_proof_signer(signer)
+        .protocol_profile(ProtocolProfile::Current)
+        .feature_registry(app_feature_registry())
+        .supported_ciphersuite_ids([DEFAULT_CIPHERSUITE_ID, REINIT_PQ_SUITE_ID])
+        .supported_app_components(components)
+        .peeler(Box::new(NostrMlsPeeler::new(
+            Arc::new(OsEntropy),
+            Arc::new(SystemWallClock),
+        )))
+        .build()
+        .unwrap()
+}
+
+fn reinit_creator(
+    member: &MemberId,
+    keys: Keys,
+    counters: Arc<SignerCounters>,
+) -> (
+    NostrInboxSealer,
+    SqliteAccountStorage,
+    cgka_engine::Engine<SqliteAccountStorage>,
+) {
+    use cgka_traits::SystemWallClock;
+    use cgka_traits::app_components::{
+        GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID, GROUP_REINIT_COMPONENT_ID,
+        NOSTR_ROUTING_COMPONENT_ID, default_group_components,
+    };
+
+    let alice_signer = Arc::new(CountingExternalSigner { keys, counters });
+    let alice_sealer = NostrInboxSealer::new(
+        Arc::clone(&alice_signer) as Arc<dyn MarmotNostrSigner>,
+        Arc::new(SystemWallClock),
+    );
+    let mut pq_components = default_group_components();
+    pq_components.extend([
+        GROUP_REINIT_COMPONENT_ID,
+        NOSTR_ROUTING_COMPONENT_ID,
+        NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
+        GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
+    ]);
+    let alice_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let engine = reinit_engine(
+        alice_storage.clone(),
+        member.as_slice().to_vec(),
+        alice_signer,
+        pq_components,
+    );
+    (alice_sealer, alice_storage, engine)
+}
+
+fn strict_reinit_recipient(
+    dir: &tempfile::TempDir,
+    config: MarmotAppConfig,
+    relay: &Arc<ScriptedPushRelayClient>,
+    fetcher: &Arc<MemberResolutionDirectoryFetcher>,
+    alice_id: &str,
+) -> (Keys, MemberId, MarmotApp) {
+    use cgka_traits::{DEFAULT_CIPHERSUITE_ID, app_components::GROUP_REINIT_COMPONENT_ID};
+
+    let bob_home = AccountHome::open(dir.path());
+    let bob_acc = bob_home.create_account("bob").unwrap();
+    let bob_keys = bob_home.load_signing_keys("bob").unwrap();
+    let bob_id = bob_acc.account_id_hex.clone();
+    let bob_member = MemberId::new(hex::decode(&bob_id).unwrap());
+    let bob_cfg = config
+        .with_dev_settlement_quiescence_ms(0)
+        .with_allow_loopback_blob_endpoints(true)
+        .with_welcome_receive_policy(WelcomeReceivePolicy::StrictPqOnly)
+        .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, REINIT_PQ_SUITE_ID]);
+    let mut bob_app = MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", bob_cfg)
+        .with_test_relay_client(relay.clone())
+        .with_extra_supported_app_components_for_test([GROUP_REINIT_COMPONENT_ID]);
+    bob_app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
+        None,
+        relay.clone(),
+        fetcher.clone(),
+        false,
+    );
+    remember_test_member_inbox(&bob_app, alice_id, "wss://relay.example");
+    (bob_keys, bob_member, bob_app)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pq_reinit_end_to_end_kind_442_inline_external_deferred_and_fallback() {
-    use cgka_engine::{EngineBuilder, OsEntropy};
     use cgka_traits::CgkaEngine as _;
-    use cgka_traits::DEFAULT_CIPHERSUITE_ID;
     use cgka_traits::SystemWallClock;
     use cgka_traits::app_components::{
         AppComponentData, EncryptedMediaPolicyV2, GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
@@ -2780,12 +2864,10 @@ async fn pq_reinit_end_to_end_kind_442_inline_external_deferred_and_fallback() {
     };
     use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
     use cgka_traits::engine::{CreateGroupRequest, SendIntent, SendResult};
-    use cgka_traits::group::ProtocolProfile;
     use cgka_traits::ingest::IngestOutcome;
     use cgka_traits::peeler::PQ_WELCOME_DELIVERY_KIND_REINIT;
-    use transport_nostr_peeler::{KIND_MARMOT_PQ_WELCOME_RUMOR, NostrMlsPeeler};
 
-    const PQ_SUITE_ID: u16 = 0x0020;
+    const PQ_SUITE_ID: u16 = REINIT_PQ_SUITE_ID;
 
     // Bob's deployment does not list the test Blossom server, while the
     // predecessor group's authenticated `encrypted-media.v2` policy does: he
@@ -2805,61 +2887,18 @@ async fn pq_reinit_end_to_end_kind_442_inline_external_deferred_and_fallback() {
         let alice_id = alice_acc.account_id_hex.clone();
         let alice_member = MemberId::new(hex::decode(&alice_id).unwrap());
         let alice_counters = Arc::new(SignerCounters::default());
-        let alice_signer = Arc::new(CountingExternalSigner {
-            keys: alice_keys.clone(),
-            counters: Arc::clone(&alice_counters),
-        });
-        let alice_sealer = NostrInboxSealer::new(
-            Arc::clone(&alice_signer) as Arc<dyn MarmotNostrSigner>,
-            Arc::new(SystemWallClock),
-        );
-        let mut pq_components = default_group_components();
-        pq_components.extend([
-            GROUP_REINIT_COMPONENT_ID,
-            NOSTR_ROUTING_COMPONENT_ID,
-            NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
-            GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
-        ]);
-        let alice_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-        let mut alice = EngineBuilder::new(alice_storage.clone())
-            .identity(alice_member.as_slice().to_vec())
-            .account_identity_proof_signer(
-                Arc::clone(&alice_signer) as Arc<dyn AccountIdentityProofSigner>
-            )
-            .protocol_profile(ProtocolProfile::Current)
-            .feature_registry(app_feature_registry())
-            .supported_ciphersuite_ids([DEFAULT_CIPHERSUITE_ID, PQ_SUITE_ID])
-            .supported_app_components(pq_components)
-            .peeler(Box::new(NostrMlsPeeler::new(
-                Arc::new(OsEntropy),
-                Arc::new(SystemWallClock),
-            )))
-            .build()
-            .unwrap();
+        let (alice_sealer, alice_storage, mut alice) =
+            reinit_creator(&alice_member, alice_keys, alice_counters.clone());
 
         // Bob (MarmotApp client upgraded with StrictPqOnly, loopback Blossom, 0x0020 + 0x8014).
         let bob_dir = tempfile::tempdir().unwrap();
-        let bob_home = AccountHome::open(bob_dir.path());
-        let bob_acc = bob_home.create_account("bob").unwrap();
-        let bob_keys = bob_home.load_signing_keys("bob").unwrap();
-        let bob_id = bob_acc.account_id_hex.clone();
-        let bob_member = MemberId::new(hex::decode(&bob_id).unwrap());
-        let bob_cfg = MarmotAppConfig::default()
-            .with_dev_settlement_quiescence_ms(0)
-            .with_allow_loopback_blob_endpoints(true)
-            .with_welcome_receive_policy(WelcomeReceivePolicy::StrictPqOnly)
-            .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_SUITE_ID]);
-        let mut bob_app =
-            MarmotApp::with_relay_and_config(bob_dir.path(), "wss://relay.example", bob_cfg)
-                .with_test_relay_client(relay.clone())
-                .with_extra_supported_app_components_for_test([GROUP_REINIT_COMPONENT_ID]);
-        bob_app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
-            None,
-            relay.clone(),
-            fetcher.clone(),
-            false,
+        let (bob_keys, bob_member, bob_app) = strict_reinit_recipient(
+            &bob_dir,
+            MarmotAppConfig::default(),
+            &relay,
+            &fetcher,
+            &alice_id,
         );
-        remember_test_member_inbox(&bob_app, &alice_id, "wss://relay.example");
 
         // Carol (pre-0x8014 legacy peer supporting 0x0020 ReInit without 0x8014 wrap key).
         let carol_dir = tempfile::tempdir().unwrap();
@@ -2879,19 +2918,12 @@ async fn pq_reinit_end_to_end_kind_442_inline_external_deferred_and_fallback() {
             GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
         ]);
         let carol_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-        let mut carol = EngineBuilder::new(carol_storage.clone())
-            .identity(carol_member.as_slice().to_vec())
-            .account_identity_proof_signer(carol_signer)
-            .protocol_profile(ProtocolProfile::Current)
-            .feature_registry(app_feature_registry())
-            .supported_ciphersuite_ids([DEFAULT_CIPHERSUITE_ID, PQ_SUITE_ID])
-            .supported_app_components(legacy_components)
-            .peeler(Box::new(NostrMlsPeeler::new(
-                Arc::new(OsEntropy),
-                Arc::new(SystemWallClock),
-            )))
-            .build()
-            .unwrap();
+        let mut carol = reinit_engine(
+            carol_storage.clone(),
+            carol_member.as_slice().to_vec(),
+            carol_signer,
+            legacy_components,
+        );
         let carol_sealer = NostrInboxSealer::new(Arc::new(carol_keys), Arc::new(SystemWallClock));
 
         let mut bob = crate::client::boxed(|| bob_app.client("bob"))
@@ -2996,19 +3028,12 @@ async fn pq_reinit_end_to_end_kind_442_inline_external_deferred_and_fallback() {
             keys: bob_keys.clone(),
             counters: Arc::new(SignerCounters::default()),
         });
-        let mut bob_tmp = EngineBuilder::new(bob_storage.clone())
-            .identity(bob_member.as_slice().to_vec())
-            .account_identity_proof_signer(bob_signer)
-            .protocol_profile(ProtocolProfile::Current)
-            .feature_registry(app_feature_registry())
-            .supported_ciphersuite_ids([DEFAULT_CIPHERSUITE_ID, PQ_SUITE_ID])
-            .supported_app_components(bob_app.supported_app_component_ids())
-            .peeler(Box::new(NostrMlsPeeler::new(
-                Arc::new(OsEntropy),
-                Arc::new(SystemWallClock),
-            )))
-            .build()
-            .unwrap();
+        let mut bob_tmp = reinit_engine(
+            bob_storage.clone(),
+            bob_member.as_slice().to_vec(),
+            bob_signer,
+            bob_app.supported_app_component_ids(),
+        );
         bob_tmp.hydrate_all_stored_groups().unwrap();
         assert_eq!(
             bob_tmp.ingest(req_msg.clone()).unwrap(),
@@ -3325,8 +3350,6 @@ struct OwedPqReInitPhase2 {
     phase1: cgka_traits::transport::TransportMessage,
 }
 
-const OWED_PHASE2_PQ_SUITE_ID: u16 = 0x0020;
-
 fn owed_pq_reinit_phase2(
     synthetic_members: usize,
 ) -> impl std::future::Future<Output = OwedPqReInitPhase2> {
@@ -3352,7 +3375,6 @@ async fn owed_pq_reinit_phase2_unboxed(
     bob_deploy_endpoints: Vec<String>,
     group_media_endpoints: Vec<String>,
 ) -> OwedPqReInitPhase2 {
-    use cgka_engine::{EngineBuilder, OsEntropy};
     use cgka_traits::CgkaEngine as _;
     use cgka_traits::DEFAULT_CIPHERSUITE_ID;
     use cgka_traits::SystemWallClock;
@@ -3363,11 +3385,9 @@ async fn owed_pq_reinit_phase2_unboxed(
     };
     use cgka_traits::app_event::MarmotAppEvent;
     use cgka_traits::engine::{CreateGroupRequest, SendResult};
-    use cgka_traits::group::ProtocolProfile;
     use cgka_traits::ingest::IngestOutcome;
-    use transport_nostr_peeler::NostrMlsPeeler;
 
-    const PQ_SUITE_ID: u16 = OWED_PHASE2_PQ_SUITE_ID;
+    const PQ_SUITE_ID: u16 = REINIT_PQ_SUITE_ID;
     let synthetic_members_count = synthetic_members;
 
     let relay = Arc::new(ScriptedPushRelayClient::default());
@@ -3393,22 +3413,15 @@ async fn owed_pq_reinit_phase2_unboxed(
         app
     };
     let engine_on = |storage: SqliteAccountStorage, keys: &Keys, components: Vec<u16>| {
-        EngineBuilder::new(storage)
-            .identity(keys.public_key().to_bytes().to_vec())
-            .account_identity_proof_signer(Arc::new(CountingExternalSigner {
+        reinit_engine(
+            storage,
+            keys.public_key().to_bytes().to_vec(),
+            Arc::new(CountingExternalSigner {
                 keys: keys.clone(),
                 counters: Arc::new(SignerCounters::default()),
-            }))
-            .protocol_profile(ProtocolProfile::Current)
-            .feature_registry(app_feature_registry())
-            .supported_ciphersuite_ids([DEFAULT_CIPHERSUITE_ID, PQ_SUITE_ID])
-            .supported_app_components(components)
-            .peeler(Box::new(NostrMlsPeeler::new(
-                Arc::new(OsEntropy),
-                Arc::new(SystemWallClock),
-            )))
-            .build()
-            .unwrap()
+            }),
+            components,
+        )
     };
 
     let alice_dir = tempfile::tempdir().unwrap();
@@ -3618,7 +3631,7 @@ async fn pq_reinit_phase2_over_the_unknown_relay_floor_uploads_the_tree_to_bloss
     use cgka_traits::ratchet_tree_reference::RATCHET_TREE_INLINE_THRESHOLD_BYTES;
     use transport_nostr::COMMIT_SIZE_FLOOR_BYTES;
 
-    const PQ_SUITE_ID: u16 = OWED_PHASE2_PQ_SUITE_ID;
+    const PQ_SUITE_ID: u16 = REINIT_PQ_SUITE_ID;
     let OwedPqReInitPhase2 {
         blossom,
         relay,
@@ -3776,21 +3789,17 @@ async fn a_failed_successor_projection_after_phase_2_is_retried_without_reopenin
 #[cfg(feature = "test-policy-overrides")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reinit_external_tree_holds_untrusted_host_for_consent_and_auto_fetches_trusted_hosts() {
-    use cgka_engine::{EngineBuilder, OsEntropy};
     use cgka_traits::CgkaEngine as _;
-    use cgka_traits::DEFAULT_CIPHERSUITE_ID;
-    use cgka_traits::SystemWallClock;
     use cgka_traits::app_components::{
         AppComponentData, EncryptedMediaPolicyV2, GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
-        GROUP_REINIT_COMPONENT_ID, NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1,
-        default_group_components, encode_encrypted_media_policy_v2, encode_nostr_routing_v1,
+        NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1, encode_encrypted_media_policy_v2,
+        encode_nostr_routing_v1,
     };
     use cgka_traits::app_event::MarmotAppEvent;
     use cgka_traits::engine::{CreateGroupRequest, SendResult};
-    use cgka_traits::group::ProtocolProfile;
     use cgka_traits::ingest::IngestOutcome;
 
-    const PQ_SUITE_ID: u16 = 0x0020;
+    const PQ_SUITE_ID: u16 = REINIT_PQ_SUITE_ID;
 
     #[derive(Clone, Copy, Debug)]
     enum ReInitHostCase {
@@ -3834,64 +3843,19 @@ async fn reinit_external_tree_holds_untrusted_host_for_consent_and_auto_fetches_
         let alice_keys = alice_home.load_signing_keys("alice").unwrap();
         let alice_id = alice_acc.account_id_hex.clone();
         let alice_member = MemberId::new(hex::decode(&alice_id).unwrap());
-        let alice_signer = Arc::new(CountingExternalSigner {
-            keys: alice_keys.clone(),
-            counters: Arc::new(SignerCounters::default()),
-        });
-        let alice_sealer = NostrInboxSealer::new(
-            Arc::clone(&alice_signer) as Arc<dyn MarmotNostrSigner>,
-            Arc::new(SystemWallClock),
+        let (alice_sealer, alice_storage, mut alice) = reinit_creator(
+            &alice_member,
+            alice_keys,
+            Arc::new(SignerCounters::default()),
         );
-        let mut pq_components = default_group_components();
-        pq_components.extend([
-            GROUP_REINIT_COMPONENT_ID,
-            NOSTR_ROUTING_COMPONENT_ID,
-            NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
-            GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
-        ]);
-        let alice_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-        let mut alice = EngineBuilder::new(alice_storage.clone())
-            .identity(alice_member.as_slice().to_vec())
-            .account_identity_proof_signer(
-                Arc::clone(&alice_signer) as Arc<dyn AccountIdentityProofSigner>
-            )
-            .protocol_profile(ProtocolProfile::Current)
-            .feature_registry(app_feature_registry())
-            .supported_ciphersuite_ids([DEFAULT_CIPHERSUITE_ID, PQ_SUITE_ID])
-            .supported_app_components(pq_components)
-            .peeler(Box::new(NostrMlsPeeler::new(
-                Arc::new(OsEntropy),
-                Arc::new(SystemWallClock),
-            )))
-            .build()
-            .unwrap();
 
         let bob_dir = tempfile::tempdir().unwrap();
-        let bob_home = AccountHome::open(bob_dir.path());
-        let bob_acc = bob_home.create_account("bob").unwrap();
-        let bob_keys = bob_home.load_signing_keys("bob").unwrap();
-        let bob_id = bob_acc.account_id_hex.clone();
-        let bob_member = MemberId::new(hex::decode(&bob_id).unwrap());
-        let bob_cfg = MarmotAppConfig::white_noise()
-            .with_deployment(MarmotDeployment {
-                new_group_media_endpoints: vec![deploy_blossom.base_url()],
-                ..MarmotDeployment::white_noise()
-            })
-            .with_dev_settlement_quiescence_ms(0)
-            .with_allow_loopback_blob_endpoints(true)
-            .with_welcome_receive_policy(WelcomeReceivePolicy::StrictPqOnly)
-            .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_SUITE_ID]);
-        let mut bob_app =
-            MarmotApp::with_relay_and_config(bob_dir.path(), "wss://relay.example", bob_cfg)
-                .with_test_relay_client(relay.clone())
-                .with_extra_supported_app_components_for_test([GROUP_REINIT_COMPONENT_ID]);
-        bob_app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
-            None,
-            relay.clone(),
-            fetcher.clone(),
-            false,
-        );
-        remember_test_member_inbox(&bob_app, &alice_id, "wss://relay.example");
+        let bob_cfg = MarmotAppConfig::white_noise().with_deployment(MarmotDeployment {
+            new_group_media_endpoints: vec![deploy_blossom.base_url()],
+            ..MarmotDeployment::white_noise()
+        });
+        let (bob_keys, bob_member, bob_app) =
+            strict_reinit_recipient(&bob_dir, bob_cfg, &relay, &fetcher, &alice_id);
 
         let mut bob = crate::client::boxed(|| bob_app.client("bob"))
             .await
@@ -3982,19 +3946,12 @@ async fn reinit_external_tree_holds_untrusted_host_for_consent_and_auto_fetches_
             keys: bob_keys.clone(),
             counters: Arc::new(SignerCounters::default()),
         });
-        let mut bob_tmp = EngineBuilder::new(bob_storage.clone())
-            .identity(bob_member.as_slice().to_vec())
-            .account_identity_proof_signer(bob_signer)
-            .protocol_profile(ProtocolProfile::Current)
-            .feature_registry(app_feature_registry())
-            .supported_ciphersuite_ids([DEFAULT_CIPHERSUITE_ID, PQ_SUITE_ID])
-            .supported_app_components(bob_app.supported_app_component_ids())
-            .peeler(Box::new(NostrMlsPeeler::new(
-                Arc::new(OsEntropy),
-                Arc::new(SystemWallClock),
-            )))
-            .build()
-            .unwrap();
+        let mut bob_tmp = reinit_engine(
+            bob_storage.clone(),
+            bob_member.as_slice().to_vec(),
+            bob_signer,
+            bob_app.supported_app_component_ids(),
+        );
         bob_tmp.hydrate_all_stored_groups().unwrap();
         assert_eq!(bob_tmp.ingest(req_msg).unwrap(), IngestOutcome::Processed);
         let Some(SendResult::ApplicationMessage {
@@ -4257,7 +4214,7 @@ async fn pq_reinit_phase2_uploads_to_predecessor_group_endpoint_for_cross_deploy
             .successor_group_id;
         assert_eq!(
             alice.runtime.group_ciphersuite_id(&new_gid).unwrap(),
-            OWED_PHASE2_PQ_SUITE_ID
+            REINIT_PQ_SUITE_ID
         );
         let new_gid_hex = hex::encode(new_gid.as_slice());
         assert!(
@@ -4316,7 +4273,7 @@ async fn pq_reinit_phase2_uploads_to_predecessor_group_endpoint_for_cross_deploy
         assert!(!bob_new_group.pending_confirmation);
         assert_eq!(
             bob.runtime.group_ciphersuite_id(&new_gid).unwrap(),
-            OWED_PHASE2_PQ_SUITE_ID
+            REINIT_PQ_SUITE_ID
         );
     }
 }

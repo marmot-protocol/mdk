@@ -177,35 +177,20 @@ async fn opening_after_an_upgrade_to_post_quantum_publishes_the_post_quantum_key
 }
 
 mod pq_suite_selection {
-    use std::collections::{BTreeSet, HashMap};
+    use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
-    use cgka_engine::account_identity_proof::{
-        AccountIdentityProofRequest, AccountIdentityProofSigner, account_identity_proof_component,
-    };
     use cgka_engine::provider::EngineOpenMlsProvider;
     use cgka_traits::DEFAULT_CIPHERSUITE_ID;
-    use cgka_traits::app_components::{
-        ACCOUNT_DEVICES_COMPONENT_ID, ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
-        APP_COMPONENTS_COMPONENT_ID, DeviceSlotId, SAFE_AAD_COMPONENT_ID, derive_suite_slot,
-        encode_components_list,
-    };
-    use cgka_traits::ratchet_tree_reference::RATCHET_TREE_REFERENCE_EXTENSION_TYPE;
-    use cgka_traits::{MemberId, StorageProvider as _, Timestamp};
+    use cgka_traits::StorageProvider as _;
+    use cgka_traits::app_components::{DeviceSlotId, derive_suite_slot};
     use nostr_sdk::prelude::{EventBuilder, FinalizeEvent as _, Keys, Kind, Tag};
-    use openmls::extensions::{AppDataDictionary, AppDataDictionaryExtension, Extension};
-    use openmls::prelude::tls_codec::Serialize as _;
-    use openmls::prelude::{
-        Capabilities, Ciphersuite, CredentialType, CredentialWithKey, ExtensionType, Extensions,
-        KeyPackage as MlsKeyPackage, Lifetime, MlsMessageOut, OpenMlsProvider, ProposalType,
-    };
+    use openmls::prelude::{Ciphersuite, OpenMlsProvider};
     use openmls_basic_credential::SignatureKeyPair;
     use openmls_rust_crypto::OpenMlsRustCrypto;
     use sha2::{Digest, Sha256};
     use storage_sqlite::SqliteAccountStorage;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    use transport_nostr_adapter::NostrKeyPackagePublication;
-    use transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE;
 
     use super::*;
 
@@ -361,22 +346,6 @@ mod pq_suite_selection {
         }
     }
 
-    struct LocalProofSigner(Keys);
-
-    impl AccountIdentityProofSigner for LocalProofSigner {
-        fn sign_account_identity_proof(
-            &self,
-            request: &AccountIdentityProofRequest,
-        ) -> Result<[u8; 64], String> {
-            Ok(request
-                .proof_event()?
-                .finalize(&self.0)
-                .map_err(|err| err.to_string())?
-                .sig
-                .to_bytes())
-        }
-    }
-
     #[expect(
         clippy::too_many_arguments,
         reason = "test KeyPackage builder parameterizes ciphersuite, advertised suites, extensions, and components"
@@ -392,80 +361,15 @@ mod pq_suite_selection {
         with_0xf2e1: bool,
         with_0x800d: bool,
     ) -> KeyPackage {
-        let account_bytes = hex::decode(account_id_hex).unwrap();
-        let proof = account_identity_proof_component(
-            &account_bytes,
-            sig_keys.public(),
+        PackageVariant {
             suite,
-            suite.signature_algorithm(),
-            unix_now_seconds(),
-            &LocalProofSigner(keys.clone()),
-        )
-        .unwrap();
-        let mut advertised: BTreeSet<u16> = supported_components.iter().copied().collect();
-        advertised.remove(&cgka_traits::app_components::NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID);
-        advertised.remove(&cgka_traits::app_components::ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID);
-        advertised.insert(APP_COMPONENTS_COMPONENT_ID);
-        advertised.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID);
-        if with_0x800d {
-            advertised.insert(ACCOUNT_DEVICES_COMPONENT_ID);
-        } else {
-            advertised.remove(&ACCOUNT_DEVICES_COMPONENT_ID);
+            advertised_suites,
+            supported_components,
+            with_0xf2e1,
+            with_0x800d,
+            lifetime_days: 40,
         }
-        let mut dict = AppDataDictionary::new();
-        dict.insert(
-            APP_COMPONENTS_COMPONENT_ID,
-            encode_components_list(&advertised),
-        );
-        dict.insert(
-            SAFE_AAD_COMPONENT_ID,
-            encode_components_list(&BTreeSet::new()),
-        );
-        dict.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, proof);
-        let leaf_extensions = Extensions::from_vec(vec![Extension::AppDataDictionary(
-            AppDataDictionaryExtension::new(dict),
-        )])
-        .unwrap();
-
-        let mut supported_ext = vec![
-            ExtensionType::AppDataDictionary,
-            ExtensionType::Unknown(0xF2D1),
-        ];
-        if with_0xf2e1 {
-            supported_ext.push(ExtensionType::Unknown(
-                RATCHET_TREE_REFERENCE_EXTENSION_TYPE,
-            ));
-        }
-        supported_ext.sort();
-        supported_ext.dedup();
-        let capabilities = Capabilities::new(
-            None,
-            Some(advertised_suites),
-            Some(&supported_ext),
-            Some(&[ProposalType::AppDataUpdate, ProposalType::from(10)]),
-            Some(&[CredentialType::Basic]),
-        );
-        let credential = openmls::prelude::BasicCredential::new(account_bytes);
-        let bundle = MlsKeyPackage::builder()
-            .key_package_lifetime(Lifetime::new(40 * 24 * 60 * 60))
-            .leaf_node_capabilities(capabilities)
-            .leaf_node_extensions(leaf_extensions)
-            .mark_as_last_resort()
-            .build(
-                suite,
-                provider,
-                &sig_keys.signer(provider.crypto()),
-                CredentialWithKey {
-                    credential: credential.into(),
-                    signature_key: sig_keys.public().into(),
-                },
-            )
-            .unwrap();
-        let kp_bytes = MlsMessageOut::from(bundle.key_package().clone())
-            .tls_serialize_detached()
-            .unwrap();
-        KeyPackage::new(kp_bytes)
-            .with_protocol_profile(cgka_traits::group::ProtocolProfile::Current)
+        .build(keys, account_id_hex, provider, sig_keys)
     }
 
     fn sign_kp_event(
@@ -476,37 +380,11 @@ mod pq_suite_selection {
         created_at: u64,
         publish_relay: &str,
     ) -> NostrTransportEvent {
-        use cgka_traits::app_components::PRIVATE_USE_APP_COMPONENT_ID_START;
         use nostr_sdk::prelude::Timestamp as NostrTimestamp;
 
         let account_bytes = hex::decode(account_id_hex).unwrap();
-        let meta = marmot_session::key_package_metadata(kp).unwrap();
-        let publication = NostrKeyPackagePublication {
-            client_name: None,
-            account_id: MemberId::new(account_bytes),
-            key_package: kp.clone(),
-            key_package_slot_id: hex::encode(slot),
-            key_package_ref: meta.key_package_ref_hex,
-            mls_ciphersuite: format!("0x{:04x}", meta.ciphersuite),
-            mls_extensions: meta
-                .mls_extensions
-                .iter()
-                .map(|id| format!("0x{id:04x}"))
-                .collect(),
-            mls_proposals: meta
-                .mls_proposals
-                .iter()
-                .map(|id| format!("0x{id:04x}"))
-                .collect(),
-            app_components: meta
-                .app_components
-                .iter()
-                .copied()
-                .filter(|id| *id >= PRIVATE_USE_APP_COMPONENT_ID_START)
-                .map(|id| format!("0x{id:04x}"))
-                .collect(),
-            publish_endpoints: vec![TransportEndpoint(publish_relay.into())],
-        };
+        let publication =
+            package_publication(account_bytes, kp.clone(), hex::encode(slot), publish_relay);
         let unsigned = publication.to_event_at(created_at).unwrap();
         let signed = EventBuilder::new(Kind::from(unsigned.kind as u16), unsigned.content)
             .tags(
@@ -609,45 +487,6 @@ mod pq_suite_selection {
                 acct_hex
             })
             .collect()
-    }
-
-    async fn deliver_to(client: &mut AppClient, relay: &ScriptedPushRelayClient) {
-        let events = relay.published_events.lock().unwrap().clone();
-        let account = client
-            .app
-            .account_home()
-            .account(&client.state.label)
-            .unwrap();
-        for event in &events {
-            let plane = match event.kind {
-                1059 if event.tags.iter().any(|tag| {
-                    tag.first().is_some_and(|v| v == "p")
-                        && tag.get(1) == Some(&account.account_id_hex)
-                }) =>
-                {
-                    cgka_traits::TransportDeliveryPlane::AccountInbox
-                }
-                KIND_MARMOT_GROUP_MESSAGE => cgka_traits::TransportDeliveryPlane::Group,
-                _ => continue,
-            };
-            client
-                .ingest_received_delivery(cgka_traits::TransportDelivery {
-                    account_id: MemberId::new(hex::decode(&account.account_id_hex).unwrap()),
-                    group_id_hint: None,
-                    message: event.to_transport_message().unwrap(),
-                    received_at: Timestamp(unix_now_seconds()),
-                    source: cgka_traits::TransportDeliverySource {
-                        transport: cgka_traits::transport::TransportSource("nostr".into()),
-                        plane,
-                        endpoint: None,
-                        subscription_id: None,
-                        wire: None,
-                    },
-                })
-                .await
-                .unwrap();
-        }
-        let _ = client.sync().await;
     }
 
     /// Run `client`'s convergence passes for `gid`, as its worker's timer
