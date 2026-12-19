@@ -51,6 +51,89 @@ class PrTrailerTests(unittest.TestCase):
         git(repo, "commit", "-m", message)
         return git(repo, "rev-parse", "HEAD")
 
+    def test_master_update_cannot_borrow_evidence_from_base(self) -> None:
+        tmp, repo, _ = self.make_repo()
+        self.addCleanup(tmp.cleanup)
+        first = self.commit_file(repo, "file", "base", "Base\n\nRelease-Impact: minor")
+        self.commit_file(repo, "file", "newer", "Advance master")
+        git(repo, "switch", "-c", "topic", first)
+        git(repo, "merge", "--no-ff", "master", "-m", "Merge branch 'master' into topic")
+        impact, errors = trailers.validate_range(repo, "master", "HEAD")
+        self.assertIsNone(impact)
+        self.assertTrue(any("missing required trailer 'Release-Impact:'" in e for e in errors))
+
+    def test_master_update_requires_clean_merge_and_pr_side_trailers(self) -> None:
+        subject = "Merge branch 'master' into topic"
+        evidence = "\n\nLocal-Checks: cargo test\nLocal-Review: human\nRelease-Impact: patch"
+        for case in ("unrelated", "conflict", "missing", "duplicate", "ordinary"):
+            with self.subTest(case=case):
+                tmp, repo, base = self.make_repo()
+                self.addCleanup(tmp.cleanup)
+                git(repo, "switch", "-c", "topic")
+                message = "Change" + ("" if case == "missing" else evidence)
+                if case == "duplicate":
+                    message += "\nRelease-Impact: none"
+                self.commit_file(repo, "work", "topic", message)
+                git(repo, "switch", "master")
+                path = "work" if case == "conflict" else "other"
+                upstream = self.commit_file(repo, path, "upstream", "Base" + evidence)
+                git(repo, "switch", "topic")
+                if case == "ordinary":
+                    git(repo, "commit", "--allow-empty", "-m", subject)
+                elif case == "conflict":
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        git(repo, "merge", "master", "-m", subject)
+                    self.commit_file(repo, "work", "resolution", subject)
+                else:
+                    git(repo, "merge", "master", "-m", subject)
+                _, errors = trailers.validate_range(repo, base if case == "unrelated" else upstream, "HEAD")
+                if case == "duplicate":
+                    self.assertIn("duplicate trailer 'Release-Impact'", errors)
+                else:
+                    self.assertIn("missing required trailer 'Local-Checks:' on PR commit", errors)
+
+    def test_clean_master_merge_uses_pr_parent_evidence(self) -> None:
+        tmp, repo, _ = self.make_repo()
+        self.addCleanup(tmp.cleanup)
+        self.commit_file(repo, "Cargo.toml", '[workspace]\nmembers = ["crates/app"]\n', "Workspace")
+        git(repo, "switch", "-c", "topic")
+        evidence = "Local-Checks: just dependents-nextest\nLocal-Review: human\nRelease-Impact: patch"
+        self.commit_file(repo, "crates/app/src/lib.rs", "pub fn f() {}", "Change\n\n" + evidence)
+        git(repo, "switch", "master")
+        self.commit_file(repo, "other", "upstream", "Base\n\nRelease-Impact: minor")
+        git(repo, "switch", "topic")
+        subject = "Merge branch 'master' into topic"
+        git(repo, "merge", "master", "-m", subject)
+        self.assertEqual(trailers.validate_range(repo, "master", "HEAD"), ("patch", []))
+        self.assertEqual(trailers.validate_dependents_tests(repo, "master", "HEAD"), [])
+
+        git(repo, "switch", "master")
+        self.commit_file(repo, "other", "again", "Advance master")
+        git(repo, "switch", "topic")
+        git(repo, "merge", "master", "-m", subject)
+        self.assertEqual(trailers.validate_range(repo, "master", "HEAD"), ("patch", []))
+        self.assertEqual(trailers.validate_dependents_tests(repo, "master", "HEAD"), [])
+
+        git(repo, "commit", "--amend", "-m", subject + "\n\nRelease-Impact: minor")
+        impact, errors = trailers.validate_range(repo, "master", "HEAD")
+        self.assertEqual(impact, "minor")
+        self.assertIn("missing required trailer 'Local-Checks:' on PR commit", errors)
+        self.assertIn("just dependents-nextest", trailers.validate_dependents_tests(repo, "master", "HEAD")[0])
+
+        (repo / "other").write_text("unreviewed", encoding="utf-8")
+        git(repo, "commit", "-a", "--amend", "-m", subject)
+        self.assertIn("missing required trailer 'Local-Review:' on PR commit",
+                      trailers.validate_range(repo, "master", "HEAD")[1])
+
+    def test_landed_squash_with_master_update_keeps_release_impact(self) -> None:
+        message = ("Feature (#1)\n\n* Change\n\nLocal-Checks: cargo test\nLocal-Review: human\n"
+                   "Release-Impact: patch\n\n* Merge branch 'master' into topic\n\n"
+                   "---------\n\nCo-authored-by: Author <a@example.org>\n")
+        self.assertEqual(trailers.extract_landed_trailers(message)[0].get("release-impact"), "patch")
+        without_footer = message.split("---------")[0]
+        repeated = without_footer + "* Merge branch 'master' into topic"
+        self.assertEqual(trailers.extract_landed_trailers(repeated)[0].get("release-impact"), "patch")
+
     def test_valid_cross_model_human_exempt_folded_and_coauthored_trailers(self) -> None:
         cases = [
             (

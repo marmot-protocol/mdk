@@ -2,7 +2,7 @@
 """Validate commit trailers and changelog consistency for pull requests.
 
 Every change targeting master records three trailers in the final Git trailer
-block of its tip commit:
+block of its tip commit (the PR parent for a clean master update):
 
     Local-Checks: cargo fmt, clippy -p <crate>, nextest <area>, smoke
     Local-Review: claude + codex merge @ <short-sha>
@@ -16,7 +16,7 @@ Landed-commit contract (for Stage 3 release tooling reading `master`):
   - `extract_landed_trailers(message)` parses the final Git trailer block via
     `git interpret-trailers --parse --unfold` and strips a trailing GitHub
     `---------` trailer footer when needed, recovering the tip commit's
-    attestation without reading earlier commits in the squash body.
+    attestation after ignoring trailing master update bullets.
 
 PR cross-checks (against the branch's merge-base with `base`):
   - A change to a Rust workspace crate (or a shared build input) requires
@@ -261,25 +261,52 @@ def strip_github_squash_footer(message: str) -> str | None:
     return "\n".join(lines[:sep_idx]).rstrip() + "\n"
 
 
-def extract_landed_trailers(message: str) -> tuple[dict[str, str], list[str]]:
-    """Extract MDK trailers from a landed commit message on `master`.
+MASTER_UPDATE = re.compile(r"Merge branch 'master' into \S+")
 
-    Handles single-commit squash messages, multi-commit `COMMIT_MESSAGES`
-    squashes where the tip commit sits at the end, and multi-commit squashes
-    where GitHub appends a `---------` co-author footer after the tip commit.
-    """
+
+def pr_trailers(root: Path, base: str, head: str) -> tuple[dict[str, str], list[str]]:
+    message = git(root, "show", "-s", "--format=%B", head)
+    while MASTER_UPDATE.fullmatch(message.rstrip()):
+        tree, *parents = git(root, "show", "-s", "--format=%T %P", head).split()
+        if len(parents) != 2:
+            break
+        first, upstream = parents
+        if git(root, "rev-list", "-1", f"{base}..{upstream}").strip():
+            break
+        if not git(root, "rev-list", "-1", f"{base}..{first}").strip():
+            break
+        try:
+            merged = git(root, "merge-tree", "--write-tree", first, upstream)
+        except subprocess.CalledProcessError as exc:
+            if exc.returncode == 1:
+                break
+            raise
+        if merged.splitlines()[0] != tree:
+            break
+        head = first
+        message = git(root, "show", "-s", "--format=%B", head)
+    return parse_trailers(message)
+
+
+def extract_landed_trailers(message: str) -> tuple[dict[str, str], list[str]]:
+    """Read the final trailer block before GitHub's footer and master update bullets."""
     trailers, errors = parse_trailers(message)
-    if any(key in trailers for key in MDK_TRAILER_KEYS):
+    if MDK_TRAILER_KEYS.intersection(trailers):
         return trailers, errors
-    prefix = strip_github_squash_footer(message)
-    if prefix is not None:
-        return parse_trailers(prefix)
+    body = strip_github_squash_footer(message) or message
+    while True:
+        before, separator, last = body.rstrip().rpartition("\n\n* ")
+        if not separator or not MASTER_UPDATE.fullmatch(last):
+            break
+        body = before
+    if body != message:
+        return parse_trailers(body)
     return trailers, errors
 
 
 def validate_local_checks(value: str | None) -> list[str]:
     if value is None:
-        return ["missing required trailer 'Local-Checks:' on tip commit"]
+        return ["missing required trailer 'Local-Checks:' on PR commit"]
     if value.strip().lower() in PLACEHOLDER_VALUES:
         return [f"invalid 'Local-Checks:' value {value!r}; list the commands run locally"]
     return []
@@ -287,7 +314,7 @@ def validate_local_checks(value: str | None) -> list[str]:
 
 def validate_local_review(value: str | None) -> list[str]:
     if value is None:
-        return ["missing required trailer 'Local-Review:' on tip commit"]
+        return ["missing required trailer 'Local-Review:' on PR commit"]
     stripped = value.strip()
     if stripped.lower() in PLACEHOLDER_VALUES:
         return [
@@ -316,7 +343,7 @@ def validate_local_review(value: str | None) -> list[str]:
 def validate_release_impact(value: str | None) -> tuple[str | None, list[str]]:
     if value is None:
         return None, [
-            "missing required trailer 'Release-Impact:' on tip commit "
+            "missing required trailer 'Release-Impact:' on PR commit "
             f"(expected one of: {', '.join(VALID_IMPACTS)})"
         ]
     stripped = value.strip()
@@ -334,9 +361,7 @@ def validate_range(root: Path, base: str, head: str) -> tuple[str | None, list[s
     if not revs:
         return None, [f"no commits found in range {base}..{head}"]
 
-    tip_sha = revs[-1]
-    tip_msg = git(root, "show", "-s", "--format=%B", tip_sha)
-    trailers, errors = parse_trailers(tip_msg)
+    trailers, errors = pr_trailers(root, base, head)
 
     errors.extend(validate_local_checks(trailers.get("local-checks")))
     errors.extend(validate_local_review(trailers.get("local-review")))
@@ -392,8 +417,7 @@ def validate_dependents_tests(root: Path, base: str, head: str) -> list[str]:
     files = [f for f in git(root, "diff", "--no-renames", "--name-only", "-z", f"{base}...{head}").split("\0") if f]
     if not changed_packages(files, crates):
         return []
-    tip = git(root, "rev-list", "-1", head).strip()
-    tip_trailers, _ = parse_trailers(git(root, "show", "-s", "--format=%B", tip))
+    tip_trailers, _ = pr_trailers(root, base, head)
     checks = tip_trailers.get("local-checks") or ""
     if DEPENDENTS_EVIDENCE in checks:
         return []
