@@ -2015,11 +2015,18 @@ impl DirectoryRelayFetcher for NostrSdkDirectoryRelayFetcher {
             };
             if request.verify_inbox {
                 let evidence = signed.then(|| auth_evidence(&mut auth_replies, &auth_signed));
-                return verified_inbox_answer(
+                let answer = verified_inbox_answer(
                     &result,
                     evidence,
                     signing.load(Ordering::Relaxed) == SIGNATURE_PENDING,
                 );
+                return match answer {
+                    Err(cause) if preserve_partial => {
+                        collect_verified(&mut records);
+                        Err(DirectoryInspectionError::partial(records, cause))
+                    }
+                    other => other,
+                };
             }
             match &result.end {
                 FiniteEnd::Eose if !result.auth && !result.more => {

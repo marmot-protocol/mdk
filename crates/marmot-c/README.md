@@ -68,22 +68,34 @@ subscription rules below.
 ## Account relay health
 
 `marmot_account_relay_health` follows the [shared relay health
-contract](../marmot-uniffi/README.md#account-relay-health), including the condition for each warning. It blocks the
-calling thread for a local read and never dials. It returns an owned `MarmotAccountRelayHealth`; release the whole
-result with `marmot_account_relay_health_free`. `falls_back_to_defaults` on its own says nothing about invitations; the
-warnings do. Read a row's `fault` only when `has_fault` is true and `highest_severity` only when `has_highest_severity`
-is true. `roles` and `actions` are arrays of their enums with explicit lengths. `MARMOT_EVENT_RELAY_HEALTH_CHANGED` says
-to read it again, carries no relays, and comes only from a running account worker, so also read it when the account
-starts and when the relay screen opens. For `NoAllowedInboxRelay`, remove the refused entries and add an allowed relay
-in one `marmot_set_account_inbox_relays` call, since an empty inbox list is rejected. Later versions append values to
+contract](../marmot-uniffi/README.md#account-relay-health), including the condition for each warning, persisted
+reachability observations and warning dismissals. It blocks the calling thread for a local read and never dials. It
+returns an owned `MarmotAccountRelayHealth`; release the whole result with `marmot_account_relay_health_free`.
+`falls_back_to_defaults` on its own says nothing about invitations; the warnings do. Read optional fields only when
+their matching presence flag is true: `has_fault` / `fault`, `has_checked_at_unix` / `checked_at_unix`,
+`has_last_healthy_unix` / `last_healthy_unix`, `has_unhealthy_since_unix` / `unhealthy_since_unix` on rows;
+`has_observed_value` / `observed_value`, `has_recommended_value` / `recommended_value`, and
+`has_dismissed_until_unix` / `dismissed_until_unix` on warnings (alongside `affected_relays_fingerprint`); and
+`has_highest_severity` / `highest_severity` and `has_active_highest_severity` / `active_highest_severity` on the root
+record. `roles` and `actions` are arrays of their enums with explicit lengths. `MARMOT_EVENT_RELAY_HEALTH_CHANGED` says
+to read it again and carries no relays; also read it when the account starts and when the relay screen opens. For
+`NoAllowedInboxRelay` and `AllInboxRelaysUnreachable`, remove the broken entries and add an allowed relay in one
+`marmot_set_account_inbox_relays` call, since an empty inbox list is rejected. Later versions append values to
 `MarmotRelayWarningKind`, `MarmotRelayHealthFault`, `MarmotRelayRepairAction`, `MarmotRelayRole` and
 `MarmotRelayHealthState`: keep a default case.
 
-`marmot_check_account_relays` runs the shared [inbox check](../marmot-uniffi/README.md#inbox-checks) and writes the
-account's relay health after it, freed with `marmot_account_relay_health_free`. It blocks the calling thread for up to
-about 15 seconds, so keep it off the UI thread. While a check of the account runs it returns
-`MARMOT_STATUS_RELAY_CHECK_RUNNING` at once; without a running account worker it fails and dials nothing. Read a row's `checked_at_unix` only when `has_checked_at_unix` is true; `checking` says a check
-of it is running.
+`marmot_check_account_relays` runs the shared [relay check](../marmot-uniffi/README.md#inbox-checks) across allowed
+inbox and NIP-65 relays and writes the account's relay health after it, freed with `marmot_account_relay_health_free`.
+It blocks the calling thread for up to about 15 seconds, so keep it off the UI thread. While a check of the account runs
+it returns `MARMOT_STATUS_RELAY_CHECK_RUNNING` at once; without a running account worker it fails and dials nothing.
+`checking` says a check of that row is running.
+
+`marmot_dismiss_relay_warning` and `marmot_clear_dismissed_relay_warnings` follow the shared [warning
+dismissals](../marmot-uniffi/README.md#warning-dismissals) contract. `kind` is a `uint32_t` discriminant matching
+`MarmotRelayWarningKind` (out-of-range values return `MARMOT_STATUS_INVALID_ARGUMENT`, and `Critical` warnings return
+`MARMOT_STATUS_RELAY_WARNING_NOT_DISMISSIBLE`), and `affected_relays_fingerprint` is the warning's token from
+`MarmotAccountRelayWarning`. Both block the calling thread for local cache persistence and write an owned
+`MarmotAccountRelayHealth` freed with `marmot_account_relay_health_free`.
 
 
 ## Direct-follow availability

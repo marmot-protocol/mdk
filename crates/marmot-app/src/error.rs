@@ -516,6 +516,10 @@ pub enum AppError {
     /// being checked) and ask again once that check ends.
     #[error("a relay check of this account is already running")]
     RelayCheckRunning,
+    /// Critical relay warnings cannot be dismissed or snoozed; resolve the
+    /// underlying broken inbox configuration instead.
+    #[error("critical relay warnings cannot be dismissed")]
+    RelayWarningNotDismissible,
     #[error("no matching reaction by this account to retract")]
     ReactionNotFound,
     #[error("transport event stream closed")]
@@ -922,6 +926,7 @@ impl AppError {
             Self::AttachmentAccountSignedOut => "attachment_account_signed_out",
             Self::RuntimeStopping => "runtime_stopping",
             Self::RelayCheckRunning => "relay_check_running",
+            Self::RelayWarningNotDismissible => "relay_warning_not_dismissible",
             Self::ReactionNotFound => "reaction_not_found",
             Self::TransportClosed => "transport_closed",
         }

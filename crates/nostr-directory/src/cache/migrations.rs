@@ -41,6 +41,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "0006_follow_availability_ciphersuite",
         apply: version_6,
     },
+    Migration {
+        version: 7,
+        name: "0007_relay_health_persistence",
+        apply: version_7,
+    },
 ];
 
 const VERSION_1_SQL: &str = include_str!("v1.sql");
@@ -49,6 +54,7 @@ const VERSION_3_SQL: &str = include_str!("v3.sql");
 const VERSION_4_SQL: &str = include_str!("v4.sql");
 const VERSION_5_SQL: &str = include_str!("v5.sql");
 const VERSION_6_SQL: &str = include_str!("v6.sql");
+const VERSION_7_SQL: &str = include_str!("v7.sql");
 
 /// Open the cache's independent migration domain without exposing stored values.
 pub(super) fn run_all(conn: &mut Connection) -> Result<(), DirectoryError> {
@@ -180,6 +186,11 @@ fn version_5(tx: &Transaction<'_>) -> Result<(), DirectoryError> {
 
 fn version_6(tx: &Transaction<'_>) -> Result<(), DirectoryError> {
     tx.execute_batch(VERSION_6_SQL)?;
+    Ok(())
+}
+
+fn version_7(tx: &Transaction<'_>) -> Result<(), DirectoryError> {
+    tx.execute_batch(VERSION_7_SQL)?;
     Ok(())
 }
 
@@ -443,7 +454,12 @@ mod tests {
             },
             Migration {
                 version: 7,
-                name: "0007_test",
+                name: MIGRATIONS[6].name,
+                apply: version_7,
+            },
+            Migration {
+                version: 8,
+                name: "0008_test",
                 apply: |tx| {
                     tx.execute_batch(
                         "CREATE TABLE rollback_probe (value INTEGER);
@@ -472,7 +488,32 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(count, 6);
+        assert_eq!(count, 7);
+    }
+
+    #[test]
+    fn migration_v7_creates_relay_health_tables_preserving_existing_rows() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run(&mut conn, &MIGRATIONS[..6]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO follow_availability
+                 (follow_account_id_hex, state, checked_at, fresh_until, key_package_event_id, key_package_id, key_package_created_at, source, evidence_revision, updated_at, key_package_ciphersuite)
+             VALUES ('bb', 'ready', 100, 200, 'ev', 'slot', 90, 1, 0, 100, 1);",
+        )
+        .unwrap();
+
+        run_all(&mut conn).unwrap();
+
+        assert!(DirectoryCache::table_exists_locked(&conn, "relay_health_observations").unwrap());
+        assert!(DirectoryCache::table_exists_locked(&conn, "relay_warning_dismissals").unwrap());
+        let state: String = conn
+            .query_row(
+                "SELECT state FROM follow_availability WHERE follow_account_id_hex = 'bb'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "ready");
     }
 
     #[test]

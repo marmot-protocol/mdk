@@ -27,6 +27,8 @@ enum Script {
     /// Never answer the inbox check's REQ (kind 1059, limit 1); answer any
     /// other REQ with EOSE.
     HoldsCheck,
+    /// Close every REQ with `error: temporarily unavailable` and zero records.
+    TemporarilyUnavailable,
 }
 
 /// A loopback relay running `script` on every connection.
@@ -92,10 +94,24 @@ async fn scripted_relay(script: Script) -> Scripted {
                                         "rate-limited: slow down"
                                     ])],
                                     Script::HoldsCheck => continue,
+                                    Script::TemporarilyUnavailable => vec![serde_json::json!([
+                                        "CLOSED",
+                                        frame[1],
+                                        "error: temporarily unavailable"
+                                    ])],
                                 }
                             }
                             (Some("REQ"), Script::HoldsCheck) => {
                                 vec![serde_json::json!(["EOSE", frame[1]])]
+                            }
+                            (Some("REQ"), Script::TemporarilyUnavailable) => {
+                                checks.fetch_add(1, Ordering::SeqCst);
+                                checked.notify_one();
+                                vec![serde_json::json!([
+                                    "CLOSED",
+                                    frame[1],
+                                    "error: temporarily unavailable"
+                                ])]
                             }
                             (Some("REQ"), _) => vec![serde_json::json!([
                                 "CLOSED",
@@ -292,17 +308,32 @@ async fn the_worker_start_check_fails_only_a_relay_that_refuses_the_local_key() 
     .expect("the worker's own check settles every inbox relay");
 
     let health = runtime.account_relay_health(&account.label).await.unwrap();
+    let mut all_inbox_urls = vec![
+        served.clone(),
+        demands_auth_url.clone(),
+        refuses.clone(),
+        limited.clone(),
+        dead.clone(),
+    ];
+    all_inbox_urls.sort();
     assert_eq!(
         health
             .warnings
             .iter()
             .map(|warning| (warning.kind, warning.severity, warning.relays.clone()))
             .collect::<Vec<_>>(),
-        vec![(
-            RelayWarningKind::InboxRelayFailing,
-            RelayWarningSeverity::Warning,
-            vec![refuses.clone()]
-        )]
+        vec![
+            (
+                RelayWarningKind::InboxRelayFailing,
+                RelayWarningSeverity::Warning,
+                vec![refuses.clone()]
+            ),
+            (
+                RelayWarningKind::TooManyInboxRelays,
+                RelayWarningSeverity::Notice,
+                all_inbox_urls,
+            ),
+        ]
     );
     assert!(health.rows.iter().all(|row| !row.checking));
 
@@ -410,24 +441,24 @@ async fn a_refusal_under_a_remote_signer_is_only_suspected() {
 /// relay answers establishes nothing: the device may be offline.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_check_no_relay_answered_changes_nothing() {
-    let served = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
-    let served = served_url(&served).await;
     let Scripted {
         url: holder,
         checks: held_checks,
         server: holder_server,
         ..
     } = scripted_relay(Script::HoldsCheck).await;
-    let (dead, also_dead) = (closed_port(), closed_port());
+    let (dead_default, dead, also_dead) = (closed_port(), closed_port(), closed_port());
 
     let dir = tempfile::tempdir().unwrap();
     let home = marmot_account::AccountHome::open(dir.path());
     let idle = home.create_account("idle").unwrap();
     let offline = home.create_account("offline").unwrap();
-    let app = app_with_inbox(dir.path(), &idle.account_id_hex, &served, &[&holder]);
+    let app = app_with_inbox(dir.path(), &idle.account_id_hex, &dead_default, &[&holder]);
     let mut lists = crate::AccountRelayListStatus::empty();
     lists.nip65.created_at = crate::unix_now_seconds();
-    lists.nip65.relays = vec![served.clone()];
+    // Offline device: every relay the check dials (inbox, NIP-65, and
+    // deployment default corroboration relays alike) is unreachable.
+    lists.nip65.relays = vec![dead.clone()];
     lists.inbox.created_at = lists.nip65.created_at;
     lists.inbox.relays = vec![dead.clone(), also_dead.clone()];
     lists.refresh();
@@ -553,4 +584,996 @@ fn sorted_states(
 ) -> Vec<(String, RelayHealthState, bool)> {
     rows.sort_by(|a, b| a.0.cmp(&b.0));
     rows
+}
+
+/// NIP-65-only relays are probed alongside inbox relays using isolated
+/// unauthenticated connections, and persisted observations survive restarts
+/// without needing a new check to restore prior reachability state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nip65_only_relays_are_probed_and_observations_survive_restart() {
+    let inbox_live = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
+    let inbox_live_url = served_url(&inbox_live).await;
+    let nip65_live = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
+    let nip65_live_url = served_url(&nip65_live).await;
+    let nip65_dead_url = closed_port();
+
+    let dir = tempfile::tempdir().unwrap();
+    let account = marmot_account::AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = crate::MarmotApp::with_relay_and_config(
+        dir.path(),
+        inbox_live_url.clone(),
+        crate::MarmotAppConfig::default().with_allow_loopback_relay_endpoints(true),
+    );
+    let mut lists = crate::AccountRelayListStatus::empty();
+    lists.nip65.created_at = crate::unix_now_seconds();
+    lists.nip65.relays = vec![nip65_live_url.clone(), nip65_dead_url.clone()];
+    lists.nip65.write_relays = lists.nip65.relays.clone();
+    lists.inbox.created_at = lists.nip65.created_at;
+    lists.inbox.relays = vec![inbox_live_url.clone()];
+    lists.refresh();
+    app.directory()
+        .remember_directory_relay_lists(&account.account_id_hex, &lists)
+        .unwrap();
+
+    let runtime = crate::MarmotAppRuntime::new(app);
+    let mut events = runtime.subscribe();
+    runtime.reconcile_accounts().await.unwrap();
+
+    timeout(Duration::from_secs(30), async {
+        loop {
+            next_health_change(&mut events, &account.account_id_hex).await;
+            let health = runtime.account_relay_health(&account.label).await.unwrap();
+            let nip65_ok = health
+                .rows
+                .iter()
+                .find(|r| r.url == nip65_live_url)
+                .is_some_and(|r| r.state == RelayHealthState::Healthy);
+            let nip65_dead = health
+                .rows
+                .iter()
+                .find(|r| r.url == nip65_dead_url)
+                .is_some_and(|r| {
+                    r.state == RelayHealthState::Suspected
+                        && r.fault == Some(RelayHealthFault::Unreachable)
+                        && r.consecutive_failures == 1
+                        && r.unhealthy_since_unix.is_some()
+                });
+            if nip65_ok && nip65_dead {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("NIP-65-only relays are probed by the worker check");
+
+    let before_restart = runtime.account_relay_health(&account.label).await.unwrap();
+    runtime.shutdown().await;
+
+    // Reopen a fresh app and runtime without starting any worker: persisted
+    // observations must already populate every checked row.
+    let reopened_app = crate::MarmotApp::with_relay_and_config(
+        dir.path(),
+        inbox_live_url.clone(),
+        crate::MarmotAppConfig::default().with_allow_loopback_relay_endpoints(true),
+    );
+    let reopened_runtime = crate::MarmotAppRuntime::new(reopened_app);
+    let after_restart = reopened_runtime
+        .account_relay_health(&account.label)
+        .await
+        .unwrap();
+    for url in [&inbox_live_url, &nip65_live_url, &nip65_dead_url] {
+        let before = before_restart.rows.iter().find(|r| &r.url == url).unwrap();
+        let after = after_restart.rows.iter().find(|r| &r.url == url).unwrap();
+        assert_eq!(after.state, before.state);
+        assert_eq!(after.fault, before.fault);
+        assert_eq!(after.checked_at_unix, before.checked_at_unix);
+        assert_eq!(after.last_healthy_unix, before.last_healthy_unix);
+        assert_eq!(after.unhealthy_since_unix, before.unhealthy_since_unix);
+        assert_eq!(after.consecutive_failures, before.consecutive_failures);
+    }
+    reopened_runtime.shutdown().await;
+}
+
+/// Persisted >= 12h unreachability triggers `InboxRelayUnreachable` on the
+/// second failed check across a restart, supports persisted dismissal /
+/// clearing with `RelayHealthChanged`, and resets once the relay recovers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn persisted_hysteresis_and_warning_dismissals_survive_restart() {
+    let live = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
+    let live_url = served_url(&live).await;
+    let dead_url = closed_port();
+
+    let dir = tempfile::tempdir().unwrap();
+    let account = marmot_account::AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = app_with_inbox(
+        dir.path(),
+        &account.account_id_hex,
+        &live_url,
+        &[&live_url, &dead_url],
+    );
+
+    // Seed an initial failed check from 13 hours ago (1 failure so far -> no warning yet).
+    let now = crate::unix_now_seconds();
+    let thirteen_hours_ago = now.saturating_sub(13 * 60 * 60);
+    let cache = app.directory_cache_for_account(&account).unwrap();
+    cache
+        .upsert_relay_health_observations(&[nostr_directory::RelayHealthObservationRecord {
+            relay_url: dead_url.clone(),
+            probe_kind: "inbox".into(),
+            last_healthy_unix: Some(thirteen_hours_ago.saturating_sub(3_600)),
+            first_unhealthy_unix: Some(thirteen_hours_ago),
+            consecutive_failures: 1,
+            last_state: "suspected".into(),
+            last_fault: Some("unreachable".into()),
+            checked_at_unix: thirteen_hours_ago,
+        }])
+        .unwrap();
+
+    let runtime = crate::MarmotAppRuntime::new(app);
+    // Before the second check runs, 1 failure does not raise InboxRelayUnreachable.
+    let pre_check = runtime.account_relay_health(&account.label).await.unwrap();
+    assert!(
+        pre_check
+            .warnings
+            .iter()
+            .all(|w| w.kind != RelayWarningKind::InboxRelayUnreachable)
+    );
+
+    let mut events = runtime.subscribe();
+    runtime.reconcile_accounts().await.unwrap();
+
+    // The worker's startup check sees live_url answer and dead_url fail a second time
+    // across a >= 12h span -> InboxRelayUnreachable (Warning) fires.
+    let warned = timeout(Duration::from_secs(30), async {
+        loop {
+            next_health_change(&mut events, &account.account_id_hex).await;
+            let health = runtime.account_relay_health(&account.label).await.unwrap();
+            if health
+                .warnings
+                .iter()
+                .any(|w| w.kind == RelayWarningKind::InboxRelayUnreachable)
+            {
+                return health;
+            }
+        }
+    })
+    .await
+    .expect("InboxRelayUnreachable fires after >= 12h and >= 2 failures");
+    let dead_row = warned.rows.iter().find(|r| r.url == dead_url).unwrap();
+    assert_eq!(dead_row.unhealthy_since_unix, Some(thirteen_hours_ago));
+    assert_eq!(dead_row.consecutive_failures, 2);
+    assert_eq!(warned.highest_severity, Some(RelayWarningSeverity::Warning));
+    assert_eq!(
+        warned.active_highest_severity,
+        Some(RelayWarningSeverity::Warning)
+    );
+
+    // Critical warning kinds are always rejected through the public runtime API.
+    for critical_kind in [
+        RelayWarningKind::InboxListEmpty,
+        RelayWarningKind::NoAllowedInboxRelay,
+        RelayWarningKind::AllInboxRelaysUnreachable,
+    ] {
+        let err = runtime
+            .dismiss_relay_warning(&account.label, critical_kind, "any")
+            .await
+            .expect_err("critical warnings must never be dismissible");
+        assert!(matches!(err, crate::AppError::RelayWarningNotDismissible));
+    }
+
+    // With one healthy and one persistently unreachable inbox relay, SingleInboxRelay
+    // (Notice) also fires because only one usable inbox relay remains.
+    let unreachable_fp = warned
+        .warnings
+        .iter()
+        .find(|w| w.kind == RelayWarningKind::InboxRelayUnreachable)
+        .unwrap()
+        .affected_relays_fingerprint
+        .clone();
+    let single_fp = warned
+        .warnings
+        .iter()
+        .find(|w| w.kind == RelayWarningKind::SingleInboxRelay)
+        .unwrap()
+        .affected_relays_fingerprint
+        .clone();
+
+    // A stale fingerprint never snoozes the active warning.
+    let stale_attempt = runtime
+        .dismiss_relay_warning(
+            &account.label,
+            RelayWarningKind::InboxRelayUnreachable,
+            "stale-fingerprint",
+        )
+        .await
+        .unwrap();
+    assert!(
+        !stale_attempt
+            .warnings
+            .iter()
+            .find(|w| w.kind == RelayWarningKind::InboxRelayUnreachable)
+            .unwrap()
+            .dismissed
+    );
+
+    // Dismiss InboxRelayUnreachable -> dismissed=true with expiry, active_highest_severity
+    // drops from Warning to Notice (SingleInboxRelay still active).
+    let dismissed = runtime
+        .dismiss_relay_warning(
+            &account.label,
+            RelayWarningKind::InboxRelayUnreachable,
+            &unreachable_fp,
+        )
+        .await
+        .unwrap();
+    let warning = dismissed
+        .warnings
+        .iter()
+        .find(|w| w.kind == RelayWarningKind::InboxRelayUnreachable)
+        .unwrap();
+    assert!(warning.dismissed);
+    assert!(warning.dismissed_until_unix.is_some());
+    assert_eq!(
+        dismissed.highest_severity,
+        Some(RelayWarningSeverity::Warning)
+    );
+    assert_eq!(
+        dismissed.active_highest_severity,
+        Some(RelayWarningSeverity::Notice)
+    );
+    next_health_change(&mut events, &account.account_id_hex).await;
+
+    // Dismiss SingleInboxRelay too -> active_highest_severity becomes None.
+    let all_dismissed = runtime
+        .dismiss_relay_warning(
+            &account.label,
+            RelayWarningKind::SingleInboxRelay,
+            &single_fp,
+        )
+        .await
+        .unwrap();
+    assert_eq!(all_dismissed.active_highest_severity, None);
+    next_health_change(&mut events, &account.account_id_hex).await;
+    runtime.shutdown().await;
+
+    // Dismissal persists across restart.
+    let reopened_app = crate::MarmotApp::with_relay_and_config(
+        dir.path(),
+        live_url.clone(),
+        crate::MarmotAppConfig::default().with_allow_loopback_relay_endpoints(true),
+    );
+    let reopened_runtime = crate::MarmotAppRuntime::new(reopened_app);
+    let mut reopened_events = reopened_runtime.subscribe();
+    let persisted_dismissed = reopened_runtime
+        .account_relay_health(&account.label)
+        .await
+        .unwrap();
+    assert!(
+        persisted_dismissed
+            .warnings
+            .iter()
+            .find(|w| w.kind == RelayWarningKind::InboxRelayUnreachable)
+            .unwrap()
+            .dismissed
+    );
+    assert_eq!(persisted_dismissed.active_highest_severity, None);
+
+    // Clearing dismissals restores active_highest_severity and emits RelayHealthChanged.
+    let cleared = reopened_runtime
+        .clear_dismissed_relay_warnings(&account.label)
+        .await
+        .unwrap();
+    assert!(
+        !cleared
+            .warnings
+            .iter()
+            .find(|w| w.kind == RelayWarningKind::InboxRelayUnreachable)
+            .unwrap()
+            .dismissed
+    );
+    assert_eq!(
+        cleared.active_highest_severity,
+        Some(RelayWarningSeverity::Warning)
+    );
+    next_health_change(&mut reopened_events, &account.account_id_hex).await;
+    reopened_runtime.shutdown().await;
+}
+
+/// If the account's inbox list arrives while a NIP-65-only startup check is in
+/// flight, settling the NIP-65 check must re-evaluate automatic checks so the
+/// newly-arrived inbox relay is checked without waiting for a manual check or
+/// restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_arriving_inbox_list_triggers_follow_up_auto_check_after_nip65_probe() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let nip65_url = format!("ws://{}", listener.local_addr().unwrap());
+    let nip65_started = Arc::new(Notify::new());
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+    let nip65_server = tokio::spawn({
+        let nip65_started = nip65_started.clone();
+        async move {
+            let mut connections = tokio::task::JoinSet::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                let nip65_started = nip65_started.clone();
+                let mut release_rx = release_rx.clone();
+                connections.spawn(async move {
+                    let Ok(mut socket) = accept_async(stream).await else {
+                        return;
+                    };
+                    while let Some(Ok(message)) = socket.next().await {
+                        let Message::Text(text) = message else {
+                            continue;
+                        };
+                        let Ok(frame) = serde_json::from_str::<serde_json::Value>(&text) else {
+                            continue;
+                        };
+                        if frame[0].as_str() == Some("REQ") {
+                            let is_nip65_probe =
+                                frame[2]["kinds"][0] == 10002 && frame[2]["limit"] == 1;
+                            if is_nip65_probe {
+                                nip65_started.notify_one();
+                                let _ = release_rx.wait_for(|released| *released).await;
+                            }
+                            let eose = serde_json::json!(["EOSE", frame[1]]);
+                            if socket
+                                .send(Message::Text(eose.to_string().into()))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        }
+    });
+
+    let inbox_relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
+    let inbox_url = served_url(&inbox_relay).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let account = marmot_account::AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = crate::MarmotApp::with_relay_and_config(
+        dir.path(),
+        nip65_url.clone(),
+        crate::MarmotAppConfig::default().with_allow_loopback_relay_endpoints(true),
+    );
+    // Start with NIP-65 relays only; no inbox relays yet.
+    let mut lists = crate::AccountRelayListStatus::empty();
+    lists.nip65.created_at = crate::unix_now_seconds();
+    lists.nip65.relays = vec![nip65_url.clone()];
+    lists.refresh();
+    app.directory()
+        .remember_directory_relay_lists(&account.account_id_hex, &lists)
+        .unwrap();
+
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
+    let mut events = runtime.subscribe();
+    runtime.reconcile_accounts().await.unwrap();
+
+    // Wait until the NIP-65-only startup probe is in flight.
+    timeout(Duration::from_secs(20), nip65_started.notified())
+        .await
+        .expect("NIP-65-only startup probe starts");
+
+    // Deliver the inbox relay list while the NIP-65 probe is still held.
+    let mut updated = crate::AccountRelayListStatus::empty();
+    updated.nip65.created_at = lists.nip65.created_at;
+    updated.nip65.relays = vec![nip65_url.clone()];
+    updated.inbox.created_at = lists.nip65.created_at.saturating_add(1);
+    updated.inbox.relays = vec![inbox_url.clone()];
+    updated.refresh();
+    app.directory()
+        .remember_directory_relay_lists(&account.account_id_hex, &updated)
+        .unwrap();
+    let _ = app
+        .inner
+        .presentation_signals
+        .profile_updates
+        .send(account.account_id_hex.clone());
+
+    // Confirm the worker reconciled the updated configuration (emitting
+    // RelayHealthChanged after calling start_own) while the NIP-65 check was
+    // still running, leaving the newly-arrived inbox relay Unchecked.
+    timeout(Duration::from_secs(20), async {
+        loop {
+            next_health_change(&mut events, &account.account_id_hex).await;
+            let health = runtime.account_relay_health(&account.label).await.unwrap();
+            if health
+                .rows
+                .iter()
+                .any(|row| row.url == inbox_url && row.state == RelayHealthState::Unchecked)
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("worker reconciles inbox list while NIP-65 probe is still in flight");
+
+    // Release the held NIP-65 probe. Once it settles, the worker must start a
+    // follow-up automatic check for the newly-arrived inbox relay.
+    release_tx.send_replace(true);
+
+    timeout(Duration::from_secs(20), async {
+        loop {
+            let health = runtime.account_relay_health(&account.label).await.unwrap();
+            let inbox_healthy = health
+                .rows
+                .iter()
+                .find(|row| row.url == inbox_url)
+                .is_some_and(|row| row.state == RelayHealthState::Healthy);
+            let nip65_healthy = health
+                .rows
+                .iter()
+                .find(|row| row.url == nip65_url)
+                .is_some_and(|row| row.state == RelayHealthState::Healthy);
+            if inbox_healthy && nip65_healthy {
+                return;
+            }
+            next_health_change(&mut events, &account.account_id_hex).await;
+        }
+    })
+    .await
+    .expect("follow-up automatic check verifies late-arriving inbox relay");
+
+    runtime.shutdown().await;
+    nip65_server.abort();
+}
+
+/// When every account relay is unreachable (including a sole dead inbox relay),
+/// an independent policy-allowed deployment default relay corroborates that
+/// the device is online without appearing in `rows` or warnings, allowing
+/// `AllInboxRelaysUnreachable` to fire after >= 12h & >= 2 corroborated checks.
+/// When no independent reference answers (offline device), zero failures are
+/// recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn independent_default_relay_corroborates_sole_dead_inbox_and_stays_silent_offline() {
+    let corrob_relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
+    let corrob_url = served_url(&corrob_relay).await;
+    let dead_inbox = closed_port();
+    let dead_default = closed_port();
+
+    // Part 1: sole dead inbox relay with an independent live deployment default
+    // relay -> corroborated failure reaches 2 across 13h -> AllInboxRelaysUnreachable.
+    let dir1 = tempfile::tempdir().unwrap();
+    let account1 = marmot_account::AccountHome::open(dir1.path())
+        .create_account("alice")
+        .unwrap();
+    let app1 = crate::MarmotApp::with_relay_and_config(
+        dir1.path(),
+        corrob_url.clone(),
+        crate::MarmotAppConfig::default().with_allow_loopback_relay_endpoints(true),
+    );
+    let mut lists1 = crate::AccountRelayListStatus::empty();
+    lists1.inbox.created_at = crate::unix_now_seconds();
+    lists1.inbox.relays = vec![dead_inbox.clone()];
+    lists1.refresh();
+    app1.directory()
+        .remember_directory_relay_lists(&account1.account_id_hex, &lists1)
+        .unwrap();
+
+    let thirteen_hours_ago = crate::unix_now_seconds().saturating_sub(13 * 60 * 60);
+    app1.directory_cache_for_account(&account1)
+        .unwrap()
+        .upsert_relay_health_observations(&[nostr_directory::RelayHealthObservationRecord {
+            relay_url: dead_inbox.clone(),
+            probe_kind: "inbox".into(),
+            last_healthy_unix: None,
+            first_unhealthy_unix: Some(thirteen_hours_ago),
+            consecutive_failures: 1,
+            last_state: "suspected".into(),
+            last_fault: Some("unreachable".into()),
+            checked_at_unix: thirteen_hours_ago,
+        }])
+        .unwrap();
+
+    let runtime1 = crate::MarmotAppRuntime::new(app1);
+    let mut events1 = runtime1.subscribe();
+    runtime1.reconcile_accounts().await.unwrap();
+
+    let critical_health = timeout(Duration::from_secs(20), async {
+        loop {
+            let health = runtime1
+                .account_relay_health(&account1.label)
+                .await
+                .unwrap();
+            if health
+                .warnings
+                .iter()
+                .any(|w| w.kind == RelayWarningKind::AllInboxRelaysUnreachable)
+            {
+                return health;
+            }
+            next_health_change(&mut events1, &account1.account_id_hex).await;
+        }
+    })
+    .await
+    .expect("independent default relay corroborates sole dead inbox outage");
+
+    // Reference-only corroboration relay never appears in rows or warnings.
+    assert!(critical_health.rows.iter().all(|row| row.url != corrob_url));
+    assert_eq!(
+        critical_health.active_highest_severity,
+        Some(RelayWarningSeverity::Critical)
+    );
+    let dead_row = critical_health
+        .rows
+        .iter()
+        .find(|row| row.url == dead_inbox)
+        .unwrap();
+    assert_eq!(dead_row.consecutive_failures, 2);
+    runtime1.shutdown().await;
+
+    // Part 2: offline device (both sole inbox relay and default relay closed) ->
+    // check records no failure and leaves the relay Unchecked.
+    let dir2 = tempfile::tempdir().unwrap();
+    let account2 = marmot_account::AccountHome::open(dir2.path())
+        .create_account("bob")
+        .unwrap();
+    let app2 = crate::MarmotApp::with_relay_and_config(
+        dir2.path(),
+        dead_default.clone(),
+        crate::MarmotAppConfig::default().with_allow_loopback_relay_endpoints(true),
+    );
+    let mut lists2 = crate::AccountRelayListStatus::empty();
+    lists2.inbox.created_at = crate::unix_now_seconds();
+    lists2.inbox.relays = vec![dead_inbox.clone()];
+    lists2.refresh();
+    app2.directory()
+        .remember_directory_relay_lists(&account2.account_id_hex, &lists2)
+        .unwrap();
+
+    let runtime2 = crate::MarmotAppRuntime::new(app2);
+    runtime2.reconcile_accounts().await.unwrap();
+    crate::worker_fences::worker_startup_finished(&runtime2, &account2.label)
+        .await
+        .unwrap();
+    // Explicit manual check once startup finished (or wait if startup check is running).
+    let offline_health = timeout(Duration::from_secs(20), async {
+        loop {
+            match runtime2.check_account_relays(&account2.label).await {
+                Ok(health) => return health,
+                Err(crate::AppError::RelayCheckRunning) => {
+                    tokio::task::yield_now().await;
+                }
+                Err(other) => panic!("unexpected error: {other}"),
+            }
+        }
+    })
+    .await
+    .expect("offline manual check settles");
+    let row = offline_health
+        .rows
+        .iter()
+        .find(|row| row.url == dead_inbox)
+        .unwrap();
+    assert_eq!(row.state, RelayHealthState::Unchecked);
+    assert_eq!(row.consecutive_failures, 0);
+    assert_eq!(row.unhealthy_since_unix, None);
+    runtime2.shutdown().await;
+}
+
+/// Running account workers perform bounded periodic reachability checks without
+/// manual intervention, accumulating corroborated failures for hysteresis while
+/// never prompting an external signer (`local_signing == false`) and never
+/// promoting an unauthenticated inbox reachability probe to `Healthy`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn periodic_reachability_check_accumulates_failures_without_prompting_external_signer() {
+    let live = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
+    let live_url = served_url(&live).await;
+    let Scripted {
+        url: auth_relay,
+        checks: inbox_auth_reqs,
+        server: auth_server,
+        ..
+    } = scripted_relay(Script::RefusesAuth).await;
+    let dead_url = closed_port();
+
+    let dir = tempfile::tempdir().unwrap();
+    let keys = nostr::prelude::Keys::generate();
+    let account = marmot_account::AccountHome::open(dir.path())
+        .add_external_signer_account(&keys.public_key().to_hex())
+        .unwrap();
+
+    let mut config = crate::MarmotAppConfig::default().with_allow_loopback_relay_endpoints(true);
+    config.periodic_relay_check_interval = Some(Duration::from_millis(40));
+    let app = crate::MarmotApp::with_relay_and_config(dir.path(), live_url.clone(), config);
+
+    let mut lists = crate::AccountRelayListStatus::empty();
+    lists.nip65.created_at = crate::unix_now_seconds();
+    lists.nip65.relays = vec![live_url.clone()];
+    lists.inbox.created_at = lists.nip65.created_at;
+    lists.inbox.relays = vec![auth_relay.clone(), dead_url.clone()];
+    lists.refresh();
+    app.directory()
+        .remember_directory_relay_lists(&account.account_id_hex, &lists)
+        .unwrap();
+
+    app.register_external_signer(
+        &account.account_id_hex,
+        super::TestExternalAccountSigner::new(keys),
+    )
+    .await
+    .unwrap();
+
+    // Seed an earlier failure from 13 hours ago so the periodic check accumulates
+    // the second corroborated failure and raises InboxRelayUnreachable without any
+    // manual check or restart.
+    let thirteen_hours_ago = crate::unix_now_seconds().saturating_sub(13 * 60 * 60);
+    app.directory_cache_for_account(&account)
+        .unwrap()
+        .upsert_relay_health_observations(&[nostr_directory::RelayHealthObservationRecord {
+            relay_url: dead_url.clone(),
+            probe_kind: "inbox".into(),
+            last_healthy_unix: None,
+            first_unhealthy_unix: Some(thirteen_hours_ago),
+            consecutive_failures: 1,
+            last_state: "suspected".into(),
+            last_fault: Some("unreachable".into()),
+            checked_at_unix: thirteen_hours_ago,
+        }])
+        .unwrap();
+
+    let runtime = crate::MarmotAppRuntime::new(app);
+    let mut events = runtime.subscribe();
+    runtime.reconcile_accounts().await.unwrap();
+
+    let periodic_health = timeout(Duration::from_secs(20), async {
+        loop {
+            let health = runtime.account_relay_health(&account.label).await.unwrap();
+            let dead_warned = health
+                .warnings
+                .iter()
+                .any(|w| w.kind == RelayWarningKind::InboxRelayUnreachable);
+            let nip65_healthy = health
+                .rows
+                .iter()
+                .find(|r| r.url == live_url)
+                .is_some_and(|r| r.state == RelayHealthState::Healthy);
+            if dead_warned && nip65_healthy {
+                return health;
+            }
+            next_health_change(&mut events, &account.account_id_hex).await;
+        }
+    })
+    .await
+    .expect("periodic reachability check runs and accumulates hysteresis failures");
+
+    // External signer was NEVER prompted with a kind-1059 inbox check, and
+    // `auth_relay` was NOT promoted to `Healthy` or `Failing` by the
+    // unauthenticated reachability probe.
+    assert_eq!(inbox_auth_reqs.load(Ordering::SeqCst), 0);
+    let auth_row = periodic_health
+        .rows
+        .iter()
+        .find(|r| r.url == auth_relay)
+        .unwrap();
+    assert_eq!(auth_row.state, RelayHealthState::Unchecked);
+
+    runtime.shutdown().await;
+    auth_server.abort();
+}
+
+/// An active warning snooze emits `RelayHealthChanged` as soon as its
+/// `dismissed_until_unix` elapses — without any list edit, manual read, or
+/// network probe (even when every configured relay is policy-refused so no
+/// periodic probe has targets).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expired_snooze_emits_relay_health_changed_without_probe_or_list_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = marmot_account::AccountHome::open(dir.path());
+    let account = home.create_account("snooze-expiry").unwrap();
+
+    // Configure ONLY a policy-refused NIP-65 relay (zero probeable targets,
+    // no inbox list -> Nip65RelaysNotAllowed Warning) and keep the periodic
+    // check interval at its 6-hour production default so only the snooze
+    // expiry timer can wake the worker.
+    let app = crate::MarmotApp::with_relay_and_config(
+        dir.path(),
+        closed_port(),
+        crate::MarmotAppConfig::default().with_allow_loopback_relay_endpoints(true),
+    );
+    let mut lists = crate::AccountRelayListStatus::empty();
+    lists.nip65.created_at = crate::unix_now_seconds();
+    lists.nip65.relays = vec!["ws://plain.example".to_owned()];
+    lists.nip65.write_relays = lists.nip65.relays.clone();
+    lists.refresh();
+    app.directory()
+        .remember_directory_relay_lists(&account.account_id_hex, &lists)
+        .unwrap();
+
+    let initial = app
+        .account_relay_health(
+            &account.label,
+            &crate::relay_health::CheckSnapshot::default(),
+        )
+        .unwrap();
+    let warning = initial
+        .warnings
+        .iter()
+        .find(|w| w.kind == RelayWarningKind::Nip65RelaysNotAllowed)
+        .expect("Nip65RelaysNotAllowed warning present");
+    let now = crate::unix_now_seconds();
+    let expires_at = now + 4;
+    app.directory_cache_for_account(&account)
+        .unwrap()
+        .put_relay_warning_dismissal(&nostr_directory::RelayWarningDismissalRecord {
+            warning_kind: "nip65_relays_not_allowed".into(),
+            affected_relays_fingerprint: warning.affected_relays_fingerprint.clone(),
+            severity: "warning".into(),
+            dismissed_at_unix: now.saturating_sub(10),
+            expires_at_unix: expires_at,
+        })
+        .unwrap();
+
+    let runtime = crate::MarmotAppRuntime::new(app);
+    let mut events = runtime.subscribe();
+    runtime.reconcile_accounts().await.unwrap();
+    crate::worker_fences::worker_startup_finished(&runtime, &account.label)
+        .await
+        .unwrap();
+
+    // Confirm the warning starts snoozed, drain startup events, then wait
+    // strictly for `RelayHealthChanged` with NO manual reads, list edits, or
+    // probes in between.
+    let before_expiry = runtime.account_relay_health(&account.label).await.unwrap();
+    assert_eq!(before_expiry.active_highest_severity, None);
+    assert!(
+        before_expiry
+            .warnings
+            .iter()
+            .any(|w| w.kind == RelayWarningKind::Nip65RelaysNotAllowed
+                && w.dismissed
+                && w.dismissed_until_unix == Some(expires_at))
+    );
+    while events.try_recv().is_ok() {}
+
+    timeout(
+        Duration::from_secs(10),
+        next_health_change(&mut events, &account.account_id_hex),
+    )
+    .await
+    .expect("snooze expiration emits RelayHealthChanged without probe, manual read, or list edit");
+
+    let resurfaced = runtime.account_relay_health(&account.label).await.unwrap();
+    assert_eq!(
+        resurfaced.active_highest_severity,
+        Some(RelayWarningSeverity::Warning)
+    );
+    assert!(
+        resurfaced
+            .warnings
+            .iter()
+            .any(|w| w.kind == RelayWarningKind::Nip65RelaysNotAllowed
+                && !w.dismissed
+                && w.dismissed_until_unix.is_none())
+    );
+    runtime.shutdown().await;
+}
+
+/// A responding relay that closes kind-10002 reachability probes with
+/// `CLOSED "error: temporarily unavailable"` (and zero records) must NEVER be
+/// classified as `Unreachable`, increment an outage streak, or raise
+/// `AllInboxRelaysUnreachable` — for both an external-signer's sole inbox
+/// relay (periodic reachability-only probe) and a NIP-65-only relay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn responding_relay_closed_error_temporarily_unavailable_does_not_accumulate_outage() {
+    let Scripted {
+        url: temp_err_inbox,
+        checks: inbox_hits,
+        checked: inbox_hit,
+        server: inbox_server,
+        ..
+    } = scripted_relay(Script::TemporarilyUnavailable).await;
+    let Scripted {
+        url: temp_err_nip65,
+        checks: nip65_hits,
+        checked: nip65_hit,
+        server: nip65_server,
+        ..
+    } = scripted_relay(Script::TemporarilyUnavailable).await;
+    let corroborating = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
+    let corroborating_url = served_url(&corroborating).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = marmot_account::AccountHome::open(dir.path());
+    let keys = nostr::prelude::Keys::generate();
+    let account = home
+        .add_external_signer_account(&keys.public_key().to_hex())
+        .unwrap();
+
+    let mut config = crate::MarmotAppConfig::default().with_allow_loopback_relay_endpoints(true);
+    config.periodic_relay_check_interval = Some(Duration::from_millis(100));
+    let app = crate::MarmotApp::with_relay_and_config(dir.path(), &corroborating_url, config);
+    app.register_external_signer(
+        &account.account_id_hex,
+        super::TestExternalAccountSigner::new(keys),
+    )
+    .await
+    .unwrap();
+    let mut lists = crate::AccountRelayListStatus::empty();
+    lists.nip65.created_at = crate::unix_now_seconds();
+    lists.nip65.relays = vec![temp_err_nip65.clone()];
+    lists.nip65.write_relays = lists.nip65.relays.clone();
+    lists.inbox.created_at = lists.nip65.created_at;
+    lists.inbox.relays = vec![temp_err_inbox.clone()];
+    lists.refresh();
+    app.directory()
+        .remember_directory_relay_lists(&account.account_id_hex, &lists)
+        .unwrap();
+
+    // Seed a prior corroborated outage from 13h ago on the sole inbox relay:
+    // the responding CLOSED "error: temporarily unavailable" must clear that
+    // unreachability streak rather than incrementing it into AllInboxRelaysUnreachable.
+    let thirteen_hours_ago = crate::unix_now_seconds().saturating_sub(13 * 60 * 60);
+    app.directory_cache_for_account(&account)
+        .unwrap()
+        .upsert_relay_health_observations(&[nostr_directory::RelayHealthObservationRecord {
+            relay_url: temp_err_inbox.clone(),
+            probe_kind: "inbox".into(),
+            last_healthy_unix: None,
+            first_unhealthy_unix: Some(thirteen_hours_ago),
+            consecutive_failures: 1,
+            last_state: "suspected".into(),
+            last_fault: Some("unreachable".into()),
+            checked_at_unix: thirteen_hours_ago,
+        }])
+        .unwrap();
+
+    let runtime = crate::MarmotAppRuntime::new(app);
+    let mut events = runtime.subscribe();
+    runtime.reconcile_accounts().await.unwrap();
+
+    timeout(Duration::from_secs(15), async {
+        while inbox_hits.load(Ordering::SeqCst) == 0 {
+            inbox_hit.notified().await;
+        }
+        while nip65_hits.load(Ordering::SeqCst) == 0 {
+            nip65_hit.notified().await;
+        }
+    })
+    .await
+    .expect("periodic reachability probes reach both scripted relays");
+
+    let settled = timeout(Duration::from_secs(15), async {
+        loop {
+            let health = runtime.account_relay_health(&account.label).await.unwrap();
+            let inbox_cleared = health
+                .rows
+                .iter()
+                .find(|r| r.url == temp_err_inbox)
+                .is_some_and(|r| {
+                    r.state == RelayHealthState::Unchecked && r.consecutive_failures == 0
+                });
+            let nip65_unexplained = health
+                .rows
+                .iter()
+                .find(|r| r.url == temp_err_nip65)
+                .is_some_and(|r| {
+                    r.state == RelayHealthState::Suspected
+                        && r.fault == Some(RelayHealthFault::Unexplained)
+                });
+            if inbox_cleared && nip65_unexplained {
+                return health;
+            }
+            next_health_change(&mut events, &account.account_id_hex).await;
+        }
+    })
+    .await
+    .expect("CLOSED error: temporarily unavailable never counts as Unreachable");
+
+    assert!(
+        settled.warnings.iter().all(|w| !matches!(
+            w.kind,
+            RelayWarningKind::AllInboxRelaysUnreachable
+                | RelayWarningKind::InboxRelayUnreachable
+                | RelayWarningKind::Nip65RelayUnreachable
+        )),
+        "responding relay must never raise unreachable warnings: {:?}",
+        settled.warnings
+    );
+
+    runtime.shutdown().await;
+    inbox_server.abort();
+    nip65_server.abort();
+}
+
+/// An eligible failure streak (`consecutive_failures >= 2`) emits
+/// `RelayHealthChanged` as soon as `now_unix - unhealthy_since_unix` crosses
+/// the 12-hour hysteresis threshold without any additional probe or list edit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hysteresis_threshold_crossing_emits_relay_health_changed_without_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = marmot_account::AccountHome::open(dir.path());
+    let keys = nostr::prelude::Keys::generate();
+    let account = home
+        .add_external_signer_account(&keys.public_key().to_hex())
+        .unwrap();
+
+    // External signer + default 6-hour periodic interval -> no startup check
+    // and no periodic probe fires during this test.
+    let app = crate::MarmotApp::with_relay_and_config(
+        dir.path(),
+        closed_port(),
+        crate::MarmotAppConfig::default().with_allow_loopback_relay_endpoints(true),
+    );
+    app.register_external_signer(
+        &account.account_id_hex,
+        super::TestExternalAccountSigner::new(keys),
+    )
+    .await
+    .unwrap();
+    let dead_inbox = closed_port();
+    let mut lists = crate::AccountRelayListStatus::empty();
+    lists.inbox.created_at = crate::unix_now_seconds();
+    lists.inbox.relays = vec![dead_inbox.clone()];
+    lists.refresh();
+    app.directory()
+        .remember_directory_relay_lists(&account.account_id_hex, &lists)
+        .unwrap();
+
+    // Seed 2 corroborated failures whose 12-hour threshold arrives in 4 seconds.
+    let now = crate::unix_now_seconds();
+    let since = now.saturating_sub(12 * 60 * 60 - 4);
+    let checked = since + 6 * 60 * 60;
+    app.directory_cache_for_account(&account)
+        .unwrap()
+        .upsert_relay_health_observations(&[nostr_directory::RelayHealthObservationRecord {
+            relay_url: dead_inbox.clone(),
+            probe_kind: "inbox".into(),
+            last_healthy_unix: None,
+            first_unhealthy_unix: Some(since),
+            consecutive_failures: 2,
+            last_state: "suspected".into(),
+            last_fault: Some("unreachable".into()),
+            checked_at_unix: checked,
+        }])
+        .unwrap();
+
+    let runtime = crate::MarmotAppRuntime::new(app);
+    let mut events = runtime.subscribe();
+    runtime.reconcile_accounts().await.unwrap();
+    crate::worker_fences::worker_startup_finished(&runtime, &account.label)
+        .await
+        .unwrap();
+
+    let before = runtime.account_relay_health(&account.label).await.unwrap();
+    assert!(
+        before
+            .warnings
+            .iter()
+            .all(|w| w.kind != RelayWarningKind::AllInboxRelaysUnreachable),
+        "must not fire before 12h elapsed"
+    );
+    while events.try_recv().is_ok() {}
+
+    timeout(
+        Duration::from_secs(12),
+        next_health_change(&mut events, &account.account_id_hex),
+    )
+    .await
+    .expect("12-hour hysteresis threshold emits RelayHealthChanged without another probe");
+
+    let after = runtime.account_relay_health(&account.label).await.unwrap();
+    assert!(
+        after
+            .warnings
+            .iter()
+            .any(|w| w.kind == RelayWarningKind::AllInboxRelaysUnreachable),
+        "AllInboxRelaysUnreachable should surface once 12h elapses: {:?}",
+        after.warnings
+    );
+    assert_eq!(
+        after.active_highest_severity,
+        Some(RelayWarningSeverity::Critical)
+    );
+    runtime.shutdown().await;
 }

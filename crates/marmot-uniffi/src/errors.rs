@@ -609,10 +609,12 @@ pub enum MarmotKitError {
     /// Ask the recipient to update their client and publish a compatible KeyPackage.
     #[error("incompatible KeyPackage")]
     IncompatibleKeyPackage,
-    /// A relay check of the account is running; nothing more was checked.
-    /// Ask again once its rows stop saying `checking`.
+    /// A relay check of the account is already running.
     #[error("a relay check of this account is already running")]
     RelayCheckRunning,
+    // Critical relay warnings cannot be dismissed or snoozed.
+    #[error("critical relay warnings cannot be dismissed")]
+    RelayWarningNotDismissible,
 }
 
 impl From<AppError> for MarmotKitError {
@@ -662,6 +664,7 @@ impl From<&AppError> for MarmotKitError {
             AppError::InvalidEditTarget => Self::InvalidEditTarget,
             AppError::ReactionNotFound => Self::ReactionNotFound,
             AppError::RelayCheckRunning => Self::RelayCheckRunning,
+            AppError::RelayWarningNotDismissible => Self::RelayWarningNotDismissible,
             AppError::ProductAnalytics(marmot_app::ProductAnalyticsError::ConsentRequired) => {
                 Self::ConsentRequired
             }
@@ -1349,6 +1352,10 @@ mod tests {
         assert!(matches!(
             MarmotKitError::from(AppError::RelayCheckRunning),
             MarmotKitError::RelayCheckRunning
+        ));
+        assert!(matches!(
+            MarmotKitError::from(AppError::RelayWarningNotDismissible),
+            MarmotKitError::RelayWarningNotDismissible
         ));
     }
 

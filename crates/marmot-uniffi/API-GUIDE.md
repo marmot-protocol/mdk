@@ -3530,23 +3530,40 @@ without configured relay entries. This method does not consume a later update or
 
 ### `Marmot::account_relay_health`
 
-Read the account's relay health from its cached inbox and NIP-65 lists, the dial policy and this process's inbox checks: one row per relay with its
-roles, state, policy fault and liveness, and warnings about invitations sent through the published inbox list, each
-with a severity, the relays it concerns and the actions that would fix it. Never dials. An inbox list MDK does not hold reads as
-`inbox_list: Unknown` and raises no warning. Re-read on `RelayHealthChanged`. See the
+Read the account's relay health from its cached inbox and NIP-65 lists, the dial policy, persisted reachability
+observations and warning dismissals, and any in-flight check state: one row per relay with its roles, state, policy
+fault, liveness, check timestamps and failure streak, and warnings with severities, affected relays, actions, optional
+metrics (`observed_value`, `recommended_value`), `dismissed` state, `affected_relays_fingerprint`, and
+`dismissed_until_unix`, plus `highest_severity` and `active_highest_severity`. Never dials. An inbox list MDK does not
+hold reads as `inbox_list: Unknown` and raises no inbox-list warning. Re-read on `RelayHealthChanged`. See the
 [conditions for each warning](README.md#account-relay-health); keep a default branch over its enums.
 
 ### `Marmot::check_account_relays`
 
-Ask the account's worker to check whether its inbox relays serve the account's inbox, then return
-`account_relay_health` as it reads after the check. The worker gives each allowed inbox relay (the first 16 by URL) one
-bounded read of the account's gift wraps (kind 1059 addressed to it) on a connection of its own, answered with the
-signer it holds, within 15 seconds; a relay the policy refuses is never dialed. A remote or host signer may be asked to
-sign a relay's authentication challenge, so call it from a user action for such an account. While a check of the
-account runs it is refused at once with `RelayCheckRunning`; without a running account worker it fails as the account
-not being active and dials nothing. A check in which no relay answered changes nothing. The returned health is the
-answer; `RelayHealthChanged` follows a changed answer from the worker. See
-[what each state means](README.md#account-relay-health).
+Ask the account's worker to probe its allowed inbox relays (the first 16 by URL, authenticated kind 1059) and allowed
+NIP-65-only relays (the first 16 by URL, unauthenticated kind 10002), then return `account_relay_health` as it reads
+after the check. Each relay runs on an isolated connection within 15 seconds; a relay the policy refuses is never
+dialed. A remote or host signer may be asked to sign an inbox relay's authentication challenge, never a NIP-65 probe, so
+call it from a user action for such an account. While a check of the account runs it is refused at once with
+`RelayCheckRunning`; without a running account worker it fails as the account not being active and dials nothing. When
+all targets are unreachable, MDK checks independent online corroboration before counting failures; if no relay answers,
+nothing changes. Observations persist across restarts. The returned health is the answer; `RelayHealthChanged` follows a
+changed answer from the worker. See [what each state means](README.md#account-relay-health).
+
+### `Marmot::dismiss_relay_warning`
+
+Dismiss (snooze) the active non-`Critical` relay warning identified by `kind` and `affected_relays_fingerprint` for
+`account_ref` for 14 days in the account's encrypted cache and return the updated `AccountRelayHealthFfi`. Fails with
+`RelayWarningNotDismissible` for `Critical` warnings, and returns the unchanged health if the fingerprint is stale. The
+dismissal auto-clears if severity escalates, the affected relay set changes, or the snooze window expires. Survives
+caller cancellation (`survives_cancellation`, mdk#3670) and emits `RelayHealthChanged` when the announced health
+changes. See [warning dismissals](README.md#warning-dismissals).
+
+### `Marmot::clear_dismissed_relay_warnings`
+
+Clear all dismissed (snoozed) relay warnings for `account_ref` and return the updated `AccountRelayHealthFfi`. Survives
+caller cancellation (`survives_cancellation`, mdk#3670) and emits `RelayHealthChanged` when the announced health
+changes. See [warning dismissals](README.md#warning-dismissals).
 
 <details>
 <summary>nip46.rs</summary>

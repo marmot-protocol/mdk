@@ -30,7 +30,7 @@ pub use availability::{
     MAX_FOLLOW_AVAILABILITY_RELAY_FETCHES, MAX_FOLLOW_AVAILABILITY_RELAYS_PER_TARGET,
     MAX_FOLLOW_AVAILABILITY_TARGETS,
 };
-pub use cache::DirectoryCache;
+pub use cache::{DirectoryCache, RelayHealthObservationRecord, RelayWarningDismissalRecord};
 pub use config::DirectoryConfig;
 pub use ids::{
     account_id_hex_from_ref, normalize_account_ids, nprofile_for_account_id, npub_for_account_id,

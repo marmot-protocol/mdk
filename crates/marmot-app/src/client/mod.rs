@@ -1288,10 +1288,12 @@ pub struct AppClient {
     /// persisted. Before this index existed, every inbound delivery and every
     /// publish-report batch rebuilt a `HashSet` from the full 16k-entry ring.
     pub(crate) seen_events_index: receipts::SeenEventIndex,
-    /// What this client's inbox relay checks established, by relay URL.
-    /// They go with the client (`relay_checks`).
-    pub(crate) inbox_relay_checks:
-        std::collections::BTreeMap<String, crate::relay_health::CheckRecord>,
+    /// What this client's relay checks established, by `(canonical_url, probe_kind)`,
+    /// mirrored with persisted observations in `app-cache.sqlite3`.
+    pub(crate) inbox_relay_checks: std::collections::BTreeMap<
+        (String, crate::relay_health::ProbeKind),
+        crate::relay_health::RelayObservation,
+    >,
     /// Number of ids at the tail of `state.seen_events` observed since the last
     /// successful account-projection checkpoint. The count saturates at the
     /// bounded ring length, so even a catch-up batch larger than the window

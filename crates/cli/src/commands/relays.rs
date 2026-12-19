@@ -327,6 +327,7 @@ fn relay_health_json(
         "inbox_list": relay_list_presence_str(health.inbox_list),
         "falls_back_to_defaults": health.falls_back_to_defaults,
         "highest_severity": health.highest_severity.map(relay_warning_severity_str),
+        "active_highest_severity": health.active_highest_severity.map(relay_warning_severity_str),
         "rows": health.rows.iter().map(relay_health_row_json).collect::<Vec<_>>(),
         "warnings": health.warnings.iter().map(relay_health_warning_json).collect::<Vec<_>>(),
     }))
@@ -341,6 +342,9 @@ fn relay_health_row_json(row: &RelayHealthRow) -> Value {
         "liveness": relay_liveness_str(row.liveness),
         "checked_at_unix": row.checked_at_unix,
         "checking": row.checking,
+        "last_healthy_unix": row.last_healthy_unix,
+        "unhealthy_since_unix": row.unhealthy_since_unix,
+        "consecutive_failures": row.consecutive_failures,
     })
 }
 
@@ -355,6 +359,11 @@ fn relay_health_warning_json(warning: &AccountRelayWarning) -> Value {
             .copied()
             .map(relay_repair_action_str)
             .collect::<Vec<_>>(),
+        "observed_value": warning.observed_value,
+        "recommended_value": warning.recommended_value,
+        "dismissed": warning.dismissed,
+        "affected_relays_fingerprint": warning.affected_relays_fingerprint,
+        "dismissed_until_unix": warning.dismissed_until_unix,
     })
 }
 
@@ -363,7 +372,7 @@ fn relay_health_plain(health: &AccountRelayHealth) -> String {
         "relay health: inbox_list={} severity={} falls_back_to_defaults={}",
         relay_list_presence_str(health.inbox_list),
         health
-            .highest_severity
+            .active_highest_severity
             .map_or("none", relay_warning_severity_str),
         health.falls_back_to_defaults,
     )];
@@ -439,6 +448,12 @@ fn relay_health_warning_plain(warning: &AccountRelayWarning) -> String {
             .join(", ");
         parts.push(format!("actions={actions}"));
     }
+    if warning.dismissed {
+        match warning.dismissed_until_unix {
+            Some(until) => parts.push(format!("(dismissed until {until})")),
+            None => parts.push("(dismissed)".to_owned()),
+        }
+    }
     parts.join(" ")
 }
 
@@ -507,6 +522,12 @@ fn relay_warning_kind_str(kind: RelayWarningKind) -> &'static str {
         RelayWarningKind::InboxRelaysNotAllowed => "inbox_relays_not_allowed",
         RelayWarningKind::SingleInboxRelay => "single_inbox_relay",
         RelayWarningKind::InboxRelayFailing => "inbox_relay_failing",
+        RelayWarningKind::TooManyInboxRelays => "too_many_inbox_relays",
+        RelayWarningKind::TooManyRelays => "too_many_relays",
+        RelayWarningKind::InboxRelayUnreachable => "inbox_relay_unreachable",
+        RelayWarningKind::AllInboxRelaysUnreachable => "all_inbox_relays_unreachable",
+        RelayWarningKind::Nip65RelayUnreachable => "nip65_relay_unreachable",
+        RelayWarningKind::Nip65RelaysNotAllowed => "nip65_relays_not_allowed",
     }
 }
 
@@ -522,6 +543,9 @@ fn relay_repair_action_str(action: RelayRepairAction) -> &'static str {
     match action {
         RelayRepairAction::AddInboxRelay => "add_inbox_relay",
         RelayRepairAction::RemoveInboxRelay => "remove_inbox_relay",
+        RelayRepairAction::RemoveNip65Relay => "remove_nip65_relay",
+        RelayRepairAction::TrimInboxRelays => "trim_inbox_relays",
+        RelayRepairAction::TrimRelays => "trim_relays",
     }
 }
 
@@ -589,6 +613,7 @@ mod tests {
             inbox_list: RelayListPresence::Published,
             falls_back_to_defaults: false,
             highest_severity: Some(RelayWarningSeverity::Warning),
+            active_highest_severity: Some(RelayWarningSeverity::Notice),
             rows: vec![
                 RelayHealthRow {
                     url: "wss://a.example".to_owned(),
@@ -598,6 +623,9 @@ mod tests {
                     liveness: RelayLivenessStatus::Connected,
                     checked_at_unix: Some(1_700_000_000),
                     checking: false,
+                    last_healthy_unix: Some(1_700_000_000),
+                    unhealthy_since_unix: None,
+                    consecutive_failures: 0,
                 },
                 RelayHealthRow {
                     url: "wss://b.example".to_owned(),
@@ -607,6 +635,9 @@ mod tests {
                     liveness: RelayLivenessStatus::Offline,
                     checked_at_unix: Some(1_700_000_005),
                     checking: true,
+                    last_healthy_unix: None,
+                    unhealthy_since_unix: Some(1_700_000_005),
+                    consecutive_failures: 1,
                 },
                 RelayHealthRow {
                     url: "wss://c.example".to_owned(),
@@ -616,6 +647,9 @@ mod tests {
                     liveness: RelayLivenessStatus::Connecting,
                     checked_at_unix: Some(1_700_000_010),
                     checking: false,
+                    last_healthy_unix: None,
+                    unhealthy_since_unix: Some(1_700_000_010),
+                    consecutive_failures: 1,
                 },
                 RelayHealthRow {
                     url: hostile_url.clone(),
@@ -625,6 +659,9 @@ mod tests {
                     liveness: RelayLivenessStatus::Unknown,
                     checked_at_unix: None,
                     checking: false,
+                    last_healthy_unix: None,
+                    unhealthy_since_unix: None,
+                    consecutive_failures: 0,
                 },
             ],
             warnings: vec![
@@ -633,18 +670,33 @@ mod tests {
                     severity: RelayWarningSeverity::Warning,
                     relays: vec![hostile_url.clone()],
                     actions: vec![RelayRepairAction::RemoveInboxRelay],
+                    observed_value: None,
+                    recommended_value: None,
+                    dismissed: true,
+                    affected_relays_fingerprint: "fp-not-allowed".into(),
+                    dismissed_until_unix: Some(1_701_209_600),
                 },
                 AccountRelayWarning {
                     kind: RelayWarningKind::InboxRelayFailing,
                     severity: RelayWarningSeverity::Warning,
                     relays: vec!["wss://c.example".to_owned()],
                     actions: vec![RelayRepairAction::RemoveInboxRelay],
+                    observed_value: None,
+                    recommended_value: None,
+                    dismissed: true,
+                    affected_relays_fingerprint: "fp-failing".into(),
+                    dismissed_until_unix: Some(1_701_209_700),
                 },
                 AccountRelayWarning {
                     kind: RelayWarningKind::SingleInboxRelay,
                     severity: RelayWarningSeverity::Notice,
                     relays: vec!["wss://a.example".to_owned()],
                     actions: vec![RelayRepairAction::AddInboxRelay],
+                    observed_value: Some(1),
+                    recommended_value: Some(2),
+                    dismissed: false,
+                    affected_relays_fingerprint: "fp-single".into(),
+                    dismissed_until_unix: None,
                 },
             ],
         };
@@ -654,6 +706,7 @@ mod tests {
         assert_eq!(output.json["inbox_list"], "published");
         assert_eq!(output.json["falls_back_to_defaults"], false);
         assert_eq!(output.json["highest_severity"], "warning");
+        assert_eq!(output.json["active_highest_severity"], "notice");
         assert_eq!(
             output.json["rows"],
             json!([
@@ -665,6 +718,9 @@ mod tests {
                     "liveness": "connected",
                     "checked_at_unix": 1_700_000_000_u64,
                     "checking": false,
+                    "last_healthy_unix": 1_700_000_000_u64,
+                    "unhealthy_since_unix": null,
+                    "consecutive_failures": 0_u32,
                 },
                 {
                     "url": "wss://b.example",
@@ -674,6 +730,9 @@ mod tests {
                     "liveness": "offline",
                     "checked_at_unix": 1_700_000_005_u64,
                     "checking": true,
+                    "last_healthy_unix": null,
+                    "unhealthy_since_unix": 1_700_000_005_u64,
+                    "consecutive_failures": 1_u32,
                 },
                 {
                     "url": "wss://c.example",
@@ -683,6 +742,9 @@ mod tests {
                     "liveness": "connecting",
                     "checked_at_unix": 1_700_000_010_u64,
                     "checking": false,
+                    "last_healthy_unix": null,
+                    "unhealthy_since_unix": 1_700_000_010_u64,
+                    "consecutive_failures": 1_u32,
                 },
                 {
                     "url": hostile_url,
@@ -692,6 +754,9 @@ mod tests {
                     "liveness": "unknown",
                     "checked_at_unix": null,
                     "checking": false,
+                    "last_healthy_unix": null,
+                    "unhealthy_since_unix": null,
+                    "consecutive_failures": 0_u32,
                 },
             ])
         );
@@ -703,18 +768,33 @@ mod tests {
                     "severity": "warning",
                     "relays": [hostile_url],
                     "actions": ["remove_inbox_relay"],
+                    "observed_value": null,
+                    "recommended_value": null,
+                    "dismissed": true,
+                    "affected_relays_fingerprint": "fp-not-allowed",
+                    "dismissed_until_unix": 1_701_209_600_u64,
                 },
                 {
                     "kind": "inbox_relay_failing",
                     "severity": "warning",
                     "relays": ["wss://c.example"],
                     "actions": ["remove_inbox_relay"],
+                    "observed_value": null,
+                    "recommended_value": null,
+                    "dismissed": true,
+                    "affected_relays_fingerprint": "fp-failing",
+                    "dismissed_until_unix": 1_701_209_700_u64,
                 },
                 {
                     "kind": "single_inbox_relay",
                     "severity": "notice",
                     "relays": ["wss://a.example"],
                     "actions": ["add_inbox_relay"],
+                    "observed_value": 1_u64,
+                    "recommended_value": 2_u64,
+                    "dismissed": false,
+                    "affected_relays_fingerprint": "fp-single",
+                    "dismissed_until_unix": null,
                 },
             ])
         );
@@ -724,15 +804,15 @@ mod tests {
         assert_eq!(
             output.plain,
             [
-                "relay health: inbox_list=published severity=warning falls_back_to_defaults=false",
+                "relay health: inbox_list=published severity=notice falls_back_to_defaults=false",
                 "relays:",
                 "  wss://a.example [inbox, write, read] healthy (liveness=connected, checked_at=1700000000)",
                 "  wss://b.example [inbox] could not verify (fault=unreachable, liveness=offline, checked_at=1700000005, checking)",
                 "  wss://c.example [inbox] failing (fault=authentication_required, liveness=connecting, checked_at=1700000010)",
                 "  wss://retired.example]8;;https://evil.example [inbox] not allowed (fault=retired, liveness=unknown)",
                 "warnings:",
-                "  [warning] inbox_relays_not_allowed relays=wss://retired.example]8;;https://evil.example actions=remove_inbox_relay",
-                "  [warning] inbox_relay_failing relays=wss://c.example actions=remove_inbox_relay",
+                "  [warning] inbox_relays_not_allowed relays=wss://retired.example]8;;https://evil.example actions=remove_inbox_relay (dismissed until 1701209600)",
+                "  [warning] inbox_relay_failing relays=wss://c.example actions=remove_inbox_relay (dismissed until 1701209700)",
                 "  [notice] single_inbox_relay relays=wss://a.example actions=add_inbox_relay",
             ]
             .join("\n")
@@ -745,6 +825,7 @@ mod tests {
             inbox_list: RelayListPresence::Unknown,
             falls_back_to_defaults: true,
             highest_severity: None,
+            active_highest_severity: None,
             rows: Vec::new(),
             warnings: Vec::new(),
         };
@@ -762,12 +843,18 @@ mod tests {
             inbox_list: RelayListPresence::Published,
             falls_back_to_defaults: true,
             highest_severity: Some(RelayWarningSeverity::Critical),
+            active_highest_severity: Some(RelayWarningSeverity::Critical),
             rows: Vec::new(),
             warnings: vec![AccountRelayWarning {
                 kind: RelayWarningKind::InboxListEmpty,
                 severity: RelayWarningSeverity::Critical,
                 relays: Vec::new(),
                 actions: vec![RelayRepairAction::AddInboxRelay],
+                observed_value: None,
+                recommended_value: None,
+                dismissed: false,
+                affected_relays_fingerprint: "fp-empty".into(),
+                dismissed_until_unix: None,
             }],
         };
         assert_eq!(

@@ -338,6 +338,7 @@ impl AccountWorkerCommand {
             | Self::AnswerSignIn { .. }
             | Self::CheckSignIns { .. }
             | Self::CheckRelays { .. }
+            | Self::RefreshRelayHealth { .. }
             | Self::StartFresh { .. }
             | Self::StartedFresh { .. }
             | Self::CompromiseWarning { .. }
