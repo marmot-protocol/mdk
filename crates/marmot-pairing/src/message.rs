@@ -475,6 +475,17 @@ mod tests {
         .to_content()
     }
 
+    fn existing_confirm(group_len: usize, key_len: usize) -> PairingMessage {
+        PairingMessage::Confirm(PairingConfirm {
+            session_id: SessionId::new([1; 32]),
+            sender: ConfirmSender::ExistingDevice {
+                device_group_id: GroupId::new(vec![9; group_len]),
+                signature_key: SignatureKey::new(vec![7; key_len]).expect("valid key length"),
+            },
+            mac: [5; 32],
+        })
+    }
+
     fn confirm_json(from: &str, device_group: Option<&str>, signature_key: Option<&str>) -> String {
         let session = hex_of(1, 32);
         let mac = hex_of(5, 32);
@@ -515,14 +526,7 @@ mod tests {
                 sender: ConfirmSender::NewDevice,
                 mac: [5; 32],
             }),
-            PairingMessage::Confirm(PairingConfirm {
-                session_id,
-                sender: ConfirmSender::ExistingDevice {
-                    device_group_id: GroupId::new(vec![9; 16]),
-                    signature_key: SignatureKey::new(vec![7; 32]).expect("32 bytes"),
-                },
-                mac: [5; 32],
-            }),
+            existing_confirm(16, 32),
             PairingMessage::Cancel(PairingCancel {
                 session_id,
                 reason: CancelReason::Other("later_reason".to_owned()),
@@ -562,15 +566,10 @@ mod tests {
             Err(PairingMessageError::TooLarge)
         );
         // The largest valid message fits.
-        let largest = PairingMessage::Confirm(PairingConfirm {
-            session_id: SessionId::new([1; 32]),
-            sender: ConfirmSender::ExistingDevice {
-                device_group_id: GroupId::new(vec![9; crate::types::GROUP_ID_MAX_LEN]),
-                signature_key: SignatureKey::new(vec![7; crate::types::SIGNATURE_KEY_MAX_LEN])
-                    .expect("longest key"),
-            },
-            mac: [5; 32],
-        });
+        let largest = existing_confirm(
+            crate::types::GROUP_ID_MAX_LEN,
+            crate::types::SIGNATURE_KEY_MAX_LEN,
+        );
         let content = largest.to_content();
         assert!(content.len() <= MAX_CONTENT_LEN);
         assert_eq!(
@@ -582,25 +581,24 @@ mod tests {
     #[test]
     fn message_rejects_other_versions() {
         let content = request_content();
-        for version in ["0", "2", "255", "256"] {
-            assert_eq!(
-                PairingMessage::from_content(
-                    KIND_PAIRING_REQUEST,
-                    &content.replacen(r#""v":1"#, &format!(r#""v":{version}"#), 1)
-                ),
-                Err(PairingMessageError::UnsupportedVersion),
-                "{version}"
-            );
-        }
-        for version in [r#""1""#, "1.0", "-1", "null"] {
-            assert_eq!(
-                PairingMessage::from_content(
-                    KIND_PAIRING_REQUEST,
-                    &content.replacen(r#""v":1"#, &format!(r#""v":{version}"#), 1)
-                ),
-                Err(PairingMessageError::Malformed),
-                "{version}"
-            );
+        for (versions, expected) in [
+            (
+                ["0", "2", "255", "256"],
+                PairingMessageError::UnsupportedVersion,
+            ),
+            (
+                [r#""1""#, "1.0", "-1", "null"],
+                PairingMessageError::Malformed,
+            ),
+        ] {
+            for version in versions {
+                let case = content.replacen(r#""v":1"#, &format!(r#""v":{version}"#), 1);
+                assert_eq!(
+                    PairingMessage::from_content(KIND_PAIRING_REQUEST, &case),
+                    Err(expected),
+                    "{version}"
+                );
+            }
         }
         // A later version may change the members: it is unsupported, not
         // malformed.
@@ -687,44 +685,26 @@ mod tests {
             r#""{}""#,
             hex_of(7, crate::types::SIGNATURE_KEY_MAX_LEN + 1)
         );
-        for (content, valid) in [
-            (confirm_json("new_device", None, None), true),
-            (
-                confirm_json("existing_device", Some(&group), Some(&key)),
-                true,
-            ),
-            (confirm_json("new_device", Some(&group), None), false),
-            (confirm_json("new_device", None, Some(&key)), false),
-            (confirm_json("new_device", Some(&group), Some(&key)), false),
-            (confirm_json("existing_device", None, None), false),
-            (confirm_json("existing_device", Some(&group), None), false),
-            (confirm_json("existing_device", None, Some(&key)), false),
-            (
-                confirm_json("existing_device", Some("null"), Some(&key)),
-                false,
-            ),
-            (
-                confirm_json("existing_device", Some(&group), Some("null")),
-                false,
-            ),
-            (
-                confirm_json("existing_device", Some(r#""""#), Some(&key)),
-                false,
-            ),
-            (
-                confirm_json("existing_device", Some(&group), Some(r#""""#)),
-                false,
-            ),
-            (
-                confirm_json("existing_device", Some(&long_group), Some(&key)),
-                false,
-            ),
-            (
-                confirm_json("existing_device", Some(&group), Some(&long_key)),
-                false,
-            ),
-            (confirm_json("someone_else", None, None), false),
+        let group = Some(group.as_str());
+        let key = Some(key.as_str());
+        for (sender, group, key, valid) in [
+            ("new_device", None, None, true),
+            ("existing_device", group, key, true),
+            ("new_device", group, None, false),
+            ("new_device", None, key, false),
+            ("new_device", group, key, false),
+            ("existing_device", None, None, false),
+            ("existing_device", group, None, false),
+            ("existing_device", None, key, false),
+            ("existing_device", Some("null"), key, false),
+            ("existing_device", group, Some("null"), false),
+            ("existing_device", Some(r#""""#), key, false),
+            ("existing_device", group, Some(r#""""#), false),
+            ("existing_device", Some(long_group.as_str()), key, false),
+            ("existing_device", group, Some(long_key.as_str()), false),
+            ("someone_else", None, None, false),
         ] {
+            let content = confirm_json(sender, group, key);
             assert_eq!(
                 PairingMessage::from_content(KIND_PAIRING_CONFIRM, &content).is_ok(),
                 valid,
@@ -785,14 +765,7 @@ mod tests {
         // Spec length checks (features/device-pairing.md):
         // - 16-byte device_group + 1,312-byte ML-DSA-44 key Confirm = 2,875 bytes
         // - 255-byte device_group + 4,096-byte key Confirm = 8,921 bytes
-        let mldsa44_confirm = PairingMessage::Confirm(PairingConfirm {
-            session_id: SessionId::new([1; 32]),
-            sender: ConfirmSender::ExistingDevice {
-                device_group_id: GroupId::new(vec![9; 16]),
-                signature_key: SignatureKey::new(vec![7; 1312]).expect("1312-byte key"),
-            },
-            mac: [5; 32],
-        });
+        let mldsa44_confirm = existing_confirm(16, 1312);
         let mldsa44_json = mldsa44_confirm.to_content();
         assert_eq!(mldsa44_json.len(), 2875);
         assert_eq!(
@@ -800,14 +773,7 @@ mod tests {
             Ok(mldsa44_confirm)
         );
 
-        let max_confirm = PairingMessage::Confirm(PairingConfirm {
-            session_id: SessionId::new([1; 32]),
-            sender: ConfirmSender::ExistingDevice {
-                device_group_id: GroupId::new(vec![9; 255]),
-                signature_key: SignatureKey::new(vec![7; 4096]).expect("4096-byte key"),
-            },
-            mac: [5; 32],
-        });
+        let max_confirm = existing_confirm(255, 4096);
         let max_json = max_confirm.to_content();
         assert_eq!(max_json.len(), 8921);
         assert_eq!(

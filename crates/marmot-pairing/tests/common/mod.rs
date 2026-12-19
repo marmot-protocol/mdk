@@ -3,10 +3,10 @@
 
 use cgka_traits::GroupId;
 use marmot_pairing::{
-    AccountKey, ExistingDeviceEvent, ExistingDevicePairing, KeyPackageEventId, KeyPackageRef,
-    NewDeviceConfirmation, NewDeviceEvent, NewDevicePairing, PairingAnswer, PairingConfirm,
-    PairingMessage, PairingRequest, PairingReveal, PublishedKeyPackage, SessionId, SignatureKey,
-    SlotId,
+    AccountKey, ConfirmedLink, ExistingDeviceEvent, ExistingDevicePairing, KeyPackageEventId,
+    KeyPackageRef, NewDeviceConfirmation, NewDeviceEvent, NewDevicePairing, PairingAnswer,
+    PairingConfirm, PairingError, PairingMessage, PairingRequest, PairingReveal,
+    PublishedKeyPackage, SessionId, SignatureKey, SlotId,
 };
 
 /// A fixed start time, in Unix seconds.
@@ -74,19 +74,63 @@ impl Comparison {
     pub fn session_id(&self) -> SessionId {
         self.request.session_id
     }
+
+    pub fn confirm_existing(&mut self, now: u64) -> Result<PairingConfirm, PairingError> {
+        self.existing.confirm_link(
+            &self.request.session_id,
+            device_group(),
+            welcome_signer(),
+            now,
+        )
+    }
+
+    #[track_caller]
+    pub fn finish_link(&mut self, confirm: PairingConfirm, now: u64) -> ConfirmedLink {
+        let ExistingDeviceEvent::Linked(link) =
+            self.existing
+                .receive(&PairingMessage::Confirm(confirm), now, now)
+        else {
+            panic!("existing device links");
+        };
+        link
+    }
+
+    pub fn accepts_welcome(&self) -> bool {
+        self.new
+            .accepts_welcome_for(&device_group(), welcome_signer().as_slice())
+    }
+}
+
+#[track_caller]
+pub fn answer(
+    existing: &mut ExistingDevicePairing,
+    request: &PairingRequest,
+    byte: u8,
+    now: u64,
+) -> PairingAnswer {
+    existing
+        .answer_pinned(&request.session_id, &published(), [byte; 32], now)
+        .expect("answer")
+}
+
+#[track_caller]
+pub fn deliver_answer(
+    new: &mut NewDevicePairing,
+    answer: PairingAnswer,
+    now: u64,
+) -> PairingReveal {
+    match new.receive(&PairingMessage::Answer(answer), now) {
+        NewDeviceEvent::Reveal(reveal) => reveal,
+        other => panic!("expected a reveal, got {other:?}"),
+    }
 }
 
 pub fn to_comparison(now: u64) -> Comparison {
     let (mut new, request) = new_device(1, now);
     let mut existing = existing(1);
     deliver_request(&mut existing, &request, now);
-    let answer = existing
-        .answer_pinned(&request.session_id, &published(), [0x22; 32], now)
-        .expect("a lone live request can be answered");
-    let reveal = match new.receive(&PairingMessage::Answer(answer.clone()), now) {
-        NewDeviceEvent::Reveal(reveal) => reveal,
-        other => panic!("expected a reveal, got {other:?}"),
-    };
+    let answer = answer(&mut existing, &request, 0x22, now);
+    let reveal = deliver_answer(&mut new, answer.clone(), now);
     assert_eq!(
         existing.receive(&PairingMessage::Reveal(reveal.clone()), now, now),
         ExistingDeviceEvent::CodeReady {
@@ -106,10 +150,8 @@ pub fn to_comparison(now: u64) -> Comparison {
 /// device's confirmation reaches the new device. Returns both confirmations;
 /// the new device's has not reached the existing device yet.
 pub fn confirm_both(pair: &mut Comparison, now: u64) -> (PairingConfirm, PairingConfirm) {
-    let session_id = pair.session_id();
     let existing_confirm = pair
-        .existing
-        .confirm_link(&session_id, device_group(), welcome_signer(), now)
+        .confirm_existing(now)
         .expect("the existing device confirms");
     assert_eq!(
         pair.new

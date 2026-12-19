@@ -619,6 +619,63 @@ pub(crate) fn validate_account_label(label: &str) -> AccountHomeResult<()> {
     Ok(())
 }
 
+#[cfg(all(test, any(unix, windows)))]
+fn retry_replaced_secret() {
+    let root = tempfile::tempdir().unwrap();
+    let secret_path = root.path().join("account").join("secret.json");
+    write_secret_json(&secret_path, &serde_json::json!({ "secret": "old-key" })).unwrap();
+    let mut opens = 0;
+
+    let bytes = read_linked_secret(&secret_path, || {
+        opens += 1;
+        if opens == 1 {
+            let mut old_handle = File::open(&secret_path).unwrap();
+            write_secret_json(&secret_path, &serde_json::json!({ "secret": "new-key" })).unwrap();
+            let mut scrubbed = Vec::new();
+            old_handle.read_to_end(&mut scrubbed).unwrap();
+            #[cfg(windows)]
+            assert!(!scrubbed.is_empty());
+            assert!(scrubbed.iter().all(|byte| *byte == 0));
+        }
+    })
+    .unwrap();
+
+    assert_eq!(opens, 2);
+    let secret: serde_json::Value = serde_json::from_slice(bytes.as_slice()).unwrap();
+    assert_eq!(secret["secret"], "new-key");
+}
+
+#[cfg(all(test, any(unix, windows)))]
+fn report_removed_secret() {
+    let root = tempfile::tempdir().unwrap();
+    let secret_path = root.path().join("account").join("secret.json");
+    write_secret_json(&secret_path, &serde_json::json!({ "secret": "old-key" })).unwrap();
+
+    let err = read_linked_secret(&secret_path, || {
+        remove_file_then_scrub(&secret_path).unwrap();
+    })
+    .unwrap_err();
+
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+}
+
+#[cfg(all(test, any(unix, windows)))]
+fn exhaust_secret_retries() {
+    let root = tempfile::tempdir().unwrap();
+    let secret_path = root.path().join("account").join("secret.json");
+    write_secret_json(&secret_path, &serde_json::json!({ "secret": 0 })).unwrap();
+    let mut replacements = 0;
+
+    let err = read_linked_secret(&secret_path, || {
+        replacements += 1;
+        write_secret_json(&secret_path, &serde_json::json!({ "secret": replacements })).unwrap();
+    })
+    .unwrap_err();
+
+    assert_eq!(replacements, SECRET_READ_ATTEMPTS);
+    assert_eq!(err.kind(), io::ErrorKind::Other);
+}
+
 #[cfg(all(test, unix))]
 #[expect(
     clippy::disallowed_methods,
@@ -628,6 +685,10 @@ mod tests {
     use super::*;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
     #[test]
     fn secret_write_creates_account_directory_owner_only() {
         let root = tempfile::tempdir().unwrap();
@@ -636,7 +697,6 @@ mod tests {
 
         write_secret_json(&secret_path, &serde_json::json!({ "secret": "test" })).unwrap();
 
-        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&account_dir), 0o700);
         assert_eq!(mode(&secret_path), 0o600);
     }
@@ -714,10 +774,7 @@ mod tests {
         );
         assert_eq!(fs::read(&bytes_path).unwrap(), br#"{"revision":2}"#);
         for path in [&json_path, &bytes_path] {
-            assert_eq!(
-                fs::metadata(path).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
+            assert_eq!(mode(path), 0o600);
         }
     }
 
@@ -743,7 +800,6 @@ mod tests {
 
         let record: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(record["label"], "opened");
-        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&opened), 0o600);
         assert_eq!(mode(&elsewhere), 0o644);
     }
@@ -760,67 +816,22 @@ mod tests {
         assert!(
             matches!(error, AccountHomeError::Io(error) if error.kind() == io::ErrorKind::InvalidInput)
         );
-        assert_eq!(
-            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o755
-        );
+        assert_eq!(mode(&path), 0o755);
     }
 
     #[test]
     fn secret_read_retries_past_a_replacement_that_scrubbed_its_inode() {
-        let root = tempfile::tempdir().unwrap();
-        let secret_path = root.path().join("account").join("secret.json");
-        write_secret_json(&secret_path, &serde_json::json!({ "secret": "old-key" })).unwrap();
-        let mut opens = 0;
-
-        let bytes = read_linked_secret(&secret_path, || {
-            opens += 1;
-            if opens == 1 {
-                let mut old_inode = File::open(&secret_path).unwrap();
-                write_secret_json(&secret_path, &serde_json::json!({ "secret": "new-key" }))
-                    .unwrap();
-                let mut scrubbed = Vec::new();
-                old_inode.read_to_end(&mut scrubbed).unwrap();
-                assert!(scrubbed.iter().all(|byte| *byte == 0));
-            }
-        })
-        .unwrap();
-
-        assert_eq!(opens, 2);
-        let secret: serde_json::Value = serde_json::from_slice(bytes.as_slice()).unwrap();
-        assert_eq!(secret["secret"], "new-key");
+        super::retry_replaced_secret();
     }
 
     #[test]
     fn secret_read_reports_a_removal_instead_of_its_scrubbed_bytes() {
-        let root = tempfile::tempdir().unwrap();
-        let secret_path = root.path().join("account").join("secret.json");
-        write_secret_json(&secret_path, &serde_json::json!({ "secret": "old-key" })).unwrap();
-
-        let err = read_linked_secret(&secret_path, || {
-            remove_file_then_scrub(&secret_path).unwrap();
-        })
-        .unwrap_err();
-
-        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        super::report_removed_secret();
     }
 
     #[test]
     fn secret_read_gives_up_rather_than_return_a_scrubbed_inode() {
-        let root = tempfile::tempdir().unwrap();
-        let secret_path = root.path().join("account").join("secret.json");
-        write_secret_json(&secret_path, &serde_json::json!({ "secret": 0 })).unwrap();
-        let mut replacements = 0;
-
-        let err = read_linked_secret(&secret_path, || {
-            replacements += 1;
-            write_secret_json(&secret_path, &serde_json::json!({ "secret": replacements }))
-                .unwrap();
-        })
-        .unwrap_err();
-
-        assert_eq!(replacements, SECRET_READ_ATTEMPTS);
-        assert_eq!(err.kind(), io::ErrorKind::Other);
+        super::exhaust_secret_retries();
     }
 
     #[test]
@@ -957,28 +968,7 @@ mod windows_tests {
 
     #[test]
     fn secret_read_retries_past_a_replacement_that_scrubbed_its_handle() {
-        let root = tempfile::tempdir().unwrap();
-        let secret_path = root.path().join("account").join("secret.json");
-        write_secret_json(&secret_path, &serde_json::json!({ "secret": "old-key" })).unwrap();
-        let mut opens = 0;
-
-        let bytes = read_linked_secret(&secret_path, || {
-            opens += 1;
-            if opens == 1 {
-                let mut old_handle = File::open(&secret_path).unwrap();
-                write_secret_json(&secret_path, &serde_json::json!({ "secret": "new-key" }))
-                    .unwrap();
-                let mut scrubbed = Vec::new();
-                old_handle.read_to_end(&mut scrubbed).unwrap();
-                assert!(!scrubbed.is_empty());
-                assert!(scrubbed.iter().all(|byte| *byte == 0));
-            }
-        })
-        .unwrap();
-
-        assert_eq!(opens, 2);
-        let secret: serde_json::Value = serde_json::from_slice(bytes.as_slice()).unwrap();
-        assert_eq!(secret["secret"], "new-key");
+        super::retry_replaced_secret();
     }
 
     #[test]
@@ -1011,33 +1001,11 @@ mod windows_tests {
 
     #[test]
     fn secret_read_reports_a_removal_instead_of_its_scrubbed_bytes() {
-        let root = tempfile::tempdir().unwrap();
-        let secret_path = root.path().join("account").join("secret.json");
-        write_secret_json(&secret_path, &serde_json::json!({ "secret": "old-key" })).unwrap();
-
-        let err = read_linked_secret(&secret_path, || {
-            remove_file_then_scrub(&secret_path).unwrap();
-        })
-        .unwrap_err();
-
-        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        super::report_removed_secret();
     }
 
     #[test]
     fn secret_read_gives_up_rather_than_return_a_scrubbed_handle() {
-        let root = tempfile::tempdir().unwrap();
-        let secret_path = root.path().join("account").join("secret.json");
-        write_secret_json(&secret_path, &serde_json::json!({ "secret": 0 })).unwrap();
-        let mut replacements = 0;
-
-        let err = read_linked_secret(&secret_path, || {
-            replacements += 1;
-            write_secret_json(&secret_path, &serde_json::json!({ "secret": replacements }))
-                .unwrap();
-        })
-        .unwrap_err();
-
-        assert_eq!(replacements, SECRET_READ_ATTEMPTS);
-        assert_eq!(err.kind(), io::ErrorKind::Other);
+        super::exhaust_secret_retries();
     }
 }
