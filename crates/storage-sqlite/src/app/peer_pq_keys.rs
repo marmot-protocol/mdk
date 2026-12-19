@@ -436,13 +436,12 @@ impl SqliteAppStorage {
     /// The groups scanned here, lowercase hex.
     pub fn pq_key_scanned_groups(&self) -> StorageResult<Vec<String>> {
         let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare_cached("SELECT group_id_hex FROM group_pq_key_scans ORDER BY group_id_hex")
-            .storage()?;
-        stmt.query_map([], |row| row.get(0))
-            .storage()?
-            .collect::<Result<_, _>>()
-            .storage()
+        crate::app::query_rows(
+            &conn,
+            "SELECT group_id_hex FROM group_pq_key_scans ORDER BY group_id_hex",
+            [],
+            |row| row.get(0),
+        )
     }
 
     /// Forget `group_id_hex`, which is no longer live here (left, removed,
@@ -452,36 +451,31 @@ impl SqliteAppStorage {
     pub fn forget_group_pq_keys(&self, group_id_hex: &str) -> StorageResult<bool> {
         let group = canonical_group_id_hex(group_id_hex);
         self.with_write_tx(|tx| {
-        let accounts: Vec<String> = {
-            let mut stmt = tx
-                .prepare_cached(
-                    "SELECT DISTINCT account_id_hex FROM group_leaf_pq_keys WHERE group_id_hex = ?1",
+            let accounts: Vec<String> = crate::app::query_rows(
+                tx,
+                "SELECT DISTINCT account_id_hex FROM group_leaf_pq_keys WHERE group_id_hex = ?1",
+                params![group.as_ref()],
+                |row| row.get(0),
+            )?;
+            let shown = tx
+                .execute_cached(
+                    "DELETE FROM peer_pq_key_alerts WHERE group_id_hex = ?1 AND dismissed_at IS NULL",
+                    params![group.as_ref()],
                 )
                 .storage()?;
-            stmt.query_map(params![group.as_ref()], |row| row.get(0))
-                .storage()?
-                .collect::<Result<_, _>>()
-                .storage()?
-        };
-        let shown = tx
-            .execute_cached(
-                "DELETE FROM peer_pq_key_alerts WHERE group_id_hex = ?1 AND dismissed_at IS NULL",
-                params![group.as_ref()],
-            )
-            .storage()?;
-        for table in [
-            "peer_pq_key_alerts",
-            "group_leaf_pq_keys",
-            "group_pq_key_scans",
-        ] {
-            tx.execute_cached(
-                &format!("DELETE FROM {table} WHERE group_id_hex = ?1"),
-                params![group.as_ref()],
-            )
-            .storage()?;
-        }
-        retire_superseded_pins(tx, accounts.iter())?;
-        Ok(shown != 0)
+            for table in [
+                "peer_pq_key_alerts",
+                "group_leaf_pq_keys",
+                "group_pq_key_scans",
+            ] {
+                tx.execute_cached(
+                    &format!("DELETE FROM {table} WHERE group_id_hex = ?1"),
+                    params![group.as_ref()],
+                )
+                .storage()?;
+            }
+            retire_superseded_pins(tx, accounts.iter())?;
+            Ok(shown != 0)
         })
     }
 
@@ -489,9 +483,17 @@ impl SqliteAppStorage {
     pub fn peer_pq_key_alerts(&self) -> StorageResult<Vec<PeerPqKeyAlertRecord>> {
         let conn = self.lock()?;
         // The pin shown is the account's latest key still in use.
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT a.account_id_hex, a.observed_pq_key_hash,
+        let rows = crate::app::query_rows::<(
+            String,
+            Vec<u8>,
+            Option<Vec<u8>>,
+            String,
+            Option<i64>,
+            String,
+            i64,
+        )>(
+            &conn,
+            "SELECT a.account_id_hex, a.observed_pq_key_hash,
                         (SELECT p.pq_key_hash FROM peer_pq_key_pins p
                          WHERE p.account_id_hex = a.account_id_hex
                          ORDER BY p.superseded ASC, p.pinned_at DESC, p.pq_key_hash ASC
@@ -501,23 +503,9 @@ impl SqliteAppStorage {
                  WHERE a.dismissed_at IS NULL
                  ORDER BY a.first_seen_at ASC, a.account_id_hex ASC, a.group_id_hex ASC,
                           a.observed_pq_key_hash ASC",
-            )
-            .storage()?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Vec<u8>>(1)?,
-                    row.get::<_, Option<Vec<u8>>>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, Option<i64>>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, i64>(6)?,
-                ))
-            })
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?;
+            [],
+            |row| row.try_into(),
+        )?;
         let mut records = Vec::with_capacity(rows.len());
         for (account_id_hex, observed, pinned, group, leaf_index, source, first_seen_at) in rows {
             // A source this build does not know stays stored and unshown.
@@ -632,14 +620,12 @@ fn hash(bytes: Vec<u8>) -> StorageResult<PqKeyHash> {
 }
 
 fn load_pins(conn: &rusqlite::Connection, account: &str) -> StorageResult<BTreeSet<PqKeyHash>> {
-    let mut stmt = conn
-        .prepare_cached("SELECT pq_key_hash FROM peer_pq_key_pins WHERE account_id_hex = ?1")
-        .storage()?;
-    let rows = stmt
-        .query_map(params![account], |row| row.get::<_, Vec<u8>>(0))
-        .storage()?
-        .collect::<Result<Vec<_>, _>>()
-        .storage()?;
+    let rows = crate::app::query_rows(
+        conn,
+        "SELECT pq_key_hash FROM peer_pq_key_pins WHERE account_id_hex = ?1",
+        params![account],
+        |row| row.get::<_, Vec<u8>>(0),
+    )?;
     rows.into_iter().map(hash).collect()
 }
 
@@ -789,6 +775,14 @@ mod tests {
     const K1: PqKeyHash = [1; 32];
     const K2: PqKeyHash = [2; 32];
 
+    fn commit_scan(store: &SqliteAppStorage) -> impl Fn(&str, &[PeerPqKeyLeaf]) -> bool + '_ {
+        |group, leaves| {
+            store
+                .record_group_pq_keys(group, leaves, GroupPqKeyScan::Commit, 2)
+                .unwrap()
+        }
+    }
+
     fn leaf(leaf_index: u32, account: &str, key: Option<PqKeyHash>) -> PeerPqKeyLeaf {
         PeerPqKeyLeaf {
             leaf_index,
@@ -919,11 +913,7 @@ mod tests {
     #[test]
     fn a_key_its_leaves_moved_off_leaves_the_set() {
         let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-        let scan = |group: &str, leaves: &[PeerPqKeyLeaf]| {
-            store
-                .record_group_pq_keys(group, leaves, GroupPqKeyScan::Commit, 2)
-                .unwrap()
-        };
+        let scan = commit_scan(&store);
         assert!(!scan(
             "g1",
             &[leaf(0, "aa", Some(K1)), leaf(1, "aa", Some(K2))]
@@ -965,11 +955,7 @@ mod tests {
     #[test]
     fn forgetting_a_group_or_a_leaf_leaving_retires_the_keys_only_it_carried() {
         let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-        let scan = |group: &str, leaves: &[PeerPqKeyLeaf]| {
-            store
-                .record_group_pq_keys(group, leaves, GroupPqKeyScan::Commit, 2)
-                .unwrap()
-        };
+        let scan = commit_scan(&store);
         scan("g1", &[leaf(0, "aa", Some(K1)), leaf(1, "aa", Some(K2))]);
         scan("g2", &[leaf(1, "aa", Some(K2))]);
         scan("g3", &[leaf(1, "aa", Some(K2))]);
@@ -987,11 +973,7 @@ mod tests {
     #[test]
     fn a_leaf_moving_back_keeps_the_set_converging() {
         let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-        let scan = |group: &str, leaves: &[PeerPqKeyLeaf]| {
-            store
-                .record_group_pq_keys(group, leaves, GroupPqKeyScan::Commit, 2)
-                .unwrap()
-        };
+        let scan = commit_scan(&store);
         scan("g1", &[leaf(0, "aa", Some(K1)), leaf(1, "aa", Some(K2))]);
         scan("g2", &[leaf(1, "aa", Some(K2))]);
         scan("g1", &[leaf(0, "aa", Some(K1)), leaf(1, "aa", Some(K1))]);
@@ -1256,11 +1238,7 @@ mod tests {
         store
             .check_key_package_pq_keys(&[("aa".into(), Some(K1))], 1)
             .unwrap();
-        let scan = |group: &str, leaves: &[PeerPqKeyLeaf]| {
-            store
-                .record_group_pq_keys(group, leaves, GroupPqKeyScan::Commit, 2)
-                .unwrap()
-        };
+        let scan = commit_scan(&store);
         let at = |incarnation_epoch| PeerPqKeyLeaf {
             incarnation_epoch,
             ..leaf(1, "aa", None)

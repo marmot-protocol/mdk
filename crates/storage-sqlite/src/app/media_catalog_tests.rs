@@ -73,13 +73,7 @@ impl SqliteHarness {
         }
     }
 
-    /// A real attachment slot (acquisition token) per test slot number.
-    fn token(&self, slot: u32) -> Vec<u8> {
-        if let Some((token, _)) = self.slots.borrow().get(&slot) {
-            return token.clone();
-        }
-        let message = format!("{:064x}", slot + 1);
-        let digest = [9; 32];
+    fn record_image(&self, message: &str, digest: [u8; 32], direction: &str) -> Vec<String> {
         let tag = vec![
             "imeta".to_owned(),
             "m image/png".to_owned(),
@@ -89,10 +83,10 @@ impl SqliteHarness {
             .app_storage()
             .record_app_event(&StoredAppEvent {
                 group_id_hex: GROUP.into(),
-                message_id_hex: message.clone(),
-                source_message_id_hex: Some(message.clone()),
+                message_id_hex: message.to_owned(),
+                source_message_id_hex: Some(message.to_owned()),
                 source_epoch: Some(1),
-                direction: "received".into(),
+                direction: direction.into(),
                 sender: "author".into(),
                 plaintext: String::new(),
                 kind: 9,
@@ -103,6 +97,17 @@ impl SqliteHarness {
                 moderation_grant: false,
             })
             .unwrap();
+        tag
+    }
+
+    /// A real attachment slot (acquisition token) per test slot number.
+    fn token(&self, slot: u32) -> Vec<u8> {
+        if let Some((token, _)) = self.slots.borrow().get(&slot) {
+            return token.clone();
+        }
+        let message = format!("{:064x}", slot + 1);
+        let digest = [9; 32];
+        let tag = self.record_image(&message, digest, "received");
         let entry = AttachmentHistoryEntry {
             reaction_artwork: false,
             emoji_tags: Vec::new(),
@@ -161,29 +166,7 @@ impl SqliteHarness {
             return upload.clone();
         }
         let message = format!("{:064x}", slot + 0x1000);
-        let tag = vec![
-            "imeta".to_owned(),
-            "m image/png".to_owned(),
-            format!("x {}", hex::encode([8; 32])),
-        ];
-        self.storage
-            .app_storage()
-            .record_app_event(&StoredAppEvent {
-                group_id_hex: GROUP.into(),
-                message_id_hex: message.clone(),
-                source_message_id_hex: Some(message.clone()),
-                source_epoch: Some(1),
-                direction: "sent".into(),
-                sender: "author".into(),
-                plaintext: String::new(),
-                kind: 9,
-                tags: vec![tag.clone()],
-                recorded_at: NOW,
-                received_at: NOW,
-                origin_commit_id: None,
-                moderation_grant: false,
-            })
-            .unwrap();
+        let tag = self.record_image(&message, [8; 32], "sent");
         let token = self
             .storage
             .app_storage()

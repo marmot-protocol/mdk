@@ -207,16 +207,12 @@ impl MediaCatalog for SqliteMediaCatalog {
         self.run(|conn| {
             let after = after.map(|id| id.as_bytes().to_vec()).unwrap_or_default();
             let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-            let mut statement = conn
-                .prepare_cached("SELECT id,state FROM media_files WHERE id>?1 ORDER BY id LIMIT ?2")
-                .storage()?;
-            let rows = statement
-                .query_map(params![after, limit], |row| {
-                    Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
-                })
-                .storage()?
-                .collect::<Result<Vec<_>, _>>()
-                .storage()?;
+            let rows = crate::app::query_rows::<(Vec<u8>, i64)>(
+                conn,
+                "SELECT id,state FROM media_files WHERE id>?1 ORDER BY id LIMIT ?2",
+                params![after, limit],
+                |row| row.try_into(),
+            )?;
             rows.into_iter()
                 .map(|(id, state)| Ok((id_from_sql(id)?, state_from_sql(state))))
                 .collect()

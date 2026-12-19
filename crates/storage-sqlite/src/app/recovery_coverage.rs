@@ -126,16 +126,14 @@ pub(crate) fn route_from(kind: i64, id: &[u8]) -> StorageResult<TransportReconci
 /// Sort and merge overlapping or touching ranges.
 pub(crate) fn union(mut ranges: Vec<RecoveryCoverageRange>) -> Vec<RecoveryCoverageRange> {
     ranges.sort();
-    let mut merged: Vec<RecoveryCoverageRange> = Vec::with_capacity(ranges.len());
-    for range in ranges {
-        match merged.last_mut() {
-            Some(last) if range.since_seconds <= last.until_seconds.saturating_add(1) => {
-                last.until_seconds = last.until_seconds.max(range.until_seconds);
-            }
-            _ => merged.push(range),
+    ranges.dedup_by(|next, previous| {
+        if next.since_seconds > previous.until_seconds.saturating_add(1) {
+            return false;
         }
-    }
-    merged
+        previous.until_seconds = previous.until_seconds.max(next.until_seconds);
+        true
+    });
+    ranges
 }
 
 /// The parts of two merged, sorted range lists that both cover.
@@ -282,27 +280,15 @@ fn record_range(
     let mut recorded = integer(now_seconds)?;
     let touch_until = until.saturating_add(1);
     let touch_since = since.saturating_sub(1);
-    let touching = conn
-        .prepare_cached(
-            "SELECT since_seconds, until_seconds, recorded_at_seconds
+    let touching = crate::app::query_rows::<(i64, i64, i64)>(
+        conn,
+        "SELECT since_seconds, until_seconds, recorded_at_seconds
              FROM account_recovery_coverage
              WHERE route_kind = ?1 AND route_id = ?2 AND relay = ?3 AND proof = ?4
                AND since_seconds <= ?5 AND until_seconds >= ?6",
-        )
-        .storage()?
-        .query_map(
-            params![kind, id, slice.relay, proof, touch_until, touch_since],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                ))
-            },
-        )
-        .storage()?
-        .collect::<Result<Vec<_>, _>>()
-        .storage()?;
+        params![kind, id, slice.relay, proof, touch_until, touch_since],
+        |row| row.try_into(),
+    )?;
     for (old_since, old_until, old_recorded) in touching {
         merged.since_seconds = merged.since_seconds.min(i64_to_u64(old_since)?);
         merged.until_seconds = merged.until_seconds.max(i64_to_u64(old_until)?);
@@ -458,6 +444,24 @@ fn uncover_on_route_tx(
     }
 }
 
+/// The route's goal, if it has one.
+pub(super) fn route_goal_tx(
+    conn: &Connection,
+    route: &TransportReconciliationRoute,
+) -> StorageResult<Option<u64>> {
+    let (kind, id) = route.storage_key();
+    conn.query_row_cached(
+        "SELECT since_seconds FROM account_recovery_coverage_goals
+         WHERE route_kind = ?1 AND route_id = ?2",
+        params![kind, id],
+        |row| row.get::<_, i64>(0),
+    )
+    .optional()
+    .storage()?
+    .map(i64_to_u64)
+    .transpose()
+}
+
 /// The seconds an evidence un-cover of `second` opens below `route`'s
 /// rejoined copy's floor: those after it and below both the floor and the
 /// route's goal (the floor alone when it has none). `None` on a route no
@@ -468,18 +472,7 @@ fn evidence_opens_tx(
     second: u64,
 ) -> StorageResult<Option<RecoveryCoverageRange>> {
     let floor = copy_floor_tx(conn, route, CopyFloorReason::Clamp)?;
-    let (kind, id) = route.storage_key();
-    let goal = conn
-        .query_row_cached(
-            "SELECT since_seconds FROM account_recovery_coverage_goals
-             WHERE route_kind = ?1 AND route_id = ?2",
-            params![kind, id],
-            |row| row.get::<_, i64>(0),
-        )
-        .optional()
-        .storage()?
-        .map(i64_to_u64)
-        .transpose()?;
+    let goal = route_goal_tx(conn, route)?;
     let below = goal.map_or(floor, |goal| goal.min(floor));
     Ok(match (second.checked_add(1), below.checked_sub(1)) {
         (Some(since), Some(until)) if since <= until => Some(RecoveryCoverageRange {
@@ -506,29 +499,16 @@ fn remove_coverage_tx(
         let (kind, id) = route.storage_key();
         (Some(kind), Some(id))
     });
-    let overlapping = conn
-        .prepare_cached(
-            "SELECT route_kind, route_id, relay, proof, since_seconds, until_seconds,
+    let overlapping = crate::app::query_rows::<(i64, Vec<u8>, String, i64, i64, i64, i64)>(
+        conn,
+        "SELECT route_kind, route_id, relay, proof, since_seconds, until_seconds,
                     recorded_at_seconds
              FROM account_recovery_coverage
              WHERE (?1 IS NULL OR (route_kind = ?1 AND route_id = ?2))
                AND until_seconds >= ?3 AND (?4 IS NULL OR since_seconds <= ?4)",
-        )
-        .storage()?
-        .query_map(params![kind, id, since, until], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, Vec<u8>>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, i64>(4)?,
-                row.get::<_, i64>(5)?,
-                row.get::<_, i64>(6)?,
-            ))
-        })
-        .storage()?
-        .collect::<Result<Vec<_>, _>>()
-        .storage()?;
+        params![kind, id, since, until],
+        |row| row.try_into(),
+    )?;
     for (kind, id, relay, proof, old_since, old_until, recorded) in overlapping {
         if relays.is_some_and(|allowed| !allowed.iter().any(|item| item == &relay)) {
             continue;
@@ -764,22 +744,13 @@ pub(crate) fn uncover_route_relays_tx(
 /// rows go. A release without inventory rows has no
 /// trustworthy route or time; the epoch gap it arms keeps that debt.
 pub(crate) fn uncover_released_event_tx(conn: &Connection, event_id: &[u8]) -> StorageResult<()> {
-    let placed = conn
-        .prepare_cached(
-            "SELECT route_kind, route_id, created_at FROM transport_reconciliation_items
+    let placed = crate::app::query_rows::<(i64, Vec<u8>, i64)>(
+        conn,
+        "SELECT route_kind, route_id, created_at FROM transport_reconciliation_items
              WHERE event_id = ?1",
-        )
-        .storage()?
-        .query_map([event_id], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, Vec<u8>>(1)?,
-                row.get::<_, i64>(2)?,
-            ))
-        })
-        .storage()?
-        .collect::<Result<Vec<_>, _>>()
-        .storage()?;
+        [event_id],
+        |row| row.try_into(),
+    )?;
     for (kind, id, created_at) in placed {
         uncover_second_tx(conn, &route_from(kind, &id)?, i64_to_u64(created_at)?)?;
     }
@@ -852,23 +823,13 @@ pub(crate) fn record_coverage_since_tx(
     if pruned > mark {
         return Ok(false);
     }
-    let uncovered = conn
-        .prepare_cached(
-            "SELECT route_kind, route_id, since_seconds, until_seconds
+    let uncovered = crate::app::query_rows::<(Option<i64>, Option<Vec<u8>>, i64, Option<i64>)>(
+        conn,
+        "SELECT route_kind, route_id, since_seconds, until_seconds
                  FROM account_recovery_coverage_uncovers WHERE generation > ?1",
-        )
-        .storage()?
-        .query_map([mark], |row| {
-            Ok((
-                row.get::<_, Option<i64>>(0)?,
-                row.get::<_, Option<Vec<u8>>>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, Option<i64>>(3)?,
-            ))
-        })
-        .storage()?
-        .collect::<Result<Vec<_>, _>>()
-        .storage()?;
+        [mark],
+        |row| row.try_into(),
+    )?;
     let uncovered = uncovered
         .into_iter()
         .map(|(kind, id, since, until)| {
@@ -993,22 +954,14 @@ impl SqliteAppStorage {
         if pruned > mark {
             return Ok(None);
         }
-        let rows = conn
-            .prepare_cached(
-                "SELECT DISTINCT route_kind, route_id FROM account_recovery_coverage_uncovers
+        let rows = crate::app::query_rows::<(Option<i64>, Option<Vec<u8>>)>(
+            &conn,
+            "SELECT DISTINCT route_kind, route_id FROM account_recovery_coverage_uncovers
                  WHERE generation > ?1
                    AND (until_seconds IS NULL OR until_seconds <> since_seconds)",
-            )
-            .storage()?
-            .query_map([mark], |row| {
-                Ok((
-                    row.get::<_, Option<i64>>(0)?,
-                    row.get::<_, Option<Vec<u8>>>(1)?,
-                ))
-            })
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?;
+            [mark],
+            |row| row.try_into(),
+        )?;
         let mut routes = Vec::with_capacity(rows.len());
         for row in rows {
             match row {
@@ -1118,25 +1071,15 @@ impl SqliteAppStorage {
     ) -> StorageResult<Vec<RecoveryCoverageProved>> {
         let (kind, id) = route.storage_key();
         let conn = self.lock()?;
-        let rows = conn
-            .prepare_cached(
-                "SELECT since_seconds, until_seconds, proof, recorded_at_seconds
+        let rows = crate::app::query_rows::<(i64, i64, i64, i64)>(
+            &conn,
+            "SELECT since_seconds, until_seconds, proof, recorded_at_seconds
                  FROM account_recovery_coverage
                  WHERE route_kind = ?1 AND route_id = ?2 AND relay = ?3
                  ORDER BY since_seconds, proof",
-            )
-            .storage()?
-            .query_map(params![kind, id, relay], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)?,
-                ))
-            })
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?;
+            params![kind, id, relay],
+            |row| row.try_into(),
+        )?;
         rows.into_iter()
             .map(|(since, until, proof, recorded)| {
                 Ok(RecoveryCoverageProved {
@@ -1156,18 +1099,7 @@ impl SqliteAppStorage {
         &self,
         route: &TransportReconciliationRoute,
     ) -> StorageResult<Option<u64>> {
-        let (kind, id) = route.storage_key();
-        self.lock()?
-            .query_row_cached(
-                "SELECT since_seconds FROM account_recovery_coverage_goals
-                 WHERE route_kind = ?1 AND route_id = ?2",
-                params![kind, id],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()
-            .storage()?
-            .map(i64_to_u64)
-            .transpose()
+        route_goal_tx(&*self.lock()?, route)
     }
 
     /// Every route with a goal.
@@ -1175,18 +1107,13 @@ impl SqliteAppStorage {
         &self,
     ) -> StorageResult<Vec<TransportReconciliationRoute>> {
         let conn = self.lock()?;
-        let rows = conn
-            .prepare_cached(
-                "SELECT route_kind, route_id FROM account_recovery_coverage_goals
+        let rows = crate::app::query_rows::<(i64, Vec<u8>)>(
+            &conn,
+            "SELECT route_kind, route_id FROM account_recovery_coverage_goals
                  ORDER BY route_kind, route_id",
-            )
-            .storage()?
-            .query_map([], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
-            })
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?;
+            [],
+            |row| row.try_into(),
+        )?;
         rows.into_iter()
             .map(|(kind, id)| route_from(kind, &id))
             .collect()
@@ -1204,22 +1131,13 @@ impl SqliteAppStorage {
         }
         let (kind, id) = route.storage_key();
         let conn = self.lock()?;
-        let rows = conn
-            .prepare_cached(
-                "SELECT relay, since_seconds, until_seconds FROM account_recovery_coverage
+        let rows = crate::app::query_rows::<(String, i64, i64)>(
+            &conn,
+            "SELECT relay, since_seconds, until_seconds FROM account_recovery_coverage
                  WHERE route_kind = ?1 AND route_id = ?2",
-            )
-            .storage()?
-            .query_map(params![kind, id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                ))
-            })
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?;
+            params![kind, id],
+            |row| row.try_into(),
+        )?;
         drop(conn);
         let mut by_relay: BTreeMap<&str, Vec<RecoveryCoverageRange>> = relays
             .iter()
@@ -1333,24 +1251,21 @@ impl SqliteAppStorage {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod fixtures {
     use super::*;
 
-    const RELAY_A: &str = "wss://a.example";
-    const RELAY_B: &str = "wss://b.example";
-
-    fn range(since: u64, until: u64) -> RecoveryCoverageRange {
+    pub(in crate::app) fn range(since: u64, until: u64) -> RecoveryCoverageRange {
         RecoveryCoverageRange {
             since_seconds: since,
             until_seconds: until,
         }
     }
 
-    fn group(byte: u8) -> TransportReconciliationRoute {
+    pub(in crate::app) fn group(byte: u8) -> TransportReconciliationRoute {
         TransportReconciliationRoute::Group([byte; 32])
     }
 
-    fn record(
+    pub(in crate::app) fn record(
         app: &SqliteAppStorage,
         route: &TransportReconciliationRoute,
         relay: &str,
@@ -1370,6 +1285,41 @@ mod tests {
             now,
         )
         .unwrap();
+    }
+
+    pub(in crate::app) fn widen(
+        app: &SqliteAppStorage,
+        route: &TransportReconciliationRoute,
+        since: u64,
+    ) {
+        app.widen_recovery_coverage_goals(
+            std::slice::from_ref(route),
+            since,
+            CopyFloorReason::Clamp,
+        )
+        .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RELAY_A: &str = "wss://a.example";
+    const RELAY_B: &str = "wss://b.example";
+
+    use super::fixtures::{group, range, record, widen};
+
+    fn release(storage: &SqliteAccountStorage, event_id: [u8; 32]) {
+        storage
+            .connection
+            .with_transaction(|| {
+                crate::cross::release::retire_transport_receipts(
+                    &*storage.lock()?,
+                    &cgka_traits::types::MessageId::new(event_id.to_vec()),
+                )
+            })
+            .unwrap();
     }
 
     fn ranges(
@@ -1552,18 +1502,8 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        app.widen_recovery_coverage_goals(
-            std::slice::from_ref(&route),
-            100,
-            crate::CopyFloorReason::Clamp,
-        )
-        .unwrap();
-        app.widen_recovery_coverage_goals(
-            std::slice::from_ref(&route),
-            500,
-            crate::CopyFloorReason::Clamp,
-        )
-        .unwrap();
+        widen(&app, &route, 100);
+        widen(&app, &route, 500);
         assert_eq!(app.recovery_coverage_goal(&route).unwrap(), Some(100));
         assert!(
             app.recovery_coverage_debt(&route, &both, 99)
@@ -1689,12 +1629,7 @@ mod tests {
         record(&app, &route, RELAY_A, 0, 99, proof, 1);
         record(&app, &route, RELAY_A, 150, 400, proof, 1);
         record(&app, &route, RELAY_A, 500, 600, proof, 1);
-        app.widen_recovery_coverage_goals(
-            std::slice::from_ref(&route),
-            0,
-            crate::CopyFloorReason::Clamp,
-        )
-        .unwrap();
+        widen(&app, &route, 0);
         assert_eq!(app.prune_recovery_coverage(200, &[]).unwrap(), 1);
         assert_eq!(
             ranges(&app, &route, RELAY_A),
@@ -1720,12 +1655,7 @@ mod tests {
                 1,
             );
         }
-        app.widen_recovery_coverage_goals(
-            std::slice::from_ref(&inbox),
-            100,
-            crate::CopyFloorReason::Clamp,
-        )
-        .unwrap();
+        widen(&app, &inbox, 100);
         app.record_account_recovery_loss_bounded(
             "alice",
             crate::RecoveryLossCause::Queue,
@@ -1988,12 +1918,7 @@ mod tests {
         let app = storage.app_storage();
         let route = group(1);
         let routes = [(route.clone(), vec![RELAY_A.to_owned()])];
-        app.widen_recovery_coverage_goals(
-            std::slice::from_ref(&route),
-            100,
-            crate::CopyFloorReason::Clamp,
-        )
-        .unwrap();
+        widen(&app, &route, 100);
         prove(&app, &[&route], 1);
         app.prune_recovery_coverage(500, &routes).unwrap();
         assert!(app.recovery_coverage_remainders().unwrap().is_empty());
@@ -2319,16 +2244,7 @@ mod tests {
         app.record_reconciliation_items(std::iter::once((&route, &released)))
             .unwrap();
         let mark = app.recovery_coverage_mark().unwrap();
-        storage
-            .connection
-            .with_transaction(|| {
-                let conn = storage.lock()?;
-                crate::cross::release::retire_transport_receipts(
-                    &conn,
-                    &cgka_traits::types::MessageId::new(released.event_id.to_vec()),
-                )
-            })
-            .unwrap();
+        release(&storage, released.event_id);
         // The release split the live boundary around the event's second.
         let live = RecoveryCoverageProof::LiveBoundary;
         assert_eq!(
@@ -2361,16 +2277,7 @@ mod tests {
         // A release with no inventory row has no trustworthy second: the
         // epoch gap it arms keeps that debt, and the ledger keeps its ranges.
         let before = app.recovery_coverage_mark().unwrap();
-        storage
-            .connection
-            .with_transaction(|| {
-                let conn = storage.lock()?;
-                crate::cross::release::retire_transport_receipts(
-                    &conn,
-                    &cgka_traits::types::MessageId::new(vec![7; 32]),
-                )
-            })
-            .unwrap();
+        release(&storage, [7; 32]);
         assert_eq!(app.recovery_coverage_mark().unwrap(), before);
     }
 
@@ -2385,12 +2292,7 @@ mod tests {
         let route = group(1);
         let now = i64_to_u64(crate::base::codec::unix_now_seconds_i64()).unwrap();
         let floor = now - crate::TRANSPORT_RECONCILIATION_RETENTION_SECS;
-        app.widen_recovery_coverage_goals(
-            std::slice::from_ref(&route),
-            floor + 1_000,
-            crate::CopyFloorReason::Clamp,
-        )
-        .unwrap();
+        widen(&app, &route, floor + 1_000);
         for (second, goal) in [(floor - 1_000, floor + 1_000), (floor + 500, floor + 500)] {
             storage
                 .connection
@@ -2414,12 +2316,7 @@ mod tests {
         let now = i64_to_u64(crate::base::codec::unix_now_seconds_i64()).unwrap();
         let floor = now - crate::TRANSPORT_RECONCILIATION_RETENTION_SECS;
         let routes = [(route.clone(), vec![RELAY_A.to_owned()])];
-        app.widen_recovery_coverage_goals(
-            std::slice::from_ref(&route),
-            floor - 1_000,
-            crate::CopyFloorReason::Clamp,
-        )
-        .unwrap();
+        widen(&app, &route, floor - 1_000);
         record(
             &app,
             &route,
@@ -2464,15 +2361,7 @@ mod tests {
         app.record_reconciliation_items(std::iter::once((&route, &released)))
             .unwrap();
         let before_release = app.recovery_coverage_mark().unwrap();
-        storage
-            .connection
-            .with_transaction(|| {
-                crate::cross::release::retire_transport_receipts(
-                    &*storage.lock()?,
-                    &cgka_traits::types::MessageId::new(released.event_id.to_vec()),
-                )
-            })
-            .unwrap();
+        release(&storage, released.event_id);
         record(&app, &route, RELAY_A, since, now, live, 2);
         assert_eq!(
             ranges(&app, &route, RELAY_A),
@@ -2538,15 +2427,7 @@ mod tests {
         };
         app.record_reconciliation_items(std::iter::once((&route, &again)))
             .unwrap();
-        storage
-            .connection
-            .with_transaction(|| {
-                crate::cross::release::retire_transport_receipts(
-                    &*storage.lock()?,
-                    &cgka_traits::types::MessageId::new(again.event_id.to_vec()),
-                )
-            })
-            .unwrap();
+        release(&storage, again.event_id);
         assert_eq!(
             app.recovery_coverage_newest_released([&route]).unwrap(),
             BTreeMap::from([(route.clone(), sent)])
