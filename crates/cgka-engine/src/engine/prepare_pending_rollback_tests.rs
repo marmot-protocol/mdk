@@ -27,10 +27,11 @@ use cgka_traits::app_components::{
 use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, RequirementLevel};
 use cgka_traits::engine::{CgkaEngine, CreateGroupRequest, KeyPackage, SendIntent, SendResult};
 use cgka_traits::error::EngineError;
+use cgka_traits::message::MessageRecord;
 use cgka_traits::storage::{
     DisbandCandidateStorage, DisbandRequestStorage, GroupStorage, MessageStorage, StorageProvider,
 };
-use cgka_traits::transport::Timestamp;
+use cgka_traits::transport::{Timestamp, TransportMessage};
 use cgka_traits::types::{EpochId, GroupId};
 use openmls::group::MlsGroup;
 use rusqlite::{Connection, types::Value};
@@ -142,6 +143,25 @@ fn assert_injected_prepare_pending_error<T: std::fmt::Debug>(result: &Result<T, 
     );
 }
 
+#[track_caller]
+fn assert_no_orphaned_commit(
+    storage: &SqliteAccountStorage,
+    group_id: &GroupId,
+    before_messages: &[MessageRecord],
+    reason: &str,
+) {
+    assert!(
+        stored_mls_group(storage, group_id)
+            .pending_commit()
+            .is_none()
+    );
+    assert_eq!(
+        storage.list_messages(group_id, EpochId(0)).unwrap(),
+        before_messages,
+        "{reason}"
+    );
+}
+
 fn key_package_ref_bytes(kp: &KeyPackage) -> Vec<u8> {
     hex::decode(
         crate::key_package::key_package_metadata(kp)
@@ -165,6 +185,48 @@ fn device_entry(label: &str) -> DeviceEntryV1 {
     }
 }
 
+fn found_and_join(
+    alice: &mut Engine<SqliteAccountStorage>,
+    bob: &mut Engine<SqliteAccountStorage>,
+    name: &str,
+    description: &str,
+) -> GroupId {
+    let bob_kp = bob.fresh_key_package().unwrap();
+    let (group_id, created) = alice
+        .create_group(CreateGroupRequest {
+            name: name.into(),
+            description: description.into(),
+            members: vec![bob_kp],
+            required_features: vec![],
+            app_components: vec![],
+            initial_admins: vec![],
+        })
+        .unwrap();
+    let SendResult::FoundingGroupCreated { welcomes } = created else {
+        panic!("expected FoundingGroupCreated");
+    };
+    let welcome = seal_and_bind(alice, &welcomes).remove(0);
+    join_raw(bob, welcome);
+    group_id
+}
+
+fn send_leave_proposal(
+    bob: &mut Engine<SqliteAccountStorage>,
+    group_id: &GroupId,
+) -> TransportMessage {
+    let SendResult::Proposal {
+        msg: leave_proposal,
+    } = bob
+        .send(SendIntent::Leave {
+            group_id: group_id.clone(),
+        })
+        .unwrap()
+    else {
+        panic!("expected Leave Proposal");
+    };
+    leave_proposal
+}
+
 fn create_two_member_group(
     clock: &ManualConvergenceClock,
     registry_fn: fn() -> FeatureRegistry,
@@ -183,22 +245,7 @@ fn create_two_member_group(
         registry_fn(),
     );
     let mut bob = build_client(b"rollback-bob", bob_storage, clock, registry_fn());
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "initial name".into(),
-            description: "initial desc".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let SendResult::FoundingGroupCreated { welcomes } = created else {
-        panic!("expected FoundingGroupCreated");
-    };
-    let welcome = seal_and_bind(&mut alice, &welcomes).remove(0);
-    join_raw(&mut bob, welcome);
+    let group_id = found_and_join(&mut alice, &mut bob, "initial name", "initial desc");
     (alice_storage, alice, bob, group_id)
 }
 
@@ -249,15 +296,11 @@ fn self_update_prepare_pending_failure_leaves_no_orphans_and_retries() {
     });
     assert_injected_prepare_pending_error(&result);
 
-    assert!(
-        stored_mls_group(&storage, &group_id)
-            .pending_commit()
-            .is_none()
-    );
-    assert_eq!(
-        storage.list_messages(&group_id, EpochId(0)).unwrap(),
-        before_messages,
-        "failed SelfUpdate prepare_pending must leave no orphaned Sent commit rows"
+    assert_no_orphaned_commit(
+        &storage,
+        &group_id,
+        &before_messages,
+        "failed SelfUpdate prepare_pending must leave no orphaned Sent commit rows",
     );
     assert!(
         storage
@@ -311,15 +354,11 @@ fn disband_prepare_pending_failure_leaves_no_orphans_and_retries() {
     let result = alice.prepare_pending_disband(&group_id);
     assert_injected_prepare_pending_error(&result);
 
-    assert!(
-        stored_mls_group(&storage, &group_id)
-            .pending_commit()
-            .is_none()
-    );
-    assert_eq!(
-        storage.list_messages(&group_id, EpochId(0)).unwrap(),
-        before_messages,
-        "failed disband prepare_pending must leave no orphaned Sent commit rows"
+    assert_no_orphaned_commit(
+        &storage,
+        &group_id,
+        &before_messages,
+        "failed disband prepare_pending must leave no orphaned Sent commit rows",
     );
     assert!(
         storage
@@ -367,15 +406,11 @@ fn invite_prepare_pending_failure_leaves_no_orphans_and_retries() {
     });
     assert_injected_prepare_pending_error(&result);
 
-    assert!(
-        stored_mls_group(&storage, &group_id)
-            .pending_commit()
-            .is_none()
-    );
-    assert_eq!(
-        storage.list_messages(&group_id, EpochId(0)).unwrap(),
-        before_messages,
-        "failed Invite prepare_pending must leave no orphaned Sent commit or staged Welcome"
+    assert_no_orphaned_commit(
+        &storage,
+        &group_id,
+        &before_messages,
+        "failed Invite prepare_pending must leave no orphaned Sent commit or staged Welcome",
     );
     assert_eq!(
         storage.get_group(&group_id).unwrap(),
@@ -417,15 +452,11 @@ fn remove_members_prepare_pending_failure_leaves_no_orphans_and_retries() {
     });
     assert_injected_prepare_pending_error(&result);
 
-    assert!(
-        stored_mls_group(&storage, &group_id)
-            .pending_commit()
-            .is_none()
-    );
-    assert_eq!(
-        storage.list_messages(&group_id, EpochId(0)).unwrap(),
-        before_messages,
-        "failed RemoveMembers prepare_pending must leave no orphaned Sent commit"
+    assert_no_orphaned_commit(
+        &storage,
+        &group_id,
+        &before_messages,
+        "failed RemoveMembers prepare_pending must leave no orphaned Sent commit",
     );
     assert_eq!(
         storage.get_group(&group_id).unwrap(),
@@ -463,15 +494,11 @@ fn update_group_data_prepare_pending_failure_leaves_no_orphans_and_retries() {
     });
     assert_injected_prepare_pending_error(&result);
 
-    assert!(
-        stored_mls_group(&storage, &group_id)
-            .pending_commit()
-            .is_none()
-    );
-    assert_eq!(
-        storage.list_messages(&group_id, EpochId(0)).unwrap(),
-        before_messages,
-        "failed UpdateGroupData prepare_pending must leave no orphaned Sent commit"
+    assert_no_orphaned_commit(
+        &storage,
+        &group_id,
+        &before_messages,
+        "failed UpdateGroupData prepare_pending must leave no orphaned Sent commit",
     );
     assert_eq!(
         storage.get_group(&group_id).unwrap(),
@@ -506,15 +533,11 @@ fn upgrade_prepare_pending_failure_leaves_no_orphans_and_retries() {
     let result = alice.upgrade_group_capabilities(&group_id);
     assert_injected_prepare_pending_error(&result);
 
-    assert!(
-        stored_mls_group(&storage, &group_id)
-            .pending_commit()
-            .is_none()
-    );
-    assert_eq!(
-        storage.list_messages(&group_id, EpochId(0)).unwrap(),
-        before_messages,
-        "failed upgrade prepare_pending must leave no orphaned Sent commit"
+    assert_no_orphaned_commit(
+        &storage,
+        &group_id,
+        &before_messages,
+        "failed upgrade prepare_pending must leave no orphaned Sent commit",
     );
     assert_eq!(storage.get_group(&group_id).unwrap(), before_group);
     assert!(alice.epoch_state(&group_id).unwrap().is_stable());
@@ -534,16 +557,7 @@ fn auto_commit_prepare_pending_failure_leaves_no_orphans_or_stored_proposals() {
     let (storage, mut alice, mut bob, group_id) =
         create_two_member_group(&clock, selfremove_registry);
 
-    let SendResult::Proposal {
-        msg: leave_proposal,
-    } = bob
-        .send(SendIntent::Leave {
-            group_id: group_id.clone(),
-        })
-        .unwrap()
-    else {
-        panic!("expected Leave Proposal");
-    };
+    let leave_proposal = send_leave_proposal(&mut bob, &group_id);
     let before_group = storage.get_group(&group_id).unwrap();
 
     // Ingest Bob's SelfRemove proposal, then advance the convergence clock past
@@ -616,15 +630,11 @@ fn link_and_unlink_device_prepare_pending_failure_leaves_no_orphans_and_retries(
     });
     assert_injected_prepare_pending_error(&link_result);
 
-    assert!(
-        stored_mls_group(&storage, &group_id)
-            .pending_commit()
-            .is_none()
-    );
-    assert_eq!(
-        storage.list_messages(&group_id, EpochId(0)).unwrap(),
-        before_messages,
-        "failed LinkDevice prepare_pending must leave no orphaned Sent commit or staged Welcome"
+    assert_no_orphaned_commit(
+        &storage,
+        &group_id,
+        &before_messages,
+        "failed LinkDevice prepare_pending must leave no orphaned Sent commit or staged Welcome",
     );
     assert_eq!(
         storage.get_group(&group_id).unwrap(),
@@ -663,15 +673,11 @@ fn link_and_unlink_device_prepare_pending_failure_leaves_no_orphans_and_retries(
     });
     assert_injected_prepare_pending_error(&unlink_result);
 
-    assert!(
-        stored_mls_group(&storage, &group_id)
-            .pending_commit()
-            .is_none()
-    );
-    assert_eq!(
-        storage.list_messages(&group_id, EpochId(0)).unwrap(),
-        before_unlink_messages,
-        "failed UnlinkDevice prepare_pending must leave no orphaned Sent commit"
+    assert_no_orphaned_commit(
+        &storage,
+        &group_id,
+        &before_unlink_messages,
+        "failed UnlinkDevice prepare_pending must leave no orphaned Sent commit",
     );
     assert_eq!(
         storage.get_group(&group_id).unwrap(),
@@ -735,15 +741,11 @@ fn own_account_devices_prepare_pending_failure_leaves_no_orphans_and_retries() {
     });
     assert_injected_prepare_pending_error(&result);
 
-    assert!(
-        stored_mls_group(&phone_storage, &group_id)
-            .pending_commit()
-            .is_none()
-    );
-    assert_eq!(
-        phone_storage.list_messages(&group_id, EpochId(0)).unwrap(),
-        before_messages,
-        "failed RemoveOwnAccountDevices prepare_pending must leave no orphaned Sent commit"
+    assert_no_orphaned_commit(
+        &phone_storage,
+        &group_id,
+        &before_messages,
+        "failed RemoveOwnAccountDevices prepare_pending must leave no orphaned Sent commit",
     );
     assert_eq!(
         phone_storage.get_group(&group_id).unwrap(),
@@ -868,33 +870,9 @@ fn trigger_failed_self_remove_guard_cleanup() -> FailedSelfRemoveCleanupFixture 
         &clock,
         selfremove_registry(),
     );
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "selfremove guard fault".into(),
-            description: String::new(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let SendResult::FoundingGroupCreated { welcomes } = created else {
-        panic!("expected FoundingGroupCreated");
-    };
-    let welcome = seal_and_bind(&mut alice, &welcomes).remove(0);
-    join_raw(&mut bob, welcome);
+    let group_id = found_and_join(&mut alice, &mut bob, "selfremove guard fault", "");
 
-    let SendResult::Proposal {
-        msg: leave_proposal,
-    } = bob
-        .send(SendIntent::Leave {
-            group_id: group_id.clone(),
-        })
-        .unwrap()
-    else {
-        panic!("expected Leave Proposal");
-    };
+    let leave_proposal = send_leave_proposal(&mut bob, &group_id);
     let before_group = storage.get_group(&group_id).unwrap();
     alice.ingest(leave_proposal).unwrap();
     clock.advance_ms(60_000);
@@ -1155,35 +1133,11 @@ fn leaver_reopen_preserves_own_pending_self_remove_proposal_for_commit_apply() {
         &clock,
         selfremove_registry(),
     );
-    let bob_kp = bob.fresh_key_package().unwrap();
-    let (group_id, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "leaver reopen".into(),
-            description: String::new(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let SendResult::FoundingGroupCreated { welcomes } = created else {
-        panic!("expected FoundingGroupCreated");
-    };
-    let welcome = seal_and_bind(&mut alice, &welcomes).remove(0);
-    join_raw(&mut bob, welcome);
+    let group_id = found_and_join(&mut alice, &mut bob, "leaver reopen", "");
 
     // Bob sends Leave (SelfRemove proposal), then restarts before Alice's
     // SelfRemove commit arrives.
-    let SendResult::Proposal {
-        msg: leave_proposal,
-    } = bob
-        .send(SendIntent::Leave {
-            group_id: group_id.clone(),
-        })
-        .unwrap()
-    else {
-        panic!("expected Leave Proposal");
-    };
+    let leave_proposal = send_leave_proposal(&mut bob, &group_id);
     let had_pending_proposals_before_restart =
         stored_mls_group(&bob_storage, &group_id).has_pending_proposals();
     drop(bob);

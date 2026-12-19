@@ -987,7 +987,7 @@ mod tests {
         ScenarioArtifactV1, ScheduledFaultV1,
     };
 
-    fn manifest(root: &Path, backend: DistributedBackendV1) -> DistributedCampaignManifestV1 {
+    fn container_manifest(root: &Path, namespace: &str) -> DistributedCampaignManifestV1 {
         DistributedCampaignManifestV1 {
             schema_version: "1".into(),
             campaign_id: "receipt-test".into(),
@@ -1005,7 +1005,18 @@ mod tests {
                     ciphersuite_mode: Default::default(),
                 })
                 .collect(),
-            backend,
+            backend: DistributedBackendV1::Container(ContainerBackendV1 {
+                runtime: OciRuntimeV1::Docker,
+                namespace: namespace.into(),
+                allow_mutable_image_references: true,
+                allow_cleartext_isolated_relay: true,
+                enable_retained_relay_control: false,
+                enable_blossom_sidecar: false,
+                default_participant_image: "unused".into(),
+                relay_image: "unused".into(),
+                relay_command: vec!["unused".into()],
+                node_command: vec!["unused".into()],
+            }),
             faults: Vec::new(),
             output_dir: root.join("output"),
         }
@@ -1120,29 +1131,38 @@ esac
         assert!(failure.receipt.is_none());
     }
 
-    #[tokio::test]
-    async fn failed_fault_runs_its_compensation_and_records_every_attempt() {
-        let root = tempfile::tempdir().unwrap();
-        let mut receipts = Vec::new();
-        let mut hook = ContainerFaultHook {
-            faults: BTreeMap::from([(
-                "fault".into(),
-                vec![PlannedFaultV1 {
-                    manifest_index: 0,
-                    commands: vec![
-                        planned("completed_mutation", "true", Vec::new()),
-                        planned("failed_mutation", "false", Vec::new()),
-                    ],
-                    rollbacks: vec![planned("restore_prior_state", "true", Vec::new())],
-                }],
-            )]),
+    fn fault_hook<'a>(
+        root: &Path,
+        receipts: &'a mut Vec<CommandReceiptV1>,
+        faults: Vec<PlannedFaultV1>,
+    ) -> ContainerFaultHook<'a> {
+        ContainerFaultHook {
+            faults: BTreeMap::from([("fault".into(), faults)]),
             runtime: "docker".into(),
             relay_container: "test-relay".into(),
             resource_token: "resource-test".into(),
             run_token: "test-run".into(),
-            host_run_root: root.path().into(),
-            receipts: &mut receipts,
-        };
+            host_run_root: root.into(),
+            receipts,
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_fault_runs_its_compensation_and_records_every_attempt() {
+        let root = tempfile::tempdir().unwrap();
+        let mut receipts = Vec::new();
+        let mut hook = fault_hook(
+            root.path(),
+            &mut receipts,
+            vec![PlannedFaultV1 {
+                manifest_index: 0,
+                commands: vec![
+                    planned("completed_mutation", "true", Vec::new()),
+                    planned("failed_mutation", "false", Vec::new()),
+                ],
+                rollbacks: vec![planned("restore_prior_state", "true", Vec::new())],
+            }],
+        );
 
         let error = hook.before_barrier("fault").await.unwrap_err();
         assert_eq!(error.code, "distributed_fault");
@@ -1163,25 +1183,18 @@ esac
     async fn failed_fault_reports_when_compensation_cannot_restore_state() {
         let root = tempfile::tempdir().unwrap();
         let mut receipts = Vec::new();
-        let mut hook = ContainerFaultHook {
-            faults: BTreeMap::from([(
-                "fault".into(),
-                vec![PlannedFaultV1 {
-                    manifest_index: 0,
-                    commands: vec![planned("failed_mutation", "false", Vec::new())],
-                    rollbacks: vec![
-                        planned("failed_restore", "false", Vec::new()),
-                        planned("remaining_restore", "true", Vec::new()),
-                    ],
-                }],
-            )]),
-            runtime: "docker".into(),
-            relay_container: "test-relay".into(),
-            resource_token: "resource-test".into(),
-            run_token: "test-run".into(),
-            host_run_root: root.path().into(),
-            receipts: &mut receipts,
-        };
+        let mut hook = fault_hook(
+            root.path(),
+            &mut receipts,
+            vec![PlannedFaultV1 {
+                manifest_index: 0,
+                commands: vec![planned("failed_mutation", "false", Vec::new())],
+                rollbacks: vec![
+                    planned("failed_restore", "false", Vec::new()),
+                    planned("remaining_restore", "true", Vec::new()),
+                ],
+            }],
+        );
 
         let error = hook.before_barrier("fault").await.unwrap_err();
         assert_eq!(error.code, "distributed_fault_rollback");
@@ -1202,34 +1215,27 @@ esac
     async fn shared_barrier_rolls_back_only_started_faults_in_reverse_order() {
         let root = tempfile::tempdir().unwrap();
         let mut receipts = Vec::new();
-        let mut hook = ContainerFaultHook {
-            faults: BTreeMap::from([(
-                "fault".into(),
-                vec![
-                    PlannedFaultV1 {
-                        manifest_index: 0,
-                        commands: vec![planned("first_mutation", "true", Vec::new())],
-                        rollbacks: vec![planned("undo_first", "true", Vec::new())],
-                    },
-                    PlannedFaultV1 {
-                        manifest_index: 1,
-                        commands: vec![planned("second_mutation", "false", Vec::new())],
-                        rollbacks: vec![planned("undo_second", "true", Vec::new())],
-                    },
-                    PlannedFaultV1 {
-                        manifest_index: 2,
-                        commands: vec![planned("unstarted_mutation", "true", Vec::new())],
-                        rollbacks: vec![planned("must_not_run", "false", Vec::new())],
-                    },
-                ],
-            )]),
-            runtime: "docker".into(),
-            relay_container: "test-relay".into(),
-            resource_token: "resource-test".into(),
-            run_token: "test-run".into(),
-            host_run_root: root.path().into(),
-            receipts: &mut receipts,
-        };
+        let mut hook = fault_hook(
+            root.path(),
+            &mut receipts,
+            vec![
+                PlannedFaultV1 {
+                    manifest_index: 0,
+                    commands: vec![planned("first_mutation", "true", Vec::new())],
+                    rollbacks: vec![planned("undo_first", "true", Vec::new())],
+                },
+                PlannedFaultV1 {
+                    manifest_index: 1,
+                    commands: vec![planned("second_mutation", "false", Vec::new())],
+                    rollbacks: vec![planned("undo_second", "true", Vec::new())],
+                },
+                PlannedFaultV1 {
+                    manifest_index: 2,
+                    commands: vec![planned("unstarted_mutation", "true", Vec::new())],
+                    rollbacks: vec![planned("must_not_run", "false", Vec::new())],
+                },
+            ],
+        );
 
         let error = hook.before_barrier("fault").await.unwrap_err();
         assert_eq!(error.code, "distributed_fault");
@@ -1250,21 +1256,7 @@ esac
     #[tokio::test]
     async fn failed_container_setup_writes_an_incomplete_receipt() {
         let root = tempfile::tempdir().unwrap();
-        let manifest = manifest(
-            root.path(),
-            DistributedBackendV1::Container(ContainerBackendV1 {
-                runtime: OciRuntimeV1::Docker,
-                namespace: "receipt-test".into(),
-                allow_mutable_image_references: true,
-                allow_cleartext_isolated_relay: true,
-                enable_retained_relay_control: false,
-                enable_blossom_sidecar: false,
-                default_participant_image: "unused".into(),
-                relay_image: "unused".into(),
-                relay_command: vec!["unused".into()],
-                node_command: vec!["unused".into()],
-            }),
-        );
+        let manifest = container_manifest(root.path(), "receipt-test");
         fs_private::create_dir_all_private(&manifest.output_dir).unwrap();
         let plan = DistributedExecutionPlanV1 {
             schema_version: "1".into(),
@@ -1298,21 +1290,7 @@ esac
     #[test]
     fn host_crash_fault_lowers_to_owned_process_crash_and_restart() {
         let root = tempfile::tempdir().unwrap();
-        let mut manifest = manifest(
-            root.path(),
-            DistributedBackendV1::Container(ContainerBackendV1 {
-                runtime: OciRuntimeV1::Docker,
-                namespace: "crash-lowering".into(),
-                allow_mutable_image_references: true,
-                allow_cleartext_isolated_relay: true,
-                enable_retained_relay_control: false,
-                enable_blossom_sidecar: false,
-                default_participant_image: "unused".into(),
-                relay_image: "unused".into(),
-                relay_command: vec!["unused".into()],
-                node_command: vec!["unused".into()],
-            }),
-        );
+        let mut manifest = container_manifest(root.path(), "crash-lowering");
         manifest.faults = vec![ScheduledFaultV1 {
             at_barrier: "crash".into(),
             action: DistributedFaultV1::CrashParticipantHost {
@@ -1408,21 +1386,7 @@ esac
                 implementation_version: "test".into(),
                 policy_version: "test".into(),
             });
-        let mut manifest = manifest(
-            root.path(),
-            DistributedBackendV1::Container(ContainerBackendV1 {
-                runtime: OciRuntimeV1::Docker,
-                namespace: "relay-validation".into(),
-                allow_mutable_image_references: true,
-                allow_cleartext_isolated_relay: true,
-                enable_retained_relay_control: false,
-                enable_blossom_sidecar: false,
-                default_participant_image: "unused".into(),
-                relay_image: "unused".into(),
-                relay_command: vec!["unused".into()],
-                node_command: vec!["unused".into()],
-            }),
-        );
+        let mut manifest = container_manifest(root.path(), "relay-validation");
         manifest.participants = scenario
             .clients
             .iter()
@@ -1437,43 +1401,26 @@ esac
         assert_eq!(error.code, "multiple_container_relays_unsupported");
     }
 
-    #[test]
-    fn container_binding_rejects_duplicate_barrier_names() {
-        let root = tempfile::tempdir().unwrap();
-        let mut scenario = ScenarioSpec {
-            name: "duplicate-barrier".into(),
+    fn barrier_scenario(name: &str, barriers: &[&str]) -> ScenarioSpec {
+        ScenarioSpec {
+            name: name.into(),
             spec_version: "2".into(),
             clients: vec!["alice".into(), "bob".into()],
             topology: Default::default(),
-            steps: vec![
-                cgka_conformance_simulator::ScenarioStep::Barrier {
-                    name: "repeat".into(),
-                },
-                cgka_conformance_simulator::ScenarioStep::Barrier {
-                    name: "repeat".into(),
-                },
-            ],
-        };
-        let manifest = manifest(
-            root.path(),
-            DistributedBackendV1::Container(ContainerBackendV1 {
-                runtime: OciRuntimeV1::Docker,
-                namespace: "duplicate-barrier".into(),
-                allow_mutable_image_references: true,
-                allow_cleartext_isolated_relay: true,
-                enable_retained_relay_control: false,
-                enable_blossom_sidecar: false,
-                default_participant_image: "unused".into(),
-                relay_image: "unused".into(),
-                relay_command: vec!["unused".into()],
-                node_command: vec!["unused".into()],
-            }),
-        );
-        scenario.clients = manifest
-            .participants
-            .iter()
-            .map(|participant| participant.id.clone())
-            .collect();
+            steps: barriers
+                .iter()
+                .map(|&name| cgka_conformance_simulator::ScenarioStep::Barrier {
+                    name: name.into(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn container_binding_rejects_duplicate_barrier_names() {
+        let root = tempfile::tempdir().unwrap();
+        let scenario = barrier_scenario("duplicate-barrier", &["repeat", "repeat"]);
+        let manifest = container_manifest(root.path(), "duplicate-barrier");
         let error = validate_scenario_binding(&manifest, &scenario).unwrap_err();
         assert_eq!(error.code, "duplicate_scenario_barrier");
     }
@@ -1481,30 +1428,8 @@ esac
     #[test]
     fn container_binding_rejects_unmatched_network_heal() {
         let root = tempfile::tempdir().unwrap();
-        let scenario = ScenarioSpec {
-            name: "unmatched-heal".into(),
-            spec_version: "2".into(),
-            clients: vec!["alice".into(), "bob".into()],
-            topology: Default::default(),
-            steps: vec![cgka_conformance_simulator::ScenarioStep::Barrier {
-                name: "heal".into(),
-            }],
-        };
-        let mut manifest = manifest(
-            root.path(),
-            DistributedBackendV1::Container(ContainerBackendV1 {
-                runtime: OciRuntimeV1::Docker,
-                namespace: "unmatched-heal".into(),
-                allow_mutable_image_references: true,
-                allow_cleartext_isolated_relay: true,
-                enable_retained_relay_control: false,
-                enable_blossom_sidecar: false,
-                default_participant_image: "unused".into(),
-                relay_image: "unused".into(),
-                relay_command: vec!["unused".into()],
-                node_command: vec!["unused".into()],
-            }),
-        );
+        let scenario = barrier_scenario("unmatched-heal", &["heal"]);
+        let mut manifest = container_manifest(root.path(), "unmatched-heal");
         manifest.faults = vec![ScheduledFaultV1 {
             at_barrier: "heal".into(),
             action: DistributedFaultV1::NetworkHeal {
@@ -1520,35 +1445,8 @@ esac
     #[test]
     fn container_binding_rejects_duplicate_active_partition() {
         let root = tempfile::tempdir().unwrap();
-        let scenario = ScenarioSpec {
-            name: "duplicate-partition".into(),
-            spec_version: "2".into(),
-            clients: vec!["alice".into(), "bob".into()],
-            topology: Default::default(),
-            steps: vec![
-                cgka_conformance_simulator::ScenarioStep::Barrier {
-                    name: "partition-one".into(),
-                },
-                cgka_conformance_simulator::ScenarioStep::Barrier {
-                    name: "partition-two".into(),
-                },
-            ],
-        };
-        let mut manifest = manifest(
-            root.path(),
-            DistributedBackendV1::Container(ContainerBackendV1 {
-                runtime: OciRuntimeV1::Docker,
-                namespace: "duplicate-partition".into(),
-                allow_mutable_image_references: true,
-                allow_cleartext_isolated_relay: true,
-                enable_retained_relay_control: false,
-                enable_blossom_sidecar: false,
-                default_participant_image: "unused".into(),
-                relay_image: "unused".into(),
-                relay_command: vec!["unused".into()],
-                node_command: vec!["unused".into()],
-            }),
-        );
+        let scenario = barrier_scenario("duplicate-partition", &["partition-one", "partition-two"]);
+        let mut manifest = container_manifest(root.path(), "duplicate-partition");
         manifest.faults = ["partition-one", "partition-two"]
             .into_iter()
             .map(|at_barrier| ScheduledFaultV1 {
