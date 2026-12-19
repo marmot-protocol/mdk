@@ -9410,18 +9410,6 @@ impl AccountManager {
             .map(|(lane, _)| lane)
     }
 
-    /// The worker lane for one host read of `class`, and that read's reply,
-    /// whose wait on the worker starts now.
-    pub(super) async fn read_command<T>(
-        &self,
-        account_ref: &str,
-        class: ReadClass,
-    ) -> Result<(WorkerCommands, ReadReply<T>, oneshot::Receiver<T>), AppError> {
-        let lane = self.worker_lane(account_ref).await?;
-        let (respond, response) = lane.read_reply(self.shared.observer.performance(), class);
-        Ok((lane.commands, respond, response))
-    }
-
     /// Look up an already-running worker without starting or reconciling one.
     async fn existing_worker_commands(
         &self,
