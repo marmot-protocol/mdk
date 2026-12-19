@@ -64,17 +64,18 @@ pub(crate) fn loss_bound_values(
 }
 
 #[cfg(test)]
+fn fixture() -> SqliteAccountStorage {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    store
+        .app_storage()
+        .ensure_account_projection("alice")
+        .unwrap();
+    store
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    fn fixture() -> SqliteAccountStorage {
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        store
-            .app_storage()
-            .ensure_account_projection("alice")
-            .unwrap();
-        store
-    }
 
     /// Panics unless `result` failed with a backend error containing `text`,
     /// such as an injected trigger's message.

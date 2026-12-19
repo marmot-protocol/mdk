@@ -144,11 +144,7 @@ pub(super) fn complete(
             return Ok(refused);
         }
         seal_chunked_file(&conn, &job.reference.token, &reservation.nonce)?;
-        conn.execute(
-            "UPDATE attachment_acquisition SET state=3,due=NULL,attempt=NULL,storage_blocked_headroom=NULL,storage_park_count=0,storage_readmitted=0 WHERE token=?1",
-            [&job.reference.token],
-        )
-        .storage()?;
+        mark_retained(&conn, job)?;
         Ok(AttachmentPublishResult::Published)
     })?;
     reservation.published = result == AttachmentPublishResult::Published;

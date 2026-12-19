@@ -133,10 +133,9 @@ mod tests {
 
     #[test]
     fn terminal_retirement_failure_preserves_all_group_debt_and_independent_loss() {
-        let store = SqliteAccountStorage::in_memory().unwrap();
+        let store = fixture();
         let app = store.app_storage();
         let group = gid(1);
-        app.ensure_account_projection("alice").unwrap();
         store.put_group(&sample_group(group.clone(), 1, 2)).unwrap();
         app.arm_epoch_backfill_intents(&[crate::StoredEpochBackfillIntent {
             group_id_hex: hex::encode(group.as_slice()),
@@ -181,12 +180,27 @@ mod tests {
 
     #[test]
     fn active_epoch_gap_evidence_floor_preserves_active_and_resets_after_park() {
-        let store = SqliteAccountStorage::in_memory().unwrap();
+        let store = fixture();
         let app = store.app_storage();
         let group = gid(2);
-        app.ensure_account_projection("alice").unwrap();
         store.put_group(&sample_group(group.clone(), 5, 0)).unwrap();
 
+        let floor = |epoch| {
+            app.active_epoch_gap_evidence_floor(group.as_slice(), epoch)
+                .unwrap()
+        };
+        let park = |at: i64| {
+            store
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE account_recovery_epoch_gaps
+                     SET exhausted = 1, parked_at_ms = ?2
+                     WHERE group_id = ?1",
+                    params![group.as_slice(), at],
+                )
+                .unwrap();
+        };
         let arm = |epoch| {
             app.arm_epoch_backfill_intents(&[crate::StoredEpochBackfillIntent {
                 group_id_hex: hex::encode(group.as_slice()),
@@ -197,56 +211,22 @@ mod tests {
 
         // Initial arm sets evidence_floor_epoch = stalled_epoch.
         arm(2);
-        assert_eq!(
-            app.active_epoch_gap_evidence_floor(group.as_slice(), 2)
-                .unwrap(),
-            Some(2)
-        );
+        assert_eq!(floor(2), Some(2));
         // Active handoff preserves the original floor across newer stalled epochs.
         arm(3);
-        assert_eq!(
-            app.active_epoch_gap_evidence_floor(group.as_slice(), 3)
-                .unwrap(),
-            Some(2)
-        );
+        assert_eq!(floor(3), Some(2));
 
         // Parking the gap makes the active-floor lookup return None.
-        store
-            .lock()
-            .unwrap()
-            .execute(
-                "UPDATE account_recovery_epoch_gaps SET exhausted = 1, parked_at_ms = 1000 WHERE group_id = ?1",
-                [group.as_slice()],
-            )
-            .unwrap();
-        assert_eq!(
-            app.active_epoch_gap_evidence_floor(group.as_slice(), 3)
-                .unwrap(),
-            None
-        );
+        park(1000);
+        assert_eq!(floor(3), None);
 
         // Explicit unpark resets the floor to stalled_epoch instead of keeping the old floor.
         app.rearm_all_recovery_units().unwrap();
-        assert_eq!(
-            app.active_epoch_gap_evidence_floor(group.as_slice(), 3)
-                .unwrap(),
-            Some(3)
-        );
+        assert_eq!(floor(3), Some(3));
 
         // Parking again and re-arming at a higher epoch resets the floor to the new epoch.
-        store
-            .lock()
-            .unwrap()
-            .execute(
-                "UPDATE account_recovery_epoch_gaps SET exhausted = 1, parked_at_ms = 2000 WHERE group_id = ?1",
-                [group.as_slice()],
-            )
-            .unwrap();
+        park(2000);
         arm(5);
-        assert_eq!(
-            app.active_epoch_gap_evidence_floor(group.as_slice(), 5)
-                .unwrap(),
-            Some(5)
-        );
+        assert_eq!(floor(5), Some(5));
     }
 }

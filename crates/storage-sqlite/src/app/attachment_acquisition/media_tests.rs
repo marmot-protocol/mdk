@@ -88,19 +88,24 @@ impl Fixture {
 
     /// A recorded message with one attachment whose download is claimed.
     fn claimed(&self, message: &str, plaintext: &[u8]) -> AttachmentAcquisition {
-        let (event, entry) = Self::entry(message, plaintext);
-        self.store.app_storage().record_app_event(&event).unwrap();
-        let AttachmentDemand::Requested(reference) = self
-            .store
-            .app_storage()
-            .request_attachment_acquisition(GROUP, &entry, digest(plaintext), NOW)
+        let entry = self.recorded(message, plaintext, NOW);
+        self.claim(GROUP, &entry, plaintext)
+    }
+
+    fn claim(
+        &self,
+        group: &str,
+        entry: &AttachmentHistoryEntry,
+        plaintext: &[u8],
+    ) -> AttachmentAcquisition {
+        let app = self.store.app_storage();
+        let AttachmentDemand::Requested(reference) = app
+            .request_attachment_acquisition(group, entry, digest(plaintext), NOW)
             .unwrap()
         else {
             panic!("attachment was not requested");
         };
-        self.store
-            .app_storage()
-            .claim_attachment_acquisition(&reference, NOW, LEASE)
+        app.claim_attachment_acquisition(&reference, NOW, LEASE)
             .unwrap()
             .unwrap()
     }
@@ -128,6 +133,14 @@ impl Fixture {
     fn publish(&self, job: &AttachmentAcquisition, plaintext: &[u8]) -> PublishOutcome {
         self.try_publish(job, &mut Cursor::new(plaintext), plaintext.len() as u64)
             .unwrap()
+    }
+
+    #[track_caller]
+    fn publish_new(&self, job: &AttachmentAcquisition, plaintext: &[u8]) -> FileId {
+        let PublishOutcome::Published(id) = self.publish(job, plaintext) else {
+            panic!("expected a newly published file");
+        };
+        id
     }
 
     /// Reads the whole retained body the way the runtime does: locate it in
@@ -200,13 +213,11 @@ fn downloaded_bodies_are_retained_as_media_files_not_database_rows() {
             [i64::MAX / 2],
         )
         .unwrap();
+    let app = fixture.store.app_storage();
     let content = body();
     let message = "1".repeat(64);
     let job = fixture.claimed(&message, &content);
-    assert!(matches!(
-        fixture.publish(&job, &content),
-        PublishOutcome::Published(_)
-    ));
+    fixture.publish_new(&job, &content);
     assert_eq!(fixture.read(&job).unwrap(), content);
 
     // No body, chunk or file-import row: only the key and the reference.
@@ -216,44 +227,32 @@ fn downloaded_bodies_are_retained_as_media_files_not_database_rows() {
     assert_eq!(fixture.count("media_file_refs"), 1);
     assert_eq!(fixture.media_files_on_disk(), 1);
     // The database-only read refuses a media body instead of hiding it.
-    let refused = fixture
-        .store
-        .app_storage()
-        .read_retained_attachment(&job.reference, NOW, 0, 16);
+    let refused = app.read_retained_attachment(&job.reference, NOW, 0, 16);
     assert!(
         matches!(&refused, Err(StorageError::Backend(message))
             if message == "retained attachment is a media file; read it through the media store"),
         "{refused:?}"
     );
 
-    let status = fixture
-        .store
-        .app_storage()
+    let status = app
         .attachment_acquisition_status(&job.reference)
         .unwrap()
         .unwrap();
     assert_eq!(status.state, AttachmentAcquisitionState::Ready);
     assert_eq!(status.byte_count, content.len() as u64);
-    let asset = fixture
-        .store
-        .app_storage()
+    let asset = app
         .retained_attachment_asset(GROUP, &message, &message, 0, NOW)
         .unwrap()
         .unwrap();
     assert_eq!(asset.byte_count, content.len() as u64);
-    let transfer = fixture
-        .store
-        .app_storage()
+    let transfer = app
         .attachment_transfer_status(GROUP, &message, &message, 0, NOW, false)
         .unwrap()
         .unwrap();
     assert_eq!(transfer.state, AttachmentTransferState::Ready);
     // A retained media body is not "previously acquired": no re-download.
     assert!(
-        !fixture
-            .store
-            .app_storage()
-            .explicitly_retry_attachment(&job.reference, NOW)
+        !app.explicitly_retry_attachment(&job.reference, NOW)
             .unwrap()
     );
 }
@@ -263,7 +262,7 @@ fn a_body_that_fails_its_digest_is_invalid_and_leaves_nothing() {
     let fixture = Fixture::new();
     let content = body();
     let job = fixture.claimed(&"3".repeat(64), &content);
-    let mut wrong = content.clone();
+    let mut wrong = content;
     wrong[7] ^= 1;
     let result = fixture.try_publish(&job, &mut Cursor::new(&wrong), wrong.len() as u64);
     assert_eq!(
@@ -281,7 +280,7 @@ fn removal_during_the_write_supersedes_publication_and_keeps_nothing() {
     let message = "4".repeat(64);
     let job = fixture.claimed(&message, &content);
 
-    struct RemoveMidway<'a>(&'a Fixture, &'a str, Cursor<Vec<u8>>);
+    struct RemoveMidway<'a>(&'a Fixture, &'a str, Cursor<&'a [u8]>);
     impl Read for RemoveMidway<'_> {
         fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
             if self.2.position() == 0 {
@@ -300,7 +299,7 @@ fn removal_during_the_write_supersedes_publication_and_keeps_nothing() {
     let result = fixture
         .try_publish(
             &job,
-            &mut RemoveMidway(&fixture, &message, Cursor::new(content.clone())),
+            &mut RemoveMidway(&fixture, &message, Cursor::new(&content)),
             content.len() as u64,
         )
         .unwrap();
@@ -401,9 +400,7 @@ fn identical_content_is_attached_without_downloading_and_released_by_the_last_re
     };
     // No ready file holds the digest yet: the worker downloads as usual.
     assert_eq!(attach_existing(&first), None);
-    let PublishOutcome::Published(id) = fixture.publish(&first, &content) else {
-        panic!("first publish wrote nothing");
-    };
+    let id = fixture.publish_new(&first, &content);
 
     // The check a worker makes before downloading.
     let second = fixture.claimed(&second_message, &content);
@@ -440,28 +437,16 @@ fn identical_content_is_attached_without_downloading_and_released_by_the_last_re
 fn legacy_database_bodies_stay_readable_beside_media_files() {
     let fixture = Fixture::new();
     let content = body();
-    let legacy = fixture.claimed(&"8".repeat(64), &content);
-    assert_eq!(
-        fixture
-            .store
-            .app_storage()
-            .complete_attachment_acquisition(&legacy, &content, NOW, u64::MAX / 2)
-            .unwrap(),
-        AttachmentPublishResult::Published
-    );
+    let legacy = fixture.claim_legacy(&"8".repeat(64), &content);
     let mut other = content.clone();
     other[0] ^= 1;
     let media = fixture.claimed(&"9".repeat(64), &other);
-    assert!(matches!(
-        fixture.publish(&media, &other),
-        PublishOutcome::Published(_)
-    ));
+    fixture.publish_new(&media, &other);
     assert_eq!(fixture.read(&legacy).unwrap(), content);
     assert_eq!(fixture.read(&media).unwrap(), other);
     // A body smaller than one staging chunk is kept in its row, not chunked.
     let small = sized(4_000, 4);
-    let in_row = fixture.claimed(&"7".repeat(64), &small);
-    fixture.legacy(&in_row, &small);
+    let in_row = fixture.claim_legacy(&"7".repeat(64), &small);
     assert_eq!(fixture.read(&in_row).unwrap(), small);
 }
 
@@ -492,19 +477,13 @@ impl Fixture {
         event.received_at = received;
         entry.received_at = received;
         self.store.app_storage().record_app_event(&event).unwrap();
-        let AttachmentDemand::Requested(reference) = self
-            .store
-            .app_storage()
-            .request_attachment_acquisition(group, &entry, digest(plaintext), NOW)
-            .unwrap()
-        else {
-            panic!("attachment was not requested");
-        };
-        self.store
-            .app_storage()
-            .claim_attachment_acquisition(&reference, NOW, LEASE)
-            .unwrap()
-            .unwrap()
+        self.claim(group, &entry, plaintext)
+    }
+
+    fn claim_legacy(&self, message: &str, plaintext: &[u8]) -> AttachmentAcquisition {
+        let job = self.claimed(message, plaintext);
+        self.legacy(&job, plaintext);
+        job
     }
 
     /// Retains `plaintext` in the legacy database layout.
@@ -535,10 +514,7 @@ fn storage_usage_and_listings_cover_both_layouts() {
     let mid = sized(40_000, 2);
     let small = sized(5_000, 3);
     let first = fixture.claimed_in(GROUP, &"a".repeat(64), &big, NOW);
-    assert!(matches!(
-        fixture.publish(&first, &big),
-        PublishOutcome::Published(_)
-    ));
+    fixture.publish_new(&first, &big);
     let twin = fixture.claimed_in(OTHER_GROUP, &"b".repeat(64), &big, NOW);
     assert!(matches!(
         fixture.publish(&twin, &big),
@@ -547,10 +523,7 @@ fn storage_usage_and_listings_cover_both_layouts() {
     let legacy = fixture.claimed_in(OTHER_GROUP, &"c".repeat(64), &mid, NOW);
     fixture.legacy(&legacy, &mid);
     let tiny = fixture.claimed_in(GROUP, &"d".repeat(64), &small, NOW);
-    assert!(matches!(
-        fixture.publish(&tiny, &small),
-        PublishOutcome::Published(_)
-    ));
+    fixture.publish_new(&tiny, &small);
 
     let usage = app.attachment_storage_usage(NOW).unwrap();
     assert_eq!(
@@ -637,9 +610,7 @@ fn bulk_removal_releases_files_and_respects_its_filters() {
     let app = fixture.store.app_storage();
     let shared = sized(60_000, 4);
     let old_media = fixture.claimed_in(GROUP, &"e".repeat(64), &shared, 100);
-    let PublishOutcome::Published(shared_id) = fixture.publish(&old_media, &shared) else {
-        panic!("published");
-    };
+    let shared_id = fixture.publish_new(&old_media, &shared);
     let new_twin = fixture.claimed_in(OTHER_GROUP, &"f".repeat(64), &shared, 5_000);
     assert!(matches!(
         fixture.publish(&new_twin, &shared),
@@ -647,18 +618,13 @@ fn bulk_removal_releases_files_and_respects_its_filters() {
     ));
     let own = sized(20_000, 5);
     let old_own = fixture.claimed_in(GROUP, &"1".repeat(64), &own, 200);
-    let PublishOutcome::Published(own_id) = fixture.publish(&old_own, &own) else {
-        panic!("published");
-    };
+    let own_id = fixture.publish_new(&old_own, &own);
     let legacy_body = sized(10_000, 6);
     let old_legacy = fixture.claimed_in(GROUP, &"2".repeat(64), &legacy_body, 300);
     fixture.legacy(&old_legacy, &legacy_body);
     let recent = sized(7_000, 7);
     let recent_job = fixture.claimed_in(GROUP, &"3".repeat(64), &recent, 9_000);
-    assert!(matches!(
-        fixture.publish(&recent_job, &recent),
-        PublishOutcome::Published(_)
-    ));
+    fixture.publish_new(&recent_job, &recent);
 
     // Received before 1,000 across the account: the three old attachments.
     let removal = app
@@ -677,16 +643,7 @@ fn bulk_removal_releases_files_and_respects_its_filters() {
     }
     assert_eq!(fixture.read(&new_twin).unwrap(), shared);
     assert_eq!(fixture.read(&recent_job).unwrap(), recent);
-    let suppressed: i64 = fixture
-        .store
-        .lock()
-        .unwrap()
-        .query_row(
-            "SELECT count(*) FROM attachment_removal_suppression",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
+    let suppressed = fixture.count("attachment_removal_suppression");
     assert_eq!(suppressed, 3);
     for job in [&old_media, &old_own, &old_legacy] {
         assert_eq!(
@@ -730,10 +687,7 @@ fn a_chat_counts_each_stored_file_once() {
     let app = fixture.store.app_storage();
     let shared = sized(50_000, 10);
     let first = fixture.claimed_in(GROUP, &"5".repeat(64), &shared, NOW);
-    assert!(matches!(
-        fixture.publish(&first, &shared),
-        PublishOutcome::Published(_)
-    ));
+    fixture.publish_new(&first, &shared);
     let second = fixture.claimed_in(GROUP, &"6".repeat(64), &shared, NOW);
     assert!(matches!(
         fixture.publish(&second, &shared),
@@ -742,15 +696,9 @@ fn a_chat_counts_each_stored_file_once() {
     let same_len_a = sized(30_000, 11);
     let same_len_b = sized(30_000, 12);
     let a = fixture.claimed_in(GROUP, &"7".repeat(64), &same_len_a, NOW);
-    assert!(matches!(
-        fixture.publish(&a, &same_len_a),
-        PublishOutcome::Published(_)
-    ));
+    fixture.publish_new(&a, &same_len_a);
     let b = fixture.claimed_in(GROUP, &"8".repeat(64), &same_len_b, NOW);
-    assert!(matches!(
-        fixture.publish(&b, &same_len_b),
-        PublishOutcome::Published(_)
-    ));
+    fixture.publish_new(&b, &same_len_b);
     let chats = app.attachment_storage_by_chat(NOW, None, 8).unwrap();
     assert_eq!(chats.len(), 1);
     assert_eq!(
@@ -773,10 +721,7 @@ fn an_age_bound_past_the_integer_range_removes_everything() {
     let app = fixture.store.app_storage();
     let content = sized(4_000, 13);
     let job = fixture.claimed_in(GROUP, &"9".repeat(64), &content, i64::MAX as u64);
-    assert!(matches!(
-        fixture.publish(&job, &content),
-        PublishOutcome::Published(_)
-    ));
+    fixture.publish_new(&job, &content);
     assert_eq!(
         app.remove_retained_attachments(NOW, None, Some(i64::MAX as u64))
             .unwrap()
@@ -847,10 +792,8 @@ fn legacy_bodies_move_into_the_media_store_smallest_first() {
     let app = fixture.store.app_storage();
     let large = sized(200_000, 1);
     let small = sized(1_000, 2);
-    let chunked = fixture.claimed(&"a".repeat(64), &large);
-    fixture.legacy(&chunked, &large);
-    let inline = fixture.claimed(&"b".repeat(64), &small);
-    fixture.legacy(&inline, &small);
+    let chunked = fixture.claim_legacy(&"a".repeat(64), &large);
+    let inline = fixture.claim_legacy(&"b".repeat(64), &small);
     assert_eq!(fixture.count("retained_attachment_files"), 1);
     assert_eq!(app.legacy_attachment_bytes().unwrap(), 201_000);
     assert_eq!(
@@ -902,8 +845,7 @@ fn an_interrupted_move_reads_the_file_and_then_only_drops_the_rows() {
     let fixture = Fixture::new();
     let app = fixture.store.app_storage();
     let content = sized(90_000, 3);
-    let job = fixture.claimed(&"c".repeat(64), &content);
-    fixture.legacy(&job, &content);
+    let job = fixture.claim_legacy(&"c".repeat(64), &content);
     // The drop is fenced on a ready file: rows whose move never published
     // stay.
     assert!(
@@ -940,10 +882,8 @@ fn a_corrupt_legacy_body_is_refused_and_dropped_leaving_the_slot_unavailable() {
     let app = fixture.store.app_storage();
     let damaged = sized(200_000, 5);
     let truncated = sized(150_000, 6);
-    let damaged_job = fixture.claimed(&"e".repeat(64), &damaged);
-    fixture.legacy(&damaged_job, &damaged);
-    let truncated_job = fixture.claimed(&"f".repeat(64), &truncated);
-    fixture.legacy(&truncated_job, &truncated);
+    let damaged_job = fixture.claim_legacy(&"e".repeat(64), &damaged);
+    let truncated_job = fixture.claim_legacy(&"f".repeat(64), &truncated);
     fixture.unlock_chunks();
     let nonce = |job: &AttachmentAcquisition| -> Vec<u8> {
         fixture
@@ -1034,8 +974,7 @@ fn removal_during_a_move_supersedes_it_and_keeps_nothing() {
     }
     let fixture = Fixture::new();
     let content = sized(20_000, 7);
-    let job = fixture.claimed(&"1".repeat(64), &content);
-    fixture.legacy(&job, &content);
+    fixture.claim_legacy(&"1".repeat(64), &content);
     let body = fixture.legacy_bodies().remove(0);
     let mut reader = RemovingReader {
         fixture: &fixture,
@@ -1065,11 +1004,8 @@ fn a_legacy_body_with_a_stored_twin_attaches_it() {
     let fixture = Fixture::new();
     let content = body();
     let media = fixture.claimed(&"2".repeat(64), &content);
-    let PublishOutcome::Published(id) = fixture.publish(&media, &content) else {
-        panic!("not published");
-    };
-    let legacy = fixture.claimed(&"3".repeat(64), &content);
-    fixture.legacy(&legacy, &content);
+    let id = fixture.publish_new(&media, &content);
+    let legacy = fixture.claim_legacy(&"3".repeat(64), &content);
     let body = fixture.legacy_bodies().remove(0);
     assert_eq!(fixture.migrate(&body), Ok(PublishOutcome::Existing(id)));
     assert!(
@@ -1174,10 +1110,7 @@ fn keep_media_defaults_to_forever_and_round_trips() {
     );
     let content = sized(8_000, 20);
     let job = fixture.claimed_in(GROUP, &"a".repeat(64), &content, 0);
-    assert!(matches!(
-        fixture.publish(&job, &content),
-        PublishOutcome::Published(_)
-    ));
+    fixture.publish_new(&job, &content);
     assert_eq!(
         app.clean_attachments_past_keep_window(1_000 * DAY).unwrap(),
         AttachmentRemoval::default()
@@ -1223,18 +1156,13 @@ fn the_sweep_cleans_both_layouts_past_the_window() {
     let cutoff = now - 30 * DAY;
     let old = sized(20_000, 21);
     let old_job = fixture.claimed_in(GROUP, &"b".repeat(64), &old, cutoff - 1);
-    let PublishOutcome::Published(old_id) = fixture.publish(&old_job, &old) else {
-        panic!("published");
-    };
+    let old_id = fixture.publish_new(&old_job, &old);
     let legacy_body = sized(9_000, 22);
     let legacy_job = fixture.claimed_in(GROUP, &"c".repeat(64), &legacy_body, 0);
     fixture.legacy(&legacy_job, &legacy_body);
     let edge = sized(7_000, 23);
     let edge_job = fixture.claimed_in(GROUP, &"d".repeat(64), &edge, cutoff);
-    assert!(matches!(
-        fixture.publish(&edge_job, &edge),
-        PublishOutcome::Published(_)
-    ));
+    fixture.publish_new(&edge_job, &edge);
 
     app.set_attachment_keep_media(AttachmentKeepMedia::ThirtyDays)
         .unwrap();
@@ -1289,10 +1217,7 @@ fn download_again_restarts_the_clock() {
     let content = sized(12_000, 24);
     let message = "e".repeat(64);
     let job = fixture.claimed_in(GROUP, &message, &content, 0);
-    assert!(matches!(
-        fixture.publish(&job, &content),
-        PublishOutcome::Published(_)
-    ));
+    fixture.publish_new(&job, &content);
     app.set_attachment_keep_media(AttachmentKeepMedia::ThirtyDays)
         .unwrap();
     let cleaned_at = 100 * DAY;
@@ -1315,10 +1240,7 @@ fn download_again_restarts_the_clock() {
         .claim_attachment_acquisition(&reference, cleaned_at, cleaned_at + LEASE)
         .unwrap()
         .unwrap();
-    assert!(matches!(
-        fixture.publish(&again, &content),
-        PublishOutcome::Published(_)
-    ));
+    fixture.publish_new(&again, &content);
     assert_eq!(
         app.clean_attachments_past_keep_window(cleaned_at + DAY)
             .unwrap()
@@ -1355,10 +1277,7 @@ fn an_explicit_download_of_an_old_attachment_is_kept() {
         .claim_attachment_acquisition(&reference, now, now + LEASE)
         .unwrap()
         .unwrap();
-    assert!(matches!(
-        fixture.publish(&job, &content),
-        PublishOutcome::Published(_)
-    ));
+    fixture.publish_new(&job, &content);
     assert_eq!(
         app.clean_attachments_past_keep_window(now + DAY)
             .unwrap()
@@ -1454,10 +1373,7 @@ fn explicit_remove_relabels_a_cleaned_slot() {
     let content = sized(2_000, 32);
     let removed = "7".repeat(64);
     let job = fixture.claimed_in(GROUP, &removed, &content, 0);
-    assert!(matches!(
-        fixture.publish(&job, &content),
-        PublishOutcome::Published(_)
-    ));
+    fixture.publish_new(&job, &content);
     assert!(
         app.remove_attachment_reference_releasing(&job.reference)
             .unwrap()
@@ -1535,9 +1451,7 @@ fn a_lost_media_file_is_unavailable_until_an_explicit_retry() {
     let content = body();
     let message = "d".repeat(64);
     let job = fixture.claimed(&message, &content);
-    let PublishOutcome::Published(id) = fixture.publish(&job, &content) else {
-        panic!("published");
-    };
+    let id = fixture.publish_new(&job, &content);
     std::fs::remove_file(fixture.media.path(&id)).unwrap();
     assert!(fixture.media.open_reader(&id).unwrap().is_none());
     assert_eq!(
@@ -1576,10 +1490,7 @@ fn a_lost_media_file_is_unavailable_until_an_explicit_retry() {
         .claim_attachment_acquisition(&job.reference, NOW, LEASE)
         .unwrap()
         .unwrap();
-    assert!(matches!(
-        fixture.publish(&retry, &content),
-        PublishOutcome::Published(_)
-    ));
+    fixture.publish_new(&retry, &content);
     assert_eq!(
         fixture.status(GROUP, &message),
         AttachmentTransferState::Ready
