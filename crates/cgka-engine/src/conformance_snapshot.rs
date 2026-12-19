@@ -350,6 +350,10 @@ pub struct ConformanceStructuralProgressSnapshot {
     pub terminal_unrecoverable: bool,
 }
 
+fn codepoints<T: Copy + Into<u16>>(values: &[T]) -> Vec<u16> {
+    values.iter().copied().map(Into::into).collect()
+}
+
 #[expect(
     clippy::disallowed_methods,
     reason = "the snapshot reports the stored record as it is; OpenMLS state loads through the gate"
@@ -398,11 +402,10 @@ pub(crate) fn capture_group_snapshot<S: StorageProvider>(
         let leaf_index = leaf_index.u32();
         let account_identity = crate::identity::validated_member_id_of_leaf(leaf)?;
         let capabilities = leaf.capabilities();
-        let mut app_components = crate::app_components::app_components_of_leaf(leaf)?
+        let app_components = crate::app_components::app_components_of_leaf(leaf)?
             .ids
             .into_iter()
-            .collect::<Vec<_>>();
-        app_components.sort_unstable();
+            .collect();
         leaves.push(ConformanceLeafSnapshot {
             leaf_index,
             account_identity_hex: hex::encode(account_identity.as_slice()),
@@ -418,24 +421,9 @@ pub(crate) fn capture_group_snapshot<S: StorageProvider>(
                     .iter()
                     .map(VerifiableCiphersuite::value)
                     .collect(),
-                extensions: capabilities
-                    .extensions()
-                    .iter()
-                    .copied()
-                    .map(u16::from)
-                    .collect(),
-                proposals: capabilities
-                    .proposals()
-                    .iter()
-                    .copied()
-                    .map(u16::from)
-                    .collect(),
-                credentials: capabilities
-                    .credentials()
-                    .iter()
-                    .copied()
-                    .map(u16::from)
-                    .collect(),
+                extensions: codepoints(capabilities.extensions()),
+                proposals: codepoints(capabilities.proposals()),
+                credentials: codepoints(capabilities.credentials()),
                 app_components,
             },
         });
@@ -447,46 +435,18 @@ pub(crate) fn capture_group_snapshot<S: StorageProvider>(
         .collect::<Vec<_>>();
     sorted_member_identities_hex.sort();
 
-    let required = group_context.required_capabilities();
-    let mut required_app_components =
-        crate::app_components::required_app_components_of_group(&mls_group)?
+    let mut required_capabilities = ConformanceRequiredCapabilities {
+        app_components: crate::app_components::required_app_components_of_group(&mls_group)?
             .ids
             .into_iter()
-            .collect::<Vec<_>>();
-    required_app_components.sort_unstable();
-    let required_capabilities = ConformanceRequiredCapabilities {
-        extensions: required
-            .map(|required| {
-                required
-                    .extension_types()
-                    .iter()
-                    .copied()
-                    .map(u16::from)
-                    .collect()
-            })
-            .unwrap_or_default(),
-        proposals: required
-            .map(|required| {
-                required
-                    .proposal_types()
-                    .iter()
-                    .copied()
-                    .map(u16::from)
-                    .collect()
-            })
-            .unwrap_or_default(),
-        credentials: required
-            .map(|required| {
-                required
-                    .credential_types()
-                    .iter()
-                    .copied()
-                    .map(u16::from)
-                    .collect()
-            })
-            .unwrap_or_default(),
-        app_components: required_app_components,
+            .collect(),
+        ..Default::default()
     };
+    if let Some(required) = group_context.required_capabilities() {
+        required_capabilities.extensions = codepoints(required.extension_types());
+        required_capabilities.proposals = codepoints(required.proposal_types());
+        required_capabilities.credentials = codepoints(required.credential_types());
+    }
 
     let app_components = group_context
         .extensions()
@@ -537,18 +497,20 @@ pub(crate) fn capture_group_snapshot<S: StorageProvider>(
     })
 }
 
+fn former_member_identities(members: &[cgka_traits::Member]) -> Vec<String> {
+    let mut ids = members
+        .iter()
+        .map(|member| hex::encode(member.id.as_slice()))
+        .collect::<Vec<_>>();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
 pub(crate) fn capture_disbanded_group_snapshot(
     group_id: &GroupId,
     tombstone: &cgka_traits::DisbandTombstone,
 ) -> ConformanceDisbandedGroupSnapshot {
-    let mut former_member_identities_hex = tombstone
-        .former_members
-        .iter()
-        .map(|member| hex::encode(member.id.as_slice()))
-        .collect::<Vec<_>>();
-    former_member_identities_hex.sort();
-    former_member_identities_hex.dedup();
-
     ConformanceDisbandedGroupSnapshot {
         group_id_hex: hex::encode(group_id.as_slice()),
         epoch: tombstone.epoch.0,
@@ -558,7 +520,7 @@ pub(crate) fn capture_disbanded_group_snapshot(
             .as_ref()
             .map(|message_id| hex::encode(message_id.as_slice())),
         commit_digest_hex: hex::encode(tombstone.commit_digest),
-        former_member_identities_hex,
+        former_member_identities_hex: former_member_identities(&tombstone.former_members),
         protocol_lifecycle: GroupLifecycleV1::Disbanded,
         convergence_status: GroupLifecycleState::Disbanded,
     }
@@ -568,14 +530,6 @@ pub(crate) fn capture_reinitialized_group_snapshot(
     group_id: &GroupId,
     tombstone: &cgka_traits::group::ReInitTombstone,
 ) -> ConformanceReinitializedGroupSnapshot {
-    let mut former_member_identities_hex = tombstone
-        .former_members
-        .iter()
-        .map(|member| hex::encode(member.id.as_slice()))
-        .collect::<Vec<_>>();
-    former_member_identities_hex.sort();
-    former_member_identities_hex.dedup();
-
     ConformanceReinitializedGroupSnapshot {
         group_id_hex: hex::encode(group_id.as_slice()),
         epoch: tombstone.old_group_epoch.0,
@@ -586,7 +540,7 @@ pub(crate) fn capture_reinitialized_group_snapshot(
         primary_creator_identity_hex: hex::encode(tombstone.primary_creator.as_slice()),
         old_creator_leaf_index: tombstone.old_creator_leaf_index,
         commit_digest_hex: hex::encode(tombstone.commit_digest),
-        former_member_identities_hex,
+        former_member_identities_hex: former_member_identities(&tombstone.former_members),
         convergence_status: GroupLifecycleState::Reinitialized,
     }
 }
@@ -1026,58 +980,37 @@ mod tests {
         assert_eq!(snapshot.schema_version, "1");
         // Adopted values in convergence-reliability-plan.md; comparing only
         // the key inventory would miss a wrongly mapped value.
-        let expected = BTreeMap::from([
-            ("P1.max_rewind_commits".to_owned(), 5_u64),
-            ("P2.app_message_past_epoch_limit".to_owned(), 5_u64),
-            ("P3.max_past_epochs".to_owned(), 5_u64),
-            ("P4.settlement_quiescence_ms".to_owned(), 1_000_u64),
-            ("P5.max_convergence_pass_ms".to_owned(), 5_000_u64),
-            ("P6.witness_quorum_senders_per_epoch".to_owned(), 2_u64),
-            ("P7.witness_quorum_epochs".to_owned(), 1_u64),
-            ("P8.max_witness_override_depth".to_owned(), 1_u64),
-            (
-                "P9.sender_ratchet_out_of_order_tolerance".to_owned(),
-                100_u64,
-            ),
-            (
-                "P10.sender_ratchet_maximum_forward_distance".to_owned(),
-                1_000_u64,
-            ),
-            ("E1.max_convergence_reprocessing_passes".to_owned(), 16_u64),
-            ("E2.max_deferred_peel_attempts".to_owned(), 32_u64),
-            ("E3.max_peel_deferred_rows_per_group".to_owned(), 8_192_u64),
-            (
-                "E3.max_peel_deferred_bytes_per_group".to_owned(),
-                67_108_864_u64,
-            ),
-            (
-                "E3.max_peel_deferred_bytes_per_account".to_owned(),
-                268_435_456_u64,
-            ),
-            ("E4.max_deferred_rows_per_sweep".to_owned(), 64_u64),
-            ("E5.candidate_replay_budget_slack".to_owned(), 4_u64),
-            ("E6.candidate_replay_budget_floor".to_owned(), 32_u64),
-            (
-                "E7.self_remove_auto_commit_jitter_min_ms".to_owned(),
-                250_u64,
-            ),
-            (
-                "E7.self_remove_auto_commit_jitter_max_ms".to_owned(),
-                2_000_u64,
-            ),
-            (
-                "E8.max_deferred_peel_residence_ms".to_owned(),
-                2_592_000_000_u64,
-            ),
-            (
-                "E9.max_queued_outbound_intents_per_group".to_owned(),
-                256_u64,
-            ),
-            ("E10.max_candidate_branch_peel_contexts".to_owned(), 8_u64),
-            ("E11.foreground_deferred_peel_budget_ms".to_owned(), 250_u64),
-            ("E12.max_foreground_deferred_rows".to_owned(), 4_u64),
-            ("E13.background_convergence_budget_ms".to_owned(), 500_u64),
-        ]);
+        let expected = [
+            ("P1.max_rewind_commits", 5_u64),
+            ("P2.app_message_past_epoch_limit", 5_u64),
+            ("P3.max_past_epochs", 5_u64),
+            ("P4.settlement_quiescence_ms", 1_000_u64),
+            ("P5.max_convergence_pass_ms", 5_000_u64),
+            ("P6.witness_quorum_senders_per_epoch", 2_u64),
+            ("P7.witness_quorum_epochs", 1_u64),
+            ("P8.max_witness_override_depth", 1_u64),
+            ("P9.sender_ratchet_out_of_order_tolerance", 100_u64),
+            ("P10.sender_ratchet_maximum_forward_distance", 1_000_u64),
+            ("E1.max_convergence_reprocessing_passes", 16_u64),
+            ("E2.max_deferred_peel_attempts", 32_u64),
+            ("E3.max_peel_deferred_rows_per_group", 8_192_u64),
+            ("E3.max_peel_deferred_bytes_per_group", 67_108_864_u64),
+            ("E3.max_peel_deferred_bytes_per_account", 268_435_456_u64),
+            ("E4.max_deferred_rows_per_sweep", 64_u64),
+            ("E5.candidate_replay_budget_slack", 4_u64),
+            ("E6.candidate_replay_budget_floor", 32_u64),
+            ("E7.self_remove_auto_commit_jitter_min_ms", 250_u64),
+            ("E7.self_remove_auto_commit_jitter_max_ms", 2_000_u64),
+            ("E8.max_deferred_peel_residence_ms", 2_592_000_000_u64),
+            ("E9.max_queued_outbound_intents_per_group", 256_u64),
+            ("E10.max_candidate_branch_peel_contexts", 8_u64),
+            ("E11.foreground_deferred_peel_budget_ms", 250_u64),
+            ("E12.max_foreground_deferred_rows", 4_u64),
+            ("E13.background_convergence_budget_ms", 500_u64),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value))
+        .collect::<BTreeMap<_, _>>();
         assert_eq!(snapshot.values, expected);
     }
 

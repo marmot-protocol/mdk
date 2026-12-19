@@ -548,35 +548,30 @@ pub(crate) fn send_outbound_messages(result: &SendResult) -> Vec<OutboundMessage
     }
     // An unsealed Welcome is named by its local id until the session binds
     // its sealed message, whose persist row names the transport id.
-    let mut messages = Vec::new();
-    match result {
+    let (commit, welcomes) = match result {
         SendResult::NoChange { .. }
         | SendResult::DisbandRequested { .. }
-        | SendResult::LeaveRequested { .. } => {}
+        | SendResult::LeaveRequested { .. }
+        | SendResult::Queued { .. } => return Vec::new(),
         SendResult::ApplicationMessage { msg, .. } => {
-            messages.push(outbound(&msg.id, MessageArtifactKind::ApplicationMessage));
+            return vec![outbound(&msg.id, MessageArtifactKind::ApplicationMessage)];
         }
         SendResult::Proposal { msg } => {
-            messages.push(outbound(&msg.id, MessageArtifactKind::Proposal));
+            return vec![outbound(&msg.id, MessageArtifactKind::Proposal)];
         }
-        SendResult::GroupEvolution { msg, welcomes, .. } => {
-            messages.push(outbound(&msg.id, MessageArtifactKind::Commit));
-            messages.extend(
-                welcomes
-                    .iter()
-                    .map(|w| outbound(&w.local_id, MessageArtifactKind::Welcome)),
-            );
-        }
+        SendResult::GroupEvolution { msg, welcomes, .. } => (Some(&msg.id), welcomes),
         SendResult::GroupCreated { welcomes, .. }
-        | SendResult::FoundingGroupCreated { welcomes } => {
-            messages.extend(
-                welcomes
-                    .iter()
-                    .map(|w| outbound(&w.local_id, MessageArtifactKind::Welcome)),
-            );
-        }
-        SendResult::Queued { .. } => {}
+        | SendResult::FoundingGroupCreated { welcomes } => (None, welcomes),
+    };
+    let mut messages = Vec::with_capacity(welcomes.len() + usize::from(commit.is_some()));
+    if let Some(id) = commit {
+        messages.push(outbound(id, MessageArtifactKind::Commit));
     }
+    messages.extend(
+        welcomes
+            .iter()
+            .map(|w| outbound(&w.local_id, MessageArtifactKind::Welcome)),
+    );
     messages
 }
 
@@ -1015,37 +1010,26 @@ mod tests {
                 },
             },
         ));
-        recorder.record(AuditRecord::new(
-            Some("aa".into()),
-            group_state_changed_event(
-                EpochId(4),
+        for (epoch, actor, change) in [
+            (
+                4,
                 Some(&actor),
-                &GroupStateChange::MemberRemoved {
+                GroupStateChange::MemberRemoved {
                     member: producer.clone(),
                 },
-                None,
             ),
-        ));
-        recorder.record(AuditRecord::new(
-            Some("aa".into()),
-            group_state_changed_event(
-                EpochId(5),
-                None,
-                &GroupStateChange::MemberLeft {
-                    member: producer.clone(),
-                },
-                None,
-            ),
-        ));
-        recorder.record(AuditRecord::new(
-            Some("aa".into()),
-            group_state_changed_event(
-                EpochId(6),
+            (5, None, GroupStateChange::MemberLeft { member: producer }),
+            (
+                6,
                 Some(&actor),
-                &GroupStateChange::MemberRemoved { member: other },
-                None,
+                GroupStateChange::MemberRemoved { member: other },
             ),
-        ));
+        ] {
+            recorder.record(AuditRecord::new(
+                Some("aa".into()),
+                group_state_changed_event(EpochId(epoch), actor, &change, None),
+            ));
+        }
         drop(recorder);
 
         let events: Vec<AuditEventKind> = std::fs::read_to_string(&path)
@@ -1082,43 +1066,35 @@ mod tests {
                 } => Some((
                     change_kind.as_str(),
                     *membership_change_source,
-                    actor_member_ref.clone(),
-                    subject_member_ref.clone(),
+                    actor_member_ref.as_deref(),
+                    subject_member_ref.as_deref(),
                 )),
                 _ => None,
             })
             .collect();
         assert_eq!(source, producer_ref);
-        assert_eq!(
-            membership[0],
+        let removal = |subject| {
             (
                 "member_removed",
                 Some(MembershipChangeSource::AdminAction),
-                Some(actor_ref.clone()),
-                Some(producer_ref.clone())
+                Some(actor_ref.as_str()),
+                Some(subject),
             )
-        );
+        };
+        assert_eq!(membership[0], removal(producer_ref.as_str()));
         assert_eq!(
             membership[1],
             (
                 "member_left",
                 Some(MembershipChangeSource::SelfLeave),
                 None,
-                Some(producer_ref.clone())
+                Some(producer_ref.as_str())
             )
         );
-        assert_eq!(
-            membership[2],
-            (
-                "member_removed",
-                Some(MembershipChangeSource::AdminAction),
-                Some(actor_ref),
-                Some(other_ref)
-            )
-        );
-        assert_eq!(membership[0].3.as_deref(), Some(source.as_str()));
-        assert_eq!(membership[1].3.as_deref(), Some(source.as_str()));
-        assert_ne!(membership[2].3.as_deref(), Some(source.as_str()));
+        assert_eq!(membership[2], removal(other_ref.as_str()));
+        assert_eq!(membership[0].3, Some(source.as_str()));
+        assert_eq!(membership[1].3, Some(source.as_str()));
+        assert_ne!(membership[2].3, Some(source.as_str()));
     }
 
     #[test]
