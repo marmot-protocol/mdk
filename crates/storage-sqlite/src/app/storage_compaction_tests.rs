@@ -3,6 +3,42 @@ use crate::{SqlCipherKey, SqliteAccountStorage};
 
 const FILLER_ROWS: i64 = 2_000;
 const FILLER_BYTES: i64 = 4_000;
+const LIMIT: u64 = 4 * 1024 * 1024;
+
+fn open_without_wait(path: &std::path::Path, key: &SqlCipherKey) -> SqliteAccountStorage {
+    SqliteAccountStorage::open_encrypted_with_options(
+        path,
+        key,
+        crate::SqliteStorageOptions {
+            busy_timeout_ms: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
+
+fn second_connection(path: &std::path::Path, key: &SqlCipherKey) -> rusqlite::Connection {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    crate::open_hardened_sqlcipher(&conn, key, crate::SqlCipherHardening::cipher_only()).unwrap();
+    conn
+}
+
+fn marker(store: &SqliteAccountStorage) -> String {
+    store
+        .lock()
+        .unwrap()
+        .query_row("SELECT value FROM compaction_marker", [], |r| r.get(0))
+        .unwrap()
+}
+
+fn fill(conn: &rusqlite::Connection, rows: i64) {
+    conn.execute(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?1)
+         INSERT INTO compaction_filler(body) SELECT randomblob(?2) FROM n",
+        rusqlite::params![rows, FILLER_BYTES],
+    )
+    .unwrap();
+}
 
 fn key() -> SqlCipherKey {
     SqlCipherKey::raw([0x5c; 32])
@@ -35,12 +71,7 @@ impl Fixture {
     /// About 8 MB of rows, then deleted: free pages inside the file.
     fn fill_and_delete(&self) {
         let conn = self.store.lock().unwrap();
-        conn.execute(
-            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?1)
-             INSERT INTO compaction_filler(body) SELECT randomblob(?2) FROM n",
-            rusqlite::params![FILLER_ROWS, FILLER_BYTES],
-        )
-        .unwrap();
+        fill(&conn, FILLER_ROWS);
         conn.execute("DELETE FROM compaction_filler", []).unwrap();
         let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
     }
@@ -55,12 +86,19 @@ impl Fixture {
             .len()
     }
 
-    fn marker(&self) -> String {
-        self.store
-            .lock()
-            .unwrap()
-            .query_row("SELECT value FROM compaction_marker", [], |r| r.get(0))
-            .unwrap()
+    fn pinned_reader(&self) -> rusqlite::Connection {
+        let reader = second_connection(&self.dir.path().join("session.sqlite"), &key());
+        reader.execute_batch("BEGIN").unwrap();
+        let _: i64 = reader
+            .query_row("SELECT count(*) FROM compaction_marker", [], |r| r.get(0))
+            .unwrap();
+        reader
+    }
+
+    fn wal_len(&self) -> u64 {
+        std::fs::symlink_metadata(self.dir.path().join("session.sqlite-wal"))
+            .map(|meta| meta.len())
+            .unwrap_or(0)
     }
 }
 
@@ -90,7 +128,7 @@ fn compaction_shrinks_the_file_and_then_reclaims_incrementally() {
         fixture.file_len() + 6_000_000 < file_before,
         "the file shrank on disk"
     );
-    assert_eq!(fixture.marker(), "kept");
+    assert_eq!(marker(&fixture.store), "kept");
 
     fixture.fill_and_delete();
     let freed = fixture.space().free_pages;
@@ -108,7 +146,7 @@ fn compaction_shrinks_the_file_and_then_reclaims_incrementally() {
     assert_eq!(fixture.space().free_pages, 0);
     // The reclaim's own truncate shrank the file: no extra checkpoint here.
     assert!(fixture.file_len() + 6_000_000 < file_bloated);
-    assert_eq!(fixture.marker(), "kept");
+    assert_eq!(marker(&fixture.store), "kept");
 }
 
 /// Compaction never runs inside a caller's transaction.
@@ -167,17 +205,10 @@ fn a_close_stops_a_compaction_that_has_not_started_copying() {
     let space = app.database_space().unwrap();
     assert!(!space.incremental);
     assert_eq!(space.free_pages, before.free_pages);
-    let marker = || -> String {
-        reopened
-            .lock()
-            .unwrap()
-            .query_row("SELECT value FROM compaction_marker", [], |r| r.get(0))
-            .unwrap()
-    };
-    assert_eq!(marker(), "kept");
+    assert_eq!(marker(&reopened), "kept");
     assert!(app.compact_database().unwrap());
     assert!(app.database_space().unwrap().incremental);
-    assert_eq!(marker(), "kept");
+    assert_eq!(marker(&reopened), "kept");
 }
 
 /// A reader on another connection (the account engine's) that holds an older
@@ -190,14 +221,7 @@ fn a_reader_blocks_the_truncate_and_a_later_one_finishes_it() {
     let app = fixture.store.app_storage();
     fixture.fill_and_delete();
     let file_before = fixture.file_len();
-    let path = fixture.dir.path().join("session.sqlite");
-    let reader = rusqlite::Connection::open(&path).unwrap();
-    crate::open_hardened_sqlcipher(&reader, &key(), crate::SqlCipherHardening::cipher_only())
-        .unwrap();
-    reader.execute_batch("BEGIN").unwrap();
-    let _: i64 = reader
-        .query_row("SELECT count(*) FROM compaction_marker", [], |r| r.get(0))
-        .unwrap();
+    let reader = fixture.pinned_reader();
 
     assert!(
         !app.compact_database().unwrap(),
@@ -222,7 +246,7 @@ fn a_reader_blocks_the_truncate_and_a_later_one_finishes_it() {
     assert!(!app.wal_truncate_pending());
     assert_eq!(wal(), 0);
     assert!(fixture.file_len() + 6_000_000 < file_before);
-    assert_eq!(fixture.marker(), "kept");
+    assert_eq!(marker(&fixture.store), "kept");
 }
 
 /// A new account database starts incremental: it never needs the one-time
@@ -254,21 +278,11 @@ fn failed_compaction_does_not_reset_auto_vacuum_to_none() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("session.sqlite");
     let key = key();
-    let store = SqliteAccountStorage::open_encrypted_with_options(
-        &path,
-        &key,
-        crate::SqliteStorageOptions {
-            busy_timeout_ms: 0,
-            ..crate::SqliteStorageOptions::default()
-        },
-    )
-    .unwrap();
+    let store = open_without_wait(&path, &key);
     let app = store.app_storage();
     assert!(app.database_space().unwrap().incremental);
 
-    let blocker = rusqlite::Connection::open(&path).unwrap();
-    crate::open_hardened_sqlcipher(&blocker, &key, crate::SqlCipherHardening::cipher_only())
-        .unwrap();
+    let blocker = second_connection(&path, &key);
     blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
 
     // Already incremental -> failed VACUUM must not stage a pending
@@ -308,15 +322,7 @@ fn failed_compaction_preserves_full_auto_vacuum_mode_under_write_contention() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("full-mode-contention.sqlite");
     let key = key();
-    let store = SqliteAccountStorage::open_encrypted_with_options(
-        &path,
-        &key,
-        crate::SqliteStorageOptions {
-            busy_timeout_ms: 0,
-            ..crate::SqliteStorageOptions::default()
-        },
-    )
-    .unwrap();
+    let store = open_without_wait(&path, &key);
     {
         let conn = store.lock().unwrap();
         conn.execute_batch("PRAGMA auto_vacuum = FULL; VACUUM;")
@@ -349,9 +355,7 @@ fn failed_compaction_preserves_full_auto_vacuum_mode_under_write_contention() {
         }
     }
 
-    let blocker = rusqlite::Connection::open(&path).unwrap();
-    crate::open_hardened_sqlcipher(&blocker, &key, crate::SqlCipherHardening::cipher_only())
-        .unwrap();
+    let blocker = second_connection(&path, &key);
     FIRED.set(false);
     BLOCKER.set(Some(blocker));
     // Acquire the competing write lock right as `VACUUM` begins (after any
@@ -417,34 +421,12 @@ fn failed_compaction_preserves_full_auto_vacuum_mode_under_write_contention() {
 /// `-wal` back to the 4 MiB cap without closing the database (mdk#4414).
 #[test]
 fn wal_journal_size_limit_trims_after_burst_and_respects_pinned_reader() {
-    const LIMIT: u64 = 4 * 1024 * 1024;
     let fixture = Fixture::new();
-    let path = fixture.dir.path().join("session.sqlite");
-    let wal_len = || {
-        std::fs::symlink_metadata(fixture.dir.path().join("session.sqlite-wal"))
-            .map(|meta| meta.len())
-            .unwrap_or(0)
-    };
-
-    let reader = rusqlite::Connection::open(&path).unwrap();
-    crate::open_hardened_sqlcipher(&reader, &key(), crate::SqlCipherHardening::cipher_only())
-        .unwrap();
-    reader.execute_batch("BEGIN").unwrap();
-    let _: i64 = reader
-        .query_row("SELECT count(*) FROM compaction_marker", [], |r| r.get(0))
-        .unwrap();
+    let reader = fixture.pinned_reader();
 
     // ~6 MiB burst while a reader pins an older snapshot.
-    {
-        let conn = fixture.store.lock().unwrap();
-        conn.execute(
-            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?1)
-             INSERT INTO compaction_filler(body) SELECT randomblob(?2) FROM n",
-            rusqlite::params![1_600_i64, FILLER_BYTES],
-        )
-        .unwrap();
-    }
-    let burst_len = wal_len();
+    fill(&fixture.store.lock().unwrap(), 1_600);
+    let burst_len = fixture.wal_len();
     assert!(
         burst_len > LIMIT,
         "burst should exceed 4 MiB cap (got {burst_len})"
@@ -458,7 +440,10 @@ fn wal_journal_size_limit_trims_after_burst_and_respects_pinned_reader() {
         .unwrap()
         .execute("INSERT INTO compaction_marker VALUES('pinned')", [])
         .unwrap();
-    assert!(wal_len() > LIMIT, "WAL stays pinned while reader is open");
+    assert!(
+        fixture.wal_len() > LIMIT,
+        "WAL stays pinned while reader is open"
+    );
 
     reader.execute_batch("COMMIT").unwrap();
 
@@ -472,7 +457,7 @@ fn wal_journal_size_limit_trims_after_burst_and_respects_pinned_reader() {
             .execute("INSERT INTO compaction_marker VALUES(?1)", [tag])
             .unwrap();
     }
-    let trimmed_len = wal_len();
+    let trimmed_len = fixture.wal_len();
     assert!(
         trimmed_len <= LIMIT,
         "live WAL should shrink to <= {LIMIT} bytes after reader releases (got {trimmed_len}, burst was {burst_len})"
@@ -484,21 +469,14 @@ fn wal_journal_size_limit_trims_after_burst_and_respects_pinned_reader() {
 /// blocking or erroring when a reader pins the burst (mdk#4414).
 #[test]
 fn truncate_wal_if_oversized_skips_small_wal_and_truncates_idle_burst() {
-    const LIMIT: u64 = 4 * 1024 * 1024;
     let memory = SqliteAccountStorage::in_memory().unwrap();
     assert!(memory.app_storage().truncate_wal_if_oversized().unwrap());
     assert!(!memory.app_storage().wal_truncate_pending());
 
     let fixture = Fixture::new();
     let app = fixture.store.app_storage();
-    let path = fixture.dir.path().join("session.sqlite");
-    let wal_len = || {
-        std::fs::symlink_metadata(fixture.dir.path().join("session.sqlite-wal"))
-            .map(|meta| meta.len())
-            .unwrap_or(0)
-    };
     assert!(app.truncate_wal().unwrap());
-    assert_eq!(wal_len(), 0);
+    assert_eq!(fixture.wal_len(), 0);
 
     // Small write (<= 4 MiB): skipped, no checkpoint or pending flag.
     fixture
@@ -507,39 +485,28 @@ fn truncate_wal_if_oversized_skips_small_wal_and_truncates_idle_burst() {
         .unwrap()
         .execute("INSERT INTO compaction_marker VALUES('small')", [])
         .unwrap();
-    let small_len = wal_len();
+    let small_len = fixture.wal_len();
     assert!(small_len > 0 && small_len <= LIMIT);
     assert!(app.truncate_wal_if_oversized().unwrap());
-    assert_eq!(wal_len(), small_len, "small WAL must not be truncated");
+    assert_eq!(
+        fixture.wal_len(),
+        small_len,
+        "small WAL must not be truncated"
+    );
     assert!(!app.wal_truncate_pending());
 
     // Oversized burst (> 4 MiB) while a reader pins the snapshot: deferred
     // immediately without error, and marks `wal_truncate_pending`.
-    let reader = rusqlite::Connection::open(&path).unwrap();
-    crate::open_hardened_sqlcipher(&reader, &key(), crate::SqlCipherHardening::cipher_only())
-        .unwrap();
-    reader.execute_batch("BEGIN").unwrap();
-    let _: i64 = reader
-        .query_row("SELECT count(*) FROM compaction_marker", [], |r| r.get(0))
-        .unwrap();
-    fixture
-        .store
-        .lock()
-        .unwrap()
-        .execute(
-            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?1)
-             INSERT INTO compaction_filler(body) SELECT randomblob(?2) FROM n",
-            rusqlite::params![1_600_i64, FILLER_BYTES],
-        )
-        .unwrap();
-    assert!(wal_len() > LIMIT);
+    let reader = fixture.pinned_reader();
+    fill(&fixture.store.lock().unwrap(), 1_600);
+    assert!(fixture.wal_len() > LIMIT);
     assert!(!app.truncate_wal_if_oversized().unwrap());
     assert!(app.wal_truncate_pending());
-    assert!(wal_len() > LIMIT);
+    assert!(fixture.wal_len() > LIMIT);
 
     // Once the reader finishes, an idle truncate shrinks the WAL to zero.
     reader.execute_batch("COMMIT").unwrap();
     assert!(app.truncate_wal_if_oversized().unwrap());
     assert!(!app.wal_truncate_pending());
-    assert_eq!(wal_len(), 0);
+    assert_eq!(fixture.wal_len(), 0);
 }

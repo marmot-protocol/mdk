@@ -4,6 +4,134 @@ use super::*;
 use crate::{RecoveryCoverageProof, RecoveryCoverageSlice, SqlCipherKey, SqliteAccountStorage};
 use cgka_traits::storage::StorageError;
 
+use RecoveryUnitOutcome as Outcome;
+
+fn in_memory() -> SqliteAppStorage {
+    SqliteAccountStorage::in_memory().unwrap().app_storage()
+}
+
+fn partially_covered_route() -> (SqliteAppStorage, TransportReconciliationRoute) {
+    let app = in_memory();
+    let route = group(1);
+    owing(&app, &route, NOW - 1_000, (NOW - 1_000, NOW - 501));
+    (app, route)
+}
+
+fn widen(app: &SqliteAppStorage, route: &TransportReconciliationRoute, since: u64) {
+    app.widen_recovery_coverage_goals(
+        std::slice::from_ref(route),
+        since,
+        crate::CopyFloorReason::Clamp,
+    )
+    .unwrap();
+}
+
+fn lose(app: &SqliteAppStorage, route: &TransportReconciliationRoute, since: u64) {
+    app.uncover_recovery_coverage(
+        std::slice::from_ref(route),
+        since,
+        crate::CopyFloorReason::Loss,
+    )
+    .unwrap();
+}
+
+fn reconnect(app: &SqliteAppStorage, at: u64) -> Option<u64> {
+    app.record_recovery_relay_reconnected(RELAY, &POLICY, at)
+        .unwrap()
+}
+
+fn record_caps(app: &SqliteAppStorage, caps: Option<RecoveryRelayCaps>, at: u64) -> usize {
+    app.record_recovery_relay_caps(RELAY, caps, at).unwrap()
+}
+
+fn retry_state(unit: &RecoveryUnit) -> (RecoveryUnitState, u32, u32, u64) {
+    (
+        unit.state,
+        unit.no_progress,
+        unit.backoff_step,
+        unit.next_attempt_at_seconds,
+    )
+}
+
+fn cooldown_state(health: &RecoveryRelayHealth) -> (u32, u32, Option<(u64, u64)>) {
+    (
+        health.unreachable_streak,
+        health.cooldown_step,
+        health.cooldown,
+    )
+}
+
+fn unit_spans(
+    app: &SqliteAppStorage,
+    route: &TransportReconciliationRoute,
+) -> Vec<RecoveryUnitSpan> {
+    app.recovery_unit_spans(route, RELAY).unwrap()
+}
+
+fn debt(
+    app: &SqliteAppStorage,
+    route: &TransportReconciliationRoute,
+    at: u64,
+) -> Vec<RecoveryCoverageRange> {
+    app.recovery_unit_debt(route, RELAY, at).unwrap()
+}
+
+fn arm_probes(app: &SqliteAppStorage, at: u64) -> usize {
+    app.arm_due_recovery_probes(at, POLICY.max_broken_probes)
+        .unwrap()
+}
+
+fn recheck(
+    position_seconds: Option<u64>,
+    completed_at_seconds: Option<u64>,
+    revision: u64,
+) -> RecoveryRecheckPass {
+    RecoveryRecheckPass {
+        position_seconds,
+        completed_at_seconds,
+        revision,
+    }
+}
+
+fn parked_span(range: RecoveryCoverageRange) -> RecoveryUnitSpan {
+    RecoveryUnitSpan {
+        range,
+        retired: None,
+    }
+}
+
+fn dismissed_span(range: RecoveryCoverageRange) -> RecoveryUnitSpan {
+    RecoveryUnitSpan {
+        range,
+        retired: Some(RecoverySpanRetirement::Dismissed),
+    }
+}
+
+fn count_statements<T>(storage: &SqliteAccountStorage, read: impl FnOnce() -> T) -> (T, usize) {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+    fn count_sql(_: TraceEvent<'_>) {
+        COUNT.with(|count| count.set(count.get() + 1));
+    }
+    COUNT.with(|count| count.set(0));
+    storage
+        .lock()
+        .unwrap()
+        .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(count_sql))
+        .unwrap();
+    let result = read();
+    storage
+        .lock()
+        .unwrap()
+        .trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+        .unwrap();
+    (result, COUNT.with(Cell::get))
+}
+
 const RELAY: &str = "wss://a.example";
 const OTHER: &str = "wss://b.example";
 const NOW: u64 = 1_000_000;
@@ -69,12 +197,7 @@ fn owing(
     since: u64,
     covered: (u64, u64),
 ) {
-    app.widen_recovery_coverage_goals(
-        std::slice::from_ref(route),
-        since,
-        crate::CopyFloorReason::Clamp,
-    )
-    .unwrap();
+    widen(app, route, since);
     cover(app, route, RELAY, covered);
 }
 
@@ -99,13 +222,7 @@ fn break_unit(
 ) -> RecoveryUnit {
     let mut unit = None;
     for _ in 0..POLICY.break_after_no_progress {
-        unit = Some(settle(
-            app,
-            route,
-            RELAY,
-            RecoveryUnitOutcome::NoProgress,
-            now,
-        ));
+        unit = Some(settle(app, route, RELAY, Outcome::NoProgress, now));
     }
     unit.unwrap()
 }
@@ -126,7 +243,6 @@ fn unit(app: &SqliteAppStorage, route: &TransportReconciliationRoute, relay: &st
 /// nothing and refund the attempt.
 #[test]
 fn each_outcome_settles_the_unit_its_relay_and_the_budget() {
-    use RecoveryUnitOutcome as Outcome;
     struct Row {
         name: &'static str,
         earlier: &'static [Outcome],
@@ -206,8 +322,7 @@ fn each_outcome_settles_the_unit_its_relay_and_the_budget() {
         },
     ];
     for row in rows {
-        let storage = SqliteAccountStorage::in_memory().unwrap();
-        let app = storage.app_storage();
+        let app = in_memory();
         let route = group(1);
         for earlier in row.earlier {
             settle(&app, &route, RELAY, *earlier, NOW);
@@ -253,26 +368,19 @@ fn each_outcome_settles_the_unit_its_relay_and_the_budget() {
 /// it answers.
 #[test]
 fn a_broken_unit_without_a_probe_keeps_its_park_whatever_it_answers() {
-    let storage = SqliteAccountStorage::in_memory().unwrap();
-    let app = storage.app_storage();
-    let route = group(1);
-    owing(&app, &route, NOW - 1_000, (NOW - 1_000, NOW - 501));
+    let (app, route) = partially_covered_route();
     let broken = break_unit(&app, &route, NOW);
-    let spans = app.recovery_unit_spans(&route, RELAY).unwrap();
+    let spans = unit_spans(&app, &route);
     assert!(!spans.is_empty());
     for (outcome, at) in [
-        (RecoveryUnitOutcome::NothingOwed, NOW + 10),
-        (RecoveryUnitOutcome::NoProgress, NOW + 20),
-        (RecoveryUnitOutcome::Refused, NOW + 30),
+        (Outcome::NothingOwed, NOW + 10),
+        (Outcome::NoProgress, NOW + 20),
+        (Outcome::Refused, NOW + 30),
     ] {
         let still = settle(&app, &route, RELAY, outcome, at);
         assert_eq!(still.state, broken.state, "{outcome:?}");
         assert_eq!(still.park, broken.park, "{outcome:?}");
-        assert_eq!(
-            app.recovery_unit_spans(&route, RELAY).unwrap(),
-            spans,
-            "{outcome:?}"
-        );
+        assert_eq!(unit_spans(&app, &route), spans, "{outcome:?}");
     }
 }
 
@@ -289,13 +397,13 @@ fn units_and_spans_store_their_codes_by_value() {
         owing(&app, route, NOW - 1_000, (NOW - 1_000, NOW - 501));
     }
     break_unit(&app, &routes[0], NOW);
-    settle(&app, &routes[1], RELAY, RecoveryUnitOutcome::Refused, NOW);
+    settle(&app, &routes[1], RELAY, Outcome::Refused, NOW);
     break_unit(&app, &routes[2], NOW);
     app.retire_route_park_as_converted(&routes[2]);
     break_unit(&app, &routes[3], NOW);
     app.retire_gone_recovery_units(&routes[3], None, NOW)
         .unwrap();
-    settle(&app, &routes[4], RELAY, RecoveryUnitOutcome::Advanced, NOW);
+    settle(&app, &routes[4], RELAY, Outcome::Advanced, NOW);
     let conn = storage.lock().unwrap();
     let stored: Vec<_> = routes
         .iter()
@@ -340,18 +448,15 @@ fn units_and_spans_store_their_codes_by_value() {
 /// budget's last one breaks the unit and parks what it still owes.
 #[test]
 fn no_progress_backs_off_doubling_and_breaks_at_the_budget() {
-    let storage = SqliteAccountStorage::in_memory().unwrap();
-    let app = storage.app_storage();
-    let route = group(1);
-    owing(&app, &route, NOW - 1_000, (NOW - 1_000, NOW - 501));
+    let (app, route) = partially_covered_route();
     let mut waits = Vec::new();
     for _ in 1..POLICY.break_after_no_progress {
-        let backing_off = settle(&app, &route, RELAY, RecoveryUnitOutcome::NoProgress, NOW);
+        let backing_off = settle(&app, &route, RELAY, Outcome::NoProgress, NOW);
         assert_eq!(backing_off.state, RecoveryUnitState::Active);
         waits.push(backing_off.next_attempt_at_seconds - NOW);
     }
     assert_eq!(waits, vec![30, 60, 120, 240, 480]);
-    let broken = settle(&app, &route, RELAY, RecoveryUnitOutcome::NoProgress, NOW);
+    let broken = settle(&app, &route, RELAY, Outcome::NoProgress, NOW);
     assert_eq!(
         broken.state,
         RecoveryUnitState::Broken(RecoveryUnitBreak::NoProgress)
@@ -364,16 +469,11 @@ fn no_progress_backs_off_doubling_and_breaks_at_the_budget() {
         })
     );
     assert_eq!(
-        app.recovery_unit_spans(&route, RELAY).unwrap(),
-        vec![RecoveryUnitSpan {
-            range: range(NOW - 500, NOW),
-            retired: None
-        }]
+        unit_spans(&app, &route),
+        vec![parked_span(range(NOW - 500, NOW))]
     );
     assert!(
-        app.recovery_unit_debt(&route, RELAY, NOW)
-            .unwrap()
-            .is_empty(),
+        debt(&app, &route, NOW).is_empty(),
         "parked debt is not pursued"
     );
 }
@@ -384,24 +484,17 @@ fn no_progress_backs_off_doubling_and_breaks_at_the_budget() {
 /// recovery answer ends it.
 #[test]
 fn unreachable_waits_and_cools_the_relay_after_three() {
-    let storage = SqliteAccountStorage::in_memory().unwrap();
-    let app = storage.app_storage();
+    let app = in_memory();
     let route = group(1);
     for _ in 0..2 {
-        let waiting = settle(&app, &route, RELAY, RecoveryUnitOutcome::Unreachable, NOW);
+        let waiting = settle(&app, &route, RELAY, Outcome::Unreachable, NOW);
         assert_eq!(waiting.no_progress, 0);
         assert_eq!(waiting.next_attempt_at_seconds, NOW + 30);
     }
     assert_eq!(health(&app, RELAY).cooldown, None);
-    settle(&app, &route, RELAY, RecoveryUnitOutcome::Unreachable, NOW);
+    settle(&app, &route, RELAY, Outcome::Unreachable, NOW);
     assert_eq!(health(&app, RELAY).cooldown, Some((NOW, NOW + 60)));
-    settle(
-        &app,
-        &route,
-        RELAY,
-        RecoveryUnitOutcome::Unreachable,
-        NOW + 60,
-    );
+    settle(&app, &route, RELAY, Outcome::Unreachable, NOW + 60);
     let cooled = health(&app, RELAY);
     assert_eq!(cooled.unreachable_streak, 4);
     assert_eq!(
@@ -413,59 +506,23 @@ fn unreachable_waits_and_cools_the_relay_after_three() {
     // A bare reconnect notification reports the active cooldown spell without
     // wiping unreachable_streak, cooldown_step, or the active cooldown until a
     // recovery attempt actually answers.
-    assert_eq!(
-        app.record_recovery_relay_reconnected(RELAY, &POLICY, NOW + 60)
-            .unwrap(),
-        Some(NOW)
-    );
+    assert_eq!(reconnect(&app, NOW + 60), Some(NOW));
     let reconnected = health(&app, RELAY);
-    assert_eq!(
-        (
-            reconnected.unreachable_streak,
-            reconnected.cooldown_step,
-            reconnected.cooldown
-        ),
-        (4, 2, Some((NOW, NOW + 180)))
-    );
+    assert_eq!(cooldown_state(&reconnected), (4, 2, Some((NOW, NOW + 180))));
     // A second reconnect flap still sees the same active spell and does not
     // reset backoff; an Unreachable probe continues doubling the cooldown.
-    assert_eq!(
-        app.record_recovery_relay_reconnected(RELAY, &POLICY, NOW + 65)
-            .unwrap(),
-        Some(NOW)
-    );
-    settle(
-        &app,
-        &route,
-        RELAY,
-        RecoveryUnitOutcome::Unreachable,
-        NOW + 65,
-    );
+    assert_eq!(reconnect(&app, NOW + 65), Some(NOW));
+    settle(&app, &route, RELAY, Outcome::Unreachable, NOW + 65);
     let doubled = health(&app, RELAY);
     assert_eq!(
-        (
-            doubled.unreachable_streak,
-            doubled.cooldown_step,
-            doubled.cooldown
-        ),
+        cooldown_state(&doubled),
         (5, 3, Some((NOW, NOW + 65 + 240)))
     );
     // Once a probe actually answers, the streak, step, and cooldown all reset.
-    settle(&app, &route, RELAY, RecoveryUnitOutcome::Advanced, NOW + 70);
+    settle(&app, &route, RELAY, Outcome::Advanced, NOW + 70);
     let answered = health(&app, RELAY);
-    assert_eq!(
-        (
-            answered.unreachable_streak,
-            answered.cooldown_step,
-            answered.cooldown
-        ),
-        (0, 0, None)
-    );
-    assert_eq!(
-        app.record_recovery_relay_reconnected(RELAY, &POLICY, NOW + 70)
-            .unwrap(),
-        None
-    );
+    assert_eq!(cooldown_state(&answered), (0, 0, None));
+    assert_eq!(reconnect(&app, NOW + 70), None);
 }
 
 /// Reconnecting a relay clears unreachable retry waits on that relay for
@@ -475,8 +532,7 @@ fn unreachable_waits_and_cools_the_relay_after_three() {
 /// relays untouched.
 #[test]
 fn reconnect_clears_unreachable_unit_waits_but_keeps_broken_probes() {
-    let storage = SqliteAccountStorage::in_memory().unwrap();
-    let app = storage.app_storage();
+    let app = in_memory();
     let (active, retired, probing, parked, other) =
         (group(1), group(2), group(3), group(4), group(5));
     for route in [&retired, &probing, &parked] {
@@ -487,14 +543,8 @@ fn reconnect_clears_unreachable_unit_waits_but_keeps_broken_probes() {
     // `next_attempt_at_seconds = NOW + 60`), never unreachable.
     break_unit(&app, &retired, NOW);
     app.retire_route_park_as_converted(&retired);
-    settle(
-        &app,
-        &retired,
-        RELAY,
-        RecoveryUnitOutcome::NoProgress,
-        NOW - 30,
-    );
-    settle(&app, &retired, RELAY, RecoveryUnitOutcome::NoProgress, NOW);
+    settle(&app, &retired, RELAY, Outcome::NoProgress, NOW - 30);
+    settle(&app, &retired, RELAY, Outcome::NoProgress, NOW);
     assert_eq!(
         unit(&app, &retired, RELAY).next_attempt_at_seconds,
         NOW + 60
@@ -502,16 +552,11 @@ fn reconnect_clears_unreachable_unit_waits_but_keeps_broken_probes() {
 
     // Broken unit holding an armed probe.
     break_unit(&app, &probing, NOW);
-    app.uncover_recovery_coverage(
-        std::slice::from_ref(&probing),
-        NOW - 700,
-        crate::CopyFloorReason::Loss,
-    )
-    .unwrap();
+    lose(&app, &probing, NOW - 700);
     assert!(unit(&app, &probing, RELAY).probe);
 
     // Broken unit parked waiting for its timed probe (`probe = 0`).
-    let parked_before = settle(&app, &parked, RELAY, RecoveryUnitOutcome::Refused, NOW);
+    let parked_before = settle(&app, &parked, RELAY, Outcome::Refused, NOW);
     assert_eq!(
         (
             parked_before.state,
@@ -526,13 +571,13 @@ fn reconnect_clears_unreachable_unit_waits_but_keeps_broken_probes() {
     );
 
     // Unrelated relay unit waiting on its own unreachable retry.
-    settle(&app, &other, OTHER, RecoveryUnitOutcome::Unreachable, NOW);
+    settle(&app, &other, OTHER, Outcome::Unreachable, NOW);
     assert_eq!(unit(&app, &other, OTHER).next_attempt_at_seconds, NOW + 30);
 
     // A single unreachable attempt on `RELAY` (no cooldown yet) sets a 30s
     // per-unit wait. Reconnecting clears it immediately without disturbing the
     // retired unit's 60s NoProgress backoff, the parked broken unit, or `OTHER`.
-    settle(&app, &active, RELAY, RecoveryUnitOutcome::Unreachable, NOW);
+    settle(&app, &active, RELAY, Outcome::Unreachable, NOW);
     assert_eq!(
         (
             health(&app, RELAY).unreachable_streak,
@@ -541,31 +586,17 @@ fn reconnect_clears_unreachable_unit_waits_but_keeps_broken_probes() {
         ),
         (1, None, NOW + 30)
     );
-    assert_eq!(
-        app.record_recovery_relay_reconnected(RELAY, &POLICY, NOW + 5)
-            .unwrap(),
-        None
-    );
+    assert_eq!(reconnect(&app, NOW + 5), None);
     // Unreachable streak stays intact until a recovery attempt actually answers.
     assert_eq!(health(&app, RELAY).unreachable_streak, 1);
     let active_after = unit(&app, &active, RELAY);
     assert_eq!(
-        (
-            active_after.state,
-            active_after.no_progress,
-            active_after.backoff_step,
-            active_after.next_attempt_at_seconds,
-        ),
+        retry_state(&active_after),
         (RecoveryUnitState::Active, 0, 0, 0)
     );
     let retired_after = unit(&app, &retired, RELAY);
     assert_eq!(
-        (
-            retired_after.state,
-            retired_after.no_progress,
-            retired_after.backoff_step,
-            retired_after.next_attempt_at_seconds,
-        ),
+        retry_state(&retired_after),
         (RecoveryUnitState::Retired, 2, 2, NOW + 60)
     );
     assert!(unit(&app, &parked, RELAY) == parked_before);
@@ -575,20 +606,8 @@ fn reconnect_clears_unreachable_unit_waits_but_keeps_broken_probes() {
     // probing broken units re-park under the finite probe budget (so a
     // permanently unreachable relay cannot spin past `max_broken_probes`, and
     // reconnect preserves their growing timed-probe schedule).
-    settle(
-        &app,
-        &retired,
-        RELAY,
-        RecoveryUnitOutcome::Unreachable,
-        NOW + 60,
-    );
-    settle(
-        &app,
-        &probing,
-        RELAY,
-        RecoveryUnitOutcome::Unreachable,
-        NOW + 60,
-    );
+    settle(&app, &retired, RELAY, Outcome::Unreachable, NOW + 60);
+    settle(&app, &probing, RELAY, Outcome::Unreachable, NOW + 60);
     assert_eq!(
         unit(&app, &retired, RELAY).next_attempt_at_seconds,
         NOW + 90
@@ -606,20 +625,11 @@ fn reconnect_clears_unreachable_unit_waits_but_keeps_broken_probes() {
     // reports that active cooldown spell without wiping it while still
     // clearing the retired unit's short unreachable wait and leaving the
     // re-parked broken probe schedule intact.
-    assert_eq!(
-        app.record_recovery_relay_reconnected(RELAY, &POLICY, NOW + 65)
-            .unwrap(),
-        Some(NOW + 60)
-    );
+    assert_eq!(reconnect(&app, NOW + 65), Some(NOW + 60));
     assert_eq!(health(&app, RELAY).unreachable_streak, 3);
     let retired_after = unit(&app, &retired, RELAY);
     assert_eq!(
-        (
-            retired_after.state,
-            retired_after.no_progress,
-            retired_after.backoff_step,
-            retired_after.next_attempt_at_seconds,
-        ),
+        retry_state(&retired_after),
         (RecoveryUnitState::Retired, 2, 2, 0)
     );
     let probing_after = unit(&app, &probing, RELAY);
@@ -655,8 +665,7 @@ fn reconnect_clears_unreachable_unit_waits_but_keeps_broken_probes() {
 /// A shorter spell and other relays' passes are left alone.
 #[test]
 fn a_long_cooldown_makes_the_relays_rechecks_due_as_it_ends() {
-    let storage = SqliteAccountStorage::in_memory().unwrap();
-    let app = storage.app_storage();
+    let app = in_memory();
     let (first, second, older_in_progress, newer_in_progress, already_due, overdue) =
         (group(1), group(2), group(3), group(4), group(5), group(6));
     let finished = |app: &SqliteAppStorage, route, relay, at| {
@@ -670,7 +679,7 @@ fn a_long_cooldown_makes_the_relays_rechecks_due_as_it_ends() {
     };
     let cool = |app: &SqliteAppStorage, at| {
         for _ in 0..3 {
-            settle(app, &first, RELAY, RecoveryUnitOutcome::Unreachable, at);
+            settle(app, &first, RELAY, Outcome::Unreachable, at);
         }
     };
     let pass = |app: &SqliteAppStorage, route, relay| {
@@ -688,13 +697,7 @@ fn a_long_cooldown_makes_the_relays_rechecks_due_as_it_ends() {
     // A short spell ended by an answer changes no pass.
     finished(&app, &second, RELAY, NOW);
     cool(&app, NOW);
-    settle(
-        &app,
-        &first,
-        RELAY,
-        RecoveryUnitOutcome::NoProgress,
-        NOW + 3_600,
-    );
+    settle(&app, &first, RELAY, Outcome::NoProgress, NOW + 3_600);
     assert_eq!(pass(&app, &second, RELAY), done(NOW));
 
     // A long one ended by a re-check's answer scopes not-yet-overdue completed
@@ -726,13 +729,7 @@ fn a_long_cooldown_makes_the_relays_rechecks_due_as_it_ends() {
     let due_rev_before = unit(&app, &already_due, RELAY).recheck.revision;
 
     cool(&app, spell_since);
-    settle_recheck(
-        &app,
-        &first,
-        RELAY,
-        RecoveryUnitOutcome::Advanced,
-        spell_end,
-    );
+    settle_recheck(&app, &first, RELAY, Outcome::Advanced, spell_end);
     assert_eq!(pass(&app, &second, RELAY), scoped(spell_since, spell_since));
     assert_eq!(pass(&app, &first, RELAY), scoped(spell_since, spell_since));
     assert_eq!(
@@ -812,8 +809,7 @@ fn a_long_cooldown_makes_the_relays_rechecks_due_as_it_ends() {
     finished(&app, &second, RELAY, second_since);
     cool(&app, second_since);
     assert_eq!(
-        app.record_recovery_relay_reconnected(RELAY, &POLICY, second_since + 3_601)
-            .unwrap(),
+        reconnect(&app, second_since + 3_601),
         Some(second_since),
         "expired cooldown still reports its continuous outage spell until an answer clears it"
     );
@@ -822,13 +818,7 @@ fn a_long_cooldown_makes_the_relays_rechecks_due_as_it_ends() {
         done(second_since),
         "bare reconnect alone must not end the spell before an answer"
     );
-    settle(
-        &app,
-        &first,
-        RELAY,
-        RecoveryUnitOutcome::Advanced,
-        second_since + 3_601,
-    );
+    settle(&app, &first, RELAY, Outcome::Advanced, second_since + 3_601);
     assert_eq!(
         pass(&app, &second, RELAY),
         scoped(second_since, second_since)
@@ -840,8 +830,7 @@ fn a_long_cooldown_makes_the_relays_rechecks_due_as_it_ends() {
 /// the revision it began on, is refused, and the pass runs again.
 #[test]
 fn a_recheck_request_outlives_the_quantum_it_interrupts() {
-    let storage = SqliteAccountStorage::in_memory().unwrap();
-    let app = storage.app_storage();
+    let app = in_memory();
     let route = group(1);
     app.begin_recovery_unit_attempt(&route, RELAY, None, NOW)
         .unwrap();
@@ -883,52 +872,30 @@ fn a_recheck_request_outlives_the_quantum_it_interrupts() {
 /// park. Loss on another route earns nothing.
 #[test]
 fn new_loss_over_a_park_earns_one_probe() {
-    let storage = SqliteAccountStorage::in_memory().unwrap();
-    let app = storage.app_storage();
-    let route = group(1);
-    owing(&app, &route, NOW - 1_000, (NOW - 1_000, NOW - 501));
+    let (app, route) = partially_covered_route();
     let park = break_unit(&app, &route, NOW).park.unwrap();
     app.uncover_recovery_coverage(&[group(2)], NOW - 800, crate::CopyFloorReason::Loss)
         .unwrap();
     assert!(!unit(&app, &route, RELAY).probe, "another route's loss");
-    app.uncover_recovery_coverage(
-        std::slice::from_ref(&route),
-        NOW - 700,
-        crate::CopyFloorReason::Loss,
-    )
-    .unwrap();
+    lose(&app, &route, NOW - 700);
     assert!(unit(&app, &route, RELAY).probe);
     assert_eq!(
-        app.recovery_unit_debt(&route, RELAY, NOW).unwrap(),
+        debt(&app, &route, NOW),
         vec![range(NOW - 700, NOW)],
         "a probe owes its park and the new loss"
     );
-    let reparked = settle(
-        &app,
-        &route,
-        RELAY,
-        RecoveryUnitOutcome::NoProgress,
-        NOW + 10,
-    );
+    let reparked = settle(&app, &route, RELAY, Outcome::NoProgress, NOW + 10);
     assert!(!reparked.probe);
     assert_eq!(reparked.park, Some(park), "the notice keeps its identity");
     assert_eq!(
-        app.recovery_unit_spans(&route, RELAY).unwrap(),
-        vec![RecoveryUnitSpan {
-            range: range(NOW - 700, NOW + 10),
-            retired: None
-        }]
+        unit_spans(&app, &route),
+        vec![parked_span(range(NOW - 700, NOW + 10))]
     );
-    app.uncover_recovery_coverage(
-        std::slice::from_ref(&route),
-        NOW - 600,
-        crate::CopyFloorReason::Loss,
-    )
-    .unwrap();
-    let cleared = settle(&app, &route, RELAY, RecoveryUnitOutcome::Advanced, NOW + 20);
+    lose(&app, &route, NOW - 600);
+    let cleared = settle(&app, &route, RELAY, Outcome::Advanced, NOW + 20);
     assert_eq!(cleared.state, RecoveryUnitState::Active);
     assert_eq!(cleared.park, None);
-    assert!(app.recovery_unit_spans(&route, RELAY).unwrap().is_empty());
+    assert!(unit_spans(&app, &route).is_empty());
 }
 
 /// One look at the ledger reads every unit's debt as one read per unit
@@ -936,19 +903,13 @@ fn new_loss_over_a_park_earns_one_probe() {
 /// below the goal, with each unit's state as its own read finds it.
 #[test]
 fn one_look_reads_each_units_debt_as_its_own_read_does() {
-    let storage = SqliteAccountStorage::in_memory().unwrap();
-    let app = storage.app_storage();
+    let app = in_memory();
     let (probing, parked, no_goal, ahead) = (group(1), group(2), group(3), group(4));
     for route in [&probing, &parked] {
         owing(&app, route, NOW - 1_000, (NOW - 1_000, NOW - 501));
         break_unit(&app, route, NOW);
     }
-    app.uncover_recovery_coverage(
-        std::slice::from_ref(&probing),
-        NOW - 700,
-        crate::CopyFloorReason::Loss,
-    )
-    .unwrap();
+    lose(&app, &probing, NOW - 700);
     owing(&app, &ahead, NOW - 100, (NOW - 100, NOW - 100));
     let units = [
         (&probing, RELAY, NOW),
@@ -987,8 +948,7 @@ fn one_look_reads_each_units_debt_as_its_own_read_does() {
 /// excluding parked spans, and returning zero for empty or inverted windows.
 #[test]
 fn one_look_reads_each_units_recheck_owed_seconds() {
-    let storage = SqliteAccountStorage::in_memory().unwrap();
-    let app = storage.app_storage();
+    let app = in_memory();
     let (mixed, parked_only, untouched) = (group(1), group(2), group(3));
 
     // `mixed`: retire [NOW - 700, NOW] and cover [NOW - 1_000, NOW - 600],
@@ -1020,8 +980,7 @@ fn one_look_reads_each_units_recheck_owed_seconds() {
 /// stay as they were. No account-wide revision or pacing couples them.
 #[test]
 fn a_routed_loss_leaves_other_routes_coverage_and_budgets_alone() {
-    let storage = SqliteAccountStorage::in_memory().unwrap();
-    let app = storage.app_storage();
+    let app = in_memory();
     app.ensure_account_projection("alice").unwrap();
     let (lost, kept) = (group(1), group(2));
     for route in [&lost, &kept] {
@@ -1043,8 +1002,8 @@ fn a_routed_loss_leaves_other_routes_coverage_and_budgets_alone() {
             .collect::<Vec<_>>();
         (
             unit(&app, route, RELAY),
-            app.recovery_unit_spans(route, RELAY).unwrap(),
-            app.recovery_unit_debt(route, RELAY, NOW).unwrap(),
+            unit_spans(&app, route),
+            debt(&app, route, NOW),
             app.recovery_coverage_goal(route).unwrap(),
             covered,
         )
@@ -1067,10 +1026,7 @@ fn a_routed_loss_leaves_other_routes_coverage_and_budgets_alone() {
         unit(&app, &lost, RELAY).probe,
         "the lost route earns a probe"
     );
-    assert_eq!(
-        app.recovery_unit_debt(&lost, RELAY, NOW).unwrap(),
-        vec![range(NOW - 700, NOW)]
-    );
+    assert_eq!(debt(&app, &lost, NOW), vec![range(NOW - 700, NOW)]);
     assert!(
         standing(&kept) == kept_before,
         "another route's coverage and unit are untouched"
@@ -1082,12 +1038,9 @@ fn a_routed_loss_leaves_other_routes_coverage_and_budgets_alone() {
 /// is left as it is.
 #[test]
 fn a_relay_added_rearms_its_unit_fully() {
-    let storage = SqliteAccountStorage::in_memory().unwrap();
-    let app = storage.app_storage();
-    let route = group(1);
-    owing(&app, &route, NOW - 1_000, (NOW - 1_000, NOW - 501));
+    let (app, route) = partially_covered_route();
     break_unit(&app, &route, NOW);
-    settle(&app, &route, OTHER, RecoveryUnitOutcome::NoProgress, NOW);
+    settle(&app, &route, OTHER, Outcome::NoProgress, NOW);
     assert!(app.rearm_recovery_unit(&route, RELAY).unwrap());
     assert!(!app.rearm_recovery_unit(&route, OTHER).unwrap());
     let rearmed = unit(&app, &route, RELAY);
@@ -1096,10 +1049,7 @@ fn a_relay_added_rearms_its_unit_fully() {
         (RecoveryUnitState::Active, 0, None)
     );
     assert_eq!(unit(&app, &route, OTHER).no_progress, 1);
-    assert_eq!(
-        app.recovery_unit_debt(&route, RELAY, NOW).unwrap(),
-        vec![range(NOW - 500, NOW)]
-    );
+    assert_eq!(debt(&app, &route, NOW), vec![range(NOW - 500, NOW)]);
 }
 
 /// A known caps read re-arms a broken unit planned with different or unknown
@@ -1107,8 +1057,7 @@ fn a_relay_added_rearms_its_unit_fully() {
 /// again.
 #[test]
 fn caps_changes_rearm_and_unknown_reads_do_not() {
-    let storage = SqliteAccountStorage::in_memory().unwrap();
-    let app = storage.app_storage();
+    let app = in_memory();
     let (planned, unknown) = (group(1), group(2));
     let caps = RecoveryRelayCaps {
         max_limit: Some(500),
@@ -1117,30 +1066,19 @@ fn caps_changes_rearm_and_unknown_reads_do_not() {
     for _ in 0..POLICY.break_after_no_progress {
         app.begin_recovery_unit_attempt(&planned, RELAY, Some(caps), NOW)
             .unwrap();
-        app.settle_recovery_unit(
-            &planned,
-            RELAY,
-            RecoveryUnitOutcome::NoProgress,
-            &POLICY,
-            NOW,
-        )
-        .unwrap();
+        app.settle_recovery_unit(&planned, RELAY, Outcome::NoProgress, &POLICY, NOW)
+            .unwrap();
     }
-    settle(&app, &unknown, RELAY, RecoveryUnitOutcome::Refused, NOW);
-    assert_eq!(app.record_recovery_relay_caps(RELAY, None, NOW).unwrap(), 0);
+    settle(&app, &unknown, RELAY, Outcome::Refused, NOW);
+    assert_eq!(record_caps(&app, None, NOW), 0);
     assert_eq!(health(&app, RELAY).caps, None);
     assert_eq!(
-        app.record_recovery_relay_caps(RELAY, Some(caps), NOW)
-            .unwrap(),
+        record_caps(&app, Some(caps), NOW),
         1,
         "only the unit planned without caps"
     );
     assert_eq!(unit(&app, &unknown, RELAY).state, RecoveryUnitState::Active);
-    assert_eq!(
-        app.record_recovery_relay_caps(RELAY, None, NOW + 1)
-            .unwrap(),
-        0
-    );
+    assert_eq!(record_caps(&app, None, NOW + 1), 0);
     assert_eq!(
         health(&app, RELAY).caps,
         Some(caps),
@@ -1151,8 +1089,7 @@ fn caps_changes_rearm_and_unknown_reads_do_not() {
         ..caps
     };
     assert_eq!(
-        app.record_recovery_relay_caps(RELAY, Some(negentropy), NOW + 2)
-            .unwrap(),
+        record_caps(&app, Some(negentropy), NOW + 2),
         1,
         "negentropy support appeared"
     );
@@ -1164,8 +1101,7 @@ fn caps_changes_rearm_and_unknown_reads_do_not() {
 /// re-check due.
 #[test]
 fn explicit_repair_rearms_everything() {
-    let storage = SqliteAccountStorage::in_memory().unwrap();
-    let app = storage.app_storage();
+    let app = in_memory();
     let (parked, retired, backing_off) = (group(1), group(2), group(3));
     for route in [&parked, &retired] {
         owing(&app, route, NOW - 1_000, (NOW - 1_000, NOW - 501));
@@ -1175,23 +1111,11 @@ fn explicit_repair_rearms_everything() {
     }
     app.retire_route_park_as_converted(&retired);
     owing(&app, &backing_off, NOW - 1_000, (NOW - 1_000, NOW - 501));
-    let before = settle(
-        &app,
-        &backing_off,
-        RELAY,
-        RecoveryUnitOutcome::NoProgress,
-        NOW,
-    );
+    let before = settle(&app, &backing_off, RELAY, Outcome::NoProgress, NOW);
     assert!(before.next_attempt_at_seconds > NOW);
     // A rate limit elsewhere cools the relay; the repair leaves the cooldown
     // and the account's budget as they are.
-    settle(
-        &app,
-        &group(4),
-        RELAY,
-        RecoveryUnitOutcome::RateLimited,
-        NOW,
-    );
+    settle(&app, &group(4), RELAY, Outcome::RateLimited, NOW);
     let (relay_before, usage_before) = (
         health(&app, RELAY),
         app.recovery_account_usage(NOW).unwrap(),
@@ -1202,12 +1126,7 @@ fn explicit_repair_rearms_everything() {
     assert_eq!(app.recovery_account_usage(NOW).unwrap(), usage_before);
     let due = unit(&app, &backing_off, RELAY);
     assert_eq!(
-        (
-            due.state,
-            due.no_progress,
-            due.backoff_step,
-            due.next_attempt_at_seconds
-        ),
+        retry_state(&due),
         (RecoveryUnitState::Active, 0, 0, 0),
         "an active unit backing off is due again"
     );
@@ -1224,11 +1143,8 @@ fn explicit_repair_rearms_everything() {
                 ..RecoveryRecheckPass::default()
             }
         );
-        assert!(app.recovery_unit_spans(route, RELAY).unwrap().is_empty());
-        assert_eq!(
-            app.recovery_unit_debt(route, RELAY, NOW).unwrap(),
-            vec![range(NOW - 500, NOW)]
-        );
+        assert!(unit_spans(&app, route).is_empty());
+        assert_eq!(debt(&app, route, NOW), vec![range(NOW - 500, NOW)]);
     }
 }
 
@@ -1236,8 +1152,7 @@ fn explicit_repair_rearms_everything() {
 /// rolled off.
 #[test]
 fn the_account_breaker_pauses_until_the_hour_rolls() {
-    let storage = SqliteAccountStorage::in_memory().unwrap();
-    let app = storage.app_storage();
+    let app = in_memory();
     let route = group(1);
     let attempts = RecoveryUnitPolicy {
         max_attempts_per_hour: 3,
@@ -1284,8 +1199,7 @@ fn the_account_breaker_pauses_until_the_hour_rolls() {
 /// cover, whoever else covers it.
 #[test]
 fn the_cursor_is_the_first_second_the_relay_leaves_uncovered() {
-    let storage = SqliteAccountStorage::in_memory().unwrap();
-    let app = storage.app_storage();
+    let app = in_memory();
     let route = group(1);
     owing(&app, &route, 100, (100, 199));
     cover(&app, &route, OTHER, (200, 300));
@@ -1311,9 +1225,7 @@ fn the_cursor_is_the_first_second_the_relay_leaves_uncovered() {
 /// an unknown read nor the same caps again do.
 #[test]
 fn only_an_answer_or_new_caps_change_saturation() {
-    use RecoveryUnitOutcome as Outcome;
-    let storage = SqliteAccountStorage::in_memory().unwrap();
-    let app = storage.app_storage();
+    let app = in_memory();
     let route = group(1);
     let caps = RecoveryRelayCaps {
         max_limit: None,
@@ -1336,16 +1248,14 @@ fn only_an_answer_or_new_caps_change_saturation() {
     assert_eq!(settle(Outcome::Advanced, None), None);
 
     assert_eq!(settle(Outcome::NoProgress, second), second);
-    app.record_recovery_relay_caps(RELAY, None, NOW).unwrap();
-    app.record_recovery_relay_caps(RELAY, Some(caps), NOW)
-        .unwrap();
+    record_caps(&app, None, NOW);
+    record_caps(&app, Some(caps), NOW);
     assert_eq!(unit(&app, &route, RELAY).saturated_second, second);
     let negentropy = RecoveryRelayCaps {
         negentropy: true,
         ..caps
     };
-    app.record_recovery_relay_caps(RELAY, Some(negentropy), NOW)
-        .unwrap();
+    record_caps(&app, Some(negentropy), NOW);
     assert_eq!(unit(&app, &route, RELAY).saturated_second, None);
 }
 
@@ -1364,12 +1274,7 @@ fn state_survives_a_reopen() {
         let storage = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
         let app = storage.app_storage();
         // A remainder the prune parked, below every other route's goal.
-        app.widen_recovery_coverage_goals(
-            std::slice::from_ref(&overtaken),
-            NOW - 3_000,
-            crate::CopyFloorReason::Clamp,
-        )
-        .unwrap();
+        widen(&app, &overtaken, NOW - 3_000);
         app.prune_recovery_coverage(NOW - 2_000, &[(overtaken.clone(), vec![RELAY.to_owned()])])
             .unwrap();
         // A dismissed span and a route-gone span.
@@ -1387,28 +1292,27 @@ fn state_survives_a_reopen() {
             .unwrap();
         app.record_recovery_recheck(&route, RELAY, 0, NOW - 400, false, NOW)
             .unwrap();
-        app.record_recovery_relay_caps(RELAY, Some(caps), NOW)
-            .unwrap();
+        record_caps(&app, Some(caps), NOW);
         for _ in 0..POLICY.break_after_no_progress {
             app.begin_recovery_unit_attempt(&route, RELAY, Some(caps), NOW)
                 .unwrap();
             app.settle_recovery_unit_saturated(
                 &route,
                 RELAY,
-                RecoveryUnitOutcome::NoProgress,
+                Outcome::NoProgress,
                 Some(NOW - 500),
                 &POLICY,
                 NOW,
             )
             .unwrap();
         }
-        settle(&app, &route, OTHER, RecoveryUnitOutcome::RateLimited, NOW);
+        settle(&app, &route, OTHER, Outcome::RateLimited, NOW);
         let remainders = app.recovery_coverage_remainders().unwrap();
         assert_eq!(remainders.len(), 1);
         revisions.push(remainders[0].revision);
         let main = unit(&app, &route, RELAY);
         revisions.push(main.park.unwrap().revision);
-        let spans = [&dismissed, &gone].map(|route| app.recovery_unit_spans(route, RELAY).unwrap());
+        let spans = [&dismissed, &gone].map(|route| unit_spans(&app, route));
         assert!(spans.iter().all(|spans| !spans.is_empty()));
         let state = (
             main,
@@ -1444,19 +1348,16 @@ fn state_survives_a_reopen() {
     assert_eq!(health(&app, RELAY).caps, Some(caps));
     assert_eq!(app.recovery_account_usage(NOW).unwrap(), usage_before);
     assert_eq!(
-        [&dismissed, &gone].map(|route| app.recovery_unit_spans(route, RELAY).unwrap()),
+        [&dismissed, &gone].map(|route| unit_spans(&app, route)),
         spans_before
     );
     assert!(app.recovery_coverage_remainders().unwrap() == remainders_before);
     // The park counter is durable: a park made now is a new notice.
-    let fresh = settle(&app, &group(5), RELAY, RecoveryUnitOutcome::Refused, NOW);
+    let fresh = settle(&app, &group(5), RELAY, Outcome::Refused, NOW);
     assert!(fresh.park.unwrap().revision > highest);
     assert_eq!(
-        app.recovery_unit_spans(&route, RELAY).unwrap(),
-        vec![RecoveryUnitSpan {
-            range: range(NOW - 500, NOW),
-            retired: None
-        }]
+        unit_spans(&app, &route),
+        vec![parked_span(range(NOW - 500, NOW))]
     );
 }
 
@@ -1464,10 +1365,9 @@ fn state_survives_a_reopen() {
 /// ordered and must not overlap.
 #[test]
 fn fenced_ranges_are_listed_until_their_unit_drops_them() {
-    let storage = SqliteAccountStorage::in_memory().unwrap();
-    let app = storage.app_storage();
+    let app = in_memory();
     let (fenced, other) = (group(1), group(2));
-    settle(&app, &other, RELAY, RecoveryUnitOutcome::Advanced, NOW);
+    settle(&app, &other, RELAY, Outcome::Advanced, NOW);
     let kept = [range(NOW - 30, NOW - 20), range(NOW - 10, NOW - 5)];
     app.set_recovery_unit_fences(&fenced, OTHER, &kept).unwrap();
     assert_eq!(
@@ -1520,8 +1420,7 @@ fn remainder(
 /// dismissed ones do not.
 #[test]
 fn the_retention_prune_trims_spans_at_its_floor() {
-    let storage = SqliteAccountStorage::in_memory().unwrap();
-    let app = storage.app_storage();
+    let app = in_memory();
     let (parked, retired) = (group(1), group(2));
     for route in [&parked, &retired] {
         owing(&app, route, NOW - 1_000, (NOW - 1_000, NOW - 501));
@@ -1554,30 +1453,24 @@ fn the_retention_prune_trims_spans_at_its_floor() {
     );
     assert!(remainder(&app, &retired).is_none());
     assert_eq!(
-        app.recovery_unit_spans(&parked, RELAY).unwrap(),
-        vec![RecoveryUnitSpan {
-            range: range(NOW - 200, NOW),
-            retired: None
-        }]
+        unit_spans(&app, &parked),
+        vec![parked_span(range(NOW - 200, NOW))]
     );
     assert_eq!(
-        app.recovery_unit_spans(&retired, RELAY).unwrap(),
-        vec![RecoveryUnitSpan {
-            range: range(NOW - 200, NOW),
-            retired: Some(RecoverySpanRetirement::Dismissed),
-        }]
+        unit_spans(&app, &retired),
+        vec![dismissed_span(range(NOW - 200, NOW))]
     );
     assert_eq!(app.rearm_all_recovery_units().unwrap(), 2);
     for route in [&parked, &retired] {
         assert_eq!(
-            app.recovery_unit_debt(route, RELAY, NOW).unwrap(),
+            debt(&app, route, NOW),
             vec![range(NOW - 200, NOW)],
             "repair owes the window's part of every span"
         );
     }
     app.prune_recovery_coverage(NOW + 1, &routes).unwrap();
     for route in [&parked, &retired] {
-        assert!(app.recovery_unit_spans(route, RELAY).unwrap().is_empty());
+        assert!(unit_spans(&app, route).is_empty());
     }
     assert_eq!(
         remainder(&app, &parked).unwrap().range,
@@ -1596,16 +1489,10 @@ fn the_retention_prune_trims_spans_at_its_floor() {
 /// caller leaves out, or one every relay covers, parks nothing.
 #[test]
 fn the_retention_prune_parks_overtaken_debt() {
-    let storage = SqliteAccountStorage::in_memory().unwrap();
-    let app = storage.app_storage();
+    let app = in_memory();
     let (owed, covered, left_out, bare) = (group(1), group(2), group(3), group(4));
     for route in [&owed, &covered, &left_out, &bare] {
-        app.widen_recovery_coverage_goals(
-            std::slice::from_ref(route),
-            NOW - 1_000,
-            crate::CopyFloorReason::Clamp,
-        )
-        .unwrap();
+        widen(&app, route, NOW - 1_000);
     }
     cover(&app, &owed, RELAY, (NOW - 1_000, NOW - 701));
     cover(&app, &owed, RELAY, (NOW - 600, NOW));
@@ -1635,12 +1522,7 @@ fn the_retention_prune_parks_overtaken_debt() {
     // Coverage the prune keeps parks nothing more; new loss above it does.
     app.prune_recovery_coverage(NOW - 400, &routes).unwrap();
     assert!(remainder(&app, &owed).unwrap() == first);
-    app.uncover_recovery_coverage(
-        std::slice::from_ref(&owed),
-        NOW - 450,
-        crate::CopyFloorReason::Loss,
-    )
-    .unwrap();
+    lose(&app, &owed, NOW - 450);
     app.prune_recovery_coverage(NOW - 300, &routes).unwrap();
     let widened = remainder(&app, &owed).unwrap();
     assert_eq!(widened.range, range(NOW - 800, NOW - 301));
@@ -1651,24 +1533,13 @@ fn the_retention_prune_parks_overtaken_debt() {
 /// parks the rest at the next prune.
 #[test]
 fn loss_below_the_window_parks_the_rest() {
-    let storage = SqliteAccountStorage::in_memory().unwrap();
-    let app = storage.app_storage();
+    let app = in_memory();
     let (known, unknown) = (group(1), group(2));
     for route in [&known, &unknown] {
         owing(&app, route, NOW - 500, (NOW - 500, NOW));
     }
-    app.uncover_recovery_coverage(
-        std::slice::from_ref(&known),
-        NOW - 2_000,
-        crate::CopyFloorReason::Loss,
-    )
-    .unwrap();
-    app.uncover_recovery_coverage(
-        std::slice::from_ref(&unknown),
-        0,
-        crate::CopyFloorReason::Loss,
-    )
-    .unwrap();
+    lose(&app, &known, NOW - 2_000);
+    lose(&app, &unknown, 0);
     let routes = [
         (known.clone(), vec![RELAY.to_owned()]),
         (unknown.clone(), vec![RELAY.to_owned()]),
@@ -1683,10 +1554,7 @@ fn loss_below_the_window_parks_the_rest() {
         range(0, NOW - 501)
     );
     for route in [&known, &unknown] {
-        assert_eq!(
-            app.recovery_unit_debt(route, RELAY, NOW).unwrap(),
-            vec![range(NOW - 500, NOW)]
-        );
+        assert_eq!(debt(&app, route, NOW), vec![range(NOW - 500, NOW)]);
     }
 }
 
@@ -1701,7 +1569,7 @@ fn a_release_below_the_window_reopens_no_span() {
     owing(&app, &route, NOW - 1_000, (NOW - 1_000, NOW - 501));
     break_unit(&app, &route, NOW);
     app.retire_route_park_as_converted(&route);
-    let retired = app.recovery_unit_spans(&route, RELAY).unwrap();
+    let retired = unit_spans(&app, &route);
     storage
         .connection
         .with_transaction(|| {
@@ -1712,7 +1580,7 @@ fn a_release_below_the_window_reopens_no_span() {
         unit(&app, &route, RELAY).state,
         RecoveryUnitState::Retired
     ));
-    assert!(app.recovery_unit_spans(&route, RELAY).unwrap() == retired);
+    assert!(unit_spans(&app, &route) == retired);
     assert_eq!(
         app.recovery_coverage_goal(&route).unwrap(),
         Some(NOW - 1_000)
@@ -1725,16 +1593,10 @@ fn a_release_below_the_window_reopens_no_span() {
 /// not a remainder that was dismissed. Only new loss reopens it.
 #[test]
 fn a_goal_widened_back_below_the_settled_floor_parks_nothing_twice() {
-    let storage = SqliteAccountStorage::in_memory().unwrap();
-    let app = storage.app_storage();
+    let app = in_memory();
     let (partial, covered) = (group(1), group(2));
     for route in [&partial, &covered] {
-        app.uncover_recovery_coverage(
-            std::slice::from_ref(route),
-            NOW - 1_000,
-            crate::CopyFloorReason::Loss,
-        )
-        .unwrap();
+        lose(&app, route, NOW - 1_000);
     }
     cover(&app, &partial, RELAY, (NOW - 1_000, NOW - 801));
     cover(&app, &partial, RELAY, (NOW - 600, NOW));
@@ -1765,22 +1627,12 @@ fn a_goal_widened_back_below_the_settled_floor_parks_nothing_twice() {
     }
 
     app.retire_route_park_as_converted(&partial);
-    app.widen_recovery_coverage_goals(
-        std::slice::from_ref(&partial),
-        NOW - 1_000,
-        crate::CopyFloorReason::Clamp,
-    )
-    .unwrap();
+    widen(&app, &partial, NOW - 1_000);
     app.prune_recovery_coverage(NOW - 400, &routes).unwrap();
     assert!(remainder(&app, &partial).is_none(), "a dismissal sticks");
 
     // New loss from below the settled floor parks again, under a new notice.
-    app.uncover_recovery_coverage(
-        std::slice::from_ref(&partial),
-        NOW - 900,
-        crate::CopyFloorReason::Loss,
-    )
-    .unwrap();
+    lose(&app, &partial, NOW - 900);
     app.prune_recovery_coverage(NOW - 400, &routes).unwrap();
     let reopened = remainder(&app, &partial).unwrap();
     assert_eq!(reopened.range, range(NOW - 900, NOW - 401));
@@ -1791,23 +1643,12 @@ fn a_goal_widened_back_below_the_settled_floor_parks_nothing_twice() {
 /// is dropped once, and widening its goal back later parks none of it.
 #[test]
 fn a_route_left_out_stays_settled_when_its_goal_widens_back() {
-    let storage = SqliteAccountStorage::in_memory().unwrap();
-    let app = storage.app_storage();
+    let app = in_memory();
     let route = group(1);
-    app.uncover_recovery_coverage(
-        std::slice::from_ref(&route),
-        NOW - 1_000,
-        crate::CopyFloorReason::Loss,
-    )
-    .unwrap();
+    lose(&app, &route, NOW - 1_000);
     cover(&app, &route, RELAY, (NOW - 1_000, NOW));
     app.prune_recovery_coverage(NOW - 500, &[]).unwrap();
-    app.widen_recovery_coverage_goals(
-        std::slice::from_ref(&route),
-        NOW - 1_000,
-        crate::CopyFloorReason::Clamp,
-    )
-    .unwrap();
+    widen(&app, &route, NOW - 1_000);
     app.prune_recovery_coverage(NOW - 500, &[(route.clone(), vec![RELAY.to_owned()])])
         .unwrap();
     assert!(remainder(&app, &route).is_none());
@@ -1817,10 +1658,7 @@ fn a_route_left_out_stays_settled_when_its_goal_widens_back() {
 /// last parked part re-arms a broken unit and ends its notice.
 #[test]
 fn covering_the_whole_park_rearms_the_unit() {
-    let storage = SqliteAccountStorage::in_memory().unwrap();
-    let app = storage.app_storage();
-    let route = group(1);
-    owing(&app, &route, NOW - 1_000, (NOW - 1_000, NOW - 501));
+    let (app, route) = partially_covered_route();
     break_unit(&app, &route, NOW);
     cover(&app, &route, OTHER, (NOW - 500, NOW));
     assert!(
@@ -1832,11 +1670,8 @@ fn covering_the_whole_park_rearms_the_unit() {
     );
     cover(&app, &route, RELAY, (NOW - 500, NOW - 300));
     assert_eq!(
-        app.recovery_unit_spans(&route, RELAY).unwrap(),
-        vec![RecoveryUnitSpan {
-            range: range(NOW - 299, NOW),
-            retired: None
-        }]
+        unit_spans(&app, &route),
+        vec![parked_span(range(NOW - 299, NOW))]
     );
     assert_eq!(app.parked_recovery_routes().unwrap().len(), 1);
     cover(&app, &route, RELAY, (NOW - 299, NOW));
@@ -1845,7 +1680,7 @@ fn covering_the_whole_park_rearms_the_unit() {
         (rearmed.state, rearmed.park),
         (RecoveryUnitState::Active, None)
     );
-    assert!(app.recovery_unit_spans(&route, RELAY).unwrap().is_empty());
+    assert!(unit_spans(&app, &route).is_empty());
     assert!(app.parked_recovery_routes().unwrap().is_empty());
 }
 
@@ -1854,59 +1689,35 @@ fn covering_the_whole_park_rearms_the_unit() {
 /// retired spans stay retired.
 #[test]
 fn a_retired_unit_is_served_like_an_active_one() {
-    let storage = SqliteAccountStorage::in_memory().unwrap();
-    let app = storage.app_storage();
-    let route = group(1);
-    owing(&app, &route, NOW - 1_000, (NOW - 1_000, NOW - 501));
+    let (app, route) = partially_covered_route();
     let revision = break_unit(&app, &route, NOW).park.unwrap().revision;
     app.retire_route_park_as_converted(&route);
     let retired = unit(&app, &route, RELAY);
     assert_eq!((retired.no_progress, retired.backoff_step), (0, 0));
     assert_eq!(
-        app.recovery_unit_debt(&route, RELAY, NOW + 100).unwrap(),
+        debt(&app, &route, NOW + 100),
         vec![range(NOW + 1, NOW + 100)],
         "newer seconds are owed"
     );
-    let backing_off = settle(
-        &app,
-        &route,
-        RELAY,
-        RecoveryUnitOutcome::NoProgress,
-        NOW + 100,
-    );
+    let backing_off = settle(&app, &route, RELAY, Outcome::NoProgress, NOW + 100);
     assert_eq!(backing_off.state, RecoveryUnitState::Retired);
     assert_eq!(
         (backing_off.no_progress, backing_off.next_attempt_at_seconds),
         (1, NOW + 130)
     );
-    let advanced = settle(
-        &app,
-        &route,
-        RELAY,
-        RecoveryUnitOutcome::Advanced,
-        NOW + 130,
-    );
+    let advanced = settle(&app, &route, RELAY, Outcome::Advanced, NOW + 130);
     assert_eq!(advanced.state, RecoveryUnitState::Active);
     assert_eq!(
-        app.recovery_unit_spans(&route, RELAY).unwrap(),
-        vec![RecoveryUnitSpan {
-            range: range(NOW - 500, NOW),
-            retired: Some(RecoverySpanRetirement::Dismissed),
-        }]
+        unit_spans(&app, &route),
+        vec![dismissed_span(range(NOW - 500, NOW))]
     );
     let broken = break_unit(&app, &route, NOW + 200);
     assert!(broken.park.unwrap().revision > revision, "a new notice");
     assert_eq!(
-        app.recovery_unit_spans(&route, RELAY).unwrap(),
+        unit_spans(&app, &route),
         vec![
-            RecoveryUnitSpan {
-                range: range(NOW - 500, NOW),
-                retired: Some(RecoverySpanRetirement::Dismissed),
-            },
-            RecoveryUnitSpan {
-                range: range(NOW + 1, NOW + 200),
-                retired: None
-            },
+            dismissed_span(range(NOW - 500, NOW)),
+            parked_span(range(NOW + 1, NOW + 200)),
         ]
     );
 }
@@ -1916,31 +1727,25 @@ fn a_retired_unit_is_served_like_an_active_one() {
 /// and earns a probe.
 #[test]
 fn new_loss_reopens_retired_spans_in_any_state() {
-    let storage = SqliteAccountStorage::in_memory().unwrap();
-    let app = storage.app_storage();
+    let app = in_memory();
     let (active, broken, retired) = (group(1), group(2), group(3));
     for route in [&active, &broken] {
         owing(&app, route, NOW - 1_000, (NOW - 1_000, NOW - 501));
         break_unit(&app, route, NOW);
         app.retire_route_park_as_converted(route);
-        settle(&app, route, RELAY, RecoveryUnitOutcome::Advanced, NOW + 10);
+        settle(&app, route, RELAY, Outcome::Advanced, NOW + 10);
     }
     owing(&app, &retired, NOW - 1_000, (NOW - 1_000, NOW - 501));
     let dismissed = break_unit(&app, &retired, NOW).park.unwrap().revision;
     app.retire_route_park_as_converted(&retired);
     let revision = break_unit(&app, &broken, NOW + 20).park.unwrap().revision;
     for route in [&active, &broken, &retired] {
-        app.uncover_recovery_coverage(
-            std::slice::from_ref(route),
-            NOW - 300,
-            crate::CopyFloorReason::Loss,
-        )
-        .unwrap();
+        lose(&app, route, NOW - 300);
     }
     let still_active = unit(&app, &active, RELAY);
     assert_eq!(still_active.state, RecoveryUnitState::Active);
     assert_eq!(
-        app.recovery_unit_debt(&active, RELAY, NOW).unwrap(),
+        debt(&app, &active, NOW),
         vec![range(NOW - 300, NOW)],
         "the reopened seconds are ordinary debt"
     );
@@ -1948,16 +1753,10 @@ fn new_loss_reopens_retired_spans_in_any_state() {
     assert!(probing.probe);
     assert_eq!(probing.park.unwrap().revision, revision);
     assert_eq!(
-        app.recovery_unit_spans(&broken, RELAY).unwrap(),
+        unit_spans(&app, &broken),
         vec![
-            RecoveryUnitSpan {
-                range: range(NOW - 500, NOW - 301),
-                retired: Some(RecoverySpanRetirement::Dismissed),
-            },
-            RecoveryUnitSpan {
-                range: range(NOW - 300, NOW + 20),
-                retired: None,
-            },
+            dismissed_span(range(NOW - 500, NOW - 301)),
+            parked_span(range(NOW - 300, NOW + 20)),
         ],
         "the reopened seconds join the park"
     );
@@ -1971,53 +1770,32 @@ fn new_loss_reopens_retired_spans_in_any_state() {
     assert!(reopened.probe);
     assert!(reopened.park.unwrap().revision > dismissed, "a new park");
     assert_eq!(
-        app.recovery_unit_spans(&retired, RELAY).unwrap(),
+        unit_spans(&app, &retired),
         vec![
-            RecoveryUnitSpan {
-                range: range(NOW - 500, NOW - 301),
-                retired: Some(RecoverySpanRetirement::Dismissed),
-            },
-            RecoveryUnitSpan {
-                range: range(NOW - 300, NOW),
-                retired: None,
-            },
+            dismissed_span(range(NOW - 500, NOW - 301)),
+            parked_span(range(NOW - 300, NOW)),
         ]
     );
-    assert_eq!(
-        app.recovery_unit_debt(&retired, RELAY, NOW).unwrap(),
-        vec![range(NOW - 300, NOW)]
-    );
+    assert_eq!(debt(&app, &retired, NOW), vec![range(NOW - 300, NOW)]);
 }
 
 /// A failed or refused probe re-parks under the same revision, keeping its
 /// park and adding what else is owed now.
 #[test]
 fn a_failed_probe_re_parks_under_the_same_revision() {
-    let storage = SqliteAccountStorage::in_memory().unwrap();
-    let app = storage.app_storage();
-    for (byte, outcome) in [
-        (1, RecoveryUnitOutcome::NoProgress),
-        (2, RecoveryUnitOutcome::Refused),
-    ] {
+    let app = in_memory();
+    for (byte, outcome) in [(1, Outcome::NoProgress), (2, Outcome::Refused)] {
         let route = group(byte);
         owing(&app, &route, NOW - 1_000, (NOW - 1_000, NOW - 501));
         let park = break_unit(&app, &route, NOW).park.unwrap();
-        app.uncover_recovery_coverage(
-            std::slice::from_ref(&route),
-            NOW - 100,
-            crate::CopyFloorReason::Loss,
-        )
-        .unwrap();
+        lose(&app, &route, NOW - 100);
         assert!(unit(&app, &route, RELAY).probe);
         let reparked = settle(&app, &route, RELAY, outcome, NOW + 10);
         assert!(!reparked.probe);
         assert_eq!(reparked.park, Some(park), "the same revision");
         assert_eq!(
-            app.recovery_unit_spans(&route, RELAY).unwrap(),
-            vec![RecoveryUnitSpan {
-                range: range(NOW - 500, NOW + 10),
-                retired: None
-            }]
+            unit_spans(&app, &route),
+            vec![parked_span(range(NOW - 500, NOW + 10))]
         );
     }
 }
@@ -2028,11 +1806,8 @@ fn a_failed_probe_re_parks_under_the_same_revision() {
 /// one that advances re-arms the unit (mdk#3308).
 #[test]
 fn a_broken_unit_probes_on_a_growing_interval() {
-    let storage = SqliteAccountStorage::in_memory().unwrap();
-    let app = storage.app_storage();
-    let route = group(1);
-    owing(&app, &route, NOW - 1_000, (NOW - 1_000, NOW - 501));
-    let broken = settle(&app, &route, RELAY, RecoveryUnitOutcome::Refused, NOW);
+    let (app, route) = partially_covered_route();
+    let broken = settle(&app, &route, RELAY, Outcome::Refused, NOW);
     let park = broken.park.unwrap();
     let base = POLICY.probe_base_seconds;
     assert_eq!(
@@ -2040,36 +1815,25 @@ fn a_broken_unit_probes_on_a_growing_interval() {
         (false, NOW + base)
     );
     assert!(
-        app.recovery_unit_debt(&route, RELAY, NOW)
-            .unwrap()
-            .is_empty(),
+        debt(&app, &route, NOW).is_empty(),
         "the park is not owed between probes"
     );
 
     let mut at = NOW + base;
     let mut waits = Vec::new();
     for outcome in [
-        RecoveryUnitOutcome::Refused,
-        RecoveryUnitOutcome::NoProgress,
-        RecoveryUnitOutcome::Refused,
-        RecoveryUnitOutcome::Refused,
-        RecoveryUnitOutcome::Refused,
-        RecoveryUnitOutcome::Refused,
+        Outcome::Refused,
+        Outcome::NoProgress,
+        Outcome::Refused,
+        Outcome::Refused,
+        Outcome::Refused,
+        Outcome::Refused,
     ] {
-        assert_eq!(
-            app.arm_due_recovery_probes(at - 1, POLICY.max_broken_probes)
-                .unwrap(),
-            0,
-            "early"
-        );
-        assert_eq!(
-            app.arm_due_recovery_probes(at, POLICY.max_broken_probes)
-                .unwrap(),
-            1
-        );
+        assert_eq!(arm_probes(&app, at - 1), 0, "early");
+        assert_eq!(arm_probes(&app, at), 1);
         assert!(unit(&app, &route, RELAY).probe);
         assert_eq!(
-            app.recovery_unit_debt(&route, RELAY, at).unwrap(),
+            debt(&app, &route, at),
             vec![range(NOW - 500, at)],
             "a probe owes the park"
         );
@@ -2085,12 +1849,8 @@ fn a_broken_unit_probes_on_a_growing_interval() {
         "doubling from the base to the cap"
     );
 
-    assert_eq!(
-        app.arm_due_recovery_probes(at, POLICY.max_broken_probes)
-            .unwrap(),
-        1
-    );
-    let rearmed = settle(&app, &route, RELAY, RecoveryUnitOutcome::Advanced, at);
+    assert_eq!(arm_probes(&app, at), 1);
+    let rearmed = settle(&app, &route, RELAY, Outcome::Advanced, at);
     assert_eq!(
         (
             rearmed.state,
@@ -2107,31 +1867,21 @@ fn a_broken_unit_probes_on_a_growing_interval() {
 /// yet due and one probing for new loss are left as they are.
 #[test]
 fn arming_probes_touches_only_due_broken_units() {
-    let storage = SqliteAccountStorage::in_memory().unwrap();
-    let app = storage.app_storage();
+    let app = in_memory();
     let (due, early, probing, active) = (group(1), group(2), group(3), group(4));
     for route in [&due, &early, &probing, &active] {
         owing(&app, route, NOW - 1_000, (NOW - 1_000, NOW - 501));
     }
     let base = POLICY.probe_base_seconds;
-    settle(&app, &due, RELAY, RecoveryUnitOutcome::Refused, NOW);
-    settle(&app, &early, RELAY, RecoveryUnitOutcome::Refused, NOW + 1);
-    settle(&app, &probing, RELAY, RecoveryUnitOutcome::Refused, NOW);
-    app.uncover_recovery_coverage(
-        std::slice::from_ref(&probing),
-        NOW - 100,
-        crate::CopyFloorReason::Loss,
-    )
-    .unwrap();
+    settle(&app, &due, RELAY, Outcome::Refused, NOW);
+    settle(&app, &early, RELAY, Outcome::Refused, NOW + 1);
+    settle(&app, &probing, RELAY, Outcome::Refused, NOW);
+    lose(&app, &probing, NOW - 100);
     assert!(unit(&app, &probing, RELAY).probe, "new loss earned a probe");
-    settle(&app, &active, RELAY, RecoveryUnitOutcome::NoProgress, NOW);
+    settle(&app, &active, RELAY, Outcome::NoProgress, NOW);
     assert!(unit(&app, &active, RELAY).next_attempt_at_seconds <= NOW + base);
 
-    assert_eq!(
-        app.arm_due_recovery_probes(NOW + base, POLICY.max_broken_probes)
-            .unwrap(),
-        1
-    );
+    assert_eq!(arm_probes(&app, NOW + base), 1);
     assert!(unit(&app, &due, RELAY).probe);
     assert!(!unit(&app, &early, RELAY).probe);
     assert!(!unit(&app, &active, RELAY).probe);
@@ -2152,45 +1902,19 @@ fn arming_probes_touches_only_due_broken_units() {
 /// reach `max_broken_probes`.
 #[test]
 fn an_unanswered_probe_keeps_its_allowance() {
-    let storage = SqliteAccountStorage::in_memory().unwrap();
-    let app = storage.app_storage();
-    let route = group(1);
-    owing(&app, &route, NOW - 1_000, (NOW - 1_000, NOW - 501));
+    let (app, route) = partially_covered_route();
     let park = break_unit(&app, &route, NOW).park;
-    app.uncover_recovery_coverage(
-        std::slice::from_ref(&route),
-        NOW - 700,
-        crate::CopyFloorReason::Loss,
-    )
-    .unwrap();
-    let unanswered = settle(
-        &app,
-        &route,
-        RELAY,
-        RecoveryUnitOutcome::Unanswered,
-        NOW + 10,
-    );
+    lose(&app, &route, NOW - 700);
+    let unanswered = settle(&app, &route, RELAY, Outcome::Unanswered, NOW + 10);
     assert!(unanswered.probe);
     assert_eq!(unanswered.backoff_step, 1);
     assert_eq!(unanswered.park, park);
 
-    let local_fail = settle(
-        &app,
-        &route,
-        RELAY,
-        RecoveryUnitOutcome::LocalFailure,
-        NOW + 15,
-    );
+    let local_fail = settle(&app, &route, RELAY, Outcome::LocalFailure, NOW + 15);
     assert!(local_fail.probe);
     assert_eq!(local_fail.backoff_step, 1);
 
-    let unreachable = settle(
-        &app,
-        &route,
-        RELAY,
-        RecoveryUnitOutcome::Unreachable,
-        NOW + 20,
-    );
+    let unreachable = settle(&app, &route, RELAY, Outcome::Unreachable, NOW + 20);
     assert!(!unreachable.probe);
     assert_eq!(unreachable.backoff_step, 2);
     assert_eq!(unreachable.park, park);
@@ -2203,18 +1927,8 @@ fn an_unanswered_probe_keeps_its_allowance() {
     // Re-arm the next timed probe and verify `RateLimited` cools the relay and
     // re-parks under the same revision.
     let next_due = unreachable.next_attempt_at_seconds;
-    assert_eq!(
-        app.arm_due_recovery_probes(next_due, POLICY.max_broken_probes)
-            .unwrap(),
-        1
-    );
-    let limited = settle(
-        &app,
-        &route,
-        RELAY,
-        RecoveryUnitOutcome::RateLimited,
-        next_due,
-    );
+    assert_eq!(arm_probes(&app, next_due), 1);
+    let limited = settle(&app, &route, RELAY, Outcome::RateLimited, next_due);
     assert!(!limited.probe);
     assert_eq!(limited.backoff_step, 3);
     assert_eq!(limited.park, park);
@@ -2225,8 +1939,7 @@ fn an_unanswered_probe_keeps_its_allowance() {
 /// ends.
 #[test]
 fn a_zero_cap_pauses_without_end() {
-    let storage = SqliteAccountStorage::in_memory().unwrap();
-    let app = storage.app_storage();
+    let app = in_memory();
     for policy in [
         RecoveryUnitPolicy {
             max_attempts_per_hour: 0,
@@ -2258,26 +1971,11 @@ fn a_zero_cap_pauses_without_end() {
 /// newer loss inside its retired span still opens a new notice.
 #[test]
 fn nothing_owed_keeps_a_retired_unit_retired() {
-    let storage = SqliteAccountStorage::in_memory().unwrap();
-    let app = storage.app_storage();
-    let route = group(1);
-    owing(&app, &route, NOW - 1_000, (NOW - 1_000, NOW - 501));
+    let (app, route) = partially_covered_route();
     let revision = break_unit(&app, &route, NOW).park.unwrap().revision;
     app.retire_route_park_as_converted(&route);
-    settle(
-        &app,
-        &route,
-        RELAY,
-        RecoveryUnitOutcome::NoProgress,
-        NOW + 10,
-    );
-    let owed_nothing = settle(
-        &app,
-        &route,
-        RELAY,
-        RecoveryUnitOutcome::NothingOwed,
-        NOW + 20,
-    );
+    settle(&app, &route, RELAY, Outcome::NoProgress, NOW + 10);
+    let owed_nothing = settle(&app, &route, RELAY, Outcome::NothingOwed, NOW + 20);
     assert_eq!(owed_nothing.state, RecoveryUnitState::Retired);
     assert_eq!(
         (
@@ -2286,12 +1984,7 @@ fn nothing_owed_keeps_a_retired_unit_retired() {
         ),
         (0, 0)
     );
-    app.uncover_recovery_coverage(
-        std::slice::from_ref(&route),
-        NOW - 300,
-        crate::CopyFloorReason::Loss,
-    )
-    .unwrap();
+    lose(&app, &route, NOW - 300);
     let reopened = unit(&app, &route, RELAY);
     assert!(matches!(reopened.state, RecoveryUnitState::Broken(_)) && reopened.probe);
     assert!(reopened.park.unwrap().revision > revision, "a new notice");
@@ -2300,29 +1993,23 @@ fn nothing_owed_keeps_a_retired_unit_retired() {
 /// A granted probe is due at once, not after a backoff from before.
 #[test]
 fn a_granted_probe_does_not_wait_out_an_old_backoff() {
-    let storage = SqliteAccountStorage::in_memory().unwrap();
-    let app = storage.app_storage();
+    let app = in_memory();
     let (broken, retired) = (group(1), group(2));
     for route in [&broken, &retired] {
         owing(&app, route, NOW - 1_000, (NOW - 1_000, NOW - 501));
     }
     break_unit(&app, &broken, NOW);
-    settle(&app, &broken, RELAY, RecoveryUnitOutcome::Unreachable, NOW);
+    settle(&app, &broken, RELAY, Outcome::Unreachable, NOW);
     assert_eq!(unit(&app, &broken, RELAY).next_attempt_at_seconds, NOW + 30);
     break_unit(&app, &retired, NOW);
     app.retire_route_park_as_converted(&retired);
-    settle(&app, &retired, RELAY, RecoveryUnitOutcome::NoProgress, NOW);
+    settle(&app, &retired, RELAY, Outcome::NoProgress, NOW);
     assert_eq!(
         unit(&app, &retired, RELAY).next_attempt_at_seconds,
         NOW + 30
     );
     for route in [&broken, &retired] {
-        app.uncover_recovery_coverage(
-            std::slice::from_ref(route),
-            NOW - 700,
-            crate::CopyFloorReason::Loss,
-        )
-        .unwrap();
+        lose(&app, route, NOW - 700);
         let probing = unit(&app, route, RELAY);
         assert!(probing.probe);
         assert_eq!(probing.next_attempt_at_seconds, 0);
@@ -2347,16 +2034,15 @@ fn settle_recheck(
 /// they see any quantum.
 #[test]
 fn a_recheck_never_touches_the_units_retry_state() {
-    let storage = SqliteAccountStorage::in_memory().unwrap();
-    let app = storage.app_storage();
+    let app = in_memory();
     let route = group(1);
-    settle(&app, &route, RELAY, RecoveryUnitOutcome::NoProgress, NOW);
+    settle(&app, &route, RELAY, Outcome::NoProgress, NOW);
     let before = unit(&app, &route, RELAY);
     for outcome in [
-        RecoveryUnitOutcome::NoProgress,
-        RecoveryUnitOutcome::Advanced,
-        RecoveryUnitOutcome::Refused,
-        RecoveryUnitOutcome::NothingOwed,
+        Outcome::NoProgress,
+        Outcome::Advanced,
+        Outcome::Refused,
+        Outcome::NothingOwed,
     ] {
         settle_recheck(&app, &route, RELAY, outcome, NOW + 10);
     }
@@ -2378,34 +2064,16 @@ fn a_recheck_never_touches_the_units_retry_state() {
     assert_eq!(app.recovery_account_usage(NOW + 10).unwrap().attempts, 4);
 
     for _ in 0..POLICY.cooldown_after_unreachable {
-        settle_recheck(
-            &app,
-            &route,
-            RELAY,
-            RecoveryUnitOutcome::Unreachable,
-            NOW + 20,
-        );
+        settle_recheck(&app, &route, RELAY, Outcome::Unreachable, NOW + 20);
     }
     assert!(health(&app, RELAY).cooldown.is_some());
     assert_eq!(
         unit(&app, &route, RELAY).next_attempt_at_seconds,
         before.next_attempt_at_seconds
     );
-    settle_recheck(
-        &app,
-        &route,
-        OTHER,
-        RecoveryUnitOutcome::RateLimited,
-        NOW + 20,
-    );
+    settle_recheck(&app, &route, OTHER, Outcome::RateLimited, NOW + 20);
     assert!(health(&app, OTHER).cooldown.is_some());
-    settle_recheck(
-        &app,
-        &route,
-        RELAY,
-        RecoveryUnitOutcome::NoProgress,
-        NOW + 30,
-    );
+    settle_recheck(&app, &route, RELAY, Outcome::NoProgress, NOW + 30);
     assert_eq!(health(&app, RELAY).unreachable_streak, 0);
     assert_eq!(health(&app, RELAY).cooldown, None);
 }
@@ -2414,8 +2082,7 @@ fn a_recheck_never_touches_the_units_retry_state() {
 /// moves a finished (or freshly seeded) unit's next pass to start at the bound.
 #[test]
 fn an_epoch_gap_keeps_what_a_due_pass_would_check() {
-    let storage = SqliteAccountStorage::in_memory().unwrap();
-    let app = storage.app_storage();
+    let app = in_memory();
     let due_full = group(1);
     let running = group(2);
     let finished = group(3);
@@ -2443,30 +2110,9 @@ fn an_epoch_gap_keeps_what_a_due_pass_would_check() {
             ..RecoveryRecheckPass::default()
         }
     );
-    assert_eq!(
-        pass(&running),
-        RecoveryRecheckPass {
-            position_seconds: Some(NOW - 400),
-            completed_at_seconds: None,
-            revision: 1,
-        }
-    );
-    assert_eq!(
-        pass(&finished),
-        RecoveryRecheckPass {
-            position_seconds: Some(NOW - 200),
-            completed_at_seconds: Some(NOW),
-            revision: 1,
-        }
-    );
-    assert_eq!(
-        pass(&seeded),
-        RecoveryRecheckPass {
-            position_seconds: Some(NOW - 200),
-            completed_at_seconds: Some(NOW),
-            revision: 1,
-        }
-    );
+    assert_eq!(pass(&running), recheck(Some(NOW - 400), None, 1));
+    assert_eq!(pass(&finished), recheck(Some(NOW - 200), Some(NOW), 1));
+    assert_eq!(pass(&seeded), recheck(Some(NOW - 200), Some(NOW), 1));
     // An earlier bound reaches further back while preserving `completed_at_seconds`;
     // no bound clears both and starts a full pass from the floor.
     app.make_recovery_recheck_due(&finished, Some(RELAY), Some(NOW - 300))
@@ -2501,14 +2147,13 @@ fn gone(range: RecoveryCoverageRange) -> RecoveryUnitSpan {
 /// of the route is left as it is.
 #[test]
 fn a_gone_relay_retires_what_it_owes_and_parks() {
-    let storage = SqliteAccountStorage::in_memory().unwrap();
-    let app = storage.app_storage();
+    let app = in_memory();
     let route = group(1);
     owing(&app, &route, NOW - 1_000, (NOW - 1_000, NOW - 701));
     break_unit(&app, &route, NOW - 600);
     app.retire_route_park_as_converted(&route);
     break_unit(&app, &route, NOW - 100);
-    settle(&app, &route, OTHER, RecoveryUnitOutcome::NoProgress, NOW);
+    settle(&app, &route, OTHER, Outcome::NoProgress, NOW);
     app.set_recovery_unit_fences(&route, RELAY, &[range(NOW - 50, NOW - 40)])
         .unwrap();
     assert_eq!(app.parked_recovery_routes().unwrap().len(), 1);
@@ -2529,11 +2174,8 @@ fn a_gone_relay_retires_what_it_owes_and_parks() {
         ),
         (RecoveryUnitState::Retired, 0, None, false)
     );
-    assert_eq!(
-        app.recovery_unit_spans(&route, RELAY).unwrap(),
-        vec![gone(range(NOW - 700, NOW))]
-    );
-    assert_eq!(app.recovery_unit_debt(&route, RELAY, NOW).unwrap(), []);
+    assert_eq!(unit_spans(&app, &route), vec![gone(range(NOW - 700, NOW))]);
+    assert_eq!(debt(&app, &route, NOW), []);
     assert!(app.parked_recovery_routes().unwrap().is_empty());
     assert!(fences(&app).is_empty());
     assert_eq!(unit(&app, &route, OTHER).no_progress, 1);
@@ -2543,8 +2185,7 @@ fn a_gone_relay_retires_what_it_owes_and_parks() {
 /// again, newly owed seconds included, without counting the unit twice.
 #[test]
 fn retiring_a_gone_relay_again_counts_nothing() {
-    let storage = SqliteAccountStorage::in_memory().unwrap();
-    let app = storage.app_storage();
+    let app = in_memory();
     let route = group(1);
     owing(&app, &route, NOW - 1_000, (NOW - 1_000, NOW - 701));
     break_unit(&app, &route, NOW - 600);
@@ -2561,7 +2202,7 @@ fn retiring_a_gone_relay_again_counts_nothing() {
         0
     );
     assert_eq!(
-        app.recovery_unit_spans(&route, RELAY).unwrap(),
+        unit_spans(&app, &route),
         vec![gone(range(NOW - 700, NOW + 100))]
     );
 }
@@ -2570,44 +2211,27 @@ fn retiring_a_gone_relay_again_counts_nothing() {
 /// notice for a route that no longer carries it.
 #[test]
 fn loss_reopens_nothing_a_gone_relay_retired() {
-    let storage = SqliteAccountStorage::in_memory().unwrap();
-    let app = storage.app_storage();
-    let route = group(1);
-    owing(&app, &route, NOW - 1_000, (NOW - 1_000, NOW - 501));
+    let (app, route) = partially_covered_route();
     break_unit(&app, &route, NOW);
     app.retire_gone_recovery_units(&route, None, NOW).unwrap();
 
-    app.uncover_recovery_coverage(
-        std::slice::from_ref(&route),
-        NOW - 800,
-        crate::CopyFloorReason::Loss,
-    )
-    .unwrap();
+    lose(&app, &route, NOW - 800);
 
     let retired = unit(&app, &route, RELAY);
     assert_eq!(
         (retired.state, retired.probe, retired.park),
         (RecoveryUnitState::Retired, false, None)
     );
-    assert_eq!(
-        app.recovery_unit_spans(&route, RELAY).unwrap(),
-        vec![gone(range(NOW - 500, NOW))]
-    );
+    assert_eq!(unit_spans(&app, &route), vec![gone(range(NOW - 500, NOW))]);
     assert!(app.parked_recovery_routes().unwrap().is_empty());
 }
 
 /// An ended route's remainder goes with its units, so it raises no notice.
 #[test]
 fn an_ended_route_drops_its_remainder() {
-    let storage = SqliteAccountStorage::in_memory().unwrap();
-    let app = storage.app_storage();
+    let app = in_memory();
     let route = group(1);
-    app.widen_recovery_coverage_goals(
-        std::slice::from_ref(&route),
-        NOW - 1_000,
-        crate::CopyFloorReason::Clamp,
-    )
-    .unwrap();
+    widen(&app, &route, NOW - 1_000);
     app.prune_recovery_coverage(NOW - 800, &[(route.clone(), vec![RELAY.to_owned()])])
         .unwrap();
     assert!(remainder(&app, &route).is_some());
@@ -2625,8 +2249,7 @@ fn an_ended_route_drops_its_remainder() {
 /// retired.
 #[test]
 fn a_returning_relay_owes_its_whole_goal_again() {
-    let storage = SqliteAccountStorage::in_memory().unwrap();
-    let app = storage.app_storage();
+    let app = in_memory();
     let (back, still_gone) = (group(1), group(2));
     for route in [&back, &still_gone] {
         owing(&app, route, NOW - 1_000, (NOW - 1_000, NOW - 501));
@@ -2645,11 +2268,8 @@ fn a_returning_relay_owes_its_whole_goal_again() {
         (returned.state, returned.no_progress, returned.park),
         (RecoveryUnitState::Active, 0, None)
     );
-    assert!(app.recovery_unit_spans(&back, RELAY).unwrap().is_empty());
-    assert_eq!(
-        app.recovery_unit_debt(&back, RELAY, NOW).unwrap(),
-        vec![range(NOW - 500, NOW)]
-    );
+    assert!(unit_spans(&app, &back).is_empty());
+    assert_eq!(debt(&app, &back, NOW), vec![range(NOW - 500, NOW)]);
     assert_eq!(
         unit(&app, &still_gone, RELAY).state,
         RecoveryUnitState::Retired
@@ -2666,12 +2286,7 @@ fn budget_and_probe_reads_perform_no_writes() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
     let route = group(9);
-    app.widen_recovery_coverage_goals(
-        std::slice::from_ref(&route),
-        NOW - 600,
-        crate::CopyFloorReason::Clamp,
-    )
-    .unwrap();
+    widen(&app, &route, NOW - 600);
     let policy = RecoveryUnitPolicy {
         probe_base_seconds: 7_200,
         ..POLICY
@@ -2679,7 +2294,7 @@ fn budget_and_probe_reads_perform_no_writes() {
     app.begin_recovery_unit_attempt(&route, RELAY, None, NOW)
         .unwrap();
     let broken = app
-        .settle_recovery_unit(&route, RELAY, RecoveryUnitOutcome::Refused, &policy, NOW)
+        .settle_recovery_unit(&route, RELAY, Outcome::Refused, &policy, NOW)
         .unwrap();
     // Advance past the rolling budget window (so the budget row is expired)
     // while remaining before the broken unit's probe time.
@@ -2731,12 +2346,7 @@ fn retention_prune_drops_empty_retired_units_and_stale_unreferenced_relays() {
 
     // 1. A gone unit retired with spans wholly below the upcoming floor, plus
     //    stale cached caps on its exclusive relay.
-    app.widen_recovery_coverage_goals(
-        std::slice::from_ref(&gone_route),
-        NOW - 1_000,
-        crate::CopyFloorReason::Clamp,
-    )
-    .unwrap();
+    widen(&app, &gone_route, NOW - 1_000);
     app.record_recovery_relay_caps(
         dropped_relay,
         Some(RecoveryRelayCaps {
@@ -2752,7 +2362,7 @@ fn retention_prune_drops_empty_retired_units_and_stale_unreferenced_relays() {
         &app,
         &gone_route,
         dropped_relay,
-        RecoveryUnitOutcome::NoProgress,
+        Outcome::NoProgress,
         NOW - 500,
     );
     app.retire_gone_recovery_units(&gone_route, Some(&[dropped_relay.to_owned()]), NOW - 500)
@@ -2766,19 +2376,14 @@ fn retention_prune_drops_empty_retired_units_and_stale_unreferenced_relays() {
     );
 
     // 2. A dismissed active retired unit currently waiting out a backoff.
-    app.widen_recovery_coverage_goals(
-        std::slice::from_ref(&backoff_route),
-        NOW - 1_000,
-        crate::CopyFloorReason::Clamp,
-    )
-    .unwrap();
+    widen(&app, &backoff_route, NOW - 1_000);
     app.begin_recovery_unit_attempt(&backoff_route, backing_off_relay, None, NOW - 600)
         .unwrap();
     settle(
         &app,
         &backoff_route,
         backing_off_relay,
-        RecoveryUnitOutcome::NoProgress,
+        Outcome::NoProgress,
         NOW - 500,
     );
     app.retire_route_park_as_converted(&backoff_route);
@@ -2786,7 +2391,7 @@ fn retention_prune_drops_empty_retired_units_and_stale_unreferenced_relays() {
         &app,
         &backoff_route,
         backing_off_relay,
-        RecoveryUnitOutcome::Unreachable,
+        Outcome::Unreachable,
         NOW,
     );
     assert!(
@@ -2902,16 +2507,6 @@ fn retention_prune_drops_empty_retired_units_and_stale_unreferenced_relays() {
 /// goals, while executing O(1) SQLite statements regardless of unit count.
 #[test]
 fn bulk_recovery_unit_debts_matches_per_unit_reads_across_states_and_uses_constant_queries() {
-    use rusqlite::trace::{TraceEvent, TraceEventCodes};
-    use std::cell::Cell;
-
-    thread_local! {
-        static DEBT_SQL_COUNT: Cell<usize> = const { Cell::new(0) };
-    }
-    fn count_sql(_: TraceEvent<'_>) {
-        DEBT_SQL_COUNT.with(|count| count.set(count.get() + 1));
-    }
-
     let storage = SqliteAccountStorage::in_memory().unwrap();
     let app = storage.app_storage();
 
@@ -2929,12 +2524,7 @@ fn bulk_recovery_unit_debts_matches_per_unit_reads_across_states_and_uses_consta
     let unrelated = group(99);
 
     // Inbox: multi-proof overlapping coverage.
-    app.widen_recovery_coverage_goals(
-        std::slice::from_ref(&inbox),
-        NOW - 1_000,
-        crate::CopyFloorReason::Clamp,
-    )
-    .unwrap();
+    widen(&app, &inbox, NOW - 1_000);
     app.record_recovery_coverage(
         &[
             RecoveryCoverageSlice {
@@ -2976,7 +2566,7 @@ fn bulk_recovery_unit_debts_matches_per_unit_reads_across_states_and_uses_consta
     app.settle_recovery_unit_saturated(
         &saturated,
         RELAY,
-        RecoveryUnitOutcome::NoProgress,
+        Outcome::NoProgress,
         Some(NOW - 800),
         &POLICY,
         NOW,
@@ -2988,12 +2578,7 @@ fn bulk_recovery_unit_debts_matches_per_unit_reads_across_states_and_uses_consta
         owing(&app, route, NOW - 1_000, (NOW - 1_000, NOW - 501));
         break_unit(&app, route, NOW);
     }
-    app.uncover_recovery_coverage(
-        std::slice::from_ref(&broken_probing),
-        NOW - 700,
-        crate::CopyFloorReason::Loss,
-    )
-    .unwrap();
+    lose(&app, &broken_probing, NOW - 700);
 
     // Retired (Dismissed) with new debt past the retired span.
     owing(
@@ -3026,7 +2611,7 @@ fn bulk_recovery_unit_debts_matches_per_unit_reads_across_states_and_uses_consta
     // Cooling relay + unreachable backoff state.
     owing(&app, &cooling, NOW - 600, (NOW - 600, NOW - 550));
     for _ in 0..POLICY.cooldown_after_unreachable {
-        settle(&app, &cooling, OTHER, RecoveryUnitOutcome::Unreachable, NOW);
+        settle(&app, &cooling, OTHER, Outcome::Unreachable, NOW);
     }
 
     // Goal ahead of `until_seconds`.
@@ -3063,22 +2648,8 @@ fn bulk_recovery_unit_debts_matches_per_unit_reads_across_states_and_uses_consta
         queries.push((route, OTHER, NOW));
     }
 
-    DEBT_SQL_COUNT.with(|count| count.set(0));
-    storage
-        .lock()
-        .unwrap()
-        .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(count_sql))
-        .unwrap();
-    let bulk = app.recovery_unit_debts(&queries).unwrap();
-    storage
-        .lock()
-        .unwrap()
-        .trace_v2(
-            TraceEventCodes::empty(),
-            None::<fn(rusqlite::trace::TraceEvent<'_>)>,
-        )
-        .unwrap();
-    let stmt_count = DEBT_SQL_COUNT.with(Cell::get);
+    let (bulk, stmt_count) =
+        count_statements(&storage, || app.recovery_unit_debts(&queries).unwrap());
 
     assert!(
         stmt_count <= 4,
@@ -3100,22 +2671,10 @@ fn bulk_recovery_unit_debts_matches_per_unit_reads_across_states_and_uses_consta
     }
 
     // Empty request executes zero SQL statements.
-    DEBT_SQL_COUNT.with(|count| count.set(0));
-    storage
-        .lock()
-        .unwrap()
-        .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(count_sql))
-        .unwrap();
-    assert!(app.recovery_unit_debts(&[]).unwrap().is_empty());
-    storage
-        .lock()
-        .unwrap()
-        .trace_v2(
-            TraceEventCodes::empty(),
-            None::<fn(rusqlite::trace::TraceEvent<'_>)>,
-        )
-        .unwrap();
-    assert_eq!(DEBT_SQL_COUNT.with(Cell::get), 0);
+    let ((), stmt_count) = count_statements(&storage, || {
+        assert!(app.recovery_unit_debts(&[]).unwrap().is_empty());
+    });
+    assert_eq!(stmt_count, 0);
 }
 
 /// Bulk `recovery_recheck_owed_seconds` matches exact per-unit semantics across
@@ -3125,16 +2684,6 @@ fn bulk_recovery_unit_debts_matches_per_unit_reads_across_states_and_uses_consta
 /// windows, inverted windows, and out-of-range bounds, in O(1) SQL statements.
 #[test]
 fn bulk_recovery_recheck_owed_seconds_matches_edge_cases_and_uses_constant_queries() {
-    use rusqlite::trace::{TraceEvent, TraceEventCodes};
-    use std::cell::Cell;
-
-    thread_local! {
-        static RECHECK_SQL_COUNT: Cell<usize> = const { Cell::new(0) };
-    }
-    fn count_sql(_: TraceEvent<'_>) {
-        RECHECK_SQL_COUNT.with(|count| count.set(count.get() + 1));
-    }
-
     let storage = SqliteAccountStorage::in_memory().unwrap();
     let app = storage.app_storage();
 
@@ -3225,22 +2774,9 @@ fn bulk_recovery_recheck_owed_seconds_matches_edge_cases_and_uses_constant_queri
         expected.push(50);
     }
 
-    RECHECK_SQL_COUNT.with(|count| count.set(0));
-    storage
-        .lock()
-        .unwrap()
-        .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(count_sql))
-        .unwrap();
-    let actual = app.recovery_recheck_owed_seconds(&queries).unwrap();
-    storage
-        .lock()
-        .unwrap()
-        .trace_v2(
-            TraceEventCodes::empty(),
-            None::<fn(rusqlite::trace::TraceEvent<'_>)>,
-        )
-        .unwrap();
-    let stmt_count = RECHECK_SQL_COUNT.with(Cell::get);
+    let (actual, stmt_count) = count_statements(&storage, || {
+        app.recovery_recheck_owed_seconds(&queries).unwrap()
+    });
 
     assert_eq!(actual, expected);
     assert!(
@@ -3312,22 +2848,12 @@ fn seed_recovery_recheck_baselines_seeds_missing_without_overwriting_existing_ro
         )
         .unwrap();
     assert_eq!(inserted, 2);
-    assert_eq!(
-        unit(&app, &fresh_a, RELAY).recheck,
-        RecoveryRecheckPass {
-            position_seconds: None,
-            completed_at_seconds: Some(NOW),
-            revision: 0,
-        }
-    );
-    assert_eq!(
-        unit(&app, &fresh_b, OTHER).recheck,
-        RecoveryRecheckPass {
-            position_seconds: None,
-            completed_at_seconds: Some(NOW),
-            revision: 0,
-        }
-    );
+    for (route, relay) in [(&fresh_a, RELAY), (&fresh_b, OTHER)] {
+        assert_eq!(
+            unit(&app, route, relay).recheck,
+            recheck(None, Some(NOW), 0)
+        );
+    }
     assert_eq!(
         unit(&app, &armed_due, RELAY).recheck.completed_at_seconds,
         None,
@@ -3348,8 +2874,7 @@ fn seed_recovery_recheck_baselines_seeds_missing_without_overwriting_existing_ro
 /// IGNORE` with `Some(now)`) never overwrite that explicit `NULL`.
 #[test]
 fn ensure_recovery_units_for_repair_creates_due_units_preserved_across_debt_attempts() {
-    let storage = SqliteAccountStorage::in_memory().unwrap();
-    let app = storage.app_storage();
+    let app = in_memory();
     let unseeded = group(1);
     let seeded = group(2);
 
@@ -3379,14 +2904,7 @@ fn ensure_recovery_units_for_repair_creates_due_units_preserved_across_debt_atte
     .unwrap();
 
     for route in [&unseeded, &seeded] {
-        assert_eq!(
-            unit(&app, route, RELAY).recheck,
-            RecoveryRecheckPass {
-                position_seconds: None,
-                completed_at_seconds: None,
-                revision: 1,
-            }
-        );
+        assert_eq!(unit(&app, route, RELAY).recheck, recheck(None, None, 1));
     }
 
     // Subsequent debt attempt & settle must NOT overwrite explicit NULL.
@@ -3395,7 +2913,7 @@ fn ensure_recovery_units_for_repair_creates_due_units_preserved_across_debt_atte
     app.settle_recovery_unit_saturated(
         &unseeded,
         RELAY,
-        RecoveryUnitOutcome::Advanced,
+        Outcome::Advanced,
         None,
         &POLICY,
         NOW + 11,
@@ -3403,11 +2921,7 @@ fn ensure_recovery_units_for_repair_creates_due_units_preserved_across_debt_atte
     .unwrap();
     assert_eq!(
         unit(&app, &unseeded, RELAY).recheck,
-        RecoveryRecheckPass {
-            position_seconds: None,
-            completed_at_seconds: None,
-            revision: 1,
-        },
+        recheck(None, None, 1),
         "debt begin/settle must never overwrite repair-armed NULL recheck"
     );
 }
@@ -3418,18 +2932,6 @@ fn ensure_recovery_units_for_repair_creates_due_units_preserved_across_debt_atte
 /// repair, and bulk-load in constant SQLite statements.
 #[test]
 fn route_pacing_and_budget_survive_reopen_and_enforce_hourly_cap() {
-    use rusqlite::trace::{TraceEvent, TraceEventCodes};
-    use std::cell::Cell;
-
-    thread_local! {
-        static ROUTE_SCHEDULE_SQL_COUNT: Cell<usize> = const { Cell::new(0) };
-    }
-    fn count_sql(event: TraceEvent<'_>) {
-        if let TraceEvent::Stmt(_, _) = event {
-            ROUTE_SCHEDULE_SQL_COUNT.with(|count| count.set(count.get() + 1));
-        }
-    }
-
     let dir = tempfile::tempdir().unwrap();
     let key = SqlCipherKey::raw([0x7a; 32]);
     let path = dir.path().join("route_pacing.sqlite");
@@ -3449,6 +2951,17 @@ fn route_pacing_and_budget_survive_reopen_and_enforce_hourly_cap() {
         ..POLICY
     };
     let rolls_off = (NOW / 60 + 1) * 60 + 3_600;
+    use RecoveryRoutePacingUpdate::{DemoteOnly, Reset, Slow, Unchanged};
+    let paced =
+        |app: &SqliteAppStorage, route: &TransportReconciliationRoute, outcome, pacing, at| {
+            app.begin_recovery_unit_attempt(route, RELAY, None, at)
+                .unwrap();
+            app.settle_recovery_unit_with_pacing(route, RELAY, outcome, None, pacing, &policy, at)
+                .unwrap();
+        };
+    let schedule = |app: &SqliteAppStorage, route: &TransportReconciliationRoute, at| {
+        app.recovery_route_schedule(route, &policy, at).unwrap()
+    };
 
     let (slow_before, byte_before) = {
         let storage = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
@@ -3456,22 +2969,9 @@ fn route_pacing_and_budget_survive_reopen_and_enforce_hourly_cap() {
 
         // 1. Two slow quanta demote `slow_group` without starting backoff yet.
         for i in 0..2 {
-            app.begin_recovery_unit_attempt(&slow_group, RELAY, None, NOW + i)
-                .unwrap();
-            app.settle_recovery_unit_with_pacing(
-                &slow_group,
-                RELAY,
-                RecoveryUnitOutcome::Advanced,
-                None,
-                RecoveryRoutePacingUpdate::Slow,
-                &policy,
-                NOW + i,
-            )
-            .unwrap();
+            paced(&app, &slow_group, Outcome::Advanced, Slow, NOW + i);
         }
-        let after_two = app
-            .recovery_route_schedule(&slow_group, &policy, NOW + 2)
-            .unwrap();
+        let after_two = schedule(&app, &slow_group, NOW + 2);
         assert_eq!(after_two.pacing.slow_streak, 2);
         assert!(after_two.is_demoted(&policy));
         assert_eq!(after_two.pacing.backoff_step, 0);
@@ -3480,21 +2980,8 @@ fn route_pacing_and_budget_survive_reopen_and_enforce_hourly_cap() {
 
         // 2. Third slow quantum hits the per-route hourly attempts cap (3) while
         //    leaving the account breaker and healthy sibling unaffected.
-        app.begin_recovery_unit_attempt(&slow_group, RELAY, None, NOW + 2)
-            .unwrap();
-        app.settle_recovery_unit_with_pacing(
-            &slow_group,
-            RELAY,
-            RecoveryUnitOutcome::Advanced,
-            None,
-            RecoveryRoutePacingUpdate::Slow,
-            &policy,
-            NOW + 2,
-        )
-        .unwrap();
-        let after_three = app
-            .recovery_route_schedule(&slow_group, &policy, NOW + 3)
-            .unwrap();
+        paced(&app, &slow_group, Outcome::Advanced, Slow, NOW + 2);
+        let after_three = schedule(&app, &slow_group, NOW + 3);
         assert_eq!(after_three.pacing.slow_streak, 3);
         assert_eq!(after_three.paused_until_seconds, Some(rolls_off));
         assert_eq!(
@@ -3503,8 +2990,7 @@ fn route_pacing_and_budget_survive_reopen_and_enforce_hourly_cap() {
             "per-route attempt cap must never trip the account breaker"
         );
         assert_eq!(
-            app.recovery_route_schedule(&healthy_group, &policy, NOW + 3)
-                .unwrap(),
+            schedule(&app, &healthy_group, NOW + 3),
             RecoveryRouteSchedule::default()
         );
 
@@ -3512,45 +2998,17 @@ fn route_pacing_and_budget_survive_reopen_and_enforce_hourly_cap() {
         let mut delays = Vec::new();
         for i in 0..4u64 {
             let at = NOW + 10 + i;
-            app.begin_recovery_unit_attempt(&slow_group, RELAY, None, at)
-                .unwrap();
-            app.settle_recovery_unit_with_pacing(
-                &slow_group,
-                RELAY,
-                RecoveryUnitOutcome::Advanced,
-                None,
-                RecoveryRoutePacingUpdate::Slow,
-                &policy,
-                at,
-            )
-            .unwrap();
-            let sched = app
-                .recovery_route_schedule(&slow_group, &policy, at)
-                .unwrap();
+            paced(&app, &slow_group, Outcome::Advanced, Slow, at);
+            let sched = schedule(&app, &slow_group, at);
             delays.push(sched.pacing.next_attempt_at_seconds - at);
         }
         assert_eq!(delays, vec![30, 60, 120, 120]);
 
         // 4. `Unchanged` (e.g. Unreachable) preserves slow_streak and backoff.
-        let before_unreachable = app
-            .recovery_route_schedule(&slow_group, &policy, NOW + 20)
-            .unwrap();
-        app.begin_recovery_unit_attempt(&slow_group, RELAY, None, NOW + 20)
-            .unwrap();
-        app.settle_recovery_unit_with_pacing(
-            &slow_group,
-            RELAY,
-            RecoveryUnitOutcome::Unreachable,
-            None,
-            RecoveryRoutePacingUpdate::Unchanged,
-            &policy,
-            NOW + 20,
-        )
-        .unwrap();
+        let before_unreachable = schedule(&app, &slow_group, NOW + 20);
+        paced(&app, &slow_group, Outcome::Unreachable, Unchanged, NOW + 20);
         assert_eq!(
-            app.recovery_route_schedule(&slow_group, &policy, NOW + 20)
-                .unwrap()
-                .pacing,
+            schedule(&app, &slow_group, NOW + 20).pacing,
             before_unreachable.pacing
         );
 
@@ -3561,9 +3019,7 @@ fn route_pacing_and_budget_survive_reopen_and_enforce_hourly_cap() {
                 charge_event_bytes_tx(&*app.lock()?, &byte_noisy_group, 1_000, NOW)
             })
             .unwrap();
-        let byte_sched = app
-            .recovery_route_schedule(&byte_noisy_group, &policy, NOW + 20)
-            .unwrap();
+        let byte_sched = schedule(&app, &byte_noisy_group, NOW + 20);
         assert_eq!(byte_sched.paused_until_seconds, Some(rolls_off));
         assert_eq!(
             app.recovery_account_paused_until(&policy, NOW + 20)
@@ -3573,18 +3029,7 @@ fn route_pacing_and_budget_survive_reopen_and_enforce_hourly_cap() {
 
         // 6. `Inbox` is completely exempt from per-route budget and slow pacing.
         for i in 0..5u64 {
-            app.begin_recovery_unit_attempt(&inbox, RELAY, None, NOW + i)
-                .unwrap();
-            app.settle_recovery_unit_with_pacing(
-                &inbox,
-                RELAY,
-                RecoveryUnitOutcome::Advanced,
-                None,
-                RecoveryRoutePacingUpdate::Slow,
-                &policy,
-                NOW + i,
-            )
-            .unwrap();
+            paced(&app, &inbox, Outcome::Advanced, Slow, NOW + i);
         }
         app.connection
             .with_transaction(|| charge_event_bytes_tx(&*app.lock()?, &inbox, 5_000, NOW))
@@ -3594,31 +3039,18 @@ fn route_pacing_and_budget_survive_reopen_and_enforce_hourly_cap() {
             RecoveryAccountUsage::default()
         );
         assert_eq!(
-            app.recovery_route_schedule(&inbox, &policy, NOW + 20)
-                .unwrap(),
+            schedule(&app, &inbox, NOW + 20),
             RecoveryRouteSchedule::default()
         );
 
-        (
-            app.recovery_route_schedule(&slow_group, &policy, NOW + 20)
-                .unwrap(),
-            byte_sched,
-        )
+        (schedule(&app, &slow_group, NOW + 20), byte_sched)
     };
 
     // 7. Reopen encrypted storage: route pacing and hourly caps survive intact.
     let storage = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
     let app = storage.app_storage();
-    assert_eq!(
-        app.recovery_route_schedule(&slow_group, &policy, NOW + 20)
-            .unwrap(),
-        slow_before
-    );
-    assert_eq!(
-        app.recovery_route_schedule(&byte_noisy_group, &policy, NOW + 20)
-            .unwrap(),
-        byte_before
-    );
+    assert_eq!(schedule(&app, &slow_group, NOW + 20), slow_before);
+    assert_eq!(schedule(&app, &byte_noisy_group, NOW + 20), byte_before);
     assert_eq!(
         app.recovery_account_paused_until(&policy, NOW + 20)
             .unwrap(),
@@ -3629,37 +3061,13 @@ fn route_pacing_and_budget_survive_reopen_and_enforce_hourly_cap() {
     //    constant (2) SQLite statements regardless of route count.
     for seed in 10u8..50 {
         let r = group(seed);
-        app.begin_recovery_unit_attempt(&r, RELAY, None, NOW)
-            .unwrap();
-        app.settle_recovery_unit_with_pacing(
-            &r,
-            RELAY,
-            RecoveryUnitOutcome::Advanced,
-            None,
-            RecoveryRoutePacingUpdate::Slow,
-            &policy,
-            NOW,
-        )
-        .unwrap();
+        paced(&app, &r, Outcome::Advanced, Slow, NOW);
     }
-    ROUTE_SCHEDULE_SQL_COUNT.with(|c| c.set(0));
-    storage
-        .lock()
-        .unwrap()
-        .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(count_sql))
-        .unwrap();
-    let bulk = app.recovery_route_schedules(&policy, NOW + 20).unwrap();
-    storage
-        .lock()
-        .unwrap()
-        .trace_v2(
-            TraceEventCodes::empty(),
-            None::<fn(rusqlite::trace::TraceEvent<'_>)>,
-        )
-        .unwrap();
+    let (bulk, stmt_count) = count_statements(&storage, || {
+        app.recovery_route_schedules(&policy, NOW + 20).unwrap()
+    });
     assert_eq!(
-        ROUTE_SCHEDULE_SQL_COUNT.with(Cell::get),
-        2,
+        stmt_count, 2,
         "recovery_route_schedules must stay O(1) at 2 SQL statements"
     );
     assert!(!bulk.contains_key(&inbox));
@@ -3672,21 +3080,8 @@ fn route_pacing_and_budget_survive_reopen_and_enforce_hourly_cap() {
     //    budget/pacing; `clear_recovery_route_pacing_and_budget` clears all
     //    route pacing/budget while preserving `account_recovery_budget`; and
     //    explicit repair clears all remaining routes.
-    app.begin_recovery_unit_attempt(&slow_group, RELAY, None, NOW + 29)
-        .unwrap();
-    app.settle_recovery_unit_with_pacing(
-        &slow_group,
-        RELAY,
-        RecoveryUnitOutcome::Advanced,
-        None,
-        RecoveryRoutePacingUpdate::DemoteOnly,
-        &policy,
-        NOW + 29,
-    )
-    .unwrap();
-    let after_demote_only = app
-        .recovery_route_schedule(&slow_group, &policy, NOW + 29)
-        .unwrap();
+    paced(&app, &slow_group, Outcome::Advanced, DemoteOnly, NOW + 29);
+    let after_demote_only = schedule(&app, &slow_group, NOW + 29);
     assert!(
         after_demote_only.is_demoted(&policy),
         "DemoteOnly must keep slow_streak >= demote threshold"
@@ -3694,22 +3089,9 @@ fn route_pacing_and_budget_survive_reopen_and_enforce_hourly_cap() {
     assert_eq!(after_demote_only.pacing.backoff_step, 0);
     assert_eq!(after_demote_only.pacing.next_attempt_at_seconds, 0);
 
-    app.begin_recovery_unit_attempt(&slow_group, RELAY, None, NOW + 30)
-        .unwrap();
-    app.settle_recovery_unit_with_pacing(
-        &slow_group,
-        RELAY,
-        RecoveryUnitOutcome::Advanced,
-        None,
-        RecoveryRoutePacingUpdate::Reset,
-        &policy,
-        NOW + 30,
-    )
-    .unwrap();
+    paced(&app, &slow_group, Outcome::Advanced, Reset, NOW + 30);
     assert_eq!(
-        app.recovery_route_schedule(&slow_group, &policy, NOW + 30)
-            .unwrap()
-            .pacing,
+        schedule(&app, &slow_group, NOW + 30).pacing,
         RecoveryRoutePacing::default()
     );
 
@@ -3721,8 +3103,7 @@ fn route_pacing_and_budget_survive_reopen_and_enforce_hourly_cap() {
         RecoveryAccountUsage::default()
     );
     assert_eq!(
-        app.recovery_route_schedule(&byte_noisy_group, &policy, NOW + 31)
-            .unwrap(),
+        schedule(&app, &byte_noisy_group, NOW + 31),
         RecoveryRouteSchedule::default()
     );
     assert!(
@@ -3786,24 +3167,18 @@ fn route_pacing_and_budget_survive_reopen_and_enforce_hourly_cap() {
         app.recovery_account_usage(NOW + 40).unwrap().event_bytes,
         usage_before_batch.event_bytes + 5_000
     );
-    assert_eq!(
-        app.recovery_route_usage(&slow_group, NOW + 40)
-            .unwrap()
-            .event_bytes,
-        1_500
-    );
-    assert_eq!(
-        app.recovery_route_usage(&byte_noisy_group, NOW + 40)
-            .unwrap()
-            .event_bytes,
-        3_500
-    );
-    assert_eq!(
-        app.recovery_route_usage(&inbox, NOW + 40)
-            .unwrap()
-            .event_bytes,
-        0
-    );
+    for (route, bytes) in [
+        (&slow_group, 1_500),
+        (&byte_noisy_group, 3_500),
+        (&inbox, 0),
+    ] {
+        assert_eq!(
+            app.recovery_route_usage(route, NOW + 40)
+                .unwrap()
+                .event_bytes,
+            bytes
+        );
+    }
     app.charge_recovery_batch_bytes(700, &[], NOW + 40).unwrap();
     assert_eq!(
         app.recovery_account_usage(NOW + 40).unwrap().event_bytes,
@@ -3823,8 +3198,7 @@ fn route_pacing_and_budget_survive_reopen_and_enforce_hourly_cap() {
 /// fresh loss and explicit repair still revive it.
 #[test]
 fn broken_unit_stops_arming_probes_after_max_broken_probes() {
-    let storage = SqliteAccountStorage::in_memory().unwrap();
-    let app = storage.app_storage();
+    let app = in_memory();
     let route_loss = group(1);
     let route_repair = group(2);
     let route_unreachable = group(3);
@@ -3840,7 +3214,7 @@ fn broken_unit_stops_arming_probes_after_max_broken_probes() {
 
     let exhaust_probes = |route: &TransportReconciliationRoute,
                           outcome_for: fn(u32) -> RecoveryUnitOutcome| {
-        let mut current = settle(&app, route, RELAY, RecoveryUnitOutcome::Refused, NOW);
+        let mut current = settle(&app, route, RELAY, Outcome::Refused, NOW);
         assert!(matches!(current.state, RecoveryUnitState::Broken(_)));
         assert_eq!(current.backoff_step, 1);
 
@@ -3854,8 +3228,7 @@ fn broken_unit_stops_arming_probes_after_max_broken_probes() {
             );
             let due = current.next_attempt_at_seconds;
             assert_eq!(
-                app.arm_due_recovery_probes(due, POLICY.max_broken_probes)
-                    .unwrap(),
+                arm_probes(&app, due),
                 1,
                 "probe {probe_num} must arm when due"
             );
@@ -3873,8 +3246,7 @@ fn broken_unit_stops_arming_probes_after_max_broken_probes() {
             "capped broken unit must disappear from pending_recovery_probes"
         );
         assert_eq!(
-            app.arm_due_recovery_probes(u64::MAX / 2, POLICY.max_broken_probes)
-                .unwrap(),
+            arm_probes(&app, u64::MAX / 2),
             0,
             "capped broken unit must never arm another timed probe"
         );
@@ -3887,16 +3259,16 @@ fn broken_unit_stops_arming_probes_after_max_broken_probes() {
 
     fn refused_or_no_progress(probe_num: u32) -> RecoveryUnitOutcome {
         if probe_num.is_multiple_of(2) {
-            RecoveryUnitOutcome::NoProgress
+            Outcome::NoProgress
         } else {
-            RecoveryUnitOutcome::Refused
+            Outcome::Refused
         }
     }
     fn always_unreachable(_: u32) -> RecoveryUnitOutcome {
-        RecoveryUnitOutcome::Unreachable
+        Outcome::Unreachable
     }
     fn always_rate_limited(_: u32) -> RecoveryUnitOutcome {
-        RecoveryUnitOutcome::RateLimited
+        Outcome::RateLimited
     }
 
     exhaust_probes(&route_loss, refused_or_no_progress);
@@ -3905,23 +3277,12 @@ fn broken_unit_stops_arming_probes_after_max_broken_probes() {
     exhaust_probes(&route_rate_limited, always_rate_limited);
 
     // 1. Fresh loss revives a capped broken unit with a probe allowance.
-    app.uncover_recovery_coverage(
-        std::slice::from_ref(&route_loss),
-        NOW - 200,
-        crate::CopyFloorReason::Loss,
-    )
-    .unwrap();
+    lose(&app, &route_loss, NOW - 200);
     assert!(
         unit(&app, &route_loss, RELAY).probe,
         "fresh loss must revive a probe-capped broken unit"
     );
-    let recovered = settle(
-        &app,
-        &route_loss,
-        RELAY,
-        RecoveryUnitOutcome::Advanced,
-        NOW + 10,
-    );
+    let recovered = settle(&app, &route_loss, RELAY, Outcome::Advanced, NOW + 10);
     assert_eq!(recovered.state, RecoveryUnitState::Active);
     assert_eq!(recovered.backoff_step, 0);
 
@@ -3938,24 +3299,18 @@ fn broken_unit_stops_arming_probes_after_max_broken_probes() {
 /// `Broken` units that still have in-window parked spans.
 #[test]
 fn prune_spans_clears_broken_state_once_all_parked_spans_expire() {
-    let storage = SqliteAccountStorage::in_memory().unwrap();
-    let app = storage.app_storage();
+    let app = in_memory();
     let expired = group(1);
     let surviving = group(2);
 
     // `expired` has parked debt only in [NOW - 500, NOW - 301].
     owing(&app, &expired, NOW - 500, (NOW - 300, NOW));
-    let expired_broken = settle(&app, &expired, RELAY, RecoveryUnitOutcome::Refused, NOW);
+    let expired_broken = settle(&app, &expired, RELAY, Outcome::Refused, NOW);
     assert!(matches!(expired_broken.state, RecoveryUnitState::Broken(_)));
 
     // `surviving` has parked debt across [NOW - 500, NOW].
-    app.widen_recovery_coverage_goals(
-        std::slice::from_ref(&surviving),
-        NOW - 500,
-        crate::CopyFloorReason::Clamp,
-    )
-    .unwrap();
-    let surviving_broken = settle(&app, &surviving, RELAY, RecoveryUnitOutcome::Refused, NOW);
+    widen(&app, &surviving, NOW - 500);
+    let surviving_broken = settle(&app, &surviving, RELAY, Outcome::Refused, NOW);
     assert!(matches!(
         surviving_broken.state,
         RecoveryUnitState::Broken(_)
@@ -3979,7 +3334,7 @@ fn prune_spans_clears_broken_state_once_all_parked_spans_expire() {
     assert_eq!(expired_after.no_progress, 0);
     assert_eq!(expired_after.backoff_step, 0);
     assert_eq!(expired_after.next_attempt_at_seconds, 0);
-    assert!(app.recovery_unit_spans(&expired, RELAY).unwrap().is_empty());
+    assert!(unit_spans(&app, &expired).is_empty());
 
     let surviving_after = unit(&app, &surviving, RELAY);
     assert!(matches!(
@@ -3988,11 +3343,8 @@ fn prune_spans_clears_broken_state_once_all_parked_spans_expire() {
     ));
     assert!(surviving_after.park.is_some());
     assert_eq!(
-        app.recovery_unit_spans(&surviving, RELAY).unwrap(),
-        vec![RecoveryUnitSpan {
-            range: range(NOW - 200, NOW),
-            retired: None,
-        }]
+        unit_spans(&app, &surviving),
+        vec![parked_span(range(NOW - 200, NOW))]
     );
 
     // Only `surviving` remains in `pending_recovery_probes`.
