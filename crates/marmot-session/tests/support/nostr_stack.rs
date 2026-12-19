@@ -32,7 +32,7 @@ use transport_nostr_peeler::{NostrInboxSealer, NostrMlsPeeler, NostrTransportEve
 
 pub struct NostrStackHarness {
     _dir: TempDir,
-    database_key_material: &'static str,
+    database_key_material: [u8; 32],
     relay: Arc<FakeRelayClient>,
     adapter: NostrTransportAdapter,
     group_endpoint: TransportEndpoint,
@@ -160,7 +160,7 @@ impl NostrStackHarness {
         let adapter = NostrTransportAdapter::new(relay.clone());
         Self {
             _dir: tempfile::tempdir().unwrap(),
-            database_key_material: "nostr stack integration key",
+            database_key_material: [0x72; 32],
             relay,
             adapter,
             group_endpoint: TransportEndpoint(default_group_endpoint()),
@@ -173,7 +173,7 @@ impl NostrStackHarness {
         let inbox_endpoint = TransportEndpoint(format!("wss://{label}-inbox.example"));
         let storage = SqliteAccountStorage::open_encrypted(
             self._dir.path().join(format!("{label}.sqlite")),
-            &SqlCipherKey::new(self.database_key_material).unwrap(),
+            &SqlCipherKey::raw(self.database_key_material),
         )
         .unwrap();
         let session = AccountDeviceSession::open(

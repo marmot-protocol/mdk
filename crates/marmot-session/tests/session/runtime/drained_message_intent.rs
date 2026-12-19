@@ -148,7 +148,7 @@ async fn a_drained_message_whose_intent_fails_to_retire_is_prepared_once() {
     let connection = rusqlite::Connection::open(&fixture.alice_path).unwrap();
     storage_sqlite::open_hardened_sqlcipher(
         &connection,
-        &SqlCipherKey::new(FLOOR_KEY).unwrap(),
+        &raw_test_key(FLOOR_KEY),
         storage_sqlite::SqlCipherHardening::cipher_only(),
     )
     .unwrap();

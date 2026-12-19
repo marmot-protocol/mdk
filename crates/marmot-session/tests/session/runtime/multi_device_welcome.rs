@@ -51,7 +51,7 @@ fn nostr_device_config(
     components.insert(NOSTR_ROUTING_COMPONENT_ID);
     SessionConfig::new(
         path,
-        SqlCipherKey::new(key.as_secret_str()).unwrap(),
+        duplicate_test_key(key),
         pad32(account),
         Box::new(transport_nostr_peeler::NostrMlsPeeler::default()),
         sealer,
@@ -529,7 +529,7 @@ struct Account {
 
 async fn alice_with_two_devices(label: &str) -> Account {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new(label).unwrap();
+    let key = raw_test_key(label);
     let phone = Device::open(dir.path().join("alice-phone.sqlite"), &key, b"alice").await;
     let laptop = Device::open(dir.path().join("alice-laptop.sqlite"), &key, b"alice").await;
     let bob = nostr_device_session(dir.path().join("bob.sqlite"), &key, b"bob");
@@ -1021,7 +1021,7 @@ impl InboxSealer for RejoinRecordingSealer {
 #[tokio::test]
 async fn automatic_rejoin_unseals_only_the_first_successful_offer_for_a_group() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("automatic rejoin offers").unwrap();
+    let key = raw_test_key("automatic rejoin offers");
     let clock = Arc::new(cgka_engine::convergence_clock::ManualConvergenceClock::new(
         0,
         unix_now() * 1_000,
@@ -1122,7 +1122,7 @@ async fn automatic_rejoin_unseals_only_the_first_successful_offer_for_a_group() 
 #[tokio::test]
 async fn an_offer_stored_before_the_upgrade_under_a_siblings_rumor_still_rejoins() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("multi-device upgrade offer").unwrap();
+    let key = raw_test_key("multi-device upgrade offer");
     let (mut phone, group_id, to_phone, to_laptop) = rejoin_before_the_upgrade(&dir, &key).await;
     // The old release offers the laptop's rumor, which also opens with the
     // phone's KeyPackage, and keeps that first copy when the phone's own
@@ -1175,7 +1175,7 @@ async fn an_invite_prepared_row_names_the_key_package_its_welcome_answers() {
         laptop,
         ..
     } = alice_with_two_devices("invite prepared row").await;
-    let key = SqlCipherKey::new("invite prepared row").unwrap();
+    let key = raw_test_key("invite prepared row");
     let mut bob = Device::open(dir.path().join("bob-runtime.sqlite"), &key, b"bob").await;
     let (group_id, _) = create_group(
         bob.runtime.session_mut(),
@@ -1378,7 +1378,7 @@ mod same_account_welcome {
         dir: &tempfile::TempDir,
         require: bool,
     ) -> (Device, SqliteAccountStorage, Device, GroupId) {
-        let key = SqlCipherKey::new("same-account welcome").unwrap();
+        let key = raw_test_key("same-account welcome");
         let (mut bob, _) = device_session(dir.path().join("bob.sqlite"), &key, b"bob", require);
         let (mut phone, phone_storage) =
             advertising_device(dir, &key, "alice-phone", b"alice").await;
@@ -1620,7 +1620,7 @@ async fn single_recipient_welcomes_fit_under_cached_relay_limits_where_multi_rec
     }
 
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("r11 cached size limit").unwrap();
+    let key = raw_test_key("r11 cached size limit");
     let create_inbox = TransportEndpoint("wss://sized-create-inbox.example".into());
     let invite_inbox = TransportEndpoint("wss://sized-invite-inbox.example".into());
     let group_relay = TransportEndpoint("wss://sized-group.example".into());

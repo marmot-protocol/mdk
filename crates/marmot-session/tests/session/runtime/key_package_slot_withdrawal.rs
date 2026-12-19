@@ -71,7 +71,7 @@ impl KeyPackagePublisher for WithdrawingKeyPackages {
 async fn a_withdrawn_slot_stays_empty_until_the_device_runs_again() {
     let dir = relaxed_storage_dir().unwrap();
     let database = dir.path().join("alice.sqlite");
-    let key = SqlCipherKey::new("kp slot withdrawn").unwrap();
+    let key = raw_test_key("kp slot withdrawn");
     let wall = Arc::new(TestWallClock::new(unix_now()));
     let publisher = WithdrawingKeyPackages::default();
     let mut runtime = slot_runtime(
@@ -132,7 +132,7 @@ async fn a_withdrawn_slot_stays_empty_until_the_device_runs_again() {
 async fn a_withdrawal_no_relay_accepts_leaves_the_slot_as_it_was() {
     let dir = relaxed_storage_dir().unwrap();
     let database = dir.path().join("alice.sqlite");
-    let key = SqlCipherKey::new("kp slot withdrawal refused").unwrap();
+    let key = raw_test_key("kp slot withdrawal refused");
     let wall = Arc::new(TestWallClock::new(unix_now()));
     let publisher = WithdrawingKeyPackages::default();
     let mut runtime = slot_runtime(
@@ -172,7 +172,7 @@ async fn a_withdrawal_no_relay_accepts_leaves_the_slot_as_it_was() {
 #[tokio::test]
 async fn a_refused_second_withdrawal_keeps_the_first_one() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("kp slot second withdrawal refused").unwrap();
+    let key = raw_test_key("kp slot second withdrawal refused");
     let wall = Arc::new(TestWallClock::new(unix_now()));
     let publisher = WithdrawingKeyPackages::default();
     let mut runtime = slot_runtime(
@@ -204,7 +204,7 @@ async fn a_refused_second_withdrawal_keeps_the_first_one() {
 async fn a_restart_while_withdrawing_the_slot_republishes_it() {
     let dir = relaxed_storage_dir().unwrap();
     let database = dir.path().join("alice.sqlite");
-    let key = SqlCipherKey::new("kp slot withdrawal restart").unwrap();
+    let key = raw_test_key("kp slot withdrawal restart");
     let wall = Arc::new(TestWallClock::new(unix_now()));
     let publisher = WithdrawingKeyPackages::default();
     let mut runtime = slot_runtime(
@@ -248,7 +248,7 @@ async fn a_restart_while_withdrawing_the_slot_republishes_it() {
 async fn a_replacement_prepared_before_the_withdrawal_is_not_published_after_it() {
     let dir = relaxed_storage_dir().unwrap();
     let database = dir.path().join("alice.sqlite");
-    let key = SqlCipherKey::new("kp slot withdrawal pending").unwrap();
+    let key = raw_test_key("kp slot withdrawal pending");
     let wall = Arc::new(TestWallClock::new(unix_now()));
     let publisher = WithdrawingKeyPackages::default();
     let mut runtime = slot_runtime(
@@ -308,7 +308,7 @@ async fn a_replacement_prepared_before_the_withdrawal_is_not_published_after_it(
 async fn withdrawing_again_after_the_clock_moves_back_keeps_the_later_time() {
     let dir = relaxed_storage_dir().unwrap();
     let database = dir.path().join("alice.sqlite");
-    let key = SqlCipherKey::new("kp slot withdrawal clock").unwrap();
+    let key = raw_test_key("kp slot withdrawal clock");
     let wall = Arc::new(TestWallClock::new(unix_now()));
     let publisher = WithdrawingKeyPackages::default();
     let runtime = |publisher: &WithdrawingKeyPackages| {
@@ -349,7 +349,7 @@ async fn withdrawing_again_after_the_clock_moves_back_keeps_the_later_time() {
 async fn a_device_that_never_published_withdraws_nothing() {
     let dir = relaxed_storage_dir().unwrap();
     let database = dir.path().join("alice.sqlite");
-    let key = SqlCipherKey::new("kp slot withdrawal unpublished").unwrap();
+    let key = raw_test_key("kp slot withdrawal unpublished");
     let wall = Arc::new(TestWallClock::new(unix_now()));
     let publisher = WithdrawingKeyPackages::default();
     let mut runtime = slot_runtime(
@@ -390,7 +390,7 @@ async fn sign_out_withdraws_primary_and_derived_secondary_slots() {
 
     let dir = relaxed_storage_dir().unwrap();
     let database = dir.path().join("alice.sqlite");
-    let key = SqlCipherKey::new("pq sign out withdraws all slots").unwrap();
+    let key = raw_test_key("pq sign out withdraws all slots");
     let wall = Arc::new(TestWallClock::new(unix_now()));
     let publisher = WithdrawingKeyPackages::default();
     let session = AccountDeviceSession::open(
@@ -435,7 +435,7 @@ async fn removed_device_withdrawal_covers_primary_supported_and_extra_secondary_
     let dir = relaxed_storage_dir().unwrap();
     let now = unix_now();
     let wall = Arc::new(TestWallClock::new(now));
-    let key = SqlCipherKey::new("pq removed device withdrawal").unwrap();
+    let key = raw_test_key("pq removed device withdrawal");
     let phone_slot: DeviceSlotId = [0x11; 32];
     let removed_slot: DeviceSlotId = [0x22; 32];
     let device_group = GroupId::new(vec![0xDA; 16]);
@@ -448,7 +448,7 @@ async fn removed_device_withdrawal_covers_primary_supported_and_extra_secondary_
     let session = AccountDeviceSession::open(
         SessionConfig::new(
             dir.path().join("phone.sqlite"),
-            SqlCipherKey::new(key.as_secret_str()).unwrap(),
+            duplicate_test_key(&key),
             pad32(b"alice"),
             Box::new(transport_nostr_peeler::NostrMlsPeeler::default()),
             Arc::new(nostr_sealer(b"alice")),

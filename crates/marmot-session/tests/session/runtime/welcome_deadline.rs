@@ -33,7 +33,7 @@ fn reopened_owed_invite_unaudited(
     let TransportEnvelope::Welcome { recipient } = welcome.envelope.clone() else {
         unreachable!("the fixture's Welcome")
     };
-    let key = SqlCipherKey::new("marmot welcome withdrawal key").unwrap();
+    let key = raw_test_key("marmot welcome withdrawal key");
     let policy =
         StaticTransportRouting::new(vec![TransportEndpoint("wss://alice-inbox.example".into())])
             .with_group_route(
@@ -886,7 +886,7 @@ async fn a_watched_welcome_held_by_fanout_or_route_retry_does_not_keep_maintenan
 
     // Case 2: Reopen with NO inbox route for recipient so welcome_route_retries paces it.
     drop(runtime);
-    let key = SqlCipherKey::new("marmot welcome withdrawal key").unwrap();
+    let key = raw_test_key("marmot welcome withdrawal key");
     let no_route_policy =
         StaticTransportRouting::new(vec![TransportEndpoint("wss://alice-inbox.example".into())])
             .with_group_route(

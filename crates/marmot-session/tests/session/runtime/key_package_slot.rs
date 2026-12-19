@@ -55,7 +55,7 @@ fn advertised_components(key_package: &cgka_traits::engine::KeyPackage) -> Vec<u
 #[tokio::test]
 async fn the_slot_is_republished_weekly_with_a_thirty_day_lifetime() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("kp slot weekly refresh").unwrap();
+    let key = raw_test_key("kp slot weekly refresh");
     // KeyPackage lifetimes come from the system clock.
     let wall = Arc::new(TestWallClock::new(unix_now()));
     let publisher = RecordingKeyPackages::default();
@@ -124,7 +124,7 @@ async fn the_slot_is_republished_weekly_with_a_thirty_day_lifetime() {
 #[tokio::test]
 async fn a_refresh_scheduled_under_the_old_lifetime_is_due_a_week_after_publication() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("kp slot legacy refresh schedule").unwrap();
+    let key = raw_test_key("kp slot legacy refresh schedule");
     let wall = Arc::new(TestWallClock::new(unix_now()));
     let mut runtime = slot_runtime(
         current_session(dir.path().join("alice.sqlite"), &key, b"alice"),
@@ -157,7 +157,7 @@ async fn a_change_in_supported_components_republishes_the_slot() {
     use cgka_traits::app_components::GROUP_AVATAR_URL_COMPONENT_ID;
     let dir = relaxed_storage_dir().unwrap();
     let database = dir.path().join("alice.sqlite");
-    let key = SqlCipherKey::new("kp slot capability change").unwrap();
+    let key = raw_test_key("kp slot capability change");
     let wall = Arc::new(TestWallClock::new(unix_now()));
     let publisher = RecordingKeyPackages::default();
     let open = |upgraded| {
@@ -202,13 +202,13 @@ async fn a_change_in_supported_components_republishes_the_slot() {
 #[tokio::test]
 async fn a_consumed_key_package_waits_for_its_randomized_jitter_before_republishing() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("kp slot consumed jitter").unwrap();
+    let key = raw_test_key("kp slot consumed jitter");
     let start = unix_now();
 
     let run_with_seed = |name: &'static str, seed: u64| {
         let alice_path = dir.path().join(format!("{name}.sqlite"));
         let bob_path = dir.path().join(format!("bob-{name}.sqlite"));
-        let key = SqlCipherKey::new(key.as_secret_str()).unwrap();
+        let key = duplicate_test_key(&key);
         async move {
             let wall = Arc::new(TestWallClock::new(start));
             let publisher = RecordingKeyPackages::default();
@@ -295,7 +295,7 @@ async fn a_consumed_key_package_waits_for_its_randomized_jitter_before_republish
 #[tokio::test]
 async fn a_welcome_that_consumes_the_current_key_package_republishes_the_slot() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("kp slot consumed welcome").unwrap();
+    let key = raw_test_key("kp slot consumed welcome");
     let wall = Arc::new(TestWallClock::new(unix_now()));
     let publisher = RecordingKeyPackages::default();
     let mut alice = slot_runtime(
@@ -334,7 +334,7 @@ async fn a_welcome_that_consumes_the_current_key_package_republishes_the_slot() 
 #[tokio::test]
 async fn a_welcome_built_before_a_refresh_opens_for_a_day_after_the_replacement_is_confirmed() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("kp slot superseded welcome").unwrap();
+    let key = raw_test_key("kp slot superseded welcome");
     let wall = Arc::new(TestWallClock::new(unix_now()));
     let mut alice = slot_runtime(
         nostr_device_session(dir.path().join("alice.sqlite"), &key, b"alice"),
@@ -400,7 +400,7 @@ async fn a_welcome_built_before_a_refresh_opens_for_a_day_after_the_replacement_
 #[tokio::test]
 async fn a_consumed_replacement_superseded_before_confirmation_keeps_its_day() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("kp slot consumed superseded").unwrap();
+    let key = raw_test_key("kp slot consumed superseded");
     let wall = Arc::new(TestWallClock::new(unix_now()));
     let publisher = RefusingKeyPackages::default();
     let mut alice = slot_runtime(
@@ -456,7 +456,7 @@ async fn a_consumed_replacement_superseded_before_confirmation_keeps_its_day() {
 async fn a_restart_during_a_refresh_keeps_one_slot_and_every_key() {
     let dir = relaxed_storage_dir().unwrap();
     let database = dir.path().join("alice.sqlite");
-    let key = SqlCipherKey::new("kp slot restart refresh").unwrap();
+    let key = raw_test_key("kp slot restart refresh");
     let wall = Arc::new(TestWallClock::new(unix_now()));
     let mut runtime = slot_runtime(
         current_session(&database, &key, b"alice"),
@@ -608,7 +608,7 @@ impl KeyPackagePublisher for RefusingKeyPackages {
 #[tokio::test]
 async fn a_replacement_the_publisher_can_no_longer_send_is_resigned() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("kp slot unusable pending").unwrap();
+    let key = raw_test_key("kp slot unusable pending");
     let wall = Arc::new(TestWallClock::new(unix_now()));
     let publisher = RefusingKeyPackages::default();
     let mut runtime = slot_runtime(
@@ -663,7 +663,7 @@ async fn a_replacement_the_publisher_can_no_longer_send_is_resigned() {
 #[tokio::test]
 async fn a_publisher_that_refuses_its_own_artifacts_gets_one_resigned_replacement() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("kp slot refusing publisher").unwrap();
+    let key = raw_test_key("kp slot refusing publisher");
     let wall = Arc::new(TestWallClock::new(unix_now()));
     let publisher = RefusingKeyPackages::default();
     publisher.refuse_all.store(true, Ordering::Relaxed);
@@ -710,7 +710,7 @@ async fn a_publisher_that_refuses_its_own_artifacts_gets_one_resigned_replacemen
 #[tokio::test]
 async fn paused_maintenance_leaves_an_unusable_replacement_for_resume() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("kp slot unusable while paused").unwrap();
+    let key = raw_test_key("kp slot unusable while paused");
     let wall = Arc::new(TestWallClock::new(unix_now()));
     let publisher = RefusingKeyPackages::default();
     let mut runtime = slot_runtime(
@@ -754,7 +754,7 @@ async fn paused_maintenance_leaves_an_unusable_replacement_for_resume() {
 async fn a_restart_while_sending_the_resigned_replacement_does_not_resign_again() {
     let dir = relaxed_storage_dir().unwrap();
     let database = dir.path().join("alice.sqlite");
-    let key = SqlCipherKey::new("kp slot resign restart").unwrap();
+    let key = raw_test_key("kp slot resign restart");
     let wall = Arc::new(TestWallClock::new(unix_now()));
     let publisher = RefusingKeyPackages::default();
     let open = || {
@@ -806,7 +806,7 @@ async fn a_restart_while_sending_the_resigned_replacement_does_not_resign_again(
 #[tokio::test]
 async fn a_later_build_replaces_an_artifact_an_earlier_build_could_not_send() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("kp slot later build").unwrap();
+    let key = raw_test_key("kp slot later build");
     let wall = Arc::new(TestWallClock::new(unix_now()));
     let publisher = RefusingKeyPackages::default();
     publisher.refuse_all.store(true, Ordering::Relaxed);
@@ -849,7 +849,7 @@ async fn a_later_build_replaces_an_artifact_an_earlier_build_could_not_send() {
 #[tokio::test]
 async fn a_superseded_replacement_recorded_by_an_earlier_build_waits_for_a_confirmed_one() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("kp slot legacy superseded").unwrap();
+    let key = raw_test_key("kp slot legacy superseded");
     let wall = Arc::new(TestWallClock::new(unix_now()));
     let publisher = RefusingKeyPackages::default();
     publisher.refuse_all.store(true, Ordering::Relaxed);
@@ -913,7 +913,7 @@ async fn a_superseded_replacement_recorded_by_an_earlier_build_waits_for_a_confi
 #[tokio::test]
 async fn a_current_key_package_the_publisher_can_no_longer_send_is_replaced() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("kp slot unusable current").unwrap();
+    let key = raw_test_key("kp slot unusable current");
     let wall = Arc::new(TestWallClock::new(unix_now()));
     let publisher = RefusingKeyPackages::default();
     publisher.partial.store(true, Ordering::Relaxed);
@@ -1000,7 +1000,7 @@ async fn an_expired_pending_replacement_is_not_published_and_is_replaced_on_next
     }
 
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("kp slot expired pending").unwrap();
+    let key = raw_test_key("kp slot expired pending");
     let now = unix_now();
     let wall = Arc::new(TestWallClock::new(now));
     let inner = RecordingKeyPackages::default();
@@ -1077,7 +1077,7 @@ async fn an_expired_pending_replacement_is_not_published_and_is_replaced_on_next
 #[tokio::test]
 async fn an_expired_current_key_package_is_not_republished_or_fanned_out() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("kp slot expired current fanout").unwrap();
+    let key = raw_test_key("kp slot expired current fanout");
     let now = unix_now();
     let wall = Arc::new(TestWallClock::new(now));
     let publisher = RefusingKeyPackages::default();
@@ -1140,7 +1140,7 @@ async fn an_expired_current_key_package_is_not_republished_or_fanned_out() {
 async fn empty_routing_does_not_strand_key_package_publication_once_a_writable_relay_is_added() {
     let dir = relaxed_storage_dir().unwrap();
     let database = dir.path().join("alice.sqlite");
-    let key = SqlCipherKey::new("kp slot empty routing recovery").unwrap();
+    let key = raw_test_key("kp slot empty routing recovery");
     let now = unix_now();
     let wall = Arc::new(TestWallClock::new(now));
     let publisher = RecordingKeyPackages::default();
@@ -1238,7 +1238,7 @@ async fn persisted_pending_and_fanout_retries_respect_removed_or_read_only_relay
 
     let dir = relaxed_storage_dir().unwrap();
     let database = dir.path().join("alice.sqlite");
-    let key = SqlCipherKey::new("kp slot read-only retry policy").unwrap();
+    let key = raw_test_key("kp slot read-only retry policy");
     let now = unix_now();
     let wall = Arc::new(TestWallClock::new(now));
     let read_only = "wss://became-read-only.example";
@@ -1472,7 +1472,7 @@ async fn empty_routes_do_not_announce_unsigned_or_stale_pending_replacement() {
         AccountDeviceSession::open(
             SessionConfig::new(
                 database.clone(),
-                SqlCipherKey::new(key_phrase).unwrap(),
+                raw_test_key(key_phrase),
                 pad32(b"alice"),
                 Box::new(transport_nostr_peeler::NostrMlsPeeler::default()),
                 Arc::new(nostr_sealer(b"alice")),
@@ -1689,7 +1689,7 @@ async fn unsettled_laptop_device_group(
         encode_nostr_routing_v1,
     };
 
-    let key = SqlCipherKey::new("device group runtime key").unwrap();
+    let key = raw_test_key("device group runtime key");
     let phone_slot: DeviceSlotId = [0x11; 32];
     let laptop_slot: DeviceSlotId = [0x22; 32];
     let device_group = GroupId::new(vec![0xD8; 16]);
@@ -1706,7 +1706,7 @@ async fn unsettled_laptop_device_group(
         let session = AccountDeviceSession::open(
             SessionConfig::new(
                 path.clone(),
-                SqlCipherKey::new(key.as_secret_str()).unwrap(),
+                duplicate_test_key(&key),
                 pad32(b"alice"),
                 Box::new(transport_nostr_peeler::NostrMlsPeeler::default()),
                 Arc::new(nostr_sealer(b"alice")),
@@ -1953,7 +1953,7 @@ async fn maintenance_due_reports_tag_key_announcement_and_removed_slot_deadlines
     //    then re-enable announcement_group so ONLY KP announcement is owed.
     runtime.set_device_tag_key_holding(&[]).await.unwrap();
     drop(runtime);
-    let key = SqlCipherKey::new("device group runtime key").unwrap();
+    let key = raw_test_key("device group runtime key");
     let device_group_route = [0x7c; 32];
     let device_group_relay = "wss://device-group-due.example";
     let mut supported = default_group_components();
@@ -2235,7 +2235,7 @@ async fn slot_lifecycle_and_roster_announcement_preserve_48_byte_key_package_ref
 #[tokio::test]
 async fn default_runtime_publishes_only_primary_0x0001_slot() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("kp default single slot").unwrap();
+    let key = raw_test_key("kp default single slot");
     let wall = Arc::new(TestWallClock::new(unix_now()));
     let publisher = RecordingKeyPackages::default();
     let mut runtime = slot_runtime(
@@ -2279,7 +2279,7 @@ async fn secondary_slot_publication_waits_for_primary_and_device_group_self_upda
     const PQ_ID: u16 = 0x0020;
 
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("pq device group secondary slot").unwrap();
+    let key = raw_test_key("pq device group secondary slot");
     let now = unix_now();
     let wall = Arc::new(TestWallClock::new(now));
 
@@ -2298,7 +2298,7 @@ async fn secondary_slot_publication_waits_for_primary_and_device_group_self_upda
     let open_laptop = |suites: &[u16]| {
         let mut cfg = SessionConfig::new(
             laptop_path.clone(),
-            SqlCipherKey::new(key.as_secret_str()).unwrap(),
+            duplicate_test_key(&key),
             pad32(b"alice"),
             Box::new(transport_nostr_peeler::NostrMlsPeeler::default()),
             Arc::new(nostr_sealer(b"alice")),
@@ -2317,7 +2317,7 @@ async fn secondary_slot_publication_waits_for_primary_and_device_group_self_upda
     let phone_session = AccountDeviceSession::open(
         SessionConfig::new(
             dir.path().join("phone.sqlite"),
-            SqlCipherKey::new(key.as_secret_str()).unwrap(),
+            duplicate_test_key(&key),
             pad32(b"alice"),
             Box::new(transport_nostr_peeler::NostrMlsPeeler::default()),
             Arc::new(nostr_sealer(b"alice")),
@@ -2585,7 +2585,7 @@ async fn disabling_secondary_ciphersuite_withdraws_with_backoff_and_sweeps_expir
 
     let dir = relaxed_storage_dir().unwrap();
     let db = dir.path().join("alice.sqlite");
-    let key = SqlCipherKey::new("pq disabled withdraw backoff sweep").unwrap();
+    let key = raw_test_key("pq disabled withdraw backoff sweep");
     let now = unix_now();
     let wall = Arc::new(TestWallClock::new(now));
     let publisher = ControlledWithdrawalPublisher::default();
@@ -2786,7 +2786,7 @@ async fn interrupted_disabled_secondary_withdrawal_retries_on_restart_and_forces
     }
 
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("pq interrupted disabled withdrawal").unwrap();
+    let key = raw_test_key("pq interrupted disabled withdrawal");
     let now = unix_now();
     let wall = Arc::new(TestWallClock::new(now));
 
@@ -2994,7 +2994,7 @@ async fn ambiguous_failed_disabled_secondary_withdrawal_keeps_pending_floor_on_r
     }
 
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("pq ambiguous failed withdrawal").unwrap();
+    let key = raw_test_key("pq ambiguous failed withdrawal");
     let now = unix_now();
     let wall = Arc::new(TestWallClock::new(now));
 

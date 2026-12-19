@@ -13,7 +13,7 @@ use cgka_traits::storage::StorageError;
 use rusqlite::types::Value;
 
 const FIXTURE: &str = include_str!("../../../fixtures/account-v0.10.4.sql");
-const FIXTURE_KEY: &str = "mdk storage v0.10.4 fixture key";
+const FIXTURE_KEY: [u8; 32] = [0x10; 32];
 const FIXTURE_LABEL: &str = "bob";
 const V0_10_4_LATEST_MIGRATION: usize = 89;
 const ROTATED_GROUP: &str = "5cd77cb71f1a861ace44d13e4dfdae3d";
@@ -39,14 +39,14 @@ const PRESERVED_TABLES: &[&str] = &[
 ];
 
 fn write_fixture(path: &std::path::Path) {
-    let key = SqlCipherKey::new(FIXTURE_KEY).unwrap();
+    let key = SqlCipherKey::raw(FIXTURE_KEY);
     let conn = rusqlite::Connection::open(path).unwrap();
     open_hardened_sqlcipher(&conn, &key, SqlCipherHardening::live_cache()).unwrap();
     conn.execute_batch(FIXTURE).unwrap();
 }
 
 fn raw(path: &std::path::Path) -> rusqlite::Connection {
-    let key = SqlCipherKey::new(FIXTURE_KEY).unwrap();
+    let key = SqlCipherKey::raw(FIXTURE_KEY);
     let conn = rusqlite::Connection::open(path).unwrap();
     open_hardened_sqlcipher(&conn, &key, SqlCipherHardening::live_cache()).unwrap();
     conn
@@ -173,7 +173,7 @@ fn v0_10_4_account_upgrades_without_losing_state_or_raising_notices() {
     );
 
     // Forward migration through the production open path.
-    let key = SqlCipherKey::new(FIXTURE_KEY).unwrap();
+    let key = SqlCipherKey::raw(FIXTURE_KEY);
     let store = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
     let app = store.app_storage();
     assert_eq!(

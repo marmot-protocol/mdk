@@ -71,7 +71,7 @@ const CHILD_ENV: &str = "MDK_CGKA_CRASH_CHILD";
 const DATABASE_ENV: &str = "MDK_CGKA_CRASH_DATABASE";
 const CRASH_POINT_ENV: &str = "MDK_CGKA_TEST_CRASH_POINT";
 const CRASH_OCCURRENCE_ENV: &str = "MDK_CGKA_TEST_CRASH_OCCURRENCE";
-const DATABASE_KEY: &str = "cgka convergence crash recovery key";
+const DATABASE_KEY: [u8; 32] = [0x31; 32];
 const READY_PREFIX: &str = "MDK_CGKA_TEST_CRASH_READY:";
 const H5_POINT: &str = "historical-apply-before-commit";
 const H6_POINT: &str = "retained-anchor-after-rewind";
@@ -414,7 +414,7 @@ fn run_parent_case(point: &str, stranded_epoch: EpochId, stranded_snapshot: Opti
         "WAL must survive the abrupt process stop"
     );
 
-    let key = SqlCipherKey::new(DATABASE_KEY).expect("parent SQLCipher key");
+    let key = SqlCipherKey::raw(DATABASE_KEY);
     let storage =
         SqliteAccountStorage::open_encrypted(&database, &key).expect("reopen killed database");
     let group_ids = storage.list_groups().expect("list persisted groups");
@@ -553,7 +553,7 @@ fn run_transition_parent_case(point: &str) {
         "database missing after kill at {point}; stderr:\n{stderr}"
     );
 
-    let key = SqlCipherKey::new(DATABASE_KEY).expect("transition SQLCipher key");
+    let key = SqlCipherKey::raw(DATABASE_KEY);
     let storage =
         SqliteAccountStorage::open_encrypted(&database, &key).expect("reopen transition database");
     let group_ids = storage.list_groups().expect("list transition groups");
@@ -663,7 +663,7 @@ fn run_child_case(database: &Path) {
     let (mut david, _david_storage) = build_memory_client(b"david-crash");
     let (mut eve, _eve_storage) = build_memory_client(b"eve-crash");
 
-    let key = SqlCipherKey::new(DATABASE_KEY).expect("child SQLCipher key");
+    let key = SqlCipherKey::raw(DATABASE_KEY);
     let carol_storage =
         SqliteAccountStorage::open_encrypted(database, &key).expect("open child database");
     let mut carol = build_client_with_storage(CAROL_SEED, carol_storage.clone());
@@ -1092,7 +1092,7 @@ fn candidate_replay_kill_restores_preprobe_state_without_hydration() {
                 &[("MDK_CGKA_REPLAY_NESTED", if nested { "1" } else { "0" })],
             )
             .kill_when_ready();
-            let key = SqlCipherKey::new(DATABASE_KEY).unwrap();
+            let key = SqlCipherKey::raw(DATABASE_KEY);
             let storage = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
             let group = storage.list_groups().unwrap().pop().unwrap();
             let expected: serde_json::Value = serde_json::from_slice(
@@ -1115,8 +1115,7 @@ fn run_probe_child(database: &Path) {
     use cgka_traits::storage::StorageProvider;
     let (mut alice, _) = build_memory_client(b"probe-alice");
     let storage =
-        SqliteAccountStorage::open_encrypted(database, &SqlCipherKey::new(DATABASE_KEY).unwrap())
-            .unwrap();
+        SqliteAccountStorage::open_encrypted(database, &SqlCipherKey::raw(DATABASE_KEY)).unwrap();
     let mut carol = build_client_with_storage(CAROL_SEED, storage.clone());
     let kp = carol.fresh_key_package().unwrap();
     let (group, created) = alice
@@ -1233,11 +1232,9 @@ fn resumable_slices_kill_with_live_state_restored_and_restart_from_durable_input
         let dir = tempfile::tempdir().unwrap();
         let database = dir.path().join("slice.sqlite3");
         spawn_crash_child(&database, point, &[]).kill_when_ready();
-        let storage = SqliteAccountStorage::open_encrypted(
-            &database,
-            &SqlCipherKey::new(DATABASE_KEY).unwrap(),
-        )
-        .unwrap();
+        let storage =
+            SqliteAccountStorage::open_encrypted(&database, &SqlCipherKey::raw(DATABASE_KEY))
+                .unwrap();
         let group = storage.list_groups().unwrap().pop().unwrap();
         let expected: serde_json::Value = serde_json::from_slice(
             &std::fs::read(database.with_extension("slice-expected.json")).unwrap(),
@@ -1296,11 +1293,9 @@ fn canonical_application_kill_keeps_ratchet_disposition_and_outbox_atomic() {
         let dir = tempfile::tempdir().unwrap();
         let database = dir.path().join("application.sqlite3");
         spawn_crash_child(&database, point, &[]).kill_when_ready();
-        let storage = SqliteAccountStorage::open_encrypted(
-            &database,
-            &SqlCipherKey::new(DATABASE_KEY).unwrap(),
-        )
-        .unwrap();
+        let storage =
+            SqliteAccountStorage::open_encrypted(&database, &SqlCipherKey::raw(DATABASE_KEY))
+                .unwrap();
         let group = storage.list_groups().unwrap().pop().unwrap();
         let app = storage
             .list_messages(&group, EpochId(7))
@@ -1364,8 +1359,7 @@ fn canonical_application_kill_keeps_ratchet_disposition_and_outbox_atomic() {
 fn run_application_child(database: &Path) {
     let (mut alice, _) = build_memory_client(b"alice-app-crash");
     let storage =
-        SqliteAccountStorage::open_encrypted(database, &SqlCipherKey::new(DATABASE_KEY).unwrap())
-            .unwrap();
+        SqliteAccountStorage::open_encrypted(database, &SqlCipherKey::raw(DATABASE_KEY)).unwrap();
     let mut carol = build_client_with_storage(CAROL_SEED, storage.clone());
     let carol_kp = carol.fresh_key_package().unwrap();
     let (group, created) = alice
@@ -1821,8 +1815,7 @@ fn run_pending_ref_restart(mode: &str) {
     let prepared = expected.prepared.as_ref().unwrap();
     assert_eq!(prepared.pending.as_u64(), 1);
     let storage =
-        SqliteAccountStorage::open_encrypted(&database, &SqlCipherKey::new(DATABASE_KEY).unwrap())
-            .unwrap();
+        SqliteAccountStorage::open_encrypted(&database, &SqlCipherKey::raw(DATABASE_KEY)).unwrap();
     assert_recovery_pending(&storage, &expected);
     let frozen_before = storage.list_outbound_fanouts().unwrap();
     if mode != "fanout" {
@@ -1937,7 +1930,7 @@ fn run_pending_ref_restart(mode: &str) {
     );
     let target_storage = SqliteAccountStorage::open_encrypted(
         database.with_extension("target.sqlite3"),
-        &SqlCipherKey::new(DATABASE_KEY).unwrap(),
+        &SqlCipherKey::raw(DATABASE_KEY),
     )
     .unwrap();
     let mut target = build_recovery_client(RECOVERY_TARGET, target_storage.clone());
@@ -2021,8 +2014,7 @@ fn run_recovery_parent(point: &str) {
         serde_json::from_slice(&std::fs::read(database.with_extension("expected.json")).unwrap())
             .unwrap();
     let storage =
-        SqliteAccountStorage::open_encrypted(&database, &SqlCipherKey::new(DATABASE_KEY).unwrap())
-            .unwrap();
+        SqliteAccountStorage::open_encrypted(&database, &SqlCipherKey::raw(DATABASE_KEY)).unwrap();
     let group_id = &expected.group_id;
     let descriptors = storage.list_group_evolutions_for_group(group_id).unwrap();
     assert_eq!(descriptors.len(), 1);
@@ -2166,7 +2158,7 @@ fn run_recovery_parent(point: &str) {
         // consent; restoring publication is not authorization to replace it.
         let target_storage = SqliteAccountStorage::open_encrypted(
             database.with_extension("target.sqlite3"),
-            &SqlCipherKey::new(DATABASE_KEY).unwrap(),
+            &SqlCipherKey::raw(DATABASE_KEY),
         )
         .unwrap();
         let mut target = build_recovery_client(RECOVERY_TARGET, target_storage.clone());
@@ -2262,7 +2254,7 @@ fn run_recovery_parent(point: &str) {
         // the failed unexposed commit must not become a convergence barrier.
         let target_storage = SqliteAccountStorage::open_encrypted(
             database.with_extension("target.sqlite3"),
-            &SqlCipherKey::new(DATABASE_KEY).unwrap(),
+            &SqlCipherKey::raw(DATABASE_KEY),
         )
         .unwrap();
         let mut target = build_recovery_client(RECOVERY_TARGET, target_storage.clone());
@@ -2339,7 +2331,7 @@ fn sign_recovery_crash_grant(
 }
 
 fn run_recovery_child(database: &Path) {
-    let key = SqlCipherKey::new(DATABASE_KEY).unwrap();
+    let key = SqlCipherKey::raw(DATABASE_KEY);
     let pending_ref_restart = std::env::var(PENDING_REF_RESTART_ENV).ok();
     let storage = SqliteAccountStorage::open_encrypted(database, &key).unwrap();
     let target_storage =

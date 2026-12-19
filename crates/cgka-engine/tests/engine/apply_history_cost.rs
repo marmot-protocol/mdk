@@ -226,7 +226,7 @@ fn probe_full_snapshot(store: &SqliteAccountStorage, group_id: &GroupId) -> (u64
 fn canonical_apply_cost_with_stored_history() {
     let dir = tempfile::tempdir().unwrap();
     let alice_path = dir.path().join("alice.sqlite");
-    let key = SqlCipherKey::new("apply history cost key").unwrap();
+    let key = SqlCipherKey::raw([0x32; 32]);
     let alice_store = SqliteAccountStorage::open_encrypted(&alice_path, &key).unwrap();
     let inspect = alice_store.clone();
     let applied = Arc::new(AtomicU64::new(0));

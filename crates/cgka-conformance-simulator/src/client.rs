@@ -64,7 +64,7 @@ pub const POST_QUANTUM_CIPHERSUITE: Ciphersuite =
     Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
 
 const STORAGE_MODE_ENV: &str = "MDK_CONFORMANCE_SQLITE_STORAGE";
-const TEMP_FILE_KEY: &str = "marmot-conformance-sqlite-temp-key";
+const TEMP_FILE_KEY: [u8; 32] = [0x61; 32];
 const HARNESS_CONVERGENCE_SETTLED_AT_MS: u64 = 1_000_000;
 const HARNESS_CONVERGENCE_DRAIN_PASSES: usize = 8;
 const MISSING_DEFAULT_GROUP: &str = "must create or join a group first";
@@ -1465,7 +1465,7 @@ impl HarnessStorageBacking {
             HarnessStorageMode::TempFileBackedSqlite => {
                 let storage_dir = tempfile::tempdir().map_err(|err| err.to_string())?;
                 let path = storage_dir.path().join("client.sqlite3");
-                let key = SqlCipherKey::new(TEMP_FILE_KEY).map_err(|err| err.to_string())?;
+                let key = SqlCipherKey::raw(TEMP_FILE_KEY);
                 Ok(Self::FileBacked {
                     _storage_dir: Some(storage_dir),
                     path,
