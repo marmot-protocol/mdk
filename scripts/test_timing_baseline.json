@@ -187,7 +187,7 @@
       "sleep": 1
     },
     "crates/marmot-app/src/runtime/account_worker/tests/recovery_runner_host_tests.rs": {
-      "sleep": 19
+      "sleep": 5
     },
     "crates/marmot-app/src/runtime/account_worker/tests/refused_subscription_send_tests.rs": {
       "sleep": 1
@@ -213,15 +213,11 @@
       "short_timeout": 2
     },
     "crates/marmot-app/src/runtime/conversation_window/tests.rs": {
-      "sleep": 5,
-      "short_timeout": 17
+      "sleep": 2,
+      "short_timeout": 2
     },
     "crates/marmot-app/src/runtime/presented_chat_list.rs": {
       "short_timeout": 3
-    },
-    "crates/marmot-app/src/runtime/tests.rs": {
-      "sleep": 3,
-      "short_timeout": 10
     },
     "crates/marmot-app/src/sqlcipher/concurrency_tests.rs": {
       "sleep": 1
@@ -436,15 +432,10 @@
       "sleep": 1
     },
     "crates/transport-nostr-adapter/src/sdk_client.rs": {
-      "sleep": 10,
-      "short_timeout": 10
+      "short_timeout": 8
     },
     "crates/transport-nostr-adapter/src/sweep/tests.rs": {
       "sleep": 3
-    },
-    "crates/transport-nostr-adapter/tests/adapter/inbound_routing.rs": {
-      "sleep": 8,
-      "short_timeout": 18
     },
     "crates/transport-nostr-adapter/tests/adapter/relay_limit_subscriptions.rs": {
       "sleep": 4,
@@ -467,8 +458,8 @@
       "sleep": 1
     },
     "crates/transport-nostr/src/tests.rs": {
-      "sleep": 21,
-      "short_timeout": 31
+      "sleep": 1,
+      "short_timeout": 1
     },
     "experiments/relay-backend-probe/src/acquisition.rs": {
       "short_timeout": 2

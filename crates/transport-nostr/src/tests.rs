@@ -314,11 +314,11 @@ async fn overflow_marker_uses_one_worker_and_stops_when_storage_closes() {
         Err(AccountDeliveryRecoveryMarkerError::Closed)
     });
     timeout(
-        Duration::from_secs(1),
+        Duration::from_secs(5),
         overflow.persist_marker_before_drop(marker),
     )
     .await
-    .expect("terminal storage closure must release the marker worker");
+    .expect("closed storage must stop the marker worker promptly");
 
     assert_eq!(attempts.load(Ordering::SeqCst), 1);
     assert!(overflow.marker_barrier_complete());
@@ -339,16 +339,17 @@ async fn assert_stale_marker_worker_preserves_new_generation(
     assert!(overflow.start_marker_persistence());
     let old_attempt = overflow.start_recovery(1);
 
-    let entered = Arc::new(AtomicBool::new(false));
-    let release = Arc::new(AtomicBool::new(false));
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let release = SpillGate::new();
+    let entered_tx = Arc::new(StdMutex::new(Some(entered_tx)));
+    let release_state = release.state();
     let marker: AccountDeliveryRecoveryMarker = {
-        let entered = entered.clone();
-        let release = release.clone();
+        let entered_tx = entered_tx.clone();
         Arc::new(move |_, _, _, _| {
-            entered.store(true, Ordering::SeqCst);
-            while !release.load(Ordering::SeqCst) {
-                std::thread::yield_now();
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
             }
+            wait_spill_gate(&release_state);
             result
         })
     };
@@ -356,13 +357,10 @@ async fn assert_stale_marker_worker_preserves_new_generation(
         let overflow = overflow.clone();
         tokio::spawn(async move { overflow.persist_marker_before_drop(marker).await })
     };
-    timeout(Duration::from_secs(1), async {
-        while !entered.load(Ordering::SeqCst) {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("the old generation marker worker must start");
+    timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("the old generation marker worker must start")
+        .unwrap();
 
     assert!(
         overflow.finish_recovery(old_attempt).is_none(),
@@ -377,10 +375,10 @@ async fn assert_stale_marker_worker_preserves_new_generation(
     overflow.consume_signal(new_generation);
     assert!(overflow.start_marker_persistence());
 
-    release.store(true, Ordering::SeqCst);
-    timeout(Duration::from_secs(1), worker)
+    release.open();
+    timeout(Duration::from_secs(5), worker)
         .await
-        .expect("the stale marker worker must stop")
+        .expect("the stale marker worker exits once released")
         .unwrap();
 
     assert!(
@@ -779,7 +777,7 @@ async fn busy_notification_worker_absorbs_rebuild_replay_without_loss() {
     sdk.shutdown_accounts().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn notification_consumer_exit_closes_only_account_delivery() {
     let relay = Arc::new(RecordingRelayClient::default());
     let relay_plane = MarmotRelayPlane::new(Some(Duration::from_secs(30)), relay.clone());
@@ -837,7 +835,7 @@ async fn notification_consumer_exit_closes_only_account_delivery() {
 /// A lag means only that the consumer fell behind; the live subscriptions
 /// did not fail. The account keeps its route, gets one control record per
 /// loss generation, and the loss carries the lowest REQ floor of its lags.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn notification_lag_keeps_account_delivery_open_and_bounds_the_loss() {
     use NostrNotificationLossFloor::{Since, Unbounded};
     let relay = Arc::new(RecordingRelayClient::default());
@@ -1075,7 +1073,7 @@ async fn live_predecessor_keeps_its_control_record() {
 
 /// A scoped supervisor charges the floor its source read at the lag, and the
 /// shared forwarder, whose receiver spans accounts, charges none.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn supervised_notification_lag_charges_the_source_floor() {
     // This test runs the plane's shared notification consumer itself.
     let relay = Arc::new(RecordingRelayClient::without_relay_messages());
@@ -1562,7 +1560,7 @@ async fn aborted_scoped_supervisors_release_health_across_account_restarts() {
     plane.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn notification_supervisor_restarts_after_consumer_panic() {
     // This test runs the plane's shared notification consumer itself.
     let relay = Arc::new(RecordingRelayClient::without_relay_messages());
@@ -1582,7 +1580,7 @@ async fn notification_supervisor_restarts_after_consumer_panic() {
             if health.panics == 1 && source.subscriptions.load(Ordering::SeqCst) == 1 {
                 break;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
     })
     .await
@@ -1623,7 +1621,7 @@ async fn notification_supervisor_restarts_after_consumer_panic() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn clean_sdk_shutdown_stays_terminal_across_spawn_router_reentry() {
     let relay_plane = MarmotRelayPlane::with_subscription_rebuild_lookback(Duration::from_secs(30));
     let relay = Arc::new(RecordingRelayClient::default());
@@ -3092,10 +3090,14 @@ async fn full_account_queue_spills_before_it_omits() {
     let endpoint = TransportEndpoint("wss://relay.example".into());
     // The durable spill keeps two deliveries and reports every later one full.
     let kept = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::new(AtomicUsize::new(0));
+    let all_seen = Arc::new(tokio::sync::Notify::new());
     let spill = kept.clone();
+    let seen_writer = seen.clone();
+    let notify_seen = all_seen.clone();
     let store: AccountDeliverySpillStore = Arc::new(move |deliveries| {
         let mut spill = spill.lock().unwrap();
-        Ok(deliveries
+        let dispositions: Vec<_> = deliveries
             .iter()
             .map(|delivery| {
                 if spill.len() < 2 {
@@ -3105,7 +3107,11 @@ async fn full_account_queue_spills_before_it_omits() {
                     DeliverySpillDisposition::Full
                 }
             })
-            .collect())
+            .collect();
+        if seen_writer.fetch_add(deliveries.len(), Ordering::SeqCst) + deliveries.len() >= 3 {
+            notify_seen.notify_waiters();
+        }
+        Ok(dispositions)
     });
     let adapter = relay_plane.account_adapter_with_recovery_marker(
         alice.clone(),
@@ -3141,11 +3147,20 @@ async fn full_account_queue_spills_before_it_omits() {
 
     let settled = timeout(Duration::from_secs(5), async {
         loop {
+            let notified = all_seen.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if seen.load(Ordering::SeqCst) >= 3 {
+                break;
+            }
+            notified.await;
+        }
+        loop {
             let health = relay_plane.relay_health().await;
             if health.account_delivery_spilled == 2 && health.account_delivery_dropped == 1 {
                 break health;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::task::yield_now().await;
         }
     })
     .await;
@@ -3243,12 +3258,15 @@ async fn router_drops_record_the_earliest_created_at_they_lost() {
     let relay_plane = MarmotRelayPlane::new(Some(Duration::from_secs(30)), relay.clone());
     let alice = MemberId::new(vec![0xA1; 32]);
     let marked = Arc::new(StdMutex::new(Vec::new()));
+    let marker_updated = Arc::new(tokio::sync::Notify::new());
     let recorded = marked.clone();
+    let notify_marker = marker_updated.clone();
     let marker: AccountDeliveryRecoveryMarker = Arc::new(move |_, dropped, earliest, routes| {
         recorded
             .lock()
             .unwrap()
             .push((dropped, earliest, routes.map(<[_]>::to_vec)));
+        notify_marker.notify_waiters();
         Ok(())
     });
     let adapter = relay_plane.account_adapter_with_recovery_marker(
@@ -3262,15 +3280,22 @@ async fn router_drops_record_the_earliest_created_at_they_lost() {
     fill_account_queue(&relay_plane, &adapter, &alice, 3).await;
     let wait_for = |count: u64| {
         let marked = marked.clone();
+        let marker_updated = marker_updated.clone();
         async move {
             timeout(Duration::from_secs(5), async {
-                while marked
-                    .lock()
-                    .unwrap()
-                    .last()
-                    .is_none_or(|(dropped, _, _)| *dropped < count)
-                {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
+                loop {
+                    let notified = marker_updated.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if marked
+                        .lock()
+                        .unwrap()
+                        .last()
+                        .is_some_and(|(dropped, _, _)| *dropped >= count)
+                    {
+                        break;
+                    }
+                    notified.await;
                 }
             })
             .await
@@ -3338,17 +3363,9 @@ async fn transient_spill_store_failures_are_retried_instead_of_lost() {
     );
     fill_account_queue(&relay_plane, &adapter, &alice, 1).await;
 
-    let health = timeout(Duration::from_secs(5), async {
-        loop {
-            let health = relay_plane.relay_health().await;
-            if health.account_delivery_spilled == 1 {
-                break health;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the retried write stores the delivery");
+    wait_stored_spill_settled(&adapter).await;
+    let health = relay_plane.relay_health().await;
+    assert_eq!(health.account_delivery_spilled, 1);
     assert_eq!(health.account_delivery_dropped, 0);
     assert_eq!(calls.load(Ordering::SeqCst), 3);
     assert!(!adapter.delivery_loss_blocks_cursor());
@@ -3360,12 +3377,13 @@ async fn replaced_adapter_wakes_when_an_earlier_spill_write_commits() {
     let relay_plane = MarmotRelayPlane::new(Some(Duration::from_secs(30)), relay.clone());
     let alice = MemberId::new(vec![0xA1; 32]);
     // The first writer's store waits until the adapter has been replaced.
-    let release = Arc::new(AtomicBool::new(false));
-    let gate = release.clone();
+    let gate = SpillGate::new();
+    let gate_state = gate.state();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let notify_entered = entered.clone();
     let store: AccountDeliverySpillStore = Arc::new(move |deliveries| {
-        while !gate.load(Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        notify_entered.notify_one();
+        wait_spill_gate(&gate_state);
         Ok(vec![DeliverySpillDisposition::Stored; deliveries.len()])
     });
     let first = relay_plane.account_adapter_with_recovery_marker(
@@ -3375,13 +3393,10 @@ async fn replaced_adapter_wakes_when_an_earlier_spill_write_commits() {
         Some(store.clone()),
     );
     fill_account_queue(&relay_plane, &first, &alice, 1).await;
-    timeout(Duration::from_secs(5), async {
-        while !first.delivery_loss_blocks_cursor() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the overflowed delivery is handed to the spill writer");
+    timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("the overflowed delivery is handed to the spill writer");
+    assert!(first.delivery_loss_blocks_cursor());
 
     let replacement = relay_plane.account_adapter_with_recovery_marker(
         alice.clone(),
@@ -3389,7 +3404,7 @@ async fn replaced_adapter_wakes_when_an_earlier_spill_write_commits() {
         None,
         Some(store),
     );
-    release.store(true, Ordering::SeqCst);
+    gate.open();
     let woke = timeout(
         Duration::from_secs(5),
         replacement.receive_account_delivery_or_spill(),
@@ -3420,21 +3435,13 @@ async fn replacement_after_retirement_shares_an_in_flight_spill_write() {
         let relay = Arc::new(RecordingRelayClient::default());
         let relay_plane = MarmotRelayPlane::new(Some(Duration::from_secs(30)), relay.clone());
         let alice = MemberId::new(vec![0xA1; 32]);
-        let release = Arc::new(AtomicBool::new(false));
-        // A failed assertion must still free the blocked store thread, or the
-        // runtime cannot shut down.
-        struct ReleaseOnDrop(Arc<AtomicBool>);
-        impl Drop for ReleaseOnDrop {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::SeqCst);
-            }
-        }
-        let _release_on_exit = ReleaseOnDrop(release.clone());
-        let gate = release.clone();
+        let gate = SpillGate::new();
+        let gate_state = gate.state();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let notify_entered = entered.clone();
         let store: AccountDeliverySpillStore = Arc::new(move |deliveries| {
-            while !gate.load(Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            notify_entered.notify_one();
+            wait_spill_gate(&gate_state);
             if outcome == Outcome::Commit {
                 Ok(vec![DeliverySpillDisposition::Stored; deliveries.len()])
             } else {
@@ -3442,9 +3449,12 @@ async fn replacement_after_retirement_shares_an_in_flight_spill_write() {
             }
         });
         let marked = Arc::new(StdMutex::new(Vec::new()));
+        let marker_updated = Arc::new(tokio::sync::Notify::new());
         let recorded = marked.clone();
+        let notify_marker = marker_updated.clone();
         let marker: AccountDeliveryRecoveryMarker = Arc::new(move |token, dropped, _, _| {
             recorded.lock().unwrap().push((token, dropped));
+            notify_marker.notify_waiters();
             Ok(())
         });
         let adapter = relay_plane.account_adapter_with_recovery_marker(
@@ -3454,13 +3464,10 @@ async fn replacement_after_retirement_shares_an_in_flight_spill_write() {
             Some(store.clone()),
         );
         fill_account_queue(&relay_plane, &adapter, &alice, 1).await;
-        timeout(Duration::from_secs(5), async {
-            while !adapter.delivery_loss_blocks_cursor() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("the overflowed delivery is handed to the spill writer");
+        timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("the overflowed delivery is handed to the spill writer");
+        assert!(adapter.delivery_loss_blocks_cursor());
 
         // Retirement does not wait for the held write.
         timeout(
@@ -3473,13 +3480,19 @@ async fn replacement_after_retirement_shares_an_in_flight_spill_write() {
         drop(adapter);
         let durable = || async {
             timeout(Duration::from_secs(5), async {
-                while marked
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .all(|(_, dropped)| *dropped == 0)
-                {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
+                loop {
+                    let notified = marker_updated.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if marked
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|(_, dropped)| *dropped != 0)
+                    {
+                        break;
+                    }
+                    notified.await;
                 }
             })
             .await
@@ -3487,7 +3500,7 @@ async fn replacement_after_retirement_shares_an_in_flight_spill_write() {
         };
         if outcome == Outcome::FailBeforeReplacement {
             // The write fails while no route exists.
-            release.store(true, Ordering::SeqCst);
+            gate.open();
             durable().await;
         }
         let replacement = relay_plane.account_adapter_with_recovery_marker(
@@ -3513,7 +3526,7 @@ async fn replacement_after_retirement_shares_an_in_flight_spill_write() {
         assert_eq!(take_queued(&other).message.id, unrelated.message.id);
         assert!(!other.delivery_loss_blocks_cursor());
 
-        release.store(true, Ordering::SeqCst);
+        gate.open();
         let woke = timeout(
             Duration::from_secs(5),
             replacement.receive_account_delivery_or_spill(),
@@ -3727,18 +3740,67 @@ fn recording_spill_store() -> (
 
 /// Holds a gated spill store's writer until opened. Dropping it opens it, so a
 /// failing test never strands the writer on the blocking pool.
-struct SpillGate(Arc<AtomicBool>);
+struct SpillGate(Arc<(StdMutex<bool>, std::sync::Condvar)>);
 
 impl SpillGate {
-    fn open(&self) {
-        self.0.store(true, Ordering::SeqCst);
+    fn new() -> Self {
+        Self(Arc::new((StdMutex::new(false), std::sync::Condvar::new())))
     }
+
+    fn state(&self) -> Arc<(StdMutex<bool>, std::sync::Condvar)> {
+        self.0.clone()
+    }
+
+    fn open(&self) {
+        let (lock, condvar) = &*self.0;
+        *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+        condvar.notify_all();
+    }
+}
+
+fn wait_spill_gate(state: &(StdMutex<bool>, std::sync::Condvar)) {
+    let (lock, condvar) = state;
+    let guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = condvar
+        .wait_while(guard, |opened| !*opened)
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
 }
 
 impl Drop for SpillGate {
     fn drop(&mut self) {
         self.open();
     }
+}
+
+/// Wait for a spill writer that stores at least one delivery
+/// (`DeliverySpillDisposition::Stored`) to settle its hand-off.
+///
+/// Production notifies `spill_ready` only when `stored > 0`, so this helper
+/// asserts that at least one stored spill has been recorded and must only be
+/// called with stores that return `Stored` (never `stored == 0`).
+async fn wait_stored_spill_settled(adapter: &MarmotRelayPlaneAccountAdapter) {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let ready = adapter.delivery_overflow.spill_ready.notified();
+            tokio::pin!(ready);
+            ready.as_mut().enable();
+            if !adapter.delivery_loss_blocks_cursor() {
+                assert!(
+                    adapter
+                        .delivery_overflow
+                        .metrics
+                        .spilled
+                        .load(Ordering::Relaxed)
+                        > 0,
+                    "wait_stored_spill_settled requires a store that records at least one Stored row"
+                );
+                return;
+            }
+            ready.await;
+        }
+    })
+    .await
+    .expect("the spill writer settles the hand-off");
 }
 
 /// A recording spill store whose writer waits for the returned gate, so a
@@ -3749,12 +3811,10 @@ fn gated_recording_spill_store() -> (
     SpillGate,
 ) {
     let (record, kept) = recording_spill_store();
-    let gate = SpillGate(Arc::new(AtomicBool::new(false)));
-    let opened = gate.0.clone();
+    let gate = SpillGate::new();
+    let state = gate.state();
     let store: AccountDeliverySpillStore = Arc::new(move |deliveries| {
-        while !opened.load(Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        wait_spill_gate(&state);
         record(deliveries)
     });
     (store, kept, gate)
@@ -4050,7 +4110,7 @@ async fn silent_peer_lease_fences() {
 /// A completed replay can be queued in the adapter while the plane router is
 /// paused. The admission fence must cover that queue until the actual router
 /// installs a cursor pin, not merely until the replay flusher finishes.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn replay_handoff_fences_cursor() {
     let relay = Arc::new(RecordingRelayClient::default());
     let plane = MarmotRelayPlane::new(Some(Duration::from_secs(30)), relay.clone());
@@ -4152,7 +4212,7 @@ async fn replay_handoff_fences_cursor() {
 /// A frame the adapter's fence holds is in no queue, yet a restart past it
 /// would never fetch it again: it caps the commit like a queued delivery,
 /// and stops capping once the owner's plan releases it.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn fence_held_frame_caps_cursor() {
     let relay = Arc::new(RecordingRelayClient::default());
     let plane = MarmotRelayPlane::new(Some(Duration::from_secs(30)), relay.clone());
@@ -4630,7 +4690,7 @@ async fn seal_passes_a_discard_its_replacement_replays() {
 /// Notify permits coalesce, but the adapter retains loss for every account.
 /// A router that starts after both losses must drain both without a cursor
 /// seal, so idle accounts still persist their recovery obligation.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn replay_loss_wakes_accounts() {
     let relay = Arc::new(RecordingRelayClient::default());
     let plane = MarmotRelayPlane::new(Some(Duration::from_secs(30)), relay.clone());
@@ -4771,13 +4831,7 @@ async fn cursor_seal_stops_where_a_restart_still_fetches_every_queued_delivery()
         OPENED_CURSOR + 1_500,
         TransportDeliveryPlane::Group,
     ));
-    timeout(Duration::from_secs(5), async {
-        while adapter.delivery_loss_blocks_cursor() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the spill writer settles the hand-off");
+    wait_stored_spill_settled(&adapter).await;
     assert_eq!(kept.lock().unwrap().len(), 1);
 
     // An inbox wrap keeps the NIP-59 widening its REQ adds: two days older
@@ -4945,13 +4999,7 @@ async fn deliveries_placed_after_a_live_seal_spill_what_only_that_promotion_stop
         "no commit passes a delivery still in the spill hand-off"
     );
     gate.open();
-    timeout(Duration::from_secs(5), async {
-        while adapter.delivery_loss_blocks_cursor() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the spill writer settles both hand-offs");
+    wait_stored_spill_settled(&adapter).await;
     assert_eq!(
         adapter.seal_transport_cursor(Some(OPENED_CURSOR + 3_000), |_| true),
         Some(live_floor + CURSOR_LOOKBACK),
@@ -4981,15 +5029,7 @@ async fn deliveries_placed_after_a_live_seal_spill_what_only_that_promotion_stop
 async fn a_settled_commit_spills_only_what_arrives_during_its_save() {
     let (store, kept) = recording_spill_store();
     let (relay_plane, adapter, alice) = cursor_floor_adapter(Some(store), None);
-    let settles = || async {
-        timeout(Duration::from_secs(5), async {
-            while adapter.delivery_loss_blocks_cursor() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("the spill writer settles the hand-off");
-    };
+    let settles = || wait_stored_spill_settled(&adapter);
     let drained = Some(OPENED_CURSOR + 2_000);
     assert_eq!(adapter.seal_transport_cursor(drained, |_| true), drained);
     // Arrives while the checkpoint's save runs.
@@ -5036,9 +5076,12 @@ async fn a_settled_commit_spills_only_what_arrives_during_its_save() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn without_a_spill_a_delivery_below_the_live_floor_becomes_bounded_loss() {
     let marked = Arc::new(StdMutex::new(Vec::new()));
+    let marker_updated = Arc::new(tokio::sync::Notify::new());
     let recorded = marked.clone();
+    let notify_marker = marker_updated.clone();
     let marker: AccountDeliveryRecoveryMarker = Arc::new(move |_, dropped, earliest, _| {
         recorded.lock().unwrap().push((dropped, earliest));
+        notify_marker.notify_waiters();
         Ok(())
     });
     let (relay_plane, adapter, alice) = cursor_floor_adapter(None, Some(marker));
@@ -5058,8 +5101,14 @@ async fn without_a_spill_a_delivery_below_the_live_floor_becomes_bounded_loss() 
         "pending loss holds every commit"
     );
     timeout(Duration::from_secs(5), async {
-        while marked.lock().unwrap().is_empty() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+        loop {
+            let notified = marker_updated.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !marked.lock().unwrap().is_empty() {
+                break;
+            }
+            notified.await;
         }
     })
     .await
@@ -5102,13 +5151,7 @@ async fn a_failed_save_lowers_the_floor_its_seal_raised() {
         OPENED_CURSOR + 1_001,
         TransportDeliveryPlane::Group,
     ));
-    timeout(Duration::from_secs(5), async {
-        while adapter.delivery_loss_blocks_cursor() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the spill writer settles the earlier hand-off");
+    wait_stored_spill_settled(&adapter).await;
     assert_eq!(
         adapter.seal_transport_cursor(promoted, |_| true),
         Some(OPENED_CURSOR + 1_001 + CURSOR_LOOKBACK),
@@ -5168,26 +5211,14 @@ async fn a_fenced_settled_commit_keeps_spilling_what_live_promotion_exposed() {
     assert_eq!(reached, None);
     adapter.settle_transport_cursor(reached);
     gate.open();
-    timeout(Duration::from_secs(5), async {
-        while adapter.delivery_loss_blocks_cursor() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the spill writer settles the hand-off");
+    wait_stored_spill_settled(&adapter).await;
     relay_plane.route_account_delivery_for_test(cursor_floor_delivery(
         &alice,
         2,
         OPENED_CURSOR + 1_001,
         TransportDeliveryPlane::Group,
     ));
-    timeout(Duration::from_secs(5), async {
-        while adapter.delivery_loss_blocks_cursor() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the spill writer settles the second hand-off");
+    wait_stored_spill_settled(&adapter).await;
     assert_eq!(kept.lock().unwrap().len(), 2);
     assert!(drain_queued_created_at(&adapter).is_empty());
 }
@@ -5209,15 +5240,7 @@ async fn before_the_first_settled_cursor_a_seal_spills_every_older_arrival() {
             TransportDeliveryPlane::Group,
         ));
     };
-    let settles = || async {
-        timeout(Duration::from_secs(5), async {
-            while adapter.delivery_loss_blocks_cursor() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("the spill writer settles the hand-off");
-    };
+    let settles = || wait_stored_spill_settled(&adapter);
     let candidate = Some(OPENED_CURSOR + 2_000);
     route(1, OPENED_CURSOR + 500);
     assert_eq!(
@@ -5258,7 +5281,7 @@ async fn before_the_first_settled_cursor_a_seal_spills_every_older_arrival() {
     assert_eq!(kept.lock().unwrap().len(), 1);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn account_queue_overflow_invalidates_eose_without_blocking_other_accounts() {
     let relay = Arc::new(RecordingRelayClient::default());
     let relay_plane = MarmotRelayPlane::new(Some(Duration::from_secs(30)), relay.clone());
@@ -6563,7 +6586,7 @@ fn sign_group_event(event: &mut NostrTransportEvent) {
     *event = NostrTransportEvent::from_nostr_event(&signed).unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn supervised_notification_lag_delivers_later_inbound_exactly_once() {
     use nostr_sdk::prelude::{EventBuilder, FinalizeEvent, Keys, Tag};
 
@@ -6868,7 +6891,7 @@ async fn loss_authority_router_updates_a_marker_with_its_control_already_queued(
 /// A reopen cancelled mid-retirement leaves nothing running. The reaper
 /// retires the context, and a replacement registered afterwards keeps its
 /// SDK context.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "current_thread")]
 async fn cancelled_reopen_retirement_cannot_remove_a_replacement_context() {
     use futures::FutureExt;
     use nostr_sdk::prelude::Keys;
@@ -6898,6 +6921,7 @@ async fn cancelled_reopen_retirement_cannot_remove_a_replacement_context() {
         .await
         .insert(alice.clone(), forwarder);
 
+    tokio::time::pause();
     // The reopening worker is cancelled after its first poll.
     assert!(
         plane
@@ -6910,7 +6934,11 @@ async fn cancelled_reopen_retirement_cannot_remove_a_replacement_context() {
     sdk.register_account(alice.clone(), Arc::new(keys))
         .await
         .expect("the reaper retired the old context");
-    tokio::time::sleep(RELAY_PLANE_TASK_ABORT_WAIT * 2).await;
+    tokio::time::advance(RELAY_PLANE_TASK_ABORT_WAIT * 2).await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::resume();
     assert!(
         sdk.notification_loss_for_account(&alice).await.is_ok(),
         "no retirement outlives the cancelled worker"
@@ -7098,7 +7126,6 @@ async fn publish_allows_independent_account_registration() {
     use nostr_sdk::local_relay::LocalRelay;
     use nostr_sdk::prelude::{EventBuilder, Keys};
     use tokio::sync::Semaphore;
-    use tokio::time::sleep;
 
     let gate = PublicAckGate(Arc::new(Semaphore::new(0)));
     let relay = LocalRelay::builder().write_policy(gate.clone()).build();
@@ -7109,6 +7136,7 @@ async fn publish_allows_independent_account_registration() {
     let account = MemberId::new(first.public_key().to_bytes().to_vec());
     let fallback = NostrSdkRelayClient::new(NostrSdkClient::builder().build());
     fallback.client().shutdown().await;
+    let mut liveness = plane.relay_liveness_changes().unwrap();
     let adapter = plane.account_adapter(account.clone(), Arc::new(fallback.clone()));
     plane
         .set_transport_signer(&account, first.clone())
@@ -7124,8 +7152,12 @@ async fn publish_allows_independent_account_registration() {
         .await
         .unwrap();
     timeout(Duration::from_secs(5), async {
-        while plane.relay_health().await.connected != 1 {
-            sleep(Duration::from_millis(10)).await;
+        loop {
+            liveness.borrow_and_update();
+            if plane.relay_health().await.connected == 1 {
+                break;
+            }
+            liveness.changed().await.unwrap();
         }
     })
     .await
@@ -7142,7 +7174,7 @@ async fn publish_allows_independent_account_registration() {
     let second_id = MemberId::new(second.public_key().to_bytes().to_vec());
     let second_adapter = plane.account_adapter(second_id.clone(), Arc::new(fallback.clone()));
     timeout(
-        Duration::from_secs(1),
+        Duration::from_secs(5),
         plane.set_transport_signer(&second_id, second.clone()),
     )
     .await
@@ -7486,7 +7518,7 @@ async fn dropping_the_last_plane_handle_releases_its_transport() {
     drop(plane);
     timeout(Duration::from_secs(5), async {
         while transport.upgrade().is_some() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::task::yield_now().await;
         }
     })
     .await
