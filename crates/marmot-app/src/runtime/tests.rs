@@ -8196,38 +8196,28 @@ async fn import_legacy_check_does_not_repopulate_evicted_cache_during_removal() 
     };
     assert!(!cached());
 
-    let import = tokio::spawn({
-        let runtime = runtime.clone();
-        async move {
-            runtime
-                .create_or_import_account(AccountSetupRequest {
-                    import_nsec: Some(Zeroizing::new(nsec)),
-                    ..AccountSetupRequest::default()
-                })
-                .await
-        }
-    });
-    // Give the import time to run as far as it can while removal holds
-    // worker_transactions; it either parks on it or goes on without it.
-    for _ in 0..50 {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        assert!(
-            !cached(),
-            "the import must not reopen account_storage before acquiring worker_transactions"
-        );
-        assert!(
-            !import.is_finished(),
-            "the import must be parked on worker_transactions while removal holds it"
-        );
-    }
+    // Poll the import itself once while removal holds `worker_transactions`.
+    // Its first wait is that lock, so a single poll runs it as far as it can go:
+    // `Pending` proves it parked there, and the cache must still be empty.
+    let mut import = Box::pin(runtime.create_or_import_account(AccountSetupRequest {
+        import_nsec: Some(Zeroizing::new(nsec)),
+        ..AccountSetupRequest::default()
+    }));
+    assert!(
+        futures::poll!(import.as_mut()).is_pending(),
+        "the import must be parked on worker_transactions while removal holds it"
+    );
+    assert!(
+        !cached(),
+        "the import must not reopen account_storage before acquiring worker_transactions"
+    );
 
     home.remove_account(&account.label).unwrap();
     drop(tx_guard);
     // Only the parked window above is asserted. The removal finished first, so
     // the import has no account to resume and would go on to a fresh import
-    // against an unreachable relay; stop it instead of waiting for that.
-    import.abort();
-    let _ = import.await;
+    // against an unreachable relay; drop it instead of waiting for that.
+    drop(import);
     runtime.shutdown_and_close().await.unwrap();
 }
 
@@ -8253,32 +8243,22 @@ async fn import_waiting_for_removal_stops_when_shutdown_begins() {
 
     let tx_guard = runtime.accounts.worker_transactions.lock().await;
     app.drop_account_caches(&account.label);
-    let import = tokio::spawn({
-        let runtime = runtime.clone();
-        async move {
-            runtime
-                .create_or_import_account(AccountSetupRequest {
-                    import_nsec: Some(Zeroizing::new(nsec)),
-                    ..AccountSetupRequest::default()
-                })
-                .await
-        }
-    });
-    // Let the import get past its first lifecycle check and park on the lock.
-    for _ in 0..50 {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        assert!(
-            !import.is_finished(),
-            "the import must be parked on worker_transactions while it is held"
-        );
-    }
+    // Park the import on the lock with one poll, start shutdown, release the
+    // lock and finish that same future.
+    let mut import = Box::pin(runtime.create_or_import_account(AccountSetupRequest {
+        import_nsec: Some(Zeroizing::new(nsec)),
+        ..AccountSetupRequest::default()
+    }));
+    assert!(
+        futures::poll!(import.as_mut()).is_pending(),
+        "the import must be parked on worker_transactions while it is held"
+    );
 
     runtime.accounts.shared.lifecycle().begin_shutdown();
     drop(tx_guard);
     let result = tokio::time::timeout(Duration::from_secs(10), import)
         .await
-        .expect("the import finishes once the lock is released")
-        .unwrap();
+        .expect("the import finishes once the lock is released");
     assert!(
         matches!(result, Err(AppError::RuntimeStopping)),
         "an import that waited through a shutdown must report RuntimeStopping, got {result:?}"
