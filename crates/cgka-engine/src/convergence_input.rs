@@ -186,26 +186,22 @@ impl ConvergenceInputContext {
         }
     }
 
-    pub(crate) fn opens_pass(&self, input: ClassifiedConvergenceInput) -> bool {
-        input.can_start_pass()
-            && match input.role {
-                ConvergencePassMemberRole::CommitEdge => true,
-                ConvergencePassMemberRole::ProposalDependency => false,
-                ConvergencePassMemberRole::AppWitnessCandidate => {
-                    self.has_competing_commit_before(input.source_epoch)
-                }
+    fn drives_convergence(&self, role: ConvergencePassMemberRole, source_epoch: u64) -> bool {
+        match role {
+            ConvergencePassMemberRole::CommitEdge => true,
+            ConvergencePassMemberRole::ProposalDependency => false,
+            ConvergencePassMemberRole::AppWitnessCandidate => {
+                self.has_competing_commit_before(source_epoch)
             }
+        }
+    }
+
+    pub(crate) fn opens_pass(&self, input: ClassifiedConvergenceInput) -> bool {
+        input.can_start_pass() && self.drives_convergence(input.role, input.source_epoch)
     }
 
     pub(crate) fn gates_outbound(&self, input: ClassifiedConvergenceInput) -> bool {
-        input.can_gate_outbound()
-            && match input.role {
-                ConvergencePassMemberRole::CommitEdge => true,
-                ConvergencePassMemberRole::ProposalDependency => false,
-                ConvergencePassMemberRole::AppWitnessCandidate => {
-                    self.has_competing_commit_before(input.source_epoch)
-                }
-            }
+        input.can_gate_outbound() && self.drives_convergence(input.role, input.source_epoch)
     }
 
     /// Whether a member of an already-active pass keeps outbound work gated.
@@ -215,13 +211,7 @@ impl ConvergenceInputContext {
     /// record has already moved to `Processed`; outbound work must still wait
     /// until the durable pass reaches `Completed`.
     pub(crate) fn active_pass_member_gates_outbound(&self, member: &ConvergencePassMember) -> bool {
-        match member.role {
-            ConvergencePassMemberRole::CommitEdge => true,
-            ConvergencePassMemberRole::ProposalDependency => false,
-            ConvergencePassMemberRole::AppWitnessCandidate => {
-                self.has_competing_commit_before(member.source_epoch)
-            }
-        }
+        self.drives_convergence(member.role, member.source_epoch)
     }
 }
 
