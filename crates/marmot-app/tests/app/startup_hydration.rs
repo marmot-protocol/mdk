@@ -12,6 +12,7 @@
 use std::time::{Duration, Instant};
 
 use cgka_traits::types::GroupId;
+use futures::future::LocalBoxFuture;
 use marmot_account::AccountHome;
 use marmot_app::{
     AppError, MAX_GROUP_MEMBER_IDS_PAGE_SIZE, MarmotApp, MarmotAppConfig, MarmotAppRuntime,
@@ -34,22 +35,63 @@ fn open_store(dir: &tempfile::TempDir, relay_url: &str, hold_ms: Option<u64>) ->
     MarmotApp::with_relay_and_config(dir.path(), relay_url.to_owned(), config)
 }
 
-#[test]
-fn sustained_command_traffic_does_not_starve_the_hydration_pipeline() {
+fn run_hydration_test(name: &str, body: impl AsyncFnOnce() + Send + 'static) {
     let thread = std::thread::Builder::new()
-        .name("startup-hydration-flood".to_owned())
+        .name(name.to_owned())
         .stack_size(8 * 1024 * 1024)
-        .spawn(|| {
+        .spawn(move || {
             let test_runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .thread_stack_size(8 * 1024 * 1024)
                 .enable_all()
                 .build()
                 .unwrap();
-            test_runtime.block_on(sustained_traffic_body());
+            test_runtime.block_on(body());
         })
         .unwrap();
     thread.join().unwrap();
+}
+
+fn publish_donor(url: &str) -> LocalBoxFuture<'_, (tempfile::TempDir, String)> {
+    Box::pin(async move {
+        let dir = tempfile::tempdir().unwrap();
+        let home = AccountHome::open(dir.path());
+        home.create_account("donor").unwrap();
+        let id = home.account("donor").unwrap().account_id_hex;
+        let app = open_store(&dir, url, None);
+        let mut donor = app.client("donor").await.unwrap();
+        donor.publish_key_package().await.unwrap();
+        (dir, id)
+    })
+}
+
+fn seed_groups<'a>(
+    dir: &'a tempfile::TempDir,
+    url: &'a str,
+    donor: &'a str,
+    prefix: &'a str,
+) -> LocalBoxFuture<'a, Vec<GroupId>> {
+    Box::pin(async move {
+        let app = open_store(dir, url, None);
+        let mut client = app.client(BENCH_ACCOUNT).await.unwrap();
+        let mut groups = Vec::with_capacity(GROUP_COUNT);
+        for group in 0..GROUP_COUNT {
+            groups.push(
+                client
+                    .create_group(&format!("{prefix} group {group}"), &[donor])
+                    .await
+                    .unwrap()
+                    .operation
+                    .expect("eligible fixture members"),
+            );
+        }
+        groups
+    })
+}
+
+#[test]
+fn sustained_command_traffic_does_not_starve_the_hydration_pipeline() {
+    run_hydration_test("startup-hydration-flood", sustained_traffic_body);
 }
 
 /// The pipeline serves a bounded command budget between batches (mdk#1161
@@ -67,34 +109,12 @@ async fn sustained_traffic_body() {
     let relay = crate::limited_relay::app_relay().await;
     let url = relay.url().await.to_string();
 
-    let dir_donor = tempfile::tempdir().unwrap();
-    let home_donor = AccountHome::open(dir_donor.path());
-    home_donor.create_account("donor").unwrap();
-    let donor_id = home_donor.account("donor").unwrap().account_id_hex;
-    {
-        let app_donor = open_store(&dir_donor, &url, None);
-        let mut donor = app_donor.client("donor").await.unwrap();
-        donor.publish_key_package().await.unwrap();
-    }
+    let (_donor_dir, donor_id) = publish_donor(&url).await;
 
     let dir = tempfile::tempdir().unwrap();
     let home = AccountHome::open(dir.path());
     home.create_account(BENCH_ACCOUNT).unwrap();
-    let mut group_ids = Vec::new();
-    {
-        let app_fixture = open_store(&dir, &url, None);
-        let mut client = app_fixture.client(BENCH_ACCOUNT).await.unwrap();
-        for group in 0..GROUP_COUNT {
-            group_ids.push(
-                client
-                    .create_group(&format!("flooded group {group}"), &[donor_id.as_str()])
-                    .await
-                    .unwrap()
-                    .operation
-                    .expect("eligible fixture members"),
-            );
-        }
-    }
+    let group_ids = seed_groups(&dir, &url, &donor_id, "flooded").await;
 
     // Slow the pipeline down (200ms per batch, GROUP_COUNT groups over
     // batches of 4 => >= 2 batches) so the flood overlaps it.
@@ -158,20 +178,7 @@ async fn sustained_traffic_body() {
 
 #[test]
 fn chat_list_is_readable_and_group_reads_wait_per_group_while_hydration_is_held() {
-    let thread = std::thread::Builder::new()
-        .name("startup-hydration-hold".to_owned())
-        .stack_size(8 * 1024 * 1024)
-        .spawn(|| {
-            let test_runtime = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .thread_stack_size(8 * 1024 * 1024)
-                .enable_all()
-                .build()
-                .unwrap();
-            test_runtime.block_on(held_hydration_body());
-        })
-        .unwrap();
-    thread.join().unwrap();
+    run_hydration_test("startup-hydration-hold", held_hydration_body);
 }
 
 async fn held_hydration_body() {
@@ -179,36 +186,14 @@ async fn held_hydration_body() {
     let url = relay.url().await.to_string();
 
     // --- one member key-package donor in its own store ---
-    let dir_donor = tempfile::tempdir().unwrap();
-    let home_donor = AccountHome::open(dir_donor.path());
-    home_donor.create_account("donor").unwrap();
-    let donor_id = home_donor.account("donor").unwrap().account_id_hex;
-    {
-        let app_donor = open_store(&dir_donor, &url, None);
-        let mut donor = app_donor.client("donor").await.unwrap();
-        donor.publish_key_package().await.unwrap();
-    }
+    let (_donor_dir, donor_id) = publish_donor(&url).await;
 
     // --- fixture store with GROUP_COUNT groups ---
     let dir = tempfile::tempdir().unwrap();
     let home = AccountHome::open(dir.path());
     home.create_account(BENCH_ACCOUNT).unwrap();
     let creator_id = home.account(BENCH_ACCOUNT).unwrap().account_id_hex;
-    let mut group_ids = Vec::new();
-    {
-        let app_fixture = open_store(&dir, &url, None);
-        let mut client = app_fixture.client(BENCH_ACCOUNT).await.unwrap();
-        for group in 0..GROUP_COUNT {
-            group_ids.push(
-                client
-                    .create_group(&format!("held group {group}"), &[donor_id.as_str()])
-                    .await
-                    .unwrap()
-                    .operation
-                    .expect("eligible fixture members"),
-            );
-        }
-    }
+    let group_ids = seed_groups(&dir, &url, &donor_id, "held").await;
 
     // --- boot 1: hydration held; readiness and the chat list must not wait ---
     let app = open_store(&dir, &url, Some(BATCH_HOLD_MS));
@@ -378,20 +363,10 @@ async fn held_hydration_body() {
 
 #[test]
 fn existing_direct_conversation_is_not_a_miss_while_upgrade_backfill_is_held() {
-    let thread = std::thread::Builder::new()
-        .name("startup-hydration-direct-index".to_owned())
-        .stack_size(8 * 1024 * 1024)
-        .spawn(|| {
-            let test_runtime = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .thread_stack_size(8 * 1024 * 1024)
-                .enable_all()
-                .build()
-                .unwrap();
-            test_runtime.block_on(held_direct_conversation_index_body());
-        })
-        .unwrap();
-    thread.join().unwrap();
+    run_hydration_test(
+        "startup-hydration-direct-index",
+        held_direct_conversation_index_body,
+    );
 }
 
 /// First open after migration 50: Direct groups exist, the peer index is
@@ -402,15 +377,7 @@ async fn held_direct_conversation_index_body() {
     let relay = crate::limited_relay::app_relay().await;
     let url = relay.url().await.to_string();
 
-    let dir_donor = tempfile::tempdir().unwrap();
-    let home_donor = AccountHome::open(dir_donor.path());
-    home_donor.create_account("donor").unwrap();
-    let donor_id = home_donor.account("donor").unwrap().account_id_hex;
-    {
-        let app_donor = open_store(&dir_donor, &url, None);
-        let mut donor = app_donor.client("donor").await.unwrap();
-        donor.publish_key_package().await.unwrap();
-    }
+    let (_donor_dir, donor_id) = publish_donor(&url).await;
 
     let dir = tempfile::tempdir().unwrap();
     let home = AccountHome::open(dir.path());
