@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use nostr::prelude::Keys;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::Zeroizing;
 
@@ -77,12 +78,8 @@ pub trait AccountSecretStore: Send + Sync {
     fn has_secret_for_account_id(&self, _account_id_hex: &str) -> AccountHomeResult<bool> {
         Ok(false)
     }
-    fn write_secret(
-        &self,
-        account: &AccountSummary,
-        keys: &nostr::prelude::Keys,
-    ) -> AccountHomeResult<()>;
-    fn load_secret(&self, account: &AccountSummary) -> AccountHomeResult<nostr::prelude::Keys>;
+    fn write_secret(&self, account: &AccountSummary, keys: &Keys) -> AccountHomeResult<()>;
+    fn load_secret(&self, account: &AccountSummary) -> AccountHomeResult<Keys>;
     fn write_raw_secret(
         &self,
         account: &AccountSummary,
@@ -90,7 +87,7 @@ pub trait AccountSecretStore: Send + Sync {
     ) -> AccountHomeResult<()> {
         let secret_key = nostr::prelude::SecretKey::from_slice(secret)
             .map_err(|_| AccountHomeError::InvalidSecretKey)?;
-        let keys = nostr::prelude::Keys::new(secret_key);
+        let keys = Keys::new(secret_key);
         self.write_secret(account, &keys)
     }
     fn load_raw_secret(&self, account: &AccountSummary) -> AccountHomeResult<Zeroizing<[u8; 32]>> {
@@ -123,6 +120,31 @@ impl LocalFileSecretStore {
             .join(label)
             .join(ACCOUNT_SECRET_FILE)
     }
+
+    // Move the plaintext hex directly into a zeroizing field before JSON
+    // serialization so no crate-owned String copy is dropped unwiped.
+    fn write_hex(
+        &self,
+        account: &AccountSummary,
+        secret_key_hex: StoredSecretKeyHex,
+    ) -> AccountHomeResult<()> {
+        write_secret_json(
+            self.secret_path(&account.label),
+            &StoredAccountSecret {
+                version: stored_secret_version(),
+                backend: stored_secret_backend(),
+                secret_key_hex,
+            },
+        )
+    }
+
+    fn read_hex(&self, account: &AccountSummary) -> AccountHomeResult<StoredSecretKeyHex> {
+        let secret: StoredAccountSecret = read_secret_json(self.secret_path(&account.label))?;
+        if secret.backend != LOCAL_FILE_SECRET_BACKEND {
+            return Err(AccountHomeError::UnsupportedSecretBackend(secret.backend));
+        }
+        Ok(secret.secret_key_hex)
+    }
 }
 
 impl AccountSecretStore for LocalFileSecretStore {
@@ -130,31 +152,15 @@ impl AccountSecretStore for LocalFileSecretStore {
         Ok(self.secret_path(label).exists())
     }
 
-    fn write_secret(
-        &self,
-        account: &AccountSummary,
-        keys: &nostr::prelude::Keys,
-    ) -> AccountHomeResult<()> {
-        // Move the plaintext hex directly into a zeroizing field before JSON
-        // serialization so no crate-owned String copy is dropped unwiped.
-        write_secret_json(
-            self.secret_path(&account.label),
-            &StoredAccountSecret {
-                version: stored_secret_version(),
-                backend: stored_secret_backend(),
-                secret_key_hex: StoredSecretKeyHex::new(keys.secret_key().to_secret_hex()),
-            },
+    fn write_secret(&self, account: &AccountSummary, keys: &Keys) -> AccountHomeResult<()> {
+        self.write_hex(
+            account,
+            StoredSecretKeyHex::new(keys.secret_key().to_secret_hex()),
         )
     }
 
-    fn load_secret(&self, account: &AccountSummary) -> AccountHomeResult<nostr::prelude::Keys> {
-        let secret: StoredAccountSecret = read_secret_json(self.secret_path(&account.label))?;
-        if secret.backend != LOCAL_FILE_SECRET_BACKEND {
-            return Err(AccountHomeError::UnsupportedSecretBackend(
-                secret.backend.clone(),
-            ));
-        }
-        nostr::prelude::Keys::parse(secret.secret_key_hex.as_str())
+    fn load_secret(&self, account: &AccountSummary) -> AccountHomeResult<Keys> {
+        Keys::parse(self.read_hex(account)?.as_str())
             .map_err(|_| AccountHomeError::InvalidSecretKey)
     }
 
@@ -163,24 +169,11 @@ impl AccountSecretStore for LocalFileSecretStore {
         account: &AccountSummary,
         secret: &[u8; 32],
     ) -> AccountHomeResult<()> {
-        write_secret_json(
-            self.secret_path(&account.label),
-            &StoredAccountSecret {
-                version: stored_secret_version(),
-                backend: stored_secret_backend(),
-                secret_key_hex: StoredSecretKeyHex::new(hex::encode(secret)),
-            },
-        )
+        self.write_hex(account, StoredSecretKeyHex::new(hex::encode(secret)))
     }
 
     fn load_raw_secret(&self, account: &AccountSummary) -> AccountHomeResult<Zeroizing<[u8; 32]>> {
-        let secret: StoredAccountSecret = read_secret_json(self.secret_path(&account.label))?;
-        if secret.backend != LOCAL_FILE_SECRET_BACKEND {
-            return Err(AccountHomeError::UnsupportedSecretBackend(
-                secret.backend.clone(),
-            ));
-        }
-        parse_raw_secret_hex(secret.secret_key_hex.as_str())
+        parse_raw_secret_hex(self.read_hex(account)?.as_str())
     }
 
     fn remove_secret(&self, account: &AccountSummary) -> AccountHomeResult<()> {
@@ -237,6 +230,18 @@ impl KeychainSecretStore {
         build_legacy_ios_keyring_entry(&self.service_name, account_id_hex)
     }
 
+    fn password(entry: &keyring_core::Entry) -> AccountHomeResult<Option<Zeroizing<String>>> {
+        match entry.get_password() {
+            Ok(secret) => Ok(Some(Zeroizing::new(secret))),
+            Err(keyring_core::Error::NoEntry) => Ok(None),
+            Err(err) => Err(map_keyring_error(err)),
+        }
+    }
+
+    fn current_password(&self, id: &str) -> AccountHomeResult<Option<Zeroizing<String>>> {
+        Self::password(&self.entry_for_account(id)?)
+    }
+
     fn remove_entry(entry: keyring_core::Entry) -> AccountHomeResult<()> {
         match entry.delete_credential() {
             Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),
@@ -258,24 +263,12 @@ impl KeychainSecretStore {
     fn cleanup_legacy_ios_secret(&self, _account_id_hex: &str) {}
 
     #[cfg(target_os = "ios")]
-    fn migrate_legacy_ios_secret(
-        &self,
-        account: &AccountSummary,
-    ) -> AccountHomeResult<nostr::prelude::Keys> {
-        let legacy_secret = match self
-            .legacy_entry_for_account(&account.account_id_hex)?
-            .get_password()
-        {
-            Ok(secret) => Zeroizing::new(secret),
-            Err(keyring_core::Error::NoEntry) => {
-                return Err(AccountHomeError::SecretNotFound(
-                    account.account_id_hex.clone(),
-                ));
-            }
-            Err(err) => return Err(map_keyring_error(err)),
-        };
-        let keys = nostr::prelude::Keys::parse(legacy_secret.as_str())
-            .map_err(|_| AccountHomeError::InvalidSecretKey)?;
+    fn migrate_legacy_ios_secret(&self, account: &AccountSummary) -> AccountHomeResult<Keys> {
+        let id = &account.account_id_hex;
+        let legacy_secret = Self::password(&self.legacy_entry_for_account(id)?)?
+            .ok_or_else(|| AccountHomeError::SecretNotFound(id.clone()))?;
+        let keys =
+            Keys::parse(legacy_secret.as_str()).map_err(|_| AccountHomeError::InvalidSecretKey)?;
 
         write_keyring_secret(
             &self.service_name,
@@ -303,36 +296,14 @@ impl AccountSecretStore for KeychainSecretStore {
     }
 
     fn has_secret_for_account_id(&self, account_id_hex: &str) -> AccountHomeResult<bool> {
-        match self.entry_for_account(account_id_hex)?.get_password() {
-            Ok(secret_key) => {
-                let _secret_key = Zeroizing::new(secret_key);
-                Ok(true)
-            }
-            #[cfg(target_os = "ios")]
-            Err(keyring_core::Error::NoEntry) => {
-                match self
-                    .legacy_entry_for_account(account_id_hex)?
-                    .get_password()
-                {
-                    Ok(secret_key) => {
-                        let _secret_key = Zeroizing::new(secret_key);
-                        Ok(true)
-                    }
-                    Err(keyring_core::Error::NoEntry) => Ok(false),
-                    Err(err) => Err(map_keyring_error(err)),
-                }
-            }
-            #[cfg(not(target_os = "ios"))]
-            Err(keyring_core::Error::NoEntry) => Ok(false),
-            Err(err) => Err(map_keyring_error(err)),
-        }
+        let found = self.current_password(account_id_hex)?.is_some();
+        #[cfg(target_os = "ios")]
+        let found =
+            found || Self::password(&self.legacy_entry_for_account(account_id_hex)?)?.is_some();
+        Ok(found)
     }
 
-    fn write_secret(
-        &self,
-        account: &AccountSummary,
-        keys: &nostr::prelude::Keys,
-    ) -> AccountHomeResult<()> {
+    fn write_secret(&self, account: &AccountSummary, keys: &Keys) -> AccountHomeResult<()> {
         let secret_key_hex = Zeroizing::new(keys.secret_key().to_secret_hex());
         write_keyring_secret(
             &self.service_name,
@@ -343,26 +314,17 @@ impl AccountSecretStore for KeychainSecretStore {
         Ok(())
     }
 
-    fn load_secret(&self, account: &AccountSummary) -> AccountHomeResult<nostr::prelude::Keys> {
-        match self
-            .entry_for_account(&account.account_id_hex)?
-            .get_password()
-        {
-            Ok(secret_key) => {
-                let secret_key = Zeroizing::new(secret_key);
-                let keys = nostr::prelude::Keys::parse(secret_key.as_str())
-                    .map_err(|_| AccountHomeError::InvalidSecretKey)?;
-                self.cleanup_legacy_ios_secret(&account.account_id_hex);
-                Ok(keys)
-            }
+    fn load_secret(&self, account: &AccountSummary) -> AccountHomeResult<Keys> {
+        let id = &account.account_id_hex;
+        let Some(secret) = self.current_password(id)? else {
             #[cfg(target_os = "ios")]
-            Err(keyring_core::Error::NoEntry) => self.migrate_legacy_ios_secret(account),
+            return self.migrate_legacy_ios_secret(account);
             #[cfg(not(target_os = "ios"))]
-            Err(keyring_core::Error::NoEntry) => Err(AccountHomeError::SecretNotFound(
-                account.account_id_hex.clone(),
-            )),
-            Err(err) => Err(map_keyring_error(err)),
-        }
+            return Err(AccountHomeError::SecretNotFound(id.clone()));
+        };
+        let keys = Keys::parse(secret.as_str()).map_err(|_| AccountHomeError::InvalidSecretKey)?;
+        self.cleanup_legacy_ios_secret(id);
+        Ok(keys)
     }
 
     fn write_raw_secret(
@@ -380,19 +342,11 @@ impl AccountSecretStore for KeychainSecretStore {
     }
 
     fn load_raw_secret(&self, account: &AccountSummary) -> AccountHomeResult<Zeroizing<[u8; 32]>> {
-        match self
-            .entry_for_account(&account.account_id_hex)?
-            .get_password()
-        {
-            Ok(secret_hex) => {
-                let secret_hex = Zeroizing::new(secret_hex);
-                parse_raw_secret_hex(secret_hex.as_str())
-            }
-            Err(keyring_core::Error::NoEntry) => Err(AccountHomeError::SecretNotFound(
-                account.account_id_hex.clone(),
-            )),
-            Err(err) => Err(map_keyring_error(err)),
-        }
+        let id = &account.account_id_hex;
+        let secret = self
+            .current_password(id)?
+            .ok_or_else(|| AccountHomeError::SecretNotFound(id.clone()))?;
+        parse_raw_secret_hex(secret.as_str())
     }
 
     fn remove_secret(&self, account: &AccountSummary) -> AccountHomeResult<()> {
@@ -497,7 +451,7 @@ mod tests {
     fn local_file_remove_secret_scrubs_and_unlinks_the_secret_file() {
         let dir = tempfile::tempdir().unwrap();
         let store = LocalFileSecretStore::new(dir.path());
-        let keys = nostr::prelude::Keys::generate();
+        let keys = Keys::generate();
         let secret_hex = keys.secret_key().to_secret_hex();
         let account = AccountSummary {
             label: "scrub-me".to_owned(),

@@ -12,7 +12,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 const VECTORS: &str = include_str!("../../testdata/pairing-v1.json");
-const T0: u64 = 1_800_000_000;
+use crate::common::T0;
 
 fn bytes(vector: &Value, field: &str) -> Vec<u8> {
     hex::decode(vector[field].as_str().expect("hex field")).expect("valid hex")
@@ -22,11 +22,8 @@ fn array(vector: &Value, field: &str) -> [u8; 32] {
     bytes(vector, field).try_into().expect("32 bytes")
 }
 
-fn content(vector: &Value, message: &str) -> String {
-    vector["content"][message]
-        .as_str()
-        .expect("content string")
-        .to_owned()
+fn content<'a>(vector: &'a Value, message: &str) -> &'a str {
+    vector["content"][message].as_str().expect("content string")
 }
 
 #[test]
@@ -36,6 +33,15 @@ fn pairing_vectors_match_both_state_machines() {
     assert!(!vectors.is_empty());
     for vector in vectors {
         let name = vector["name"].as_str().expect("name");
+        let check_wire = |message: &PairingMessage, kind, field: &str| {
+            let expected = content(vector, field);
+            assert_eq!(message.to_content(), expected, "{name}: {field}");
+            assert_eq!(
+                PairingMessage::from_content(kind, expected).as_ref(),
+                Ok(message),
+                "{name}: {field}"
+            );
+        };
         let account = AccountKey::new(array(vector, "account"));
         let session_id = SessionId::new(array(vector, "session_id"));
         let key_package_event_id = KeyPackageEventId::new(array(vector, "key_package_event_id"));
@@ -56,16 +62,7 @@ fn pairing_vectors_match_both_state_machines() {
         );
         assert_eq!(request.commitment, array(vector, "commitment"), "{name}");
         let request_message = PairingMessage::Request(request.clone());
-        assert_eq!(
-            request_message.to_content(),
-            content(vector, "request"),
-            "{name}"
-        );
-        assert_eq!(
-            PairingMessage::from_content(KIND_PAIRING_REQUEST, &content(vector, "request")),
-            Ok(request_message.clone()),
-            "{name}"
-        );
+        check_wire(&request_message, KIND_PAIRING_REQUEST, "request");
         assert_eq!(new.code(T0), None, "{name}: no code before an answer");
 
         let mut existing = ExistingDevicePairing::new(account, slot);
@@ -94,15 +91,7 @@ fn pairing_vectors_match_both_state_machines() {
             "{name}"
         );
         let answer_message = PairingMessage::Answer(answer);
-        assert_eq!(
-            answer_message.to_content(),
-            content(vector, "answer"),
-            "{name}"
-        );
-        assert_eq!(
-            PairingMessage::from_content(KIND_PAIRING_ANSWER, &content(vector, "answer")),
-            Ok(answer_message.clone()),
-        );
+        check_wire(&answer_message, KIND_PAIRING_ANSWER, "answer");
 
         let NewDeviceEvent::Reveal(reveal) = new.receive(&answer_message, T0) else {
             panic!("{name}: expected a reveal");
@@ -118,30 +107,22 @@ fn pairing_vectors_match_both_state_machines() {
             "{name}"
         );
         let reveal_message = PairingMessage::Reveal(reveal);
-        assert_eq!(
-            reveal_message.to_content(),
-            content(vector, "reveal"),
-            "{name}"
-        );
-        assert_eq!(
-            PairingMessage::from_content(KIND_PAIRING_REVEAL, &content(vector, "reveal")),
-            Ok(reveal_message.clone()),
-        );
+        check_wire(&reveal_message, KIND_PAIRING_REVEAL, "reveal");
 
-        let code = new.code(T0).expect("code after the answer").clone();
+        let code = new.code(T0).expect("code after the answer");
         assert_eq!(
             code.bytes().as_slice(),
             bytes(vector, "sas_bytes"),
             "{name}"
         );
-        let emoji: Vec<u64> = code.emoji_numbers().iter().map(|n| u64::from(*n)).collect();
+        let emoji = code.emoji_numbers().map(u64::from);
         let expected_emoji: Vec<u64> = vector["emoji_numbers"]
             .as_array()
             .expect("emoji numbers")
             .iter()
             .map(|n| n.as_u64().expect("number"))
             .collect();
-        assert_eq!(emoji, expected_emoji, "{name}");
+        assert_eq!(emoji.as_slice(), expected_emoji, "{name}");
 
         assert_eq!(
             existing.receive(&reveal_message, T0, T0),
@@ -150,7 +131,7 @@ fn pairing_vectors_match_both_state_machines() {
         );
         assert_eq!(
             existing.code(&session_id, T0),
-            Some(&code),
+            Some(code),
             "{name}: same code"
         );
 
@@ -207,8 +188,7 @@ fn pairing_vectors_match_both_state_machines() {
             (&existing_confirm_message, "existing_device_confirm"),
         ] {
             assert_eq!(
-                PairingMessage::from_content(KIND_PAIRING_CONFIRM, &content(vector, field))
-                    .as_ref(),
+                PairingMessage::from_content(KIND_PAIRING_CONFIRM, content(vector, field)).as_ref(),
                 Ok(message),
                 "{name}: {field}"
             );
