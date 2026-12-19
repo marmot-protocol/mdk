@@ -72,10 +72,15 @@ impl Fixture {
         limits: Limits,
     ) -> PublishOutcome {
         let target = self.publication(reference, revision, bytes, limits);
-        let outcome = self
-            .media
+        let outcome = self.publish_to(&target, bytes);
+        self.media.unlink_released(&target.take_released());
+        outcome
+    }
+
+    fn publish_to(&self, target: &AvatarPublication, bytes: &[u8]) -> PublishOutcome {
+        self.media
             .publish(
-                &target,
+                target,
                 Category::Cache,
                 &mut Cursor::new(bytes),
                 bytes.len() as u64,
@@ -83,9 +88,7 @@ impl Fixture {
                 NOW,
                 &|| false,
             )
-            .unwrap();
-        self.media.unlink_released(&target.take_released());
-        outcome
+            .unwrap()
     }
 
     fn publish(&self, reference: &AvatarAssetRef, revision: u64, bytes: &[u8]) -> PublishOutcome {
@@ -150,18 +153,7 @@ fn a_file_backed_avatar_reads_from_its_cache_file() {
     let owner = f.bind("identity:chat:aa:bb");
     let bytes = body(1, 70_000);
     let target = f.publication(&owner, 0, &bytes, LIMITS);
-    let outcome = f
-        .media
-        .publish(
-            &target,
-            Category::Cache,
-            &mut Cursor::new(&bytes),
-            bytes.len() as u64,
-            Sha256::digest(&bytes).into(),
-            NOW,
-            &|| false,
-        )
-        .unwrap();
+    let outcome = f.publish_to(&target, &bytes);
     assert!(matches!(outcome, PublishOutcome::Published(_)));
     assert_eq!(target.published_revision(), Some(1));
     assert!(target.take_released().is_empty());
@@ -522,18 +514,7 @@ fn a_migration_loses_to_a_newer_image() {
     let newer = AvatarImage::new(vec![4; 1_200], AvatarImageFormat::Png, 16, 16).unwrap();
     f.app().publish_avatar(&owner, 1, &newer, None).unwrap();
     let target = AvatarPublication::for_migration(f.app(), &avatar, &read).unwrap();
-    let outcome = f
-        .media
-        .publish(
-            &target,
-            Category::Cache,
-            &mut Cursor::new(read.bytes()),
-            read.bytes().len() as u64,
-            Sha256::digest(read.bytes()).into(),
-            NOW,
-            &|| false,
-        )
-        .unwrap();
+    let outcome = f.publish_to(&target, read.bytes());
     assert_eq!(outcome, PublishOutcome::Superseded);
     assert_eq!(f.count("SELECT count(*) FROM media_files"), 0);
     assert_eq!(f.app().read_avatar(&owner, NOW).unwrap().image, Some(newer));
@@ -547,17 +528,7 @@ fn a_migration_loses_to_a_newer_image() {
         panic!("held image");
     };
     let target = AvatarPublication::for_migration(f.app(), &avatar, &read).unwrap();
-    f.media
-        .publish(
-            &target,
-            Category::Cache,
-            &mut Cursor::new(read.bytes()),
-            read.bytes().len() as u64,
-            Sha256::digest(read.bytes()).into(),
-            NOW,
-            &|| false,
-        )
-        .unwrap();
+    f.publish_to(&target, read.bytes());
     assert_eq!(target.published_revision(), Some(2));
     assert_eq!(
         f.app().avatar_status(&owner, NOW).unwrap().content_revision,

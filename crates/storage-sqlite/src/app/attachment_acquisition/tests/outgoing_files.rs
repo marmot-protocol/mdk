@@ -23,89 +23,86 @@ impl Read for HeldReader {
         self.reader.read(buffer)
     }
 }
-#[test]
-fn held_file_import_rejects_lease_elapsed_during_reader_io() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    seed(&store, "elapsed-import");
-    let asset = request(&store.app_storage(), "elapsed-import");
-    let job = store
-        .app_storage()
-        .claim_attachment_acquisition(&asset, 12, 13)
-        .unwrap()
-        .unwrap();
+
+fn held_import<T: Send + 'static>(
+    body: Vec<u8>,
+    hold_at: u64,
+    import: impl FnOnce(&mut HeldReader) -> T + Send + 'static,
+) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<T>) {
     let (entered, waiting) = std::sync::mpsc::channel();
     let (release, resume) = std::sync::mpsc::channel();
-    let worker_store = store.clone();
-    let import = std::thread::spawn(move || {
-        let mut reader = HeldReader {
-            reader: Cursor::new(BODY.to_vec()),
+    let worker = std::thread::spawn(move || {
+        import(&mut HeldReader {
+            reader: Cursor::new(body),
             entered: Some(entered),
             release: resume,
-            hold_at: 0,
-        };
-        worker_store
-            .app_storage()
-            .complete_attachment_acquisition_from_reader(
-                &job,
-                &mut reader,
-                BODY.len() as u64,
-                12,
-                10000,
-                &|| false,
-            )
-            .unwrap()
+            hold_at,
+        })
     });
     waiting
         .recv_timeout(std::time::Duration::from_secs(5))
         .unwrap();
+    (release, worker)
+}
+
+fn import_body(
+    store: &SqliteAccountStorage,
+    job: &AttachmentAcquisition,
+    reader: &mut HeldReader,
+) -> StorageResult<AttachmentPublishResult> {
+    store
+        .app_storage()
+        .complete_attachment_acquisition_from_reader(
+            job,
+            reader,
+            BODY.len() as u64,
+            12,
+            10000,
+            &|| false,
+        )
+}
+
+#[track_caller]
+fn assert_no_import(store: &SqliteAccountStorage, asset: &AttachmentAssetRef, now: u64) {
+    assert!(!body_visible(&store.app_storage(), asset, now, 100));
+    assert_eq!(usage(store), 0);
+    assert_eq!(count(store, "retained_attachment_files"), 0);
+    assert_eq!(count(store, "retained_attachment_chunks"), 0);
+    assert_eq!(count(store, "attachment_chunk_bodies"), 0);
+}
+
+#[test]
+fn held_file_import_rejects_lease_elapsed_during_reader_io() {
+    let (store, app, asset) = requested("elapsed-import");
+    let job = claim(&app, &asset, 12, 13);
+    let worker_store = store.clone();
+    let (release, import) = held_import(BODY.to_vec(), 0, move |reader| {
+        import_body(&worker_store, &job, reader).unwrap()
+    });
     // Exercise the existing timestamp API: caller I/O, not maintenance or a
     // replacement attempt, carries the import across its one-second lease.
     std::thread::sleep(std::time::Duration::from_millis(1100));
     release.send(()).unwrap();
     assert_eq!(import.join().unwrap(), AttachmentPublishResult::Superseded);
-    assert!(
-        store
-            .app_storage()
-            .read_retained_attachment(&asset, 13, 0, 100)
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(usage(&store), 0);
-    assert_eq!(count(&store, "retained_attachment_files"), 0);
-    assert_eq!(count(&store, "retained_attachment_chunks"), 0);
-    assert_eq!(count(&store, "attachment_chunk_bodies"), 0);
+    assert_no_import(&store, &asset, 13);
 }
 
 fn held_file_import_deadline_control(source_expiry: bool, hold_at: u64, finish_time: u64) {
     use std::sync::atomic::{AtomicU64, Ordering};
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    seed(&store, "expired-import");
-    let asset = request(&store.app_storage(), "expired-import");
-    let job = store
-        .app_storage()
-        .claim_attachment_acquisition(&asset, 12, if source_expiry { 100 } else { 13 })
-        .unwrap()
-        .unwrap();
+    let (store, app, asset) = requested("expired-import");
+    let job = claim(&app, &asset, 12, if source_expiry { 100 } else { 13 });
     if source_expiry {
         sql(&store, "UPDATE attachment_acquisition SET expires_at=13");
     }
     let clock = std::sync::Arc::new(AtomicU64::new(12));
     let worker_clock = clock.clone();
-    let (entered, waiting) = std::sync::mpsc::channel();
-    let (release, resume) = std::sync::mpsc::channel();
     let worker_store = store.clone();
-    let import = std::thread::spawn(move || {
-        let mut reader = HeldReader {
-            reader: Cursor::new(BODY.to_vec()),
-            entered: Some(entered),
-            release: resume,
-            hold_at,
-        };
+    let (release, import) = held_import(BODY.to_vec(), hold_at, move |reader| {
         worker_store
             .app_storage()
             .complete_attachment_acquisition_from_reader_with_clock(
                 &job,
-                &mut reader,
+                reader,
                 BODY.len() as u64,
                 &|| worker_clock.load(Ordering::SeqCst),
                 10000,
@@ -113,9 +110,6 @@ fn held_file_import_deadline_control(source_expiry: bool, hold_at: u64, finish_t
             )
             .unwrap()
     });
-    waiting
-        .recv_timeout(std::time::Duration::from_secs(5))
-        .unwrap();
     assert_eq!(count(&store, "retained_attachment_chunks") > 0, hold_at > 0);
     // No maintenance or replacement: the exact deadline alone invalidates the
     // chunk/final gate, while a constant valid clock remains a positive control.
@@ -124,21 +118,11 @@ fn held_file_import_deadline_control(source_expiry: bool, hold_at: u64, finish_t
     let outcome = import.join().unwrap();
     if finish_time == 12 {
         assert_eq!(outcome, AttachmentPublishResult::Published);
-        assert_eq!(read(&store.app_storage(), &asset), BODY);
+        assert_read(&store.app_storage(), &asset);
         assert_eq!(usage(&store), BODY.len() as u64);
     } else {
         assert_eq!(outcome, AttachmentPublishResult::Superseded);
-        assert!(
-            store
-                .app_storage()
-                .read_retained_attachment(&asset, finish_time, 0, 100)
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(usage(&store), 0);
-        assert_eq!(count(&store, "retained_attachment_files"), 0);
-        assert_eq!(count(&store, "retained_attachment_chunks"), 0);
-        assert_eq!(count(&store, "attachment_chunk_bodies"), 0);
+        assert_no_import(&store, &asset, finish_time);
     }
 }
 
@@ -170,38 +154,12 @@ fn held_file_import_publishes_with_valid_clock() {
 
 #[test]
 fn held_file_import_allows_account_read_and_removal_without_publishing_bytes() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    seed(&store, "held-import");
-    let asset = request(&store.app_storage(), "held-import");
-    let job = store
-        .app_storage()
-        .claim_attachment_acquisition(&asset, 12, 100)
-        .unwrap()
-        .unwrap();
-    let (entered, waiting) = std::sync::mpsc::channel();
-    let (release, resume) = std::sync::mpsc::channel();
+    let (store, app, asset) = requested("held-import");
+    let job = claim(&app, &asset, 12, 100);
     let worker_store = store.clone();
-    let import = std::thread::spawn(move || {
-        let mut reader = HeldReader {
-            reader: Cursor::new(BODY.to_vec()),
-            entered: Some(entered),
-            release: resume,
-            hold_at: 0,
-        };
-        worker_store
-            .app_storage()
-            .complete_attachment_acquisition_from_reader(
-                &job,
-                &mut reader,
-                BODY.len() as u64,
-                12,
-                10000,
-                &|| false,
-            )
+    let (release, import) = held_import(BODY.to_vec(), 0, move |reader| {
+        import_body(&worker_store, &job, reader)
     });
-    waiting
-        .recv_timeout(std::time::Duration::from_secs(5))
-        .unwrap();
     let probe_store = store.clone();
     let probe_asset = asset.clone();
     let (finished, done) = std::sync::mpsc::channel();
@@ -212,20 +170,14 @@ fn held_file_import_allows_account_read_and_removal_without_publishing_bytes() {
             BODY.len() as u64,
             "full quota is reserved"
         );
-        assert!(
-            probe_store
-                .app_storage()
-                .read_retained_attachment(&probe_asset, 12, 0, 10)
-                .unwrap()
-                .is_none()
-        );
+        assert!(!body_visible(
+            &probe_store.app_storage(),
+            &probe_asset,
+            12,
+            10
+        ));
         assert_eq!(
-            probe_store
-                .app_storage()
-                .attachment_acquisition_status(&probe_asset)
-                .unwrap()
-                .unwrap()
-                .byte_count,
+            acquisition_status(&probe_store.app_storage(), &probe_asset).byte_count,
             0
         );
         assert!(
@@ -251,57 +203,19 @@ fn held_file_import_allows_account_read_and_removal_without_publishing_bytes() {
 
 #[test]
 fn replacement_attempt_preserves_its_bytes_when_old_import_resumes() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    seed(&store, "replace-import");
-    let asset = request(&store.app_storage(), "replace-import");
-    let old = store
-        .app_storage()
-        .claim_attachment_acquisition(&asset, 12, 13)
-        .unwrap()
-        .unwrap();
-    let (entered, waiting) = std::sync::mpsc::channel();
-    let (release, resume) = std::sync::mpsc::channel();
+    let (store, app, asset) = requested("replace-import");
+    let old = claim(&app, &asset, 12, 13);
     let old_store = store.clone();
-    let import = std::thread::spawn(move || {
-        let mut reader = HeldReader {
-            reader: Cursor::new(BODY.to_vec()),
-            entered: Some(entered),
-            release: resume,
-            hold_at: 0,
-        };
-        old_store
-            .app_storage()
-            .complete_attachment_acquisition_from_reader(
-                &old,
-                &mut reader,
-                BODY.len() as u64,
-                12,
-                10000,
-                &|| false,
-            )
+    let (release, import) = held_import(BODY.to_vec(), 0, move |reader| {
+        import_body(&old_store, &old, reader)
     });
-    waiting
-        .recv_timeout(std::time::Duration::from_secs(5))
-        .unwrap();
     let replacement_store = store.app_storage();
     let replacement_asset = asset.clone();
     let (finished, done) = std::sync::mpsc::channel();
     let replacement = std::thread::spawn(move || {
-        let new = replacement_store
-            .claim_attachment_acquisition(&replacement_asset, 14, 100)
-            .unwrap()
-            .unwrap();
+        let new = claim(&replacement_store, &replacement_asset, 14, 100);
         assert_eq!(
-            replacement_store
-                .complete_attachment_acquisition_from_reader(
-                    &new,
-                    &mut Cursor::new(BODY),
-                    BODY.len() as u64,
-                    14,
-                    10000,
-                    &|| false
-                )
-                .unwrap(),
+            publish_reader(&replacement_store, &new, BODY, 14, 10000, false).unwrap(),
             AttachmentPublishResult::Published
         );
         finished.send(()).unwrap();
@@ -317,9 +231,7 @@ fn replacement_attempt_preserves_its_bytes_when_old_import_resumes() {
     assert_eq!(outcome, AttachmentPublishResult::Superseded);
     assert_eq!(usage(&store), BODY.len() as u64);
     assert_eq!(
-        store
-            .app_storage()
-            .read_retained_attachment(&asset, 14, 0, 100)
+        app.read_retained_attachment(&asset, 14, 0, 100)
             .unwrap()
             .unwrap()
             .as_slice(),
@@ -334,48 +246,25 @@ fn cancelled_staging_releases_committed_chunks_without_blocking_account_commands
     let body = vec![0x38; 2 * 1024 * 1024 + 17];
     let digest: [u8; 32] = Sha256::digest(&body).into();
     let len = body.len() as u64;
-    let (entered, waiting) = std::sync::mpsc::channel();
-    let (release, resume) = std::sync::mpsc::channel();
     let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop = cancelled.clone();
     let worker_store = store.clone();
-    let staging = std::thread::spawn(move || {
-        let mut reader = HeldReader {
-            reader: Cursor::new(body),
-            entered: Some(entered),
-            release: resume,
-            hold_at: 1024 * 1024,
-        };
-        worker_store.app_storage().stage_attachment_upload_files(
-            GROUP,
-            3,
-            &mut [AttachmentUploadSource {
-                reader: &mut reader,
-                len,
-                digest,
-            }],
-            11,
-            len,
-            &|| stop.load(std::sync::atomic::Ordering::Acquire),
-        )
+    let (release, staging) = held_import(body, 1024 * 1024, move |reader| {
+        stage(&worker_store, reader, len, digest, len, &|| {
+            stop.load(std::sync::atomic::Ordering::Acquire)
+        })
     });
-    waiting
-        .recv_timeout(std::time::Duration::from_secs(5))
-        .unwrap();
     let probe_store = store.clone();
     let (finished, done) = std::sync::mpsc::channel();
     let probe = std::thread::spawn(move || {
         assert_eq!(count(&probe_store, "retained_attachment_chunks"), 16);
         assert_eq!(usage(&probe_store), len);
         // A real write as well as a read must proceed before the slow source.
-        probe_store
-            .lock()
-            .unwrap()
-            .execute(
-                "UPDATE account_groups SET pending_confirmation=0 WHERE group_id_hex=?1",
-                [GROUP],
-            )
-            .unwrap();
+        execute(
+            &probe_store,
+            "UPDATE account_groups SET pending_confirmation=0 WHERE group_id_hex=?1",
+            [GROUP],
+        );
         cancelled.store(true, std::sync::atomic::Ordering::Release);
         finished.send(()).unwrap();
     });
@@ -402,31 +291,12 @@ fn file_import_reads_across_chunk_boundaries_and_reopens_encrypted_storage() {
         .map(|i| (i % 251) as u8)
         .collect::<Vec<_>>();
     let digest: [u8; 32] = Sha256::digest(&body).into();
-    let mut event = source("chunked");
-    event.tags[0][2] = format!("x {}", hex::encode(digest));
-    app.record_app_event(&event).unwrap();
-    let mut entry = selected("chunked");
-    entry.slot = serde_json::to_value(&event.tags[0]).unwrap();
-    let AttachmentDemand::Requested(asset) = app
-        .request_attachment_acquisition(GROUP, &entry, digest, 11)
-        .unwrap()
-    else {
+    let AttachmentDemand::Requested(asset) = request_body(&app, "chunked", digest) else {
         panic!("expected demand")
     };
-    let job = app
-        .claim_attachment_acquisition(&asset, 12, 100)
-        .unwrap()
-        .unwrap();
+    let job = claim(&app, &asset, 12, 100);
     assert_eq!(
-        app.complete_attachment_acquisition_from_reader(
-            &job,
-            &mut Cursor::new(&body),
-            body.len() as u64,
-            12,
-            body.len() as u64,
-            &|| false
-        )
-        .unwrap(),
+        publish_reader(&app, &job, &body, 12, body.len() as u64, false).unwrap(),
         AttachmentPublishResult::Published
     );
     store.close().unwrap();
@@ -466,8 +336,7 @@ fn file_import_reads_across_chunk_boundaries_and_reopens_encrypted_storage() {
 
 #[test]
 fn shared_file_promotion_keeps_one_body_and_charges_each_source() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory();
     sent(&store, "file-a");
     sent(&store, "file-b");
     let tokens = stage(&store, BODY, BODY.len() as u64, digest(), 10000, &|| false).unwrap();
@@ -477,21 +346,9 @@ fn shared_file_promotion_keeps_one_body_and_charges_each_source() {
         .unwrap();
     app.protect_attachment_uploads(GROUP, "file-b", &source("file-b").tags)
         .unwrap();
-    assert_eq!(
-        app.promote_attachment_uploads(GROUP, "file-a", 12, BODY.len() as u64)
-            .unwrap(),
-        0
-    );
-    assert_eq!(
-        app.promote_attachment_uploads(GROUP, "file-a", 12, 2 * BODY.len() as u64)
-            .unwrap(),
-        1
-    );
-    assert_eq!(
-        app.promote_attachment_uploads(GROUP, "file-b", 12, 2 * BODY.len() as u64)
-            .unwrap(),
-        1
-    );
+    assert_eq!(promote_upload(&app, "file-a", 12, BODY.len() as u64), 0);
+    assert_eq!(promote_upload(&app, "file-a", 12, 2 * BODY.len() as u64), 1);
+    assert_eq!(promote_upload(&app, "file-b", 12, 2 * BODY.len() as u64), 1);
     assert_eq!(usage(&store), 2 * BODY.len() as u64);
     assert_eq!(count(&store, "retained_attachment_chunks"), 1);
     assert_eq!(count(&store, "attachment_chunk_bodies"), 1);
@@ -506,7 +363,7 @@ fn shared_file_promotion_keeps_one_body_and_charges_each_source() {
     );
     app.remove_local_attachment(GROUP, "file-a", 0).unwrap();
     assert_eq!(usage(&store), BODY.len() as u64);
-    assert_eq!(read(&app, &request(&app, "file-b")), BODY);
+    assert_read(&app, &request(&app, "file-b"));
     app.remove_local_attachment(GROUP, "file-b", 0).unwrap();
     assert_eq!(usage(&store), 0);
     assert_eq!(count(&store, "attachment_chunk_bodies"), 0);
@@ -612,46 +469,22 @@ fn promotion_snapshot_control(interleave: PromotionInterleave) {
             .retained_attachment_asset(GROUP, "late-binding", "source-late-binding", 0, 12)
             .unwrap()
             .unwrap();
-        assert_eq!(read(&store.app_storage(), &asset.reference), BODY);
+        assert_read(&store.app_storage(), &asset.reference);
     }
 }
 
-fn sent(store: &SqliteAccountStorage, message: &str) {
-    seed(store, message);
-    let mut event = source(message);
-    event.direction = "sent".into();
-    store.app_storage().record_app_event(&event).unwrap();
-}
-
-fn usage(store: &SqliteAccountStorage) -> u64 {
-    store
-        .lock()
-        .unwrap()
-        .query_row(
-            "SELECT byte_count FROM attachment_retention_usage WHERE id=1",
-            [],
-            |r| nonnegative(r, 0),
-        )
-        .unwrap()
-}
-
 fn count(store: &SqliteAccountStorage, table: &str) -> i64 {
-    store
-        .lock()
-        .unwrap()
-        .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
-        .unwrap()
+    scalar(store, &format!("SELECT count(*) FROM {table}"), [])
 }
 
 fn stage(
     store: &SqliteAccountStorage,
-    body: &[u8],
+    mut reader: impl Read,
     len: u64,
     digest: [u8; 32],
     budget: u64,
     cancelled: &dyn Fn() -> bool,
 ) -> StorageResult<Vec<Vec<u8>>> {
-    let mut reader = Cursor::new(body.to_vec());
     store.app_storage().stage_attachment_upload_files(
         GROUP,
         3,
@@ -680,43 +513,33 @@ impl Read for Chunked<'_> {
 
 #[test]
 fn file_staging_promotes_multi_chunk_body_with_bounded_reads_and_shared_quota() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory();
     sent(&store, "file");
     let body = (0..(3 * ATTACHMENT_STAGING_CHUNK_BYTES + 17))
         .map(|i| (i % 251) as u8)
         .collect::<Vec<_>>();
     let digest: [u8; 32] = Sha256::digest(&body).into();
     let largest = std::cell::Cell::new(0);
-    let mut reader = Chunked {
+    let reader = Chunked {
         inner: Cursor::new(body.as_slice()),
         largest: &largest,
     };
-    let tokens = app
-        .stage_attachment_upload_files(
-            GROUP,
-            3,
-            &mut [AttachmentUploadSource {
-                reader: &mut reader,
-                len: body.len() as u64,
-                digest,
-            }],
-            11,
-            u64::MAX / 4,
-            &|| false,
-        )
-        .unwrap();
+    let tokens = stage(
+        &store,
+        reader,
+        body.len() as u64,
+        digest,
+        u64::MAX / 4,
+        &|| false,
+    )
+    .unwrap();
     assert!(largest.get() <= ATTACHMENT_STAGING_CHUNK_BYTES);
     assert_eq!(usage(&store), body.len() as u64);
-    let parent_len: i64 = store
-        .lock()
-        .unwrap()
-        .query_row(
-            "SELECT length(bytes) FROM outgoing_attachment_uploads WHERE token=?1",
-            [&tokens[0]],
-            |r| r.get(0),
-        )
-        .unwrap();
+    let parent_len: i64 = scalar(
+        &store,
+        "SELECT length(bytes) FROM outgoing_attachment_uploads WHERE token=?1",
+        [&tokens[0]],
+    );
     assert_eq!(
         parent_len, 0,
         "file bodies never live in the mutable parent row"
@@ -730,11 +553,7 @@ fn file_staging_promotes_multi_chunk_body_with_bounded_reads_and_shared_quota() 
         body.len() as u64,
         "binding never rewrites the body"
     );
-    assert_eq!(
-        app.promote_attachment_uploads(GROUP, "file", 12, u64::MAX / 4)
-            .unwrap(),
-        1
-    );
+    assert_eq!(promote_upload(&app, "file", 12, u64::MAX / 4), 1);
     assert_eq!(
         usage(&store),
         body.len() as u64,
@@ -786,7 +605,10 @@ fn file_staging_rolls_back_short_growing_mismatched_cancelled_and_over_quota_sou
             "quota",
             stage(&store, BODY, len, digest(), len - 1, &|| false),
         ),
-        ("empty", stage(&store, b"", 0, digest(), 10000, &|| false)),
+        (
+            "empty",
+            stage(&store, &b""[..], 0, digest(), 10000, &|| false),
+        ),
         (
             "cancelled",
             stage(&store, BODY, len, digest(), 10000, &|| {
@@ -801,21 +623,14 @@ fn file_staging_rolls_back_short_growing_mismatched_cancelled_and_over_quota_sou
     assert_eq!(count(&store, "outgoing_attachment_uploads"), 0);
     assert_eq!(count(&store, "outgoing_attachment_upload_bodies"), 0);
     assert_eq!(usage(&store), 0);
-    let oversized = {
-        let mut reader = std::io::empty();
-        store.app_storage().stage_attachment_upload_files(
-            GROUP,
-            3,
-            &mut [AttachmentUploadSource {
-                reader: &mut reader,
-                len: MAX_RETAINED_FILE_ATTACHMENT_BYTES + 1,
-                digest: digest(),
-            }],
-            11,
-            u64::MAX / 4,
-            &|| false,
-        )
-    };
+    let oversized = stage(
+        &store,
+        std::io::empty(),
+        MAX_RETAINED_FILE_ATTACHMENT_BYTES + 1,
+        digest(),
+        u64::MAX / 4,
+        &|| false,
+    );
     assert!(
         oversized.is_err(),
         "the retained-table bound is checked before any write"
@@ -843,24 +658,11 @@ fn generated_758_mb_reader_retention_is_available_above_legacy_array_limit() {
         remaining -= take as u64;
     }
     let digest: [u8; 32] = hasher.finalize().into();
-    let mut event = source("large-retained");
-    event.tags[0][2] = format!("x {}", hex::encode(digest));
-    store.app_storage().record_app_event(&event).unwrap();
-    let mut entry = selected("large-retained");
-    entry.slot = serde_json::to_value(&event.tags[0]).unwrap();
-    let asset = match store
-        .app_storage()
-        .request_attachment_acquisition(GROUP, &entry, digest, 11)
-        .unwrap()
-    {
+    let asset = match request_body(&store.app_storage(), "large-retained", digest) {
         AttachmentDemand::Requested(asset) => asset,
         other => panic!("unexpected demand: {other:?}"),
     };
-    let job = store
-        .app_storage()
-        .claim_attachment_acquisition(&asset, 12, 100)
-        .unwrap()
-        .unwrap();
+    let job = claim(&store.app_storage(), &asset, 12, 100);
     struct Generated {
         remaining: u64,
         largest: usize,
@@ -948,10 +750,7 @@ fn corrupt_file_body_is_quarantined_and_released_without_publication() {
         conn.execute("UPDATE retained_attachment_chunks SET bytes=?2 WHERE token=(SELECT nonce FROM outgoing_attachment_upload_files WHERE token=?1) AND offset=0", params![tokens[0], vec![0u8;BODY.len()]]).unwrap();
     }
     assert_eq!(
-        store
-            .app_storage()
-            .promote_attachment_uploads(GROUP, "corrupt-file", 12, 10000)
-            .unwrap(),
+        promote_upload(&store.app_storage(), "corrupt-file", 12, 10000),
         0
     );
     assert_eq!(count(&store, "outgoing_attachment_upload_bodies"), 0);
@@ -961,80 +760,30 @@ fn corrupt_file_body_is_quarantined_and_released_without_publication() {
 
 #[test]
 fn reader_publication_shares_fences_and_rolls_back_mismatch() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "received-file");
-    let asset = request(&app, "received-file");
-    let job = app
-        .claim_attachment_acquisition(&asset, 12, 100)
-        .unwrap()
-        .unwrap();
+    let (store, app, asset) = requested("received-file");
+    let job = claim(&app, &asset, 12, 100);
     let wrong = b"private retained attachment plaintexX";
     assert!(matches!(
-        app.complete_attachment_acquisition_from_reader(
-            &job,
-            &mut Cursor::new(&wrong[..]),
-            wrong.len() as u64,
-            12,
-            10000,
-            &|| false,
-        ),
+        publish_reader(&app, &job, wrong, 12, 10000, false),
         Err(StorageError::InvalidAttachmentBody(_))
     ));
-    assert!(
-        app.complete_attachment_acquisition_from_reader(
-            &job,
-            &mut Cursor::new(BODY),
-            BODY.len() as u64,
-            12,
-            10000,
-            &|| true,
-        )
-        .is_err()
-    );
+    assert!(publish_reader(&app, &job, BODY, 12, 10000, true).is_err());
     assert_eq!(count(&store, "retained_attachment_bytes"), 0);
     assert_eq!(usage(&store), 0);
     assert_eq!(
-        app.complete_attachment_acquisition_from_reader(
-            &job,
-            &mut Cursor::new(BODY),
-            BODY.len() as u64,
-            12,
-            BODY.len() as u64 - 1,
-            &|| false,
-        )
-        .unwrap(),
+        publish_reader(&app, &job, BODY, 12, BODY.len() as u64 - 1, false).unwrap(),
         AttachmentPublishResult::CapacityBlocked
     );
     seed(&store, "received-ok");
     let asset = request(&app, "received-ok");
-    let job = app
-        .claim_attachment_acquisition(&asset, 12, 100)
-        .unwrap()
-        .unwrap();
+    let job = claim(&app, &asset, 12, 100);
     assert_eq!(
-        app.complete_attachment_acquisition_from_reader(
-            &job,
-            &mut Cursor::new(BODY),
-            BODY.len() as u64,
-            12,
-            10000,
-            &|| false,
-        )
-        .unwrap(),
+        publish_reader(&app, &job, BODY, 12, 10000, false).unwrap(),
         AttachmentPublishResult::Published
     );
-    assert_eq!(read(&app, &asset), BODY);
+    assert_read(&app, &asset);
     assert_eq!(
-        app.complete_attachment_acquisition_from_reader(
-            &job,
-            &mut Cursor::new(BODY),
-            BODY.len() as u64,
-            12,
-            10000,
-            &|| false,
-        )
-        .unwrap(),
+        publish_reader(&app, &job, BODY, 12, 10000, false).unwrap(),
         AttachmentPublishResult::Superseded,
         "a finished attempt cannot publish twice"
     );

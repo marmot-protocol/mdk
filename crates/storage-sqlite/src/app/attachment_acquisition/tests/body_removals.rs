@@ -11,6 +11,13 @@ fn expected(message: &str, state: AttachmentBodyRemovalState) -> AttachmentBodyR
     }
 }
 
+fn no_removals_since(app: &SqliteAppStorage, cursor: &str) -> bool {
+    app.attachment_removals(Some(cursor), 1)
+        .unwrap()
+        .removals
+        .is_empty()
+}
+
 fn baseline(app: &SqliteAppStorage) -> String {
     let page = app.attachment_removals(None, 1).unwrap();
     assert!(page.reset_required);
@@ -33,19 +40,11 @@ fn removal_losses_no_duplicates() {
         ("source_change", Unavailable),
         ("hidden", Unavailable),
     ] {
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        let app = store.app_storage();
-        seed(&store, "one");
-        let asset = request(&app, "one");
+        let (store, app, asset) = requested("one");
         publish(&app, &asset);
         let cursor = baseline(&app);
         app.rebuild_message_timeline_for_group(GROUP).unwrap();
-        assert!(
-            app.attachment_removals(Some(&cursor), 1)
-                .unwrap()
-                .removals
-                .is_empty()
-        );
+        assert!(no_removals_since(&app, &cursor));
         match action {
             "explicit" => {
                 app.remove_local_attachment(GROUP, "one", 0).unwrap();
@@ -83,17 +82,8 @@ fn removal_losses_no_duplicates() {
                     &store,
                     "UPDATE app_events SET retention_expires_at=20 WHERE message_id_hex='one'",
                 );
-                assert!(
-                    app.read_retained_attachment(&asset, 20, 0, 100)
-                        .unwrap()
-                        .is_none()
-                );
-                assert!(
-                    app.attachment_removals(Some(&cursor), 1)
-                        .unwrap()
-                        .removals
-                        .is_empty()
-                );
+                assert!(!body_visible(&app, &asset, 20, 100));
+                assert!(no_removals_since(&app, &cursor));
                 assert_eq!(app.prune_expired_attachment_acquisitions(20, 1).unwrap(), 1);
             }
             "raw_delete" => sql(&store, "DELETE FROM app_events WHERE message_id_hex='one'"),
@@ -107,32 +97,19 @@ fn removal_losses_no_duplicates() {
         let page = app.attachment_removals(Some(&cursor), 256).unwrap();
         assert_eq!(page.removals, vec![expected("one", state)], "{action}");
         assert!(!page.reset_required && !page.has_more, "{action}");
-        assert!(
-            app.read_retained_attachment(&asset, 20, 0, 100)
-                .unwrap()
-                .is_none(),
-            "{action}"
-        );
+        assert!(!body_visible(&app, &asset, 20, 100), "{action}");
 
         // Removing demand that never retained a body must not claim a loss.
         seed(&store, "unfinished");
         request(&app, "unfinished");
         app.remove_local_attachment(GROUP, "unfinished", 0).unwrap();
-        assert!(
-            app.attachment_removals(Some(&page.next_cursor), 1)
-                .unwrap()
-                .removals
-                .is_empty()
-        );
+        assert!(no_removals_since(&app, &page.next_cursor));
     }
 }
 
 #[test]
 fn removal_rollback_atomic() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "one");
-    let asset = request(&app, "one");
+    let (store, app, asset) = requested("one");
     publish(&app, &asset);
     let cursor = baseline(&app);
     let result: StorageResult<()> = store.connection.with_transaction(|| {
@@ -140,7 +117,7 @@ fn removal_rollback_atomic() {
         Err(invalid("removal rollback"))
     });
     assert_failed_with(result, "removal rollback");
-    assert_eq!(read(&app, &asset), BODY);
+    assert_read(&app, &asset);
     assert_eq!(request(&app, "one"), asset);
     let page = app.attachment_removals(Some(&cursor), 1).unwrap();
     assert!(page.removals.is_empty());
@@ -154,7 +131,7 @@ fn removal_rollback_atomic() {
         app.remove_local_attachment(GROUP, "one", 0),
         "journal fault",
     );
-    assert_eq!(read(&app, &asset), BODY);
+    assert_read(&app, &asset);
     assert_eq!(request(&app, "one"), asset);
     sql(&store, "DROP TRIGGER refuse_removal_journal");
     app.remove_local_attachment(GROUP, "one", 0).unwrap();
@@ -175,25 +152,11 @@ fn removal_migration_and_loss() {
         ("detached_media", false),
         ("deleted_legacy_file", true),
     ] {
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        let app = store.app_storage();
-        seed(&store, "one");
-        let asset = request(&app, "one");
+        let (store, app, asset) = requested("one");
         if chunked {
-            let job = app
-                .claim_attachment_acquisition(&asset, 12, 100)
-                .unwrap()
-                .unwrap();
+            let job = claim(&app, &asset, 12, 100);
             assert_eq!(
-                app.complete_attachment_acquisition_from_reader(
-                    &job,
-                    &mut std::io::Cursor::new(BODY),
-                    BODY.len() as u64,
-                    12,
-                    10000,
-                    &|| false,
-                )
-                .unwrap(),
+                publish_reader(&app, &job, BODY, 12, 10000, false).unwrap(),
                 AttachmentPublishResult::Published
             );
         } else {
@@ -220,13 +183,7 @@ fn removal_migration_and_loss() {
                 .unwrap();
             }
             assert!(app.drop_migrated_legacy_body(&body).unwrap());
-            assert!(
-                app.attachment_removals(Some(&cursor), 1)
-                    .unwrap()
-                    .removals
-                    .is_empty(),
-                "migration is not loss"
-            );
+            assert!(no_removals_since(&app, &cursor), "migration is not loss");
             match action {
                 "lost_media" => {
                     let catalog = crate::SqliteMediaCatalog::new(app.clone());
@@ -254,27 +211,25 @@ fn removal_migration_and_loss() {
 fn shared_file_loss_pages() {
     use media_store::MediaCatalog;
 
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory();
     let file = [7u8; 16];
-    store.lock().unwrap().execute(
-        "INSERT INTO media_files(id,file_key,state,category,byte_len,plaintext_digest,created_at,last_used_at)
-         VALUES(?1,zeroblob(32),1,1,?2,?3,12,12)",
+    execute(
+        &store,
+        "INSERT INTO media_files(
+            id, file_key, state, category, byte_len, plaintext_digest, created_at, last_used_at
+         ) VALUES(?1, zeroblob(32), 1, 1, ?2, ?3, 12, 12)",
         params![file.as_slice(), BODY.len() as i64, digest().as_slice()],
-    ).unwrap();
+    );
     for message in ["one", "two"] {
         seed(&store, message);
         let asset = request(&app, message);
         publish(&app, &asset);
         let body = app.legacy_attachment_bodies(1).unwrap().remove(0);
-        store
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO media_file_refs(token,file_id) VALUES(?1,?2)",
-                params![asset.token, file.as_slice()],
-            )
-            .unwrap();
+        execute(
+            &store,
+            "INSERT INTO media_file_refs(token,file_id) VALUES(?1,?2)",
+            params![asset.token, file.as_slice()],
+        );
         assert!(app.drop_migrated_legacy_body(&body).unwrap());
     }
     let cursor = baseline(&app);
@@ -289,8 +244,7 @@ fn shared_file_loss_pages() {
 
 #[test]
 fn expiry_batch_loss_pages() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory();
     for message in ["one", "two"] {
         seed(&store, message);
         publish(&app, &request(&app, message));
@@ -330,8 +284,7 @@ fn assert_loss_pages(app: &SqliteAppStorage, cursor: &str) {
 
 #[test]
 fn removal_waits_for_settlement() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory();
     let cursor = baseline(&app);
     for (message, retain) in [("unretained", false), ("retained", true)] {
         seed(&store, message);
@@ -340,19 +293,12 @@ fn removal_waits_for_settlement() {
             .unwrap()
             .reference
             .unwrap();
-        let job = app
-            .claim_attachment_acquisition(&asset, 12, 100)
-            .unwrap()
-            .unwrap();
+        let job = claim(&app, &asset, 12, 100);
         assert!(app.mark_attachment_body_completed(&job, 12).unwrap());
         let before = app.attachment_removals(Some(&cursor), 256).unwrap();
         assert_eq!(before.removals.len(), usize::from(retain));
         if retain {
-            assert_eq!(
-                app.complete_attachment_acquisition(&job, BODY, 12, 10000)
-                    .unwrap(),
-                AttachmentPublishResult::Published
-            );
+            assert_completion(&app, &job, 12, 10000, AttachmentPublishResult::Published);
         } else {
             assert!(app.fail_attachment_acquisition(&job, None).unwrap());
         }
@@ -375,8 +321,7 @@ fn removal_waits_for_settlement() {
 fn removal_pages_gap_idle() {
     use crate::base::query_work_test_support::{QUERY_MEASUREMENT, measured};
     let _measurement = QUERY_MEASUREMENT.lock().unwrap();
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory();
     let initial = baseline(&app);
     // This fixture exercises the durable journal reader and its trim trigger;
     // the writer contracts above own the reasons and source identities.
@@ -406,14 +351,7 @@ fn removal_pages_gap_idle() {
         (2..=4097).map(|n| format!("m{n}")).collect::<Vec<_>>()
     );
     assert_eq!(
-        store
-            .lock()
-            .unwrap()
-            .query_row("SELECT count(*) FROM attachment_body_removals", [], |r| r
-                .get::<_, i64>(
-                0
-            ))
-            .unwrap(),
+        scalar::<i64>(&store, "SELECT count(*) FROM attachment_body_removals", []),
         4096
     );
     sql(&store, "PRAGMA query_only=ON");
@@ -509,15 +447,11 @@ fn removal_cursor_reopen_reset() {
             sql(&store, &trigger);
         }
         let old = baseline(&app);
-        let high_water: i64 = store
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT high_water FROM attachment_body_removal_meta",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let high_water: i64 = scalar(
+            &store,
+            "SELECT high_water FROM attachment_body_removal_meta",
+            [],
+        );
         sql(
             &store,
             "UPDATE chat_presentation_meta SET store_epoch=randomblob(16)",
@@ -535,15 +469,11 @@ fn removal_cursor_reopen_reset() {
             vec![expected("after-reset", AttachmentBodyRemovalState::Removed)]
         );
         assert!(!next.reset_required && !next.has_more);
-        let sequence: i64 = store
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT max(sequence) FROM attachment_body_removals",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let sequence: i64 = scalar(
+            &store,
+            "SELECT max(sequence) FROM attachment_body_removals",
+            [],
+        );
         assert!(sequence > high_water, "reset must never reuse a sequence");
     }
 }

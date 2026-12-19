@@ -26,6 +26,29 @@ fn ready(store: &SqliteAppStorage, reference: &AvatarAssetRef) -> AvatarAssetRea
     result
 }
 
+#[track_caller]
+fn assert_usage(app: &SqliteAppStorage, entries: u64, byte_count: u64) {
+    assert_eq!(
+        app.avatar_cache_usage().unwrap(),
+        AvatarCacheUsage {
+            entries,
+            byte_count
+        }
+    );
+}
+
+fn evict_with_other_source(app: &SqliteAppStorage) {
+    app.bind_avatar_source_with_limits(
+        "other",
+        "source",
+        Limits {
+            entries: 1,
+            bytes: 8,
+        },
+    )
+    .unwrap();
+}
+
 #[test]
 fn avatar_bytes_survive_encrypted_reopen_without_engine_or_network() {
     let dir = tempfile::tempdir().unwrap();
@@ -210,7 +233,7 @@ fn lru_eviction_uses_reads_not_status_and_old_completion_cannot_refill() {
     let first = bind(&store, "first");
     let second = bind(&store, "second");
     let bytes = image(1, 6);
-    for reference in [&first, &second] {
+    let publish_limited = |reference: &AvatarAssetRef| {
         assert_eq!(
             store
                 .publish_avatar_with_limits(reference, 0, &bytes, None, limits)
@@ -219,30 +242,19 @@ fn lru_eviction_uses_reads_not_status_and_old_completion_cannot_refill() {
                 content_revision: 1
             }
         );
-    }
+    };
+    publish_limited(&first);
+    publish_limited(&second);
     ready(&store, &first);
     store.avatar_status(&second, 10).unwrap();
     let third = bind(&store, "third");
-    assert_eq!(
-        store
-            .publish_avatar_with_limits(&third, 0, &bytes, None, limits)
-            .unwrap(),
-        AvatarPublishResult::Published {
-            content_revision: 1
-        }
-    );
+    publish_limited(&third);
     assert_eq!(store.avatar_reference("second").unwrap(), None);
     assert_eq!(
         store.publish_avatar(&second, 1, &bytes, None).unwrap(),
         AvatarPublishResult::Superseded
     );
-    assert_eq!(
-        store.avatar_cache_usage().unwrap(),
-        AvatarCacheUsage {
-            entries: 2,
-            byte_count: 12
-        }
-    );
+    assert_usage(&store, 2, 12);
     ready(&store, &first);
     ready(&store, &third);
     let new = bind(&store, "second");
@@ -265,13 +277,7 @@ fn missing_mappings_are_bounded_and_eviction_preserves_current_binding() {
     let current = store
         .bind_avatar_source_with_limits("c", "source", limits)
         .unwrap();
-    assert_eq!(
-        store.avatar_cache_usage().unwrap(),
-        AvatarCacheUsage {
-            entries: 2,
-            byte_count: 0
-        }
-    );
+    assert_usage(&store, 2, 0);
     assert_eq!(
         store.avatar_status(&old, 0).unwrap().availability,
         AvatarAvailability::Invalidated
@@ -315,13 +321,7 @@ fn eviction_failure_rolls_back_publication_and_previously_evicted_entries() {
         matches!(&result, Err(StorageError::Backend(m)) if m.contains("injected failure")),
         "{result:?}"
     );
-    assert_eq!(
-        app.avatar_cache_usage().unwrap(),
-        AvatarCacheUsage {
-            entries: 3,
-            byte_count: 15
-        }
-    );
+    assert_usage(&app, 3, 15);
     for reference in [&a, &b, &c] {
         let actual = ready(&app, reference);
         assert_eq!(actual.status.content_revision, 1);
@@ -656,13 +656,7 @@ fn removing_live_avatar_invalidates_shared_views_and_preserves_other_owners() {
     publish(&app, &reference, &bytes);
     publish(&app, &other, &bytes);
     assert!(app.remove_avatar_source(&reference).unwrap());
-    assert_eq!(
-        app.avatar_cache_usage().unwrap(),
-        AvatarCacheUsage {
-            entries: 1,
-            byte_count: 16
-        }
-    );
+    assert_usage(&app, 1, 16);
     assert_eq!(app.avatar_reference("removed").unwrap(), None);
     assert_eq!(
         app.read_avatar(&another_view, 0)
@@ -741,11 +735,7 @@ fn avatar_attempts_survive_reopen_and_fence_late_completion() {
     let path = dir.path().join("account.db");
     let key = crate::SqlCipherKey::raw([0xa3; 32]);
     let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
-    let reference = store
-        .app_storage()
-        .request_avatar_acquisition("owner", &selected_url("a"), false)
-        .unwrap()
-        .unwrap();
+    let reference = request_url(&store.app_storage(), "owner", "a");
     let abandoned = store
         .app_storage()
         .claim_avatar_acquisition(0)
@@ -775,12 +765,7 @@ fn avatar_attempts_survive_reopen_and_fence_late_completion() {
         .unwrap()
         .app_storage();
     assert_eq!(ready(&store, &reference).image, Some(image(2, 8)));
-    assert!(
-        store
-            .claim_avatar_acquisition(u32::MAX as u64)
-            .unwrap()
-            .is_none()
-    );
+    assert_no_future_work(&store);
 }
 
 #[test]
@@ -788,15 +773,9 @@ fn avatar_source_replacement_eviction_and_blocked_failures_do_not_refill() {
     let account = SqliteAccountStorage::in_memory().unwrap();
     let owner = seeded_chat_owner(&account);
     let store = account.app_storage();
-    let a = store
-        .request_avatar_acquisition(&owner, &selected_url("a"), false)
-        .unwrap()
-        .unwrap();
+    let a = request_url(&store, &owner, "a");
     let job = store.claim_avatar_acquisition(0).unwrap().unwrap();
-    let b = store
-        .request_avatar_acquisition(&owner, &selected_url("b"), false)
-        .unwrap()
-        .unwrap();
+    let b = request_url(&store, &owner, "b");
     assert_ne!(a, b);
     assert!(!store.fail_avatar_acquisition(&job, 0, true).unwrap());
     assert_eq!(
@@ -811,35 +790,16 @@ fn avatar_source_replacement_eviction_and_blocked_failures_do_not_refill() {
         presented_acquisition(&store, "b"),
         Some(AvatarAcquisitionState::Blocked)
     );
-    assert!(
-        store
-            .claim_avatar_acquisition(u32::MAX as u64)
-            .unwrap()
-            .is_none()
-    );
+    assert_no_future_work(&store);
     // Capacity eviction, not source maintenance, drops the remaining work.
-    store
-        .bind_avatar_source_with_limits(
-            "other",
-            "source",
-            Limits {
-                entries: 1,
-                bytes: 8,
-            },
-        )
-        .unwrap();
+    evict_with_other_source(&store);
     store
         .maintain_chat_avatar("group", Some(&selected_url("b")), &selected_url("b"))
         .unwrap();
     store.resume_avatar_acquisition().unwrap();
     store.bootstrap_avatar_acquisition().unwrap();
     assert!(store.avatar_reference(&owner).unwrap().is_none());
-    assert!(
-        store
-            .claim_avatar_acquisition(u32::MAX as u64)
-            .unwrap()
-            .is_none()
-    );
+    assert_no_future_work(&store);
 }
 
 #[test]
@@ -856,10 +816,7 @@ fn avatar_demand_and_publication_roll_back_with_enclosing_transaction() {
     );
     assert!(app.avatar_reference("owner").unwrap().is_none());
     assert!(app.claim_avatar_acquisition(0).unwrap().is_none());
-    let reference = app
-        .request_avatar_acquisition("owner", &selected_url("a"), false)
-        .unwrap()
-        .unwrap();
+    let reference = request_url(&app, "owner", "a");
     let job = app.claim_avatar_acquisition(0).unwrap().unwrap();
     store.lock().unwrap().execute_batch("CREATE TRIGGER reject_job_finish BEFORE UPDATE OF state ON avatar_acquisition WHEN NEW.state = 0 BEGIN SELECT RAISE(ABORT, 'injected'); END;").unwrap();
     let refused = app.complete_avatar_acquisition(&job, &image(1, 8), None);
@@ -921,6 +878,71 @@ fn avatar_visible_priority_and_corruption_repair_are_durable() {
     );
 }
 
+fn avatar_group() -> (SqliteAccountStorage, SqliteAppStorage) {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    seed_avatar_group(&store);
+    (store, app)
+}
+
+fn profile_version(epoch: u8) -> crate::ChatPresentationVersion {
+    crate::ChatPresentationVersion {
+        store_epoch: vec![epoch; 16],
+        revision: 1,
+    }
+}
+
+fn presentation(title: &str, avatar: crate::SelectedAvatar) -> crate::StoredChatPresentation {
+    crate::StoredChatPresentation {
+        presentation: crate::ConversationPresentation {
+            title: crate::PresentationText::Literal(title.into()),
+            avatar,
+            title_source: crate::PresentationSource::Group,
+            avatar_source: crate::PresentationSource::Group,
+            peer_id: None,
+            resolution: crate::PresentationResolution::Cached,
+        },
+        profile_version: None,
+    }
+}
+
+#[track_caller]
+fn apply_presentation(app: &SqliteAppStorage, value: &crate::StoredChatPresentation) {
+    let input = app.chat_presentation_input("group").unwrap().unwrap();
+    assert_eq!(
+        app.store_chat_presentation(&input, value).unwrap(),
+        crate::ChatPresentationWrite::Applied
+    );
+}
+
+#[track_caller]
+fn avatar_view(
+    app: &SqliteAppStorage,
+    member: Option<&str>,
+    avatar: &crate::SelectedAvatar,
+    now: u64,
+) -> AvatarAssetPresentation {
+    app.avatar_target_presentation("group", member, avatar, now)
+        .unwrap()
+        .unwrap()
+}
+
+#[track_caller]
+fn request_url(app: &SqliteAppStorage, owner: &str, key: &str) -> AvatarAssetRef {
+    app.request_avatar_acquisition(owner, &selected_url(key), false)
+        .unwrap()
+        .unwrap()
+}
+
+#[track_caller]
+fn assert_no_future_work(app: &SqliteAppStorage) {
+    assert!(
+        app.claim_avatar_acquisition(u32::MAX as u64)
+            .unwrap()
+            .is_none()
+    );
+}
+
 fn seed_avatar_group(store: &SqliteAccountStorage) {
     store.lock().unwrap().execute_batch("INSERT INTO account_groups(group_id_hex, endpoint, profile_name, updated_at, member_count) VALUES('group', 'fixture', '', 7, 2);
     INSERT INTO chat_list_rows(group_id_hex, activity_sort_at, updated_at) VALUES('group', 19, 7);").unwrap();
@@ -953,17 +975,12 @@ fn presented_acquisition(store: &SqliteAppStorage, source: &str) -> Option<Avata
 
 #[test]
 fn avatar_identity_placeholder_updates_are_fenced_and_eviction_stops_maintenance() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed_avatar_group(&store);
+    let (_store, app) = avatar_group();
     let absent = crate::SelectedAvatar::Placeholder {
         stable_seed: "seed".into(),
         source: crate::PresentationSource::PeerFallback,
     };
-    let v1 = crate::ChatPresentationVersion {
-        store_epoch: vec![9; 16],
-        revision: 1,
-    };
+    let v1 = profile_version(9);
     let v2 = crate::ChatPresentationVersion {
         revision: 2,
         ..v1.clone()
@@ -994,15 +1011,7 @@ fn avatar_identity_placeholder_updates_are_fenced_and_eviction_stops_maintenance
     assert_eq!(app.requested_avatar_identities_after("").unwrap().len(), 1);
     app.maintain_identity_avatar_acquisition(&identities[0], &selected_url("new"), &v2)
         .unwrap();
-    app.bind_avatar_source_with_limits(
-        "other",
-        "source",
-        Limits {
-            entries: 1,
-            bytes: 8,
-        },
-    )
-    .unwrap();
+    evict_with_other_source(&app);
     assert!(
         app.requested_avatar_identities_after("")
             .unwrap()
@@ -1072,13 +1081,8 @@ fn avatar_expired_attempt_lease_recovers_failed_completion_storage() {
 
 #[test]
 fn avatar_identity_bytes_are_removed_with_the_local_conversation() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed_avatar_group(&store);
-    let version = crate::ChatPresentationVersion {
-        store_epoch: vec![9; 16],
-        revision: 1,
-    };
+    let (store, app) = avatar_group();
+    let version = profile_version(9);
     let reference = app
         .request_identity_avatar_acquisition("group", "member", &selected_url("a"), &version)
         .unwrap()
@@ -1134,10 +1138,7 @@ fn avatar_retry_budget_enters_daily_probes_and_recovers() {
     let account = SqliteAccountStorage::in_memory().unwrap();
     let owner = seeded_chat_owner(&account);
     let store = account.app_storage();
-    store
-        .request_avatar_acquisition(&owner, &selected_url("a"), false)
-        .unwrap()
-        .unwrap();
+    request_url(&store, &owner, "a");
     for n in 0..16 {
         let now = n * 3600;
         let job = store.claim_avatar_acquisition(now).unwrap().unwrap();
@@ -1203,20 +1204,8 @@ fn avatar_retry_budget_enters_daily_probes_and_recovers() {
 
 #[test]
 fn avatar_bootstrap_survives_unchanged_presentation_rewrite() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed_avatar_group(&store);
-    let value = crate::StoredChatPresentation {
-        presentation: crate::ConversationPresentation {
-            title: crate::PresentationText::Literal("Chat".into()),
-            avatar: selected_url("a"),
-            title_source: crate::PresentationSource::Group,
-            avatar_source: crate::PresentationSource::Group,
-            peer_id: None,
-            resolution: crate::PresentationResolution::Cached,
-        },
-        profile_version: None,
-    };
+    let (store, app) = avatar_group();
+    let value = presentation("Chat", selected_url("a"));
     let bytes = serde_json::to_vec(&serde_json::json!({"format": 1, "value": value})).unwrap();
     store.lock().unwrap().execute("UPDATE chat_list_rows SET presentation_json = ?1, presentation_applied_source_revision = presentation_source_revision WHERE group_id_hex = 'group'", [bytes]).unwrap();
     store
@@ -1236,11 +1225,7 @@ fn avatar_bootstrap_survives_unchanged_presentation_rewrite() {
             [],
         )
         .unwrap();
-    let input = app.chat_presentation_input("group").unwrap().unwrap();
-    assert_eq!(
-        app.store_chat_presentation(&input, &value).unwrap(),
-        crate::ChatPresentationWrite::Applied
-    );
+    apply_presentation(&app, &value);
     assert!(!app.bootstrap_avatar_acquisition().unwrap());
     let job = app
         .claim_avatar_acquisition(0)
@@ -1262,27 +1247,19 @@ fn avatar_bootstrap_survives_unchanged_presentation_rewrite() {
 
 #[test]
 fn avatar_identity_demand_survives_directory_generation_catchup() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed_avatar_group(&store);
+    let (_store, app) = avatar_group();
     let checkpoint = app.chat_presentation_checkpoint().unwrap();
     let mut state = checkpoint.state.clone();
     state.shared_epoch = vec![1; 16];
     app.commit_chat_presentation_batch(&checkpoint, &state, &[])
         .unwrap();
-    let version = crate::ChatPresentationVersion {
-        store_epoch: vec![9; 16],
-        revision: 1,
-    };
+    let version = profile_version(9);
     assert!(
         app.request_identity_avatar_acquisition("group", "member", &selected_url("a"), &version)
             .unwrap()
             .is_none()
     );
-    let pending = app
-        .avatar_target_presentation("group", Some("member"), &selected_url("a"), 0)
-        .unwrap()
-        .unwrap();
+    let pending = avatar_view(&app, Some("member"), &selected_url("a"), 0);
     let requested = app
         .request_avatar_target(&pending.target, &selected_url("a"), Some(&version), 0)
         .unwrap();
@@ -1356,72 +1333,39 @@ fn avatar_native_reference_and_byte_budget_preserve_source_fencing() {
 
 #[test]
 fn avatar_requests_revalidate_the_selected_source_and_report_live_acquisition_state() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed_avatar_group(&store);
+    let (_store, app) = avatar_group();
     let selected = selected_url("a");
-    let target = app
-        .avatar_target_presentation("group", None, &selected, 0)
-        .unwrap()
-        .unwrap()
-        .target;
-    assert_eq!(
-        app.request_avatar_target(&target, &selected, None, 0)
+    let target = avatar_view(&app, None, &selected, 0).target;
+    let availability = |source: &crate::SelectedAvatar| {
+        app.request_avatar_target(&target, source, None, 0)
             .unwrap()
             .status
-            .availability,
+            .availability
+    };
+    assert_eq!(
+        availability(&selected),
         AvatarAvailability::Invalidated,
         "a pending presentation has no authoritative avatar selection"
     );
-    let mut value = crate::StoredChatPresentation {
-        presentation: crate::ConversationPresentation {
-            title: crate::PresentationText::Literal("Room".into()),
-            avatar: selected.clone(),
-            title_source: crate::PresentationSource::Group,
-            avatar_source: crate::PresentationSource::Group,
-            peer_id: None,
-            resolution: crate::PresentationResolution::Cached,
-        },
-        profile_version: None,
-    };
-    let input = app.chat_presentation_input("group").unwrap().unwrap();
+    let mut value = presentation("Room", selected.clone());
+    apply_presentation(&app, &value);
     assert_eq!(
-        app.store_chat_presentation(&input, &value).unwrap(),
-        crate::ChatPresentationWrite::Applied
-    );
-    assert_eq!(
-        app.request_avatar_target(&target, &selected_url("different"), None, 0)
-            .unwrap()
-            .status
-            .availability,
+        availability(&selected_url("different")),
         AvatarAvailability::Invalidated
     );
     value.presentation.avatar = selected_url("b");
-    let input = app.chat_presentation_input("group").unwrap().unwrap();
+    apply_presentation(&app, &value);
     assert_eq!(
-        app.store_chat_presentation(&input, &value).unwrap(),
-        crate::ChatPresentationWrite::Applied
-    );
-    assert_eq!(
-        app.request_avatar_target(&target, &selected, None, 0)
-            .unwrap()
-            .status
-            .availability,
+        availability(&selected),
         AvatarAvailability::Invalidated,
         "the original source no longer matches the current presentation"
     );
-    let current = app
-        .avatar_target_presentation("group", None, &value.presentation.avatar, 0)
-        .unwrap()
-        .unwrap();
+    let current = avatar_view(&app, None, &value.presentation.avatar, 0);
     // Presentation maintenance created the original binding. Eviction removes
     // that demand while leaving the authoritative selected source unchanged.
     app.remove_avatar_source(current.reference.as_ref().unwrap())
         .unwrap();
-    let evicted = app
-        .avatar_target_presentation("group", None, &value.presentation.avatar, 0)
-        .unwrap()
-        .unwrap();
+    let evicted = avatar_view(&app, None, &value.presentation.avatar, 0);
     assert!(evicted.reference.is_none());
     assert!(evicted.acquisition.is_none());
     let requested = app
@@ -1452,10 +1396,7 @@ fn avatar_requests_revalidate_the_selected_source_and_report_live_acquisition_st
         Some(AvatarAcquisitionState::Idle)
     );
     let member = "77".repeat(32);
-    let identity = app
-        .avatar_target_presentation("group", Some(&member), &value.presentation.avatar, 0)
-        .unwrap()
-        .unwrap();
+    let identity = avatar_view(&app, Some(&member), &value.presentation.avatar, 0);
     let missing = app.request_avatar_target(&identity.target, &value.presentation.avatar, None, 0);
     assert!(
         matches!(missing, Err(StorageError::Serialization(ref message)) if message == "avatar profile version missing")
@@ -1465,10 +1406,7 @@ fn avatar_requests_revalidate_the_selected_source_and_report_live_acquisition_st
             .unwrap()
             .is_empty()
     );
-    let version = crate::ChatPresentationVersion {
-        store_epoch: vec![7; 16],
-        revision: 1,
-    };
+    let version = profile_version(7);
     let requested = app
         .request_avatar_target(
             &identity.target,
@@ -1485,13 +1423,8 @@ fn avatar_requests_revalidate_the_selected_source_and_report_live_acquisition_st
 
 #[test]
 fn avatar_screen_targets_reject_another_account_or_recreated_conversation() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed_avatar_group(&store);
-    let asset = app
-        .avatar_target_presentation("group", None, &selected_url("a"), 0)
-        .unwrap()
-        .unwrap();
+    let (store, app) = avatar_group();
+    let asset = avatar_view(&app, None, &selected_url("a"), 0);
     let target = AvatarAssetTarget::from_opaque(&asset.target.to_opaque()).unwrap();
     assert_eq!(
         app.resolve_avatar_target(&target).unwrap().as_deref(),
@@ -1603,24 +1536,14 @@ fn avatar_target_lookup_uses_the_conversation_incarnation_index() {
 
 #[test]
 fn avatar_screen_and_byte_read_availability_agree_at_freshness_boundary() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed_avatar_group(&store);
+    let (_store, app) = avatar_group();
     let selected = selected_url("a");
-    let version = crate::ChatPresentationVersion {
-        store_epoch: vec![9; 16],
-        revision: 1,
-    };
+    let version = profile_version(9);
     let reference = app
         .request_identity_avatar_acquisition("group", "member", &selected, &version)
         .unwrap()
         .unwrap();
-    let screen = |now| {
-        app.avatar_target_presentation("group", Some("member"), &selected, now)
-            .unwrap()
-            .unwrap()
-            .status
-    };
+    let screen = |now| avatar_view(&app, Some("member"), &selected, now).status;
     assert_eq!(screen(0), app.read_avatar(&reference, 0).unwrap().status);
     app.publish_avatar(&reference, 0, &image(1, 16), Some(10))
         .unwrap();
@@ -1643,28 +1566,19 @@ fn renderings(bytes: &[u8]) -> [String; 2] {
 /// id, owner, member, group, source key, URL or image byte.
 #[test]
 fn avatar_debug_output_hides_identifiers_sources_and_bytes() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed_avatar_group(&store);
+    let (store, app) = avatar_group();
     let member = "5e".repeat(32);
     let selected = crate::SelectedAvatar::RemoteImage {
         url: "https://example.com/private-avatar".into(),
         cache_key: "private-cache-key".into(),
     };
-    let version = crate::ChatPresentationVersion {
-        store_epoch: vec![9; 16],
-        revision: 1,
-    };
+    let version = profile_version(9);
     let reference = app
         .request_identity_avatar_acquisition("group", &member, &selected, &version)
         .unwrap()
         .unwrap();
     let job = app.claim_avatar_acquisition(0).unwrap().unwrap();
-    let target = app
-        .avatar_target_presentation("group", Some(&member), &selected, 0)
-        .unwrap()
-        .unwrap()
-        .target;
+    let target = avatar_view(&app, Some(&member), &selected, 0).target;
     let demand = app.requested_avatar_identities_after("").unwrap().remove(0);
     let bytes = image(42, 16);
     app.complete_avatar_acquisition(&job, &bytes, None).unwrap();
@@ -1735,10 +1649,7 @@ fn avatar_debug_output_hides_identifiers_sources_and_bytes() {
 fn a_malformed_descriptor_is_blocked_and_later_work_still_runs() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
-    let good = app
-        .request_avatar_acquisition("good", &selected_url("good"), false)
-        .unwrap()
-        .unwrap();
+    let good = request_url(&app, "good", "good");
     let bad = bind(&app, "bad");
     store
         .lock()
@@ -1840,10 +1751,7 @@ fn every_avatar_format_round_trips_through_its_stored_media_type() {
 fn queued_avatar_descriptors_keep_their_persisted_envelope() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
-    let reference = app
-        .request_avatar_acquisition("owner", &selected_url("key"), false)
-        .unwrap()
-        .unwrap();
+    let reference = request_url(&app, "owner", "key");
     let descriptor = || -> String {
         let bytes: Vec<u8> = store
             .lock()
@@ -1893,10 +1801,7 @@ fn queued_avatar_descriptors_keep_their_persisted_envelope() {
 fn avatar_work_schedule_is_the_earliest_acquisition_due() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
     assert_eq!(store.avatar_work_schedule().unwrap(), (None, false));
-    store
-        .request_avatar_acquisition("owner", &selected_url("key"), false)
-        .unwrap()
-        .unwrap();
+    request_url(&store, "owner", "key");
     assert_eq!(store.avatar_work_schedule().unwrap(), (Some(0), false));
     let job = store.claim_avatar_acquisition(100).unwrap().unwrap();
     assert_eq!(store.avatar_work_schedule().unwrap(), (Some(220), false));

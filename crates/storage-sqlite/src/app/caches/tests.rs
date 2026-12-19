@@ -4,8 +4,8 @@ use crate::base::connection::strict_storage_test_enabled;
 use crate::base::table_owners::{TABLE_OWNERS, TableClass};
 use crate::{SqliteAccountStorage, SqliteStorageOptions};
 use cgka_traits::app_event::{
-    EVENT_REF_TAG, MARMOT_APP_EVENT_KIND_CHAT, MARMOT_APP_EVENT_KIND_DELETE,
-    MARMOT_APP_EVENT_KIND_REACTION,
+    EVENT_REF_TAG, MARMOT_APP_EVENT_KIND_CHAT as CHAT, MARMOT_APP_EVENT_KIND_DELETE as DELETE,
+    MARMOT_APP_EVENT_KIND_REACTION as REACTION,
 };
 use cgka_traits::storage::StorageError;
 use rusqlite::Connection;
@@ -162,9 +162,16 @@ fn has_unsourced_row(store: &SqliteAccountStorage) -> bool {
     .is_empty()
 }
 
-fn event(id: &str, kind: u64, at: u64, plaintext: &str, tags: Vec<Vec<String>>) -> StoredAppEvent {
+fn event(
+    group: &str,
+    id: &str,
+    kind: u64,
+    at: u64,
+    plaintext: &str,
+    tags: Vec<Vec<String>>,
+) -> StoredAppEvent {
     StoredAppEvent {
-        group_id_hex: "11".repeat(32),
+        group_id_hex: group.to_owned(),
         message_id_hex: id.to_owned(),
         source_message_id_hex: Some(format!("source-{id}")),
         source_epoch: Some(3),
@@ -245,35 +252,12 @@ fn a_forced_cache_rebuild_keeps_media_reactions_and_deletions() {
             "m image/png".to_owned(),
         ]
     };
+    let group = "11".repeat(32);
     for event in [
-        event(
-            "album",
-            MARMOT_APP_EVENT_KIND_CHAT,
-            1,
-            "two",
-            vec![imeta(1), imeta(2)],
-        ),
-        event(
-            "photo",
-            MARMOT_APP_EVENT_KIND_CHAT,
-            2,
-            "one",
-            vec![imeta(3)],
-        ),
-        event(
-            "plus",
-            MARMOT_APP_EVENT_KIND_REACTION,
-            3,
-            "+",
-            refers_to("album"),
-        ),
-        event(
-            "gone",
-            MARMOT_APP_EVENT_KIND_DELETE,
-            4,
-            "",
-            refers_to("photo"),
-        ),
+        event(&group, "album", CHAT, 1, "two", vec![imeta(1), imeta(2)]),
+        event(&group, "photo", CHAT, 2, "one", vec![imeta(3)]),
+        event(&group, "plus", REACTION, 3, "+", refers_to("album")),
+        event(&group, "gone", DELETE, 4, "", refers_to("photo")),
     ] {
         app.record_app_event(&event).unwrap();
     }
@@ -377,20 +361,19 @@ fn an_existing_database_keeps_its_chat_order_through_the_upgrade() {
     assert!(adopted > 0, "no fixture holds a current chat list");
 }
 
-#[test]
-fn stitched_reinit_lineage_forced_rebuild_preserves_timeline_and_chat_list_rows() {
-    use cgka_traits::app_event::{
-        MARMOT_APP_EVENT_KIND_CHAT, MARMOT_APP_EVENT_KIND_DELETE, MARMOT_APP_EVENT_KIND_REACTION,
-    };
+fn stitched_chat(
+    predecessor: &str,
+    successor: &str,
+    old_epoch: u64,
+) -> (SqliteAccountStorage, String, String) {
     use cgka_traits::group::GroupReInitLineageEdge;
     use cgka_traits::storage::GroupStorage;
     use cgka_traits::transport::Timestamp;
     use cgka_traits::types::{EpochId, GroupId};
 
     let store = fresh();
-    let app = store.app_storage();
-    let g1 = "01".repeat(16);
-    let g2 = "02".repeat(16);
+    let g1 = predecessor.repeat(16);
+    let g2 = successor.repeat(16);
     for g in [&g1, &g2] {
         store
             .lock()
@@ -407,63 +390,29 @@ fn stitched_reinit_lineage_forced_rebuild_preserves_timeline_and_chat_list_rows(
         .record_group_reinit_lineage(&GroupReInitLineageEdge {
             predecessor_group_id: GroupId::new(hex::decode(&g1).unwrap()),
             successor_group_id: GroupId::new(hex::decode(&g2).unwrap()),
-            old_group_epoch: EpochId(3),
+            old_group_epoch: EpochId(old_epoch),
             new_ciphersuite: 0x0021,
             authenticated_at: Timestamp(15),
         })
         .unwrap();
     store.stitch_all_pending_reinit_continuity(20).unwrap();
+    (store, g1, g2)
+}
 
-    app.record_app_event(&StoredAppEvent {
-        group_id_hex: g1.clone(),
-        recorded_at: 10,
-        received_at: 10,
-        source_epoch: Some(1),
-        ..event(
-            "g1-m1",
-            MARMOT_APP_EVENT_KIND_CHAT,
-            10,
-            "origin",
-            Vec::new(),
-        )
-    })
-    .unwrap();
-    app.record_app_event(&StoredAppEvent {
-        group_id_hex: g2.clone(),
-        recorded_at: 20,
-        received_at: 20,
-        source_epoch: Some(1),
-        ..event(
-            "g2-react",
-            MARMOT_APP_EVENT_KIND_REACTION,
-            20,
-            "+1",
-            refers_to("g1-m1"),
-        )
-    })
-    .unwrap();
-    app.record_app_event(&StoredAppEvent {
-        group_id_hex: g2.clone(),
-        recorded_at: 25,
-        received_at: 25,
-        source_epoch: Some(1),
-        ..event("g2-m2", MARMOT_APP_EVENT_KIND_CHAT, 25, "after", Vec::new())
-    })
-    .unwrap();
-    app.record_app_event(&StoredAppEvent {
-        group_id_hex: g2.clone(),
-        recorded_at: 30,
-        received_at: 30,
-        source_epoch: Some(1),
-        ..event(
-            "g2-del",
-            MARMOT_APP_EVENT_KIND_DELETE,
-            30,
-            "",
-            refers_to("g1-m1"),
-        )
-    })
-    .unwrap();
+#[test]
+fn stitched_reinit_lineage_forced_rebuild_preserves_timeline_and_chat_list_rows() {
+    let (store, g1, g2) = stitched_chat("01", "02", 3);
+    let app = store.app_storage();
+
+    for mut event in [
+        event(&g1, "g1-m1", CHAT, 10, "origin", Vec::new()),
+        event(&g2, "g2-react", REACTION, 20, "+1", refers_to("g1-m1")),
+        event(&g2, "g2-m2", CHAT, 25, "after", Vec::new()),
+        event(&g2, "g2-del", DELETE, 30, "", refers_to("g1-m1")),
+    ] {
+        event.source_epoch = Some(1);
+        app.record_app_event(&event).unwrap();
+    }
 
     // Prime unread/navigation projections before forced cache rebuild.
     app.refresh_chat_list_rows("alice", &no_mentions).unwrap();
@@ -495,48 +444,16 @@ fn stitched_reinit_lineage_forced_rebuild_preserves_timeline_and_chat_list_rows(
 
 #[test]
 fn stitched_reinit_lineage_forced_rebuild_preserves_quiet_head_predecessor_history() {
-    use cgka_traits::app_event::MARMOT_APP_EVENT_KIND_CHAT;
-    use cgka_traits::group::GroupReInitLineageEdge;
-    use cgka_traits::storage::GroupStorage;
-    use cgka_traits::transport::Timestamp;
-    use cgka_traits::types::{EpochId, GroupId};
-
-    let store = fresh();
+    let (store, g1, g2) = stitched_chat("11", "12", 2);
     let app = store.app_storage();
-    let g1 = "11".repeat(16);
-    let g2 = "12".repeat(16);
-    for g in [&g1, &g2] {
-        store
-            .lock()
-            .unwrap()
-            .execute_batch(&format!(
-                "INSERT INTO account_groups(group_id_hex, endpoint, self_membership, updated_at)
-                 VALUES ('{g}', '', 'member', 10);
-                 INSERT INTO chat_list_rows(group_id_hex, updated_at)
-                 VALUES ('{g}', 10);"
-            ))
-            .unwrap();
-    }
-    store
-        .record_group_reinit_lineage(&GroupReInitLineageEdge {
-            predecessor_group_id: GroupId::new(hex::decode(&g1).unwrap()),
-            successor_group_id: GroupId::new(hex::decode(&g2).unwrap()),
-            old_group_epoch: EpochId(2),
-            new_ciphersuite: 0x0021,
-            authenticated_at: Timestamp(15),
-        })
-        .unwrap();
-    store.stitch_all_pending_reinit_continuity(20).unwrap();
 
     // Only G1 has events; head G2 is quiet (0 rows in app_events).
     app.record_app_event(&StoredAppEvent {
-        group_id_hex: g1.clone(),
-        recorded_at: 10,
-        received_at: 10,
         source_epoch: Some(1),
         ..event(
+            &g1,
             "quiet-g1-m1",
-            MARMOT_APP_EVENT_KIND_CHAT,
+            CHAT,
             10,
             "quiet chain history",
             Vec::new(),
@@ -563,10 +480,8 @@ fn stitched_reinit_lineage_forced_rebuild_preserves_quiet_head_predecessor_histo
 #[test]
 fn reopen_reprojects_preexisting_stitched_reinit_chains_once_without_touching_other_groups() {
     use crate::SqlCipherKey;
-    use cgka_traits::MARMOT_APP_EVENT_KIND_POLL;
-    use cgka_traits::app_event::{
-        MARMOT_APP_EVENT_KIND_CHAT, MARMOT_APP_EVENT_KIND_EDIT, QUOTE_REF_TAG,
-    };
+    use cgka_traits::MARMOT_APP_EVENT_KIND_POLL as POLL;
+    use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_EDIT as EDIT, QUOTE_REF_TAG};
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("account.sqlite3");
@@ -621,89 +536,42 @@ fn reopen_reprojects_preexisting_stitched_reinit_chains_once_without_touching_ot
         // Record G1 media, poll, root, chat replies, and G2 cross-hop edits + reaction before
         // continuity exists, matching a pre-2.3b-3b database where G2 modifiers never projected
         // onto G1.
-        app.record_app_event(&StoredAppEvent {
-            group_id_hex: g1.clone(),
-            ..event(
-                "m_media",
-                MARMOT_APP_EVENT_KIND_CHAT,
-                80,
-                "photo",
-                vec![imeta_tag.clone()],
-            )
-        })
-        .unwrap();
-        app.record_app_event(&StoredAppEvent {
-            group_id_hex: g1.clone(),
-            ..event(
-                "m_poll",
-                MARMOT_APP_EVENT_KIND_POLL,
-                85,
-                "Drink?",
-                poll_tags.clone(),
-            )
-        })
-        .unwrap();
-        app.record_app_event(&StoredAppEvent {
-            group_id_hex: g1.clone(),
-            ..event("m1", MARMOT_APP_EVENT_KIND_CHAT, 90, "original", Vec::new())
-        })
-        .unwrap();
-        app.record_app_event(&StoredAppEvent {
-            group_id_hex: g1.clone(),
-            ..event(
+        for event in [
+            event(&g1, "m_media", CHAT, 80, "photo", vec![imeta_tag.clone()]),
+            event(&g1, "m_poll", POLL, 85, "Drink?", poll_tags.clone()),
+            event(&g1, "m1", CHAT, 90, "original", Vec::new()),
+            event(
+                &g1,
                 "m_reply_fallback",
-                MARMOT_APP_EVENT_KIND_CHAT,
+                CHAT,
                 95,
                 "fallback reply",
                 vec![vec![QUOTE_REF_TAG.to_owned(), "m1".to_owned()]],
-            )
-        })
-        .unwrap();
-        app.record_app_event(&StoredAppEvent {
-            group_id_hex: g1.clone(),
-            ..event(
+            ),
+            event(
+                &g1,
                 "m_reply",
-                MARMOT_APP_EVENT_KIND_CHAT,
+                CHAT,
                 100,
                 "original reply",
                 reply_tags.clone(),
-            )
-        })
-        .unwrap();
-        app.record_app_event(&StoredAppEvent {
-            group_id_hex: g2.clone(),
-            ..event(
-                "e2",
-                MARMOT_APP_EVENT_KIND_EDIT,
-                200,
-                "edited across hop",
-                refers_to("m1"),
-            )
-        })
-        .unwrap();
-        app.record_app_event(&StoredAppEvent {
-            group_id_hex: g2.clone(),
-            sender: "bob".to_owned(),
-            ..event(
-                "r2",
-                MARMOT_APP_EVENT_KIND_REACTION,
-                210,
-                "+",
-                refers_to("m1"),
-            )
-        })
-        .unwrap();
-        app.record_app_event(&StoredAppEvent {
-            group_id_hex: g2.clone(),
-            ..event(
+            ),
+            event(&g2, "e2", EDIT, 200, "edited across hop", refers_to("m1")),
+            StoredAppEvent {
+                sender: "bob".to_owned(),
+                ..event(&g2, "r2", REACTION, 210, "+", refers_to("m1"))
+            },
+            event(
+                &g2,
                 "e_reply",
-                MARMOT_APP_EVENT_KIND_EDIT,
+                EDIT,
                 220,
                 "edited reply",
                 refers_to("m_reply"),
-            )
-        })
-        .unwrap();
+            ),
+        ] {
+            app.record_app_event(&event).unwrap();
+        }
         app.refresh_chat_list_rows("alice", &no_mentions).unwrap();
 
         // Simulate an already-stitched PR 2.3b-3a database without
