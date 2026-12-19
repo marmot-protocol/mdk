@@ -13,6 +13,72 @@ use super::*;
 use cgka_traits::app_components::DeviceRenameId;
 use marmot_session::DeviceRosterEdit;
 
+pub(super) fn alice_id(app: &MarmotApp) -> String {
+    app.account_home().account("alice").unwrap().account_id_hex
+}
+
+pub(super) fn create_chat<'a>(
+    client: &'a mut AppClient,
+    name: &'a str,
+    members: &'a [&'a str],
+) -> impl std::future::Future<Output = GroupId> + 'a {
+    boxed(move || async move {
+        client
+            .create_group(name, members)
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members")
+    })
+}
+
+pub(super) fn status_of(reader: &AppClient, group: &GroupId, device: &AppClient) -> DeviceStatusV1 {
+    roster(reader, group).devices[&slot_of(device)].status
+}
+
+fn linked_clients() -> impl std::future::Future<
+    Output = (
+        [tempfile::TempDir; 2],
+        Arc<ScriptedPushRelayClient>,
+        AppClient,
+        AppClient,
+        GroupId,
+    ),
+> {
+    boxed(|| async {
+        let (devices, group) = linked_devices().await;
+        (
+            devices._dirs,
+            devices.relay,
+            devices.phone,
+            devices.laptop,
+            group,
+        )
+    })
+}
+
+fn rename<'a>(
+    client: &'a mut AppClient,
+    slot: &'a str,
+    label: &'a str,
+) -> impl std::future::Future<Output = ()> + 'a {
+    boxed(move || async move { client.rename_linked_device(slot, label).await.unwrap() })
+}
+
+fn assert_rename_refused<'a>(
+    client: &'a mut AppClient,
+    slot: &'a str,
+    label: &'a str,
+    reason: &'a str,
+) -> impl std::future::Future<Output = ()> + 'a {
+    boxed(move || async move {
+        assert_eq!(
+            refusal(client.rename_linked_device(slot, label).await.unwrap_err()),
+            reason
+        );
+    })
+}
+
 fn label_of(reader: &mut AppClient, slot: &str) -> String {
     reader
         .linked_devices()
@@ -56,16 +122,7 @@ pub(super) fn refusal(error: AppError) -> &'static str {
 /// too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn any_device_renames_any_device() {
-    let (
-        Devices {
-            _dirs,
-            relay,
-            mut phone,
-            mut laptop,
-            ..
-        },
-        group,
-    ) = linked_devices().await;
+    let (_dirs, relay, mut phone, mut laptop, group) = linked_clients().await;
     let phone_slot = own_slot(&phone);
     let laptop_slot = own_slot(&laptop);
     let laptop_announced = announced(&phone, &group, &laptop);
@@ -77,10 +134,7 @@ async fn any_device_renames_any_device() {
     let laptop_founding = rename_id_of(&mut phone, &laptop_slot);
     assert!(laptop_founding.is_some());
     assert!(rename_id_of(&mut phone, &phone_slot).is_some_and(|id| Some(id) != laptop_founding));
-    phone
-        .rename_linked_device(&laptop_slot, "Laptop")
-        .await
-        .unwrap();
+    rename(&mut phone, &laptop_slot, "Laptop").await;
     assert!(phone.take_linked_devices_changed());
     assert_eq!(label_of(&mut phone, &laptop_slot), "Laptop");
     assert_eq!(announced(&phone, &group, &laptop), laptop_announced);
@@ -93,26 +147,20 @@ async fn any_device_renames_any_device() {
     assert_eq!(rename_id_of(&mut laptop, &laptop_slot), laptop_rename);
     assert_eq!(announced(&laptop, &group, &laptop), laptop_announced);
 
-    laptop
-        .rename_linked_device(&phone_slot, "Phone")
-        .await
-        .unwrap();
+    rename(&mut laptop, &phone_slot, "Phone").await;
     deliver_new(&mut phone, &relay, &mut phone_cursor).await;
     phone.sync().await.unwrap();
     assert_eq!(label_of(&mut phone, &phone_slot), "Phone");
 
     let before = published_count(&relay);
     let phone_rename = rename_id_of(&mut phone, &phone_slot);
-    phone
-        .rename_linked_device(&phone_slot, "Phone")
-        .await
-        .unwrap();
+    rename(&mut phone, &phone_slot, "Phone").await;
     assert_eq!(
         published_count(&relay),
         before,
         "an unchanged label sends nothing"
     );
-    phone.rename_linked_device(&phone_slot, "").await.unwrap();
+    rename(&mut phone, &phone_slot, "").await;
     assert_eq!(label_of(&mut phone, &phone_slot), "");
     let cleared = rename_id_of(&mut phone, &phone_slot);
     assert!(cleared.is_some() && cleared != phone_rename);
@@ -122,16 +170,7 @@ async fn any_device_renames_any_device() {
 /// rather than a stale host snapshot. Unrelated entry fields stay byte-for-byte.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn settings_patch_preserves_omitted_and_unrelated_fields() {
-    let (
-        Devices {
-            _dirs,
-            relay,
-            mut phone,
-            mut laptop,
-            ..
-        },
-        group,
-    ) = linked_devices().await;
+    let (_dirs, relay, mut phone, mut laptop, group) = linked_clients().await;
     let slot = own_slot(&laptop);
     let slot_bytes = <[u8; 32]>::try_from(hex::decode(&slot).unwrap()).unwrap();
     let start = published_count(&relay);
@@ -194,22 +233,13 @@ async fn settings_patch_preserves_omitted_and_unrelated_fields() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_later_edit_recovers_the_previous_lost_user_edit_first() {
     for previous_is_rename in [true, false] {
-        let (
-            Devices {
-                _dirs,
-                relay,
-                mut phone,
-                mut laptop,
-                ..
-            },
-            group,
-        ) = linked_devices().await;
+        let (_dirs, relay, mut phone, mut laptop, group) = linked_clients().await;
         let slot = own_slot(&laptop);
         let slot_bytes = <[u8; 32]>::try_from(hex::decode(&slot).unwrap()).unwrap();
         let start = published_count(&relay);
         let mut cursors = (start, start);
         if previous_is_rename {
-            phone.rename_linked_device(&slot, "Laptop").await.unwrap();
+            rename(&mut phone, &slot, "Laptop").await;
         } else {
             phone
                 .update_linked_device_settings(&slot, None, Some(true), None)
@@ -229,7 +259,7 @@ async fn a_later_edit_recovers_the_previous_lost_user_edit_first() {
         } else {
             // The requested label is already shown, but its no-op cannot
             // discard the pending opposite history setting.
-            phone.rename_linked_device(&slot, "").await.unwrap();
+            rename(&mut phone, &slot, "").await;
         }
         exchange(&mut phone, &mut laptop, &relay, &group, &mut cursors).await;
         for device in [&mut phone, &mut laptop] {
@@ -245,24 +275,15 @@ async fn a_later_edit_recovers_the_previous_lost_user_edit_first() {
 /// latest intention. That retained Lost record is settled, not permanently busy.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lost_edit_already_matching_the_roster_allows_the_next_edit() {
-    let (
-        Devices {
-            _dirs,
-            relay,
-            mut phone,
-            mut laptop,
-            ..
-        },
-        group,
-    ) = linked_devices().await;
+    let (_dirs, relay, mut phone, mut laptop, group) = linked_clients().await;
     let slot = own_slot(&laptop);
     let start = published_count(&relay);
     let mut cursors = (start, start);
-    phone.rename_linked_device(&slot, "Laptop").await.unwrap();
+    rename(&mut phone, &slot, "Laptop").await;
     exchange(&mut phone, &mut laptop, &relay, &group, &mut cursors).await;
     let earlier = rename_id_of(&mut phone, &slot);
     for label in ["Work", "Laptop"] {
-        phone.rename_linked_device(&slot, label).await.unwrap();
+        rename(&mut phone, &slot, label).await;
     }
     edit_own_entry(&mut laptop, &group, &["a", "b", "c"]).await;
     exchange(&mut phone, &mut laptop, &relay, &group, &mut cursors).await;
@@ -285,42 +306,19 @@ async fn a_lost_edit_already_matching_the_roster_allows_the_next_edit() {
 /// refused too, and the roster keeps the label it had.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rename_is_refused_with_nothing_sent() {
-    let (
-        Devices {
-            _dirs,
-            relay,
-            mut phone,
-            laptop,
-            ..
-        },
-        _group,
-    ) = linked_devices().await;
+    let (_dirs, relay, mut phone, laptop, _group) = linked_clients().await;
     let laptop_slot = own_slot(&laptop);
     let before = published_count(&relay);
 
     let too_long = "é".repeat(32) + "x";
-    assert_eq!(
-        refusal(
-            phone
-                .rename_linked_device(&laptop_slot, &too_long)
-                .await
-                .unwrap_err()
-        ),
-        "label_too_long"
-    );
+    assert_rename_refused(&mut phone, &laptop_slot, &too_long, "label_too_long").await;
     for slot in ["07".repeat(32), "not a slot".to_owned()] {
-        assert_eq!(
-            refusal(phone.rename_linked_device(&slot, "Gone").await.unwrap_err()),
-            "unknown_device"
-        );
+        assert_rename_refused(&mut phone, &slot, "Gone", "unknown_device").await;
     }
     assert_eq!(published_count(&relay), before);
 
     // 64 bytes of UTF-8 fit.
-    phone
-        .rename_linked_device(&laptop_slot, &"é".repeat(32))
-        .await
-        .unwrap();
+    rename(&mut phone, &laptop_slot, &"é".repeat(32)).await;
     let kept = renames(&phone);
 
     // The rejected commit rolls back, so its record goes back as it was.
@@ -339,23 +337,11 @@ async fn a_rename_is_refused_with_nothing_sent() {
 /// id that record wrote, so a later fork is still judged by it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rename_kept_for_a_retry_keeps_its_record() {
-    let (
-        Devices {
-            _dirs,
-            relay,
-            mut phone,
-            laptop,
-            ..
-        },
-        group,
-    ) = linked_devices().await;
+    let (_dirs, relay, mut phone, laptop, group) = linked_clients().await;
     let laptop_slot = own_slot(&laptop);
 
     relay.fail_publishes_as_unavailable();
-    phone
-        .rename_linked_device(&laptop_slot, "Laptop")
-        .await
-        .unwrap();
+    rename(&mut phone, &laptop_slot, "Laptop").await;
     assert_eq!(label_of(&mut phone, &laptop_slot), "", "not landed yet");
     let kept = renames(&phone);
     assert_eq!(kept.len(), 1);
@@ -363,15 +349,7 @@ async fn a_rename_kept_for_a_retry_keeps_its_record() {
 
     // Saving the label the roster shows meanwhile waits for the rename in
     // flight rather than forgetting it.
-    assert_eq!(
-        refusal(
-            phone
-                .rename_linked_device(&laptop_slot, "")
-                .await
-                .unwrap_err()
-        ),
-        "device_group_busy"
-    );
+    assert_rename_refused(&mut phone, &laptop_slot, "", "device_group_busy").await;
     assert_eq!(renames(&phone), kept);
 
     // The runtime retries the kept publish after its backoff.
@@ -399,16 +377,7 @@ async fn a_rename_kept_for_a_retry_keeps_its_record() {
 /// change.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rename_while_a_commit_is_in_flight_is_refused() {
-    let (
-        Devices {
-            _dirs,
-            relay,
-            mut phone,
-            laptop,
-            ..
-        },
-        group,
-    ) = linked_devices().await;
+    let (_dirs, relay, mut phone, laptop, group) = linked_clients().await;
     let laptop_slot = own_slot(&laptop);
     phone
         .runtime
@@ -420,15 +389,7 @@ async fn a_rename_while_a_commit_is_in_flight_is_refused() {
         .unwrap();
     let before = published_count(&relay);
 
-    assert_eq!(
-        refusal(
-            phone
-                .rename_linked_device(&laptop_slot, "Laptop")
-                .await
-                .unwrap_err()
-        ),
-        "device_group_busy"
-    );
+    assert_rename_refused(&mut phone, &laptop_slot, "Laptop", "device_group_busy").await;
     assert_eq!(
         refusal(
             phone
@@ -491,28 +452,13 @@ pub(super) async fn exchange(
 /// forgets its rename.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn another_rename_of_the_same_device_stands() {
-    let (
-        Devices {
-            _dirs,
-            relay,
-            mut phone,
-            mut laptop,
-            ..
-        },
-        group,
-    ) = linked_devices().await;
+    let (_dirs, relay, mut phone, mut laptop, group) = linked_clients().await;
     let laptop_slot = own_slot(&laptop);
     let start = published_count(&relay);
     let mut cursors = (start, start);
 
-    phone
-        .rename_linked_device(&laptop_slot, "Laptop")
-        .await
-        .unwrap();
-    laptop
-        .rename_linked_device(&laptop_slot, "Mine")
-        .await
-        .unwrap();
+    rename(&mut phone, &laptop_slot, "Laptop").await;
+    rename(&mut laptop, &laptop_slot, "Mine").await;
     exchange(&mut phone, &mut laptop, &relay, &group, &mut cursors).await;
     let winner = label_of(&mut phone, &laptop_slot);
     assert!(winner == "Laptop" || winner == "Mine");
@@ -532,20 +478,11 @@ async fn another_rename_of_the_same_device_stands() {
 /// settings winner therefore prevents a lost rename from overwriting it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_winning_settings_edit_retires_a_lost_rename() {
-    let (
-        Devices {
-            _dirs,
-            relay,
-            mut phone,
-            mut laptop,
-            ..
-        },
-        group,
-    ) = linked_devices().await;
+    let (_dirs, relay, mut phone, mut laptop, group) = linked_clients().await;
     let slot = own_slot(&laptop);
     let start = published_count(&relay);
     let mut cursors = (start, start);
-    phone.rename_linked_device(&slot, "Laptop").await.unwrap();
+    rename(&mut phone, &slot, "Laptop").await;
     laptop
         .update_linked_device_settings(&slot, None, None, Some(true))
         .await
@@ -602,25 +539,13 @@ async fn settle_renames(
 /// again with a fresh id, over the laptop's own changes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rename_that_loses_a_fork_is_made_again() {
-    let (
-        Devices {
-            _dirs,
-            relay,
-            mut phone,
-            mut laptop,
-            ..
-        },
-        group,
-    ) = linked_devices().await;
+    let (_dirs, relay, mut phone, mut laptop, group) = linked_clients().await;
     let laptop_slot = own_slot(&laptop);
     let start = published_count(&relay);
     let mut cursors = (start, start);
     let founding = rename_id_of(&mut phone, &laptop_slot);
 
-    phone
-        .rename_linked_device(&laptop_slot, "Laptop")
-        .await
-        .unwrap();
+    rename(&mut phone, &laptop_slot, "Laptop").await;
     let lost = rename_id_of(&mut phone, &laptop_slot);
     // Nothing has lost yet, so upkeep sends nothing.
     let sent = published_count(&relay);
@@ -663,25 +588,13 @@ async fn a_rename_that_loses_a_fork_is_made_again() {
 /// phone makes its latest rename again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_renames_that_lose_together_are_made_again() {
-    let (
-        Devices {
-            _dirs,
-            relay,
-            mut phone,
-            mut laptop,
-            ..
-        },
-        group,
-    ) = linked_devices().await;
+    let (_dirs, relay, mut phone, mut laptop, group) = linked_clients().await;
     let laptop_slot = own_slot(&laptop);
     let start = published_count(&relay);
     let mut cursors = (start, start);
 
     for label in ["Work", "Laptop"] {
-        phone
-            .rename_linked_device(&laptop_slot, label)
-            .await
-            .unwrap();
+        rename(&mut phone, &laptop_slot, label).await;
     }
     edit_own_entry(&mut laptop, &group, &["a", "b", "c"]).await;
     exchange(&mut phone, &mut laptop, &relay, &group, &mut cursors).await;
@@ -705,31 +618,16 @@ async fn two_renames_that_lose_together_are_made_again() {
 /// phone once wrote that label too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rename_with_a_label_the_loser_also_wrote_stands() {
-    let (
-        Devices {
-            _dirs,
-            relay,
-            mut phone,
-            mut laptop,
-            ..
-        },
-        group,
-    ) = linked_devices().await;
+    let (_dirs, relay, mut phone, mut laptop, group) = linked_clients().await;
     let laptop_slot = own_slot(&laptop);
     let start = published_count(&relay);
     let mut cursors = (start, start);
 
     for label in ["Work", "Laptop"] {
-        phone
-            .rename_linked_device(&laptop_slot, label)
-            .await
-            .unwrap();
+        rename(&mut phone, &laptop_slot, label).await;
     }
     for label in ["Mine", "Work"] {
-        laptop
-            .rename_linked_device(&laptop_slot, label)
-            .await
-            .unwrap();
+        rename(&mut laptop, &laptop_slot, label).await;
     }
     edit_own_entry(&mut laptop, &group, &["macOS"]).await;
     exchange(&mut phone, &mut laptop, &relay, &group, &mut cursors).await;
@@ -745,30 +643,15 @@ async fn a_rename_with_a_label_the_loser_also_wrote_stands() {
 /// still made again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn saving_the_same_label_again_keeps_its_rename() {
-    let (
-        Devices {
-            _dirs,
-            relay,
-            mut phone,
-            mut laptop,
-            ..
-        },
-        group,
-    ) = linked_devices().await;
+    let (_dirs, relay, mut phone, mut laptop, group) = linked_clients().await;
     let laptop_slot = own_slot(&laptop);
     let start = published_count(&relay);
     let mut cursors = (start, start);
 
-    phone
-        .rename_linked_device(&laptop_slot, "Laptop")
-        .await
-        .unwrap();
+    rename(&mut phone, &laptop_slot, "Laptop").await;
     edit_own_entry(&mut laptop, &group, &["a", "b"]).await;
     let sent = published_count(&relay);
-    phone
-        .rename_linked_device(&laptop_slot, "Laptop")
-        .await
-        .unwrap();
+    rename(&mut phone, &laptop_slot, "Laptop").await;
     assert_eq!(published_count(&relay), sent);
     exchange(&mut phone, &mut laptop, &relay, &group, &mut cursors).await;
     assert_eq!(
@@ -787,24 +670,12 @@ async fn saving_the_same_label_again_keeps_its_rename() {
 /// it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn saving_the_shown_label_after_a_lost_rename_keeps_it() {
-    let (
-        Devices {
-            _dirs,
-            relay,
-            mut phone,
-            mut laptop,
-            ..
-        },
-        group,
-    ) = linked_devices().await;
+    let (_dirs, relay, mut phone, mut laptop, group) = linked_clients().await;
     let laptop_slot = own_slot(&laptop);
     let start = published_count(&relay);
     let mut cursors = (start, start);
 
-    phone
-        .rename_linked_device(&laptop_slot, "Laptop")
-        .await
-        .unwrap();
+    rename(&mut phone, &laptop_slot, "Laptop").await;
     edit_own_entry(&mut laptop, &group, &["a", "b"]).await;
     exchange(&mut phone, &mut laptop, &relay, &group, &mut cursors).await;
     assert_eq!(
@@ -813,7 +684,7 @@ async fn saving_the_shown_label_after_a_lost_rename_keeps_it() {
         "the phone's rename lost"
     );
     let sent = published_count(&relay);
-    phone.rename_linked_device(&laptop_slot, "").await.unwrap();
+    rename(&mut phone, &laptop_slot, "").await;
     assert_eq!(published_count(&relay), sent);
     assert!(renames(&phone).is_empty());
 
@@ -827,24 +698,12 @@ async fn saving_the_shown_label_after_a_lost_rename_keeps_it() {
 /// the fork, before any upkeep, still makes its lost rename again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lost_rename_is_made_again_after_a_restart() {
-    let (
-        Devices {
-            _dirs,
-            relay,
-            mut phone,
-            mut laptop,
-            ..
-        },
-        group,
-    ) = linked_devices().await;
+    let (_dirs, relay, mut phone, mut laptop, group) = linked_clients().await;
     let laptop_slot = own_slot(&laptop);
     let start = published_count(&relay);
     let mut cursors = (start, start);
 
-    phone
-        .rename_linked_device(&laptop_slot, "Laptop")
-        .await
-        .unwrap();
+    rename(&mut phone, &laptop_slot, "Laptop").await;
     phone
         .update_linked_device_settings(&laptop_slot, None, Some(false), Some(true))
         .await
@@ -884,15 +743,7 @@ async fn a_rename_needs_a_device_group() {
         ..
     } = phone_and_laptop().await;
     let laptop_slot = own_slot(&laptop);
-    assert_eq!(
-        refusal(
-            phone
-                .rename_linked_device(&laptop_slot, "Laptop")
-                .await
-                .unwrap_err()
-        ),
-        "no_device_group"
-    );
+    assert_rename_refused(&mut phone, &laptop_slot, "Laptop", "no_device_group").await;
     // An app with device groups off opens only an account without a device
     // group (mdk#3012), so the phone is reopened before it makes one.
     drop(phone);
@@ -900,15 +751,7 @@ async fn a_rename_needs_a_device_group() {
     let phone_app = super::ordinary_app_on(&_dirs[0], relay.clone());
     let mut phone = phone_app.client("alice").await.unwrap();
     let before = published_count(&relay);
-    assert_eq!(
-        refusal(
-            phone
-                .rename_linked_device(&laptop_slot, "Laptop")
-                .await
-                .unwrap_err()
-        ),
-        "roster_unsupported"
-    );
+    assert_rename_refused(&mut phone, &laptop_slot, "Laptop", "roster_unsupported").await;
     assert_eq!(published_count(&relay), before);
 }
 
@@ -927,11 +770,7 @@ async fn the_runtime_renames_a_device_and_announces_it() {
     let laptop_slot = own_slot(&laptop);
     phone.dev_create_device_group(link).await.unwrap();
     drop(phone);
-    let account_id_hex = phone_app
-        .account_home()
-        .account("alice")
-        .unwrap()
-        .account_id_hex;
+    let account_id_hex = alice_id(&phone_app);
     let runtime = MarmotAppRuntime::new(phone_app.clone());
     let mut events = runtime.subscribe();
     runtime.reconcile_accounts().await.unwrap();
@@ -969,16 +808,7 @@ async fn the_runtime_renames_a_device_and_announces_it() {
 /// over-long value is left out, and a sibling's list carries what it wrote.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn each_device_reports_its_own_client_and_platform() {
-    let (
-        Devices {
-            _dirs,
-            relay,
-            mut phone,
-            mut laptop,
-            ..
-        },
-        _group,
-    ) = linked_devices().await;
+    let (_dirs, relay, mut phone, mut laptop, _group) = linked_clients().await;
     let phone_slot = own_slot(&phone);
     let mut laptop_cursor = published_count(&relay);
     let device = |reader: &mut AppClient| {
