@@ -35,19 +35,6 @@ pub struct ReportDismissalPage {
     pub labels: Vec<ReportDismissal>,
     pub next_cursor: Option<String>,
 }
-fn raw(conn: &Connection, group: &str, id: &str) -> StorageResult<Option<RawAppEvent>> {
-    let group = canonical_group_id_hex(group);
-    conn.query_row_cached(
-        "SELECT group_id_hex, message_id_hex, source_message_id_hex, source_epoch,
-         direction, sender, plaintext, kind, tags_json, recorded_at, received_at,
-         invalidated, invalidation_reason, moderation_grant, insert_order
-         FROM app_events WHERE group_id_hex = ?1 AND message_id_hex = ?2",
-        params![group.as_ref(), id],
-        raw_event_from_row,
-    )
-    .optional()
-    .storage()
-}
 
 // One row per event. References can arrive before their targets. If the target
 // is available, a mismatched author cannot mark that message as reported.
@@ -56,17 +43,11 @@ pub(super) fn refresh(conn: &Connection, group: &str, target: &str) -> StorageRe
     let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(conn, group.as_ref())?;
     let original = raw_app_event_chain_tx(conn, &chain, target)?;
     let group_clause = crate::app::reinit_lineage::group_in_clause("group_id_hex", chain.len());
-    let mut del_params: Vec<rusqlite::types::Value> = chain
-        .iter()
-        .cloned()
-        .map(rusqlite::types::Value::Text)
-        .collect();
-    del_params.push(rusqlite::types::Value::Text(target.to_owned()));
     conn.prepare_cached(&format!(
         "DELETE FROM content_reports WHERE {group_clause} AND message_id_hex=?"
     ))
     .storage()?
-    .execute(params_from_iter(del_params))
+    .execute(chain_params(&chain, params![target]))
     .storage()?;
 
     for report in
@@ -152,24 +133,23 @@ pub(super) fn hydrate(
             .unwrap_or(&[]);
         let group_clause =
             crate::app::reinit_lineage::group_in_clause("c.group_id_hex", chain.len());
-        let mut params: Vec<rusqlite::types::Value> = if chain.is_empty() {
-            vec![rusqlite::types::Value::Text(canonical.into_owned())]
+        let fallback;
+        let groups = if chain.is_empty() {
+            fallback = canonical.into_owned();
+            std::slice::from_ref(&fallback)
         } else {
             chain
-                .iter()
-                .cloned()
-                .map(rusqlite::types::Value::Text)
-                .collect()
         };
-        params.push(rusqlite::types::Value::Text(message.message_id_hex.clone()));
-        params.push(rusqlite::types::Value::Text(message.sender.clone()));
         message.has_reports = conn
             .prepare_cached(&format!(
                 "SELECT EXISTS(SELECT 1 FROM content_reports c
                  WHERE {group_clause} AND c.message_id_hex=? AND c.message_author=?)"
             ))
             .storage()?
-            .query_row(params_from_iter(params), |r| r.get(0))
+            .query_row(
+                chain_params(groups, params![message.message_id_hex, message.sender]),
+                |r| r.get(0),
+            )
             .storage()?;
     }
     Ok(())
@@ -191,17 +171,6 @@ fn dismissal_page(
     loop {
         let group_clause =
             crate::app::reinit_lineage::group_in_clause("x.group_id_hex", chain.len());
-        let mut query_params: Vec<rusqlite::types::Value> = chain
-            .iter()
-            .cloned()
-            .map(rusqlite::types::Value::Text)
-            .collect();
-        query_params.push(rusqlite::types::Value::Text(report.to_owned()));
-        query_params.push(
-            cursor
-                .clone()
-                .map_or(rusqlite::types::Value::Null, rusqlite::types::Value::Text),
-        );
         let mut statement = conn
             .prepare_cached(&format!(
                 "SELECT e.message_id_hex,e.sender,e.plaintext,e.recorded_at,e.tags_json
@@ -214,7 +183,7 @@ fn dismissal_page(
             ))
             .storage()?;
         let rows = statement
-            .query_map(params_from_iter(query_params), |r| {
+            .query_map(chain_params(&chain, params![report, cursor]), |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -354,18 +323,6 @@ impl SqliteAppStorage {
         };
         let group_clause =
             crate::app::reinit_lineage::group_in_clause("r.group_id_hex", chain.len());
-        let mut query_params: Vec<rusqlite::types::Value> = chain
-            .iter()
-            .cloned()
-            .map(rusqlite::types::Value::Text)
-            .collect();
-        query_params.push(message.map_or(rusqlite::types::Value::Null, |m| {
-            rusqlite::types::Value::Text(m.to_owned())
-        }));
-        query_params.push(after.map_or(rusqlite::types::Value::Null, |a| {
-            rusqlite::types::Value::Text(a.to_owned())
-        }));
-        query_params.push(rusqlite::types::Value::Integer((limit + 1) as i64));
         // Choose an indexed target range for per-message queries; do not scan
         // every report in the group to find one message's page.
         let sql = format!("SELECT r.report_id_hex,r.message_id_hex,r.message_author,r.reporter,r.reason,e.plaintext,r.reported_at
@@ -375,7 +332,10 @@ impl SqliteAppStorage {
              ORDER BY r.report_id_hex LIMIT ?", if message.is_some() {"r.message_id_hex=?"} else {"? IS NULL"});
         let mut statement = conn.prepare_cached(&sql).storage()?;
         let mut reports = statement
-            .query_map(params_from_iter(query_params), map_row)
+            .query_map(
+                chain_params(&chain, params![message, after, (limit + 1) as i64]),
+                map_row,
+            )
             .storage()?
             .collect::<Result<Vec<_>, _>>()
             .storage()?;
@@ -427,20 +387,7 @@ impl SqliteAppStorage {
         let group = group.as_ref();
         let conn = self.lock()?;
         let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(&conn, group)?;
-        let group_clause = crate::app::reinit_lineage::group_in_clause("group_id_hex", chain.len());
-        let mut params: Vec<rusqlite::types::Value> = chain
-            .iter()
-            .cloned()
-            .map(rusqlite::types::Value::Text)
-            .collect();
-        params.push(rusqlite::types::Value::Text(message.to_owned()));
-        let reported: bool = conn
-            .prepare_cached(&format!(
-                "SELECT EXISTS(SELECT 1 FROM content_reports WHERE {group_clause} AND message_id_hex=?)"
-            ))
-            .storage()?
-            .query_row(params_from_iter(params), |r| r.get(0))
-            .storage()?;
+        let reported = chain_contains_message_tx(&conn, &chain, "content_reports", message)?;
         if !reported {
             return Ok(None);
         }
@@ -478,11 +425,6 @@ pub(super) fn retain_expired_target(
     let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(conn, group)?;
     let group_clause =
         crate::app::reinit_lineage::group_in_clause("edges.group_id_hex", chain.len());
-    let mut values: Vec<rusqlite::types::Value> = chain
-        .into_iter()
-        .map(rusqlite::types::Value::Text)
-        .collect();
-    values.push(rusqlite::types::Value::Text(target.to_owned()));
     let mut retained: bool = conn
         .prepare_cached(&format!(
             "SELECT EXISTS(SELECT 1 FROM message_modifier_edges edges JOIN content_pruned_controls controls
@@ -490,7 +432,7 @@ pub(super) fn retain_expired_target(
               WHERE {group_clause} AND edges.target_message_id_hex=? AND edges.kind=5)"
         ))
         .storage()?
-        .query_row(params_from_iter(values), |row| row.get(0))
+        .query_row(chain_params(&chain, params![target]), |row| row.get(0))
         .storage()?;
     if !retained {
         for control in removal_validation::targeting(conn, group, target)? {
@@ -516,19 +458,7 @@ pub(super) fn retain_expired_target(
 pub(super) fn target_expired(conn: &Connection, group: &str, id: &str) -> StorageResult<bool> {
     let group = canonical_group_id_hex(group);
     let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(conn, group.as_ref())?;
-    let group_clause = crate::app::reinit_lineage::group_in_clause("group_id_hex", chain.len());
-    let mut values: Vec<rusqlite::types::Value> = chain
-        .into_iter()
-        .map(rusqlite::types::Value::Text)
-        .collect();
-    values.push(rusqlite::types::Value::Text(id.to_owned()));
-    conn.prepare_cached(&format!(
-        "SELECT EXISTS (SELECT 1 FROM content_expired_targets
-         WHERE {group_clause} AND message_id_hex = ?)"
-    ))
-    .storage()?
-    .query_row(params_from_iter(values), |row| row.get(0))
-    .storage()
+    chain_contains_message_tx(conn, &chain, "content_expired_targets", id)
 }
 
 pub(super) fn rescrub_control(conn: &Connection, group: &str, id: &str) -> StorageResult<()> {
@@ -545,7 +475,7 @@ pub(super) fn rescrub_control(conn: &Connection, group: &str, id: &str) -> Stora
     if !pruned {
         return Ok(());
     }
-    if let Some(event) = raw(conn, group, id)? {
+    if let Some(event) = raw_app_event_tx(conn, group, id)? {
         let tags = control_tags(conn, &event)?
             .into_iter()
             .filter_map(|mut tag| {
@@ -613,7 +543,7 @@ pub(super) fn retain_pruned_controls(
     let group = group.as_ref();
     let mut retained = Vec::new();
     for id in ids.iter() {
-        let Some(event) = raw(conn, group, id)? else {
+        let Some(event) = raw_app_event_tx(conn, group, id)? else {
             continue;
         };
         if event.kind == 5 || (event.kind == 4891 && !control_tags(conn, &event)?.is_empty()) {
@@ -804,6 +734,20 @@ fn backfill_authority_request(conn: &Connection, event: &RawAppEvent) -> Storage
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn before_and_after_rebuild(s: &SqliteAppStorage, check: impl Fn()) {
+        check();
+        s.rebuild_message_timeline_for_group(&id(99)).unwrap();
+        check();
+    }
+
+    fn timeline_row(s: &SqliteAppStorage, n: u8) -> TimelineMessageRecord {
+        s.timeline_message(&id(99), &id(n)).unwrap().unwrap()
+    }
+
+    fn withdraw(s: &SqliteAppStorage, n: u8, reason: &str) {
+        s.invalidate_app_event_by_source(&id(n), reason).unwrap();
+    }
+
     fn id(n: u8) -> String {
         hex::encode([n; 32])
     }
@@ -900,11 +844,7 @@ mod tests {
                 } else {
                     record(&s.app_storage(), &author_delete);
                     assert_eq!(
-                        s.app_storage()
-                            .timeline_message(&id(99), &id(1))
-                            .unwrap()
-                            .unwrap()
-                            .deletion_source,
+                        timeline_row(&s.app_storage(), 1).deletion_source,
                         DeletionSource::Author
                     );
                     let update = s
@@ -926,11 +866,8 @@ mod tests {
                 let s = SqliteAccountStorage::open_encrypted(&path, &key)
                     .unwrap()
                     .app_storage();
-                for rebuild in [false, true] {
-                    if rebuild {
-                        s.rebuild_message_timeline_for_group(&id(99)).unwrap();
-                    }
-                    let row = s.timeline_message(&id(99), &id(1)).unwrap().unwrap();
+                before_and_after_rebuild(&s, || {
+                    let row = timeline_row(&s, 1);
                     assert!(row.deleted);
                     assert!(row.plaintext.is_empty());
                     assert_eq!(row.kind, 9);
@@ -943,29 +880,15 @@ mod tests {
                             .deletion_source,
                         row.deletion_source
                     );
-                    let reply = s
-                        .timeline_message(&id(99), &id(2))
-                        .unwrap()
-                        .unwrap()
-                        .reply_preview
-                        .unwrap();
+                    let reply = timeline_row(&s, 2).reply_preview.unwrap();
                     assert_eq!(reply.deletion_source, row.deletion_source);
                     assert!(reply.plaintext.is_empty());
-                }
-                s.invalidate_app_event_by_source(&id(4), "LosingBranch")
-                    .unwrap();
-                assert_eq!(
-                    s.timeline_message(&id(99), &id(1))
-                        .unwrap()
-                        .unwrap()
-                        .deletion_source,
-                    DeletionSource::Author
-                );
-                s.invalidate_app_event_by_source(&id(3), "LosingBranch")
-                    .unwrap();
-                s.invalidate_app_event_by_source(&id(1), "LosingBranch")
-                    .unwrap();
-                let row = s.timeline_message(&id(99), &id(1)).unwrap().unwrap();
+                });
+                withdraw(&s, 4, "LosingBranch");
+                assert_eq!(timeline_row(&s, 1).deletion_source, DeletionSource::Author);
+                withdraw(&s, 3, "LosingBranch");
+                withdraw(&s, 1, "LosingBranch");
+                let row = timeline_row(&s, 1);
                 assert!(!row.deleted);
                 assert_eq!(row.deletion_source, DeletionSource::Unknown);
                 assert_eq!(row.invalidation_status.as_deref(), Some("LosingBranch"));
@@ -1028,22 +951,13 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![id(3), id(5)]
         );
-        s.invalidate_app_event_by_source(&id(3), "withdrawn")
-            .unwrap();
+        withdraw(&s, 3, "withdrawn");
         assert!(page(&s).reports[0].dismissed);
-        s.invalidate_app_event_by_source(&id(5), "withdrawn")
-            .unwrap();
+        withdraw(&s, 5, "withdrawn");
         assert!(!page(&s).reports[0].dismissed);
-        s.invalidate_app_event_by_source(&id(2), "withdrawn")
-            .unwrap();
-        s.invalidate_app_event_by_source(&id(4), "withdrawn")
-            .unwrap();
-        assert!(
-            !s.timeline_message(&id(99), &id(1))
-                .unwrap()
-                .unwrap()
-                .has_reports
-        );
+        withdraw(&s, 2, "withdrawn");
+        withdraw(&s, 4, "withdrawn");
+        assert!(!timeline_row(&s, 1).has_reports);
     }
     #[test]
     fn only_same_group_reports_and_source_authorized_labels_take_effect() {
@@ -1092,11 +1006,8 @@ mod tests {
                 record(&s, &target());
             }
             let assert_projection = |deleted: bool| {
-                for rebuild in [false, true] {
-                    if rebuild {
-                        s.rebuild_message_timeline_for_group(&id(99)).unwrap();
-                    }
-                    let m = s.timeline_message(&id(99), &id(1)).unwrap().unwrap();
+                before_and_after_rebuild(&s, || {
+                    let m = timeline_row(&s, 1);
                     assert_eq!(m.deleted, deleted);
                     assert_eq!(
                         m.deletion_source,
@@ -1107,7 +1018,7 @@ mod tests {
                         }
                     );
                     assert_eq!(m.plaintext, if deleted { "" } else { "original" });
-                }
+                });
             };
             assert_projection(false);
             // Unavailable proof is retryable and has no deletion effect.
@@ -1126,8 +1037,7 @@ mod tests {
                 .unwrap();
             assert_projection(true);
             // Convergence withdrawal, unlike demotion, removes its effect.
-            s.invalidate_app_event_by_source(&id(3), "withdrawn")
-                .unwrap();
+            withdraw(&s, 3, "withdrawn");
             assert_projection(false);
         }
     }
@@ -1145,20 +1055,16 @@ mod tests {
             for n in order {
                 record(&s, &events[n]);
             }
-            for rebuild in [false, true] {
-                if rebuild {
-                    s.rebuild_message_timeline_for_group(&id(99)).unwrap();
-                }
-                let m = s.timeline_message(&id(99), &id(1)).unwrap().unwrap();
+            before_and_after_rebuild(&s, || {
+                let m = timeline_row(&s, 1);
                 assert!(m.deleted && m.plaintext.is_empty());
                 assert!(m.media.is_none());
                 assert_eq!(page(&s).reports[0].explanation, "quoted explanation");
-            }
+            });
             // Convergence withdrawal is different from a dismissal. Suppression
             // must remain reversible while the underlying events are retained.
-            s.invalidate_app_event_by_source(&id(3), "withdrawn")
-                .unwrap();
-            let m = s.timeline_message(&id(99), &id(1)).unwrap().unwrap();
+            withdraw(&s, 3, "withdrawn");
+            let m = timeline_row(&s, 1);
             assert!(!m.deleted);
             assert_eq!(m.plaintext, "late edit");
         }
@@ -1270,7 +1176,11 @@ mod tests {
             matches!(&refused, Err(StorageError::Backend(message)) if message == "injected"),
             "{refused:?}"
         );
-        assert!(raw(&s.lock().unwrap(), &id(99), &id(2)).unwrap().is_none());
+        assert!(
+            raw_app_event_tx(&s.lock().unwrap(), &id(99), &id(2))
+                .unwrap()
+                .is_none()
+        );
         assert!(
             !s_app
                 .timeline_message(&id(99), &id(1))
@@ -1459,31 +1369,14 @@ mod tests {
         s.record_app_event(&target()).unwrap();
         s.record_app_event_with_source(&deletion, None, authority)
             .unwrap();
-        assert!(
-            !s.timeline_message(&id(99), &id(1))
-                .unwrap()
-                .unwrap()
-                .deleted
-        );
-        s.rebuild_message_timeline_for_group(&id(99)).unwrap();
-        assert!(
-            !s.timeline_message(&id(99), &id(1))
-                .unwrap()
-                .unwrap()
-                .deleted
-        );
+        before_and_after_rebuild(&s, || assert!(!timeline_row(&s, 1).deleted));
         s.record_app_event_with_source(
             &event(3, 10, 5, vec![vec!["e".into(), id(1)]], ""),
             None,
             authority,
         )
         .unwrap();
-        assert!(
-            s.timeline_message(&id(99), &id(1))
-                .unwrap()
-                .unwrap()
-                .deleted
-        );
+        assert!(timeline_row(&s, 1).deleted);
         let legacy = SqliteAccountStorage::in_memory().unwrap().app_storage();
         legacy.record_app_event(&target()).unwrap();
         legacy.record_app_event(&deletion).unwrap();
@@ -1493,16 +1386,13 @@ mod tests {
         legacy
             .record_app_event_with_source(&deletion, None, authority)
             .unwrap();
-        for rebuild in [false, true] {
-            if rebuild {
-                legacy.rebuild_message_timeline_for_group(&id(99)).unwrap();
-            }
-            let row = legacy.timeline_message(&id(99), &id(1)).unwrap().unwrap();
+        before_and_after_rebuild(&legacy, || {
+            let row = timeline_row(&legacy, 1);
             assert!(row.deleted);
             assert!(row.plaintext.is_empty());
             assert_eq!(row.deleted_by_message_id_hex, Some(id(2)));
             assert_eq!(row.deletion_source, crate::DeletionSource::Unknown);
-        }
+        });
     }
     #[test]
     fn deleted_custom_tags_are_masked_on_reads_and_restored_on_withdrawal() {
@@ -1510,11 +1400,8 @@ mod tests {
         let tags = vec![vec!["title".into(), "classified title".into()]];
         record(&s, &event(1, 10, 30402, tags.clone(), "listing"));
         record(&s, &event(2, 10, 5, vec![vec!["e".into(), id(1)]], ""));
-        for rebuild in [false, true] {
-            if rebuild {
-                s.rebuild_message_timeline_for_group(&id(99)).unwrap();
-            }
-            let row = s.timeline_message(&id(99), &id(1)).unwrap().unwrap();
+        before_and_after_rebuild(&s, || {
+            let row = timeline_row(&s, 1);
             assert!(row.deleted && row.tags.is_empty() && row.plaintext.is_empty());
             let page = s.message_timeline(TimelineMessageQuery::default()).unwrap();
             assert!(
@@ -1525,10 +1412,9 @@ mod tests {
                     .tags
                     .is_empty()
             );
-        }
-        s.invalidate_app_event_by_source(&id(2), "LosingBranch")
-            .unwrap();
-        let row = s.timeline_message(&id(99), &id(1)).unwrap().unwrap();
+        });
+        withdraw(&s, 2, "LosingBranch");
+        let row = timeline_row(&s, 1);
         assert!(!row.deleted);
         assert_eq!(row.tags, tags);
     }
@@ -1543,13 +1429,7 @@ mod tests {
             "m image/png".into(),
         ]);
         record(&s, &message);
-        assert!(
-            s.timeline_message(&id(99), &id(1))
-                .unwrap()
-                .unwrap()
-                .media
-                .is_some()
-        );
+        assert!(timeline_row(&s, 1).media.is_some());
         record(&s, &event(6, 12, 9, vec![vec!["q".into(), id(1)]], "reply"));
         for e in [
             report(2),
@@ -1558,19 +1438,11 @@ mod tests {
         ] {
             record(&s, &e);
         }
-        for rebuild in [false, true] {
-            if rebuild {
-                s.rebuild_message_timeline_for_group(&id(99)).unwrap();
-            }
+        before_and_after_rebuild(&s, || {
             let message = s.reported_message(&id(99), &id(1)).unwrap().unwrap();
             assert!(message.deleted && message.plaintext.is_empty() && message.media.is_none());
             assert!(message.tags.is_empty());
-            let preview = s
-                .timeline_message(&id(99), &id(6))
-                .unwrap()
-                .unwrap()
-                .reply_preview
-                .unwrap();
+            let preview = timeline_row(&s, 6).reply_preview.unwrap();
             assert!(preview.deleted && preview.plaintext.is_empty() && preview.media.is_none());
             assert!(
                 s.message_edit_history(&id(99), &id(1), None, 10)
@@ -1589,7 +1461,7 @@ mod tests {
                     .is_empty()
                 );
             }
-        }
+        });
     }
     #[test]
     fn expired_deletion_evidence_prevents_late_content_resurrection() {
@@ -1610,8 +1482,7 @@ mod tests {
         assert!(s.timeline_message(&id(99), &id(1)).unwrap().is_none());
         assert!(s.reported_message(&id(99), &id(1)).unwrap().is_none());
         assert_eq!(page(&s).reports[0].explanation, "quoted explanation");
-        s.invalidate_app_event_by_source(&id(2), "withdrawn")
-            .unwrap();
+        withdraw(&s, 2, "withdrawn");
         assert!(s.timeline_message(&id(99), &id(1)).unwrap().is_none());
 
         // The evidence kept for an expired kind-5 is scrubbed to its target
@@ -1635,7 +1506,7 @@ mod tests {
         s.secure_prune_app_events_before(&id(99), 3, &id(10), &|_, _| false)
             .unwrap();
         assert_eq!(
-            raw(&s.lock().unwrap(), &id(99), &id(5))
+            raw_app_event_tx(&s.lock().unwrap(), &id(99), &id(5))
                 .unwrap()
                 .expect("deletion evidence is kept")
                 .tags,
@@ -1677,24 +1548,15 @@ mod tests {
                 100,
             )
             .unwrap();
-            for rebuild in [false, true] {
-                if rebuild {
-                    s.rebuild_message_timeline_for_group(&id(99)).unwrap();
-                }
-                let m = s.timeline_message(&id(99), &id(1)).unwrap().unwrap();
+            before_and_after_rebuild(&s, || {
+                let m = timeline_row(&s, 1);
                 assert_eq!(m.deleted, applies);
                 assert_eq!(page(&s).reports[0].dismissed, applies);
-            }
+            });
             // A live copy that arrives later with its own verdict settles only a
             // removal imported without one.
             record(&s, &removal(3, 1));
-            assert_eq!(
-                s.timeline_message(&id(99), &id(1))
-                    .unwrap()
-                    .unwrap()
-                    .deleted,
-                grant.unwrap_or(true)
-            );
+            assert_eq!(timeline_row(&s, 1).deleted, grant.unwrap_or(true));
         }
     }
 

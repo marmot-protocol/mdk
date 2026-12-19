@@ -8,6 +8,17 @@ use cgka_traits::app_components::{
     ENCRYPTED_MEDIA_FORMAT_V1, GROUP_ENCRYPTED_MEDIA_V1_COMPONENT_ID,
 };
 
+fn app_with_identity() -> SqliteAppStorage {
+    let app = SqliteAccountStorage::in_memory().unwrap().app_storage();
+    app.ensure_account_projection_with_identity("local", "alice")
+        .unwrap();
+    app
+}
+
+fn timeline_row(app: &SqliteAppStorage, id: &str) -> TimelineMessageRecord {
+    app.timeline_message(&group(), id).unwrap().unwrap()
+}
+
 fn group() -> String {
     "11".repeat(32)
 }
@@ -94,10 +105,7 @@ fn plaintext_survives(app: &SqliteAppStorage, text: &str) -> bool {
 fn secure_prunes_erase_a_row_whose_tags_no_longer_decode() {
     // Both selections, by cutoff and by expiry, read the blob.
     for expiry in [false, true] {
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        let app = store.app_storage();
-        app.ensure_account_projection_with_identity("local", "alice")
-            .unwrap();
+        let app = app_with_identity();
         let retention = Some(AppMessageRetentionDecision::new(10, 10));
         for (id, at) in [("damaged", 10), ("healthy", 11)] {
             app.record_app_event_with_retention(&chat(id, at, &format!("{id} secret")), retention)
@@ -126,10 +134,7 @@ fn secure_prunes_erase_a_row_whose_tags_no_longer_decode() {
 // media chat's epoch retires, and the plain chat's epoch stays open.
 #[test]
 fn secure_prune_retires_only_the_media_epochs_a_damaged_chat_referenced() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    app.ensure_account_projection_with_identity("local", "alice")
-        .unwrap();
+    let app = app_with_identity();
     let media = GROUP_ENCRYPTED_MEDIA_V1_COMPONENT_ID;
     app.remember_encrypted_media_epoch_secret(&group(), media, 7, &[1, 2, 3])
         .unwrap();
@@ -203,10 +208,7 @@ fn in_place_scrubs(app: &SqliteAppStorage) -> Vec<String> {
 // reprojects it as it would for a healthy edit.
 #[test]
 fn secure_prune_of_a_damaged_edit_leaves_no_copy_on_its_target() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    app.ensure_account_projection_with_identity("local", "alice")
-        .unwrap();
+    let app = app_with_identity();
     app.record_app_event(&chat("target", 10, "original"))
         .unwrap();
     app.record_app_event_with_retention(
@@ -220,7 +222,7 @@ fn secure_prune_of_a_damaged_edit_leaves_no_copy_on_its_target() {
         Some(AppMessageRetentionDecision::new(11, 10)),
     )
     .unwrap();
-    let target = app.timeline_message(&group(), "target").unwrap().unwrap();
+    let target = timeline_row(&app, "target");
     assert_eq!(target.plaintext, "edited secret");
     app.lock()
         .unwrap()
@@ -245,7 +247,7 @@ fn secure_prune_of_a_damaged_edit_leaves_no_copy_on_its_target() {
         .unwrap();
 
     assert_eq!(stored_ids(&app, "app_events"), ["target"]);
-    let target = app.timeline_message(&group(), "target").unwrap().unwrap();
+    let target = timeline_row(&app, "target");
     assert_eq!(target.plaintext, "original");
     assert_eq!(target.edit, None);
     assert!(!plaintext_survives(&app, "edited secret"));
@@ -256,10 +258,7 @@ fn secure_prune_of_a_damaged_edit_leaves_no_copy_on_its_target() {
 // row reads the delete's recorded edge, not its tags, so it stays deleted.
 #[test]
 fn secure_prune_of_a_damaged_delete_keeps_its_target_deleted() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    app.ensure_account_projection_with_identity("local", "alice")
-        .unwrap();
+    let app = app_with_identity();
     app.record_app_event(&chat("target", 10, "original"))
         .unwrap();
     app.record_app_event_with_retention(
@@ -267,19 +266,14 @@ fn secure_prune_of_a_damaged_delete_keeps_its_target_deleted() {
         Some(AppMessageRetentionDecision::new(11, 10)),
     )
     .unwrap();
-    assert!(
-        app.timeline_message(&group(), "target")
-            .unwrap()
-            .unwrap()
-            .deleted
-    );
+    assert!(timeline_row(&app, "target").deleted);
     damage_tags(&app, "delete");
 
     app.secure_prune_expired_app_events(&group(), 25, "local", &no_mentions)
         .unwrap();
 
     assert_eq!(stored_ids(&app, "app_events"), ["delete", "target"]);
-    let target = app.timeline_message(&group(), "target").unwrap().unwrap();
+    let target = timeline_row(&app, "target");
     assert!(target.deleted);
     assert_eq!(target.deleted_by_message_id_hex.as_deref(), Some("delete"));
 }
@@ -328,8 +322,7 @@ fn withdrawals_apply_to_a_row_whose_tags_no_longer_decode() {
         .flat_map(|case| modifiers.map(|modifier| (case, modifier)))
     {
         let name = format!("{case}, damaged {modifier}");
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        let app = store.app_storage();
+        let app = SqliteAccountStorage::in_memory().unwrap().app_storage();
         for (id, at, text) in [("bystander", 9, "unrelated"), ("target", 10, "original")] {
             app.record_app_event(&chat(id, at, text)).unwrap();
         }
@@ -419,8 +412,7 @@ fn withdrawals_apply_to_a_row_whose_tags_no_longer_decode() {
 // row's kind and sender.
 #[test]
 fn app_message_reads_return_a_row_whose_tags_no_longer_decode() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let app = SqliteAccountStorage::in_memory().unwrap().app_storage();
     for (id, at) in [("damaged", 10), ("healthy", 11)] {
         app.record_app_event(&chat(id, at, id)).unwrap();
     }
@@ -453,20 +445,12 @@ fn app_message_reads_return_a_row_whose_tags_no_longer_decode() {
     }
 }
 
-// An expired admin removal stays as a control. Its tags no longer decode, but
-// its edge still names the removed message, which stays hidden and, once it
-// expires too, cannot come back.
-#[test]
-fn secure_prune_of_a_damaged_removal_keeps_its_target_hidden() {
+fn record_removal(app: &SqliteAppStorage, text: &str, duplicate: bool) -> (StoredAppEvent, String) {
     use cgka_traits::app_event::AppMessageAuthority;
 
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    app.ensure_account_projection_with_identity("local", "alice")
-        .unwrap();
     // A removal names its target by event id.
     let (target_id, removal_id) = ("66".repeat(32), "77".repeat(32));
-    let mut target = chat(&target_id, 10, "removed");
+    let mut target = chat(&target_id, 10, text);
     target.sender = "bob".to_owned();
     app.record_app_event(&target).unwrap();
     let mut removal = targeting(
@@ -476,6 +460,11 @@ fn secure_prune_of_a_damaged_removal_keeps_its_target_hidden() {
         11,
         r#"{"v":1,"action":"remove"}"#,
     );
+    if duplicate {
+        // The removal contract requires exactly one reference, even when two
+        // references name the same target. All other admission inputs are valid.
+        removal.tags.push(removal.tags[0].clone());
+    }
     removal.moderation_grant = true;
     let authority = AppMessageAuthority {
         source_context: [7; 32],
@@ -484,8 +473,19 @@ fn secure_prune_of_a_damaged_removal_keeps_its_target_hidden() {
     let retention = AppMessageRetentionDecision::new(11, 10);
     app.record_app_event_with_source(&removal, Some(retention), Some(authority))
         .unwrap();
+    (target, removal_id)
+}
+
+// An expired admin removal stays as a control. Its tags no longer decode, but
+// its edge still names the removed message, which stays hidden and, once it
+// expires too, cannot come back.
+#[test]
+fn secure_prune_of_a_damaged_removal_keeps_its_target_hidden() {
+    let app = app_with_identity();
+    let (target, removal_id) = record_removal(&app, "removed", false);
+    let target_id = &target.message_id_hex;
     let hidden = |app: &SqliteAppStorage| {
-        app.timeline_message(&group(), &target_id)
+        app.timeline_message(&group(), target_id)
             .unwrap()
             .is_none_or(|message| message.deleted)
     };
@@ -508,38 +508,9 @@ fn secure_prune_of_a_damaged_removal_keeps_its_target_hidden() {
 
 #[test]
 fn secure_prune_of_a_damaged_duplicate_reference_removal_keeps_its_target_visible() {
-    use cgka_traits::app_event::AppMessageAuthority;
-
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    app.ensure_account_projection_with_identity("local", "alice")
-        .unwrap();
-    let (target_id, removal_id) = ("66".repeat(32), "77".repeat(32));
-    let mut target = chat(&target_id, 10, "still visible");
-    target.sender = "bob".to_owned();
-    app.record_app_event(&target).unwrap();
-
-    let mut removal = targeting(
-        &removal_id,
-        MARMOT_APP_EVENT_KIND_REMOVE,
-        &target_id,
-        11,
-        r#"{"v":1,"action":"remove"}"#,
-    );
-    // The removal contract requires exactly one reference, even when two
-    // references name the same target. All other admission inputs are valid.
-    removal.tags.push(removal.tags[0].clone());
-    removal.moderation_grant = true;
-    let authority = AppMessageAuthority {
-        source_context: [7; 32],
-        moderation_grant: true,
-    };
-    app.record_app_event_with_source(
-        &removal,
-        Some(AppMessageRetentionDecision::new(11, 10)),
-        Some(authority),
-    )
-    .unwrap();
+    let app = app_with_identity();
+    let (target, removal_id) = record_removal(&app, "still visible", true);
+    let target_id = target.message_id_hex;
     let before = app
         .timeline_message(&group(), &target_id)
         .unwrap()
@@ -570,8 +541,7 @@ fn report_reads_skip_a_dismissal_whose_tags_no_longer_decode() {
     use cgka_traits::app_event::AppMessageAuthority;
     use cgka_traits::reporting::REPORT_REVIEW_NAMESPACE;
 
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let app = SqliteAccountStorage::in_memory().unwrap().app_storage();
     let (author, target, report) = ("ab".repeat(32), "66".repeat(32), "33".repeat(32));
     let mut message = chat(&target, 10, "reported");
     message.sender = author.clone();
@@ -628,8 +598,7 @@ fn report_reads_skip_a_dismissal_whose_tags_no_longer_decode() {
 // deadline, so it would never expire; its media survives in its timeline row.
 #[test]
 fn source_retention_finalizes_a_row_whose_tags_no_longer_decode() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let app = SqliteAccountStorage::in_memory().unwrap().app_storage();
     let mut sent = chat("damaged", 10, "held send");
     sent.direction = "sent".to_owned();
     sent.source_message_id_hex = None;
@@ -652,7 +621,7 @@ fn source_retention_finalizes_a_row_whose_tags_no_longer_decode() {
         .unwrap();
 
     assert!(update.is_some());
-    let message = app.timeline_message(&group(), "damaged").unwrap().unwrap();
+    let message = timeline_row(&app, "damaged");
     assert_eq!(message.retention_expires_at, Some(20));
     let epochs = encrypted_media_secret_reference_epochs_for_message_tx(
         &app.lock().unwrap(),
@@ -667,8 +636,7 @@ fn source_retention_finalizes_a_row_whose_tags_no_longer_decode() {
 // reaction's tags no longer name its target, but its edge does.
 #[test]
 fn publish_failure_revival_names_the_target_of_a_damaged_modifier() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let app = SqliteAccountStorage::in_memory().unwrap().app_storage();
     app.record_app_event(&chat("target", 10, "original"))
         .unwrap();
     let mut reaction = targeting(
@@ -690,7 +658,7 @@ fn publish_failure_revival_names_the_target_of_a_damaged_modifier() {
         .unwrap()
         .expect("the failed send revives");
 
-    let target = app.timeline_message(&group(), "target").unwrap().unwrap();
+    let target = timeline_row(&app, "target");
     assert_eq!(update.messages, [target]);
 }
 
@@ -703,8 +671,7 @@ fn deleting_a_modifier_whose_tags_no_longer_decode_takes_it_off_its_target() {
         (MARMOT_APP_EVENT_KIND_REACTION, "+"),
         (MARMOT_APP_EVENT_KIND_EDIT, "edited"),
     ] {
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        let app = store.app_storage();
+        let app = SqliteAccountStorage::in_memory().unwrap().app_storage();
         app.record_app_event(&chat("target", 10, "original"))
             .unwrap();
         app.record_app_event(&targeting("modifier", kind, "target", 11, text))
@@ -721,7 +688,7 @@ fn deleting_a_modifier_whose_tags_no_longer_decode_takes_it_off_its_target() {
             ))
             .expect("a damaged delete target must not block the delete");
 
-        let target = app.timeline_message(&group(), "target").unwrap().unwrap();
+        let target = timeline_row(&app, "target");
         assert_eq!(target.plaintext, "original", "kind {kind}");
         assert_eq!(target.edit, None, "kind {kind}");
         assert!(target.reactions.user_reactions.is_empty(), "kind {kind}");
@@ -739,8 +706,7 @@ fn deleting_a_modifier_whose_tags_no_longer_decode_takes_it_off_its_target() {
 // any invalid response, and its voter falls back to their latest valid one.
 #[test]
 fn poll_tally_skips_a_response_whose_tags_no_longer_decode() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let app = SqliteAccountStorage::in_memory().unwrap().app_storage();
     let poll_id = "22".repeat(32);
     let poll_tags = cgka_traits::poll_tags(
         100,
@@ -781,8 +747,7 @@ fn poll_tally_skips_a_response_whose_tags_no_longer_decode() {
 // id; a damaged row decoded to no tags is one such row, unless it had none.
 #[test]
 fn history_export_leaves_out_a_row_whose_tags_no_longer_decode() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let app = SqliteAccountStorage::in_memory().unwrap().app_storage();
     let sender = hex::encode([1; 32]);
     let rows = [("healthy", 10), ("damaged", 11), ("untagged", 12)].map(|(text, at)| {
         let tags = match text {

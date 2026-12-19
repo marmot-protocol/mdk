@@ -318,12 +318,6 @@ impl SqliteAppStorage {
             // Honor the same block/deletion boundary as visible timeline reads across the chain.
             let group_clause =
                 crate::app::reinit_lineage::group_in_clause("group_id_hex", chain.len());
-            let mut params: Vec<rusqlite::types::Value> = chain
-                .iter()
-                .cloned()
-                .map(rusqlite::types::Value::Text)
-                .collect();
-            params.push(rusqlite::types::Value::Text(target.to_owned()));
             let visible: bool = conn
                 .prepare_cached(&format!(
                     "SELECT EXISTS(SELECT 1 FROM visible_message_timeline
@@ -331,7 +325,7 @@ impl SqliteAppStorage {
                      AND deleted=0 AND invalidation_status IS NULL)"
                 ))
                 .storage()?
-                .query_row(params_from_iter(params), |r| r.get(0))
+                .query_row(chain_params(&chain, params![target]), |r| r.get(0))
                 .storage()?;
             let empty = || TimelineEditHistoryPage {
                 versions: vec![],
