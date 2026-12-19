@@ -14,6 +14,7 @@
 //! the test binary (SIGABRT), so simply returning from `parse()` is the pass
 //! condition for the pathological inputs.
 
+use crate::common::{walk_block_inlines, walk_inlines};
 use marmot_markdown::{Block, Inline, parse};
 
 /// Maximum inline nesting depth the parser is allowed to emit. Mirrors the
@@ -25,73 +26,9 @@ const DEPTH_CEILING: usize = 96;
 /// measurement would itself risk overflowing on a hostile tree, so this uses
 /// an explicit stack.
 fn max_inline_depth(doc: &marmot_markdown::Document) -> usize {
-    let mut max = 0usize;
-    // (slice, index, depth-of-this-slice)
-    let mut block_stack: Vec<(&[Block], usize)> = vec![(doc.blocks.as_slice(), 0)];
-    let mut inline_stack: Vec<(&[Inline], usize, usize)> = Vec::new();
-
-    // Drain all blocks, seeding inline walks from each leaf's inlines.
-    while let Some(&mut (blocks, ref mut bi)) = block_stack.last_mut() {
-        if *bi >= blocks.len() {
-            block_stack.pop();
-            continue;
-        }
-        let block = &blocks[*bi];
-        *bi += 1;
-        match block {
-            Block::Paragraph { inlines } | Block::Heading { inlines, .. } => {
-                inline_stack.push((inlines.as_slice(), 0, 1));
-                walk_inlines(&mut inline_stack, &mut max);
-            }
-            Block::BlockQuote { blocks, .. } | Block::Details { body: blocks, .. } => {
-                if let Block::Details { summary, .. } = block {
-                    inline_stack.push((summary.as_slice(), 0, 1));
-                    walk_inlines(&mut inline_stack, &mut max);
-                }
-                block_stack.push((blocks.as_slice(), 0));
-            }
-            Block::List { items, .. } => {
-                for item in items {
-                    block_stack.push((item.blocks.as_slice(), 0));
-                }
-            }
-            Block::Table { header, rows, .. } => {
-                for cell in header {
-                    inline_stack.push((cell.inlines.as_slice(), 0, 1));
-                    walk_inlines(&mut inline_stack, &mut max);
-                }
-                for row in rows {
-                    for cell in row {
-                        inline_stack.push((cell.inlines.as_slice(), 0, 1));
-                        walk_inlines(&mut inline_stack, &mut max);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
+    let mut max = 0;
+    walk_block_inlines(&doc.blocks, |_, depth| max = max.max(depth));
     max
-}
-
-fn walk_inlines(stack: &mut Vec<(&[Inline], usize, usize)>, max: &mut usize) {
-    while let Some(&mut (slice, ref mut idx, depth)) = stack.last_mut() {
-        if *idx >= slice.len() {
-            stack.pop();
-            continue;
-        }
-        let item = &slice[*idx];
-        *idx += 1;
-        *max = (*max).max(depth);
-        let children = match item {
-            Inline::Emph(c) | Inline::Strong(c) | Inline::Strikethrough(c) => Some(c.as_slice()),
-            Inline::Link { children, .. } => Some(children.as_slice()),
-            Inline::Image { alt, .. } => Some(alt.as_slice()),
-            _ => None,
-        };
-        if let Some(children) = children {
-            stack.push((children, 0, depth + 1));
-        }
-    }
 }
 
 fn nested_stars(n: usize) -> String {
@@ -198,24 +135,14 @@ fn excess_image_delimiters_stay_literal_not_dropped() {
     let mut letters = 0usize;
     let mut brackets = 0usize;
     // Iterative leaf walk over every recursive inline container.
-    let mut stack: Vec<&Inline> = Vec::new();
     for block in &doc.blocks {
         if let Block::Paragraph { inlines } = block {
-            stack.extend(inlines.iter());
-        }
-    }
-    while let Some(item) = stack.pop() {
-        match item {
-            Inline::Text(s) => {
-                letters += s.bytes().filter(|&b| b == b'a').count();
-                brackets += s.bytes().filter(|&b| b == b']' || b == b'[').count();
-            }
-            Inline::Emph(c) | Inline::Strong(c) | Inline::Strikethrough(c) => {
-                stack.extend(c.iter());
-            }
-            Inline::Link { children, .. } => stack.extend(children.iter()),
-            Inline::Image { alt, .. } => stack.extend(alt.iter()),
-            _ => {}
+            walk_inlines(inlines, |inline, _| {
+                if let Inline::Text(s) = inline {
+                    letters += s.bytes().filter(|&b| b == b'a').count();
+                    brackets += s.bytes().filter(|&b| b == b']' || b == b'[').count();
+                }
+            });
         }
     }
     assert_eq!(letters, 1, "the single literal letter must survive");
@@ -294,16 +221,7 @@ fn excess_emphasis_delimiters_stay_literal_not_dropped() {
 fn nesting_just_under_cap_is_preserved() {
     // Build genuine alternating nesting a few levels deep and confirm the
     // structure is retained (cap only bites at MAX_INLINE_NESTING_DEPTH).
-    let depth = 10;
-    let mut s = String::new();
-    for _ in 0..depth {
-        s.push('*');
-    }
-    s.push('a');
-    for _ in 0..depth {
-        s.push('*');
-    }
-    let doc = parse(&s);
+    let doc = parse(&nested_stars(10));
     let d = max_inline_depth(&doc);
     assert!(d >= 2, "modest nesting should still produce nested nodes");
     assert!(d <= DEPTH_CEILING);

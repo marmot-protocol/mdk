@@ -1,23 +1,6 @@
-use marmot_markdown::{Block, CodeBlockKind, Inline};
+use marmot_markdown::{Block, Inline};
 
-use crate::common;
-use common::{paragraph, parse_blocks};
-
-fn indented(content: &str) -> Block {
-    Block::CodeBlock {
-        kind: CodeBlockKind::Indented,
-        info: String::new(),
-        content: content.to_string(),
-    }
-}
-
-fn fenced(info: &str, content: &str) -> Block {
-    Block::CodeBlock {
-        kind: CodeBlockKind::Fenced,
-        info: info.to_string(),
-        content: content.to_string(),
-    }
-}
+use crate::common::{assert_blocks, fenced, indented, paragraph, parse_blocks};
 
 fn math(content: &str) -> Block {
     Block::MathBlock {
@@ -29,66 +12,57 @@ fn math(content: &str) -> Block {
 
 #[test]
 fn indented_simple() {
-    assert_eq!(parse_blocks("    foo"), vec![indented("foo\n")]);
+    assert_blocks("    foo", &[indented("foo\n")]);
 }
 
 #[test]
 fn indented_multiline() {
-    let input = "    foo\n    bar";
-    assert_eq!(parse_blocks(input), vec![indented("foo\nbar\n")]);
+    assert_blocks("    foo\n    bar", &[indented("foo\nbar\n")]);
 }
 
 #[test]
 fn indented_internal_blank_preserved() {
-    let input = "    foo\n\n    bar";
-    assert_eq!(parse_blocks(input), vec![indented("foo\n\nbar\n")]);
+    assert_blocks("    foo\n\n    bar", &[indented("foo\n\nbar\n")]);
 }
 
 #[test]
 fn indented_trailing_blanks_dropped() {
-    let input = "    foo\n\n\n";
-    assert_eq!(parse_blocks(input), vec![indented("foo\n")]);
+    assert_blocks("    foo\n\n\n", &[indented("foo\n")]);
 }
 
 #[test]
 fn indented_does_not_interrupt_paragraph() {
-    let input = "foo\n    bar";
-    assert_eq!(parse_blocks(input), vec![paragraph("foo\nbar")]);
+    assert_blocks("foo\n    bar", &[paragraph("foo\nbar")]);
 }
 
 #[test]
 fn indented_starts_after_blank_after_paragraph() {
-    let input = "foo\n\n    bar";
-    assert_eq!(
-        parse_blocks(input),
-        vec![paragraph("foo"), indented("bar\n")]
-    );
+    assert_blocks("foo\n\n    bar", &[paragraph("foo"), indented("bar\n")]);
 }
 
 // ----- Fenced code blocks ---------------------------------------------
 
 #[test]
 fn fenced_backticks_simple() {
-    let input = "```\nfoo\n```";
-    assert_eq!(parse_blocks(input), vec![fenced("", "foo\n")]);
+    assert_blocks("```\nfoo\n```", &[fenced("", "foo\n")]);
 }
 
 #[test]
 fn fenced_tildes() {
-    let input = "~~~\nfoo\n~~~";
-    assert_eq!(parse_blocks(input), vec![fenced("", "foo\n")]);
+    assert_blocks("~~~\nfoo\n~~~", &[fenced("", "foo\n")]);
 }
 
 #[test]
 fn fenced_with_info_string() {
-    let input = "```rust\nfn main(){}\n```";
-    assert_eq!(parse_blocks(input), vec![fenced("rust", "fn main(){}\n")]);
+    assert_blocks(
+        "```rust\nfn main(){}\n```",
+        &[fenced("rust", "fn main(){}\n")],
+    );
 }
 
 #[test]
 fn fenced_info_string_trimmed() {
-    let input = "```   rust  \nx\n```";
-    assert_eq!(parse_blocks(input), vec![fenced("rust", "x\n")]);
+    assert_blocks("```   rust  \nx\n```", &[fenced("rust", "x\n")]);
 }
 
 #[test]
@@ -115,58 +89,46 @@ fn fenced_backtick_in_info_rejected() {
     // A backtick in the info string disqualifies the would-be opener; the
     // line falls through to a paragraph. The unmatched opening code-span run
     // stays literal and is not rescanned as a shorter opener.
-    let input = "```foo`bar";
-    assert_eq!(
-        parse_blocks(input),
-        vec![Block::Paragraph {
-            inlines: vec![Inline::Text("```foo`bar".into())]
-        }]
-    );
+    assert_blocks("```foo`bar", &[paragraph("```foo`bar")]);
 }
 
 #[test]
 fn fenced_unterminated_runs_to_eof() {
-    let input = "```\nfoo\nbar";
-    assert_eq!(parse_blocks(input), vec![fenced("", "foo\nbar\n")]);
+    assert_blocks("```\nfoo\nbar", &[fenced("", "foo\nbar\n")]);
 }
 
 #[test]
 fn fenced_strips_open_indent() {
-    let input = "  ```\n  foo\n  ```";
-    assert_eq!(parse_blocks(input), vec![fenced("", "foo\n")]);
+    assert_blocks("  ```\n  foo\n  ```", &[fenced("", "foo\n")]);
 }
 
 #[test]
 fn fenced_internal_blank_lines() {
-    let input = "```\nfoo\n\nbar\n```";
-    assert_eq!(parse_blocks(input), vec![fenced("", "foo\n\nbar\n")]);
+    assert_blocks("```\nfoo\n\nbar\n```", &[fenced("", "foo\n\nbar\n")]);
 }
 
 // ----- Math blocks ----------------------------------------------------
 
 #[test]
 fn math_simple() {
-    let input = "$$\nx + y\n$$";
-    assert_eq!(parse_blocks(input), vec![math("x + y\n")]);
+    assert_blocks("$$\nx + y\n$$", &[math("x + y\n")]);
 }
 
 #[test]
 fn math_opaque_content() {
     // Math content is preserved verbatim — no inline parsing.
-    let input = "$$\n*not emphasis*\n$$";
-    assert_eq!(parse_blocks(input), vec![math("*not emphasis*\n")]);
+    assert_blocks("$$\n*not emphasis*\n$$", &[math("*not emphasis*\n")]);
 }
 
 #[test]
 fn math_unterminated_runs_to_eof() {
-    let input = "$$\nx\n";
-    assert_eq!(parse_blocks(input), vec![math("x\n")]);
+    assert_blocks("$$\nx\n", &[math("x\n")]);
 }
 
 #[test]
 fn math_inline_dollars_not_opener() {
     // `$5` on its own line is not `$$`.
-    assert_eq!(parse_blocks("$5"), vec![paragraph("$5")]);
+    assert_blocks("$5", &[paragraph("$5")]);
 }
 
 // ----- Link reference definitions -------------------------------------
@@ -174,37 +136,34 @@ fn math_inline_dollars_not_opener() {
 #[test]
 fn refdef_alone_produces_no_block() {
     // The paragraph contained only a ref-def, so no Paragraph is emitted.
-    assert_eq!(parse_blocks("[foo]: /url"), vec![]);
+    assert_blocks("[foo]: /url", &[]);
 }
 
 #[test]
 fn refdef_with_title_alone() {
-    assert_eq!(parse_blocks("[foo]: /url \"title\""), vec![]);
+    assert_blocks("[foo]: /url \"title\"", &[]);
 }
 
 #[test]
 fn refdef_followed_by_paragraph_text() {
     // After consuming the ref-def, "rest" becomes the paragraph.
-    assert_eq!(parse_blocks("[foo]: /url\nrest"), vec![paragraph("rest")]);
+    assert_blocks("[foo]: /url\nrest", &[paragraph("rest")]);
 }
 
 #[test]
 fn refdef_two_at_top() {
-    assert_eq!(
-        parse_blocks("[a]: /a\n[b]: /b\nbody"),
-        vec![paragraph("body")]
-    );
+    assert_blocks("[a]: /a\n[b]: /b\nbody", &[paragraph("body")]);
 }
 
 #[test]
 fn refdef_bracketed_destination() {
-    assert_eq!(parse_blocks("[foo]: <http://example.com/path>"), vec![]);
+    assert_blocks("[foo]: <http://example.com/path>", &[]);
 }
 
 #[test]
 fn refdef_first_label_wins_on_duplicate() {
     // Both definitions are parsed and emit no blocks; the first is retained.
-    assert_eq!(parse_blocks("[a]: /1\n[a]: /2"), vec![]);
+    assert_blocks("[a]: /1\n[a]: /2", &[]);
 
     let blocks = parse_blocks("[a]: /1\n[a]: /2\n\n[a]");
     assert_eq!(blocks.len(), 1);
@@ -217,11 +176,11 @@ fn refdef_first_label_wins_on_duplicate() {
 #[test]
 fn refdef_invalid_destination_falls_through_to_paragraph() {
     // No destination after `]:` — not a valid ref-def, becomes paragraph.
-    assert_eq!(parse_blocks("[foo]:"), vec![paragraph("[foo]:")]);
+    assert_blocks("[foo]:", &[paragraph("[foo]:")]);
 }
 
 #[test]
 fn refdef_label_over_999_bytes_falls_through_to_paragraph() {
     let input = format!("[{}]: /url", "x".repeat(1000));
-    assert_eq!(parse_blocks(&input), vec![paragraph(&input)]);
+    assert_blocks(&input, &[paragraph(&input)]);
 }

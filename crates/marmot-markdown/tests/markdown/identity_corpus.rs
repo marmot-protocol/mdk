@@ -12,6 +12,7 @@ include!(concat!(
     "/../marmot-app/tests/support/identity_reference_vectors.rs"
 ));
 
+use crate::common::walk_inlines;
 use marmot_markdown::{Block, Inline, NostrHrp, parse};
 
 fn expected_hrp(name: &str) -> NostrHrp {
@@ -28,40 +29,27 @@ fn expected_hrp(name: &str) -> NostrHrp {
 
 // Every corpus input is a single line, so each document holds at most one
 // top-level paragraph — but entities can nest inside emphasized spans,
-// links and image alt text, so the walk recurses through container
+// links and image alt text, so the walk descends through container
 // inlines rather than trusting the top level alone. (`Inline::Code` holds
 // a plain `String`, so a code span can never contain an entity.)
-fn collect_top_level_hrps(block: &Block, hrps: &mut Vec<NostrHrp>) {
-    let Block::Paragraph { inlines, .. } = block else {
-        return;
-    };
-    collect_inlined_hrps(inlines, hrps);
-}
-
-fn collect_inlined_hrps(inlines: &[Inline], hrps: &mut Vec<NostrHrp>) {
-    for inline in inlines {
-        match inline {
-            Inline::NostrMention(entity) | Inline::NostrUri(entity) => {
-                hrps.push(entity.hrp);
-            }
-            Inline::Emph(nested) | Inline::Strong(nested) | Inline::Strikethrough(nested) => {
-                collect_inlined_hrps(nested, hrps)
-            }
-            Inline::Link { children, .. } => collect_inlined_hrps(children, hrps),
-            Inline::Image { alt, .. } => collect_inlined_hrps(alt, hrps),
-            _ => {}
+fn paragraph_hrps(input: &str) -> Vec<NostrHrp> {
+    let mut hrps = Vec::new();
+    for block in &parse(input).blocks {
+        if let Block::Paragraph { inlines } = block {
+            walk_inlines(inlines, |inline, _| {
+                if let Inline::NostrMention(entity) | Inline::NostrUri(entity) = inline {
+                    hrps.push(entity.hrp);
+                }
+            });
         }
     }
+    hrps
 }
 
 #[test]
 fn markdown_recognition_matches_shared_corpus_baseline() {
     for case in cases() {
-        let document = parse(&case.reference);
-        let mut hrps = Vec::new();
-        for block in &document.blocks {
-            collect_top_level_hrps(block, &mut hrps);
-        }
+        let hrps = paragraph_hrps(&case.reference);
         match case.md_hrp {
             Some(expected) => {
                 assert_eq!(hrps, vec![expected_hrp(expected)], "case {}", case.name);
@@ -76,7 +64,7 @@ fn markdown_recognition_matches_shared_corpus_baseline() {
 }
 
 // No corpus row nests an entity inside a container inline, so the
-// recursion above has no baseline coverage. These cases pin it: an entity
+// traversal above has no baseline coverage. These cases pin it: an entity
 // nested in emphasis, strong, strikethrough, a link's children or an
 // image's alt text is still recognized.
 #[test]
@@ -96,11 +84,7 @@ fn nested_entities_are_recognized_too() {
         ),
     ];
     for (name, markdown) in cases {
-        let document = parse(&markdown);
-        let mut hrps = Vec::new();
-        for block in &document.blocks {
-            collect_top_level_hrps(block, &mut hrps);
-        }
+        let hrps = paragraph_hrps(&markdown);
         assert_eq!(
             hrps,
             vec![NostrHrp::Npub],

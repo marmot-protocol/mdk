@@ -20,8 +20,8 @@ use crate::nostr::{
 };
 use crate::tables::{
     INLINE_SPECIAL, SP_ALWAYS, SP_BANG, SP_BARE_START, SP_NONE, SP_NOSTR_N, is_alnum, is_alpha,
-    is_ascii_punct, is_bare_trail_punct, is_email_local, is_inline_ws, left_boundary_ok,
-    skip_ws_and_one_newline, with_normalized_label,
+    is_ascii_punct, is_bare_trail_punct, is_email_local, is_inline_ws, is_scheme_cont,
+    left_boundary_ok, skip_inline_ws, skip_ws_and_one_newline, with_normalized_label,
 };
 
 const MAX_INLINE_NESTING_DEPTH: usize = 96;
@@ -136,10 +136,10 @@ pub(crate) struct InlineScratch {
 
 impl InlineScratch {
     #[inline]
-    fn push_ready(&mut self, inline: Inline, depth: u8) -> WorkItem {
+    fn push_ready(&mut self, inline: Inline, depth: u8) {
         let idx = self.ready.len() as u32;
         self.ready.push(Some(inline));
-        WorkItem::Ready(idx, depth)
+        self.out.push(WorkItem::Ready(idx, depth));
     }
 
     fn build_backtick_index(&mut self, bytes: &[u8], first_bt: usize) {
@@ -451,8 +451,7 @@ fn decode_append(
 #[inline]
 fn flush_text<const NOSTR_ONLY: bool>(
     raw: &[u8],
-    decoded: &mut Vec<u8>,
-    out: &mut Vec<WorkItem>,
+    scratch: &mut InlineScratch,
     pending: &mut PendingText,
     end: usize,
 ) {
@@ -461,6 +460,7 @@ fn flush_text<const NOSTR_ONLY: bool>(
         pending.start = end;
         return;
     }
+    let InlineScratch { decoded, out, .. } = scratch;
     if pending.decoding {
         decoded.extend_from_slice(&raw[pending.start..end]);
         if decoded.len() > pending.mark {
@@ -508,21 +508,11 @@ fn tokenize_core<const NOSTR_ONLY: bool>(
         match c {
             b'\\' => {
                 if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                    flush_text::<NOSTR_ONLY>(
-                        bytes,
-                        &mut scratch.decoded,
-                        &mut scratch.out,
-                        &mut pending,
-                        i,
-                    );
+                    flush_text::<NOSTR_ONLY>(bytes, scratch, &mut pending, i);
                     if !NOSTR_ONLY {
-                        let w = scratch.push_ready(Inline::HardBreak, 0);
-                        scratch.out.push(w);
+                        scratch.push_ready(Inline::HardBreak, 0);
                     }
-                    i += 2;
-                    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
-                        i += 1;
-                    }
+                    i = skip_inline_ws(bytes, i + 2);
                     pending.start = i;
                     continue;
                 }
@@ -557,17 +547,10 @@ fn tokenize_core<const NOSTR_ONLY: bool>(
                 }
                 if bt_cursor < scratch.bt_pairs.len() && scratch.bt_pairs[bt_cursor].0 == target {
                     let close = scratch.bt_pairs[bt_cursor].1 as usize;
-                    flush_text::<NOSTR_ONLY>(
-                        bytes,
-                        &mut scratch.decoded,
-                        &mut scratch.out,
-                        &mut pending,
-                        i,
-                    );
+                    flush_text::<NOSTR_ONLY>(bytes, scratch, &mut pending, i);
                     if !NOSTR_ONLY {
                         let code = inline_code_norm(&raw[end..close]).into_owned();
-                        let w = scratch.push_ready(Inline::Code(code), 0);
-                        scratch.out.push(w);
+                        scratch.push_ready(Inline::Code(code), 0);
                     }
                     i = close + (end - i);
                     pending.start = i;
@@ -579,16 +562,9 @@ fn tokenize_core<const NOSTR_ONLY: bool>(
                 if !math_exhausted {
                     match inline_math(raw, i) {
                         MathScan::Found(text, end) => {
-                            flush_text::<NOSTR_ONLY>(
-                                bytes,
-                                &mut scratch.decoded,
-                                &mut scratch.out,
-                                &mut pending,
-                                i,
-                            );
+                            flush_text::<NOSTR_ONLY>(bytes, scratch, &mut pending, i);
                             if !NOSTR_ONLY {
-                                let w = scratch.push_ready(Inline::Math(text.to_owned()), 0);
-                                scratch.out.push(w);
+                                scratch.push_ready(Inline::Math(text.to_owned()), 0);
                             }
                             i = end;
                             pending.start = i;
@@ -627,13 +603,7 @@ fn tokenize_core<const NOSTR_ONLY: bool>(
                 }
                 let width = if image { 2 } else { 1 };
                 if brackets < MAX_INLINE_NESTING_DEPTH {
-                    flush_text::<NOSTR_ONLY>(
-                        bytes,
-                        &mut scratch.decoded,
-                        &mut scratch.out,
-                        &mut pending,
-                        i,
-                    );
+                    flush_text::<NOSTR_ONLY>(bytes, scratch, &mut pending, i);
                     let pos = scratch.out.len() as u32;
                     scratch
                         .out
@@ -661,13 +631,7 @@ fn tokenize_core<const NOSTR_ONLY: bool>(
                     i = end;
                     continue;
                 }
-                flush_text::<NOSTR_ONLY>(
-                    bytes,
-                    &mut scratch.decoded,
-                    &mut scratch.out,
-                    &mut pending,
-                    i,
-                );
+                flush_text::<NOSTR_ONLY>(bytes, scratch, &mut pending, i);
                 let (can_open, can_close) = inline_flank(bytes, i, end, c);
                 let run_len = (end - i) as u32;
                 scratch.delims.push(Delim {
@@ -686,13 +650,7 @@ fn tokenize_core<const NOSTR_ONLY: bool>(
                 pending.start = i;
             }
             b']' => {
-                flush_text::<NOSTR_ONLY>(
-                    bytes,
-                    &mut scratch.decoded,
-                    &mut scratch.out,
-                    &mut pending,
-                    i,
-                );
+                flush_text::<NOSTR_ONLY>(bytes, scratch, &mut pending, i);
                 if let Some(end) = inline_close::<NOSTR_ONLY>(
                     raw,
                     i,
@@ -709,16 +667,9 @@ fn tokenize_core<const NOSTR_ONLY: bool>(
             }
             b'<' => {
                 if let Some((inline_opt, end)) = inline_angle::<NOSTR_ONLY>(raw, i) {
-                    flush_text::<NOSTR_ONLY>(
-                        bytes,
-                        &mut scratch.decoded,
-                        &mut scratch.out,
-                        &mut pending,
-                        i,
-                    );
+                    flush_text::<NOSTR_ONLY>(bytes, scratch, &mut pending, i);
                     if let Some(inline) = inline_opt {
-                        let w = scratch.push_ready(inline, 0);
-                        scratch.out.push(w);
+                        scratch.push_ready(inline, 0);
                     }
                     i = end;
                     pending.start = i;
@@ -728,13 +679,7 @@ fn tokenize_core<const NOSTR_ONLY: bool>(
             }
             b'@' | b'n' => {
                 if let Some((hrp, start, end, is_uri)) = inline_nostr(bytes, i) {
-                    flush_text::<NOSTR_ONLY>(
-                        bytes,
-                        &mut scratch.decoded,
-                        &mut scratch.out,
-                        &mut pending,
-                        i,
-                    );
+                    flush_text::<NOSTR_ONLY>(bytes, scratch, &mut pending, i);
                     if NOSTR_ONLY {
                         scratch
                             .out
@@ -749,8 +694,7 @@ fn tokenize_core<const NOSTR_ONLY: bool>(
                         } else {
                             Inline::NostrMention(entity)
                         };
-                        let w = scratch.push_ready(inline, 0);
-                        scratch.out.push(w);
+                        scratch.push_ready(inline, 0);
                     }
                     i = end;
                     pending.start = i;
@@ -760,24 +704,9 @@ fn tokenize_core<const NOSTR_ONLY: bool>(
             }
             b'h' | b'm' | b't' | b'w' => {
                 if let Some((url, kind, end)) = inline_bare(raw, i) {
-                    flush_text::<NOSTR_ONLY>(
-                        bytes,
-                        &mut scratch.decoded,
-                        &mut scratch.out,
-                        &mut pending,
-                        i,
-                    );
+                    flush_text::<NOSTR_ONLY>(bytes, scratch, &mut pending, i);
                     if !NOSTR_ONLY {
-                        let classification = classify_autolink_destination(url, kind);
-                        let w = scratch.push_ready(
-                            Inline::Autolink {
-                                url: url.to_owned(),
-                                kind,
-                                classification,
-                            },
-                            0,
-                        );
-                        scratch.out.push(w);
+                        scratch.push_ready(autolink(url, kind), 0);
                     }
                     i = end;
                     pending.start = i;
@@ -787,59 +716,36 @@ fn tokenize_core<const NOSTR_ONLY: bool>(
             }
             b'\n' => {
                 if NOSTR_ONLY {
-                    i += 1;
-                    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
-                        i += 1;
-                    }
+                    i = skip_inline_ws(bytes, i + 1);
                     pending.start = i;
                     continue;
                 }
-                let mut trailing = 0usize;
-                let mut end = i;
-                if pending.decoding {
+                let (text, start) = if pending.decoding {
                     scratch.decoded.extend_from_slice(&bytes[pending.start..i]);
                     pending.start = i;
-                    let mut p = scratch.decoded.len();
-                    while p > pending.mark && scratch.decoded[p - 1] == b' ' {
-                        trailing += 1;
-                        p -= 1;
-                    }
-                    while scratch.decoded.len() > pending.mark
-                        && matches!(scratch.decoded.last(), Some(b' ' | b'\t'))
-                    {
-                        scratch.decoded.pop();
-                    }
+                    (scratch.decoded.as_slice(), pending.mark)
                 } else {
-                    let mut p = i;
-                    while p > pending.start && bytes[p - 1] == b' ' {
-                        trailing += 1;
-                        p -= 1;
-                    }
-                    while end > pending.start && (bytes[end - 1] == b' ' || bytes[end - 1] == b'\t')
-                    {
-                        end -= 1;
-                    }
+                    (&bytes[..i], pending.start)
+                };
+                let hard = text[start..].ends_with(b"  ");
+                let mut end = text.len();
+                while end > start && matches!(text[end - 1], b' ' | b'\t') {
+                    end -= 1;
                 }
-                flush_text::<NOSTR_ONLY>(
-                    bytes,
-                    &mut scratch.decoded,
-                    &mut scratch.out,
-                    &mut pending,
-                    end,
-                );
-                let w = scratch.push_ready(
-                    if trailing >= 2 {
+                if pending.decoding {
+                    scratch.decoded.truncate(end);
+                    end = i;
+                }
+                flush_text::<NOSTR_ONLY>(bytes, scratch, &mut pending, end);
+                scratch.push_ready(
+                    if hard {
                         Inline::HardBreak
                     } else {
                         Inline::SoftBreak
                     },
                     0,
                 );
-                scratch.out.push(w);
-                i += 1;
-                while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
-                    i += 1;
-                }
+                i = skip_inline_ws(bytes, i + 1);
                 pending.start = i;
             }
             _ => {
@@ -848,13 +754,7 @@ fn tokenize_core<const NOSTR_ONLY: bool>(
         }
     }
 
-    flush_text::<NOSTR_ONLY>(
-        bytes,
-        &mut scratch.decoded,
-        &mut scratch.out,
-        &mut pending,
-        bytes.len(),
-    );
+    flush_text::<NOSTR_ONLY>(bytes, scratch, &mut pending, bytes.len());
     if !NOSTR_ONLY {
         inline_emphasis::<false>(raw, scratch, 0);
     }
@@ -1266,8 +1166,7 @@ fn inline_absorb<const NOSTR_ONLY: bool>(
                 classification,
             }
         };
-        let w = scratch.push_ready(inline, depth);
-        scratch.out.push(w);
+        scratch.push_ready(inline, depth);
     }
 
     // `op` was the topmost active bracket; truncating removes exactly 1 active bracket.
@@ -1288,87 +1187,73 @@ fn inline_absorb<const NOSTR_ONLY: bool>(
     true
 }
 
+fn autolink(url: &str, kind: AutolinkKind) -> Inline {
+    Inline::Autolink {
+        url: url.to_owned(),
+        kind,
+        classification: classify_autolink_destination(url, kind),
+    }
+}
+
+fn timestamp(b: &[u8], start: usize) -> Option<(i64, TimestampStyle, usize)> {
+    let negative = b.get(start) == Some(&b'-');
+    let mut j = start + usize::from(negative);
+    if !b.get(j)?.is_ascii_digit() {
+        return None;
+    }
+    // Accumulate below zero so i64::MIN fits without a special case.
+    let mut value = 0i64;
+    while let Some(digit @ b'0'..=b'9') = b.get(j).copied() {
+        value = value
+            .checked_mul(10)?
+            .checked_sub(i64::from(digit - b'0'))?;
+        j += 1;
+    }
+    let unix_seconds = if negative {
+        value
+    } else {
+        value.checked_neg()?
+    };
+    let style = if b.get(j) == Some(&b':') {
+        j += 2;
+        match *b.get(j - 1)? {
+            b't' => TimestampStyle::ShortTime,
+            b'T' => TimestampStyle::LongTime,
+            b'd' => TimestampStyle::ShortDate,
+            b'D' => TimestampStyle::LongDate,
+            b'f' => TimestampStyle::ShortDateTime,
+            b'F' => TimestampStyle::LongDateTime,
+            b's' => TimestampStyle::CompactDateTime,
+            b'S' => TimestampStyle::CompactDateTimeSeconds,
+            b'R' => TimestampStyle::Relative,
+            _ => return None,
+        }
+    } else {
+        TimestampStyle::ShortDateTime
+    };
+    (b.get(j) == Some(&b'>')).then_some((unix_seconds, style, j + 1))
+}
+
 fn inline_angle<const NOSTR_ONLY: bool>(s: &str, i: usize) -> Option<(Option<Inline>, usize)> {
     let b = s.as_bytes();
-    if b[i..].starts_with(b"<t:") {
-        let mut j = i + 3;
-        let neg = if j < b.len() && b[j] == b'-' {
-            j += 1;
-            true
+    if b[i..].starts_with(b"<t:")
+        && let Some((unix_seconds, style, end)) = timestamp(b, i + 3)
+    {
+        let inline = if NOSTR_ONLY {
+            None
         } else {
-            false
+            Some(Inline::Timestamp {
+                unix_seconds,
+                style,
+            })
         };
-        let start = j;
-        let mut value = 0u64;
-        let mut valid = true;
-        let limit = if neg {
-            0x8000_0000_0000_0000u64
-        } else {
-            0x7fff_ffff_ffff_ffffu64
-        };
-        while j < b.len() && b[j].is_ascii_digit() {
-            let digit = u64::from(b[j] - b'0');
-            if value > (limit - digit) / 10 {
-                valid = false;
-            } else {
-                value = value * 10 + digit;
-            }
-            j += 1;
-        }
-        let mut style = TimestampStyle::ShortDateTime;
-        if j < b.len() && b[j] == b':' {
-            j += 1;
-            if j >= b.len() {
-                valid = false;
-            } else {
-                match b[j] {
-                    b't' => style = TimestampStyle::ShortTime,
-                    b'T' => style = TimestampStyle::LongTime,
-                    b'd' => style = TimestampStyle::ShortDate,
-                    b'D' => style = TimestampStyle::LongDate,
-                    b'f' => style = TimestampStyle::ShortDateTime,
-                    b'F' => style = TimestampStyle::LongDateTime,
-                    b's' => style = TimestampStyle::CompactDateTime,
-                    b'S' => style = TimestampStyle::CompactDateTimeSeconds,
-                    b'R' => style = TimestampStyle::Relative,
-                    _ => valid = false,
-                }
-                j += 1;
-            }
-        }
-        if valid
-            && j > start
-            && start < b.len()
-            && b[start].is_ascii_digit()
-            && j < b.len()
-            && b[j] == b'>'
-        {
-            if NOSTR_ONLY {
-                return Some((None, j + 1));
-            }
-            let unix_seconds = if neg {
-                0u64.wrapping_sub(value) as i64
-            } else {
-                value as i64
-            };
-            return Some((
-                Some(Inline::Timestamp {
-                    unix_seconds,
-                    style,
-                }),
-                j + 1,
-            ));
-        }
+        return Some((inline, end));
     }
-
     let start = i + 1;
     let mut j = start;
     if j < b.len() && is_alpha(b[j]) {
         j += 1;
-        while j < b.len()
-            && j - start < 32
-            && (is_alnum(b[j]) || matches!(b[j], b'+' | b'.' | b'-'))
-        {
+        while j < b.len() && j - start < 32 && is_scheme_cont(b[j]) {
             j += 1;
         }
         if j - start >= 2 && j < b.len() && b[j] == b':' {
@@ -1380,17 +1265,8 @@ fn inline_angle<const NOSTR_ONLY: bool>(s: &str, i: usize) -> Option<(Option<Inl
                 j += 1;
             }
             if j < b.len() && b[j] == b'>' {
-                if NOSTR_ONLY {
-                    return Some((None, j + 1));
-                }
-                let url = &s[start..j];
-                let classification = classify_autolink_destination(url, AutolinkKind::Uri);
                 return Some((
-                    Some(Inline::Autolink {
-                        url: url.to_owned(),
-                        kind: AutolinkKind::Uri,
-                        classification,
-                    }),
+                    (!NOSTR_ONLY).then(|| autolink(&s[start..j], AutolinkKind::Uri)),
                     j + 1,
                 ));
             }
@@ -1424,17 +1300,8 @@ fn inline_angle<const NOSTR_ONLY: bool>(s: &str, i: usize) -> Option<(Option<Inl
         break;
     }
     if j < b.len() && b[j] == b'>' {
-        if NOSTR_ONLY {
-            return Some((None, j + 1));
-        }
-        let url = &s[start..j];
-        let classification = classify_autolink_destination(url, AutolinkKind::Email);
         return Some((
-            Some(Inline::Autolink {
-                url: url.to_owned(),
-                kind: AutolinkKind::Email,
-                classification,
-            }),
+            (!NOSTR_ONLY).then(|| autolink(&s[start..j], AutolinkKind::Email)),
             j + 1,
         ));
     }
@@ -1443,48 +1310,17 @@ fn inline_angle<const NOSTR_ONLY: bool>(s: &str, i: usize) -> Option<(Option<Inl
 
 #[inline]
 fn inline_bare_prefix(s: &[u8]) -> Option<(usize, AutolinkKind)> {
-    let first = *s.first()?;
-    match first {
-        b'h' => {
-            if s.starts_with(b"https://") {
-                Some((8, AutolinkKind::Uri))
-            } else if s.starts_with(b"http://") {
-                Some((7, AutolinkKind::Uri))
-            } else {
-                None
-            }
-        }
-        b'm' => {
-            if s.starts_with(b"mailto:") {
-                Some((7, AutolinkKind::Uri))
-            } else if s.starts_with(b"marmot://") {
-                Some((9, AutolinkKind::Uri))
-            } else {
-                None
-            }
-        }
-        b't' => {
-            if s.starts_with(b"tel:") {
-                Some((4, AutolinkKind::Uri))
-            } else {
-                None
-            }
-        }
-        b'w' => {
-            if s.starts_with(b"wss://") {
-                Some((6, AutolinkKind::Uri))
-            } else if s.starts_with(b"ws://") {
-                Some((5, AutolinkKind::Uri))
-            } else if s.starts_with(b"www.") {
-                Some((4, AutolinkKind::Www))
-            } else if s.starts_with(b"whitenoise-staging://") {
-                Some((21, AutolinkKind::Uri))
-            } else if s.starts_with(b"whitenoise://") {
-                Some((13, AutolinkKind::Uri))
-            } else {
-                None
-            }
-        }
+    match *s.first()? {
+        b'h' if s.starts_with(b"https://") => Some((8, AutolinkKind::Uri)),
+        b'h' if s.starts_with(b"http://") => Some((7, AutolinkKind::Uri)),
+        b'm' if s.starts_with(b"mailto:") => Some((7, AutolinkKind::Uri)),
+        b'm' if s.starts_with(b"marmot://") => Some((9, AutolinkKind::Uri)),
+        b't' if s.starts_with(b"tel:") => Some((4, AutolinkKind::Uri)),
+        b'w' if s.starts_with(b"wss://") => Some((6, AutolinkKind::Uri)),
+        b'w' if s.starts_with(b"ws://") => Some((5, AutolinkKind::Uri)),
+        b'w' if s.starts_with(b"www.") => Some((4, AutolinkKind::Www)),
+        b'w' if s.starts_with(b"whitenoise-staging://") => Some((21, AutolinkKind::Uri)),
+        b'w' if s.starts_with(b"whitenoise://") => Some((13, AutolinkKind::Uri)),
         _ => None,
     }
 }

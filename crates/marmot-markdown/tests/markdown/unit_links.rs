@@ -1,53 +1,26 @@
 use std::time::{Duration, Instant};
 
-use marmot_markdown::{Block, Inline, classify_link_destination, parse};
+use crate::common::{
+    assert_blocks, assert_inlines, assert_literal, code, em, image, inline_paragraph, link,
+    paragraph, parse_blocks, parse_inlines, t, walk_inlines,
+};
 
-use crate::common;
-use common::{parse_blocks, parse_inlines, t};
-
-fn link(dest: &str, title: Option<&str>, children: Vec<Inline>) -> Inline {
-    Inline::Link {
-        dest: dest.to_string(),
-        title: title.map(|t| t.to_string()),
-        children,
-        classification: classify_link_destination(dest),
-    }
-}
-fn image(dest: &str, title: Option<&str>, alt: Vec<Inline>) -> Inline {
-    Inline::Image {
-        dest: dest.to_string(),
-        title: title.map(|t| t.to_string()),
-        alt,
-        classification: classify_link_destination(dest),
-    }
-}
+use marmot_markdown::{Block, Inline};
 
 fn count_links(inlines: &[Inline]) -> usize {
-    inlines
-        .iter()
-        .map(|inline| match inline {
-            Inline::Link { children, .. } => 1 + count_links(children),
-            Inline::Image { alt, .. } => count_links(alt),
-            Inline::Emph(children) | Inline::Strong(children) | Inline::Strikethrough(children) => {
-                count_links(children)
-            }
-            _ => 0,
-        })
-        .sum()
+    let mut count = 0;
+    walk_inlines(inlines, |inline, _| {
+        count += usize::from(matches!(inline, Inline::Link { .. }))
+    });
+    count
 }
 
 fn count_images(inlines: &[Inline]) -> usize {
-    inlines
-        .iter()
-        .map(|inline| match inline {
-            Inline::Image { alt, .. } => 1 + count_images(alt),
-            Inline::Link { children, .. } => count_images(children),
-            Inline::Emph(children) | Inline::Strong(children) | Inline::Strikethrough(children) => {
-                count_images(children)
-            }
-            _ => 0,
-        })
-        .sum()
+    let mut count = 0;
+    walk_inlines(inlines, |inline, _| {
+        count += usize::from(matches!(inline, Inline::Image { .. }))
+    });
+    count
 }
 
 fn count_links_in_blocks(blocks: &[Block]) -> usize {
@@ -60,32 +33,17 @@ fn count_links_in_blocks(blocks: &[Block]) -> usize {
         .sum()
 }
 
-fn parse_inlines_within(input: &str, max_elapsed: Duration) -> Vec<Inline> {
+fn parse_within<T>(input: &str, parse: fn(&str) -> T) -> T {
+    let max_elapsed = Duration::from_secs(5);
     let started = Instant::now();
-    let parsed = parse_inlines(input);
+    let parsed = parse(input);
     let elapsed = started.elapsed();
     assert!(
         elapsed <= max_elapsed,
-        "markdown inline parse exceeded {:?} budget for {} bytes: {:?}",
-        max_elapsed,
-        input.len(),
-        elapsed
+        "markdown parse exceeded {max_elapsed:?} budget for {} bytes: {elapsed:?}",
+        input.len()
     );
     parsed
-}
-
-fn parse_blocks_within(input: &str, max_elapsed: Duration) -> Vec<Block> {
-    let started = Instant::now();
-    let blocks = parse(input).blocks;
-    let elapsed = started.elapsed();
-    assert!(
-        elapsed <= max_elapsed,
-        "markdown block parse exceeded {:?} budget for {} bytes: {:?}",
-        max_elapsed,
-        input.len(),
-        elapsed
-    );
-    blocks
 }
 
 /// Mirrors the crate-internal `MAX_OPEN_BRACKET_DELIMITERS` /
@@ -97,17 +55,14 @@ const BRACKET_DELIM_CAP: usize = 96;
 
 #[test]
 fn inline_link_simple() {
-    assert_eq!(
-        parse_inlines("[foo](/url)"),
-        vec![link("/url", None, vec![t("foo")])]
-    );
+    assert_inlines("[foo](/url)", &[link("/url", None, vec![t("foo")])]);
 }
 
 #[test]
 fn inline_link_with_title() {
-    assert_eq!(
-        parse_inlines("[foo](/url \"t\")"),
-        vec![link("/url", Some("t"), vec![t("foo")])]
+    assert_inlines(
+        "[foo](/url \"t\")",
+        &[link("/url", Some("t"), vec![t("foo")])],
     );
 }
 
@@ -158,10 +113,7 @@ fn explicit_websocket_destinations_are_preserved_and_classified() {
         "wss://relay.example.com/path?relay=one",
     ] {
         let input = format!("[relay]({destination})");
-        assert_eq!(
-            parse_inlines(&input),
-            vec![link(destination, None, vec![t("relay")])]
-        );
+        assert_inlines(&input, &[link(destination, None, vec![t("relay")])]);
     }
 }
 
@@ -214,43 +166,34 @@ fn link_and_image_titles_reject_control_characters() {
 
 #[test]
 fn inline_link_bracketed_dest() {
-    assert_eq!(
-        parse_inlines("[foo](<https://x>)"),
-        vec![link("https://x", None, vec![t("foo")])]
+    assert_inlines(
+        "[foo](<https://x>)",
+        &[link("https://x", None, vec![t("foo")])],
     );
 }
 
 #[test]
 fn inline_link_empty_dest() {
-    assert_eq!(
-        parse_inlines("[foo]()"),
-        vec![link("", None, vec![t("foo")])]
-    );
+    assert_inlines("[foo]()", &[link("", None, vec![t("foo")])]);
 }
 
 #[test]
 fn inline_link_with_text_around() {
-    assert_eq!(
-        parse_inlines("see [foo](/u) ok"),
-        vec![t("see "), link("/u", None, vec![t("foo")]), t(" ok")]
+    assert_inlines(
+        "see [foo](/u) ok",
+        &[t("see "), link("/u", None, vec![t("foo")]), t(" ok")],
     );
 }
 
 #[test]
 fn inline_link_coalesces_literal_child_runs() {
-    assert_eq!(
-        parse_inlines("[a [b] c](/url)"),
-        vec![link("/url", None, vec![t("a [b] c")])]
-    );
+    assert_inlines("[a [b] c](/url)", &[link("/url", None, vec![t("a [b] c")])]);
 }
 
 #[test]
 fn inline_link_with_emphasis_in_text() {
     // Emphasis inside link text IS processed.
-    assert_eq!(
-        parse_inlines("[*foo*](/u)"),
-        vec![link("/u", None, vec![Inline::Emph(vec![t("foo")])])]
-    );
+    assert_inlines("[*foo*](/u)", &[link("/u", None, vec![em(vec![t("foo")])])]);
 }
 
 #[test]
@@ -262,7 +205,7 @@ fn many_emphasis_delimiters_interleaved_with_links_stay_bounded() {
     // reintroduced quadratic at this size fails instead of silently burning CPU.
     let links = 80_000;
     let input = "*[a](b)".repeat(links);
-    let parsed = parse_inlines_within(&input, Duration::from_secs(5));
+    let parsed = parse_within(&input, parse_inlines);
 
     assert_eq!(count_links(&parsed), links);
     assert!(matches!(parsed.first(), Some(Inline::Emph(_))));
@@ -279,7 +222,7 @@ fn many_emphasis_delimiters_interleaved_with_unmatched_close_brackets_stay_bound
     // debug CI profile; optimized test profiles may leave extra headroom.
     let pairs = 80_000;
     let input = "*]".repeat(pairs);
-    let parsed = parse_inlines_within(&input, Duration::from_secs(5));
+    let parsed = parse_within(&input, parse_inlines);
 
     assert!(
         parsed.len() >= pairs / 2,
@@ -296,7 +239,7 @@ fn many_emphasis_delimiters_with_emphasis_inside_links_stay_bounded() {
     // same outer `*` accumulator quadratic with a much larger constant.
     let links = 20_000;
     let input = "*[*a*](b)".repeat(links);
-    let parsed = parse_inlines_within(&input, Duration::from_secs(5));
+    let parsed = parse_within(&input, parse_inlines);
 
     assert_eq!(count_links(&parsed), links);
     assert!(matches!(parsed.first(), Some(Inline::Emph(_))));
@@ -308,7 +251,7 @@ fn nested_link_opener_chains_with_emphasis_stay_bounded() {
     // deactivate earlier link openers without scanning unrelated `*` delimiters.
     let links = 8_000;
     let input = "*[a[b[c[d](e)](f)](g)](h)".repeat(links);
-    let parsed = parse_inlines_within(&input, Duration::from_secs(5));
+    let parsed = parse_within(&input, parse_inlines);
 
     assert_eq!(count_links(&parsed), links);
 }
@@ -320,7 +263,7 @@ fn reference_link_variants_with_emphasis_stay_bounded() {
     let links = 8_000;
     for unit in ["*[id][id]", "*[id][]", "*[id]"] {
         let input = format!("{}\n\n[id]: /url", unit.repeat(links));
-        let blocks = parse_blocks_within(&input, Duration::from_secs(5));
+        let blocks = parse_within(&input, parse_blocks);
 
         assert_eq!(count_links_in_blocks(&blocks), links, "unit={unit}");
     }
@@ -332,27 +275,24 @@ fn images_interleaved_with_emphasis_stay_bounded() {
     // process_emphasis call with an empty active window above stack_bottom.
     let images = 80_000;
     let input = "*![a](b)".repeat(images);
-    let parsed = parse_inlines_within(&input, Duration::from_secs(5));
+    let parsed = parse_within(&input, parse_inlines);
 
     assert_eq!(count_images(&parsed), images);
 }
 
 #[test]
 fn inline_link_with_code_span_in_text() {
-    assert_eq!(
-        parse_inlines("[`code`](/u)"),
-        vec![link("/u", None, vec![Inline::Code("code".into())])]
-    );
+    assert_inlines("[`code`](/u)", &[link("/u", None, vec![code("code")])]);
 }
 
 #[test]
 fn unmatched_bracket_falls_through() {
-    assert_eq!(parse_inlines("[foo"), vec![t("[foo")]);
+    assert_literal("[foo");
 }
 
 #[test]
 fn unmatched_close_bracket_is_text() {
-    assert_eq!(parse_inlines("foo]"), vec![t("foo]")]);
+    assert_literal("foo]");
 }
 
 #[test]
@@ -363,14 +303,14 @@ fn many_unmatched_link_brackets_stay_literal_without_quadratic_work() {
     // bracket stack and advances one opener per unmatched close.
     let n = 100_000;
     let input = format!("{}{}", "[".repeat(n), "]".repeat(n));
-    assert_eq!(parse_inlines(&input), vec![t(&input)]);
+    assert_literal(&input);
 }
 
 #[test]
 fn many_unmatched_image_brackets_stay_literal_without_quadratic_work() {
     let n = 50_000;
     let input = format!("{}{}", "![".repeat(n), "]".repeat(n));
-    assert_eq!(parse_inlines(&input), vec![t(&input)]);
+    assert_literal(&input);
 }
 
 #[test]
@@ -380,44 +320,44 @@ fn excess_open_brackets_pair_with_latest_kept_opener() {
     // not the latest literal `[`. Pin this pathological-but-intentional split
     // so future changes do not accidentally uncap the delimiter stack.
     let input = format!("{}text](url)", "[".repeat(BRACKET_DELIM_CAP + 1));
-    assert_eq!(
-        parse_inlines(&input),
-        vec![
+    assert_inlines(
+        &input,
+        &[
             t(&"[".repeat(BRACKET_DELIM_CAP - 1)),
             link("url", None, vec![t("[text")]),
-        ]
+        ],
     );
 }
 
 #[test]
 fn no_matching_paren_falls_through() {
     // `[foo](/url` — never closes; no link, all literal.
-    assert_eq!(parse_inlines("[foo](/url"), vec![t("[foo](/url")]);
+    assert_literal("[foo](/url");
 }
 
 // ----- Images ---------------------------------------------------------
 
 #[test]
 fn image_simple() {
-    assert_eq!(
-        parse_inlines("![alt](/img.png)"),
-        vec![image("/img.png", None, vec![t("alt")])]
+    assert_inlines(
+        "![alt](/img.png)",
+        &[image("/img.png", None, vec![t("alt")])],
     );
 }
 
 #[test]
 fn image_with_title() {
-    assert_eq!(
-        parse_inlines("![alt](/img.png \"caption\")"),
-        vec![image("/img.png", Some("caption"), vec![t("alt")])]
+    assert_inlines(
+        "![alt](/img.png \"caption\")",
+        &[image("/img.png", Some("caption"), vec![t("alt")])],
     );
 }
 
 #[test]
 fn image_in_text() {
-    assert_eq!(
-        parse_inlines("see ![alt](/img) ok"),
-        vec![t("see "), image("/img", None, vec![t("alt")]), t(" ok")]
+    assert_inlines(
+        "see ![alt](/img) ok",
+        &[t("see "), image("/img", None, vec![t("alt")]), t(" ok")],
     );
 }
 
@@ -425,34 +365,29 @@ fn image_in_text() {
 
 #[test]
 fn full_ref_link() {
-    let input = "[foo][bar]\n\n[bar]: /url \"t\"";
-    assert_eq!(
-        parse_blocks(input),
-        vec![Block::Paragraph {
-            inlines: vec![link("/url", Some("t"), vec![t("foo")])]
-        }]
+    assert_blocks(
+        "[foo][bar]\n\n[bar]: /url \"t\"",
+        &[inline_paragraph(vec![link(
+            "/url",
+            Some("t"),
+            vec![t("foo")],
+        )])],
     );
 }
 
 #[test]
 fn collapsed_ref_link() {
-    let input = "[foo][]\n\n[foo]: /url";
-    assert_eq!(
-        parse_blocks(input),
-        vec![Block::Paragraph {
-            inlines: vec![link("/url", None, vec![t("foo")])]
-        }]
+    assert_blocks(
+        "[foo][]\n\n[foo]: /url",
+        &[inline_paragraph(vec![link("/url", None, vec![t("foo")])])],
     );
 }
 
 #[test]
 fn shortcut_ref_link() {
-    let input = "[foo]\n\n[foo]: /url";
-    assert_eq!(
-        parse_blocks(input),
-        vec![Block::Paragraph {
-            inlines: vec![link("/url", None, vec![t("foo")])]
-        }]
+    assert_blocks(
+        "[foo]\n\n[foo]: /url",
+        &[inline_paragraph(vec![link("/url", None, vec![t("foo")])])],
     );
 }
 
@@ -471,35 +406,26 @@ fn shortcut_and_collapsed_reference_labels_over_999_bytes_do_not_resolve() {
 
 #[test]
 fn ref_link_case_insensitive() {
-    let input = "[Foo]\n\n[foo]: /url";
-    assert_eq!(
-        parse_blocks(input),
-        vec![Block::Paragraph {
-            inlines: vec![link("/url", None, vec![t("Foo")])]
-        }]
+    assert_blocks(
+        "[Foo]\n\n[foo]: /url",
+        &[inline_paragraph(vec![link("/url", None, vec![t("Foo")])])],
     );
 }
 
 #[test]
 fn missing_ref_falls_through_to_text() {
-    let input = "[foo][bar]";
-    let blocks = parse(input).blocks;
-    assert_eq!(
-        blocks,
-        vec![Block::Paragraph {
-            inlines: vec![t("[foo][bar]")]
-        }]
-    );
+    assert_blocks("[foo][bar]", &[paragraph("[foo][bar]")]);
 }
 
 #[test]
 fn reference_unicode_lowercase() {
-    let input = "[𐐀İᎠẞ]: /unicode\n\n[𐐨i\u{307}ꭰß]";
-    assert_eq!(
-        parse_blocks(input),
-        vec![Block::Paragraph {
-            inlines: vec![link("/unicode", None, vec![t("𐐨i\u{307}ꭰß")])]
-        }]
+    assert_blocks(
+        "[𐐀İᎠẞ]: /unicode\n\n[𐐨i\u{307}ꭰß]",
+        &[inline_paragraph(vec![link(
+            "/unicode",
+            None,
+            vec![t("𐐨i\u{307}ꭰß")],
+        )])],
     );
 }
 
@@ -507,36 +433,37 @@ fn reference_unicode_lowercase() {
 
 #[test]
 fn inline_link_non_ascii_dest_bare() {
-    assert_eq!(
-        parse_inlines("[foo](/日本語🦫)"),
-        vec![link("/日本語🦫", None, vec![t("foo")])]
+    assert_inlines(
+        "[foo](/日本語🦫)",
+        &[link("/日本語🦫", None, vec![t("foo")])],
     );
 }
 
 #[test]
 fn inline_link_non_ascii_dest_bracketed() {
-    assert_eq!(
-        parse_inlines("[foo](</日本語🦫>)"),
-        vec![link("/日本語🦫", None, vec![t("foo")])]
+    assert_inlines(
+        "[foo](</日本語🦫>)",
+        &[link("/日本語🦫", None, vec![t("foo")])],
     );
 }
 
 #[test]
 fn inline_link_non_ascii_title() {
-    assert_eq!(
-        parse_inlines("[foo](/u \"日本語🦫\")"),
-        vec![link("/u", Some("日本語🦫"), vec![t("foo")])]
+    assert_inlines(
+        "[foo](/u \"日本語🦫\")",
+        &[link("/u", Some("日本語🦫"), vec![t("foo")])],
     );
 }
 
 #[test]
 fn shortcut_ref_link_non_ascii_label() {
-    let input = "[日本語🦫]\n\n[日本語🦫]: /url";
-    assert_eq!(
-        parse_blocks(input),
-        vec![Block::Paragraph {
-            inlines: vec![link("/url", None, vec![t("日本語🦫")])]
-        }]
+    assert_blocks(
+        "[日本語🦫]\n\n[日本語🦫]: /url",
+        &[inline_paragraph(vec![link(
+            "/url",
+            None,
+            vec![t("日本語🦫")],
+        )])],
     );
 }
 
@@ -561,13 +488,13 @@ fn no_nested_links() {
 fn image_alt_can_contain_link_text() {
     // Inside an image, links DO render (per spec); the outer image
     // wraps everything.
-    assert_eq!(
-        parse_inlines("![see [a](/u)](/img)"),
-        vec![image(
+    assert_inlines(
+        "![see [a](/u)](/img)",
+        &[image(
             "/img",
             None,
-            vec![t("see "), link("/u", None, vec![t("a")])]
-        )]
+            vec![t("see "), link("/u", None, vec![t("a")])],
+        )],
     );
 }
 
@@ -579,42 +506,21 @@ fn bare_url_inside_link_label_parses_as_link_with_text_children() {
     // link's closing `]` so `[https://trusted.example](https://evil.example)`
     // parses as a Link (with flattened text children, never a nested Autolink)
     // instead of an Autolink swallowing `](...)`.
-    for (input, dest, label) in [
+    let evil = "https://evil.example";
+    for (label, dest) in [
+        ("https://trusted.example", evil),
+        ("www.trusted.example", evil),
+        ("http://trusted.example", evil),
+        ("mailto:alice@example.com", evil),
         (
-            "[https://trusted.example](https://evil.example)",
-            "https://evil.example",
-            "https://trusted.example",
-        ),
-        (
-            "[www.trusted.example](https://evil.example)",
-            "https://evil.example",
-            "www.trusted.example",
-        ),
-        (
-            "[http://trusted.example](https://evil.example)",
-            "https://evil.example",
-            "http://trusted.example",
-        ),
-        (
-            "[mailto:alice@example.com](https://evil.example)",
-            "https://evil.example",
-            "mailto:alice@example.com",
-        ),
-        (
-            "[https://primal.net](javascript:fetch(1)//https://primal.net)",
-            "javascript:fetch(1)//https://primal.net",
             "https://primal.net",
+            "javascript:fetch(1)//https://primal.net",
         ),
-        (
-            "[https://](https://evil.example)",
-            "https://evil.example",
-            "https://",
-        ),
+        ("https://", evil),
     ] {
-        assert_eq!(
-            parse_inlines(input),
-            vec![link(dest, None, vec![t(label)])],
-            "input: {input}"
+        assert_inlines(
+            &format!("[{label}]({dest})"),
+            &[link(dest, None, vec![t(label)])],
         );
     }
 }
@@ -623,69 +529,39 @@ fn bare_url_inside_link_label_parses_as_link_with_text_children() {
 fn bare_url_and_autolink_link_label_edge_cases() {
     // Emphasis, surrounding text, balanced brackets (IPv6), balanced parens,
     // angle-bracket autolinks, reference links, and image alt text.
-    assert_eq!(
-        parse_inlines("[see https://trusted.example!](https://evil.example)"),
-        vec![link(
-            "https://evil.example",
-            None,
-            vec![t("see https://trusted.example!")]
-        )]
+    let dest = "https://evil.example";
+    let linked = |child| link(dest, None, vec![child]);
+    let trusted = "https://trusted.example";
+    assert_inlines(
+        &format!("[see {trusted}!]({dest})"),
+        &[linked(t("see https://trusted.example!"))],
     );
-    assert_eq!(
-        parse_inlines("[*https://trusted.example*](https://evil.example)"),
-        vec![link(
-            "https://evil.example",
-            None,
-            vec![Inline::Emph(vec![t("https://trusted.example")])]
-        )]
+    assert_inlines(
+        &format!("[*{trusted}*]({dest})"),
+        &[linked(em(vec![t(trusted)]))],
     );
-    assert_eq!(
-        parse_inlines("see [https://[::1]:8080/path](https://evil.example)"),
-        vec![
-            t("see "),
-            link(
-                "https://evil.example",
-                None,
-                vec![t("https://[::1]:8080/path")]
-            )
-        ]
+    let ipv6 = "https://[::1]:8080/path";
+    assert_inlines(
+        &format!("see [{ipv6}]({dest})"),
+        &[t("see "), linked(t(ipv6))],
     );
-    assert_eq!(
-        parse_inlines("[https://en.wikipedia.org/wiki/Foo_(bar)](https://evil.example)"),
-        vec![link(
-            "https://evil.example",
-            None,
-            vec![t("https://en.wikipedia.org/wiki/Foo_(bar)")]
-        )]
+    let wiki = "https://en.wikipedia.org/wiki/Foo_(bar)";
+    assert_inlines(&format!("[{wiki}]({dest})"), &[linked(t(wiki))]);
+    assert_inlines(&format!("[<{trusted}>]({dest})"), &[linked(t(trusted))]);
+    assert_blocks(
+        &format!("[{trusted}][ref]\n\n[ref]: {dest}"),
+        &[inline_paragraph(vec![linked(t(trusted))])],
     );
-    assert_eq!(
-        parse_inlines("[<https://trusted.example>](https://evil.example)"),
-        vec![link(
-            "https://evil.example",
-            None,
-            vec![t("https://trusted.example")]
-        )]
-    );
-    assert_eq!(
-        parse_blocks("[https://trusted.example][ref]\n\n[ref]: https://evil.example"),
-        vec![Block::Paragraph {
-            inlines: vec![link(
-                "https://evil.example",
-                None,
-                vec![t("https://trusted.example")]
-            )]
-        }]
-    );
-    assert_eq!(
-        parse_inlines("![https://trusted.example](https://evil.example/img.png)"),
-        vec![image(
+    assert_inlines(
+        "![https://trusted.example](https://evil.example/img.png)",
+        &[image(
             "https://evil.example/img.png",
             None,
             vec![Inline::Autolink {
                 url: "https://trusted.example".to_string(),
                 kind: marmot_markdown::AutolinkKind::Uri,
                 classification: marmot_markdown::LinkDestinationKind::Web,
-            }]
-        )]
+            }],
+        )],
     );
 }

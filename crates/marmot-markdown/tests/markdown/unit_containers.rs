@@ -1,101 +1,45 @@
-use marmot_markdown::{Block, CodeBlockKind, Inline, ListItem, ListKind, MAX_CONTAINER_DEPTH};
+use marmot_markdown::{Block, Inline, MAX_CONTAINER_DEPTH};
 
-use crate::common;
-use common::{paragraph, parse_blocks};
+use crate::common::{
+    assert_blocks, bullet, fenced, heading, item, list_items, ordered, paragraph,
+    paragraph_inlines, parse_blocks, plain_item, quote, quote_parts, task,
+};
 
-fn item(checked: Option<bool>, blocks: Vec<Block>) -> ListItem {
-    let blank_lines_before = vec![0; blocks.len()];
-    ListItem {
-        blocks,
-        blank_lines_before,
-        checked,
-    }
-}
-
-fn bullet_list(marker: u8, tight: bool, items: Vec<ListItem>) -> Block {
-    Block::List {
-        kind: ListKind::Bullet { marker },
-        tight,
-        items,
-    }
-}
-
-fn ordered_list(start: u32, delim: u8, tight: bool, items: Vec<ListItem>) -> Block {
-    Block::List {
-        kind: ListKind::Ordered {
-            start,
-            delimiter: delim,
-        },
-        tight,
-        items,
-    }
+fn paragraph_text(block: &Block) -> String {
+    paragraph_inlines(block)
+        .iter()
+        .filter_map(|inline| match inline {
+            Inline::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
 }
 
 // ----- Block quotes -----------------------------------------------------
 
 #[test]
 fn blockquote_simple() {
-    assert_eq!(
-        parse_blocks("> foo"),
-        vec![Block::BlockQuote {
-            blocks: vec![paragraph("foo")],
-            blank_lines_before: vec![0],
-        }]
-    );
+    assert_blocks("> foo", &[quote(paragraph("foo"))]);
 }
 
 #[test]
 fn blockquote_multiline_continuation() {
-    let input = "> foo\n> bar";
-    assert_eq!(
-        parse_blocks(input),
-        vec![Block::BlockQuote {
-            blocks: vec![paragraph("foo\nbar")],
-            blank_lines_before: vec![0],
-        }]
-    );
+    assert_blocks("> foo\n> bar", &[quote(paragraph("foo\nbar"))]);
 }
 
 #[test]
 fn blockquote_lazy_continuation() {
-    let input = "> foo\nbar";
-    assert_eq!(
-        parse_blocks(input),
-        vec![Block::BlockQuote {
-            blocks: vec![paragraph("foo\nbar")],
-            blank_lines_before: vec![0],
-        }]
-    );
+    assert_blocks("> foo\nbar", &[quote(paragraph("foo\nbar"))]);
 }
 
 #[test]
 fn blockquote_blank_line_ends() {
-    let input = "> foo\n\nbar";
-    assert_eq!(
-        parse_blocks(input),
-        vec![
-            Block::BlockQuote {
-                blocks: vec![paragraph("foo")],
-                blank_lines_before: vec![0],
-            },
-            paragraph("bar"),
-        ]
-    );
+    assert_blocks("> foo\n\nbar", &[quote(paragraph("foo")), paragraph("bar")]);
 }
 
 #[test]
 fn blockquote_nested() {
-    let input = "> > foo";
-    assert_eq!(
-        parse_blocks(input),
-        vec![Block::BlockQuote {
-            blocks: vec![Block::BlockQuote {
-                blocks: vec![paragraph("foo")],
-                blank_lines_before: vec![0],
-            }],
-            blank_lines_before: vec![0],
-        }]
-    );
+    assert_blocks("> > foo", &[quote(quote(paragraph("foo")))]);
 }
 
 #[test]
@@ -118,10 +62,7 @@ fn nested_blockquote_list_then_trailing_paragraph() {
 
     let parsed = parse_blocks(input);
     assert_eq!(parsed.len(), 1, "exactly one outer block expected");
-    let outer = match &parsed[0] {
-        Block::BlockQuote { blocks, .. } => blocks,
-        other => panic!("expected outer BlockQuote, got {other:?}"),
-    };
+    let (outer, _) = quote_parts(&parsed[0]);
     assert_eq!(outer.len(), 3, "outer should contain 3 children");
 
     // Outer[0]: paragraph "Outer quote"
@@ -129,16 +70,10 @@ fn nested_blockquote_list_then_trailing_paragraph() {
 
     // Outer[1]: inner BlockQuote with 3 children (intro paragraph, list,
     // trailing paragraph).
-    let inner = match &outer[1] {
-        Block::BlockQuote { blocks, .. } => blocks,
-        other => panic!("expected inner BlockQuote, got {other:?}"),
-    };
+    let (inner, _) = quote_parts(&outer[1]);
     assert_eq!(inner.len(), 3, "inner should contain 3 children");
     assert!(matches!(&inner[0], Block::Paragraph { .. }));
-    let list_items = match &inner[1] {
-        Block::List { items, .. } => items,
-        other => panic!("expected list as inner[1], got {other:?}"),
-    };
+    let list_items = list_items(&inner[1]);
     assert_eq!(list_items.len(), 2);
     // Item 2 carries a nested list.
     assert!(
@@ -148,164 +83,87 @@ fn nested_blockquote_list_then_trailing_paragraph() {
             .any(|b| matches!(b, Block::List { .. })),
         "item 2 should embed a nested list"
     );
-    match &inner[2] {
-        Block::Paragraph { inlines } => {
-            let text: String = inlines
-                .iter()
-                .map(|i| match i {
-                    Inline::Text(s) => s.as_str(),
-                    _ => "",
-                })
-                .collect();
-            assert_eq!(text, "Trailing paragraph in inner quote.");
-        }
-        other => panic!("expected trailing Paragraph as inner[2], got {other:?}"),
-    }
+    assert_eq!(
+        paragraph_text(&inner[2]),
+        "Trailing paragraph in inner quote."
+    );
 
     // Outer[2]: paragraph "Back to outer."
-    match &outer[2] {
-        Block::Paragraph { inlines } => {
-            let text: String = inlines
-                .iter()
-                .map(|i| match i {
-                    Inline::Text(s) => s.as_str(),
-                    _ => "",
-                })
-                .collect();
-            assert_eq!(text, "Back to outer.");
-        }
-        other => panic!("expected 'Back to outer.' Paragraph, got {other:?}"),
-    }
+    assert_eq!(paragraph_text(&outer[2]), "Back to outer.");
 }
 
 #[test]
 fn blockquote_with_atx_inside() {
-    let input = "> # foo";
-    assert_eq!(
-        parse_blocks(input),
-        vec![Block::BlockQuote {
-            blocks: vec![Block::Heading {
-                level: 1,
-                inlines: vec![Inline::Text("foo".into())]
-            }],
-            blank_lines_before: vec![0],
-        }]
-    );
+    assert_blocks("> # foo", &[quote(heading(1, "foo"))]);
 }
 
 #[test]
 fn blockquote_indent_three_ok() {
-    assert_eq!(
-        parse_blocks("   > foo"),
-        vec![Block::BlockQuote {
-            blocks: vec![paragraph("foo")],
-            blank_lines_before: vec![0],
-        }]
-    );
+    assert_blocks("   > foo", &[quote(paragraph("foo"))]);
 }
 
 // ----- Bullet lists -----------------------------------------------------
 
 #[test]
 fn bullet_simple_dash() {
-    assert_eq!(
-        parse_blocks("- foo"),
-        vec![bullet_list(
-            b'-',
-            true,
-            vec![item(None, vec![paragraph("foo")])]
-        )]
-    );
+    assert_blocks("- foo", &[bullet(b'-', true, vec![plain_item("foo")])]);
 }
 
 #[test]
 fn bullet_simple_plus_and_star() {
-    assert_eq!(
-        parse_blocks("+ foo"),
-        vec![bullet_list(
-            b'+',
-            true,
-            vec![item(None, vec![paragraph("foo")])]
-        )]
-    );
-    assert_eq!(
-        parse_blocks("* foo"),
-        vec![bullet_list(
-            b'*',
-            true,
-            vec![item(None, vec![paragraph("foo")])]
-        )]
-    );
+    assert_blocks("+ foo", &[bullet(b'+', true, vec![plain_item("foo")])]);
+    assert_blocks("* foo", &[bullet(b'*', true, vec![plain_item("foo")])]);
 }
 
 #[test]
 fn bullet_two_items_tight() {
-    let input = "- foo\n- bar";
-    assert_eq!(
-        parse_blocks(input),
-        vec![bullet_list(
+    assert_blocks(
+        "- foo\n- bar",
+        &[bullet(
             b'-',
             true,
-            vec![
-                item(None, vec![paragraph("foo")]),
-                item(None, vec![paragraph("bar")]),
-            ]
-        )]
+            vec![plain_item("foo"), plain_item("bar")],
+        )],
     );
 }
 
 #[test]
 fn bullet_two_items_loose_blank_between() {
-    let input = "- foo\n\n- bar";
-    assert_eq!(
-        parse_blocks(input),
-        vec![bullet_list(
+    assert_blocks(
+        "- foo\n\n- bar",
+        &[bullet(
             b'-',
             false,
-            vec![
-                item(None, vec![paragraph("foo")]),
-                item(None, vec![paragraph("bar")]),
-            ]
-        )]
+            vec![plain_item("foo"), plain_item("bar")],
+        )],
     );
 }
 
 #[test]
 fn bullet_different_markers_are_separate_lists() {
-    let input = "- foo\n+ bar";
-    assert_eq!(
-        parse_blocks(input),
-        vec![
-            bullet_list(b'-', true, vec![item(None, vec![paragraph("foo")])]),
-            bullet_list(b'+', true, vec![item(None, vec![paragraph("bar")])]),
-        ]
+    assert_blocks(
+        "- foo\n+ bar",
+        &[
+            bullet(b'-', true, vec![plain_item("foo")]),
+            bullet(b'+', true, vec![plain_item("bar")]),
+        ],
     );
 }
 
 #[test]
 fn bullet_paragraph_continuation_inside_item() {
     // Continuation lines indented to the item content column.
-    let input = "- foo\n  bar";
-    assert_eq!(
-        parse_blocks(input),
-        vec![bullet_list(
-            b'-',
-            true,
-            vec![item(None, vec![paragraph("foo\nbar")])]
-        )]
+    assert_blocks(
+        "- foo\n  bar",
+        &[bullet(b'-', true, vec![plain_item("foo\nbar")])],
     );
 }
 
 #[test]
 fn bullet_lazy_continuation_inside_item() {
-    let input = "- foo\nbar";
-    assert_eq!(
-        parse_blocks(input),
-        vec![bullet_list(
-            b'-',
-            true,
-            vec![item(None, vec![paragraph("foo\nbar")])]
-        )]
+    assert_blocks(
+        "- foo\nbar",
+        &[bullet(b'-', true, vec![plain_item("foo\nbar")])],
     );
 }
 
@@ -313,44 +171,24 @@ fn bullet_lazy_continuation_inside_item() {
 
 #[test]
 fn ordered_dot() {
-    assert_eq!(
-        parse_blocks("1. foo"),
-        vec![ordered_list(
-            1,
-            b'.',
-            true,
-            vec![item(None, vec![paragraph("foo")])]
-        )]
-    );
+    assert_blocks("1. foo", &[ordered(1, b'.', true, vec![plain_item("foo")])]);
 }
 
 #[test]
 fn ordered_paren() {
-    assert_eq!(
-        parse_blocks("3) foo"),
-        vec![ordered_list(
-            3,
-            b')',
-            true,
-            vec![item(None, vec![paragraph("foo")])]
-        )]
-    );
+    assert_blocks("3) foo", &[ordered(3, b')', true, vec![plain_item("foo")])]);
 }
 
 #[test]
 fn ordered_two_items_keeps_first_start() {
-    let input = "5. foo\n6. bar";
-    assert_eq!(
-        parse_blocks(input),
-        vec![ordered_list(
+    assert_blocks(
+        "5. foo\n6. bar",
+        &[ordered(
             5,
             b'.',
             true,
-            vec![
-                item(None, vec![paragraph("foo")]),
-                item(None, vec![paragraph("bar")]),
-            ]
-        )]
+            vec![plain_item("foo"), plain_item("bar")],
+        )],
     );
 }
 
@@ -358,19 +196,17 @@ fn ordered_two_items_keeps_first_start() {
 fn ordered_does_not_interrupt_paragraph_unless_one() {
     // "Foo\n2. bar" — a `2.` cannot interrupt a paragraph; line continues
     // the paragraph instead.
-    let input = "Foo\n2. bar";
-    assert_eq!(parse_blocks(input), vec![paragraph("Foo\n2. bar")]);
+    assert_blocks("Foo\n2. bar", &[paragraph("Foo\n2. bar")]);
 }
 
 #[test]
 fn ordered_one_can_interrupt_paragraph() {
-    let input = "Foo\n1. bar";
-    assert_eq!(
-        parse_blocks(input),
-        vec![
+    assert_blocks(
+        "Foo\n1. bar",
+        &[
             paragraph("Foo"),
-            ordered_list(1, b'.', true, vec![item(None, vec![paragraph("bar")])]),
-        ]
+            ordered(1, b'.', true, vec![plain_item("bar")]),
+        ],
     );
 }
 
@@ -378,65 +214,37 @@ fn ordered_one_can_interrupt_paragraph() {
 
 #[test]
 fn task_unchecked() {
-    assert_eq!(
-        parse_blocks("- [ ] foo"),
-        vec![bullet_list(
-            b'-',
-            true,
-            vec![item(Some(false), vec![paragraph("foo")])]
-        )]
-    );
+    assert_blocks("- [ ] foo", &[bullet(b'-', true, vec![task(false, "foo")])]);
 }
 
 #[test]
 fn task_checked_lower() {
-    assert_eq!(
-        parse_blocks("- [x] foo"),
-        vec![bullet_list(
-            b'-',
-            true,
-            vec![item(Some(true), vec![paragraph("foo")])]
-        )]
-    );
+    assert_blocks("- [x] foo", &[bullet(b'-', true, vec![task(true, "foo")])]);
 }
 
 #[test]
 fn task_checked_upper() {
-    assert_eq!(
-        parse_blocks("- [X] foo"),
-        vec![bullet_list(
-            b'-',
-            true,
-            vec![item(Some(true), vec![paragraph("foo")])]
-        )]
-    );
+    assert_blocks("- [X] foo", &[bullet(b'-', true, vec![task(true, "foo")])]);
 }
 
 #[test]
 fn task_marker_inside_word_is_not_a_task() {
-    assert_eq!(
-        parse_blocks("- [no] foo"),
-        vec![bullet_list(
-            b'-',
-            true,
-            vec![item(None, vec![paragraph("[no] foo")])]
-        )]
+    assert_blocks(
+        "- [no] foo",
+        &[bullet(b'-', true, vec![plain_item("[no] foo")])],
     );
 }
 
 #[test]
 fn task_in_ordered_list() {
-    assert_eq!(
-        parse_blocks("1. [ ] foo\n1. [x] bar"),
-        vec![ordered_list(
+    assert_blocks(
+        "1. [ ] foo\n1. [x] bar",
+        &[ordered(
             1,
             b'.',
             true,
-            vec![
-                item(Some(false), vec![paragraph("foo")]),
-                item(Some(true), vec![paragraph("bar")]),
-            ]
-        )]
+            vec![task(false, "foo"), task(true, "bar")],
+        )],
     );
 }
 
@@ -444,58 +252,43 @@ fn task_in_ordered_list() {
 
 #[test]
 fn list_inside_blockquote() {
-    let input = "> - foo\n> - bar";
-    assert_eq!(
-        parse_blocks(input),
-        vec![Block::BlockQuote {
-            blocks: vec![bullet_list(
-                b'-',
-                true,
-                vec![
-                    item(None, vec![paragraph("foo")]),
-                    item(None, vec![paragraph("bar")]),
-                ]
-            )],
-            blank_lines_before: vec![0],
-        }]
+    assert_blocks(
+        "> - foo\n> - bar",
+        &[quote(bullet(
+            b'-',
+            true,
+            vec![plain_item("foo"), plain_item("bar")],
+        ))],
     );
 }
 
 #[test]
 fn nested_bullet_list() {
-    let input = "- a\n  - b";
-    assert_eq!(
-        parse_blocks(input),
-        vec![bullet_list(
+    assert_blocks(
+        "- a\n  - b",
+        &[bullet(
             b'-',
             true,
             vec![item(
                 None,
-                vec![
-                    paragraph("a"),
-                    bullet_list(b'-', true, vec![item(None, vec![paragraph("b")])]),
-                ]
-            )]
-        )]
+                vec![paragraph("a"), bullet(b'-', true, vec![plain_item("b")])],
+            )],
+        )],
     );
 }
 
 #[test]
 fn nested_task_lists() {
-    let input = "- [ ] a\n  - [x] b";
-    assert_eq!(
-        parse_blocks(input),
-        vec![bullet_list(
+    assert_blocks(
+        "- [ ] a\n  - [x] b",
+        &[bullet(
             b'-',
             true,
             vec![item(
                 Some(false),
-                vec![
-                    paragraph("a"),
-                    bullet_list(b'-', true, vec![item(Some(true), vec![paragraph("b")])]),
-                ]
-            )]
-        )]
+                vec![paragraph("a"), bullet(b'-', true, vec![task(true, "b")])],
+            )],
+        )],
     );
 }
 
@@ -511,9 +304,9 @@ fn nested_sibling_lists_do_not_lazy_continue_deeper_paragraphs() {
         "2. Outer second",
     );
 
-    assert_eq!(
-        parse_blocks(input),
-        vec![ordered_list(
+    assert_blocks(
+        input,
+        &[ordered(
             1,
             b'.',
             true,
@@ -522,7 +315,7 @@ fn nested_sibling_lists_do_not_lazy_continue_deeper_paragraphs() {
                     None,
                     vec![
                         paragraph("Ordered outer"),
-                        ordered_list(
+                        ordered(
                             1,
                             b'.',
                             true,
@@ -531,12 +324,12 @@ fn nested_sibling_lists_do_not_lazy_continue_deeper_paragraphs() {
                                     None,
                                     vec![
                                         paragraph("Ordered inner"),
-                                        bullet_list(
+                                        bullet(
                                             b'-',
                                             true,
                                             vec![
-                                                item(None, vec![paragraph("bullet leaf")]),
-                                                item(Some(false), vec![paragraph("task leaf")]),
+                                                plain_item("bullet leaf"),
+                                                task(false, "task leaf"),
                                             ],
                                         ),
                                     ],
@@ -545,107 +338,67 @@ fn nested_sibling_lists_do_not_lazy_continue_deeper_paragraphs() {
                                     None,
                                     vec![
                                         paragraph("Another inner"),
-                                        Block::BlockQuote {
-                                            blocks: vec![paragraph("Quote inside a list item.")],
-                                            blank_lines_before: vec![0],
-                                        },
+                                        quote(paragraph("Quote inside a list item.")),
                                     ],
                                 ),
                             ],
                         ),
                     ],
                 ),
-                item(None, vec![paragraph("Outer second")]),
+                plain_item("Outer second"),
             ],
-        )]
+        )],
     );
 }
 
 #[test]
 fn lazy_continuation_strips_matched_blockquote_marker() {
-    assert_eq!(
-        parse_blocks("> - item\n> still item"),
-        vec![Block::BlockQuote {
-            blocks: vec![bullet_list(
-                b'-',
-                true,
-                vec![item(None, vec![paragraph("item\nstill item")])],
-            )],
-            blank_lines_before: vec![0],
-        }]
+    assert_blocks(
+        "> - item\n> still item",
+        &[quote(bullet(
+            b'-',
+            true,
+            vec![plain_item("item\nstill item")],
+        ))],
     );
 }
 
 #[test]
 fn empty_list_marker_does_not_seed_softbreak() {
-    assert_eq!(
-        parse_blocks("-\n  text"),
-        vec![bullet_list(
-            b'-',
-            true,
-            vec![item(None, vec![paragraph("text")])],
-        )]
-    );
-    assert_eq!(
-        parse_blocks("1.\n   text"),
-        vec![ordered_list(
-            1,
-            b'.',
-            true,
-            vec![item(None, vec![paragraph("text")])],
-        )]
+    assert_blocks("-\n  text", &[bullet(b'-', true, vec![plain_item("text")])]);
+    assert_blocks(
+        "1.\n   text",
+        &[ordered(1, b'.', true, vec![plain_item("text")])],
     );
 }
 
 #[test]
 fn blank_inside_fenced_code_does_not_loosen_list() {
-    assert_eq!(
-        parse_blocks("- ```\n  a\n\n  b\n  ```"),
-        vec![bullet_list(
+    assert_blocks(
+        "- ```\n  a\n\n  b\n  ```",
+        &[bullet(
             b'-',
             true,
-            vec![item(
-                None,
-                vec![Block::CodeBlock {
-                    kind: CodeBlockKind::Fenced,
-                    info: String::new(),
-                    content: "a\n\nb\n".to_string(),
-                }],
-            )],
-        )]
+            vec![item(None, vec![fenced("", "a\n\nb\n")])],
+        )],
     );
 }
 
 #[test]
 fn blank_after_nested_list_only_loosens_outer_list() {
     let parsed = parse_blocks("- a\n  - b\n\n  c");
-    let [
-        Block::List {
-            tight: outer_tight,
-            items,
-            ..
-        },
-    ] = parsed.as_slice()
-    else {
+    let [Block::List { tight, items, .. }] = parsed.as_slice() else {
         panic!("expected one outer list, got {parsed:?}");
     };
-    assert!(!outer_tight);
+    assert!(!tight);
     let [outer_item] = items.as_slice() else {
         panic!("expected one outer item, got {items:?}");
     };
-    let Some(Block::List {
-        tight: inner_tight, ..
-    }) = outer_item
-        .blocks
-        .iter()
-        .find(|block| matches!(block, Block::List { .. }))
-    else {
-        panic!(
-            "expected nested list in outer item, got {:?}",
-            outer_item.blocks
-        );
-    };
-    assert!(*inner_tight);
+    let tight = outer_item.blocks.iter().find_map(|block| match block {
+        Block::List { tight, .. } => Some(*tight),
+        _ => None,
+    });
+    assert!(tight.expect("expected nested list in outer item"));
 }
 
 #[test]

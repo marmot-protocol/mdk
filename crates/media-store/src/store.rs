@@ -52,8 +52,8 @@ use zeroize::Zeroizing;
 
 use crate::catalog::{
     CatalogError, CatalogResult, Category, CheckpointTarget, ExistingOutcome, FileId, FilePresence,
-    FileState, MediaCatalog, NewFile, PromoteTarget, PromotedOutcome, PublishTarget, ReadyOutcome,
-    StageTarget, StagedOutcome,
+    FileState, MediaCatalog, NewFile, PromoteTarget, PromotedOutcome, PublishTarget, ReadyFile,
+    ReadyOutcome, StageTarget, StagedOutcome,
 };
 use crate::error::{MediaError, MediaResult, io_error};
 use crate::format::{
@@ -644,36 +644,9 @@ impl<C: MediaCatalog> MediaStore<C> {
         let Some(row) = self.inner.catalog.staged_file(*id)? else {
             return Ok(None);
         };
-        let file = match fs_private::open_existing_regular_nofollow(
-            &self.path(id),
-            OpenOptions::new().read(true),
-        ) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                self.inner.mark_lost(id)?;
-                self.inner.ensure_open()?;
-                return Ok(None);
-            }
-            Err(error) => return Err(io_error(&error)),
-        };
-        let verified = MediaFileReader::open(file, &row.key, &id.0)
-            .map_err(MediaError::from)
-            .and_then(|reader| {
-                if reader.plaintext_bytes() == row.byte_len {
-                    Ok(reader)
-                } else {
-                    Err(MediaError::Corruption(
-                        "media file length differs from its row",
-                    ))
-                }
-            });
-        let reader = self.inner.lose_on_corruption(id, verified)?;
-        Ok(Some(MediaReader {
-            inner: self.inner.clone(),
-            id: *id,
-            reader,
-            position: 0,
-        }))
+        Ok(self
+            .open_row(id, &row)?
+            .map(|reader| self.reader(*id, reader)))
     }
 
     /// Step 1: the intent row, registered as in flight before it commits.
@@ -785,12 +758,18 @@ impl<C: MediaCatalog> MediaStore<C> {
     /// file; a ready row whose file is missing is marked lost first. The
     /// reader holds the file's key, so its reads need no catalog lookup.
     pub fn open_reader(&self, id: &FileId) -> MediaResult<Option<MediaReader<C>>> {
-        Ok(self.open_file_reader(id)?.map(|reader| MediaReader {
+        Ok(self
+            .open_file_reader(id)?
+            .map(|reader| self.reader(*id, reader)))
+    }
+
+    fn reader(&self, id: FileId, reader: MediaFileReader<File>) -> MediaReader<C> {
+        MediaReader {
             inner: self.inner.clone(),
-            id: *id,
+            id,
             reader,
             position: 0,
-        }))
+        }
     }
 
     /// Reads ready file `id` in full, authenticating every segment, and
@@ -837,6 +816,10 @@ impl<C: MediaCatalog> MediaStore<C> {
         let Some(row) = self.inner.catalog.ready_file(*id)? else {
             return Ok(None);
         };
+        self.open_row(id, &row)
+    }
+
+    fn open_row(&self, id: &FileId, row: &ReadyFile) -> MediaResult<Option<MediaFileReader<File>>> {
         let file = match fs_private::open_existing_regular_nofollow(
             &self.path(id),
             OpenOptions::new().read(true),
@@ -965,27 +948,26 @@ impl<C: MediaCatalog> MediaStore<C> {
                 _ => return Ok(false),
             }
         };
-        if let Err(error) = wire.append(bytes) {
-            if wire.truncate(offset).is_err() {
-                self.inner.sweep_owed.store(true, Ordering::Release);
-            }
-            return Err(error);
+        let result = wire
+            .append(bytes)
+            .and_then(|()| target.record(id, received).map_err(MediaError::from));
+        if !matches!(result, Ok(true)) && wire.truncate(offset).is_err() {
+            self.inner.sweep_owed.store(true, Ordering::Release);
         }
-        match target.record(id, received) {
-            Ok(true) => Ok(true),
-            Ok(false) => {
-                if wire.truncate(offset).is_err() {
-                    self.inner.sweep_owed.store(true, Ordering::Release);
-                }
-                Ok(false)
-            }
-            Err(error) => {
-                if wire.truncate(offset).is_err() {
-                    self.inner.sweep_owed.store(true, Ordering::Release);
-                }
-                Err(error.into())
-            }
+        result
+    }
+
+    fn open_checkpoint(&self, target: &dyn CheckpointTarget) -> MediaResult<Option<WireFile<C>>> {
+        let Some((id, received)) = target.current()? else {
+            return Ok(None);
+        };
+        let wire = self.open_wire(&id, received)?;
+        if wire.is_none()
+            && let Some(cleared) = target.clear()?
+        {
+            self.remove_wire(&cleared);
         }
+        Ok(wire)
     }
 
     /// Copies `target`'s recorded checkpoint into `out` and returns its
@@ -1000,13 +982,7 @@ impl<C: MediaCatalog> MediaStore<C> {
     ) -> MediaResult<Option<u64>> {
         self.inner.ensure_open()?;
         let _held = self.lock_checkpoint(target.key());
-        let Some((id, received)) = target.current()? else {
-            return Ok(None);
-        };
-        let Some(mut wire) = self.open_wire(&id, received)? else {
-            if let Some(cleared) = target.clear()? {
-                self.remove_wire(&cleared);
-            }
+        let Some(mut wire) = self.open_checkpoint(target)? else {
             return Ok(None);
         };
         wire.copy_to(out).map(Some)
@@ -1027,13 +1003,7 @@ impl<C: MediaCatalog> MediaStore<C> {
     ) -> MediaResult<Option<CheckpointReader<C>>> {
         self.inner.ensure_open()?;
         let _held = self.lock_checkpoint(target.key());
-        let Some((id, received)) = target.current()? else {
-            return Ok(None);
-        };
-        let Some(mut wire) = self.open_wire(&id, received)? else {
-            if let Some(cleared) = target.clear()? {
-                self.remove_wire(&cleared);
-            }
+        let Some(mut wire) = self.open_checkpoint(target)? else {
             return Ok(None);
         };
         wire.file

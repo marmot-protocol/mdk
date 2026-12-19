@@ -1,7 +1,6 @@
 use marmot_markdown::{AutolinkKind, Inline, LinkDestinationKind, NostrHrp};
 
-use crate::common;
-use common::{parse_inlines, t};
+use crate::common::{assert_inlines, assert_literal, parse_inlines, t};
 
 fn uri(url: &str) -> Inline {
     Inline::Autolink {
@@ -25,6 +24,19 @@ fn www(url: &str) -> Inline {
     }
 }
 
+#[track_caller]
+fn assert_bare_uri(before: &str, url: &str, after: &str) {
+    let mut expected = Vec::new();
+    if !before.is_empty() {
+        expected.push(t(before));
+    }
+    expected.push(uri(url));
+    if !after.is_empty() {
+        expected.push(t(after));
+    }
+    assert_eq!(parse_inlines(&format!("{before}{url}{after}")), expected);
+}
+
 // HTML is NOT parsed: tag-like sequences are literal text in both the
 // block pass (no HTML blocks) and the inline pass (no raw-HTML inline).
 // Only autolinks — `<scheme:body>` and `<email@host>` — get structured
@@ -34,54 +46,48 @@ fn www(url: &str) -> Inline {
 
 #[test]
 fn autolink_https() {
-    assert_eq!(
-        parse_inlines("x <https://example.com/path?q=1>"),
-        vec![t("x "), uri("https://example.com/path?q=1")]
+    assert_inlines(
+        "x <https://example.com/path?q=1>",
+        &[t("x "), uri("https://example.com/path?q=1")],
     );
 }
 
 #[test]
 fn autolink_http() {
-    assert_eq!(
-        parse_inlines("x <http://x>"),
-        vec![t("x "), uri("http://x")]
-    );
+    assert_inlines("x <http://x>", &[t("x "), uri("http://x")]);
 }
 
 #[test]
 fn autolink_with_surrounding_text() {
-    assert_eq!(
-        parse_inlines("see <http://x> please"),
-        vec![t("see "), uri("http://x"), t(" please")]
+    assert_inlines(
+        "see <http://x> please",
+        &[t("see "), uri("http://x"), t(" please")],
     );
 }
 
 #[test]
 fn autolink_scheme_too_short_rejected() {
     // Single-letter scheme is invalid; falls through to literal text.
-    assert_eq!(parse_inlines("x <a:b>"), vec![t("x <a:b>")]);
+    assert_literal("x <a:b>");
 }
 
 #[test]
 fn autolink_with_space_rejected() {
-    assert_eq!(parse_inlines("x <http://x y>"), vec![t("x <http://x y>")]);
+    assert_literal("x <http://x y>");
 }
 
 // ----- Email autolinks --------------------------------------------------
 
 #[test]
 fn email_simple() {
-    assert_eq!(
-        parse_inlines("x <a@b.com>"),
-        vec![t("x "), email("a@b.com")]
-    );
+    assert_inlines("x <a@b.com>", &[t("x "), email("a@b.com")]);
 }
 
 #[test]
 fn email_complex_local() {
-    assert_eq!(
-        parse_inlines("x <foo.bar+baz@example.co.uk>"),
-        vec![t("x "), email("foo.bar+baz@example.co.uk")]
+    assert_inlines(
+        "x <foo.bar+baz@example.co.uk>",
+        &[t("x "), email("foo.bar+baz@example.co.uk")],
     );
 }
 
@@ -89,35 +95,32 @@ fn email_complex_local() {
 
 #[test]
 fn html_open_tag_is_text() {
-    assert_eq!(parse_inlines("x <span>"), vec![t("x <span>")]);
+    assert_literal("x <span>");
 }
 
 #[test]
 fn html_close_tag_is_text() {
-    assert_eq!(parse_inlines("x </span>"), vec![t("x </span>")]);
+    assert_literal("x </span>");
 }
 
 #[test]
 fn html_self_closing_is_text() {
-    assert_eq!(parse_inlines("x <br/>"), vec![t("x <br/>")]);
+    assert_literal("x <br/>");
 }
 
 #[test]
 fn html_with_attributes_is_text() {
-    assert_eq!(
-        parse_inlines("x <a href=\"y\">"),
-        vec![t("x <a href=\"y\">")]
-    );
+    assert_literal("x <a href=\"y\">");
 }
 
 #[test]
 fn html_comment_is_text() {
-    assert_eq!(parse_inlines("x <!-- hi -->"), vec![t("x <!-- hi -->")]);
+    assert_literal("x <!-- hi -->");
 }
 
 #[test]
 fn lt_with_no_following_match_is_text() {
-    assert_eq!(parse_inlines("a < b"), vec![t("a < b")]);
+    assert_literal("a < b");
 }
 
 // ----- Priority --------------------------------------------------------
@@ -127,23 +130,23 @@ fn nostr_inside_uri_autolink_stays_text() {
     // The autolink wins; nostr scheme bytes inside `<...>` are part of the
     // URL, not a separate NostrUri token.
     let s = "x <nostr:nevent1qzqzqzqzqzqzqzqzqzqzqzqzqzqzqzqzqzqzqz>";
-    assert_eq!(parse_inlines(s), vec![t("x "), uri(&s[3..s.len() - 1])]);
+    assert_inlines(s, &[t("x "), uri(&s[3..s.len() - 1])]);
 }
 
 #[test]
 fn sensitive_uri_autolinks_are_preserved_and_classified() {
     for input in ["x <nostr:nsec1qqqqqq>", "x <web+nostr:nsec1qqqqqq>"] {
         let url = &input[3..input.len() - 1];
-        assert_eq!(
-            parse_inlines(input),
-            vec![
+        assert_inlines(
+            input,
+            &[
                 t("x "),
                 Inline::Autolink {
                     url: url.to_owned(),
                     kind: AutolinkKind::Uri,
                     classification: LinkDestinationKind::Sensitive,
                 },
-            ]
+            ],
         );
     }
 }
@@ -176,235 +179,165 @@ fn dangerous_uri_autolinks_are_preserved_and_classified() {
 
 #[test]
 fn bare_www() {
-    assert_eq!(
-        parse_inlines("www.example.com/path"),
-        vec![www("www.example.com/path")]
-    );
+    assert_inlines("www.example.com/path", &[www("www.example.com/path")]);
 }
 
 #[test]
 fn bare_www_strips_trailing_period() {
-    assert_eq!(
-        parse_inlines("See www.example.com/path."),
-        vec![t("See "), www("www.example.com/path"), t(".")]
+    assert_inlines(
+        "See www.example.com/path.",
+        &[t("See "), www("www.example.com/path"), t(".")],
     );
 }
 
 #[test]
 fn bare_https() {
-    assert_eq!(
-        parse_inlines("see https://example.com/path?q=1 ok"),
-        vec![t("see "), uri("https://example.com/path?q=1"), t(" ok"),]
-    );
+    assert_bare_uri("see ", "https://example.com/path?q=1", " ok");
 }
 
 #[test]
 fn bare_http() {
-    assert_eq!(
-        parse_inlines("http://example.com"),
-        vec![uri("http://example.com")]
-    );
+    assert_bare_uri("", "http://example.com", "");
 }
 
 #[test]
 fn bare_mailto() {
-    assert_eq!(
-        parse_inlines("ping mailto:foo@bar.com please"),
-        vec![t("ping "), uri("mailto:foo@bar.com"), t(" please")]
-    );
+    assert_bare_uri("ping ", "mailto:foo@bar.com", " please");
 }
 
 #[test]
 fn bare_tel() {
-    assert_eq!(
-        parse_inlines("call tel:+15551234567 now"),
-        vec![t("call "), uri("tel:+15551234567"), t(" now")]
-    );
+    assert_bare_uri("call ", "tel:+15551234567", " now");
 }
 
 #[test]
 fn bare_marmot() {
-    assert_eq!(
-        parse_inlines("open marmot://profile/npub1abc"),
-        vec![t("open "), uri("marmot://profile/npub1abc")]
-    );
+    assert_bare_uri("open ", "marmot://profile/npub1abc", "");
 }
 
 #[test]
 fn bare_whitenoise() {
-    assert_eq!(
-        parse_inlines("open whitenoise://group/abc"),
-        vec![t("open "), uri("whitenoise://group/abc")]
-    );
+    assert_bare_uri("open ", "whitenoise://group/abc", "");
 }
 
 #[test]
 fn bare_whitenoise_staging() {
-    assert_eq!(
-        parse_inlines("open whitenoise-staging://group/abc"),
-        vec![t("open "), uri("whitenoise-staging://group/abc")]
-    );
+    assert_bare_uri("open ", "whitenoise-staging://group/abc", "");
 }
 
 #[test]
 fn bare_wss() {
-    assert_eq!(
-        parse_inlines("relay wss://relay.example.com ok"),
-        vec![t("relay "), uri("wss://relay.example.com"), t(" ok")]
-    );
+    assert_bare_uri("relay ", "wss://relay.example.com", " ok");
 }
 
 #[test]
 fn bare_ws() {
-    assert_eq!(
-        parse_inlines("relay ws://relay.example.com ok"),
-        vec![t("relay "), uri("ws://relay.example.com"), t(" ok")]
-    );
+    assert_bare_uri("relay ", "ws://relay.example.com", " ok");
 }
 
 #[test]
 fn bare_wss_strips_trailing_period() {
-    assert_eq!(
-        parse_inlines("Visit wss://relay.example.com."),
-        vec![t("Visit "), uri("wss://relay.example.com"), t(".")]
-    );
+    assert_bare_uri("Visit ", "wss://relay.example.com", ".");
 }
 
 #[test]
 fn bare_ws_strips_trailing_period() {
-    assert_eq!(
-        parse_inlines("Visit ws://relay.example.com."),
-        vec![t("Visit "), uri("ws://relay.example.com"), t(".")]
-    );
+    assert_bare_uri("Visit ", "ws://relay.example.com", ".");
 }
 
 #[test]
 fn bare_websocket_urls_preserve_paths_and_queries() {
-    assert_eq!(
-        parse_inlines("wss://relay.example.com/path/to/relay?token=abc123&mode=fast"),
-        vec![uri(
-            "wss://relay.example.com/path/to/relay?token=abc123&mode=fast"
-        )]
+    assert_bare_uri(
+        "",
+        "wss://relay.example.com/path/to/relay?token=abc123&mode=fast",
+        "",
     );
-    assert_eq!(
-        parse_inlines("See ws://relay.example.com/path?relay=one."),
-        vec![
-            t("See "),
-            uri("ws://relay.example.com/path?relay=one"),
-            t("."),
-        ]
-    );
+    assert_bare_uri("See ", "ws://relay.example.com/path?relay=one", ".");
 }
 
 #[test]
 fn websocket_angle_autolinks_preserve_paths_and_queries() {
-    assert_eq!(
-        parse_inlines("<wss://relay.example.com/path?relay=one>"),
-        vec![uri("wss://relay.example.com/path?relay=one")]
+    assert_inlines(
+        "<wss://relay.example.com/path?relay=one>",
+        &[uri("wss://relay.example.com/path?relay=one")],
     );
-    assert_eq!(
-        parse_inlines("<ws://relay.example.com/path?relay=one>"),
-        vec![uri("ws://relay.example.com/path?relay=one")]
+    assert_inlines(
+        "<ws://relay.example.com/path?relay=one>",
+        &[uri("ws://relay.example.com/path?relay=one")],
     );
 }
 
 #[test]
 fn word_internal_wss_rejected() {
     // "xwss://" must not become a URL; the `w` is mid-word.
-    assert_eq!(
-        parse_inlines("xwss://relay.example.com"),
-        vec![t("xwss://relay.example.com")]
-    );
+    assert_literal("xwss://relay.example.com");
 }
 
 #[test]
 fn whitenoise_opaque_form_stays_text() {
     // Only the authority form (`whitenoise://`) is recognized as a URL.
     // Opaque `whitenoise:foo` (no `//`) is not a known shape and stays literal.
-    assert_eq!(parse_inlines("whitenoise:foo"), vec![t("whitenoise:foo")]);
+    assert_literal("whitenoise:foo");
 }
 
 #[test]
 fn marmot_opaque_form_stays_text() {
-    assert_eq!(parse_inlines("marmot:foo"), vec![t("marmot:foo")]);
+    assert_literal("marmot:foo");
 }
 
 #[test]
 fn bare_url_strips_trailing_period() {
-    assert_eq!(
-        parse_inlines("Visit https://example.com."),
-        vec![t("Visit "), uri("https://example.com"), t(".")]
-    );
+    assert_bare_uri("Visit ", "https://example.com", ".");
 }
 
 #[test]
 fn bare_url_strips_trailing_punct_cluster() {
-    assert_eq!(
-        parse_inlines("really?! https://example.com?!"),
-        vec![t("really?! "), uri("https://example.com"), t("?!")]
-    );
+    assert_bare_uri("really?! ", "https://example.com", "?!");
 }
 
 #[test]
 fn bare_url_paren_balanced_kept() {
     // Wikipedia-style: the URL contains `(` so the trailing `)` is part of it.
-    let s = "see https://en.wikipedia.org/wiki/Foo_(bar) ok";
-    assert_eq!(
-        parse_inlines(s),
-        vec![
-            t("see "),
-            uri("https://en.wikipedia.org/wiki/Foo_(bar)"),
-            t(" ok"),
-        ]
-    );
+    assert_bare_uri("see ", "https://en.wikipedia.org/wiki/Foo_(bar)", " ok");
 }
 
 #[test]
 fn bare_url_paren_unbalanced_stripped() {
     // Parenthesized prose: trailing `)` belongs to the sentence, not the URL.
-    assert_eq!(
-        parse_inlines("(see https://example.com)"),
-        vec![t("(see "), uri("https://example.com"), t(")")]
-    );
+    assert_bare_uri("(see ", "https://example.com", ")");
 }
 
 #[test]
 fn bare_url_inside_emphasis() {
     // The closing `*` must not be absorbed into the URL.
-    assert_eq!(
-        parse_inlines("*https://example.com*"),
-        vec![Inline::Emph(vec![uri("https://example.com")])]
+    assert_inlines(
+        "*https://example.com*",
+        &[Inline::Emph(vec![uri("https://example.com")])],
     );
 }
 
 #[test]
 fn word_internal_https_rejected() {
     // "xhttps://" must not become a URL; the `h` is mid-word.
-    assert_eq!(
-        parse_inlines("xhttps://example.com"),
-        vec![t("xhttps://example.com")]
-    );
+    assert_literal("xhttps://example.com");
 }
 
 #[test]
 fn bare_url_at_start_of_line() {
-    assert_eq!(
-        parse_inlines("https://example.com is the site"),
-        vec![uri("https://example.com"), t(" is the site")]
-    );
+    assert_bare_uri("", "https://example.com", " is the site");
 }
 
 #[test]
 fn multiple_bare_urls() {
-    assert_eq!(
-        parse_inlines("a https://x.com b mailto:y@z.io c"),
-        vec![
+    assert_inlines(
+        "a https://x.com b mailto:y@z.io c",
+        &[
             t("a "),
             uri("https://x.com"),
             t(" b "),
             uri("mailto:y@z.io"),
             t(" c"),
-        ]
+        ],
     );
 }
 
@@ -412,22 +345,16 @@ fn multiple_bare_urls() {
 fn non_url_h_t_m_w_bytes_stay_text() {
     // Stress the bulk-scan tripwire: lots of h/m/t/w in prose with no URL.
     let s = "the warmth of his methods matters with whitespace";
-    assert_eq!(parse_inlines(s), vec![t(s)]);
+    assert_literal(s);
 }
 
 #[test]
 fn malformed_scheme_falls_through_to_text() {
     // "http:/x" — single slash, not a recognized prefix; stays literal.
-    assert_eq!(parse_inlines("http:/x"), vec![t("http:/x")]);
-    assert_eq!(
-        parse_inlines("ws:/relay.example.com"),
-        vec![t("ws:/relay.example.com")]
-    );
-    assert_eq!(
-        parse_inlines("wss:relay.example.com"),
-        vec![t("wss:relay.example.com")]
-    );
-    assert_eq!(parse_inlines("wss://"), vec![t("wss://")]);
+    assert_literal("http:/x");
+    assert_literal("ws:/relay.example.com");
+    assert_literal("wss:relay.example.com");
+    assert_literal("wss://");
 }
 
 #[test]
@@ -448,21 +375,12 @@ fn bare_nostr_uri_still_structured() {
 fn malformed_bare_nostr_stays_text() {
     // Per the documented design: `nostr:` without valid bech32 does NOT fall
     // back to a generic bare-URL autolink — it stays literal.
-    assert_eq!(parse_inlines("nostr:foo"), vec![t("nostr:foo")]);
+    assert_literal("nostr:foo");
 }
 
 #[test]
 fn bare_url_stops_at_unmatched_closing_bracket_but_keeps_balanced_brackets() {
-    assert_eq!(
-        parse_inlines("[https://example.com]"),
-        vec![t("["), uri("https://example.com"), t("]")]
-    );
-    assert_eq!(
-        parse_inlines("https://[::1]:8080/path"),
-        vec![uri("https://[::1]:8080/path")]
-    );
-    assert_eq!(
-        parse_inlines("https://example.com/search?a[0]=1]"),
-        vec![uri("https://example.com/search?a[0]=1"), t("]")]
-    );
+    assert_bare_uri("[", "https://example.com", "]");
+    assert_bare_uri("", "https://[::1]:8080/path", "");
+    assert_bare_uri("", "https://example.com/search?a[0]=1", "]");
 }

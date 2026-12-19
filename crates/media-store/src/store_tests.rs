@@ -103,9 +103,9 @@ fn fixture() -> (MemoryHarness, MediaStore<MemoryCatalog>) {
     (harness, store)
 }
 
-fn publish(
+fn publish<C: MediaCatalog>(
     harness: &MemoryHarness,
-    store: &MediaStore<MemoryCatalog>,
+    store: &MediaStore<C>,
     slot: u32,
     body: &[u8],
     declared: u64,
@@ -123,11 +123,16 @@ fn publish(
     )
 }
 
-fn published(harness: &MemoryHarness, store: &MediaStore<MemoryCatalog>, body: &[u8]) -> FileId {
+fn published<C: MediaCatalog>(
+    harness: &MemoryHarness,
+    store: &MediaStore<C>,
+    slot: u32,
+    body: &[u8],
+) -> FileId {
     match publish(
         harness,
         store,
-        0,
+        slot,
         body,
         body.len() as u64,
         digest(body),
@@ -154,7 +159,7 @@ fn files(root: &std::path::Path) -> usize {
 fn file_names_reveal_nothing_and_bytes_are_encrypted() {
     let (harness, store) = fixture();
     let content: Vec<u8> = (0..70_000_u32).map(|i| (i % 251) as u8).collect();
-    let id = published(&harness, &store, &content);
+    let id = published(&harness, &store, 0, &content);
     let path = store.path(&id);
     assert_eq!(
         path.file_name().unwrap().to_str().unwrap(),
@@ -173,7 +178,7 @@ fn file_names_reveal_nothing_and_bytes_are_encrypted() {
 fn media_directories_and_files_are_private_at_creation() {
     use std::os::unix::fs::PermissionsExt;
     let (harness, store) = fixture();
-    let id = published(&harness, &store, b"private");
+    let id = published(&harness, &store, 0, b"private");
     let mode =
         |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(&harness.root()), 0o700);
@@ -188,48 +193,21 @@ fn rejected_bodies_leave_no_row_and_no_file() {
     let mut wrong = content.clone();
     wrong[5] ^= 1;
     let len = content.len() as u64;
-    assert!(matches!(
-        publish(&harness, &store, 0, &wrong, len, digest(&content), &|| {
-            false
-        }),
-        Err(MediaError::InvalidBody(_))
-    ));
-    assert!(matches!(
-        publish(
-            &harness,
-            &store,
-            0,
-            &content,
-            len - 1,
-            digest(&content),
-            &|| false
-        ),
-        Err(MediaError::InvalidBody(_))
-    ));
-    assert!(matches!(
-        publish(
-            &harness,
-            &store,
-            0,
-            &content[..10],
-            len,
-            digest(&content),
-            &|| false
-        ),
-        Err(MediaError::InvalidBody(_))
-    ));
-    assert!(matches!(
-        publish(
-            &harness,
-            &store,
-            0,
-            &content,
-            len,
-            digest(&content),
-            &|| true
-        ),
+    let expected = digest(&content);
+    for (body, declared) in [
+        (&wrong[..], len),
+        (&content[..], len - 1),
+        (&content[..10], len),
+    ] {
+        assert!(matches!(
+            publish(&harness, &store, 0, body, declared, expected, &|| false),
+            Err(MediaError::InvalidBody(_))
+        ));
+    }
+    assert_eq!(
+        publish(&harness, &store, 0, &content, len, expected, &|| true),
         Err(MediaError::Cancelled)
-    ));
+    );
     assert!(harness.catalog.page(None, 10).unwrap().is_empty());
     assert_eq!(files(&harness.root()), 0);
 }
@@ -238,7 +216,7 @@ fn rejected_bodies_leave_no_row_and_no_file() {
 fn closing_the_store_or_its_catalog_stops_all_media_io() {
     for close_catalog in [false, true] {
         let (harness, store) = fixture();
-        let id = published(&harness, &store, b"kept");
+        let id = published(&harness, &store, 0, b"kept");
         let mut reader = store.open_reader(&id).unwrap().unwrap();
         let mut window = [0; 4];
         assert_eq!(reader.read_at(0, &mut window).unwrap(), 4);
@@ -316,31 +294,42 @@ fn the_sweep_bounds_its_work_inside_a_single_shard() {
     assert_eq!(files(&harness.root()), 1);
 }
 
+fn sweep_counts(store: &MediaStore<MemoryCatalog>, limit: usize) -> SweepReport {
+    let mut totals = SweepReport::default();
+    loop {
+        let batch = store.sweep(limit).unwrap();
+        totals.rows_checked += batch.rows_checked;
+        totals.files_checked += batch.files_checked;
+        totals.pending_removed += batch.pending_removed;
+        totals.staged_released += batch.staged_released;
+        totals.orphans_unlinked += batch.orphans_unlinked;
+        totals.wire_tails_trimmed += batch.wire_tails_trimmed;
+        totals.lost_marked += batch.lost_marked;
+        if batch.complete {
+            totals.complete = true;
+            return totals;
+        }
+    }
+}
+
 #[test]
 fn the_sweep_ignores_names_it_did_not_create() {
     let (harness, store) = fixture();
-    let id = published(&harness, &store, b"kept");
+    let id = published(&harness, &store, 0, b"kept");
     let shard = store.path(&id).parent().unwrap().to_path_buf();
     std::fs::write(shard.join("notes.txt"), b"foreign").unwrap();
     // A valid id in the wrong shard is not this store's file either.
     let misplaced = if id.as_bytes()[0] == 0 { "01" } else { "00" };
     std::fs::write(shard.join(format!("{misplaced}{}", "0".repeat(30))), b"x").unwrap();
-    let mut orphans = 0;
-    loop {
-        let batch = store.sweep(10).unwrap();
-        orphans += batch.orphans_unlinked;
-        if batch.complete {
-            break;
-        }
-    }
-    assert_eq!(orphans, 0);
+    assert_eq!(sweep_counts(&store, 10).orphans_unlinked, 0);
     assert_eq!(files(&harness.root()), 3);
 }
 
 #[test]
 fn a_corrupted_file_fails_verification_instead_of_returning_bytes() {
     let (harness, store) = fixture();
-    let id = published(&harness, &store, &vec![5; 1_000]);
+    let content = vec![5; 1_000];
+    let id = published(&harness, &store, 0, &content);
     let path = store.path(&id);
     let mut bytes = std::fs::read(&path).unwrap();
     let last = bytes.len() - 1;
@@ -353,21 +342,7 @@ fn a_corrupted_file_fails_verification_instead_of_returning_bytes() {
     // A file that fails verification can never be read: its row is lost, so
     // reuse no longer attaches it and the same bytes publish a new file.
     assert_eq!(store.file_state(&id).unwrap(), Some(FileState::Lost));
-    let content = vec![5; 1_000];
-    let fresh = match publish(
-        &harness,
-        &store,
-        1,
-        &content,
-        1_000,
-        digest(&content),
-        &|| false,
-    )
-    .unwrap()
-    {
-        PublishOutcome::Published(fresh) => fresh,
-        other => panic!("expected a new file, got {other:?}"),
-    };
+    let fresh = published(&harness, &store, 1, &content);
     assert_ne!(fresh, id);
 
     // A length that does not match the row is corruption too.
@@ -383,7 +358,7 @@ fn a_corrupted_file_fails_verification_instead_of_returning_bytes() {
 fn verify_authenticates_the_whole_file_and_loses_one_that_fails() {
     let (harness, store) = fixture();
     let body: Vec<u8> = (0..200_000_u32).map(|i| i as u8).collect();
-    let id = published(&harness, &store, &body);
+    let id = published(&harness, &store, 0, &body);
     assert!(store.verify(&id, &digest(&body)).unwrap());
     assert!(
         !store.verify(&id, &[0; 32]).unwrap(),
@@ -393,7 +368,7 @@ fn verify_authenticates_the_whole_file_and_loses_one_that_fails() {
 
     // Damaged ciphertext past the header keeps the length, so the file still
     // opens; only reading it all finds the damage.
-    let id = published(&harness, &store, &body);
+    let id = published(&harness, &store, 0, &body);
     let path = store.path(&id);
     let mut bytes = std::fs::read(&path).unwrap();
     let last = bytes.len() - 1;
@@ -409,7 +384,7 @@ fn verify_authenticates_the_whole_file_and_loses_one_that_fails() {
 fn consecutive_reads_reuse_one_cached_reader_and_key() {
     let (harness, store) = fixture();
     let content: Vec<u8> = (0..3_000_000_u32).map(|i| (i % 253) as u8).collect();
-    let id = published(&harness, &store, &content);
+    let id = published(&harness, &store, 0, &content);
     let mut out = Vec::new();
     let mut window = vec![0; 1024 * 1024];
     while let Some(read) = store.read_at(&id, out.len() as u64, &mut window).unwrap() {
@@ -430,7 +405,7 @@ fn consecutive_reads_reuse_one_cached_reader_and_key() {
     store.unlink_released(&[id]);
     assert_eq!(store.read_at(&id, 0, &mut window).unwrap(), None);
     // Closing drops the cache and refuses reads.
-    let other = published(&harness, &store, &content[..10]);
+    let other = published(&harness, &store, 0, &content[..10]);
     assert_eq!(store.read_at(&other, 0, &mut window).unwrap(), Some(10));
     store.close();
     assert_eq!(
@@ -533,10 +508,7 @@ fn refused_or_failed_records_cut_their_appended_bytes_off() {
         let hooked = Hooked::new(catalog.checkpoint(0), record);
         assert_eq!(store.checkpoint_append(&hooked, 3, b"defg"), expected);
         assert_eq!(wire_len(&store, catalog, 0), 3);
-        assert_eq!(
-            restored(&store, &catalog.checkpoint(0)).unwrap(),
-            b"abc".to_vec()
-        );
+        assert_eq!(restored(&store, &catalog.checkpoint(0)).unwrap(), b"abc");
     }
 }
 
@@ -565,7 +537,7 @@ fn a_short_write_is_cut_off_and_reports_a_full_disk() {
     assert_eq!(wire_len(&store, catalog, 0), 3);
     store.simulate_full_wire_for_test(false);
     assert!(store.checkpoint_append(&target, 3, b"defg").unwrap());
-    assert_eq!(restored(&store, &target).unwrap(), b"abcdefg".to_vec());
+    assert_eq!(restored(&store, &target).unwrap(), b"abcdefg");
 }
 
 #[test]
@@ -629,10 +601,7 @@ fn a_stale_checkpoint_operation_finishes_before_a_newer_one_starts() {
     );
     assert_eq!(stale_result, Ok(false));
     assert_eq!(newer_result, Ok(true));
-    assert_eq!(
-        restored(&store, &catalog.checkpoint(0)).unwrap(),
-        b"abcnew".to_vec()
-    );
+    assert_eq!(restored(&store, &catalog.checkpoint(0)).unwrap(), b"abcnew");
 }
 
 /// A sweep that runs while an append's bytes are synced but not yet recorded
@@ -648,27 +617,20 @@ fn the_sweep_leaves_an_unrecorded_append_in_flight_alone() {
     );
     let hooked = Hooked::new(catalog.checkpoint(0), Record::Pass);
     let sweeper = store.clone();
-    *hooked.before_record.lock().unwrap() =
-        Some(Box::new(
-            move || {
-                while !sweeper.sweep(64).unwrap().complete {}
-            },
-        ));
+    *hooked.before_record.lock().unwrap() = Some(Box::new(move || {
+        sweep_counts(&sweeper, 64);
+    }));
     assert!(store.checkpoint_append(&hooked, 3, b"def").unwrap());
-    assert_eq!(
-        restored(&store, &catalog.checkpoint(0)).unwrap(),
-        b"abcdef".to_vec()
-    );
+    assert_eq!(restored(&store, &catalog.checkpoint(0)).unwrap(), b"abcdef");
 }
 
 fn stage_body(
     store: &MediaStore<MemoryCatalog>,
-    catalog: &MemoryCatalog,
     slot: u32,
     content: &[u8],
 ) -> MediaResult<StageOutcome> {
     store.stage(
-        &catalog.stage_target(slot),
+        &store.catalog().stage_target(slot),
         Category::Retained,
         &mut Cursor::new(content),
         content.len() as u64,
@@ -677,15 +639,20 @@ fn stage_body(
     )
 }
 
+fn staged(store: &MediaStore<MemoryCatalog>, slot: u32, content: &[u8]) -> FileId {
+    match stage_body(store, slot, content).unwrap() {
+        StageOutcome::Staged { id, .. } => id,
+        other => panic!("expected a staged file, got {other:?}"),
+    }
+}
+
 /// A promotion the domain refuses (the slot was removed) attaches nothing
 /// and keeps the staged file for its owner.
 #[test]
 fn a_refused_promotion_keeps_the_staged_file() {
     let (harness, store) = fixture();
     let catalog = &harness.catalog;
-    let StageOutcome::Staged { id, .. } = stage_body(&store, catalog, 0, b"kept").unwrap() else {
-        panic!("staged");
-    };
+    let id = staged(&store, 0, b"kept");
     catalog.supersede(0);
     assert_eq!(
         store.promote(&catalog.promote_target(0), id).unwrap(),
@@ -701,10 +668,7 @@ fn a_failed_stage_leaves_nothing() {
     let (harness, store) = fixture();
     let catalog = &harness.catalog;
     store.simulate_full_disk_for_test(true);
-    assert_eq!(
-        stage_body(&store, catalog, 0, b"full"),
-        Err(MediaError::Capacity)
-    );
+    assert_eq!(stage_body(&store, 0, b"full"), Err(MediaError::Capacity));
     store.simulate_full_disk_for_test(false);
     assert_eq!(
         store.stage(
@@ -724,12 +688,8 @@ fn a_failed_stage_leaves_nothing() {
 /// A staged reader, like a ready one, refuses reads once the store closes.
 #[test]
 fn closing_the_store_stops_staged_reads() {
-    let (harness, store) = fixture();
-    let StageOutcome::Staged { id, .. } =
-        stage_body(&store, &harness.catalog, 0, &[7; 200_000]).unwrap()
-    else {
-        panic!("staged");
-    };
+    let (_harness, store) = fixture();
+    let id = staged(&store, 0, &[7; 200_000]);
     let mut reader = store.open_staged_reader(&id).unwrap().unwrap();
     let mut first = [0; 10];
     reader.read_exact(&mut first).unwrap();
@@ -782,15 +742,7 @@ fn dual_checkpoint_readers_keep_wire_file_in_flight_until_last_handle_drops() {
         store.wire_path(&id).exists(),
         "wire file must stay on disk while a second reader is in flight"
     );
-    let mut swept_orphans = 0;
-    loop {
-        let batch = store.sweep(64).unwrap();
-        swept_orphans += batch.orphans_unlinked;
-        if batch.complete {
-            break;
-        }
-    }
-    assert_eq!(swept_orphans, 0);
+    assert_eq!(sweep_counts(&store, 64).orphans_unlinked, 0);
     assert!(store.wire_path(&id).exists());
 
     let mut bytes = Vec::new();
@@ -803,11 +755,64 @@ fn dual_checkpoint_readers_keep_wire_file_in_flight_until_last_handle_drops() {
     );
 }
 
+struct HookCatalog {
+    inner: MemoryCatalog,
+    on_ready_file: Mutex<Option<Hook>>,
+    on_mark_lost: Mutex<Option<Hook>>,
+}
+
+impl MediaCatalog for HookCatalog {
+    fn is_closed(&self) -> bool {
+        self.inner.is_closed()
+    }
+    fn insert_pending(&self, file: &NewFile) -> CatalogResult<()> {
+        self.inner.insert_pending(file)
+    }
+    fn abandon_pending(&self, id: FileId) -> CatalogResult<bool> {
+        self.inner.abandon_pending(id)
+    }
+    fn ready_file(&self, id: FileId) -> CatalogResult<Option<crate::catalog::ReadyFile>> {
+        let row = self.inner.ready_file(id)?;
+        run(&self.on_ready_file);
+        Ok(row)
+    }
+    fn file_state(&self, id: FileId) -> CatalogResult<Option<FileState>> {
+        self.inner.file_state(id)
+    }
+    fn mark_lost(&self, id: FileId) -> CatalogResult<bool> {
+        run(&self.on_mark_lost);
+        self.inner.mark_lost(id)
+    }
+    fn page(&self, after: Option<FileId>, limit: usize) -> CatalogResult<Vec<(FileId, FileState)>> {
+        self.inner.page(after, limit)
+    }
+    fn wire_partial_received(&self, id: FileId) -> CatalogResult<Option<u64>> {
+        self.inner.wire_partial_received(id)
+    }
+    fn staged_file(&self, id: FileId) -> CatalogResult<Option<crate::catalog::ReadyFile>> {
+        self.inner.staged_file(id)
+    }
+    fn abandon_unowned_staged(&self, id: FileId) -> CatalogResult<bool> {
+        self.inner.abandon_unowned_staged(id)
+    }
+}
+
+fn hook_fixture() -> (MemoryHarness, MediaStore<HookCatalog>) {
+    let harness = MemoryHarness::new();
+    let catalog = HookCatalog {
+        inner: harness.catalog(),
+        on_ready_file: Mutex::new(None),
+        on_mark_lost: Mutex::new(None),
+    };
+    let store = MediaStore::new(harness.root(), catalog);
+    (harness, store)
+}
+
 #[test]
 fn read_at_does_not_resurrect_revoked_reader_and_not_found_evicts_cache() {
     // Part 1: open_file_reader hitting NotFound must evict any cached reader.
     let (harness, store) = fixture();
-    let id = published(&harness, &store, b"cached-body");
+    let id = published(&harness, &store, 0, b"cached-body");
     let mut out = [0; 11];
     assert_eq!(store.read_at(&id, 0, &mut out).unwrap(), Some(11));
     assert_eq!(&out, b"cached-body");
@@ -822,81 +827,13 @@ fn read_at_does_not_resurrect_revoked_reader_and_not_found_evicts_cache() {
 
     // Part 2: a revocation happening while read_at is in flight outside the
     // reader cache lock must prevent read_at from re-inserting the reader.
-    #[derive(Clone)]
-    struct RevokingCatalog {
-        inner: MemoryCatalog,
-        on_ready_file: Arc<Mutex<Option<Hook>>>,
-    }
-
-    impl MediaCatalog for RevokingCatalog {
-        fn is_closed(&self) -> bool {
-            self.inner.is_closed()
-        }
-        fn insert_pending(&self, file: &NewFile) -> CatalogResult<()> {
-            self.inner.insert_pending(file)
-        }
-        fn abandon_pending(&self, id: FileId) -> CatalogResult<bool> {
-            self.inner.abandon_pending(id)
-        }
-        fn ready_file(&self, id: FileId) -> CatalogResult<Option<crate::catalog::ReadyFile>> {
-            let row = self.inner.ready_file(id)?;
-            if let Some(hook) = self.on_ready_file.lock().unwrap().take() {
-                hook();
-            }
-            Ok(row)
-        }
-        fn file_state(&self, id: FileId) -> CatalogResult<Option<FileState>> {
-            self.inner.file_state(id)
-        }
-        fn mark_lost(&self, id: FileId) -> CatalogResult<bool> {
-            self.inner.mark_lost(id)
-        }
-        fn page(
-            &self,
-            after: Option<FileId>,
-            limit: usize,
-        ) -> CatalogResult<Vec<(FileId, FileState)>> {
-            self.inner.page(after, limit)
-        }
-        fn wire_partial_received(&self, id: FileId) -> CatalogResult<Option<u64>> {
-            self.inner.wire_partial_received(id)
-        }
-        fn staged_file(&self, id: FileId) -> CatalogResult<Option<crate::catalog::ReadyFile>> {
-            self.inner.staged_file(id)
-        }
-        fn abandon_unowned_staged(&self, id: FileId) -> CatalogResult<bool> {
-            self.inner.abandon_unowned_staged(id)
-        }
-    }
-
-    let dir = tempfile::tempdir().unwrap();
-    let inner = MemoryCatalog::default();
-    let hook = Arc::new(Mutex::new(None));
-    let catalog = RevokingCatalog {
-        inner: inner.clone(),
-        on_ready_file: Arc::clone(&hook),
-    };
-    let store = MediaStore::new(dir.path().join(MEDIA_DIRECTORY), catalog);
-    let body = b"revoked-mid-read";
-    let PublishOutcome::Published(id) = store
-        .publish(
-            &inner.target(0),
-            Category::Retained,
-            &mut Cursor::new(body.as_slice()),
-            body.len() as u64,
-            digest(body),
-            NOW,
-            &|| false,
-        )
-        .unwrap()
-    else {
-        panic!("expected published file");
-    };
+    let (harness, store) = hook_fixture();
+    let id = published(&harness, &store, 0, b"revoked-mid-read");
 
     // Simulate release/revocation firing while read_at holds no cache lock.
     let store_for_hook = store.clone();
-    let inner_for_hook = inner.clone();
-    *hook.lock().unwrap() = Some(Box::new(move || {
+    let inner_for_hook = harness.catalog();
+    *store.catalog().on_ready_file.lock().unwrap() = Some(Box::new(move || {
         inner_for_hook.delete_row(id);
         store_for_hook.forget_reader(&id);
     }));
@@ -912,32 +849,30 @@ fn read_at_does_not_resurrect_revoked_reader_and_not_found_evicts_cache() {
 }
 
 #[cfg(unix)]
+fn replace_with_symlink(path: PathBuf, victim: &std::path::Path) {
+    std::fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(victim, path).unwrap();
+}
+
+#[cfg(unix)]
 #[test]
 fn reopen_paths_refuse_symlinks_without_modifying_victim() {
-    use std::os::unix::fs::symlink;
-
     let (harness, store) = fixture();
     let victim = harness.dir.path().join("victim.bin");
     let victim_bytes = vec![0xab; 4096];
     std::fs::write(&victim, &victim_bytes).unwrap();
 
     // 1. open_file_reader refuses a symlinked ready file.
-    let ready_id = published(&harness, &store, b"ready-body");
-    std::fs::remove_file(store.path(&ready_id)).unwrap();
-    symlink(&victim, store.path(&ready_id)).unwrap();
+    let ready_id = published(&harness, &store, 0, b"ready-body");
+    replace_with_symlink(store.path(&ready_id), &victim);
     assert!(matches!(
         store.open_reader(&ready_id),
         Err(MediaError::Io(_))
     ));
 
     // 2. open_staged_reader refuses a symlinked staged file.
-    let StageOutcome::Staged { id: staged_id, .. } =
-        stage_body(&store, &harness.catalog, 0, b"staged-body").unwrap()
-    else {
-        panic!("staged");
-    };
-    std::fs::remove_file(store.path(&staged_id)).unwrap();
-    symlink(&victim, store.path(&staged_id)).unwrap();
+    let staged_id = staged(&store, 0, b"staged-body");
+    replace_with_symlink(store.path(&staged_id), &victim);
     assert!(matches!(
         store.open_staged_reader(&staged_id),
         Err(MediaError::Io(_))
@@ -949,8 +884,7 @@ fn reopen_paths_refuse_symlinks_without_modifying_victim() {
     let target = harness.catalog.checkpoint(0);
     assert!(store.checkpoint_append(&target, 0, b"head").unwrap());
     let (wire_id, _) = target.current().unwrap().unwrap();
-    std::fs::remove_file(store.wire_path(&wire_id)).unwrap();
-    symlink(&victim, store.wire_path(&wire_id)).unwrap();
+    replace_with_symlink(store.wire_path(&wire_id), &victim);
 
     assert!(!store.checkpoint_append(&target, 4, b"tail").unwrap());
     assert!(!trim_wire(&store.wire_path(&wire_id), 4).unwrap());
@@ -962,8 +896,7 @@ fn reopen_paths_refuse_symlinks_without_modifying_victim() {
 
     assert!(store.checkpoint_append(&target, 0, b"head").unwrap());
     let (wire_id2, _) = target.current().unwrap().unwrap();
-    std::fs::remove_file(store.wire_path(&wire_id2)).unwrap();
-    symlink(&victim, store.wire_path(&wire_id2)).unwrap();
+    replace_with_symlink(store.wire_path(&wire_id2), &victim);
     assert!(store.checkpoint_reader(&target).unwrap().is_none());
     assert_eq!(target.current().unwrap(), None);
 
@@ -998,68 +931,30 @@ fn wire_append_rejects_length_overflow_without_modifying_file() {
 #[cfg(unix)]
 #[test]
 fn sweep_rows_marks_non_regular_and_truncated_files_lost() {
-    use std::os::unix::fs::symlink;
-
     let (harness, store) = fixture();
     let victim = harness.dir.path().join("outside.bin");
     std::fs::write(&victim, vec![0x55; 128]).unwrap();
 
     // Ready file replaced with a symlink.
-    let linked_ready = published(&harness, &store, b"ready-link");
+    let linked_ready = published(&harness, &store, 0, b"ready-link");
     assert_eq!(
         store.read_at(&linked_ready, 0, &mut [0; 4]).unwrap(),
         Some(4)
     );
-    std::fs::remove_file(store.path(&linked_ready)).unwrap();
-    symlink(&victim, store.path(&linked_ready)).unwrap();
+    replace_with_symlink(store.path(&linked_ready), &victim);
 
     // Ready file truncated below a valid header + tag (distinct slot so slot 0 stays referenced).
-    let short_body = b"ready-short";
-    let PublishOutcome::Published(truncated_ready) = publish(
-        &harness,
-        &store,
-        1,
-        short_body,
-        short_body.len() as u64,
-        digest(short_body),
-        &|| false,
-    )
-    .unwrap() else {
-        panic!("expected published file");
-    };
+    let truncated_ready = published(&harness, &store, 1, b"ready-short");
     std::fs::write(store.path(&truncated_ready), b"short").unwrap();
 
     // Owned staged file replaced with a symlink.
-    let StageOutcome::Staged {
-        id: linked_staged, ..
-    } = stage_body(&store, &harness.catalog, 2, b"staged-link").unwrap()
-    else {
-        panic!("staged");
-    };
-    std::fs::remove_file(store.path(&linked_staged)).unwrap();
-    symlink(&victim, store.path(&linked_staged)).unwrap();
+    let linked_staged = staged(&store, 2, b"staged-link");
+    replace_with_symlink(store.path(&linked_staged), &victim);
 
-    let mut lost = 0;
-    loop {
-        let batch = store.sweep(64).unwrap();
-        lost += batch.lost_marked;
-        if batch.complete {
-            break;
-        }
+    assert_eq!(sweep_counts(&store, 64).lost_marked, 3);
+    for id in [linked_ready, truncated_ready, linked_staged] {
+        assert_eq!(store.file_state(&id).unwrap(), Some(FileState::Lost));
     }
-    assert_eq!(lost, 3);
-    assert_eq!(
-        store.file_state(&linked_ready).unwrap(),
-        Some(FileState::Lost)
-    );
-    assert_eq!(
-        store.file_state(&truncated_ready).unwrap(),
-        Some(FileState::Lost)
-    );
-    assert_eq!(
-        store.file_state(&linked_staged).unwrap(),
-        Some(FileState::Lost)
-    );
     assert_eq!(
         store.read_at(&linked_ready, 0, &mut [0; 4]).unwrap(),
         None,
@@ -1070,91 +965,13 @@ fn sweep_rows_marks_non_regular_and_truncated_files_lost() {
 
 #[test]
 fn read_at_does_not_cache_lost_reader_from_mark_lost_window() {
-    #[derive(Clone)]
-    struct MarkLostHookCatalog {
-        inner: MemoryCatalog,
-        on_ready_file: Arc<Mutex<Option<Hook>>>,
-        on_mark_lost: Arc<Mutex<Option<Hook>>>,
-    }
-
-    impl MediaCatalog for MarkLostHookCatalog {
-        fn is_closed(&self) -> bool {
-            self.inner.is_closed()
-        }
-        fn insert_pending(&self, file: &NewFile) -> CatalogResult<()> {
-            self.inner.insert_pending(file)
-        }
-        fn abandon_pending(&self, id: FileId) -> CatalogResult<bool> {
-            self.inner.abandon_pending(id)
-        }
-        fn ready_file(&self, id: FileId) -> CatalogResult<Option<crate::catalog::ReadyFile>> {
-            let row = self.inner.ready_file(id)?;
-            if let Some(hook) = self.on_ready_file.lock().unwrap().take() {
-                hook();
-            }
-            Ok(row)
-        }
-        fn file_state(&self, id: FileId) -> CatalogResult<Option<FileState>> {
-            self.inner.file_state(id)
-        }
-        fn mark_lost(&self, id: FileId) -> CatalogResult<bool> {
-            if let Some(hook) = self.on_mark_lost.lock().unwrap().take() {
-                hook();
-            }
-            self.inner.mark_lost(id)
-        }
-        fn page(
-            &self,
-            after: Option<FileId>,
-            limit: usize,
-        ) -> CatalogResult<Vec<(FileId, FileState)>> {
-            self.inner.page(after, limit)
-        }
-        fn wire_partial_received(&self, id: FileId) -> CatalogResult<Option<u64>> {
-            self.inner.wire_partial_received(id)
-        }
-        fn staged_file(&self, id: FileId) -> CatalogResult<Option<crate::catalog::ReadyFile>> {
-            self.inner.staged_file(id)
-        }
-        fn abandon_unowned_staged(&self, id: FileId) -> CatalogResult<bool> {
-            self.inner.abandon_unowned_staged(id)
-        }
-    }
-
-    let dir = tempfile::tempdir().unwrap();
-    let inner = MemoryCatalog::default();
-    let on_ready_file = Arc::new(Mutex::new(None));
-    let on_mark_lost = Arc::new(Mutex::new(None));
-    let catalog = MarkLostHookCatalog {
-        inner: inner.clone(),
-        on_ready_file: Arc::clone(&on_ready_file),
-        on_mark_lost: Arc::clone(&on_mark_lost),
-    };
-    let store = MediaStore::new(dir.path().join(MEDIA_DIRECTORY), catalog);
-
-    let publish_one = |slot: u32, body: &[u8]| -> FileId {
-        let PublishOutcome::Published(id) = store
-            .publish(
-                &inner.target(slot),
-                Category::Retained,
-                &mut Cursor::new(body),
-                body.len() as u64,
-                digest(body),
-                NOW,
-                &|| false,
-            )
-            .unwrap()
-        else {
-            panic!("expected published file");
-        };
-        id
-    };
+    let (harness, store) = hook_fixture();
 
     // Case A: a read starts and finishes after pre-commit forget_reader but
     // before mark_lost commits; post-commit invalidation must evict it.
-    let id_a = publish_one(0, b"lost-race-body-a");
+    let id_a = published(&harness, &store, 0, b"lost-race-body-a");
     let store_a = store.clone();
-    *on_mark_lost.lock().unwrap() = Some(Box::new(move || {
+    *store.catalog().on_mark_lost.lock().unwrap() = Some(Box::new(move || {
         let mut buf = [0u8; 16];
         assert_eq!(store_a.read_at(&id_a, 0, &mut buf).unwrap(), Some(16));
     }));
@@ -1169,17 +986,17 @@ fn read_at_does_not_cache_lost_reader_from_mark_lost_window() {
     // Case B: a read starts after pre-commit forget_reader, loads the still-ready
     // row before mark_lost commits, and attempts to cache the reader after
     // mark_lost commits; post-commit generation bump must block re-insertion.
-    let id_b = publish_one(1, b"lost-race-body-b");
+    let id_b = published(&harness, &store, 1, b"lost-race-body-b");
     let (loaded_tx, loaded_rx) = std::sync::mpsc::channel::<()>();
     let (commit_done_tx, commit_done_rx) = std::sync::mpsc::channel::<()>();
-    *on_ready_file.lock().unwrap() = Some(Box::new(move || {
+    *store.catalog().on_ready_file.lock().unwrap() = Some(Box::new(move || {
         loaded_tx.send(()).unwrap();
         commit_done_rx.recv().unwrap();
     }));
     let store_b = store.clone();
     let reader_thread = Arc::new(Mutex::new(None));
     let reader_thread_for_hook = Arc::clone(&reader_thread);
-    *on_mark_lost.lock().unwrap() = Some(Box::new(move || {
+    *store.catalog().on_mark_lost.lock().unwrap() = Some(Box::new(move || {
         let store_for_reader = store_b.clone();
         let handle = std::thread::spawn(move || {
             let mut buf = [0u8; 16];
@@ -1209,8 +1026,6 @@ fn read_at_does_not_cache_lost_reader_from_mark_lost_window() {
 #[cfg(unix)]
 #[test]
 fn rejected_wire_checkpoint_clears_row_and_sweep_continues_past_it() {
-    use std::os::unix::fs::symlink;
-
     let (harness, store) = fixture();
     let victim = harness.dir.path().join("victim.bin");
     let victim_bytes = vec![0xcd; 4096];
@@ -1221,8 +1036,7 @@ fn rejected_wire_checkpoint_clears_row_and_sweep_continues_past_it() {
     let target0 = harness.catalog.checkpoint(0);
     assert!(store.checkpoint_append(&target0, 0, b"head").unwrap());
     let (link_wire_id, _) = target0.current().unwrap().unwrap();
-    std::fs::remove_file(store.wire_path(&link_wire_id)).unwrap();
-    symlink(&victim, store.wire_path(&link_wire_id)).unwrap();
+    replace_with_symlink(store.wire_path(&link_wire_id), &victim);
 
     // Before clearing, sweep must skip the bad wire entry without failing or
     // touching victim, and still trim a healthy wire tail and unlink orphans
@@ -1236,60 +1050,25 @@ fn rejected_wire_checkpoint_clears_row_and_sweep_continues_past_it() {
     let (healthy_wire_id, _) = target_healthy.current().unwrap().unwrap();
     std::fs::write(store.wire_path(&healthy_wire_id), b"good-unrecorded-tail").unwrap();
 
-    let same_shard_orphan = FileId([
-        link_wire_id.0[0],
-        0xff,
-        0xff,
-        0xff,
-        0xff,
-        0xff,
-        0xff,
-        0xff,
-        0xff,
-        0xff,
-        0xff,
-        0xff,
-        0xff,
-        0xff,
-        0xff,
-        0xfe,
-    ]);
-    let later_shard_orphan = FileId([
-        link_wire_id.0[0].wrapping_add(1),
-        0xee,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        1,
-    ]);
+    let mut same_shard_orphan = FileId([0xff; 16]);
+    same_shard_orphan.0[0] = link_wire_id.0[0];
+    same_shard_orphan.0[15] = 0xfe;
+    let mut later_shard_orphan = FileId([0; 16]);
+    later_shard_orphan.0[0] = link_wire_id.0[0].wrapping_add(1);
+    later_shard_orphan.0[1] = 0xee;
+    later_shard_orphan.0[15] = 1;
     fs_private::create_dir_all_private(&store.shard_dir(same_shard_orphan.0[0])).unwrap();
     fs_private::create_dir_all_private(&store.shard_dir(later_shard_orphan.0[0])).unwrap();
     std::fs::write(store.path(&same_shard_orphan), b"orphan-1").unwrap();
     std::fs::write(store.path(&later_shard_orphan), b"orphan-2").unwrap();
 
-    let mut total_orphans = 0;
-    let mut total_trimmed = 0;
-    loop {
-        let batch = store.sweep(64).unwrap();
-        total_orphans += batch.orphans_unlinked;
-        total_trimmed += batch.wire_tails_trimmed;
-        if batch.complete {
-            break;
-        }
-    }
-    assert_eq!(total_orphans, 2, "sweep must still unlink later orphans");
+    let totals = sweep_counts(&store, 64);
     assert_eq!(
-        total_trimmed, 1,
+        totals.orphans_unlinked, 2,
+        "sweep must still unlink later orphans"
+    );
+    assert_eq!(
+        totals.wire_tails_trimmed, 1,
         "sweep must still trim healthy wire files after skipping bad ones"
     );
     assert_eq!(std::fs::read(&victim).unwrap(), victim_bytes);
@@ -1310,7 +1089,7 @@ fn rejected_wire_checkpoint_clears_row_and_sweep_continues_past_it() {
     );
     assert_eq!(std::fs::read(&victim).unwrap(), victim_bytes);
     assert!(store.checkpoint_append(&target0, 0, b"recovered").unwrap());
-    assert_eq!(restored(&store, &target0).unwrap(), b"recovered".to_vec());
+    assert_eq!(restored(&store, &target0).unwrap(), b"recovered");
 
     // 2. A directory planted at a wire path is skipped by trim_wire and cleared
     //    by checkpoint_reader without opening it or failing recovery.
@@ -1328,5 +1107,5 @@ fn rejected_wire_checkpoint_clears_row_and_sweep_continues_past_it() {
     // while recovery can already start a fresh checkpoint cleanly.
     assert!(store.take_sweep_owed());
     assert!(store.checkpoint_append(&target2, 0, b"fresh").unwrap());
-    assert_eq!(restored(&store, &target2).unwrap(), b"fresh".to_vec());
+    assert_eq!(restored(&store, &target2).unwrap(), b"fresh");
 }

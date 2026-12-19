@@ -10,15 +10,7 @@
 //! `tests/common/render.rs` is the source of truth for the HTML shape,
 //! and these tests pin the round-trip.
 
-use marmot_markdown::parse;
-
-use crate::common;
-use common::render::render;
-
-fn check(md: &str, expected: &str) {
-    let got = render(&parse(md));
-    assert_eq!(got, expected, "input: {md:?}");
-}
+use crate::common::render::check;
 
 // ----- README-style document -------------------------------------------
 
