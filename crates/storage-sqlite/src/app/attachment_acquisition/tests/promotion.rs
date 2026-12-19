@@ -17,10 +17,8 @@ fn budget(store: &SqliteAccountStorage, asset: &AttachmentAssetRef) -> Budget {
 #[test]
 fn explicit_join_preserves_queued_retry_and_fetching_budgets() {
     for state in [0, 1, 2] {
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        let app = store.app_storage();
-        seed(&store, "join");
-        let asset = request(&app, "join");
+        let (store, app) = memory_store();
+        let asset = seed_requested(&store, "join");
         store.lock().unwrap().execute(
             "UPDATE attachment_acquisition SET state=?2,due=100,attempt=CASE WHEN ?2=1 THEN randomblob(16) ELSE NULL END,attempts=2,automatic_history=1,acquisition_attempts=2,network_attempts=7,retry_not_before=100,progress_epoch=9 WHERE token=?1",
             params![asset.token,state],
@@ -55,10 +53,8 @@ fn explicit_join_preserves_queued_retry_and_fetching_budgets() {
 /// A paused automatic job regains admission without bypassing its future backoff.
 #[test]
 fn permission_paused_promotion_preserves_backoff_and_counters() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "paused");
-    let asset = request(&app, "paused");
+    let (store, app) = memory_store();
+    let asset = seed_requested(&store, "paused");
     store.lock().unwrap().execute("UPDATE attachment_acquisition SET state=2,due=100,automatic_history=1,acquisition_attempts=2,network_attempts=7 WHERE token=?1",[&asset.token]).unwrap();
     app.park_attachment_permission(&asset).unwrap();
     assert!(app.promote_attachment_demand(&asset, 20).unwrap());
@@ -91,10 +87,8 @@ fn promotion_rejects_terminal_and_suppressed_sources() {
         "state=5,permission_paused=0,due=NULL",
         "size_blocked_max=1",
     ] {
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        let app = store.app_storage();
-        seed(&store, "terminal");
-        let asset = request(&app, "terminal");
+        let (store, app) = memory_store();
+        let asset = seed_requested(&store, "terminal");
         store
             .lock()
             .unwrap()
@@ -108,10 +102,8 @@ fn promotion_rejects_terminal_and_suppressed_sources() {
         assert_eq!(budget(&store, &asset), before);
         assert!(!app.attachment_request_is_explicit(&asset).unwrap());
     }
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "removed");
-    let asset = request(&app, "removed");
+    let (store, app) = memory_store();
+    let asset = seed_requested(&store, "removed");
     app.remove_attachment_reference(&asset).unwrap();
     assert!(!app.promote_attachment_demand(&asset, 20).unwrap());
     assert_eq!(
@@ -128,8 +120,7 @@ fn promotion_rejects_terminal_and_suppressed_sources() {
     assert!(app.attachment_request_is_explicit(&recovered).unwrap());
 
     // A completed slot coalesces explicit demand without queuing its bytes again.
-    seed(&store, "ready");
-    let ready = request(&app, "ready");
+    let ready = seed_requested(&store, "ready");
     publish(&app, &ready);
     let before = budget(&store, &ready);
     assert_eq!(
@@ -151,10 +142,8 @@ fn promotion_rejects_terminal_and_suppressed_sources() {
 fn promotion_rejects_expired_hidden_pending_and_foreign_sources() {
     // Existing automatic jobs bypass lower admission, so the explicit wrapper
     // must revalidate the caller's selected source before promoting that job.
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "selected");
-    let automatic = request(&app, "selected");
+    let (store, app) = memory_store();
+    let automatic = seed_requested(&store, "selected");
     let before = budget(&store, &automatic);
     for field in ["source", "epoch", "slot"] {
         let mut stale = selected("selected");
@@ -188,8 +177,7 @@ fn promotion_rejects_expired_hidden_pending_and_foreign_sources() {
         ("UPDATE attachment_history SET source_epoch=4", false),
     ] {
         let store = SqliteAccountStorage::in_memory().unwrap();
-        seed(&store, "stale");
-        let asset = request(&store.app_storage(), "stale");
+        let asset = seed_requested(&store, "stale");
         sql(&store, mutation);
         assert_eq!(
             store
@@ -203,8 +191,7 @@ fn promotion_rejects_expired_hidden_pending_and_foreign_sources() {
     // A reference from another store incarnation names this store's token
     // and is still refused.
     let store = SqliteAccountStorage::in_memory().unwrap();
-    seed(&store, "foreign");
-    let asset = request(&store.app_storage(), "foreign");
+    let asset = seed_requested(&store, "foreign");
     let foreign = AttachmentAssetRef {
         store_epoch: vec![0; 16],
         token: asset.token.clone(),
@@ -226,18 +213,13 @@ fn promotion_rejects_expired_hidden_pending_and_foreign_sources() {
 /// The tapped seventh item wins the next admission without preempting a live lease.
 #[test]
 fn seventh_backlog_promotion_preserves_single_owner_and_retry_positive_control() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory_store();
     let mut assets = Vec::new();
     for n in 0..7 {
         let name = format!("file-{n}");
-        seed(&store, &name);
-        assets.push(request(&app, &name));
+        assets.push(seed_requested(&store, &name));
     }
-    let running = app
-        .claim_attachment_acquisition(&assets[0], 12, 100)
-        .unwrap()
-        .unwrap();
+    let running = claim(&app, &assets[0], 12, 100);
     let before = budget(&store, &assets[0]);
     assert!(app.promote_attachment_demand(&assets[6], 20).unwrap());
     assert_eq!(
@@ -245,10 +227,7 @@ fn seventh_backlog_promotion_preserves_single_owner_and_retry_positive_control()
         assets[6]
     );
     assert_eq!(budget(&store, &assets[0]), before);
-    let tapped = app
-        .claim_attachment_acquisition(&assets[6], 20, 100)
-        .unwrap()
-        .unwrap();
+    let tapped = claim(&app, &assets[6], 20, 100);
     assert!(
         app.claim_attachment_acquisition(&assets[6], 21, 100)
             .unwrap()
@@ -271,8 +250,7 @@ fn promotion_survives_encrypted_restart() {
     let path = dir.path().join("promotion.sqlite");
     let key = SqlCipherKey::raw([0x3c; 32]);
     let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
-    seed(&store, "restart");
-    let asset = request(&store.app_storage(), "restart");
+    let asset = seed_requested(&store, "restart");
     store.lock().unwrap().execute("UPDATE attachment_acquisition SET state=2,due=100,retry_not_before=100,automatic_history=1,acquisition_attempts=2,network_attempts=7 WHERE token=?1",[&asset.token]).unwrap();
     let before = budget(&store, &asset);
     assert!(
@@ -302,14 +280,9 @@ fn promotion_survives_encrypted_restart() {
 /// An already admitted final attempt may be promoted without funding another one.
 #[test]
 fn active_budget_ceiling_promotion_preserves_partials_and_progress() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "last");
-    let asset = request(&app, "last");
-    let job = app
-        .claim_attachment_acquisition(&asset, 12, 100)
-        .unwrap()
-        .unwrap();
+    let (store, app) = memory_store();
+    let asset = seed_requested(&store, "last");
+    let job = claim(&app, &asset, 12, 100);
     checkpoint(&app, &job, &partial_identity(10), 0, b"abc", 12).unwrap();
     store.lock().unwrap().execute("UPDATE attachment_acquisition SET automatic_history=1,acquisition_attempts=4,network_attempts=64,progress_received=3,progress_total=10,progress_phase=1 WHERE token=?1",[&asset.token]).unwrap();
     let before = budget(&store, &asset);
@@ -335,21 +308,13 @@ fn initial_explicit_demand_rolls_back_on_promotion_failure() {
             .request_explicit_attachment(GROUP, &selected("fresh"), digest(), 20),
         "injected promotion failure",
     );
-    let count: i64 = store
-        .lock()
-        .unwrap()
-        .query_row("SELECT count(*) FROM attachment_acquisition", [], |r| {
-            r.get(0)
-        })
-        .unwrap();
-    assert_eq!(count, 0);
+    assert_eq!(count(&store, "attachment_acquisition"), 0);
 }
 
 /// Relay echoes and timeline rebuilds cannot erase the persisted tapped order.
 #[test]
 fn explicit_priority_survives_same_source_reprojection() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory_store();
     seed(&store, "first");
     seed(&store, "second");
     let a = request(&app, "first");
@@ -370,15 +335,10 @@ fn explicit_priority_survives_same_source_reprojection() {
 #[test]
 fn pause_promotion_race_keeps_live_claim_charged_in_both_orders() {
     for pause_first in [false, true] {
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        let app = store.app_storage();
-        seed(&store, "race");
-        let asset = request(&app, "race");
+        let (store, app) = memory_store();
+        let asset = seed_requested(&store, "race");
         app.enable_attachment_automatic_history(&asset).unwrap();
-        let job = app
-            .claim_attachment_acquisition(&asset, 11, 100)
-            .unwrap()
-            .unwrap();
+        let job = claim(&app, &asset, 11, 100);
         sql(
             &store,
             "UPDATE attachment_acquisition SET acquisition_attempts=4,network_attempts=12",

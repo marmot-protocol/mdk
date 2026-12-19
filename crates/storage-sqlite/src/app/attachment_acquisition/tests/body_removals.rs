@@ -11,6 +11,22 @@ fn expected(message: &str, state: AttachmentBodyRemovalState) -> AttachmentBodyR
     }
 }
 
+fn insert_ready_file(conn: &rusqlite::Connection, file: &[u8; 16]) {
+    conn.execute(
+        "INSERT INTO media_files(id,file_key,state,category,byte_len,plaintext_digest,created_at,last_used_at)
+         VALUES(?1,zeroblob(32),1,1,?2,?3,12,12)",
+        params![file.as_slice(), BODY.len() as i64, digest().as_slice()],
+    ).unwrap();
+}
+
+fn attach_file(conn: &rusqlite::Connection, asset: &AttachmentAssetRef, file: &[u8; 16]) {
+    conn.execute(
+        "INSERT INTO media_file_refs(token,file_id) VALUES(?1,?2)",
+        params![asset.token, file.as_slice()],
+    )
+    .unwrap();
+}
+
 fn baseline(app: &SqliteAppStorage) -> String {
     let page = app.attachment_removals(None, 1).unwrap();
     assert!(page.reset_required);
@@ -33,10 +49,8 @@ fn removal_losses_no_duplicates() {
         ("source_change", Unavailable),
         ("hidden", Unavailable),
     ] {
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        let app = store.app_storage();
-        seed(&store, "one");
-        let asset = request(&app, "one");
+        let (store, app) = memory_store();
+        let asset = seed_requested(&store, "one");
         publish(&app, &asset);
         let cursor = baseline(&app);
         app.rebuild_message_timeline_for_group(GROUP).unwrap();
@@ -115,8 +129,7 @@ fn removal_losses_no_duplicates() {
         );
 
         // Removing demand that never retained a body must not claim a loss.
-        seed(&store, "unfinished");
-        request(&app, "unfinished");
+        seed_requested(&store, "unfinished");
         app.remove_local_attachment(GROUP, "unfinished", 0).unwrap();
         assert!(
             app.attachment_removals(Some(&page.next_cursor), 1)
@@ -129,10 +142,8 @@ fn removal_losses_no_duplicates() {
 
 #[test]
 fn removal_rollback_atomic() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store, "one");
-    let asset = request(&app, "one");
+    let (store, app) = memory_store();
+    let asset = seed_requested(&store, "one");
     publish(&app, &asset);
     let cursor = baseline(&app);
     let result: StorageResult<()> = store.connection.with_transaction(|| {
@@ -175,15 +186,10 @@ fn removal_migration_and_loss() {
         ("detached_media", false),
         ("deleted_legacy_file", true),
     ] {
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        let app = store.app_storage();
-        seed(&store, "one");
-        let asset = request(&app, "one");
+        let (store, app) = memory_store();
+        let asset = seed_requested(&store, "one");
         if chunked {
-            let job = app
-                .claim_attachment_acquisition(&asset, 12, 100)
-                .unwrap()
-                .unwrap();
+            let job = claim(&app, &asset, 12, 100);
             assert_eq!(
                 app.complete_attachment_acquisition_from_reader(
                     &job,
@@ -211,13 +217,8 @@ fn removal_migration_and_loss() {
             let file = [7u8; 16];
             {
                 let conn = store.lock().unwrap();
-                conn.execute("INSERT INTO media_files(id,file_key,state,category,byte_len,plaintext_digest,created_at,last_used_at)
-                    VALUES(?1,zeroblob(32),1,1,?2,?3,12,12)", params![file.as_slice(), BODY.len() as i64, digest().as_slice()]).unwrap();
-                conn.execute(
-                    "INSERT INTO media_file_refs(token,file_id) VALUES(?1,?2)",
-                    params![asset.token, file.as_slice()],
-                )
-                .unwrap();
+                insert_ready_file(&conn, &file);
+                attach_file(&conn, &asset, &file);
             }
             assert!(app.drop_migrated_legacy_body(&body).unwrap());
             assert!(
@@ -254,27 +255,14 @@ fn removal_migration_and_loss() {
 fn shared_file_loss_pages() {
     use media_store::MediaCatalog;
 
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory_store();
     let file = [7u8; 16];
-    store.lock().unwrap().execute(
-        "INSERT INTO media_files(id,file_key,state,category,byte_len,plaintext_digest,created_at,last_used_at)
-         VALUES(?1,zeroblob(32),1,1,?2,?3,12,12)",
-        params![file.as_slice(), BODY.len() as i64, digest().as_slice()],
-    ).unwrap();
+    insert_ready_file(&store.lock().unwrap(), &file);
     for message in ["one", "two"] {
-        seed(&store, message);
-        let asset = request(&app, message);
+        let asset = seed_requested(&store, message);
         publish(&app, &asset);
         let body = app.legacy_attachment_bodies(1).unwrap().remove(0);
-        store
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO media_file_refs(token,file_id) VALUES(?1,?2)",
-                params![asset.token, file.as_slice()],
-            )
-            .unwrap();
+        attach_file(&store.lock().unwrap(), &asset, &file);
         assert!(app.drop_migrated_legacy_body(&body).unwrap());
     }
     let cursor = baseline(&app);
@@ -289,11 +277,9 @@ fn shared_file_loss_pages() {
 
 #[test]
 fn expiry_batch_loss_pages() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory_store();
     for message in ["one", "two"] {
-        seed(&store, message);
-        publish(&app, &request(&app, message));
+        publish(&app, &seed_requested(&store, message));
     }
     sql(&store, "UPDATE app_events SET retention_expires_at=20");
     let cursor = baseline(&app);
@@ -330,20 +316,12 @@ fn assert_loss_pages(app: &SqliteAppStorage, cursor: &str) {
 
 #[test]
 fn removal_waits_for_settlement() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory_store();
     let cursor = baseline(&app);
     for (message, retain) in [("unretained", false), ("retained", true)] {
         seed(&store, message);
-        let asset = automatic_request(&app, message, true)
-            .0
-            .unwrap()
-            .reference
-            .unwrap();
-        let job = app
-            .claim_attachment_acquisition(&asset, 12, 100)
-            .unwrap()
-            .unwrap();
+        let asset = automatic_asset(&app, message);
+        let job = claim(&app, &asset, 12, 100);
         assert!(app.mark_attachment_body_completed(&job, 12).unwrap());
         let before = app.attachment_removals(Some(&cursor), 256).unwrap();
         assert_eq!(before.removals.len(), usize::from(retain));
@@ -375,8 +353,7 @@ fn removal_waits_for_settlement() {
 fn removal_pages_gap_idle() {
     use crate::base::query_work_test_support::{QUERY_MEASUREMENT, measured};
     let _measurement = QUERY_MEASUREMENT.lock().unwrap();
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory_store();
     let initial = baseline(&app);
     // This fixture exercises the durable journal reader and its trim trigger;
     // the writer contracts above own the reasons and source identities.
@@ -405,17 +382,7 @@ fn removal_pages_gap_idle() {
         seen,
         (2..=4097).map(|n| format!("m{n}")).collect::<Vec<_>>()
     );
-    assert_eq!(
-        store
-            .lock()
-            .unwrap()
-            .query_row("SELECT count(*) FROM attachment_body_removals", [], |r| r
-                .get::<_, i64>(
-                0
-            ))
-            .unwrap(),
-        4096
-    );
+    assert_eq!(count(&store, "attachment_body_removals"), 4096);
     sql(&store, "PRAGMA query_only=ON");
     let idle = measured(&store, "idle removal journal", 500, || {
         app.attachment_removals(Some(&cursor), 1).unwrap()
@@ -443,8 +410,7 @@ fn removal_cursor_reopen_reset() {
     let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
     let app = store.app_storage();
     let cursor = baseline(&app);
-    seed(&store, "one");
-    publish(&app, &request(&app, "one"));
+    publish(&app, &seed_requested(&store, "one"));
     app.remove_local_attachment(GROUP, "one", 0).unwrap();
     let page = app.attachment_removals(Some(&cursor), 1).unwrap();
     store.close().unwrap();
@@ -461,18 +427,12 @@ fn removal_cursor_reopen_reset() {
     );
 
     for reverse in [false, true] {
-        seed(&store, "reset");
-        let asset = request(&app, "reset");
+        let asset = seed_requested(&store, "reset");
         publish(&app, &asset);
         if reverse {
             let conn = store.lock().unwrap();
-            conn.execute("INSERT INTO media_files(id,file_key,state,category,byte_len,plaintext_digest,created_at,last_used_at)
-                VALUES(zeroblob(16),zeroblob(32),1,1,?1,?2,12,12)", params![BODY.len() as i64, digest().as_slice()]).unwrap();
-            conn.execute(
-                "INSERT INTO media_file_refs(token,file_id) VALUES(?1,zeroblob(16))",
-                [&asset.token],
-            )
-            .unwrap();
+            insert_ready_file(&conn, &[0; 16]);
+            attach_file(&conn, &asset, &[0; 16]);
             conn.execute(
                 "DELETE FROM retained_attachment_bytes WHERE token=?1",
                 [&asset.token],
@@ -525,8 +485,7 @@ fn removal_cursor_reopen_reset() {
         let reset = app.attachment_removals(Some(&old), 256).unwrap();
         assert!(reset.reset_required && reset.removals.is_empty());
         let fresh = reset.next_cursor;
-        seed(&store, "after-reset");
-        publish(&app, &request(&app, "after-reset"));
+        publish(&app, &seed_requested(&store, "after-reset"));
         app.remove_local_attachment(GROUP, "after-reset", 0)
             .unwrap();
         let next = app.attachment_removals(Some(&fresh), 256).unwrap();

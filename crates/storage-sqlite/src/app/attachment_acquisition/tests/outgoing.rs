@@ -1,14 +1,6 @@
 //! Durable outgoing staging and source promotion; real upload/publication is integration-tested.
 use super::*;
 
-/// Create an accepted outgoing source without bypassing the storage projection.
-fn sent(store: &SqliteAccountStorage, message: &str) {
-    seed(store, message);
-    let mut event = source(message);
-    event.direction = "sent".into();
-    store.app_storage().record_app_event(&event).unwrap();
-}
-
 /// Stage the same private bytes and bind their exact source descriptor.
 fn bound(store: &SqliteAppStorage, message: &str) -> Vec<u8> {
     let tokens = store
@@ -17,7 +9,7 @@ fn bound(store: &SqliteAppStorage, message: &str) -> Vec<u8> {
     store
         .bind_attachment_uploads(&tokens, &[(selected(message).slot, digest())])
         .unwrap();
-    tokens[0].clone()
+    tokens.into_iter().next().unwrap()
 }
 
 /// Attach an accepted source owner to the staged fixture.
@@ -29,17 +21,32 @@ fn staged(store: &SqliteAppStorage, message: &str) -> Vec<u8> {
     token
 }
 
-/// Count all canonical and upload staging bytes under the shared quota.
-fn usage(store: &SqliteAccountStorage) -> u64 {
-    store
-        .lock()
+fn stage_pair(app: &SqliteAppStorage, epoch: u64) -> Vec<Vec<u8>> {
+    app.stage_attachment_uploads(GROUP, epoch, &[BODY, BODY], 11, 10000)
         .unwrap()
-        .query_row(
-            "SELECT byte_count FROM attachment_retention_usage WHERE id=1",
-            [],
-            |r| nonnegative(r, 0),
-        )
-        .unwrap()
+}
+
+fn stage_duplicate_slots(store: &SqliteAccountStorage, message: &str) -> Vec<u8> {
+    let app = sent(store, message);
+    let mut event = outgoing_event(message);
+    event.tags.push(event.tags[0].clone());
+    app.record_app_event(&event).unwrap();
+    staged(&app, message)
+}
+
+fn bind_distinct_upload(app: &SqliteAppStorage, message: &str) -> StoredAppEvent {
+    let mut event = outgoing_event(message);
+    event.tags[0].push("filename distinct".into());
+    app.record_app_event(&event).unwrap();
+    let tokens = app
+        .stage_attachment_uploads(GROUP, 3, &[BODY], 11, 10000)
+        .unwrap();
+    app.bind_attachment_uploads(
+        &tokens,
+        &[(serde_json::to_value(&event.tags[0]).unwrap(), digest())],
+    )
+    .unwrap();
+    event
 }
 
 /// mdk#4181: an upload binds its staging to the chat's head, and the host may
@@ -47,8 +54,7 @@ fn usage(store: &SqliteAccountStorage) -> u64 {
 /// bound to any hop of the named chat's `ReInit` chain.
 #[test]
 fn abandoning_an_upload_under_a_predecessor_id_releases_the_head_staging() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory_store();
     let predecessor = "cd".repeat(16);
     store.stitch_reinit_chat_for_test(&predecessor, GROUP);
     bound(&app, "upload");
@@ -62,15 +68,12 @@ fn abandoning_an_upload_under_a_predecessor_id_releases_the_head_staging() {
 /// A late owner-insert failure must not commit an earlier owner's protection.
 #[test]
 fn outgoing_owner_batch_rolls_back_late_insert_failure() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory_store();
     sent(&store, "owner-batch");
     let first = source("owner-batch").tags[0].clone();
     let mut second = first.clone();
     second.push("filename distinct".into());
-    let tokens = app
-        .stage_attachment_uploads(GROUP, 3, &[BODY, BODY], 11, 10000)
-        .unwrap();
+    let tokens = stage_pair(&app, 3);
     app.bind_attachment_uploads(
         &tokens,
         &[
@@ -91,17 +94,7 @@ fn outgoing_owner_batch_rolls_back_late_insert_failure() {
         app.protect_attachment_uploads(GROUP, "owner-batch", &tags),
         "generated owner fault",
     );
-    let owner_count = || {
-        store
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT count(*) FROM outgoing_attachment_upload_owners",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap()
-    };
+    let owner_count = || count(&store, "outgoing_attachment_upload_owners");
     assert_eq!(owner_count(), 0);
     assert_eq!(usage(&store), 2 * BODY.len() as u64);
     sql(&store, "DROP TRIGGER fail_second_upload_owner");
@@ -128,10 +121,7 @@ fn outgoing_staging_survives_restart_and_pending_send_outlives_orphan_ttl() {
             [GROUP],
         )
         .unwrap();
-    let mut pending = source("pending");
-    pending.direction = "sent".into();
-    pending.source_message_id_hex = None;
-    pending.source_epoch = None;
+    let pending = pending_event("pending");
     store.app_storage().record_app_event(&pending).unwrap();
     staged(&store.app_storage(), "pending");
     store
@@ -170,14 +160,8 @@ fn outgoing_staging_survives_restart_and_pending_send_outlives_orphan_ttl() {
 /// A complete multi-upload batch converts its existing reservation without double charging.
 #[test]
 fn outgoing_batch_promotion_respects_exact_capacity_and_repeated_slots() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    sent(&store, "two");
-    let mut event = source("two");
-    event.direction = "sent".into();
-    event.tags.push(event.tags[0].clone());
-    app.record_app_event(&event).unwrap();
-    let token = staged(&app, "two");
+    let (store, app) = memory_store();
+    let token = stage_duplicate_slots(&store, "two");
     app.set_attachment_download_policy(
         &AttachmentDownloadPolicy {
             retained_bytes: 2 * BODY.len() as u64,
@@ -199,23 +183,13 @@ fn outgoing_batch_promotion_respects_exact_capacity_and_repeated_slots() {
             .unwrap();
         assert_eq!(read(&app, &asset.reference), BODY);
     }
-    let count: i64 = store
-        .lock()
-        .unwrap()
-        .query_row(
-            "SELECT count(*) FROM outgoing_attachment_uploads WHERE token=?1",
-            [token],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(count, 0);
+    assert_eq!(upload_count(&store, &token), 0);
 }
 
 /// Optional staging refusal cannot evict existing retained content.
 #[test]
 fn outgoing_stage_capacity_failure_rolls_back_the_batch_without_eviction() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory_store();
     sent(&store, "existing");
     let asset = request(&app, "existing");
     publish(&app, &asset);
@@ -225,25 +199,13 @@ fn outgoing_stage_capacity_failure_rolls_back_the_batch_without_eviction() {
     );
     assert_eq!(usage(&store), BODY.len() as u64);
     assert_eq!(read(&app, &asset), BODY);
-    assert_eq!(
-        store
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT count(*) FROM outgoing_attachment_uploads",
-                [],
-                |r| r.get::<_, i64>(0)
-            )
-            .unwrap(),
-        0
-    );
+    assert_eq!(count(&store, "outgoing_attachment_uploads"), 0);
 }
 
 /// Corruption and injected publication faults leave staging recoverable with no ready bytes.
 #[test]
 fn outgoing_promotion_fault_rolls_back_and_recovers_without_new_demand() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory_store();
     sent(&store, "recover");
     staged(&app, "recover");
     sql(
@@ -294,8 +256,7 @@ fn outgoing_promotion_fault_rolls_back_and_recovers_without_new_demand() {
 /// Moving exclusively owned bytes under a lowered quota consumes no extra capacity.
 #[test]
 fn outgoing_exclusive_move_survives_lowered_quota() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory_store();
     sent(&store, "blocked");
     staged(&app, "blocked");
     app.set_attachment_download_policy(
@@ -329,14 +290,10 @@ fn outgoing_exclusive_move_survives_lowered_quota() {
 /// Promotion fences a racing acquisition rather than permitting late overwrite.
 #[test]
 fn outgoing_confirmation_fences_active_acquisition_and_preserves_removal() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory_store();
     sent(&store, "race");
     let asset = request(&app, "race");
-    let job = app
-        .claim_attachment_acquisition(&asset, 11, 100)
-        .unwrap()
-        .unwrap();
+    let job = claim(&app, &asset, 11, 100);
     staged(&app, "race");
     assert_eq!(
         app.promote_attachment_uploads(GROUP, "race", 12, 10000)
@@ -403,10 +360,7 @@ fn outgoing_promotion_respects_expiry_invalidation_epoch_and_account_isolation()
 fn outgoing_orphan_cleanup_and_group_deletion_release_quota() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     sent(&store, "orphan");
-    store
-        .app_storage()
-        .stage_attachment_uploads(GROUP, 3, &[BODY, BODY], 11, 10000)
-        .unwrap();
+    stage_pair(&store.app_storage(), 3);
     assert_eq!(
         store
             .app_storage()
@@ -425,8 +379,7 @@ fn outgoing_orphan_cleanup_and_group_deletion_release_quota() {
 /// Separate pending messages sharing one upload keep staging until both sources confirm.
 #[test]
 fn shared_upload_survives_first_confirmation_and_configured_quota_is_enforced() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory_store();
     sent(&store, "shared-a");
     sent(&store, "shared-b");
     let token = staged(&app, "shared-a");
@@ -442,18 +395,7 @@ fn shared_upload_survives_first_confirmation_and_configured_quota_is_enforced() 
             .unwrap(),
         1
     );
-    assert_eq!(
-        store
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT count(*) FROM outgoing_attachment_uploads WHERE token=?1",
-                [&token],
-                |r| r.get::<_, i64>(0)
-            )
-            .unwrap(),
-        1
-    );
+    assert_eq!(upload_count(&store, &token), 1);
     assert_eq!(
         app.promote_attachment_uploads(GROUP, "shared-b", 12, 2 * BODY.len() as u64)
             .unwrap(),
@@ -467,12 +409,9 @@ fn shared_upload_survives_first_confirmation_and_configured_quota_is_enforced() 
 /// Observed failed uploads release reservations immediately; admitted ownership wins.
 #[test]
 fn failed_upload_cleanup_is_immediate_but_never_discards_pending_owner() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory_store();
     sent(&store, "owner");
-    let unowned = app
-        .stage_attachment_uploads(GROUP, 3, &[BODY, BODY], 11, 10000)
-        .unwrap();
+    let unowned = stage_pair(&app, 3);
     app.abandon_attachment_uploads(&unowned).unwrap();
     assert_eq!(usage(&store), 0);
     let owned = vec![staged(&app, "owner")];
@@ -485,8 +424,7 @@ fn failed_upload_cleanup_is_immediate_but_never_discards_pending_owner() {
 fn shared_upload_releases_retired_owner_reservations() {
     for retire in ["invalidated", "expired", "removed", "cancelled"] {
         for after_first in [false, true] {
-            let store = SqliteAccountStorage::in_memory().unwrap();
-            let app = store.app_storage();
+            let (store, app) = memory_store();
             sent(&store, "live");
             sent(&store, "retired");
             staged(&app, "live");
@@ -536,14 +474,8 @@ fn shared_upload_releases_retired_owner_reservations() {
 /// Duplicate slots blocked by quota keep their only local source for later recovery.
 #[test]
 fn duplicate_outgoing_slots_recover_after_quota_increase() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    sent(&store, "duplicate");
-    let mut event = source("duplicate");
-    event.direction = "sent".into();
-    event.tags.push(event.tags[0].clone());
-    app.record_app_event(&event).unwrap();
-    staged(&app, "duplicate");
+    let (store, app) = memory_store();
+    stage_duplicate_slots(&store, "duplicate");
     assert_eq!(
         app.promote_attachment_uploads(GROUP, "duplicate", 12, BODY.len() as u64)
             .unwrap(),
@@ -561,8 +493,7 @@ fn duplicate_outgoing_slots_recover_after_quota_increase() {
 /// Full quota defers BLOB integrity reads until a copy can actually be published.
 #[test]
 fn blocked_recovery_does_not_scan_staged_content() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory_store();
     sent(&store, "blocked-scan");
     staged(&app, "blocked-scan");
     sent(&store, "shared-scan");
@@ -595,26 +526,14 @@ fn blocked_recovery_does_not_scan_staged_content() {
 /// Recovery rotates past a permanently blocked shared owner to affordable sources.
 #[test]
 fn outgoing_recovery_page_rotates_past_blocked_owner() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory_store();
     sent(&store, "a-blocked");
     sent(&store, "b-shared");
     sent(&store, "z-affordable");
     staged(&app, "a-blocked");
     app.protect_attachment_uploads(GROUP, "b-shared", &source("b-shared").tags)
         .unwrap();
-    let mut event = source("z-affordable");
-    event.direction = "sent".into();
-    event.tags[0].push("filename distinct".into());
-    app.record_app_event(&event).unwrap();
-    let token = app
-        .stage_attachment_uploads(GROUP, 3, &[BODY], 11, 10000)
-        .unwrap();
-    app.bind_attachment_uploads(
-        &token,
-        &[(serde_json::to_value(&event.tags[0]).unwrap(), digest())],
-    )
-    .unwrap();
+    let event = bind_distinct_upload(&app, "z-affordable");
     app.protect_attachment_uploads(GROUP, "z-affordable", &event.tags)
         .unwrap();
     let mut recovered = 0;
@@ -637,65 +556,42 @@ fn outgoing_recovery_page_rotates_past_blocked_owner() {
 /// A durably rejected pending admission releases its reservation without waiting for TTL.
 #[test]
 fn rejected_pending_submission_releases_outgoing_staging() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
+    let (store, app) = memory_store();
     seed(&store, "rejected");
     sql(
         &store,
         "DELETE FROM app_events WHERE message_id_hex='rejected'",
     );
-    let mut event = source("rejected");
-    event.direction = "sent".into();
-    event.source_message_id_hex = None;
-    event.source_epoch = None;
-    store.app_storage().record_app_event(&event).unwrap();
-    staged(&store.app_storage(), "rejected");
-    store
-        .app_storage()
-        .insert_local_submission(&crate::app::local_submissions::LocalSubmission {
-            group_id_hex: GROUP.into(),
-            client_token: "rejected-token".into(),
-            message_id_hex: "rejected".into(),
-            request_hash: vec![1; 32],
-            payload_hash: vec![2; 32],
-            payload: Some(vec![3]),
-            request_json: Some("{}".into()),
-            state: 0,
-            media_upload_receipt_json: None,
-            outcome_json: None,
-        })
+    let event = pending_event("rejected");
+    app.record_app_event(&event).unwrap();
+    staged(&app, "rejected");
+    app.insert_local_submission(&crate::app::local_submissions::LocalSubmission {
+        group_id_hex: GROUP.into(),
+        client_token: "rejected-token".into(),
+        message_id_hex: "rejected".into(),
+        request_hash: vec![1; 32],
+        payload_hash: vec![2; 32],
+        payload: Some(vec![3]),
+        request_json: Some("{}".into()),
+        state: 0,
+        media_upload_receipt_json: None,
+        outcome_json: None,
+    })
+    .unwrap();
+    assert_eq!(app.prune_attachment_uploads(12, 64).unwrap(), 0);
+    app.finish_local_submission(GROUP, "rejected-token", None)
         .unwrap();
-    assert_eq!(
-        store
-            .app_storage()
-            .prune_attachment_uploads(12, 64)
-            .unwrap(),
-        0
-    );
-    store
-        .app_storage()
-        .finish_local_submission(GROUP, "rejected-token", None)
-        .unwrap();
-    assert_eq!(
-        store
-            .app_storage()
-            .prune_attachment_uploads(13, 64)
-            .unwrap(),
-        1
-    );
+    assert_eq!(app.prune_attachment_uploads(13, 64).unwrap(), 1);
     assert_eq!(usage(&store), 0);
 }
 
 /// A racing source's own ciphertext reservation is released by atomic outgoing promotion.
 #[test]
 fn outgoing_promotion_credits_its_own_partial_at_exact_capacity() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory_store();
     sent(&store, "partial-race");
     let asset = request(&app, "partial-race");
-    let job = app
-        .claim_attachment_acquisition(&asset, 11, 100)
-        .unwrap()
-        .unwrap();
+    let job = claim(&app, &asset, 11, 100);
     assert!(checkpoint(&app, &job, &partial_identity(100), 0, b"prefix", 11).unwrap());
     staged(&app, "partial-race");
     assert_eq!(
@@ -711,13 +607,11 @@ fn outgoing_promotion_credits_its_own_partial_at_exact_capacity() {
 /// Outer rollback discards callbacks; optional promotion faults cannot undo a commit.
 #[test]
 fn outgoing_retention_waits_for_outer_commit_and_preserves_source_on_fault() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory_store();
     seed(&store, "seed");
     bound(&app, "projection");
-    let mut event = source("projection");
-    event.direction = "sent".into();
-    let rolled_back: StorageResult<()> = store.connection.with_transaction(|| {
+    let event = outgoing_event("projection");
+    let record_and_retain = || -> StorageResult<()> {
         app.record_app_event(&event)?;
         app.retain_attachment_uploads_after_commit(GROUP, "projection", 12, 10000);
         assert_eq!(
@@ -731,6 +625,10 @@ fn outgoing_retention_waits_for_outer_commit_and_preserves_source_on_fault() {
                 .storage()?,
             0
         );
+        Ok(())
+    };
+    let rolled_back: StorageResult<()> = store.connection.with_transaction(|| {
+        record_and_retain()?;
         Err(invalid("generated outer rollback"))
     });
     assert_failed_with(rolled_back, "generated outer rollback");
@@ -752,22 +650,7 @@ fn outgoing_retention_waits_for_outer_commit_and_preserves_source_on_fault() {
     );
     store
         .connection
-        .with_transaction(|| {
-            app.record_app_event(&event)?;
-            app.retain_attachment_uploads_after_commit(GROUP, "projection", 12, 10000);
-            assert_eq!(
-                store
-                    .lock()?
-                    .query_row(
-                        "SELECT count(*) FROM outgoing_attachment_upload_owners",
-                        [],
-                        |r| r.get::<_, i64>(0)
-                    )
-                    .storage()?,
-                0
-            );
-            Ok::<_, StorageError>(())
-        })
+        .with_transaction(record_and_retain)
         .unwrap();
     assert_eq!(
         store
@@ -800,12 +683,11 @@ fn ownerless_pending_and_confirmed_uploads_survive_ttl_and_recover() {
         let path = dir.path().join("account.sqlite");
         let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
         seed(&store, "seed");
-        let mut event = source("crash-gap");
-        event.direction = "sent".into();
-        if pending {
-            event.source_message_id_hex = None;
-            event.source_epoch = None;
-        }
+        let event = if pending {
+            pending_event("crash-gap")
+        } else {
+            outgoing_event("crash-gap")
+        };
         store.app_storage().record_app_event(&event).unwrap();
         bound(&store.app_storage(), "crash-gap");
         store.close().unwrap();
@@ -825,8 +707,7 @@ fn ownerless_pending_and_confirmed_uploads_survive_ttl_and_recover() {
 /// A poisoned shared upload releases bytes and settles every live slot before pruning metadata.
 #[test]
 fn corrupt_shared_upload_is_quarantined_without_reacquisition() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory_store();
     for message in ["a-poison", "b-poison", "z-valid"] {
         sent(&store, message);
     }
@@ -834,18 +715,7 @@ fn corrupt_shared_upload_is_quarantined_without_reacquisition() {
     app.protect_attachment_uploads(GROUP, "b-poison", &source("b-poison").tags)
         .unwrap();
     sql(&store, "UPDATE outgoing_attachment_uploads SET bytes=x'00'");
-    let mut valid = source("z-valid");
-    valid.direction = "sent".into();
-    valid.tags[0].push("filename distinct".into());
-    app.record_app_event(&valid).unwrap();
-    let tokens = app
-        .stage_attachment_uploads(GROUP, 3, &[BODY], 11, 10000)
-        .unwrap();
-    app.bind_attachment_uploads(
-        &tokens,
-        &[(serde_json::to_value(&valid.tags[0]).unwrap(), digest())],
-    )
-    .unwrap();
+    bind_distinct_upload(&app, "z-valid");
     assert_eq!(app.recover_attachment_uploads(12, 64, 10000).unwrap(), 1);
     for message in ["a-poison", "b-poison"] {
         assert_eq!(
@@ -871,33 +741,14 @@ fn ownerless_committed_sources_survive_both_abandonment_paths() {
     let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
     seed(&store, "seed");
     for (id, pending) in [("pending-ownerless", true), ("confirmed-ownerless", false)] {
-        let mut event = source(id);
-        event.direction = "sent".into();
-        if pending {
-            event.source_message_id_hex = None;
-            event.source_epoch = None;
-        }
+        let event = if pending {
+            pending_event(id)
+        } else {
+            outgoing_event(id)
+        };
         store.app_storage().record_app_event(&event).unwrap();
         let token = bound(&store.app_storage(), id);
-        sql(
-            &store,
-            "CREATE TRIGGER fail_owner BEFORE INSERT ON outgoing_attachment_upload_owners BEGIN SELECT RAISE(ABORT,'generated owner fault'); END;",
-        );
-        assert_failed_with(
-            store
-                .app_storage()
-                .protect_attachment_uploads(GROUP, id, &event.tags),
-            "generated owner fault",
-        );
-        sql(&store, "DROP TRIGGER fail_owner");
-        store
-            .app_storage()
-            .abandon_attachment_uploads(&[token])
-            .unwrap();
-        store
-            .app_storage()
-            .abandon_bound_attachment_uploads(GROUP, &[selected(id).slot])
-            .unwrap();
+        abandon_without_owner(&store, &event, token);
     }
     assert_eq!(usage(&store), 2 * BODY.len() as u64);
     store.close().unwrap();
@@ -912,8 +763,7 @@ fn ownerless_committed_sources_survive_both_abandonment_paths() {
 /// Recovery advances through a raw indexed page even when every inspected source is ineligible.
 #[test]
 fn outgoing_recovery_advances_past_received_history_without_scanning_it_all() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory_store();
     seed(&store, "seed");
     for index in 0..100 {
         app.record_app_event(&source(&format!("received-{index:03}")))
@@ -955,8 +805,7 @@ fn outgoing_recovery_advances_past_received_history_without_scanning_it_all() {
 /// Interleaved descriptors must not lose owners when a shared page reaches its source limit.
 #[test]
 fn outgoing_recovery_preserves_interleaved_descriptor_fairness() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory_store();
     seed(&store, "seed");
     let mut slots = Vec::new();
     for (name, ids) in [
@@ -964,8 +813,7 @@ fn outgoing_recovery_preserves_interleaved_descriptor_fairness() {
         ("second", ["d", "e", "f", "y"]),
     ] {
         for id in ids {
-            let mut event = source(id);
-            event.direction = "sent".into();
+            let mut event = outgoing_event(id);
             event.tags[0].push(format!("filename {name}"));
             app.record_app_event(&event).unwrap();
             if id == ids[0] {
@@ -973,9 +821,7 @@ fn outgoing_recovery_preserves_interleaved_descriptor_fairness() {
             }
         }
     }
-    let tokens = app
-        .stage_attachment_uploads(GROUP, 3, &[BODY, BODY], 11, 10000)
-        .unwrap();
+    let tokens = stage_pair(&app, 3);
     app.bind_attachment_uploads(&tokens, &slots).unwrap();
     for now in 12..28 {
         assert_eq!(
@@ -1012,8 +858,7 @@ fn outgoing_recovery_preserves_interleaved_descriptor_fairness() {
 /// Host-managed automatic demand, queued candidates and final HTTP admission all prefer staged bytes.
 #[test]
 fn outgoing_staging_blocks_all_network_routes_after_promotion_fault() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory_store();
     sent(&store, "managed");
     staged(&app, "managed");
     sql(
@@ -1024,12 +869,7 @@ fn outgoing_staging_blocks_all_network_routes_after_promotion_fault() {
         app.promote_attachment_uploads(GROUP, "managed", 12, 10000),
         "generated promotion fault",
     );
-    let policy = AttachmentDownloadPolicy {
-        automatic: true,
-        retained_bytes: 10000,
-        disk_reserve: 0,
-        transfer_limit: 1024,
-    };
+    let policy = policy(true, 1024);
     let (_, admitted, _) = app
         .request_automatic_attachment(GROUP, &selected("managed"), digest(), 12, (&policy, true))
         .unwrap();
@@ -1049,10 +889,7 @@ fn outgoing_staging_blocks_all_network_routes_after_promotion_fault() {
             .unwrap()
             .is_empty()
     );
-    let job = app
-        .claim_attachment_acquisition(&asset, 12, 100)
-        .unwrap()
-        .unwrap();
+    let job = claim(&app, &asset, 12, 100);
     assert!(
         !app.begin_attachment_network_attempt(&job, 12).unwrap(),
         "final race fence must reject HTTP even for an already claimed explicit job"
@@ -1067,8 +904,7 @@ fn outgoing_staging_blocks_all_network_routes_after_promotion_fault() {
 /// migration may not latch finished while one exists (mdk#2923 §4).
 #[test]
 fn a_legacy_upload_keeps_legacy_attachment_work_owed() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory_store();
     sent(&store, "legacy-upload");
     assert!(!app.has_legacy_attachment_work().unwrap());
     app.stage_attachment_uploads(GROUP, 3, &[BODY], 11, 10000)
@@ -1084,14 +920,11 @@ fn a_legacy_upload_keeps_legacy_attachment_work_owed() {
 #[test]
 fn outgoing_rebind_moves_the_epoch_with_the_descriptor() {
     let store = SqliteAccountStorage::in_memory().unwrap();
-    sent(&store, "rebound");
-    let app = store.app_storage();
+    let app = sent(&store, "rebound");
     let slot = selected("rebound").slot;
     // Staged at epoch 2, the upload a commit overtook: the message sent at
     // epoch 3 does not match it.
-    let tokens = app
-        .stage_attachment_uploads(GROUP, 2, &[BODY, BODY], 11, 10000)
-        .unwrap();
+    let tokens = stage_pair(&app, 2);
     let slots = [(slot.clone(), digest()), (slot.clone(), digest())];
     app.bind_attachment_uploads(&tokens, &slots).unwrap();
     assert!(
@@ -1157,12 +990,9 @@ fn outgoing_rebind_moves_the_upload_to_the_successor_group() {
 #[test]
 fn a_failed_rebind_inside_a_committed_transaction_moves_no_row() {
     let store = SqliteAccountStorage::in_memory().unwrap();
-    sent(&store, "rebound");
-    let app = store.app_storage();
+    let app = sent(&store, "rebound");
     let slot = selected("rebound").slot;
-    let tokens = app
-        .stage_attachment_uploads(GROUP, 2, &[BODY, BODY], 11, 10000)
-        .unwrap();
+    let tokens = stage_pair(&app, 2);
     let slots = [(slot.clone(), digest()), (slot.clone(), digest())];
     app.bind_attachment_uploads(&tokens, &slots).unwrap();
     let committed: StorageResult<()> = app.connection.with_transaction(|| {
