@@ -282,28 +282,36 @@ mod tests {
         generate_history_key_pair(crypto, DEFAULT_CIPHERSUITE).unwrap()
     }
 
+    fn seal(crypto: &RustCrypto, pair: &HpkeKeyPair, payload: &[u8]) -> Vec<u8> {
+        seal_history(crypto, DEFAULT_CIPHERSUITE, &pair.public, CONTEXT, payload).unwrap()
+    }
+
+    fn open(crypto: &RustCrypto, pair: &HpkeKeyPair, sealed: &[u8]) -> Option<SecretBytes> {
+        open_history(crypto, DEFAULT_CIPHERSUITE, &pair.private, CONTEXT, sealed)
+    }
+
+    fn assert_corruption_rejected(
+        sealed: &mut Vec<u8>,
+        truncated_len: usize,
+        open: impl Fn(&[u8]) -> Option<SecretBytes>,
+    ) {
+        sealed.push(0);
+        assert_eq!(open(sealed), None);
+        sealed.pop();
+        *sealed.last_mut().unwrap() ^= 1;
+        assert_eq!(open(sealed), None);
+        *sealed.last_mut().unwrap() ^= 1;
+        assert_eq!(open(&sealed[..truncated_len]), None);
+    }
+
     #[test]
     fn a_sealed_value_opens_only_with_its_key_and_context() {
         let crypto = RustCrypto::default();
         let pair = key_pair(&crypto);
         assert_eq!(pair.public.len(), 32);
-        let sealed = seal_history(
-            &crypto,
-            DEFAULT_CIPHERSUITE,
-            &pair.public,
-            CONTEXT,
-            b"bundle",
-        )
-        .unwrap();
-
+        let sealed = seal(&crypto, &pair, b"bundle");
         assert_eq!(
-            open_history(
-                &crypto,
-                DEFAULT_CIPHERSUITE,
-                &pair.private,
-                CONTEXT,
-                &sealed
-            ),
+            open(&crypto, &pair, &sealed),
             Some(SecretBytes::new(b"bundle".to_vec()))
         );
         assert_eq!(
@@ -317,79 +325,23 @@ mod tests {
             None
         );
         let other = key_pair(&crypto);
-        assert_eq!(
-            open_history(
-                &crypto,
-                DEFAULT_CIPHERSUITE,
-                &other.private,
-                CONTEXT,
-                &sealed
-            ),
-            None
-        );
+        assert_eq!(open(&crypto, &other, &sealed), None);
     }
 
     #[test]
     fn a_sealed_value_is_mls_hpke_ciphertext_and_opens_only_exactly() {
         let crypto = RustCrypto::default();
         let pair = key_pair(&crypto);
-        let sealed = seal_history(
-            &crypto,
-            DEFAULT_CIPHERSUITE,
-            &pair.public,
-            CONTEXT,
-            b"bundle",
-        )
-        .unwrap();
+        let mut sealed = seal(&crypto, &pair, b"bundle");
         // kem_output<V> (32 bytes) then ciphertext<V> (6 + 16 bytes).
         assert_eq!(sealed.len(), 1 + 32 + 1 + 6 + 16);
         assert_eq!(sealed[0], 32);
         // A history delivery's key and hash: its ciphertext's length takes
         // two bytes.
-        let delivery = seal_history(
-            &crypto,
-            DEFAULT_CIPHERSUITE,
-            &pair.public,
-            CONTEXT,
-            &[0; 64],
-        )
-        .unwrap();
+        let delivery = seal(&crypto, &pair, &[0; 64]);
         assert_eq!(delivery.len(), 1 + 32 + 2 + 64 + 16);
 
-        let mut trailing = sealed.clone();
-        trailing.push(0);
-        assert_eq!(
-            open_history(
-                &crypto,
-                DEFAULT_CIPHERSUITE,
-                &pair.private,
-                CONTEXT,
-                &trailing
-            ),
-            None
-        );
-        let mut altered = sealed.clone();
-        *altered.last_mut().unwrap() ^= 1;
-        assert_eq!(
-            open_history(
-                &crypto,
-                DEFAULT_CIPHERSUITE,
-                &pair.private,
-                CONTEXT,
-                &altered
-            ),
-            None
-        );
-        assert_eq!(
-            open_history(
-                &crypto,
-                DEFAULT_CIPHERSUITE,
-                &pair.private,
-                CONTEXT,
-                &sealed[..10]
-            ),
-            None
-        );
+        assert_corruption_rejected(&mut sealed, 10, |bytes| open(&crypto, &pair, bytes));
     }
 
     #[test]
@@ -410,14 +362,7 @@ mod tests {
         // Independently literal EncryptContext: two one-byte-length vectors.
         // Round-tripping through our two helpers cannot pin their shared label.
         let history_info = b"\x16MLS 1.0 Marmot History\x15chat, slots and offer";
-        let sealed = seal_history(
-            &crypto,
-            DEFAULT_CIPHERSUITE,
-            &pair.public,
-            CONTEXT,
-            b"bundle",
-        )
-        .unwrap();
+        let sealed = seal(&crypto, &pair, b"bundle");
         let ciphertext = HpkeCiphertext::tls_deserialize_exact(&sealed).unwrap();
         assert_eq!(
             crypto
@@ -431,50 +376,28 @@ mod tests {
                 .ok(),
             Some(b"bundle".to_vec()),
         );
-        let independently_sealed = crypto
-            .hpke_seal(
-                DEFAULT_CIPHERSUITE.hpke_config(),
-                &pair.public,
-                history_info,
-                &[],
-                b"independent history",
-            )
-            .unwrap()
-            .tls_serialize_detached()
-            .unwrap();
+        let independent_seal = |info: &[u8], plaintext: &[u8]| {
+            crypto
+                .hpke_seal(
+                    DEFAULT_CIPHERSUITE.hpke_config(),
+                    &pair.public,
+                    info,
+                    &[],
+                    plaintext,
+                )
+                .unwrap()
+                .tls_serialize_detached()
+                .unwrap()
+        };
+        let independently_sealed = independent_seal(history_info, b"independent history");
         assert_eq!(
-            open_history(
-                &crypto,
-                DEFAULT_CIPHERSUITE,
-                &pair.private,
-                CONTEXT,
-                &independently_sealed,
-            ),
+            open(&crypto, &pair, &independently_sealed),
             Some(SecretBytes::new(b"independent history".to_vec())),
         );
         // The same key and context under MLS's own Welcome label.
         let welcome_info = encode_component_vectors(&[b"MLS 1.0 Welcome", CONTEXT]);
-        let sealed = crypto
-            .hpke_seal(
-                DEFAULT_CIPHERSUITE.hpke_config(),
-                &pair.public,
-                &welcome_info,
-                &[],
-                b"bundle",
-            )
-            .unwrap()
-            .tls_serialize_detached()
-            .unwrap();
-        assert_eq!(
-            open_history(
-                &crypto,
-                DEFAULT_CIPHERSUITE,
-                &pair.private,
-                CONTEXT,
-                &sealed
-            ),
-            None
-        );
+        let sealed = independent_seal(&welcome_info, b"bundle");
+        assert_eq!(open(&crypto, &pair, &sealed), None);
     }
 
     #[test]
@@ -482,23 +405,8 @@ mod tests {
         let crypto = RustCrypto::default();
         let pair = key_pair(&crypto);
         let plaintext = [0xde, 0xad, 0xbe, 0xef, 0x13, 0x37, 0xca, 0xfe];
-        let sealed = seal_history(
-            &crypto,
-            DEFAULT_CIPHERSUITE,
-            &pair.public,
-            CONTEXT,
-            &plaintext,
-        )
-        .unwrap();
-
-        let opened = open_history(
-            &crypto,
-            DEFAULT_CIPHERSUITE,
-            &pair.private,
-            CONTEXT,
-            &sealed,
-        )
-        .unwrap();
+        let sealed = seal(&crypto, &pair, &plaintext);
+        let opened = open(&crypto, &pair, &sealed).unwrap();
         assert_eq!(opened.as_slice(), &plaintext);
 
         let rendered = format!("{opened:?}");
@@ -539,7 +447,8 @@ mod tests {
 
         // 64-byte delivery plaintext (`key || ciphertext_sha256`):
         // 2-byte varint + 1,120-byte kem_output + 2-byte varint + 80-byte AEAD ciphertext = 1,204 B.
-        let sealed = seal_history(&crypto, pq_suite, &pair.public, CONTEXT, &[0xa5; 64]).unwrap();
+        let mut sealed =
+            seal_history(&crypto, pq_suite, &pair.public, CONTEXT, &[0xa5; 64]).unwrap();
         assert_eq!(sealed.len(), 1_204);
         assert_eq!(sealed.len().div_ceil(3) * 4, 1_608);
 
@@ -558,22 +467,9 @@ mod tests {
             None
         );
 
-        let mut trailing = sealed.clone();
-        trailing.push(0);
-        assert_eq!(
-            open_history(&crypto, pq_suite, &pair.private, CONTEXT, &trailing),
-            None
-        );
-        let mut tampered = sealed.clone();
-        *tampered.last_mut().unwrap() ^= 1;
-        assert_eq!(
-            open_history(&crypto, pq_suite, &pair.private, CONTEXT, &tampered),
-            None
-        );
-        assert_eq!(
-            open_history(&crypto, pq_suite, &pair.private, CONTEXT, &sealed[..100]),
-            None
-        );
+        assert_corruption_rejected(&mut sealed, 100, |bytes| {
+            open_history(&crypto, pq_suite, &pair.private, CONTEXT, bytes)
+        });
 
         let classical = generate_history_key_pair(&crypto, DEFAULT_CIPHERSUITE).unwrap();
         assert_eq!(

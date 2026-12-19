@@ -39,6 +39,28 @@ pub(super) fn client(seed: &[u8]) -> (Engine<SqliteAccountStorage>, SqliteAccoun
     (engine, storage)
 }
 
+fn create_group(
+    alice: &mut Engine<SqliteAccountStorage>,
+    name: &str,
+    members: Vec<cgka_traits::engine::KeyPackage>,
+) -> cgka_traits::GroupId {
+    let (group, created) = alice
+        .create_group(CreateGroupRequest {
+            name: name.into(),
+            description: String::new(),
+            members,
+            required_features: vec![],
+            app_components: vec![],
+            initial_admins: vec![alice.self_id()],
+        })
+        .unwrap();
+    let SendResult::GroupCreated { pending, .. } = created else {
+        panic!("expected GroupCreated");
+    };
+    alice.confirm_published(pending).unwrap();
+    group
+}
+
 #[test]
 fn unknown_routes_do_not_cache() {
     let (mut engine, _) = client(b"unknown-route-cache");
@@ -68,20 +90,7 @@ fn a_failed_rewind_restore_quarantines_its_group_for_the_session() {
     let (mut bob, _) = client(b"bob-rewind-gate");
     let (mut carol, _) = client(b"carol-rewind-gate");
     let bob_kp = bob.fresh_key_package().unwrap();
-    let (group, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "rewind gates".into(),
-            description: String::new(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![alice.self_id()],
-        })
-        .unwrap();
-    let SendResult::GroupCreated { pending, .. } = created else {
-        panic!("expected GroupCreated");
-    };
-    alice.confirm_published(pending).unwrap();
+    let group = create_group(&mut alice, "rewind gates", vec![bob_kp]);
     // A staged invite: its commit is pending and its intent is recorded.
     let carol_kp = carol.fresh_key_package().unwrap();
     let staged = alice
@@ -201,20 +210,7 @@ fn a_failed_rewind_restore_quarantines_its_group_for_the_session() {
 #[test]
 fn openmls_loads_refuse_only_a_failed_rewind_restore() {
     let (mut alice, _) = client(b"alice-mls-load-gate");
-    let (group, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "mls load gate".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![alice.self_id()],
-        })
-        .unwrap();
-    let SendResult::GroupCreated { pending, .. } = created else {
-        panic!("expected GroupCreated");
-    };
-    alice.confirm_published(pending).unwrap();
+    let group = create_group(&mut alice, "mls load gate", vec![]);
     // A read through the cache leaves the object cached; a fresh load skips it.
     let loads = |alice: &Engine<SqliteAccountStorage>| {
         (

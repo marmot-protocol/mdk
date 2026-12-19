@@ -23,7 +23,7 @@ use std::collections::HashMap;
 /// Per-pending sidecar so `confirm_publish` / `rollback_publish` can find
 /// the originating group AND the epoch to revert to on failure. Replaces
 /// the simpler `pending_to_group` map.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct PendingMeta {
     group_id: GroupId,
     prior_epoch: EpochId,
@@ -50,12 +50,9 @@ pub(crate) enum PendingKind {
 /// install infallibly once its durable staging transaction commits.
 #[must_use = "commit a prepared pending publish after its durable staging transaction succeeds"]
 pub(crate) struct PreparedPendingPublish {
-    group_id: GroupId,
-    pre_commit_epoch: EpochId,
+    meta: PendingMeta,
     new_state: EpochState,
     pending_ref: PendingStateRef,
-    kind: PendingKind,
-    audit_context: Option<AuditEventContext>,
 }
 
 impl PreparedPendingPublish {
@@ -64,7 +61,7 @@ impl PreparedPendingPublish {
     }
 
     pub(crate) fn group_id(&self) -> &GroupId {
-        &self.group_id
+        &self.meta.group_id
     }
 
     pub(crate) fn new_epoch(&self) -> EpochId {
@@ -161,12 +158,14 @@ impl EpochManager {
     /// remains fallible as a final guard, but must not introduce a late failure
     /// after a commit and its Welcomes have been written.
     pub(crate) fn ensure_pending_space(&self) -> Result<(), EngineError> {
-        if self.pending_counter == u64::MAX {
-            return Err(EngineError::Backend(
-                "pending reference space exhausted".into(),
-            ));
-        }
-        Ok(())
+        self.next_pending_ref().map(|_| ())
+    }
+
+    fn next_pending_ref(&self) -> Result<PendingStateRef, EngineError> {
+        self.pending_counter
+            .checked_add(1)
+            .map(PendingStateRef::new)
+            .ok_or_else(|| EngineError::Backend("pending reference space exhausted".into()))
     }
 
     /// Reserve a durable handle without installing a group's pending state.
@@ -253,52 +252,37 @@ impl EpochManager {
                 },
             ));
         }
-        let next_counter = self
-            .pending_counter
-            .checked_add(1)
-            .ok_or_else(|| EngineError::Backend("pending reference space exhausted".into()))?;
-        let prepared = self.prepare_pending_with_ref(
+        let pending_ref = self.next_pending_ref()?;
+        let meta = PendingMeta {
             group_id,
-            pre_commit_epoch,
-            new_epoch,
-            pending,
-            PendingStateRef::new(next_counter),
+            prior_epoch: pre_commit_epoch,
             kind,
             audit_context,
-        )?;
-        self.pending_counter = next_counter;
+        };
+        let prepared = self.prepare_pending_with_ref(meta, new_epoch, pending, pending_ref)?;
+        self.pending_counter = pending_ref.as_u64();
         Ok(prepared)
     }
 
     /// Validate that `group_id` can enter `PendingPublish` under an explicit
     /// `pending_ref` without mutating any manager state.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "each input is a distinct field of the pending state it validates"
-    )]
     fn prepare_pending_with_ref(
         &self,
-        group_id: GroupId,
-        pre_commit_epoch: EpochId,
+        meta: PendingMeta,
         new_epoch: EpochId,
         pending: StagedCommitHandle,
         pending_ref: PendingStateRef,
-        kind: PendingKind,
-        audit_context: Option<AuditEventContext>,
     ) -> Result<PreparedPendingPublish, EngineError> {
         let prev = self
             .states
-            .get(&group_id)
+            .get(&meta.group_id)
             .cloned()
-            .unwrap_or_else(|| EpochState::stable(pre_commit_epoch));
+            .unwrap_or_else(|| EpochState::stable(meta.prior_epoch));
         let new_state = prev.begin_pending(new_epoch, pending, pending_ref)?;
         Ok(PreparedPendingPublish {
-            group_id,
-            pre_commit_epoch,
+            meta,
             new_state,
             pending_ref,
-            kind,
-            audit_context,
         })
     }
 
@@ -307,21 +291,13 @@ impl EpochManager {
     pub(crate) fn commit_pending(&mut self, prepared: PreparedPendingPublish) {
         debug_assert!(
             self.states
-                .get(&prepared.group_id)
+                .get(prepared.group_id())
                 .is_none_or(EpochState::is_stable),
             "group epoch state changed between prepare_pending and commit_pending"
         );
         self.states
-            .insert(prepared.group_id.clone(), prepared.new_state);
-        self.pending.insert(
-            prepared.pending_ref,
-            PendingMeta {
-                group_id: prepared.group_id,
-                prior_epoch: prepared.pre_commit_epoch,
-                kind: prepared.kind,
-                audit_context: prepared.audit_context,
-            },
-        );
+            .insert(prepared.meta.group_id.clone(), prepared.new_state);
+        self.pending.insert(prepared.pending_ref, prepared.meta);
     }
 
     /// Recreate a pending-publish slot from its durable frozen fanout after a
@@ -337,15 +313,13 @@ impl EpochManager {
         kind: PendingKind,
     ) -> Result<(), EngineError> {
         self.reserve_pending_ref(pending_ref);
-        let prepared = self.prepare_pending_with_ref(
+        let meta = PendingMeta {
             group_id,
-            pre_commit_epoch,
-            new_epoch,
-            pending,
-            pending_ref,
+            prior_epoch: pre_commit_epoch,
             kind,
-            None,
-        )?;
+            audit_context: None,
+        };
+        let prepared = self.prepare_pending_with_ref(meta, new_epoch, pending, pending_ref)?;
         self.commit_pending(prepared);
         Ok(())
     }
@@ -387,24 +361,11 @@ impl EpochManager {
         &mut self,
         pending: PendingStateRef,
     ) -> Result<(GroupId, EpochId), EngineError> {
-        let meta = self
-            .pending
-            .get(&pending)
-            .cloned()
-            .ok_or(EngineError::UnknownPending)?;
-        let group_id = meta.group_id;
-        let prev = self
-            .states
-            .get(&group_id)
-            .cloned()
-            .ok_or_else(|| EngineError::UnknownGroup(group_id.clone()))?;
-        let merging = prev.confirm_publish()?;
-        let merging_epoch = merging.epoch();
-        let stable = merging.merge_to_stable(merging_epoch)?;
-        // Both transitions succeeded — commit the swap.
-        self.pending.remove(&pending);
-        self.states.insert(group_id.clone(), stable);
-        Ok((group_id, merging_epoch))
+        self.resolve_pending(pending, |previous, _| {
+            let merging = previous.confirm_publish()?;
+            let epoch = merging.epoch();
+            merging.merge_to_stable(epoch)
+        })
     }
 
     /// `PendingPublish → Stable{prior_epoch}`. Counterpart to
@@ -421,22 +382,28 @@ impl EpochManager {
         &mut self,
         pending: PendingStateRef,
     ) -> Result<(GroupId, EpochId), EngineError> {
-        let meta = self
-            .pending
-            .get(&pending)
-            .cloned()
-            .ok_or(EngineError::UnknownPending)?;
-        let group_id = meta.group_id;
-        let prior_epoch = meta.prior_epoch;
-        let prev = self
+        self.resolve_pending(pending, EpochState::rollback_pending)
+    }
+
+    fn resolve_pending(
+        &mut self,
+        pending: PendingStateRef,
+        transition: impl FnOnce(
+            EpochState,
+            EpochId,
+        )
+            -> Result<EpochState, cgka_traits::engine_state::InvalidTransition>,
+    ) -> Result<(GroupId, EpochId), EngineError> {
+        let std::collections::hash_map::Entry::Occupied(slot) = self.pending.entry(pending) else {
+            return Err(EngineError::UnknownPending);
+        };
+        let meta = slot.get();
+        let state = self
             .states
-            .get(&group_id)
-            .cloned()
-            .ok_or_else(|| EngineError::UnknownGroup(group_id.clone()))?;
-        let stable = prev.rollback_pending(prior_epoch)?;
-        self.pending.remove(&pending);
-        self.states.insert(group_id.clone(), stable);
-        Ok((group_id, prior_epoch))
+            .get_mut(&meta.group_id)
+            .ok_or_else(|| EngineError::UnknownGroup(meta.group_id.clone()))?;
+        *state = transition(state.clone(), meta.prior_epoch)?;
+        Ok((slot.remove().group_id, state.epoch()))
     }
 
     /// Transition the named group into `Unrecoverable`. Always legal. Called
@@ -596,31 +563,37 @@ mod tests {
         StagedCommitHandle::from_bytes(vec![0xCD; 4])
     }
 
+    fn prepare(
+        manager: &mut EpochManager,
+        epoch: u64,
+    ) -> Result<PreparedPendingPublish, EngineError> {
+        manager.prepare_pending(
+            gid(),
+            EpochId(epoch),
+            EpochId(epoch + 1),
+            handle(),
+            PendingKind::GroupEvolution,
+            None,
+        )
+    }
+
+    fn pending_from_stable(manager: &mut EpochManager, epoch: u64) -> PendingStateRef {
+        manager.set_stable(gid(), EpochId(epoch));
+        let prepared = prepare(manager, epoch).expect("prepare_pending from Stable succeeds");
+        let pending = prepared.pending_ref();
+        manager.commit_pending(prepared);
+        pending
+    }
+
     #[test]
     fn pending_ref_does_not_wrap() {
         let mut manager = EpochManager::new();
         manager.reserve_pending_ref(PendingStateRef::new(u64::MAX - 1));
-        let final_prepared = manager
-            .prepare_pending(
-                gid(),
-                EpochId(0),
-                EpochId(1),
-                handle(),
-                PendingKind::GroupEvolution,
-                None,
-            )
-            .expect("final pending ref allocates");
+        let final_prepared = prepare(&mut manager, 0).expect("final pending ref allocates");
         assert_eq!(final_prepared.pending_ref().as_u64(), u64::MAX);
         for _ in 0..2 {
             assert!(matches!(
-                manager.prepare_pending(
-                    gid(),
-                    EpochId(0),
-                    EpochId(1),
-                    handle(),
-                    PendingKind::GroupEvolution,
-                    None,
-                ),
+                prepare(&mut manager, 0),
                 Err(EngineError::Backend(message)) if message == "pending reference space exhausted"
             ));
         }
@@ -648,20 +621,7 @@ mod tests {
     fn rollback_publish_restores_prior_stable_state() {
         let mut em = EpochManager::new();
         let group_id = gid();
-        em.set_stable(group_id.clone(), EpochId(7));
-
-        let prepared = em
-            .prepare_pending(
-                group_id.clone(),
-                EpochId(7),
-                EpochId(8),
-                handle(),
-                PendingKind::GroupEvolution,
-                None,
-            )
-            .expect("prepare_pending from Stable succeeds");
-        let pending_ref = prepared.pending_ref();
-        em.commit_pending(prepared);
+        let pending_ref = pending_from_stable(&mut em, 7);
 
         let (rolled_group, prior) = em
             .rollback_publish(pending_ref)
@@ -697,19 +657,7 @@ mod tests {
     fn set_stable_refuses_while_a_local_publication_is_unresolved() {
         let mut em = EpochManager::new();
         let group_id = gid();
-        em.set_stable(group_id.clone(), EpochId(7));
-        let prepared = em
-            .prepare_pending(
-                group_id.clone(),
-                EpochId(7),
-                EpochId(8),
-                handle(),
-                PendingKind::GroupEvolution,
-                None,
-            )
-            .expect("prepare_pending from Stable succeeds");
-        let pending_ref = prepared.pending_ref();
-        em.commit_pending(prepared);
+        let pending_ref = pending_from_stable(&mut em, 7);
 
         em.set_stable(group_id.clone(), EpochId(9));
 
@@ -767,14 +715,7 @@ mod tests {
         em.set_stable(group_id.clone(), EpochId(5));
         em.mark_unrecoverable(&group_id);
 
-        let rejected = em.prepare_pending(
-            group_id.clone(),
-            EpochId(5),
-            EpochId(6),
-            handle(),
-            PendingKind::GroupEvolution,
-            None,
-        );
+        let rejected = prepare(&mut em, 5);
         assert!(matches!(
             rejected,
             Err(EngineError::InvalidTransition(t))
@@ -788,16 +729,7 @@ mod tests {
         assert_eq!(em.epoch(&group_id), Some(EpochId(5)));
 
         em.repair_to_stable(&group_id, EpochId(5)).unwrap();
-        let prepared = em
-            .prepare_pending(
-                group_id.clone(),
-                EpochId(5),
-                EpochId(6),
-                handle(),
-                PendingKind::GroupEvolution,
-                None,
-            )
-            .expect("prepare_pending from Stable succeeds");
+        let prepared = prepare(&mut em, 5).expect("prepare_pending from Stable succeeds");
         let pending_ref = prepared.pending_ref();
         // Before commit_pending, EpochManager still shows Stable and no pending slot.
         assert_eq!(em.state(&group_id).map(|s| s.name()), Some("Stable"));
