@@ -208,6 +208,34 @@ impl Fixture {
         );
         headroom
     }
+    fn receive_memory(&mut self, free: u64) -> impl Future<Output = MediaHttpDone> {
+        crate::client::boxed(move || async move {
+            self.set_free(free);
+            self.tick().await;
+            let done = self.completion().await;
+            assert!(matches!(
+                &done.completion,
+                MediaHttpCompletion::Attachment {
+                    result: Ok(crate::client::AcquiredMediaBody::Memory(_)),
+                    ..
+                }
+            ));
+            done
+        })
+    }
+
+    fn settle_memory(&mut self, done: MediaHttpDone) -> impl Future<Output = ()> {
+        crate::client::boxed(move || {
+            complete_and_settle(
+                &mut self.client,
+                done,
+                &self.shared,
+                &self.http,
+                &mut self.completions,
+            )
+        })
+    }
+
     /// Drive a file-sink completion through retention to `Ready`.
     async fn publish_file(&mut self, plain: &[u8]) {
         let done = self.completion().await;
@@ -402,6 +430,53 @@ fn serve(
     })
 }
 
+struct DownloadServer {
+    reference: crate::MediaAttachmentReference,
+    total: u64,
+    requests: Arc<AtomicUsize>,
+    stop: oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl DownloadServer {
+    fn start(plain: &[u8], framing: Framing) -> impl Future<Output = Self> {
+        crate::client::boxed(move || async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (reference, cipher) = loopback_reference(&listener, plain);
+            let total = cipher.len() as u64;
+            let requests = Arc::new(AtomicUsize::new(0));
+            let (stop, stopped) = oneshot::channel();
+            let task = serve(listener, cipher, framing, Arc::clone(&requests), stopped);
+            Self {
+                reference,
+                total,
+                requests,
+                stop,
+                task,
+            }
+        })
+    }
+
+    fn request_count(&self) -> usize {
+        self.requests.load(Ordering::SeqCst)
+    }
+}
+
+impl Framing {
+    const CONTENT_LENGTH: Self = Self {
+        etag: false,
+        chunked: false,
+    };
+    const VALIDATED: Self = Self {
+        etag: true,
+        chunked: false,
+    };
+    const CHUNKED: Self = Self {
+        etag: false,
+        chunked: true,
+    };
+}
+
 /// File sink, no validator, free space that admits the job (two transfer
 /// limits) but not the body (its staging plus its store file): the first
 /// implementation downloaded until its own staging tripped the reserve,
@@ -412,26 +487,13 @@ fn serve(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn file_sink_without_validator_parks_once_inside_the_loop_window() {
     let plain = vec![0x5a; 32 * MIB as usize];
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (reference, cipher) = loopback_reference(&listener, &plain);
-    let total = cipher.len() as u64;
-    let requests = Arc::new(AtomicUsize::new(0));
-    let (stop, stopped) = oneshot::channel();
-    let server = serve(
-        listener,
-        cipher,
-        Framing {
-            etag: false,
-            chunked: false,
-        },
-        Arc::clone(&requests),
-        stopped,
-    );
-    let mut fixture = explicit_fixture(&reference, MIB).await;
+    let server = DownloadServer::start(&plain, Framing::CONTENT_LENGTH).await;
+    let total = server.total;
+    let mut fixture = explicit_fixture(&server.reference, MIB).await;
     // 1.5 bodies: enough for the store file, not for the staging beside it.
     fixture.set_free(total * 3 / 2);
     fixture.tick().await;
-    let headroom = fixture.park_and_hold(&requests).await;
+    let headroom = fixture.park_and_hold(&server.requests).await;
     assert_eq!(
         headroom,
         2 * total,
@@ -439,19 +501,19 @@ async fn file_sink_without_validator_parks_once_inside_the_loop_window() {
     );
     // The in-memory sink spends one header-only request before handing the
     // transfer to the file sink, which refuses on the declared length.
-    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    assert_eq!(server.request_count(), 2);
     fixture.set_free(2 * total + STORAGE_READMIT_MARGIN_BYTES);
     fixture.tick().await;
     fixture.publish_file(&plain).await;
     assert_eq!(
-        requests.load(Ordering::SeqCst),
+        server.request_count(),
         4,
         "the readmitted attempt probes once more, then publishes through the file sink"
     );
     fixture.tick().await;
     assert!(fixture.completions.try_recv().is_err());
-    stop.send(()).unwrap();
-    server.await.unwrap();
+    server.stop.send(()).unwrap();
+    server.task.await.unwrap();
 }
 
 /// In-memory sink with a validator under the 2x rule (mdk#2314): twice the
@@ -461,28 +523,15 @@ async fn file_sink_without_validator_parks_once_inside_the_loop_window() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn memory_sink_with_validator_publishes_with_twice_the_body_free() {
     let plain = vec![0x6b; (3 * MIB + 5) as usize];
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (reference, cipher) = loopback_reference(&listener, &plain);
-    let total = cipher.len() as u64;
-    let requests = Arc::new(AtomicUsize::new(0));
-    let (stop, stopped) = oneshot::channel();
-    let server = serve(
-        listener,
-        cipher,
-        Framing {
-            etag: true,
-            chunked: false,
-        },
-        Arc::clone(&requests),
-        stopped,
-    );
-    let mut fixture = explicit_fixture(&reference, total).await;
+    let server = DownloadServer::start(&plain, Framing::VALIDATED).await;
+    let total = server.total;
+    let mut fixture = explicit_fixture(&server.reference, total).await;
     fixture.set_free(2 * total);
     fixture.tick().await;
     fixture.publish_memory(&plain).await;
-    assert_eq!(requests.load(Ordering::SeqCst), 1);
-    stop.send(()).unwrap();
-    server.await.unwrap();
+    assert_eq!(server.request_count(), 1);
+    server.stop.send(()).unwrap();
+    server.task.await.unwrap();
 }
 
 /// An interrupted in-memory download keeps its checkpoint on disk, so its
@@ -599,28 +648,15 @@ async fn interrupted_download_retries_with_its_checkpoint_credited() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unknown_length_parks_record_the_proven_need_and_back_off() {
     let plain = vec![0x7c; 16 * MIB as usize];
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (reference, cipher) = loopback_reference(&listener, &plain);
-    let total = cipher.len() as u64;
-    let requests = Arc::new(AtomicUsize::new(0));
-    let (stop, stopped) = oneshot::channel();
-    let server = serve(
-        listener,
-        cipher,
-        Framing {
-            etag: false,
-            chunked: true,
-        },
-        Arc::clone(&requests),
-        stopped,
-    );
-    let mut fixture = explicit_fixture(&reference, MIB).await;
+    let server = DownloadServer::start(&plain, Framing::CHUNKED).await;
+    let total = server.total;
+    let mut fixture = explicit_fixture(&server.reference, MIB).await;
     // Admission (two transfer limits) passes; the staged body trips the
     // check a few MiB in.
     fixture.set_free(4 * MIB);
     fixture.tick().await;
-    let mut target = fixture.park_and_hold(&requests).await;
-    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    let mut target = fixture.park_and_hold(&server.requests).await;
+    assert_eq!(server.request_count(), 2);
     let mut parks = 1;
     // Pin the scheduler's clock, so each readmission delay compares exactly
     // and the early tick below runs strictly before the due time.
@@ -637,11 +673,11 @@ async fn unknown_length_parks_record_the_proven_need_and_back_off() {
         // One byte short of the recorded target keeps the row parked, which
         // pins the target storage recorded: the attempt's own projection.
         fixture.set_free(target + STORAGE_READMIT_MARGIN_BYTES - 1);
-        let before = requests.load(Ordering::SeqCst);
+        let before = server.request_count();
         fixture.tick().await;
         assert!(fixture.completions.try_recv().is_err());
         assert_eq!(fixture.state(), AttachmentTransferState::StorageBlocked);
-        assert_eq!(requests.load(Ordering::SeqCst), before);
+        assert_eq!(server.request_count(), before);
         // Free exactly what the last park asked for, as a slowly emptying disk would.
         fixture.set_free(target + STORAGE_READMIT_MARGIN_BYTES);
         schedule(
@@ -661,7 +697,7 @@ async fn unknown_length_parks_record_the_proven_need_and_back_off() {
             fixture.tick().await;
             assert!(fixture.completions.try_recv().is_err());
             assert_eq!(fixture.state(), AttachmentTransferState::Queued);
-            assert_eq!(requests.load(Ordering::SeqCst), before);
+            assert_eq!(server.request_count(), before);
         }
         clock = due;
         test_clock::set_now(fixture._dir.path(), clock);
@@ -717,12 +753,12 @@ async fn unknown_length_parks_record_the_proven_need_and_back_off() {
         "the trickle must exercise the streak: {parks} parks"
     );
     assert_eq!(
-        requests.load(Ordering::SeqCst),
+        server.request_count(),
         2 * (parks + 1),
         "each parking attempt and the publishing one: an in-memory probe, then the file sink"
     );
-    stop.send(()).unwrap();
-    server.await.unwrap();
+    server.stop.send(()).unwrap();
+    server.task.await.unwrap();
 }
 
 /// A validated file-sink job parked mid-transfer by free space dropping while
@@ -1029,42 +1065,13 @@ async fn pressure_after_the_body_arrives_parks_with_a_complete_checkpoint_and_re
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn memory_publication_onto_a_full_disk_parks_until_room_returns() {
     let plain = vec![0x44; (2 * MIB + 9) as usize];
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (reference, cipher) = loopback_reference(&listener, &plain);
-    let requests = Arc::new(AtomicUsize::new(0));
-    let (stop, stopped) = oneshot::channel();
-    let server = serve(
-        listener,
-        cipher,
-        Framing {
-            etag: false,
-            chunked: false,
-        },
-        Arc::clone(&requests),
-        stopped,
-    );
-    let mut fixture = explicit_fixture(&reference, 4 * MIB).await;
+    let server = DownloadServer::start(&plain, Framing::CONTENT_LENGTH).await;
+    let mut fixture = explicit_fixture(&server.reference, 4 * MIB).await;
     let free = 64 * MIB;
-    fixture.set_free(free);
-    fixture.tick().await;
-    let done = fixture.completion().await;
-    assert!(matches!(
-        &done.completion,
-        MediaHttpCompletion::Attachment {
-            result: Ok(crate::client::AcquiredMediaBody::Memory(_)),
-            ..
-        }
-    ));
+    let done = fixture.receive_memory(free).await;
     // The volume reports room, but writing the body hits a full disk.
     fixture.media().simulate_full_disk_for_test(true);
-    complete_and_settle(
-        &mut fixture.client,
-        done,
-        &fixture.shared,
-        &fixture.http,
-        &mut fixture.completions,
-    )
-    .await;
+    fixture.settle_memory(done).await;
     assert_eq!(fixture.state(), AttachmentTransferState::StorageBlocked);
     assert_eq!(
         fixture
@@ -1083,14 +1090,14 @@ async fn memory_publication_onto_a_full_disk_parks_until_room_returns() {
         "free space short of the refusal plus a body readmits nothing"
     );
     assert_eq!(fixture.state(), AttachmentTransferState::StorageBlocked);
-    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    assert_eq!(server.request_count(), 1);
     fixture.media().simulate_full_disk_for_test(false);
     fixture.set_free(target + STORAGE_READMIT_MARGIN_BYTES);
     fixture.tick().await;
     fixture.publish_memory(&plain).await;
-    assert_eq!(requests.load(Ordering::SeqCst), 2);
-    stop.send(()).unwrap();
-    server.await.unwrap();
+    assert_eq!(server.request_count(), 2);
+    server.stop.send(()).unwrap();
+    server.task.await.unwrap();
 }
 
 /// A full disk while publishing an in-memory body whose checkpoint is on disk
@@ -1101,33 +1108,11 @@ async fn memory_publication_onto_a_full_disk_parks_until_room_returns() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn memory_publication_onto_a_full_disk_with_a_checkpoint_parks_for_the_store_file() {
     let plain = vec![0x46; (3 * MIB + 5) as usize];
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (reference, cipher) = loopback_reference(&listener, &plain);
-    let total = cipher.len() as u64;
-    let requests = Arc::new(AtomicUsize::new(0));
-    let (stop, stopped) = oneshot::channel();
-    let server = serve(
-        listener,
-        cipher,
-        Framing {
-            etag: true,
-            chunked: false,
-        },
-        Arc::clone(&requests),
-        stopped,
-    );
-    let mut fixture = explicit_fixture(&reference, total).await;
+    let server = DownloadServer::start(&plain, Framing::VALIDATED).await;
+    let total = server.total;
+    let mut fixture = explicit_fixture(&server.reference, total).await;
     let free = 2 * total + MIB;
-    fixture.set_free(free);
-    fixture.tick().await;
-    let done = fixture.completion().await;
-    assert!(matches!(
-        &done.completion,
-        MediaHttpCompletion::Attachment {
-            result: Ok(crate::client::AcquiredMediaBody::Memory(_)),
-            ..
-        }
-    ));
+    let done = fixture.receive_memory(free).await;
     let saved = fixture
         .storage
         .app_storage()
@@ -1135,14 +1120,7 @@ async fn memory_publication_onto_a_full_disk_with_a_checkpoint_parks_for_the_sto
         .unwrap();
     assert_eq!(saved, 3 * MIB, "every whole checkpoint unit is on disk");
     fixture.media().simulate_full_disk_for_test(true);
-    complete_and_settle(
-        &mut fixture.client,
-        done,
-        &fixture.shared,
-        &fixture.http,
-        &mut fixture.completions,
-    )
-    .await;
+    fixture.settle_memory(done).await;
     assert_eq!(fixture.state(), AttachmentTransferState::StorageBlocked);
     // The refusal measured the pinned space less the checkpoint.
     let target = free - saved + plain.len() as u64;
@@ -1159,12 +1137,12 @@ async fn memory_publication_onto_a_full_disk_with_a_checkpoint_parks_for_the_sto
     fixture.tick().await;
     fixture.publish_memory(&plain).await;
     assert_eq!(
-        requests.load(Ordering::SeqCst),
+        server.request_count(),
         2,
         "the readmitted attempt resumes its checkpoint with one Range request"
     );
-    stop.send(()).unwrap();
-    server.await.unwrap();
+    server.stop.send(()).unwrap();
+    server.task.await.unwrap();
 }
 
 /// A full disk during file-sink publication parks as well. This body has no
@@ -1175,21 +1153,8 @@ async fn memory_publication_onto_a_full_disk_with_a_checkpoint_parks_for_the_sto
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn file_publication_onto_a_full_disk_parks_until_room_returns() {
     let plain = vec![0x45; (3 * MIB + 5) as usize];
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (reference, cipher) = loopback_reference(&listener, &plain);
-    let requests = Arc::new(AtomicUsize::new(0));
-    let (stop, stopped) = oneshot::channel();
-    let server = serve(
-        listener,
-        cipher,
-        Framing {
-            etag: false,
-            chunked: false,
-        },
-        Arc::clone(&requests),
-        stopped,
-    );
-    let mut fixture = explicit_fixture(&reference, MIB).await;
+    let server = DownloadServer::start(&plain, Framing::CONTENT_LENGTH).await;
+    let mut fixture = explicit_fixture(&server.reference, MIB).await;
     let free = 64 * MIB;
     fixture.set_free(free);
     fixture.tick().await;
@@ -1228,15 +1193,15 @@ async fn file_publication_onto_a_full_disk_parks_until_room_returns() {
     fixture.tick().await;
     assert!(fixture.completions.try_recv().is_err());
     assert_eq!(fixture.state(), AttachmentTransferState::StorageBlocked);
-    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    assert_eq!(server.request_count(), 2);
     fixture.media().simulate_full_disk_for_test(false);
     fixture.set_free(target + STORAGE_READMIT_MARGIN_BYTES);
     fixture.tick().await;
     fixture.publish_file(&plain).await;
     // Without a checkpoint the readmitted attempt probes the in-memory sink first.
-    assert_eq!(requests.load(Ordering::SeqCst), 4);
-    stop.send(()).unwrap();
-    server.await.unwrap();
+    assert_eq!(server.request_count(), 4);
+    server.stop.send(()).unwrap();
+    server.task.await.unwrap();
 }
 
 /// Parking and readmission both reach a transfer subscription. A parked row
@@ -1247,25 +1212,12 @@ async fn file_publication_onto_a_full_disk_parks_until_room_returns() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn transfer_subscribers_see_park_and_readmission_without_the_active_refresh() {
     let plain = vec![0x6c; 2 * MIB as usize];
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (reference, cipher) = loopback_reference(&listener, &plain);
-    let total = cipher.len() as u64;
-    let requests = Arc::new(AtomicUsize::new(0));
-    let (stop, stopped) = oneshot::channel();
-    let server = serve(
-        listener,
-        cipher,
-        Framing {
-            etag: true,
-            chunked: false,
-        },
-        Arc::clone(&requests),
-        stopped,
-    );
+    let server = DownloadServer::start(&plain, Framing::VALIDATED).await;
+    let total = server.total;
     // A transfer limit below the body sends it through the file sink. Its
     // admission (two limits) passes in 1.5 bodies of free space, and its
     // declared-size check (two bodies) parks it.
-    let mut fixture = explicit_fixture(&reference, MIB).await;
+    let mut fixture = explicit_fixture(&server.reference, MIB).await;
     let runtime = fixture.client.app.runtime();
     fixture.shared = runtime.shared.clone();
     let stream = runtime
@@ -1321,8 +1273,8 @@ async fn transfer_subscribers_see_park_and_readmission_without_the_active_refres
     stream.close();
     drop(fixture);
     runtime.shutdown_and_close().await.unwrap();
-    stop.send(()).unwrap();
-    server.await.unwrap();
+    server.stop.send(()).unwrap();
+    server.task.await.unwrap();
 }
 
 /// The growth rule itself, chunk by chunk: an undeclared length doubles up to
