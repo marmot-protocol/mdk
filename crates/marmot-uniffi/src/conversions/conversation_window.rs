@@ -754,96 +754,21 @@ fn visible_row_key(row: &app::TimelineMessageRecord, trusted: bool) -> impl Part
     )
 }
 
-impl std::fmt::Debug for ConversationCapabilitiesFfi {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ConversationCapabilitiesFfi")
-            .finish_non_exhaustive()
-    }
-}
-impl std::fmt::Debug for ConversationHeaderFfi {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ConversationHeaderFfi")
-            .finish_non_exhaustive()
-    }
-}
-impl std::fmt::Debug for ConversationIdentityFfi {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ConversationIdentityFfi")
-            .finish_non_exhaustive()
-    }
-}
-impl std::fmt::Debug for ConversationSystemReferencesFfi {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ConversationSystemReferencesFfi")
-            .finish_non_exhaustive()
-    }
-}
-impl std::fmt::Debug for ConversationReactionFfi {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ConversationReactionFfi")
-            .finish_non_exhaustive()
-    }
-}
-impl std::fmt::Debug for ConversationReactionsFfi {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ConversationReactionsFfi")
-            .finish_non_exhaustive()
-    }
-}
-impl std::fmt::Debug for ConversationMessageReferencesFfi {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ConversationMessageReferencesFfi")
-            .finish_non_exhaustive()
-    }
-}
-impl std::fmt::Debug for ConversationOpenReadStateFfi {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ConversationOpenReadStateFfi")
-            .finish_non_exhaustive()
-    }
-}
-impl std::fmt::Debug for SelectedMessageDraftAttachmentFfi {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SelectedMessageDraftAttachmentFfi")
-            .finish_non_exhaustive()
-    }
-}
-impl std::fmt::Debug for SelectedMessageDraftContentFfi {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SelectedMessageDraftContentFfi")
-            .finish_non_exhaustive()
-    }
-}
-impl std::fmt::Debug for ConversationWindowRevisionFfi {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ConversationWindowRevisionFfi")
-            .finish_non_exhaustive()
-    }
-}
-impl std::fmt::Debug for ConversationAnchorOutcomeFfi {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ConversationAnchorOutcomeFfi")
-            .finish_non_exhaustive()
-    }
-}
-impl std::fmt::Debug for SelectedMessageDraftFfi {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SelectedMessageDraftFfi")
-            .finish_non_exhaustive()
-    }
-}
-impl std::fmt::Debug for ConversationMessageFfi {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ConversationMessageFfi")
-            .finish_non_exhaustive()
-    }
-}
-impl std::fmt::Debug for ConversationWindowSnapshotFfi {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ConversationWindowSnapshotFfi")
-            .finish_non_exhaustive()
-    }
-}
+redact!(ConversationCapabilitiesFfi);
+redact!(ConversationHeaderFfi);
+redact!(ConversationIdentityFfi);
+redact!(ConversationSystemReferencesFfi);
+redact!(ConversationReactionFfi);
+redact!(ConversationReactionsFfi);
+redact!(ConversationMessageReferencesFfi);
+redact!(ConversationOpenReadStateFfi);
+redact!(SelectedMessageDraftAttachmentFfi);
+redact!(SelectedMessageDraftContentFfi);
+redact!(ConversationWindowRevisionFfi);
+redact!(ConversationAnchorOutcomeFfi);
+redact!(SelectedMessageDraftFfi);
+redact!(ConversationMessageFfi);
+redact!(ConversationWindowSnapshotFfi);
 
 #[cfg(test)]
 mod tests {

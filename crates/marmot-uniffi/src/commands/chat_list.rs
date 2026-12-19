@@ -244,29 +244,11 @@ impl Marmot {
 
 #[cfg(test)]
 mod tests {
+    use crate::commands::test_support as support;
     use std::sync::Arc;
-
-    use cgka_traits::TransportEndpoint;
-    use marmot_app::{AccountSetupReadiness, AccountSetupRequest, MarmotApp, MarmotAppRuntime};
-    use nostr_sdk::local_relay::MockRelay;
 
     use super::*;
     use crate::{ChatListSubscriptionUpdateFfi, ChatListUpdateTriggerFfi};
-
-    async fn wait_for_network_ready(runtime: &MarmotAppRuntime, account_ref: &str) {
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            loop {
-                if runtime.account_setup_readiness(account_ref).unwrap()
-                    == AccountSetupReadiness::NetworkReady
-                {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("generated identity must become network-ready");
-    }
 
     fn reusable_direct_conversation_winner(
         left: &ChatListRowFfi,
@@ -335,89 +317,18 @@ mod tests {
 
     #[test]
     fn chat_pins_round_trip_across_runtime_and_ffi() {
-        let test_thread = std::thread::Builder::new()
-            .name("ffi-chat-pin-runtime-round-trip".to_owned())
-            .stack_size(4 * 1024 * 1024)
-            .spawn(|| {
-                let test_runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap();
-                test_runtime.block_on(chat_pins_round_trip_body());
-            })
-            .unwrap();
-        test_thread.join().unwrap();
+        support::on_large_stack("ffi-chat-pin-runtime-round-trip", chat_pins_round_trip_body);
     }
 
     async fn chat_pins_round_trip_body() {
-        let relay = MockRelay::run().await.expect("start mock relay");
-        let relay_url = relay.url().await.to_string();
-        let root = tempfile::tempdir().expect("tempdir");
-        let app = MarmotApp::with_relays(root.path(), vec![relay_url.clone()]);
-        let runtime = app.runtime();
-        let kit = Marmot { app, runtime };
-        let endpoint = TransportEndpoint(relay_url.clone());
-        let account = kit
-            .runtime
-            .create_identity(AccountSetupRequest {
-                default_relays: vec![endpoint.clone()],
-                bootstrap_relays: vec![endpoint],
-                publish_missing_relay_lists: true,
-                publish_initial_key_package: true,
-                ..AccountSetupRequest::default()
-            })
-            .await
-            .expect("create identity");
-        let account_ref = account.account.account_id_hex;
-        wait_for_network_ready(&kit.runtime, &account_ref).await;
-        let first = kit
-            .create_group(
-                account_ref.clone(),
-                "First pin".to_owned(),
-                Vec::new(),
-                None,
-            )
-            .await
-            .expect("create first group")
-            .group_id_hex
-            .expect("selected members create a group");
-        let second = kit
-            .create_group(
-                account_ref.clone(),
-                "Second pin".to_owned(),
-                Vec::new(),
-                None,
-            )
-            .await
-            .expect("create second group")
-            .group_id_hex
-            .expect("selected members create a group");
+        let (_relay, _root, kit, relay_url) = support::mock_kit().await;
+        let (account_ref, _) = support::network_identity(&kit, relay_url.clone()).await;
+        let first = support::create_group(&kit, &account_ref, "First pin", Vec::new()).await;
+        let second = support::create_group(&kit, &account_ref, "Second pin", Vec::new()).await;
 
-        let isolated_endpoint = TransportEndpoint(relay_url);
-        let isolated_account = kit
-            .runtime
-            .create_identity(AccountSetupRequest {
-                default_relays: vec![isolated_endpoint.clone()],
-                bootstrap_relays: vec![isolated_endpoint],
-                publish_missing_relay_lists: true,
-                publish_initial_key_package: true,
-                ..AccountSetupRequest::default()
-            })
-            .await
-            .expect("create isolated identity");
-        let isolated_account_ref = isolated_account.account.account_id_hex;
-        wait_for_network_ready(&kit.runtime, &isolated_account_ref).await;
-        let isolated_group = kit
-            .create_group(
-                isolated_account_ref.clone(),
-                "Isolated pin".to_owned(),
-                Vec::new(),
-                None,
-            )
-            .await
-            .expect("create isolated group")
-            .group_id_hex
-            .expect("selected members create a group");
+        let (isolated_account_ref, _) = support::network_identity(&kit, relay_url).await;
+        let isolated_group =
+            support::create_group(&kit, &isolated_account_ref, "Isolated pin", Vec::new()).await;
         let isolated_state = kit
             .set_chat_pinned(isolated_account_ref.clone(), isolated_group.clone(), true)
             .expect("pin isolated group");
@@ -699,67 +610,19 @@ mod tests {
     fn chat_list_row_matches_full_list_and_stays_independent_of_chat_count() {
         // These sizes exercise returned rows and account isolation. A single
         // recorded sample proves instrumentation cardinality, not query cost.
-        let test_thread = std::thread::Builder::new()
-            .name("ffi-chat-list-row-round-trip".to_owned())
-            .stack_size(4 * 1024 * 1024)
-            .spawn(|| {
-                let test_runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap();
-                test_runtime.block_on(chat_list_row_round_trip_body());
-            })
-            .unwrap();
-        test_thread.join().unwrap();
+        support::on_large_stack(
+            "ffi-chat-list-row-round-trip",
+            chat_list_row_round_trip_body,
+        );
     }
 
     async fn chat_list_row_round_trip_body() {
-        let relay = MockRelay::run().await.expect("start mock relay");
-        let relay_url = relay.url().await.to_string();
-        let root = tempfile::tempdir().expect("tempdir");
-        let app = MarmotApp::with_relays(root.path(), vec![relay_url.clone()]);
-        let runtime = app.runtime();
-        let kit = Marmot { app, runtime };
-        let endpoint = TransportEndpoint(relay_url.clone());
-        let account = kit
-            .runtime
-            .create_identity(AccountSetupRequest {
-                default_relays: vec![endpoint.clone()],
-                bootstrap_relays: vec![endpoint],
-                publish_missing_relay_lists: true,
-                publish_initial_key_package: true,
-                ..AccountSetupRequest::default()
-            })
-            .await
-            .expect("create identity");
-        let account_ref = account.account.account_id_hex;
-        wait_for_network_ready(&kit.runtime, &account_ref).await;
+        let (_relay, _root, kit, relay_url) = support::mock_kit().await;
+        let (account_ref, _) = support::network_identity(&kit, relay_url.clone()).await;
 
-        let isolated_endpoint = TransportEndpoint(relay_url);
-        let isolated_account = kit
-            .runtime
-            .create_identity(AccountSetupRequest {
-                default_relays: vec![isolated_endpoint.clone()],
-                bootstrap_relays: vec![isolated_endpoint],
-                publish_missing_relay_lists: true,
-                publish_initial_key_package: true,
-                ..AccountSetupRequest::default()
-            })
-            .await
-            .expect("create isolated identity");
-        let isolated_account_ref = isolated_account.account.account_id_hex;
-        wait_for_network_ready(&kit.runtime, &isolated_account_ref).await;
-        let isolated_group = kit
-            .create_group(
-                isolated_account_ref.clone(),
-                "Isolated row".to_owned(),
-                Vec::new(),
-                None,
-            )
-            .await
-            .expect("create isolated group")
-            .group_id_hex
-            .expect("selected members create a group");
+        let (isolated_account_ref, _) = support::network_identity(&kit, relay_url).await;
+        let isolated_group =
+            support::create_group(&kit, &isolated_account_ref, "Isolated row", Vec::new()).await;
 
         let detailed = kit
             .create_group_detailed(account_ref.clone(), "Detailed".to_owned(), Vec::new(), None)
@@ -775,13 +638,7 @@ mod tests {
 
         let mut group_ids = vec![detailed.group_id_hex];
         for title in ["Alpha", "Beta", "Gamma", "Delta"] {
-            group_ids.push(
-                kit.create_group(account_ref.clone(), title.to_owned(), Vec::new(), None)
-                    .await
-                    .expect("create group")
-                    .group_id_hex
-                    .expect("selected members create a group"),
-            );
+            group_ids.push(support::create_group(&kit, &account_ref, title, Vec::new()).await);
         }
         let target = group_ids[2].clone();
 
@@ -872,75 +729,20 @@ mod tests {
         // This owner pins account/peer selection and durable row ordering.
         // Sample cardinality is not a query-complexity proof; the storage
         // direct_conversation_candidate_rows_are_keyed_by_peer owner checks indexing.
-        let test_thread = std::thread::Builder::new()
-            .name("ffi-existing-direct-conversation".to_owned())
-            .stack_size(4 * 1024 * 1024)
-            .spawn(|| {
-                let test_runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap();
-                test_runtime.block_on(existing_direct_conversation_lookup_body());
-            })
-            .unwrap();
-        test_thread.join().unwrap();
+        support::on_large_stack(
+            "ffi-existing-direct-conversation",
+            existing_direct_conversation_lookup_body,
+        );
     }
 
     async fn existing_direct_conversation_lookup_body() {
-        let relay = MockRelay::run().await.expect("start mock relay");
-        let relay_url = relay.url().await.to_string();
-        let root = tempfile::tempdir().expect("tempdir");
-        let app = MarmotApp::with_relays(root.path(), vec![relay_url.clone()]);
-        let runtime = app.runtime();
-        let kit = Marmot { app, runtime };
-        let endpoint = TransportEndpoint(relay_url.clone());
-        let account = kit
-            .runtime
-            .create_identity(AccountSetupRequest {
-                default_relays: vec![endpoint.clone()],
-                bootstrap_relays: vec![endpoint.clone()],
-                publish_missing_relay_lists: true,
-                publish_initial_key_package: true,
-                ..AccountSetupRequest::default()
-            })
-            .await
-            .expect("create identity");
-        let account_ref = account.account.account_id_hex.clone();
-        let account_label = account.account.label.clone();
-        wait_for_network_ready(&kit.runtime, &account_ref).await;
-        let peer = kit
-            .runtime
-            .create_identity(AccountSetupRequest {
-                default_relays: vec![endpoint.clone()],
-                bootstrap_relays: vec![endpoint.clone()],
-                publish_missing_relay_lists: true,
-                publish_initial_key_package: true,
-                ..AccountSetupRequest::default()
-            })
-            .await
-            .expect("create peer identity");
-        let peer_ref = peer.account.account_id_hex;
-        wait_for_network_ready(&kit.runtime, &peer_ref).await;
-        let isolated = kit
-            .runtime
-            .create_identity(AccountSetupRequest {
-                default_relays: vec![endpoint.clone()],
-                bootstrap_relays: vec![endpoint.clone()],
-                publish_missing_relay_lists: true,
-                publish_initial_key_package: true,
-                ..AccountSetupRequest::default()
-            })
-            .await
-            .expect("create isolated identity");
-        let isolated_ref = isolated.account.account_id_hex;
-        wait_for_network_ready(&kit.runtime, &isolated_ref).await;
+        let (_relay, _root, kit, relay_url) = support::mock_kit().await;
+        let (account_ref, account_label) = support::network_identity(&kit, relay_url.clone()).await;
+        let (peer_ref, _) = support::network_identity(&kit, relay_url.clone()).await;
+        let (isolated_ref, _) = support::network_identity(&kit, relay_url.clone()).await;
 
         for title in ["Alpha", "Beta", "Gamma"] {
-            kit.create_group(account_ref.clone(), title.to_owned(), Vec::new(), None)
-                .await
-                .expect("create unrelated group")
-                .group_id_hex
-                .expect("selected members create a group");
+            support::create_group(&kit, &account_ref, title, Vec::new()).await;
         }
 
         let unknown_peer = "dd".repeat(32);
@@ -971,28 +773,8 @@ mod tests {
             MarmotKitError::UnknownAccount { .. }
         ));
 
-        let first = kit
-            .create_group(
-                account_ref.clone(),
-                String::new(),
-                vec![peer_ref.clone()],
-                None,
-            )
-            .await
-            .expect("create first direct conversation")
-            .group_id_hex
-            .expect("selected members create a group");
-        let second = kit
-            .create_group(
-                account_ref.clone(),
-                String::new(),
-                vec![peer_ref.clone()],
-                None,
-            )
-            .await
-            .expect("create duplicate historical direct conversation")
-            .group_id_hex
-            .expect("selected members create a group");
+        let first = support::create_group(&kit, &account_ref, "", vec![peer_ref.clone()]).await;
+        let second = support::create_group(&kit, &account_ref, "", vec![peer_ref.clone()]).await;
         kit.send_text(account_ref.clone(), second.clone(), "later".into())
             .await
             .expect("bump activity on the newer duplicate");
@@ -1009,28 +791,8 @@ mod tests {
         let expected_group_id = reusable_direct_conversation_winner(&first_row, &second_row);
 
         for _ in 0..3 {
-            let other_peer = kit
-                .runtime
-                .create_identity(AccountSetupRequest {
-                    default_relays: vec![endpoint.clone()],
-                    bootstrap_relays: vec![endpoint.clone()],
-                    publish_missing_relay_lists: true,
-                    publish_initial_key_package: true,
-                    ..AccountSetupRequest::default()
-                })
-                .await
-                .expect("create other-peer identity");
-            wait_for_network_ready(&kit.runtime, &other_peer.account.account_id_hex).await;
-            kit.create_group(
-                account_ref.clone(),
-                String::new(),
-                vec![other_peer.account.account_id_hex],
-                None,
-            )
-            .await
-            .expect("create other-peer direct conversation")
-            .group_id_hex
-            .expect("selected members create a group");
+            let (other_peer, _) = support::network_identity(&kit, relay_url.clone()).await;
+            support::create_group(&kit, &account_ref, "", vec![other_peer]).await;
         }
 
         let candidates = kit

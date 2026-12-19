@@ -13,6 +13,31 @@ use crate::errors::MarmotKitError;
 use crate::external_signer::{ExternalAccountSignerAdapter, ExternalAccountSignerFfi};
 use crate::{Marmot, conversions, endpoints};
 
+fn running_account(result: marmot_app::AccountSetupResult) -> AccountSummaryFfi {
+    let account = result.account;
+    AccountSummaryFfi {
+        label: account.label,
+        account_id_hex: account.account_id_hex,
+        local_signing: account.local_signing,
+        external_signing: account.external_signing,
+        signed_out: account.signed_out,
+        running: true,
+        unlinked: account.unlinked,
+    }
+}
+
+fn managed_account(account: marmot_app::ManagedAccount) -> AccountSummaryFfi {
+    AccountSummaryFfi {
+        label: account.label,
+        account_id_hex: account.account_id_hex,
+        local_signing: account.local_signing,
+        external_signing: account.external_signing,
+        signed_out: account.signed_out,
+        running: account.running,
+        unlinked: account.unlinked,
+    }
+}
+
 #[marmot_uniffi_macros::on_tokio_runtime]
 #[uniffi::export]
 impl Marmot {
@@ -24,18 +49,12 @@ impl Marmot {
     /// `false` for accounts that haven't been brought up by the current
     /// process yet.
     pub fn list_accounts(&self) -> Result<Vec<AccountSummaryFfi>, MarmotKitError> {
-        let managed = self.runtime.accounts().managed_accounts()?;
-        Ok(managed
+        Ok(self
+            .runtime
+            .accounts()
+            .managed_accounts()?
             .into_iter()
-            .map(|m| AccountSummaryFfi {
-                label: m.label,
-                account_id_hex: m.account_id_hex,
-                local_signing: m.local_signing,
-                external_signing: m.external_signing,
-                signed_out: m.signed_out,
-                running: m.running,
-                unlinked: m.unlinked,
-            })
+            .map(managed_account)
             .collect())
     }
 
@@ -51,12 +70,7 @@ impl Marmot {
     pub fn account_unread_summary(
         &self,
     ) -> Result<Vec<conversions::AccountUnreadFfi>, MarmotKitError> {
-        Ok(self
-            .runtime
-            .account_unread_summary()?
-            .into_iter()
-            .map(Into::into)
-            .collect())
+        super::ffi_list(self.runtime.account_unread_summary())
     }
 
     /// Remove a local-signing account from this device. It keeps running when
@@ -136,26 +150,9 @@ impl Marmot {
         bootstrap_relays: Vec<String>,
         inbox_relays: Vec<String>,
     ) -> Result<AccountSummaryFfi, MarmotKitError> {
-        let request = AccountSetupRequest {
-            identity: None,
-            import_nsec: None,
-            default_relays: endpoints(&default_relays),
-            bootstrap_relays: endpoints(&bootstrap_relays),
-            inbox_relays: endpoints(&inbox_relays),
-            discovery_relays: self.app.discovery_indexer_relays(),
-            publish_missing_relay_lists: true,
-            publish_initial_key_package: true,
-        };
+        let request = self.account_setup_request(&default_relays, &bootstrap_relays, &inbox_relays);
         let result = self.runtime.create_identity(request).await?;
-        Ok(AccountSummaryFfi {
-            label: result.account.label,
-            account_id_hex: result.account.account_id_hex,
-            local_signing: result.account.local_signing,
-            external_signing: result.account.external_signing,
-            signed_out: result.account.signed_out,
-            running: true,
-            unlinked: result.account.unlinked,
-        })
+        Ok(running_account(result))
     }
 
     /// Create a generated identity and return at durable local readiness with
@@ -236,23 +233,10 @@ impl Marmot {
         let request = AccountSetupRequest {
             identity: public_identity,
             import_nsec,
-            default_relays: endpoints(&default_relays),
-            bootstrap_relays: endpoints(&bootstrap_relays),
-            inbox_relays: endpoints(&inbox_relays),
-            discovery_relays: self.app.discovery_indexer_relays(),
-            publish_missing_relay_lists: true,
-            publish_initial_key_package: true,
+            ..self.account_setup_request(&default_relays, &bootstrap_relays, &inbox_relays)
         };
         let result = self.runtime.create_or_import_account(request).await?;
-        Ok(AccountSummaryFfi {
-            label: result.account.label,
-            account_id_hex: result.account.account_id_hex,
-            local_signing: result.account.local_signing,
-            external_signing: result.account.external_signing,
-            signed_out: result.account.signed_out,
-            running: true,
-            unlinked: result.account.unlinked,
-        })
+        Ok(running_account(result))
     }
 
     /// Remove only the legacy ambiguous partial-account shape so a subsequent
@@ -299,26 +283,13 @@ impl Marmot {
         let request = AccountSetupRequest {
             identity: None,
             import_nsec: Some(Zeroizing::new(nsec)),
-            default_relays: endpoints(&default_relays),
-            bootstrap_relays: endpoints(&bootstrap_relays),
-            inbox_relays: endpoints(&inbox_relays),
-            discovery_relays: self.app.discovery_indexer_relays(),
-            publish_missing_relay_lists: true,
-            publish_initial_key_package: true,
+            ..self.account_setup_request(&default_relays, &bootstrap_relays, &inbox_relays)
         };
         let result = self
             .runtime
             .recover_incomplete_account_setup(request, acknowledge_possible_key_package_orphan)
             .await?;
-        Ok(AccountSummaryFfi {
-            label: result.account.label,
-            account_id_hex: result.account.account_id_hex,
-            local_signing: result.account.local_signing,
-            external_signing: result.account.external_signing,
-            signed_out: result.account.signed_out,
-            running: true,
-            unlinked: result.account.unlinked,
-        })
+        Ok(running_account(result))
     }
 
     /// Log in with an external account signer such as Amber/NIP-55.
@@ -345,30 +316,13 @@ impl Marmot {
         bootstrap_relays: Vec<String>,
         inbox_relays: Vec<String>,
     ) -> Result<AccountSummaryFfi, MarmotKitError> {
-        let request = AccountSetupRequest {
-            identity: None,
-            import_nsec: None,
-            default_relays: endpoints(&default_relays),
-            bootstrap_relays: endpoints(&bootstrap_relays),
-            inbox_relays: endpoints(&inbox_relays),
-            discovery_relays: self.app.discovery_indexer_relays(),
-            publish_missing_relay_lists: true,
-            publish_initial_key_package: true,
-        };
+        let request = self.account_setup_request(&default_relays, &bootstrap_relays, &inbox_relays);
         let signer = ExternalAccountSignerAdapter::new(signer);
         let result = self
             .runtime
             .login_external_signer(public_key, signer, request)
             .await?;
-        Ok(AccountSummaryFfi {
-            label: result.account.label,
-            account_id_hex: result.account.account_id_hex,
-            local_signing: result.account.local_signing,
-            external_signing: result.account.external_signing,
-            signed_out: result.account.signed_out,
-            running: true,
-            unlinked: result.account.unlinked,
-        })
+        Ok(running_account(result))
     }
 
     /// Re-register an external signer for an already-known external account.
@@ -398,15 +352,7 @@ impl Marmot {
         account_ref: String,
     ) -> Result<AccountSummaryFfi, MarmotKitError> {
         let account = self.runtime.sign_in_account(&account_ref).await?;
-        Ok(AccountSummaryFfi {
-            label: account.label,
-            account_id_hex: account.account_id_hex,
-            local_signing: account.local_signing,
-            external_signing: account.external_signing,
-            signed_out: account.signed_out,
-            running: account.running,
-            unlinked: account.unlinked,
-        })
+        Ok(managed_account(account))
     }
 
     /// Publish (or re-publish) the NIP-65 and inbox relay lists for
@@ -453,13 +399,11 @@ impl Marmot {
         account_ref: String,
         bootstrap_relays: Vec<String>,
     ) -> Result<Vec<conversions::AccountKeyPackageFfi>, MarmotKitError> {
-        Ok(self
-            .runtime
-            .account_key_packages(&account_ref, endpoints(&bootstrap_relays))
-            .await?
-            .into_iter()
-            .map(Into::into)
-            .collect())
+        super::ffi_list(
+            self.runtime
+                .account_key_packages(&account_ref, endpoints(&bootstrap_relays))
+                .await,
+        )
     }
 
     /// Local-storage KeyPackage inventory with typed durable provenance.
@@ -470,12 +414,7 @@ impl Marmot {
         &self,
         account_ref: String,
     ) -> Result<Vec<conversions::AccountKeyPackageInventoryEntryFfi>, MarmotKitError> {
-        Ok(self
-            .runtime
-            .local_account_key_packages(&account_ref)?
-            .into_iter()
-            .map(Into::into)
-            .collect())
+        super::ffi_list(self.runtime.local_account_key_packages(&account_ref))
     }
 
     /// Fetch validated relay observations, then merge a fresh local snapshot.
@@ -486,13 +425,11 @@ impl Marmot {
         account_ref: String,
         bootstrap_relays: Vec<String>,
     ) -> Result<Vec<conversions::AccountKeyPackageInventoryEntryFfi>, MarmotKitError> {
-        Ok(self
-            .runtime
-            .refresh_account_key_packages(&account_ref, endpoints(&bootstrap_relays))
-            .await?
-            .into_iter()
-            .map(Into::into)
-            .collect())
+        super::ffi_list(
+            self.runtime
+                .refresh_account_key_packages(&account_ref, endpoints(&bootstrap_relays))
+                .await,
+        )
     }
 
     /// Observed relay history for `account_ref`: current and superseded
@@ -503,13 +440,11 @@ impl Marmot {
         account_ref: String,
         bootstrap_relays: Vec<String>,
     ) -> Result<Vec<conversions::AccountKeyPackageRelayEventFfi>, MarmotKitError> {
-        Ok(self
-            .runtime
-            .account_key_package_relay_events(&account_ref, endpoints(&bootstrap_relays))
-            .await?
-            .into_iter()
-            .map(Into::into)
-            .collect())
+        super::ffi_list(
+            self.runtime
+                .account_key_package_relay_events(&account_ref, endpoints(&bootstrap_relays))
+                .await,
+        )
     }
 
     /// Publish a new fresh KeyPackage for `account_ref`.
@@ -784,6 +719,24 @@ impl Marmot {
 }
 
 impl Marmot {
+    fn account_setup_request(
+        &self,
+        default_relays: &[String],
+        bootstrap_relays: &[String],
+        inbox_relays: &[String],
+    ) -> AccountSetupRequest {
+        AccountSetupRequest {
+            identity: None,
+            import_nsec: None,
+            default_relays: endpoints(default_relays),
+            bootstrap_relays: endpoints(bootstrap_relays),
+            inbox_relays: endpoints(inbox_relays),
+            discovery_relays: self.app.discovery_indexer_relays(),
+            publish_missing_relay_lists: true,
+            publish_initial_key_package: true,
+        }
+    }
+
     async fn create_local_ready_identity(
         &self,
         default_relays: Vec<String>,
@@ -791,17 +744,8 @@ impl Marmot {
         inbox_relays: Vec<String>,
         initial_profile: Option<UserProfileMetadata>,
     ) -> Result<IdentityCreationResultFfi, MarmotKitError> {
-        let request = AccountSetupRequest {
-            identity: None,
-            import_nsec: None,
-            default_relays: endpoints(&default_relays),
-            bootstrap_relays: endpoints(&bootstrap_relays),
-            inbox_relays: endpoints(&inbox_relays),
-            discovery_relays: self.app.discovery_indexer_relays(),
-            publish_missing_relay_lists: true,
-            publish_initial_key_package: true,
-        };
-        let result = match initial_profile {
+        let request = self.account_setup_request(&default_relays, &bootstrap_relays, &inbox_relays);
+        let mut result = match initial_profile {
             Some(profile) => {
                 self.runtime
                     .create_identity_local_ready_with_initial_profile(request, profile)
@@ -809,27 +753,24 @@ impl Marmot {
             }
             None => self.runtime.create_identity_local_ready(request).await?,
         };
-        let profile = result.profile.ok_or_else(|| MarmotKitError::Runtime {
-            details: "generated profile is unavailable".into(),
-        })?;
+        let profile = result
+            .profile
+            .take()
+            .ok_or_else(|| MarmotKitError::Runtime {
+                details: "generated profile is unavailable".into(),
+            })?;
+        let readiness = result.readiness;
         Ok(IdentityCreationResultFfi {
-            account: AccountSummaryFfi {
-                label: result.account.label,
-                account_id_hex: result.account.account_id_hex,
-                local_signing: result.account.local_signing,
-                external_signing: result.account.external_signing,
-                signed_out: result.account.signed_out,
-                running: true,
-                unlinked: result.account.unlinked,
-            },
+            account: running_account(result),
             profile: profile.into(),
-            readiness: result.readiness.into(),
+            readiness: readiness.into(),
         })
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::commands::test_support as support;
 
     use marmot_account::AccountHome;
     use marmot_app::{AccountRelayListBootstrap, MarmotApp, npub_for_account_id};
@@ -839,12 +780,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn generated_identity_result_returns_the_exact_local_profile_and_readiness() {
-        let relay = MockRelay::run().await.expect("start mock relay");
-        let relay_url = relay.url().await.to_string();
-        let root = tempfile::tempdir().expect("tempdir");
-        let app = MarmotApp::with_relay(root.path(), relay_url.clone());
-        let runtime = app.runtime();
-        let kit = Marmot { app, runtime };
+        let (_relay, _root, kit, relay_url) = support::mock_kit().await;
 
         let created = kit
             .create_identity_with_profile(vec![relay_url.clone()], vec![relay_url], Vec::new())
@@ -871,12 +807,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn generated_identity_with_initial_profile_caches_the_selected_profile() {
-        let relay = MockRelay::run().await.expect("start mock relay");
-        let relay_url = relay.url().await.to_string();
-        let root = tempfile::tempdir().expect("tempdir");
-        let app = MarmotApp::with_relay(root.path(), relay_url.clone());
-        let runtime = app.runtime();
-        let kit = Marmot { app, runtime };
+        let (_relay, _root, kit, relay_url) = support::mock_kit().await;
 
         let created = kit
             .create_identity_with_initial_profile(
@@ -917,24 +848,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn local_and_refresh_key_package_inventory_bindings() {
-        let relay = MockRelay::run().await.expect("start mock relay");
-        let relay_url = relay.url().await.to_string();
-        let root = tempfile::tempdir().expect("tempdir");
-        let app = MarmotApp::with_relays(root.path(), vec![relay_url.clone()]);
-        let runtime = app.runtime();
-        let kit = Marmot { app, runtime };
-        let endpoint = TransportEndpoint(relay_url.clone());
-        let account = kit
-            .runtime
-            .create_identity(marmot_app::AccountSetupRequest {
-                default_relays: vec![endpoint.clone()],
-                bootstrap_relays: vec![endpoint],
-                publish_missing_relay_lists: true,
-                publish_initial_key_package: true,
-                ..marmot_app::AccountSetupRequest::default()
-            })
-            .await
-            .expect("create identity");
+        let (_relay, _root, kit, relay_url) = support::mock_kit().await;
+        let account = support::create_identity(&kit, relay_url.clone()).await;
 
         // One current KeyPackage per suite the device operates, each in its
         // own slot: `0x0001` and `0x0020` on the shipped default (#3973).
@@ -992,8 +907,7 @@ mod tests {
             .await
             .expect("seed follow list");
 
-        let runtime = app.runtime();
-        let kit = Marmot { app, runtime };
+        let kit = support::kit(app);
         let bob_npub = npub_for_account_id(&bob.account_id_hex).expect("bob npub");
         let carol_npub = npub_for_account_id(&carol.account_id_hex).expect("carol npub");
 
@@ -1043,8 +957,7 @@ mod tests {
         let alice = home.create_account("alice").expect("create alice");
         let bob = home.create_account("bob").expect("create bob");
         let app = MarmotApp::with_relay(root.path(), relay_url);
-        let runtime = app.runtime();
-        let kit = Marmot { app, runtime };
+        let kit = support::kit(app);
 
         let error = kit
             .follow_user(alice.label, bob.account_id_hex)
@@ -1055,24 +968,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn account_owned_profile_publish_binding_needs_no_relay_arguments() {
-        let relay = MockRelay::run().await.expect("start mock relay");
-        let relay_url = relay.url().await.to_string();
-        let root = tempfile::tempdir().expect("tempdir");
-        let app = MarmotApp::with_relays(root.path(), vec![relay_url.clone()]);
-        let runtime = app.runtime();
-        let kit = Marmot { app, runtime };
-        let endpoint = TransportEndpoint(relay_url);
-        let account = kit
-            .runtime
-            .create_identity(marmot_app::AccountSetupRequest {
-                default_relays: vec![endpoint.clone()],
-                bootstrap_relays: vec![endpoint],
-                publish_missing_relay_lists: true,
-                publish_initial_key_package: true,
-                ..marmot_app::AccountSetupRequest::default()
-            })
-            .await
-            .expect("create identity");
+        let (_relay, _root, kit, relay_url) = support::mock_kit().await;
+        let account = support::create_identity(&kit, relay_url).await;
 
         let published = kit
             .publish_user_profile_using_account_relays(

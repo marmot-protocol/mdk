@@ -82,11 +82,7 @@ pub struct AttachmentEntryFfi {
     /// Accepted or rejected in original album order, with its original attachment index.
     pub attachment: MediaAttachmentOutcomeFfi,
 }
-impl std::fmt::Debug for AttachmentEntryFfi {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AttachmentEntryFfi").finish_non_exhaustive()
-    }
-}
+redact!(AttachmentEntryFfi);
 impl From<app::AttachmentEntry> for AttachmentEntryFfi {
     /// Copy the source slot, parser verdict and native role without host-side inference.
     fn from(value: app::AttachmentEntry) -> Self {
