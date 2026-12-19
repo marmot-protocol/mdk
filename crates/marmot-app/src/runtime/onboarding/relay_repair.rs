@@ -283,35 +283,37 @@ impl AccountSetup<'_> {
         let mut has_write = false;
         let mut has_inbox = false;
 
-        let mut builder = TagDiffBuilder::<OnboardingRelayRemovalReason>::new(kind, before);
-        builder.apply_removals(|tag| {
-            let endpoint = tag.endpoint.as_deref()?;
-            let key = canonical_relay_key(endpoint);
-            if let Some(reason) = unusable_reason(endpoint)
-                && !kept.contains(&key)
-            {
-                return Some(reason);
-            }
-            match policies.get(endpoint) {
-                Some(RelayEndpointPolicy::Retired) => Some(OnboardingRelayRemovalReason::Retired),
-                // A route the direct dialer cannot use (unsafe, invalid,
-                // or unknown-marker) stays verbatim so lossless repair
-                // never forces a destructive reset (mdk#3727).
-                Some(RelayEndpointPolicy::Unsafe) | Some(RelayEndpointPolicy::Invalid) | None => {
-                    None
+        let mut builder =
+            TagDiffBuilder::<OnboardingRelayRemovalReason>::with_removals(kind, before, |tag| {
+                let endpoint = tag.endpoint.as_deref()?;
+                let key = canonical_relay_key(endpoint);
+                if let Some(reason) = unusable_reason(endpoint)
+                    && !kept.contains(&key)
+                {
+                    return Some(reason);
                 }
-                Some(RelayEndpointPolicy::Allowed) => {
-                    safe_endpoints
-                        .entry(key)
-                        .or_insert_with(|| endpoint.to_owned());
-                    let (read, write, inbox) = tag.role.declared_roles();
-                    has_read |= read;
-                    has_write |= write;
-                    has_inbox |= inbox;
-                    None
+                match policies.get(endpoint) {
+                    Some(RelayEndpointPolicy::Retired) => {
+                        Some(OnboardingRelayRemovalReason::Retired)
+                    }
+                    // A route the direct dialer cannot use (unsafe, invalid,
+                    // or unknown-marker) stays verbatim so lossless repair
+                    // never forces a destructive reset (mdk#3727).
+                    Some(RelayEndpointPolicy::Unsafe)
+                    | Some(RelayEndpointPolicy::Invalid)
+                    | None => None,
+                    Some(RelayEndpointPolicy::Allowed) => {
+                        safe_endpoints
+                            .entry(key)
+                            .or_insert_with(|| endpoint.to_owned());
+                        let (read, write, inbox) = tag.role.declared_roles();
+                        has_read |= read;
+                        has_write |= write;
+                        has_inbox |= inbox;
+                        None
+                    }
                 }
-            }
-        });
+            });
 
         let manual = |builder: TagDiffBuilder<OnboardingRelayRemovalReason>| {
             (

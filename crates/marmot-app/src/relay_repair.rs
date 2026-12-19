@@ -3,6 +3,10 @@
 //! Shared between onboarding (`runtime/onboarding/relay_repair.rs`) and the
 //! post-onboarding repair planner (`propose_relay_repair`, #4637 Milestone 5).
 //!
+//! Internal tag/capability/disposition types live here rather than coupling to
+//! `OnboardingRelay*`, which are public onboarding DTOs serialized in persisted
+//! checkpoints and exposed across FFI bindings.
+//!
 //! Nothing here dials, signs, mutates storage, or publishes events. Every
 //! operation works over exact Nostr tag vectors:
 //!
@@ -436,8 +440,10 @@ impl<R> LosslessTagDiff<R> {
 
 /// Step-by-step builder for a [`LosslessTagDiff`].
 ///
-/// Guarantees by construction that [`RelayTagRole::Other`] tags are never
-/// removed and always stay in their original relative order.
+/// The removal pass runs once at construction ([`Self::with_removals`]), which
+/// guarantees by construction that [`RelayTagRole::Other`] tags are never
+/// removed, always stay in their original relative order, and cannot be
+/// dropped or duplicated by out-of-order builder calls.
 pub(crate) struct TagDiffBuilder<R> {
     kind: RelayListKind,
     before_tags: Vec<ParsedRelayTag>,
@@ -448,29 +454,27 @@ pub(crate) struct TagDiffBuilder<R> {
 }
 
 impl<R> TagDiffBuilder<R> {
-    pub(crate) fn new(kind: RelayListKind, before_tags: Vec<ParsedRelayTag>) -> Self {
-        let capacity = before_tags.len() + 2;
-        Self {
-            kind,
-            before_tags,
-            after_tags: Vec::with_capacity(capacity),
-            changes: Vec::with_capacity(capacity),
-            removed_count: 0,
-            added_count: 0,
-        }
-    }
-
-    /// Inspect every relevant tag in `before_tags` in original order.
+    /// Construct a builder by running the lossless removal pass over
+    /// `before_tags` in original order.
     ///
     /// Tags with [`RelayTagRole::Other`] bypass `decide` and are always
     /// retained verbatim. When `decide` returns `Some(reason)`, the tag is
     /// recorded as removed; otherwise it is retained verbatim.
-    pub(crate) fn apply_removals(&mut self, mut decide: impl FnMut(&ParsedRelayTag) -> Option<R>) {
-        for (index, tag) in self.before_tags.iter().enumerate() {
+    pub(crate) fn with_removals(
+        kind: RelayListKind,
+        before_tags: Vec<ParsedRelayTag>,
+        mut decide: impl FnMut(&ParsedRelayTag) -> Option<R>,
+    ) -> Self {
+        let capacity = before_tags.len() + 2;
+        let mut after_tags = Vec::with_capacity(capacity);
+        let mut changes = Vec::with_capacity(capacity);
+        let mut removed_count = 0;
+
+        for (index, tag) in before_tags.iter().enumerate() {
             if tag.role != RelayTagRole::Other
                 && let Some(reason) = decide(tag)
             {
-                self.changes.push(RelayTagChange {
+                changes.push(RelayTagChange {
                     disposition: RelayTagDisposition::Removed,
                     before_index: Some(index),
                     after_index: None,
@@ -478,18 +482,27 @@ impl<R> TagDiffBuilder<R> {
                     restores: RelayCapability::None,
                     removal_reason: Some(reason),
                 });
-                self.removed_count += 1;
+                removed_count += 1;
                 continue;
             }
-            self.changes.push(RelayTagChange {
+            changes.push(RelayTagChange {
                 disposition: RelayTagDisposition::Retained,
                 before_index: Some(index),
-                after_index: Some(self.after_tags.len()),
+                after_index: Some(after_tags.len()),
                 tag: tag.clone(),
                 restores: RelayCapability::None,
                 removal_reason: None,
             });
-            self.after_tags.push(tag.clone());
+            after_tags.push(tag.clone());
+        }
+
+        Self {
+            kind,
+            before_tags,
+            after_tags,
+            changes,
+            removed_count,
+            added_count: 0,
         }
     }
 
@@ -649,7 +662,7 @@ impl RelayRepairBounds {
     }
 
     pub(crate) fn effective_max(self) -> usize {
-        self.target_max.min(self.hard_cap)
+        self.target_max.min(self.hard_cap).min(HARD_RELAY_CAP)
     }
 
     pub(crate) fn effective_min(self) -> usize {
@@ -775,7 +788,11 @@ impl fmt::Debug for RelayRemoval {
     }
 }
 
-/// One deployment default relay proposed for addition in the same atomic edit.
+/// One deployment default tag proposed for addition in the same atomic edit.
+///
+/// On NIP-65 lists, restoring a single missing marker (`Read` or `Write`) may
+/// target an already-retained default endpoint so the missing role is covered
+/// without adding a duplicate relay endpoint or discarding the original tag.
 #[derive(Clone, PartialEq, Eq)]
 #[cfg_attr(
     not(test),
@@ -1000,31 +1017,69 @@ pub(crate) fn plan_relay_repair(input: &RelayRepairInput) -> RelayRepairProposal
         removal_rank(left, left_reason).cmp(&removal_rank(right, right_reason))
     });
 
-    let mut selected_removals: HashMap<String, RelayRepairReason> = HashMap::new();
-    if healthy_keys.len() + available_defaults >= 1 {
-        for entry in &faulty {
-            selected_removals.insert(
-                entry.canonical_url.clone(),
-                entry.health_fault.expect("faulty entry has health fault"),
-            );
-        }
-    } else if !faulty.is_empty() {
+    let mut spared_urls: HashSet<&str> = HashSet::new();
+    let mut allow_fault_removals = true;
+    if healthy_keys.is_empty() && available_defaults == 0 && !faulty.is_empty() {
         // Zero healthy relays and zero replacement defaults: never empty the
         // list. Spare the single least-severe non-policy-refused relay; if
         // every relay is policy-refused, emit a no-op rather than an empty list.
-        let spared = faulty
+        if let Some(spared) = faulty
             .iter()
             .rev()
             .find(|entry| !entry.health_fault.unwrap().is_policy_refused())
-            .map(|entry| entry.canonical_url.as_str());
-        if let Some(spared_url) = spared {
-            for entry in &faulty {
-                if entry.canonical_url != spared_url {
-                    selected_removals.insert(
-                        entry.canonical_url.clone(),
-                        entry.health_fault.expect("faulty entry has health fault"),
-                    );
-                }
+        {
+            spared_urls.insert(spared.canonical_url.as_str());
+        } else {
+            allow_fault_removals = false;
+        }
+    }
+
+    // For NIP-65, fault removal must not drop the last usable read or write
+    // route when no clean deployment default can restore that role.
+    if allow_fault_removals && input.list_kind == RelayListKind::Nip65 && !faulty.is_empty() {
+        let has_retained_default = clean_defaults
+            .iter()
+            .any(|default_url| healthy_keys.contains(default_url));
+        let can_restore_role = has_retained_default
+            || (available_defaults >= 1 && (healthy_keys.is_empty() || effective_max >= 2));
+
+        if !can_restore_role {
+            let has_read_source = summaries.values().any(|entry| {
+                entry.has_read
+                    && (entry.health_fault.is_none()
+                        || spared_urls.contains(entry.canonical_url.as_str()))
+            });
+            if !has_read_source
+                && let Some(spared) = faulty.iter().rev().find(|entry| {
+                    entry.has_read && !entry.health_fault.unwrap().is_policy_refused()
+                })
+            {
+                spared_urls.insert(spared.canonical_url.as_str());
+            }
+
+            let has_write_source = summaries.values().any(|entry| {
+                entry.has_write
+                    && (entry.health_fault.is_none()
+                        || spared_urls.contains(entry.canonical_url.as_str()))
+            });
+            if !has_write_source
+                && let Some(spared) = faulty.iter().rev().find(|entry| {
+                    entry.has_write && !entry.health_fault.unwrap().is_policy_refused()
+                })
+            {
+                spared_urls.insert(spared.canonical_url.as_str());
+            }
+        }
+    }
+
+    let mut selected_removals: HashMap<String, RelayRepairReason> = HashMap::new();
+    if allow_fault_removals {
+        for entry in &faulty {
+            if !spared_urls.contains(entry.canonical_url.as_str()) {
+                selected_removals.insert(
+                    entry.canonical_url.clone(),
+                    entry.health_fault.expect("faulty entry has health fault"),
+                );
             }
         }
     }
@@ -1073,6 +1128,13 @@ pub(crate) fn plan_relay_repair(input: &RelayRepairInput) -> RelayRepairProposal
     }
 
     // 3. Enforce floor & role coverage by adding deployment defaults atomically.
+    // Never leave a previously non-empty list empty, even when a caller passes
+    // `min_healthy: 0`.
+    let backfill_floor = if summaries.is_empty() {
+        effective_min
+    } else {
+        effective_min.max(1)
+    };
     let mut retained_keys: HashSet<String> = retained
         .iter()
         .map(|entry| entry.canonical_url.clone())
@@ -1084,7 +1146,7 @@ pub(crate) fn plan_relay_repair(input: &RelayRepairInput) -> RelayRepairProposal
     match input.list_kind {
         RelayListKind::Inbox => {
             for default_url in &clean_defaults {
-                if retained_count >= effective_min {
+                if retained_count >= backfill_floor {
                     break;
                 }
                 if retained_keys.insert(default_url.clone()) {
@@ -1099,7 +1161,7 @@ pub(crate) fn plan_relay_repair(input: &RelayRepairInput) -> RelayRepairProposal
         RelayListKind::Nip65 => {
             // First satisfy minimum healthy relay count using unmarked (read+write) defaults.
             for default_url in &clean_defaults {
-                if retained_count >= effective_min {
+                if retained_count >= backfill_floor {
                     break;
                 }
                 if retained_keys.insert(default_url.clone()) {
@@ -1112,8 +1174,9 @@ pub(crate) fn plan_relay_repair(input: &RelayRepairInput) -> RelayRepairProposal
                     has_write = true;
                 }
             }
-            // Ensure both read and write are covered when defaults exist.
-            if !has_read || !has_write {
+            // Ensure both read and write are covered when defaults exist and the
+            // list is non-empty (or the caller asked for a non-zero floor).
+            if (!summaries.is_empty() || effective_min > 0) && (!has_read || !has_write) {
                 let needed_capability = match (has_read, has_write) {
                     (false, false) => RelayCapability::ReadAndWrite,
                     (false, true) => RelayCapability::Read,
@@ -1193,8 +1256,7 @@ pub(crate) fn plan_relay_repair(input: &RelayRepairInput) -> RelayRepairProposal
         })
         .collect();
 
-    let mut builder = TagDiffBuilder::new(input.list_kind, before_tags);
-    builder.apply_removals(|tag| {
+    let mut builder = TagDiffBuilder::with_removals(input.list_kind, before_tags, |tag| {
         tag.canonical_endpoint()
             .and_then(|key| selected_removals.get(&key).copied())
     });
@@ -1657,7 +1719,8 @@ mod tests {
     /// preserves at least one read and one write relay while respecting bounds.
     #[test]
     fn hard_cap_and_nip65_role_protection_during_excess_trim() {
-        // 20 healthy relays with target_max = 20 still trims to hard_cap = 16.
+        // 20 healthy relays with both target_max and hard_cap above 16 still
+        // clamps to HARD_RELAY_CAP (16).
         let twenty: Vec<String> = (0..20)
             .map(|idx| format!("wss://relay-{idx:02}.example"))
             .collect();
@@ -1665,7 +1728,7 @@ mod tests {
             RelayRepairBounds {
                 min_healthy: 2,
                 target_max: 20,
-                hard_cap: HARD_RELAY_CAP,
+                hard_cap: 32,
             },
         );
         let proposal = plan_relay_repair(&capped);
@@ -1846,6 +1909,126 @@ mod tests {
             proposal.relays_to_remove[0].reason,
             RelayRepairReason::ExcessCount
         );
+    }
+
+    /// Fault removal on NIP-65 never drops the last usable read or write route
+    /// when no clean deployment default can restore that role; when multiple
+    /// faulty relays serve the uncovered role, the least-severe non-refused
+    /// relay is spared.
+    #[test]
+    fn nip65_fault_removal_preserves_last_usable_read_and_write_role_without_defaults() {
+        // Missing write direction: healthy read-only + failing write-only, no defaults.
+        let missing_write = RelayRepairInput::from_signed_tags(
+            RelayListKind::Nip65,
+            vec![
+                tag(&["r", "wss://good-read.example", "read"]),
+                tag(&["r", "wss://failing-write.example", "write"]),
+                tag(&["r", "wss://retired-write.example", "write"]),
+                tag(&["r", "wss://high-pow-write.example", "write"]),
+            ],
+            Vec::new(),
+        )
+        .with_diagnosis("wss://failing-write.example", RelayRepairReason::Failing)
+        .with_diagnosis("wss://retired-write.example", RelayRepairReason::Retired)
+        .with_diagnosis("wss://high-pow-write.example", RelayRepairReason::HighPow);
+        let proposal = plan_relay_repair(&missing_write);
+        assert_eq!(
+            proposal.resulting_endpoints,
+            vec!["wss://good-read.example", "wss://high-pow-write.example"]
+        );
+        let removed: Vec<&str> = proposal
+            .relays_to_remove
+            .iter()
+            .map(|item| item.endpoint.as_str())
+            .collect();
+        assert_eq!(
+            removed,
+            vec!["wss://retired-write.example", "wss://failing-write.example"]
+        );
+
+        // Missing read direction: healthy write-only + failing read-only, no defaults.
+        let missing_read = RelayRepairInput::from_signed_tags(
+            RelayListKind::Nip65,
+            vec![
+                tag(&["r", "wss://failing-read.example", "read"]),
+                tag(&["r", "wss://good-write.example", "write"]),
+            ],
+            Vec::new(),
+        )
+        .with_diagnosis("wss://failing-read.example", RelayRepairReason::Failing);
+        let proposal = plan_relay_repair(&missing_read);
+        assert!(proposal.is_no_op());
+        assert_eq!(
+            proposal.resulting_endpoints,
+            vec!["wss://failing-read.example", "wss://good-write.example"]
+        );
+
+        // With a clean default available, the failing write relay IS removed and
+        // replaced atomically by the default with a `write` marker.
+        let with_default = RelayRepairInput::from_signed_tags(
+            RelayListKind::Nip65,
+            vec![
+                tag(&["r", "wss://good-read.example", "read"]),
+                tag(&["r", "wss://failing-write.example", "write"]),
+            ],
+            defaults(),
+        )
+        .with_diagnosis("wss://failing-write.example", RelayRepairReason::Failing);
+        let proposal = plan_relay_repair(&with_default);
+        assert_eq!(proposal.relays_to_remove.len(), 1);
+        assert_eq!(
+            proposal.relays_to_remove[0].endpoint,
+            "wss://failing-write.example"
+        );
+        assert_eq!(proposal.relays_to_add.len(), 1);
+        assert_eq!(
+            proposal.relays_to_add[0].endpoint,
+            "wss://default-a.example"
+        );
+        assert_eq!(proposal.relays_to_add[0].capability, RelayCapability::Write);
+    }
+
+    /// Even with `min_healthy: 0`, removing faulty relays from a non-empty list
+    /// never empties the resulting list when a clean default is available.
+    #[test]
+    fn min_healthy_zero_still_enforces_non_empty_result() {
+        let zero_min_bounds = RelayRepairBounds {
+            min_healthy: 0,
+            target_max: DEFAULT_INBOX_TARGET_MAX,
+            hard_cap: HARD_RELAY_CAP,
+        };
+
+        let inbox =
+            RelayRepairInput::from_inbox_relays(&["wss://failing.example".into()], defaults())
+                .with_bounds(zero_min_bounds)
+                .with_diagnosis("wss://failing.example", RelayRepairReason::Failing);
+        let proposal = plan_relay_repair(&inbox);
+        assert_eq!(proposal.relays_to_remove.len(), 1);
+        assert_eq!(proposal.relays_to_add.len(), 1);
+        assert_eq!(
+            proposal.resulting_endpoints,
+            vec!["wss://default-a.example"]
+        );
+
+        let nip65 = RelayRepairInput::from_signed_tags(
+            RelayListKind::Nip65,
+            vec![tag(&["r", "wss://failing.example"])],
+            defaults(),
+        )
+        .with_bounds(zero_min_bounds)
+        .with_diagnosis("wss://failing.example", RelayRepairReason::Failing);
+        let proposal = plan_relay_repair(&nip65);
+        assert_eq!(proposal.relays_to_remove.len(), 1);
+        assert_eq!(proposal.relays_to_add.len(), 1);
+        assert_eq!(
+            proposal.resulting_endpoints,
+            vec!["wss://default-a.example"]
+        );
+
+        // Already-empty list with min_healthy: 0 stays a clean no-op.
+        let empty_inbox =
+            RelayRepairInput::from_inbox_relays(&[], defaults()).with_bounds(zero_min_bounds);
+        assert!(plan_relay_repair(&empty_inbox).is_no_op());
     }
 
     /// Debug formatting redacts relay URLs and raw tag values.
