@@ -2,11 +2,17 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use cgka_traits::TransportEndpoint;
 use marmot_account::AccountHome;
-use marmot_app::{AccountRelayListState, AccountRelayListStatus, MarmotApp, MarmotAppRuntime};
-use serde_json::json;
+use marmot_app::{
+    AccountRelayHealth, AccountRelayListState, AccountRelayListStatus, AccountRelayWarning,
+    AppError, MarmotApp, MarmotAppRuntime, RelayHealthFault, RelayHealthRow, RelayHealthState,
+    RelayListPresence, RelayLivenessStatus, RelayRepairAction, RelayRole, RelayWarningKind,
+    RelayWarningSeverity,
+};
+use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 use crate::{
@@ -43,16 +49,23 @@ pub(crate) async fn relays_command(
     relay: Option<String>,
 ) -> Result<CommandOutput, WnError> {
     let runtime = app.runtime();
-    let result = relays_command_with_runtime(
-        account_home,
-        app,
-        &runtime,
-        command,
-        account_flag,
-        relay,
-        None,
-    )
-    .await;
+    let result = match command {
+        RelaysCommand::Health { check: true } => {
+            check_relay_health_one_shot(account_home, &runtime, account_flag).await
+        }
+        other => {
+            relays_command_with_runtime(
+                account_home,
+                app,
+                &runtime,
+                other,
+                account_flag,
+                relay,
+                None,
+            )
+            .await
+        }
+    };
     // Shut down before the process exits: a recovery request the exit cut
     // would settle as the relay's unreachable verdict for the next process.
     runtime.shutdown().await;
@@ -85,6 +98,15 @@ pub(crate) async fn relays_command_with_runtime(
                 }),
             });
         }
+        RelaysCommand::Health { check } => {
+            let health = if check {
+                ensure_signing_ready(runtime, &account).await?;
+                runtime.check_account_relays(&account.label).await?
+            } else {
+                runtime.account_relay_health(&account.label).await?
+            };
+            return relay_health_output(&account, health);
+        }
         RelaysCommand::Add { url, relay_type } => (url, relay_type, true),
         RelaysCommand::Remove { url, relay_type } => (url, relay_type, false),
     };
@@ -96,6 +118,46 @@ pub(crate) async fn relays_command_with_runtime(
         None => None,
     };
     update_relay_list(app, runtime, account, relay, relay_type, url, add).await
+}
+
+async fn check_relay_health_one_shot(
+    account_home: &AccountHome,
+    runtime: &MarmotAppRuntime,
+    account_flag: Option<String>,
+) -> Result<CommandOutput, WnError> {
+    let account = resolve_account(account_home, account_flag)?;
+    ensure_signing_ready(runtime, &account).await?;
+    runtime.reconcile_accounts().await?;
+    let health = match runtime.check_account_relays(&account.label).await {
+        Ok(health) => health,
+        // A fresh one-shot runtime's own worker may have just started its
+        // initial inbox check; wait for that same check to settle instead of
+        // failing against our own startup.
+        Err(AppError::RelayCheckRunning) => {
+            wait_for_one_shot_relay_check(runtime, &account.label).await?
+        }
+        Err(err) => return Err(err.into()),
+    };
+    relay_health_output(&account, health)
+}
+
+async fn wait_for_one_shot_relay_check(
+    runtime: &MarmotAppRuntime,
+    account_label: &str,
+) -> Result<AccountRelayHealth, WnError> {
+    const MAX_ATTEMPTS: usize = 600;
+    const POLL_DELAY: Duration = Duration::from_millis(50);
+
+    for attempt in 0..MAX_ATTEMPTS {
+        let health = runtime.account_relay_health(account_label).await?;
+        if !health.rows.iter().any(|row| row.checking) {
+            return Ok(health);
+        }
+        if attempt + 1 < MAX_ATTEMPTS {
+            tokio::time::sleep(POLL_DELAY).await;
+        }
+    }
+    Err(WnError::App(AppError::RelayCheckRunning))
 }
 
 async fn update_relay_list(
@@ -246,6 +308,223 @@ fn normalize_relay_type(value: &str) -> Result<String, WnError> {
     }
 }
 
+fn relay_health_output(
+    account: &marmot_account::AccountSummary,
+    health: AccountRelayHealth,
+) -> Result<CommandOutput, WnError> {
+    let plain = relay_health_plain(&health);
+    let json = relay_health_json(account, &health)?;
+    Ok(CommandOutput { plain, json })
+}
+
+fn relay_health_json(
+    account: &marmot_account::AccountSummary,
+    health: &AccountRelayHealth,
+) -> Result<Value, WnError> {
+    Ok(json!({
+        "account_id": account.account_id_hex,
+        "npub": npub_for_account_id(&account.account_id_hex)?,
+        "inbox_list": relay_list_presence_str(health.inbox_list),
+        "falls_back_to_defaults": health.falls_back_to_defaults,
+        "highest_severity": health.highest_severity.map(relay_warning_severity_str),
+        "rows": health.rows.iter().map(relay_health_row_json).collect::<Vec<_>>(),
+        "warnings": health.warnings.iter().map(relay_health_warning_json).collect::<Vec<_>>(),
+    }))
+}
+
+fn relay_health_row_json(row: &RelayHealthRow) -> Value {
+    json!({
+        "url": row.url,
+        "roles": row.roles.iter().copied().map(relay_role_str).collect::<Vec<_>>(),
+        "state": relay_health_state_str(row.state),
+        "fault": row.fault.map(relay_health_fault_str),
+        "liveness": relay_liveness_str(row.liveness),
+        "checked_at_unix": row.checked_at_unix,
+        "checking": row.checking,
+    })
+}
+
+fn relay_health_warning_json(warning: &AccountRelayWarning) -> Value {
+    json!({
+        "kind": relay_warning_kind_str(warning.kind),
+        "severity": relay_warning_severity_str(warning.severity),
+        "relays": warning.relays,
+        "actions": warning
+            .actions
+            .iter()
+            .copied()
+            .map(relay_repair_action_str)
+            .collect::<Vec<_>>(),
+    })
+}
+
+fn relay_health_plain(health: &AccountRelayHealth) -> String {
+    let mut lines = vec![format!(
+        "relay health: inbox_list={} severity={} falls_back_to_defaults={}",
+        relay_list_presence_str(health.inbox_list),
+        health
+            .highest_severity
+            .map_or("none", relay_warning_severity_str),
+        health.falls_back_to_defaults,
+    )];
+    if health.rows.is_empty() {
+        lines.push("relays: none".to_owned());
+    } else {
+        lines.push("relays:".to_owned());
+        for row in &health.rows {
+            lines.push(relay_health_row_plain(row));
+        }
+    }
+    if health.warnings.is_empty() {
+        lines.push("warnings: none".to_owned());
+    } else {
+        lines.push("warnings:".to_owned());
+        for warning in &health.warnings {
+            lines.push(relay_health_warning_plain(warning));
+        }
+    }
+    lines.join("\n")
+}
+
+fn relay_health_row_plain(row: &RelayHealthRow) -> String {
+    let roles = row
+        .roles
+        .iter()
+        .copied()
+        .map(relay_role_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut details = Vec::new();
+    if let Some(fault) = row.fault {
+        details.push(format!("fault={}", relay_health_fault_str(fault)));
+    }
+    details.push(format!("liveness={}", relay_liveness_str(row.liveness)));
+    if let Some(checked_at_unix) = row.checked_at_unix {
+        details.push(format!("checked_at={checked_at_unix}"));
+    }
+    if row.checking {
+        details.push("checking".to_owned());
+    }
+    format!(
+        "  {} [{}] {} ({})",
+        terminal_safe_text(&row.url),
+        roles,
+        relay_health_state_plain(row.state),
+        details.join(", "),
+    )
+}
+
+fn relay_health_warning_plain(warning: &AccountRelayWarning) -> String {
+    let mut parts = vec![format!(
+        "  [{}] {}",
+        relay_warning_severity_str(warning.severity),
+        relay_warning_kind_str(warning.kind),
+    )];
+    if !warning.relays.is_empty() {
+        let relays = warning
+            .relays
+            .iter()
+            .map(|relay| terminal_safe_text(relay))
+            .collect::<Vec<_>>()
+            .join(", ");
+        parts.push(format!("relays={relays}"));
+    }
+    if !warning.actions.is_empty() {
+        let actions = warning
+            .actions
+            .iter()
+            .copied()
+            .map(relay_repair_action_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        parts.push(format!("actions={actions}"));
+    }
+    parts.join(" ")
+}
+
+fn relay_list_presence_str(presence: RelayListPresence) -> &'static str {
+    match presence {
+        RelayListPresence::Unknown => "unknown",
+        RelayListPresence::Published => "published",
+    }
+}
+
+fn relay_role_str(role: RelayRole) -> &'static str {
+    match role {
+        RelayRole::Inbox => "inbox",
+        RelayRole::Write => "write",
+        RelayRole::Read => "read",
+    }
+}
+
+fn relay_health_state_str(state: RelayHealthState) -> &'static str {
+    match state {
+        RelayHealthState::Unchecked => "unchecked",
+        RelayHealthState::Healthy => "healthy",
+        RelayHealthState::Suspected => "suspected",
+        RelayHealthState::Failing => "failing",
+        RelayHealthState::NotAllowed => "not_allowed",
+    }
+}
+
+fn relay_health_state_plain(state: RelayHealthState) -> &'static str {
+    match state {
+        RelayHealthState::Unchecked => "unchecked",
+        RelayHealthState::Healthy => "healthy",
+        RelayHealthState::Suspected => "could not verify",
+        RelayHealthState::Failing => "failing",
+        RelayHealthState::NotAllowed => "not allowed",
+    }
+}
+
+fn relay_health_fault_str(fault: RelayHealthFault) -> &'static str {
+    match fault {
+        RelayHealthFault::Retired => "retired",
+        RelayHealthFault::Invalid => "invalid",
+        RelayHealthFault::Unsafe => "unsafe",
+        RelayHealthFault::AuthenticationRequired => "authentication_required",
+        RelayHealthFault::PaymentRequired => "payment_required",
+        RelayHealthFault::Restricted => "restricted",
+        RelayHealthFault::Unreachable => "unreachable",
+        RelayHealthFault::TimedOut => "timed_out",
+        RelayHealthFault::Unexplained => "unexplained",
+    }
+}
+
+fn relay_liveness_str(liveness: RelayLivenessStatus) -> &'static str {
+    match liveness {
+        RelayLivenessStatus::Unknown => "unknown",
+        RelayLivenessStatus::Connecting => "connecting",
+        RelayLivenessStatus::Connected => "connected",
+        RelayLivenessStatus::Offline => "offline",
+    }
+}
+
+fn relay_warning_kind_str(kind: RelayWarningKind) -> &'static str {
+    match kind {
+        RelayWarningKind::InboxListEmpty => "inbox_list_empty",
+        RelayWarningKind::NoAllowedInboxRelay => "no_allowed_inbox_relay",
+        RelayWarningKind::InboxRelaysNotAllowed => "inbox_relays_not_allowed",
+        RelayWarningKind::SingleInboxRelay => "single_inbox_relay",
+        RelayWarningKind::InboxRelayFailing => "inbox_relay_failing",
+    }
+}
+
+fn relay_warning_severity_str(severity: RelayWarningSeverity) -> &'static str {
+    match severity {
+        RelayWarningSeverity::Notice => "notice",
+        RelayWarningSeverity::Warning => "warning",
+        RelayWarningSeverity::Critical => "critical",
+    }
+}
+
+fn relay_repair_action_str(action: RelayRepairAction) -> &'static str {
+    match action {
+        RelayRepairAction::AddInboxRelay => "add_inbox_relay",
+        RelayRepairAction::RemoveInboxRelay => "remove_inbox_relay",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -292,5 +571,247 @@ mod tests {
             ]),
             "wss://relay.example]8;;https://evil.example\nwss://other.example"
         );
+    }
+
+    #[test]
+    fn relay_health_output_renders_all_fields_json_and_sanitizes_human_text() {
+        let keys = nostr::prelude::Keys::generate();
+        let account = marmot_account::AccountSummary {
+            label: "alice".to_owned(),
+            account_id_hex: keys.public_key().to_hex(),
+            local_signing: true,
+            external_signing: false,
+            signed_out: false,
+            unlinked: false,
+        };
+        let hostile_url = "wss://retired.example\u{1b}]8;;https://evil.example\u{7}".to_owned();
+        let health = AccountRelayHealth {
+            inbox_list: RelayListPresence::Published,
+            falls_back_to_defaults: false,
+            highest_severity: Some(RelayWarningSeverity::Warning),
+            rows: vec![
+                RelayHealthRow {
+                    url: "wss://a.example".to_owned(),
+                    roles: vec![RelayRole::Inbox, RelayRole::Write, RelayRole::Read],
+                    state: RelayHealthState::Healthy,
+                    fault: None,
+                    liveness: RelayLivenessStatus::Connected,
+                    checked_at_unix: Some(1_700_000_000),
+                    checking: false,
+                },
+                RelayHealthRow {
+                    url: "wss://b.example".to_owned(),
+                    roles: vec![RelayRole::Inbox],
+                    state: RelayHealthState::Suspected,
+                    fault: Some(RelayHealthFault::Unreachable),
+                    liveness: RelayLivenessStatus::Offline,
+                    checked_at_unix: Some(1_700_000_005),
+                    checking: true,
+                },
+                RelayHealthRow {
+                    url: "wss://c.example".to_owned(),
+                    roles: vec![RelayRole::Inbox],
+                    state: RelayHealthState::Failing,
+                    fault: Some(RelayHealthFault::AuthenticationRequired),
+                    liveness: RelayLivenessStatus::Connecting,
+                    checked_at_unix: Some(1_700_000_010),
+                    checking: false,
+                },
+                RelayHealthRow {
+                    url: hostile_url.clone(),
+                    roles: vec![RelayRole::Inbox],
+                    state: RelayHealthState::NotAllowed,
+                    fault: Some(RelayHealthFault::Retired),
+                    liveness: RelayLivenessStatus::Unknown,
+                    checked_at_unix: None,
+                    checking: false,
+                },
+            ],
+            warnings: vec![
+                AccountRelayWarning {
+                    kind: RelayWarningKind::InboxRelaysNotAllowed,
+                    severity: RelayWarningSeverity::Warning,
+                    relays: vec![hostile_url.clone()],
+                    actions: vec![RelayRepairAction::RemoveInboxRelay],
+                },
+                AccountRelayWarning {
+                    kind: RelayWarningKind::InboxRelayFailing,
+                    severity: RelayWarningSeverity::Warning,
+                    relays: vec!["wss://c.example".to_owned()],
+                    actions: vec![RelayRepairAction::RemoveInboxRelay],
+                },
+                AccountRelayWarning {
+                    kind: RelayWarningKind::SingleInboxRelay,
+                    severity: RelayWarningSeverity::Notice,
+                    relays: vec!["wss://a.example".to_owned()],
+                    actions: vec![RelayRepairAction::AddInboxRelay],
+                },
+            ],
+        };
+
+        let output = relay_health_output(&account, health).expect("relay health output");
+        assert_eq!(output.json["account_id"], account.account_id_hex);
+        assert_eq!(output.json["inbox_list"], "published");
+        assert_eq!(output.json["falls_back_to_defaults"], false);
+        assert_eq!(output.json["highest_severity"], "warning");
+        assert_eq!(
+            output.json["rows"],
+            json!([
+                {
+                    "url": "wss://a.example",
+                    "roles": ["inbox", "write", "read"],
+                    "state": "healthy",
+                    "fault": null,
+                    "liveness": "connected",
+                    "checked_at_unix": 1_700_000_000_u64,
+                    "checking": false,
+                },
+                {
+                    "url": "wss://b.example",
+                    "roles": ["inbox"],
+                    "state": "suspected",
+                    "fault": "unreachable",
+                    "liveness": "offline",
+                    "checked_at_unix": 1_700_000_005_u64,
+                    "checking": true,
+                },
+                {
+                    "url": "wss://c.example",
+                    "roles": ["inbox"],
+                    "state": "failing",
+                    "fault": "authentication_required",
+                    "liveness": "connecting",
+                    "checked_at_unix": 1_700_000_010_u64,
+                    "checking": false,
+                },
+                {
+                    "url": hostile_url,
+                    "roles": ["inbox"],
+                    "state": "not_allowed",
+                    "fault": "retired",
+                    "liveness": "unknown",
+                    "checked_at_unix": null,
+                    "checking": false,
+                },
+            ])
+        );
+        assert_eq!(
+            output.json["warnings"],
+            json!([
+                {
+                    "kind": "inbox_relays_not_allowed",
+                    "severity": "warning",
+                    "relays": [hostile_url],
+                    "actions": ["remove_inbox_relay"],
+                },
+                {
+                    "kind": "inbox_relay_failing",
+                    "severity": "warning",
+                    "relays": ["wss://c.example"],
+                    "actions": ["remove_inbox_relay"],
+                },
+                {
+                    "kind": "single_inbox_relay",
+                    "severity": "notice",
+                    "relays": ["wss://a.example"],
+                    "actions": ["add_inbox_relay"],
+                },
+            ])
+        );
+
+        assert!(!output.plain.contains('\u{1b}'), "{}", output.plain);
+        assert!(!output.plain.contains('\u{7}'), "{}", output.plain);
+        assert_eq!(
+            output.plain,
+            [
+                "relay health: inbox_list=published severity=warning falls_back_to_defaults=false",
+                "relays:",
+                "  wss://a.example [inbox, write, read] healthy (liveness=connected, checked_at=1700000000)",
+                "  wss://b.example [inbox] could not verify (fault=unreachable, liveness=offline, checked_at=1700000005, checking)",
+                "  wss://c.example [inbox] failing (fault=authentication_required, liveness=connecting, checked_at=1700000010)",
+                "  wss://retired.example]8;;https://evil.example [inbox] not allowed (fault=retired, liveness=unknown)",
+                "warnings:",
+                "  [warning] inbox_relays_not_allowed relays=wss://retired.example]8;;https://evil.example actions=remove_inbox_relay",
+                "  [warning] inbox_relay_failing relays=wss://c.example actions=remove_inbox_relay",
+                "  [notice] single_inbox_relay relays=wss://a.example actions=add_inbox_relay",
+            ]
+            .join("\n")
+        );
+    }
+
+    #[test]
+    fn relay_health_plain_renders_empty_rows_and_warnings() {
+        let empty = AccountRelayHealth {
+            inbox_list: RelayListPresence::Unknown,
+            falls_back_to_defaults: true,
+            highest_severity: None,
+            rows: Vec::new(),
+            warnings: Vec::new(),
+        };
+        assert_eq!(
+            relay_health_plain(&empty),
+            [
+                "relay health: inbox_list=unknown severity=none falls_back_to_defaults=true",
+                "relays: none",
+                "warnings: none",
+            ]
+            .join("\n")
+        );
+
+        let empty_inbox_warning = AccountRelayHealth {
+            inbox_list: RelayListPresence::Published,
+            falls_back_to_defaults: true,
+            highest_severity: Some(RelayWarningSeverity::Critical),
+            rows: Vec::new(),
+            warnings: vec![AccountRelayWarning {
+                kind: RelayWarningKind::InboxListEmpty,
+                severity: RelayWarningSeverity::Critical,
+                relays: Vec::new(),
+                actions: vec![RelayRepairAction::AddInboxRelay],
+            }],
+        };
+        assert_eq!(
+            relay_health_plain(&empty_inbox_warning),
+            [
+                "relay health: inbox_list=published severity=critical falls_back_to_defaults=true",
+                "relays: none",
+                "warnings:",
+                "  [critical] inbox_list_empty actions=add_inbox_relay",
+            ]
+            .join("\n")
+        );
+    }
+
+    #[test]
+    fn relay_and_relays_health_cli_args_parse() {
+        use clap::Parser;
+
+        for (argv, expected_check, expected_json) in [
+            (vec!["wn", "relays", "health"], false, false),
+            (vec!["wn", "relay", "health"], false, false),
+            (
+                vec!["wn", "relay", "health", "--check", "--json"],
+                true,
+                true,
+            ),
+            (
+                vec!["wn", "--json", "relays", "health", "--check"],
+                true,
+                true,
+            ),
+        ] {
+            let cli = crate::Cli::try_parse_from(&argv).expect("relay health args should parse");
+            assert_eq!(cli.json, expected_json, "{argv:?}");
+            assert!(
+                matches!(
+                    cli.command,
+                    crate::Command::Relays {
+                        command: RelaysCommand::Health { check }
+                    } if check == expected_check
+                ),
+                "{argv:?} -> {:?}",
+                cli.command
+            );
+        }
     }
 }

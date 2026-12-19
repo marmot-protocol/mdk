@@ -918,6 +918,14 @@ fn app_error_json(err: &AppError) -> Value {
             "message": err.to_string(),
             "safe_to_retry": true,
         }),
+        AppError::RelayCheckRunning => json!({
+            "code": "relay_check_running",
+            "message": err.to_string(),
+            "safe_to_retry": true,
+            "repair": {
+                "status": "wn relays health",
+            },
+        }),
         AppError::AccountWorkerResponseTimedOut => json!({
             "code": "account_worker_response_timed_out",
             "message": err.to_string(),
@@ -1229,6 +1237,14 @@ mod tests {
             timed_out["repair"]["action"],
             "refresh authoritative state before retrying"
         );
+    }
+
+    #[test]
+    fn relay_check_running_error_has_typed_code_and_status_guidance() {
+        let running = wn_error_json(&WnError::App(AppError::RelayCheckRunning));
+        assert_eq!(running["code"], "relay_check_running");
+        assert_eq!(running["safe_to_retry"], true);
+        assert_eq!(running["repair"]["status"], "wn relays health");
     }
 
     #[test]

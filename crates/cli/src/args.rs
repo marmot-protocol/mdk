@@ -280,7 +280,10 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: ProfileCommand,
     },
-    #[command(about = "Inspect and update account relay lists")]
+    #[command(
+        about = "Inspect and update account relay lists and health",
+        alias = "relay"
+    )]
     Relays {
         #[command(subcommand)]
         command: RelaysCommand,
@@ -1450,6 +1453,15 @@ pub(crate) enum RelaysCommand {
             help = "Relay list type: nip65 or inbox"
         )]
         relay_type: String,
+    },
+    #[command(about = "Inspect account relay health and inbox warnings")]
+    Health {
+        #[arg(
+            long,
+            help = "Actively probe allowed inbox relays before reporting health"
+        )]
+        #[serde(default)]
+        check: bool,
     },
 }
 
