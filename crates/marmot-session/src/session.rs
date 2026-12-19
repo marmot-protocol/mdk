@@ -617,6 +617,26 @@ pub struct IngestEffects {
     pub deferred_ratchet_tree_welcome: Option<cgka_traits::ingest::PeeledMessage>,
 }
 
+impl IngestEffects {
+    fn unpersisted(
+        outcome: IngestOutcome,
+        deferred_ratchet_tree_welcome: Option<cgka_traits::ingest::PeeledMessage>,
+    ) -> Self {
+        Self {
+            outcome,
+            left_object_unpersisted: true,
+            effects: SessionEffects {
+                events: Vec::new(),
+                publish: Vec::new(),
+                queued: Vec::new(),
+                pending_convergence: Vec::new(),
+            },
+            valid_proposal_groups: Vec::new(),
+            deferred_ratchet_tree_welcome,
+        }
+    }
+}
+
 impl AccountDeviceSession {
     pub fn open(config: SessionConfig) -> SessionResult<Self> {
         if config.protocol_profile == ProtocolProfile::Legacy
@@ -1336,13 +1356,6 @@ impl AccountDeviceSession {
         {
             self.forget_engine_window = None;
         }
-        let mut all_hops = Vec::with_capacity(1 + extra_wiped_hops.len());
-        all_hops.push(primary_group_id.clone());
-        for hop in extra_wiped_hops {
-            if !all_hops.contains(hop) {
-                all_hops.push(hop.clone());
-            }
-        }
         let shared_holds = self.detached_welcome_holds.clone();
         let mut holds = shared_holds
             .lock()
@@ -1352,7 +1365,12 @@ impl AccountDeviceSession {
         let mut forgotten = Vec::new();
         for id in &self.detached_welcome_publishes {
             match self.storage.get_message(id) {
-                Ok(record) if all_hops.contains(&record.group_id) => forgotten.push(id),
+                Ok(record)
+                    if &record.group_id == primary_group_id
+                        || extra_wiped_hops.contains(&record.group_id) =>
+                {
+                    forgotten.push(id)
+                }
                 Ok(_) | Err(StorageError::NotFound) => {}
                 Err(error) => return Err(error.into()),
             }
@@ -1486,11 +1504,16 @@ impl AccountDeviceSession {
         selection
     }
 
-    fn hold_welcome_publishes(&self) {
-        let mut holds = self
-            .detached_welcome_holds
+    fn lock_welcome_holds(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<MessageId, Option<WelcomeHold>>> {
+        self.detached_welcome_holds
             .lock()
-            .unwrap_or_else(|error| error.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn hold_welcome_publishes(&self) {
+        let mut holds = self.lock_welcome_holds();
         for hold in holds.values_mut() {
             if *hold != Some(WelcomeHold::Withdrawn) {
                 *hold = Some(WelcomeHold::AwaitsCommit);
@@ -1502,11 +1525,15 @@ impl AccountDeviceSession {
     /// An unreadable origin holds its debt rather than allowing stale I/O.
     pub(super) fn refresh_welcome_holds(&self) {
         let refreshed = self.read_welcome_holds();
-        let mut holds = self
-            .detached_welcome_holds
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        for (id, hold) in refreshed {
+        let mut holds = self.lock_welcome_holds();
+        Self::apply_welcome_holds(&mut holds, refreshed);
+    }
+
+    fn apply_welcome_holds(
+        holds: &mut HashMap<MessageId, Option<WelcomeHold>>,
+        updates: Vec<(MessageId, Option<WelcomeHold>)>,
+    ) {
+        for (id, hold) in updates {
             let current = holds.entry(id).or_insert(None);
             if *current != Some(WelcomeHold::Withdrawn) {
                 *current = hold;
@@ -1579,12 +1606,7 @@ impl AccountDeviceSession {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let result = operation(self);
-        for (id, hold) in self.read_welcome_holds() {
-            let current = holds.entry(id).or_insert(None);
-            if *current != Some(WelcomeHold::Withdrawn) {
-                *current = hold;
-            }
-        }
+        Self::apply_welcome_holds(&mut holds, self.read_welcome_holds());
         result
     }
 
@@ -1616,10 +1638,7 @@ impl AccountDeviceSession {
 
     /// See `Engine::withdraw_sent_welcome`.
     pub fn withdraw_sent_welcome(&self, id: &MessageId) -> SessionResult<WelcomeWithdrawal> {
-        let mut holds = self
-            .detached_welcome_holds
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut holds = self.lock_welcome_holds();
         let withdrawal = self.engine.withdraw_sent_welcome(id)?;
         if withdrawal != WelcomeWithdrawal::AlreadyDelivered
             && let Some(hold) = holds.get_mut(id)
@@ -1636,10 +1655,7 @@ impl AccountDeviceSession {
         id: &MessageId,
         now: Timestamp,
     ) -> SessionResult<Option<WelcomeExpiry>> {
-        let mut holds = self
-            .detached_welcome_holds
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut holds = self.lock_welcome_holds();
         let expiry = self.engine.expire_sent_welcome(id, now)?;
         if expiry.is_some()
             && let Some(hold) = holds.get_mut(id)
@@ -2368,10 +2384,7 @@ impl AccountDeviceSession {
         welcome_options: FoundingWelcomeOptions<'_>,
         context: AuditEventContext,
     ) -> SessionResult<CreateGroupEffects> {
-        let suite = match ciphersuite {
-            Some(id) => cgka_engine::engine::validate_configured_ciphersuite(id)?,
-            None => self.engine.ciphersuite(),
-        };
+        let suite = self.founding_ciphersuite(ciphersuite)?;
         let _selection = self.pause_welcome_publishes().await;
         let result = self
             .engine
@@ -2392,6 +2405,16 @@ impl AccountDeviceSession {
         Ok(CreateGroupEffects { group_id, effects })
     }
 
+    fn founding_ciphersuite(
+        &self,
+        id: Option<u16>,
+    ) -> Result<cgka_engine::engine::Ciphersuite, EngineError> {
+        match id {
+            Some(id) => cgka_engine::engine::validate_configured_ciphersuite(id),
+            None => Ok(self.engine.ciphersuite()),
+        }
+    }
+
     pub fn validate_legacy_invitees_for_founded_group(
         &self,
         full_req: &CreateGroupRequest,
@@ -2400,10 +2423,7 @@ impl AccountDeviceSession {
         founding_members: &[KeyPackage],
         legacy_members: &[KeyPackage],
     ) -> SessionResult<()> {
-        let suite = match ciphersuite {
-            Some(id) => cgka_engine::engine::validate_configured_ciphersuite(id)?,
-            None => self.engine.ciphersuite(),
-        };
+        let suite = self.founding_ciphersuite(ciphersuite)?;
         Ok(self.engine.validate_legacy_invitees_for_founded_group(
             full_req,
             suite,
@@ -2420,10 +2440,7 @@ impl AccountDeviceSession {
         optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
         siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
     ) -> SessionResult<FoundingInlineMeasurement> {
-        let suite = match ciphersuite {
-            Some(id) => cgka_engine::engine::validate_configured_ciphersuite(id)?,
-            None => self.engine.ciphersuite(),
-        };
+        let suite = self.founding_ciphersuite(ciphersuite)?;
         Ok(self.engine.measure_founding_inline_welcomes(
             req,
             suite,
@@ -2439,10 +2456,7 @@ impl AccountDeviceSession {
         optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
         siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
     ) -> SessionResult<SessionPreparedFoundingCreate> {
-        let suite = match ciphersuite {
-            Some(id) => cgka_engine::engine::validate_configured_ciphersuite(id)?,
-            None => self.engine.ciphersuite(),
-        };
+        let suite = self.founding_ciphersuite(ciphersuite)?;
         Ok(self.engine.prepare_founding_create_reference(
             req,
             suite,
@@ -2694,15 +2708,23 @@ impl AccountDeviceSession {
             outcome_kind = ingest_outcome_kind(&outcome),
             "transport message ingested"
         );
+        Ok(self.ingest_effects(outcome, left_object_unpersisted))
+    }
+
+    fn ingest_effects(
+        &mut self,
+        outcome: IngestOutcome,
+        left_object_unpersisted: bool,
+    ) -> IngestEffects {
         let valid_proposal_groups = self.engine.drain_valid_proposal_groups();
         let effects = self.collect_effects(vec![]);
-        Ok(IngestEffects {
+        IngestEffects {
             outcome,
             left_object_unpersisted,
             effects,
             valid_proposal_groups,
             deferred_ratchet_tree_welcome: None,
-        })
+        }
     }
 
     /// Ingest without taking ownership of the delivery or copying its wire payload.
@@ -2742,18 +2764,10 @@ impl AccountDeviceSession {
                         method = "ingest_delivery",
                         "deferring external ratchet-tree Welcome delivery for off-worker fetch"
                     );
-                    return Ok(IngestEffects {
-                        outcome: IngestOutcome::InboxSealed,
-                        left_object_unpersisted: true,
-                        effects: SessionEffects {
-                            events: Vec::new(),
-                            publish: Vec::new(),
-                            queued: Vec::new(),
-                            pending_convergence: Vec::new(),
-                        },
-                        valid_proposal_groups: Vec::new(),
-                        deferred_ratchet_tree_welcome: Some(peeled),
-                    });
+                    return Ok(IngestEffects::unpersisted(
+                        IngestOutcome::InboxSealed,
+                        Some(peeled),
+                    ));
                 }
                 self.engine
                     .ingest_unsealed_with_audit_context(pending, unsealed)
@@ -2764,18 +2778,7 @@ impl AccountDeviceSession {
         self.refresh_welcome_holds();
         let outcome = outcome?;
         if matches!(&outcome, IngestOutcome::GroupRecovery { .. }) {
-            return Ok(IngestEffects {
-                outcome,
-                left_object_unpersisted: true,
-                effects: SessionEffects {
-                    events: Vec::new(),
-                    publish: Vec::new(),
-                    queued: Vec::new(),
-                    pending_convergence: Vec::new(),
-                },
-                valid_proposal_groups: Vec::new(),
-                deferred_ratchet_tree_welcome: None,
-            });
+            return Ok(IngestEffects::unpersisted(outcome, None));
         }
         let left_object_unpersisted = self.engine.last_ingest_left_object_unpersisted();
         tracing::debug!(
@@ -2784,15 +2787,7 @@ impl AccountDeviceSession {
             outcome_kind = ingest_outcome_kind(&outcome),
             "transport delivery ingested"
         );
-        let valid_proposal_groups = self.engine.drain_valid_proposal_groups();
-        let effects = self.collect_effects(vec![]);
-        Ok(IngestEffects {
-            outcome,
-            left_object_unpersisted,
-            effects,
-            valid_proposal_groups,
-            deferred_ratchet_tree_welcome: None,
-        })
+        Ok(self.ingest_effects(outcome, left_object_unpersisted))
     }
 
     /// Perform non-consuming pre-fetch Welcome inspection under Rules R1, R9,
@@ -2847,15 +2842,7 @@ impl AccountDeviceSession {
         self.refresh_welcome_holds();
         let outcome = outcome?;
         let left_object_unpersisted = self.engine.last_ingest_left_object_unpersisted();
-        let valid_proposal_groups = self.engine.drain_valid_proposal_groups();
-        let effects = self.collect_effects(vec![]);
-        Ok(IngestEffects {
-            outcome,
-            left_object_unpersisted,
-            effects,
-            valid_proposal_groups,
-            deferred_ratchet_tree_welcome: None,
-        })
+        Ok(self.ingest_effects(outcome, left_object_unpersisted))
     }
 
     /// Settle a rejected external-tree Welcome delivery (wrapper marker only,
@@ -2873,15 +2860,7 @@ impl AccountDeviceSession {
         self.refresh_welcome_holds();
         let outcome = outcome?;
         let left_object_unpersisted = self.engine.last_ingest_left_object_unpersisted();
-        let valid_proposal_groups = self.engine.drain_valid_proposal_groups();
-        let effects = self.collect_effects(vec![]);
-        Ok(IngestEffects {
-            outcome,
-            left_object_unpersisted,
-            effects,
-            valid_proposal_groups,
-            deferred_ratchet_tree_welcome: None,
-        })
+        Ok(self.ingest_effects(outcome, left_object_unpersisted))
     }
 
     /// Join a chat from an admitted `SiblingWelcomeV4` using an optional
@@ -3433,6 +3412,19 @@ impl AccountDeviceSession {
             .retry_regenerated_queued_intent(&intent.group_id, &intent.intent_id);
     }
 
+    fn confirmation_effects(
+        &mut self,
+        event: Result<GroupEvent, EngineError>,
+    ) -> SessionResult<SessionEffects> {
+        self.refresh_welcome_holds();
+        let event = event?;
+        let mut effects = self.collect_effects(vec![]);
+        if !effects.events.contains(&event) {
+            effects.events.insert(0, event);
+        }
+        Ok(effects)
+    }
+
     pub async fn confirm_published(
         &mut self,
         pending: PendingStateRef,
@@ -3444,12 +3436,7 @@ impl AccountDeviceSession {
         );
         let _selection = self.pause_welcome_publishes().await;
         let event = self.engine.confirm_published(pending);
-        self.refresh_welcome_holds();
-        let event = event?;
-        let mut effects = self.collect_effects(vec![]);
-        if !effects.events.contains(&event) {
-            effects.events.insert(0, event);
-        }
+        let effects = self.confirmation_effects(event)?;
         tracing::debug!(
             target: TRACE_TARGET,
             method = "confirm_published",
@@ -3465,13 +3452,7 @@ impl AccountDeviceSession {
     ) -> SessionResult<SessionEffects> {
         let _selection = self.pause_welcome_publishes().await;
         let event = self.engine.confirm_published_fanout(pending, fanout);
-        self.refresh_welcome_holds();
-        let event = event?;
-        let mut effects = self.collect_effects(vec![]);
-        if !effects.events.contains(&event) {
-            effects.events.insert(0, event);
-        }
-        Ok(effects)
+        self.confirmation_effects(event)
     }
 
     pub(super) async fn confirm_published_fanout_and_retire(
@@ -3483,13 +3464,7 @@ impl AccountDeviceSession {
         let event = self
             .engine
             .confirm_published_fanout_and_retire(pending, fanout);
-        self.refresh_welcome_holds();
-        let event = event?;
-        let mut effects = self.collect_effects(vec![]);
-        if !effects.events.contains(&event) {
-            effects.events.insert(0, event);
-        }
-        Ok(effects)
+        self.confirmation_effects(event)
     }
 
     pub async fn publish_failed(
@@ -4795,6 +4770,15 @@ impl AccountDeviceSession {
         false
     }
 
+    fn regenerated_intent(&self, message: &MessageId) -> Option<QueuedIntentRef> {
+        self.engine
+            .regenerated_queued_intent_for_message(message)
+            .map(|(group_id, intent_id)| QueuedIntentRef {
+                group_id,
+                intent_id,
+            })
+    }
+
     fn collect_effects(&mut self, results: Vec<SendResult>) -> SessionEffects {
         let mut effects = SessionEffects {
             events: self.engine.drain_events(),
@@ -4815,13 +4799,7 @@ impl AccountDeviceSession {
                     retention,
                     authority,
                 } => {
-                    let queued_intent = self
-                        .engine
-                        .regenerated_queued_intent_for_message(&msg.id)
-                        .map(|(group_id, intent_id)| QueuedIntentRef {
-                            group_id,
-                            intent_id,
-                        });
+                    let queued_intent = self.regenerated_intent(&msg.id);
                     effects.publish.push(PublishWork::ApplicationMessage {
                         msg,
                         queued_intent,
@@ -4833,13 +4811,7 @@ impl AccountDeviceSession {
                     });
                 }
                 SendResult::Proposal { msg } => {
-                    let queued_intent = self
-                        .engine
-                        .regenerated_queued_intent_for_message(&msg.id)
-                        .map(|(group_id, intent_id)| QueuedIntentRef {
-                            group_id,
-                            intent_id,
-                        });
+                    let queued_intent = self.regenerated_intent(&msg.id);
                     effects
                         .publish
                         .push(PublishWork::Proposal { msg, queued_intent });
