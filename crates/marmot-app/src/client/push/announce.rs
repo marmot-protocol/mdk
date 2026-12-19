@@ -26,7 +26,6 @@ const PUSH_JOIN_WINDOW_SMALL_BASE_CAP_MS: u64 = 120_000;
 use super::PushGossipGate;
 use crate::AppError;
 use crate::client::AppClient;
-use crate::messages::AppMessageIntent;
 use crate::notifications;
 
 pub(super) enum PushShareTarget<'a> {
@@ -395,12 +394,7 @@ impl AppClient {
         {
             Ok(state) => state,
             Err(error) => {
-                tracing::warn!(
-                    target: "marmot_app::notifications",
-                    method = "push_share_ready",
-                    error_kind = error.privacy_safe_kind(),
-                    "push join window read failed",
-                );
+                super::push_warning("push_share_ready", &error, "push join window read failed");
                 return false;
             }
         };
@@ -444,10 +438,9 @@ impl AppClient {
                 owed_at_ms,
             )
             .inspect_err(|error| {
-                tracing::warn!(
-                    target: "marmot_app::notifications",
-                    method = "record_push_announce_owed",
-                    error_kind = error.privacy_safe_kind(),
+                super::push_warning(
+                    "record_push_announce_owed",
+                    error,
                     "owed push announce was not recorded",
                 );
             })
@@ -466,20 +459,18 @@ impl AppClient {
                 .app
                 .count_push_join_window_time(&self.state.label, counted_ms)
         {
-            tracing::warn!(
-                target: "marmot_app::notifications",
-                method = "advance_push_join_windows",
-                error_kind = error.privacy_safe_kind(),
+            super::push_warning(
+                "advance_push_join_windows",
+                &error,
                 "push join window time was not counted",
             );
         }
         let joining = match self.app.joining_group_push_gossip_states(&self.state.label) {
             Ok(joining) => joining,
             Err(error) => {
-                tracing::warn!(
-                    target: "marmot_app::notifications",
-                    method = "advance_push_join_windows",
-                    error_kind = error.privacy_safe_kind(),
+                super::push_warning(
+                    "advance_push_join_windows",
+                    &error,
                     "push join window read failed",
                 );
                 return;
@@ -500,10 +491,9 @@ impl AppClient {
                 &state.group_id_hex,
                 completed_at_ms,
             ) {
-                tracing::warn!(
-                    target: "marmot_app::notifications",
-                    method = "advance_push_join_windows",
-                    error_kind = error.privacy_safe_kind(),
+                super::push_warning(
+                    "advance_push_join_windows",
+                    &error,
                     "push join completion was not recorded",
                 );
             }
@@ -590,10 +580,9 @@ impl AppClient {
         {
             Ok(state) => state,
             Err(error) => {
-                tracing::warn!(
-                    target: "marmot_app::notifications",
-                    method = "note_push_announce_after_send",
-                    error_kind = error.privacy_safe_kind(),
+                super::push_warning(
+                    "note_push_announce_after_send",
+                    &error,
                     "push announce state read failed",
                 );
                 return;
@@ -689,10 +678,9 @@ impl AppClient {
         {
             Ok(state) => state.and_then(|state| state.joining_since_ms),
             Err(error) => {
-                tracing::warn!(
-                    target: "marmot_app::notifications",
-                    method = "note_push_announce_left_in_outbox",
-                    error_kind = error.privacy_safe_kind(),
+                super::push_warning(
+                    "note_push_announce_left_in_outbox",
+                    &error,
                     "push join window read failed",
                 );
                 None
@@ -763,10 +751,9 @@ impl AppClient {
                 }
                 Ok(_) => {}
                 Err(error) => {
-                    tracing::warn!(
-                        target: "marmot_app::notifications",
-                        method = "settle_accepted_push_announces",
-                        error_kind = error.privacy_safe_kind(),
+                    super::push_warning(
+                        "settle_accepted_push_announces",
+                        &error,
                         "push join window read failed",
                     );
                     self.push_registration_share_queued = true;
@@ -785,10 +772,9 @@ impl AppClient {
                 )
             }),
             Err(error) => {
-                tracing::warn!(
-                    target: "marmot_app::notifications",
-                    method = "has_due_push_announce",
-                    error_kind = error.privacy_safe_kind(),
+                super::push_warning(
+                    "has_due_push_announce",
+                    &error,
                     "owed push announce read failed",
                 );
                 true
@@ -809,10 +795,9 @@ impl AppClient {
         let owed = match self.owed_push_announces() {
             Ok(owed) => owed,
             Err(error) => {
-                tracing::warn!(
-                    target: "marmot_app::notifications",
-                    method = "send_due_push_announces",
-                    error_kind = error.privacy_safe_kind(),
+                super::push_warning(
+                    "send_due_push_announces",
+                    &error,
                     "owed push announce read failed",
                 );
                 return true;
@@ -844,10 +829,9 @@ impl AppClient {
                     | AppError::UserBlocked,
                 ) => {}
                 Err(error) => {
-                    tracing::warn!(
-                        target: "marmot_app::notifications",
-                        method = "send_due_push_announces",
-                        error_kind = error.privacy_safe_kind(),
+                    super::push_warning(
+                        "send_due_push_announces",
+                        &error,
                         "push announce remains owed",
                     );
                     pending = true;
@@ -879,10 +863,9 @@ impl AppClient {
         ) {
             Ok(_) => true,
             Err(error) => {
-                tracing::warn!(
-                    target: "marmot_app::notifications",
-                    method = "record_push_announce",
-                    error_kind = error.privacy_safe_kind(),
+                super::push_warning(
+                    "record_push_announce",
+                    &error,
                     "published push announce was not recorded",
                 );
                 false
@@ -929,11 +912,6 @@ impl AppClient {
         // `0x647a` still publishes only a v1 record.
         let send_v1 = policy == super::PushGroupPolicy::Coexistence;
 
-        if !send_v2 && !send_v1 {
-            return Err(AppError::InvalidPushGossip(
-                "no push announce version selected".into(),
-            ));
-        }
         let mut left_in_outbox = Vec::new();
 
         if send_v2 {
@@ -954,17 +932,11 @@ impl AppClient {
                 &held_v2,
                 &tombstones_v2,
             )?;
-            let (event, summary) = self
-                .send_app_event(
-                    group_id,
-                    AppMessageIntent::PushTokenUpdate {
-                        version: notifications::PushGossipVersion::V2,
-                        content,
-                    },
-                )
-                .await?;
-            if summary.accept_disposition != cgka_traits::SendAcceptDisposition::Published {
-                left_in_outbox.push(event.id);
+            if let Some(event_id) = self
+                .send_push_update(group_id, notifications::PushGossipVersion::V2, content)
+                .await?
+            {
+                left_in_outbox.push(event_id);
             }
         }
 
@@ -1006,19 +978,8 @@ impl AppClient {
             .map(|stored| stored.record.clone())
             .collect::<Vec<_>>();
         let content = self.build_push_announce_with(group_id, &own, &held, &tombstones)?;
-        let (event, summary) = self
-            .send_app_event(
-                group_id,
-                AppMessageIntent::PushTokenUpdate {
-                    version: notifications::PushGossipVersion::V1,
-                    content,
-                },
-            )
-            .await?;
-        Ok(
-            (summary.accept_disposition != cgka_traits::SendAcceptDisposition::Published)
-                .then_some(event.id),
-        )
+        self.send_push_update(group_id, notifications::PushGossipVersion::V1, content)
+            .await
     }
 
     fn is_new_own_push_record_v2(
@@ -1044,10 +1005,9 @@ impl AppClient {
                 )
             })),
             Err(error) => {
-                tracing::warn!(
-                    target: "marmot_app::notifications",
-                    method = "is_new_own_push_record_v2",
-                    error_kind = error.privacy_safe_kind(),
+                super::push_warning(
+                    "is_new_own_push_record_v2",
+                    &error,
                     "stored push v2 token read failed",
                 );
                 None
@@ -1073,10 +1033,9 @@ impl AppClient {
                     && stored.relay_hint == record.relay_hint
             })),
             Err(error) => {
-                tracing::warn!(
-                    target: "marmot_app::notifications",
-                    method = "is_new_own_push_record",
-                    error_kind = error.privacy_safe_kind(),
+                super::push_warning(
+                    "is_new_own_push_record",
+                    &error,
                     "stored push token read failed",
                 );
                 None

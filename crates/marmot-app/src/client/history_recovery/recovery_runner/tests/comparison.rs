@@ -29,19 +29,6 @@ impl Account {
             .unwrap();
     }
 
-    fn record_caps(&self, relay: &str, caps: RelayCaps, now: u64) {
-        self.app
-            .record_recovery_relay_caps(
-                relay,
-                Some(RecoveryRelayCaps {
-                    max_limit: caps.max_limit,
-                    negentropy: caps.negentropy,
-                }),
-                now,
-            )
-            .unwrap();
-    }
-
     pub(super) fn staged_events(&self, route: &Route) -> u64 {
         self.app
             .staged_recovery_usage(std::slice::from_ref(route), None)
@@ -67,10 +54,7 @@ pub(super) fn ids(events: &[Event]) -> BTreeSet<EventId> {
 /// is fetched twice.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_runner_compares_a_large_difference_in_prefixes_over_several_quanta() {
-    let account = account();
-    let clock = Clock::new();
-    let t0 = clock.now();
-    let route = group(1);
+    let (account, clock, t0, route) = group_account();
     let floor = t0 - DAY;
     let held = spread([1; 32], floor, t0, 5_000);
     let missing = spread([1; 32], floor, t0, 12_000);
@@ -78,12 +62,7 @@ async fn recovery_runner_compares_a_large_difference_in_prefixes_over_several_qu
     let relay = ModelRelay::new(RELAY, caps(500, true))
         .with_events(held.iter().chain(&missing).cloned().collect())
         .build();
-    let host = TestHost::new(
-        &account,
-        &clock,
-        vec![required(&route, &[RELAY])],
-        &[&relay],
-    );
+    let host = account.single_host(&clock, &route, &relay);
     account.goal(&route, floor);
     account.rechecked(&route, RELAY, t0);
     host.tails.stand(&route, RELAY, t0);
@@ -140,9 +119,7 @@ async fn recovery_runner_compares_a_large_difference_in_prefixes_over_several_qu
 /// requests.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_runner_compares_where_the_account_holds_events_and_sweeps_elsewhere() {
-    let account = account();
-    let clock = Clock::new();
-    let t0 = clock.now();
+    let (account, clock, t0) = timed_account();
     let (holding, empty) = (group(1), group(2));
     let floor = t0 - HOUR;
     let held = every([1; 32], floor, t0, 60);
@@ -190,10 +167,7 @@ async fn recovery_runner_compares_where_the_account_holds_events_and_sweeps_else
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_runner_never_rechecks_a_cap_only_relay() {
     const BEST_EFFORT: &str = "wss://c.example";
-    let account = account();
-    let clock = Clock::new();
-    let t0 = clock.now();
-    let route = group(1);
+    let (account, clock, t0, route) = group_account();
     let floor = t0 - DAY;
     let events = every([1; 32], floor, t0, HOUR);
     account.hold(&route, &events);
@@ -267,10 +241,7 @@ async fn recovery_runner_never_rechecks_a_cap_only_relay() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_runner_repair_rechecks_a_relay_that_would_not_compare_before() {
     use super::super::{PassBound, RepairEnd};
-    let account = account();
-    let clock = Clock::new();
-    let t0 = clock.now();
-    let route = group(1);
+    let (account, clock, t0, route) = group_account();
     let floor = t0 - DAY;
     let events = every([1; 32], floor, t0, HOUR);
     account.hold(&route, &events);
@@ -307,10 +278,7 @@ async fn recovery_runner_repair_rechecks_a_relay_that_would_not_compare_before()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_runner_rechecks_twenty_four_hours_after_a_full_pass_and_at_once_after_an_epoch_gap()
  {
-    let account = account();
-    let clock = Clock::new();
-    let t0 = clock.now();
-    let route = group(1);
+    let (account, clock, t0, route) = group_account();
     let floor = t0 - DAY;
     let held = every([1; 32], floor, t0, HOUR);
     let late = event([1; 32], floor + 90 * 60);
@@ -318,12 +286,7 @@ async fn recovery_runner_rechecks_twenty_four_hours_after_a_full_pass_and_at_onc
     let relay = ModelRelay::new(RELAY, caps(500, true))
         .with_events(held.iter().cloned().chain([late.clone()]).collect())
         .build();
-    let host = TestHost::new(
-        &account,
-        &clock,
-        vec![required(&route, &[RELAY])],
-        &[&relay],
-    );
+    let host = account.single_host(&clock, &route, &relay);
     account.goal(&route, floor);
     account.live_boundary(&route, RELAY, floor, t0 - 1);
     host.tails.stand(&route, RELAY, t0);
@@ -393,35 +356,39 @@ async fn recovery_runner_rechecks_twenty_four_hours_after_a_full_pass_and_at_onc
     );
 }
 
+fn two_comparisons(
+    account: &Account,
+    clock: &Clock,
+    route: &Route,
+    older: (u64, u64),
+    newer: (u64, u64),
+    t0: u64,
+) -> (Arc<ModelRelay>, Arc<TestHost>) {
+    let held = every([1; 32], older.0, t0, HOUR);
+    account.hold(route, &held);
+    let relay = ModelRelay::new(RELAY, caps(500, true))
+        .with_events(held)
+        .build();
+    let host = account.single_host(clock, route, &relay);
+    account.goal(route, newer.0);
+    account.live_boundary(route, RELAY, older.0, older.1);
+    account.live_boundary(route, RELAY, newer.0, newer.1);
+    host.tails.stand(route, RELAY, t0);
+    account.record_caps(RELAY, caps(500, true), t0);
+    (relay, host)
+}
+
 /// A pass the relay fails mid-way keeps every range covered and resumes
 /// where it got to, not from the window's floor.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_runner_resumes_a_failed_recheck_pass_and_uncovers_nothing() {
-    let account = account();
-    let clock = Clock::new();
-    let t0 = clock.now();
-    let route = group(1);
+    let (account, clock, t0, route) = group_account();
     let floor = t0 - DAY;
     // Two covered ranges with a gap the goal does not reach: two comparison
     // calls in one pass.
     let older = (floor, floor + HOUR - 1);
     let newer = (floor + 2 * HOUR, t0 - 1);
-    let held = every([1; 32], floor, t0, HOUR);
-    account.hold(&route, &held);
-    let relay = ModelRelay::new(RELAY, caps(500, true))
-        .with_events(held)
-        .build();
-    let host = TestHost::new(
-        &account,
-        &clock,
-        vec![required(&route, &[RELAY])],
-        &[&relay],
-    );
-    account.goal(&route, newer.0);
-    account.live_boundary(&route, RELAY, older.0, older.1);
-    account.live_boundary(&route, RELAY, newer.0, newer.1);
-    host.tails.stand(&route, RELAY, t0);
-    account.record_caps(RELAY, caps(500, true), t0);
+    let (relay, host) = two_comparisons(&account, &clock, &route, older, newer, t0);
     let still_covered = |account: &Account| {
         [older, newer].iter().all(|&(since, until)| {
             account
@@ -440,10 +407,7 @@ async fn recovery_runner_resumes_a_failed_recheck_pass_and_uncovers_nothing() {
         idle(runner.step().await),
         Some(t0 + RUNNER_RECHECK_INTERVAL_SECS)
     );
-    account
-        .app
-        .make_recovery_recheck_due(&route, Some(RELAY), None)
-        .unwrap();
+    account.recheck_due(&route);
 
     // The older range compares; the relay drops before the newer one does.
     relay.gate.hold_from(1);
@@ -493,22 +457,14 @@ async fn recovery_runner_resumes_a_failed_recheck_pass_and_uncovers_nothing() {
 /// follows returns the unsettled attempt charge without touching relay health.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_runner_rolls_back_a_recheck_settle_whose_progress_write_failed() {
-    let account = account();
-    let clock = Clock::new();
-    let t0 = clock.now();
-    let route = group(1);
+    let (account, clock, t0, route) = group_account();
     let floor = t0 - DAY;
     let held = every([1; 32], floor, t0, HOUR);
     account.hold(&route, &held);
     let relay = ModelRelay::new(RELAY, caps(500, true))
         .with_events(held)
         .build();
-    let host = TestHost::new(
-        &account,
-        &clock,
-        vec![required(&route, &[RELAY])],
-        &[&relay],
-    );
+    let host = account.single_host(&clock, &route, &relay);
     account.goal(&route, floor);
     account.live_boundary(&route, RELAY, floor, t0 - 1);
     host.tails.stand(&route, RELAY, t0);
@@ -518,14 +474,7 @@ async fn recovery_runner_rolls_back_a_recheck_settle_whose_progress_write_failed
         .app
         .settle_recovery_recheck(&route, RELAY, Outcome::Unreachable, &test_policy().unit, t0)
         .unwrap();
-    let streak = || {
-        account
-            .app
-            .recovery_relay_health(RELAY)
-            .unwrap()
-            .unwrap()
-            .unreachable_streak
-    };
+    let streak = || account.health(RELAY).unreachable_streak;
     assert_eq!(streak(), 1);
     let faults = account.fault_connection();
     faults
@@ -534,13 +483,7 @@ async fn recovery_runner_rolls_back_a_recheck_settle_whose_progress_write_failed
              ON account_recovery_units BEGIN SELECT RAISE(ABORT, 'recheck progress fault'); END;",
         )
         .unwrap();
-    let attempts = || {
-        account
-            .app
-            .recovery_account_usage(clock.now())
-            .unwrap()
-            .attempts
-    };
+    let attempts = || account.usage(&clock).attempts;
     let (mut runner, _handle) = runner(&host, test_policy());
     let open = runner.open_attempts();
 
@@ -573,29 +516,11 @@ async fn recovery_runner_rolls_back_a_recheck_settle_whose_progress_write_failed
 /// records nothing, and the pass runs again from the floor.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_runner_reruns_a_recheck_pass_made_due_mid_quantum() {
-    let account = account();
-    let clock = Clock::new();
-    let t0 = clock.now();
-    let route = group(1);
+    let (account, clock, t0, route) = group_account();
     let floor = t0 - DAY;
     let older = (floor, floor + HOUR - 1);
     let newer = (floor + 2 * HOUR, t0 - 1);
-    let held = every([1; 32], floor, t0, HOUR);
-    account.hold(&route, &held);
-    let relay = ModelRelay::new(RELAY, caps(500, true))
-        .with_events(held)
-        .build();
-    let host = TestHost::new(
-        &account,
-        &clock,
-        vec![required(&route, &[RELAY])],
-        &[&relay],
-    );
-    account.goal(&route, newer.0);
-    account.live_boundary(&route, RELAY, older.0, older.1);
-    account.live_boundary(&route, RELAY, newer.0, newer.1);
-    host.tails.stand(&route, RELAY, t0);
-    account.record_caps(RELAY, caps(500, true), t0);
+    let (relay, host) = two_comparisons(&account, &clock, &route, older, newer, t0);
     let (mut runner, _handle) = runner(&host, test_policy());
 
     // Fresh LiveBoundary coverage defers the first periodic re-check; arm the
@@ -604,10 +529,7 @@ async fn recovery_runner_reruns_a_recheck_pass_made_due_mid_quantum() {
         idle(runner.step().await),
         Some(t0 + RUNNER_RECHECK_INTERVAL_SECS)
     );
-    account
-        .app
-        .make_recovery_recheck_due(&route, Some(RELAY), None)
-        .unwrap();
+    account.recheck_due(&route);
 
     // The older range compares; the repair lands before the newer one does.
     relay.gate.hold_from(1);
@@ -649,10 +571,7 @@ async fn recovery_runner_reruns_a_recheck_pass_made_due_mid_quantum() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_runner_charges_the_fetch_a_cut_comparison_was_reading() {
     const READ: u64 = 4096;
-    let account = account();
-    let clock = Clock::new();
-    let t0 = clock.now();
-    let route = group(1);
+    let (account, clock, t0, route) = group_account();
     let floor = t0 - HOUR;
     let held = every([1; 32], floor, t0, 60);
     let missing = every([1; 32], floor + 30, t0, 60);
@@ -664,12 +583,7 @@ async fn recovery_runner_charges_the_fetch_a_cut_comparison_was_reading() {
         .interruptible(READ)
         .build();
     relay.gate.hold_from(1);
-    let host = TestHost::new(
-        &account,
-        &clock,
-        vec![required(&route, &[RELAY])],
-        &[&relay],
-    );
+    let host = account.single_host(&clock, &route, &relay);
     account.goal(&route, floor);
     account.rechecked(&route, RELAY, t0);
     host.tails.stand(&route, RELAY, t0);
@@ -687,14 +601,7 @@ async fn recovery_runner_charges_the_fetch_a_cut_comparison_was_reading() {
         "the fetch went out"
     );
     assert_eq!(account.staged_events(&route), 0);
-    assert_eq!(
-        account
-            .app
-            .recovery_account_usage(clock.now())
-            .unwrap()
-            .event_bytes,
-        READ
-    );
+    assert_eq!(account.usage(&clock).event_bytes, READ);
 }
 
 /// What a re-check finds is staged like any fetched history, so a full
@@ -702,10 +609,7 @@ async fn recovery_runner_charges_the_fetch_a_cut_comparison_was_reading() {
 /// the debt moves the frontier, the re-check never does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_runner_holds_a_full_relays_recheck_back_but_not_its_frontier_debt() {
-    let account = account();
-    let clock = Clock::new();
-    let t0 = clock.now();
-    let route = group(1);
+    let (account, clock, t0, route) = group_account();
     let floor = t0 - HOUR;
     let mid = t0 - HOUR / 2;
     let events = every([1; 32], floor, mid, 60);
@@ -753,25 +657,14 @@ async fn recovery_runner_holds_a_full_relays_recheck_back_but_not_its_frontier_d
 /// end, though the ledger covers later seconds there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_runner_rechecks_a_retained_route_only_through_its_goal() {
-    let account = account();
-    let clock = Clock::new();
-    let t0 = clock.now();
-    let route = group(1);
+    let (account, clock, t0, route) = group_account();
     let floor = t0 - HOUR;
     let ceiling = t0 - HOUR / 2;
     let relay = ModelRelay::new(RELAY, caps(500, true)).build();
     account.record_caps(RELAY, caps(500, true), t0);
     account.live_boundary(&route, RELAY, floor, t0);
     account.goal(&route, floor);
-    let host = TestHost::new(
-        &account,
-        &clock,
-        vec![RunnerRoute {
-            goal_until: Some(ceiling),
-            ..required(&route, &[RELAY])
-        }],
-        &[&relay],
-    );
+    let host = account.retained_host(&clock, &route, &relay, ceiling);
     let (mut runner, _handle) = runner(&host, test_policy());
 
     assert_eq!(
@@ -792,9 +685,7 @@ async fn recovery_runner_rechecks_a_retained_route_only_through_its_goal() {
 /// is batched into one transaction and steady-state surveys take zero writes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_runner_recheck_survey_batches_storage_reads_across_routes() {
-    let account = account();
-    let clock = Clock::new();
-    let t0 = clock.now();
+    let (account, clock, t0) = timed_account();
     let floor = t0 - HOUR;
     let relay_a = ModelRelay::new(RELAY, caps(500, true)).build();
     let relay_b = ModelRelay::new(OTHER_RELAY, caps(500, true)).build();
@@ -890,10 +781,7 @@ async fn recovery_runner_recheck_survey_batches_storage_reads_across_routes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_runner_recheck_coalesces_adjacent_covered_and_retired_spans_into_one_comparison()
 {
-    let account = account();
-    let clock = Clock::new();
-    let t0 = clock.now();
-    let route = group(1);
+    let (account, clock, t0, route) = group_account();
     let floor = t0 - HOUR;
     // Create 50 alternating 1-second RouteGone retired holes interleaved
     // inside a contiguous 1-hour covered span (101 alternating segments if not
@@ -940,20 +828,11 @@ async fn recovery_runner_recheck_coalesces_adjacent_covered_and_retired_spans_in
     // carries a seen covered-second event alongside an unseen covered-second
     // event and an unseen retired-second event: only the newly staged
     // covered-second event may count as a late finding.
-    account
-        .app
-        .save_account_projection_delta_clearing_local_group_deletion_frontiers_and_acking_application_events(
-            &StoredAccountState {
-                label: "runner".to_owned(),
-                seen_events: vec![duplicate_in_covered.id.to_hex()],
-                ..StoredAccountState::default()
-            },
-            100_000,
-            0,
-            &[],
-            &[],
-        )
-        .unwrap();
+    record_seen(
+        &account.app,
+        "runner",
+        vec![duplicate_in_covered.id.to_hex()],
+    );
     let relay = ModelRelay::new(RELAY, caps(500, true))
         .with_events(vec![
             late_in_covered.clone(),
@@ -961,12 +840,7 @@ async fn recovery_runner_recheck_coalesces_adjacent_covered_and_retired_spans_in
             in_retired_hole.clone(),
         ])
         .build();
-    let host = TestHost::new(
-        &account,
-        &clock,
-        vec![required(&route, &[RELAY])],
-        &[&relay],
-    );
+    let host = account.single_host(&clock, &route, &relay);
     host.tails.stand(&route, RELAY, t0);
     account.record_caps(RELAY, caps(500, true), t0);
     let (mut runner1, handle) = runner(&host, test_policy());
@@ -975,10 +849,7 @@ async fn recovery_runner_recheck_coalesces_adjacent_covered_and_retired_spans_in
         idle(runner1.step().await),
         Some((t0 - 1) + RUNNER_RECHECK_INTERVAL_SECS)
     );
-    account
-        .app
-        .make_recovery_recheck_due(&route, Some(RELAY), None)
-        .unwrap();
+    account.recheck_due(&route);
     let summary = ran(runner1.step().await);
     assert!(summary.recheck);
     assert_eq!(
@@ -1038,39 +909,18 @@ async fn recovery_runner_recheck_coalesces_adjacent_covered_and_retired_spans_in
     );
     let seen_covered = event([2; 32], floor + 10);
     let new_retired = event([2; 32], hole2);
-    account
-        .app
-        .save_account_projection_delta_clearing_local_group_deletion_frontiers_and_acking_application_events(
-            &StoredAccountState {
-                label: "runner".to_owned(),
-                seen_events: vec![seen_covered.id.to_hex()],
-                ..StoredAccountState::default()
-            },
-            100_000,
-            0,
-            &[],
-            &[],
-        )
-        .unwrap();
+    record_seen(&account.app, "runner", vec![seen_covered.id.to_hex()]);
     let relay2 = ModelRelay::new(RELAY, caps(500, true))
         .with_events(vec![seen_covered, new_retired])
         .build();
-    let host2 = TestHost::new(
-        &account,
-        &clock,
-        vec![required(&route2, &[RELAY])],
-        &[&relay2],
-    );
+    let host2 = account.single_host(&clock, &route2, &relay2);
     host2.tails.stand(&route2, RELAY, t0);
     let (mut runner2, handle2) = runner(&host2, test_policy());
     assert_eq!(
         idle(runner2.step().await),
         Some((t0 - 1) + RUNNER_RECHECK_INTERVAL_SECS)
     );
-    account
-        .app
-        .make_recovery_recheck_due(&route2, Some(RELAY), None)
-        .unwrap();
+    account.recheck_due(&route2);
     let summary2 = ran(runner2.step().await);
     assert!(summary2.recheck);
     assert_eq!(account.staged_events(&route2), 1);
@@ -1086,10 +936,7 @@ async fn recovery_runner_recheck_coalesces_adjacent_covered_and_retired_spans_in
 /// hundreds of useless NIP-77 comparisons and refetches.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_runner_recheck_skips_before_this_copy_and_clamps_to_rejoin_copy_floor() {
-    let account = account();
-    let clock = Clock::new();
-    let t0 = clock.now();
-    let route = group(1);
+    let (account, clock, t0, route) = group_account();
     let old_floor = t0 - 2 * DAY;
     let copy_floor = t0 - HOUR;
 
@@ -1162,10 +1009,7 @@ async fn recovery_runner_recheck_skips_before_this_copy_and_clamps_to_rejoin_cop
 /// `REQ` sweep that re-downloads thousands of already-seen events.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_runner_debt_compares_with_nip77_when_owed_since_predates_inventory_floor() {
-    let account = account();
-    let clock = Clock::new();
-    let t0 = clock.now();
-    let route = group(1);
+    let (account, clock, t0, route) = group_account();
     // `inventory.since` is `t0 - 30 * DAY`, so setting the goal at `t0 - 31 * DAY`
     // puts `first.since < inventory.since` while held items sit above the floor.
     let floor = t0 - 31 * DAY;
@@ -1181,12 +1025,7 @@ async fn recovery_runner_debt_compares_with_nip77_when_owed_since_predates_inven
     let relay = ModelRelay::new(RELAY, caps(500, true))
         .with_events(relay_events)
         .build();
-    let host = TestHost::new(
-        &account,
-        &clock,
-        vec![required(&route, &[RELAY])],
-        &[&relay],
-    );
+    let host = account.single_host(&clock, &route, &relay);
     account.goal(&route, floor);
     account.rechecked(&route, RELAY, t0);
     account.record_caps(RELAY, caps(500, true), t0);
@@ -1275,15 +1114,8 @@ async fn recovery_runner_recheck_coalesced_spans_and_late_findings_interval_mode
     clock.advance(HOUR);
     let t0 = clock.now();
     let retention_floor = t0 - storage_sqlite::TRANSPORT_RECONCILIATION_RETENTION_SECS;
-    app.record_recovery_relay_caps(
-        RELAY,
-        Some(RecoveryRelayCaps {
-            max_limit: Some(500),
-            negentropy: true,
-        }),
-        t0,
-    )
-    .unwrap();
+    app.record_recovery_relay_caps(RELAY, Some(recovery_caps(caps(500, true))), t0)
+        .unwrap();
 
     let mut saw_coalesced_covered_and_retired = 0usize;
     let mut saw_split_across_parked_gap = 0usize;
@@ -1332,30 +1164,10 @@ async fn recovery_runner_recheck_coalesced_spans_and_late_findings_interval_mode
         // pre-retention coverage out completely.
         let pre_retention_sec = (trial % 4 == 0).then_some(retention_floor - 90);
         if let Some(old_sec) = pre_retention_sec {
-            app.record_recovery_coverage(
-                &[RecoveryCoverageSlice {
-                    route: &route,
-                    relay: RELAY,
-                    since_seconds: old_sec - 10,
-                    until_seconds: old_sec + 10,
-                    proof: RecoveryCoverageProof::LiveBoundary,
-                }],
-                split,
-            )
-            .unwrap();
+            record_boundary(&app, &route, RELAY, old_sec - 10, old_sec + 10, split);
         }
         for r in maximal_ranges(&covered_secs) {
-            app.record_recovery_coverage(
-                &[RecoveryCoverageSlice {
-                    route: &route,
-                    relay: RELAY,
-                    since_seconds: r.since,
-                    until_seconds: r.until,
-                    proof: RecoveryCoverageProof::LiveBoundary,
-                }],
-                split,
-            )
-            .unwrap();
+            record_boundary(&app, &route, RELAY, r.since, r.until, split);
         }
         // Materialize unit row and retire uncovered seconds in `[base, split]`
         // as RouteGone (leaving seconds above `split` untouched).
@@ -1391,31 +1203,11 @@ async fn recovery_runner_recheck_coalesced_spans_and_late_findings_interval_mode
                 pos += run_len;
             }
             for r in maximal_ranges(&post_covered) {
-                app.record_recovery_coverage(
-                    &[RecoveryCoverageSlice {
-                        route: &route,
-                        relay: RELAY,
-                        since_seconds: r.since,
-                        until_seconds: r.until,
-                        proof: RecoveryCoverageProof::LiveBoundary,
-                    }],
-                    t0 - 1,
-                )
-                .unwrap();
+                record_boundary(&app, &route, RELAY, r.since, r.until, t0 - 1);
             }
         }
         // Cover `[end + 1, t0 - 1]` so nothing above `end` is owed debt.
-        app.record_recovery_coverage(
-            &[RecoveryCoverageSlice {
-                route: &route,
-                relay: RELAY,
-                since_seconds: end + 1,
-                until_seconds: t0 - 1,
-                proof: RecoveryCoverageProof::LiveBoundary,
-            }],
-            t0 - 1,
-        )
-        .unwrap();
+        record_boundary(&app, &route, RELAY, end + 1, t0 - 1, t0 - 1);
         for sec in (end + 1)..t0 {
             covered_secs.insert(sec);
         }
@@ -1505,18 +1297,7 @@ async fn recovery_runner_recheck_coalesced_spans_and_late_findings_interval_mode
         }
         app.record_reconciliation_items(held_items.iter().map(|item| (&route, item)))
             .unwrap();
-        app.save_account_projection_delta_clearing_local_group_deletion_frontiers_and_acking_application_events(
-            &StoredAccountState {
-                label: "recheck-prop".to_owned(),
-                seen_events: seen_hex,
-                ..StoredAccountState::default()
-            },
-            100_000,
-            0,
-            &[],
-            &[],
-        )
-        .unwrap();
+        record_seen(&app, "recheck-prop", seen_hex);
 
         // Compute independent oracle strictly from the model sets.
         let eff_start = retention_floor.max(copy_floor).max(pass_pos);
@@ -1725,15 +1506,8 @@ async fn recovery_runner_pre_inventory_floor_nip77_plan_debt_interval_model() {
         let last_until = ranges.last().unwrap().until;
 
         let negentropy = trial % 7 != 6;
-        app.record_recovery_relay_caps(
-            RELAY,
-            Some(RecoveryRelayCaps {
-                max_limit: Some(500),
-                negentropy,
-            }),
-            now,
-        )
-        .unwrap();
+        app.record_recovery_relay_caps(RELAY, Some(recovery_caps(caps(500, negentropy))), now)
+            .unwrap();
 
         let owed_vec: Vec<u64> = owed_secs.iter().copied().collect();
         let post_floor_owed: Vec<u64> = owed_vec
@@ -1901,29 +1675,9 @@ async fn recovery_runner_pre_inventory_floor_nip77_plan_debt_interval_model() {
                 }
             }
             for r in maximal_ranges(&covered) {
-                app.record_recovery_coverage(
-                    &[RecoveryCoverageSlice {
-                        route: &route,
-                        relay: RELAY,
-                        since_seconds: r.since,
-                        until_seconds: r.until,
-                        proof: RecoveryCoverageProof::LiveBoundary,
-                    }],
-                    now - 1,
-                )
-                .unwrap();
+                record_boundary(&app, &route, RELAY, r.since, r.until, now - 1);
             }
-            app.record_recovery_coverage(
-                &[RecoveryCoverageSlice {
-                    route: &route,
-                    relay: RELAY,
-                    since_seconds: last_until + 1,
-                    until_seconds: now - 1,
-                    proof: RecoveryCoverageProof::LiveBoundary,
-                }],
-                now - 1,
-            )
-            .unwrap();
+            record_boundary(&app, &route, RELAY, last_until + 1, now - 1, now - 1);
             let rev = app
                 .recovery_unit(&route, RELAY)
                 .unwrap()
@@ -2026,9 +1780,7 @@ async fn recovery_runner_pre_inventory_floor_nip77_plan_debt_interval_model() {
 async fn recovery_runner_recheck_honors_welcome_floor_except_founder_and_explicit_repair() {
     use super::super::{PassBound, RepairEnd, recheck};
 
-    let account = account();
-    let clock = Clock::new();
-    let t0 = clock.now();
+    let (account, clock, t0) = timed_account();
     let retention_floor = t0 - storage_sqlite::TRANSPORT_RECONCILIATION_RETENTION_SECS;
     let welcome_floor = t0 - 2 * HOUR;
     let pre_since = t0 - 6 * HOUR;
@@ -2301,26 +2053,9 @@ async fn clock_skewed_post_welcome_commit_remains_recoverable_on_epoch_gap_and_l
         storage_sqlite::CopyFloorReason::Clamp,
     )
     .unwrap();
-    app.record_recovery_coverage(
-        &[RecoveryCoverageSlice {
-            route: &route,
-            relay: RELAY,
-            since_seconds: window_start,
-            until_seconds: now - 1,
-            proof: RecoveryCoverageProof::LiveBoundary,
-        }],
-        now,
-    )
-    .unwrap();
-    app.record_recovery_relay_caps(
-        RELAY,
-        Some(RecoveryRelayCaps {
-            max_limit: Some(500),
-            negentropy: true,
-        }),
-        now,
-    )
-    .unwrap();
+    record_boundary(&app, &route, RELAY, window_start, now - 1, now);
+    app.record_recovery_relay_caps(RELAY, Some(recovery_caps(caps(500, true))), now)
+        .unwrap();
 
     // Phase A: periodic recheck skips `[window_start, welcome_floor - 1]` and
     // does not fetch the 20m clock-skewed commit. Explicitly arm the recheck so
@@ -2383,17 +2118,7 @@ async fn clock_skewed_post_welcome_commit_remains_recoverable_on_epoch_gap_and_l
     // arm an `EpochGap`. Because no `BeforeThisCopy` copy floor was written for
     // the initial join, the `EpochGap` visit reaches down to the widened goal
     // below `welcome_floor` and recovers `skewed_for_gap` cleanly.
-    app.record_recovery_coverage(
-        &[RecoveryCoverageSlice {
-            route: &route,
-            relay: RELAY,
-            since_seconds: window_start,
-            until_seconds: now - 1,
-            proof: RecoveryCoverageProof::LiveBoundary,
-        }],
-        now,
-    )
-    .unwrap();
+    record_boundary(&app, &route, RELAY, window_start, now - 1, now);
     let held_item = TransportReconciliationItem {
         event_id: skewed_for_loss.id.to_bytes(),
         created_at: skewed_for_loss.created_at.as_secs(),
@@ -2439,9 +2164,7 @@ async fn clock_skewed_post_welcome_commit_remains_recoverable_on_epoch_gap_and_l
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fresh_debt_catchup_and_live_boundary_defer_first_recheck_by_interval() {
     assert_eq!(RUNNER_RECHECK_INTERVAL_SECS, 24 * HOUR);
-    let account = account();
-    let clock = Clock::new();
-    let t0 = clock.now();
+    let (account, clock, t0) = timed_account();
     let floor = t0 - DAY;
     let debt_route = group(1);
     let live_route = group(2);
@@ -2460,15 +2183,7 @@ async fn fresh_debt_catchup_and_live_boundary_defer_first_recheck_by_interval() 
                 .collect(),
         )
         .build();
-    let host = TestHost::new(
-        &account,
-        &clock,
-        vec![
-            required(&debt_route, &[RELAY]),
-            required(&live_route, &[RELAY]),
-        ],
-        &[&relay],
-    );
+    let host = account.group_host(&clock, &[&debt_route, &live_route], &relay);
     account.goal(&debt_route, floor);
     account.goal(&live_route, floor);
     account.live_boundary(&live_route, RELAY, floor, t0 - 1);
@@ -2564,10 +2279,7 @@ async fn fresh_debt_catchup_and_live_boundary_defer_first_recheck_by_interval() 
 async fn post_cooldown_recheck_compares_only_outage_window_plus_skew() {
     use super::super::policy::RUNNER_RECHECK_COOLDOWN_SKEW_SECS;
 
-    let account = account();
-    let clock = Clock::new();
-    let t0 = clock.now();
-    let route = group(1);
+    let (account, clock, t0, route) = group_account();
     let probe_route = group(2);
     let floor = t0 - 25 * DAY;
     let outage_since = t0 + 100;
@@ -2587,12 +2299,7 @@ async fn post_cooldown_recheck_compares_only_outage_window_plus_skew() {
                 .collect(),
         )
         .build();
-    let host = TestHost::new(
-        &account,
-        &clock,
-        vec![required(&route, &[RELAY]), required(&probe_route, &[RELAY])],
-        &[&relay],
-    );
+    let host = account.group_host(&clock, &[&route, &probe_route], &relay);
     account.goal(&route, floor);
     account.live_boundary(&route, RELAY, floor, t0 - 1);
     account.rechecked(&route, RELAY, t0);
@@ -2602,22 +2309,19 @@ async fn post_cooldown_recheck_compares_only_outage_window_plus_skew() {
     // Put RELAY into a >1h cooldown starting at `outage_since` via 3
     // unreachable attempts on `probe_route`.
     let policy = test_policy();
+    let probe = |at, outcome| {
+        account
+            .app
+            .begin_recovery_unit_attempt(&probe_route, RELAY, None, at)
+            .unwrap();
+        account
+            .app
+            .settle_recovery_unit(&probe_route, RELAY, outcome, &policy.unit, at)
+            .unwrap();
+    };
     clock.advance_to(outage_since);
     for _ in 0..policy.unit.cooldown_after_unreachable {
-        account
-            .app
-            .begin_recovery_unit_attempt(&probe_route, RELAY, None, outage_since)
-            .unwrap();
-        account
-            .app
-            .settle_recovery_unit(
-                &probe_route,
-                RELAY,
-                Outcome::Unreachable,
-                &policy.unit,
-                outage_since,
-            )
-            .unwrap();
+        probe(outage_since, Outcome::Unreachable);
     }
 
     // 2 hours later, RELAY recovers: live coverage advances over `[t0, recovered - 1]`
@@ -2629,20 +2333,7 @@ async fn post_cooldown_recheck_compares_only_outage_window_plus_skew() {
     account.goal(&probe_route, recovered - 60);
     account.live_boundary(&probe_route, RELAY, recovered - 60, recovered - 1);
     host.tails.stand(&probe_route, RELAY, recovered);
-    account
-        .app
-        .begin_recovery_unit_attempt(&probe_route, RELAY, None, recovered)
-        .unwrap();
-    account
-        .app
-        .settle_recovery_unit(
-            &probe_route,
-            RELAY,
-            Outcome::Advanced,
-            &policy.unit,
-            recovered,
-        )
-        .unwrap();
+    probe(recovered, Outcome::Advanced);
     account.rechecked(&probe_route, RELAY, recovered);
 
     let pass_before = account.unit(&route, RELAY).recheck;
@@ -2693,40 +2384,14 @@ async fn post_cooldown_recheck_compares_only_outage_window_plus_skew() {
     let expected_from2 = outage2_since - RUNNER_RECHECK_COOLDOWN_SKEW_SECS;
     clock.advance_to(outage2_since);
     for _ in 0..policy.unit.cooldown_after_unreachable {
-        account
-            .app
-            .begin_recovery_unit_attempt(&probe_route, RELAY, None, outage2_since)
-            .unwrap();
-        account
-            .app
-            .settle_recovery_unit(
-                &probe_route,
-                RELAY,
-                Outcome::Unreachable,
-                &policy.unit,
-                outage2_since,
-            )
-            .unwrap();
+        probe(outage2_since, Outcome::Unreachable);
     }
     clock.advance_to(outage2_end);
     account.live_boundary(&route, RELAY, recovered, outage2_end - 1);
     host.tails.stand(&route, RELAY, outage2_end);
     account.live_boundary(&probe_route, RELAY, recovered, outage2_end - 1);
     host.tails.stand(&probe_route, RELAY, outage2_end);
-    account
-        .app
-        .begin_recovery_unit_attempt(&probe_route, RELAY, None, outage2_end)
-        .unwrap();
-    account
-        .app
-        .settle_recovery_unit(
-            &probe_route,
-            RELAY,
-            Outcome::Advanced,
-            &policy.unit,
-            outage2_end,
-        )
-        .unwrap();
+    probe(outage2_end, Outcome::Advanced);
     account.rechecked(&probe_route, RELAY, outage2_end);
 
     assert_eq!(

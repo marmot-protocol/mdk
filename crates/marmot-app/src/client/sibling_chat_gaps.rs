@@ -423,9 +423,8 @@ impl SiblingChatGaps {
                 GapRepair::Present
             };
         };
-        let keys = leaves.into_iter().map(|leaf| leaf.signature_key).collect();
         if self.unused_add_expired(gap, until, last_active, now) {
-            GapRepair::Retire(keys)
+            GapRepair::Retire(leaves.into_iter().map(|leaf| leaf.signature_key).collect())
         } else if now > until {
             GapRepair::Waiting
         } else {
@@ -517,6 +516,15 @@ impl AppClient {
         }
     }
 
+    fn stock_waiters(&self, slot: &DeviceSlotId) -> Vec<GroupId> {
+        self.sibling_chat_gaps
+            .waiting_for_stock
+            .iter()
+            .filter(|(_, sibling)| sibling == slot)
+            .map(|(chat, _)| chat.clone())
+            .collect()
+    }
+
     /// A heartbeat from `slot` counted: recheck the chats holding it only by
     /// unused Add leaves (mdk#3042).
     pub(super) fn sibling_gap_activity(&mut self, slot: &DeviceSlotId) {
@@ -533,14 +541,7 @@ impl AppClient {
     }
 
     pub(super) fn sibling_gap_stock_arrived(&mut self, slot: &DeviceSlotId) {
-        let chats: Vec<_> = self
-            .sibling_chat_gaps
-            .waiting_for_stock
-            .iter()
-            .filter(|(_, sibling)| sibling == slot)
-            .map(|(chat, _)| chat.clone())
-            .collect();
-        for chat in chats {
+        for chat in self.stock_waiters(slot) {
             self.sibling_chat_gaps.schedule(chat, 0);
         }
     }
@@ -556,13 +557,7 @@ impl AppClient {
         exchange: &Exchange,
         slot: &DeviceSlotId,
     ) -> Result<Vec<GroupId>, AppError> {
-        let mut chats: Vec<_> = self
-            .sibling_chat_gaps
-            .waiting_for_stock
-            .iter()
-            .filter(|(_, sibling)| sibling == slot)
-            .map(|(chat, _)| chat.clone())
-            .collect();
+        let mut chats = self.stock_waiters(slot);
         if chats.is_empty() || !self.gap_siblings(exchange)?.ready.contains(slot) {
             return Ok(Vec::new());
         }
@@ -823,6 +818,18 @@ impl AppClient {
         let sender_ready = !sender_blocked && self.group_quiet(&exchange.group_id)?;
         self.sibling_chat_gaps.sender_waiting = sender_blocked
             || (!sender_ready && self.quiet_retry_at(&exchange.group_id)? != Some(0));
+        if eligible.is_empty() {
+            self.sibling_chat_gaps.sender_waiting = false;
+            self.sibling_chat_gaps.eligibility = None;
+            self.sibling_chat_gaps.due.clear();
+            self.sibling_chat_gaps
+                .claims
+                .retain(|(_, target), _| claim_target_is_valid(&exchange, target));
+            self.sibling_chat_gaps.waiting_for_stock.clear();
+            self.sibling_chat_gaps.unused_adds.clear();
+            self.sibling_chat_gaps.approver_holds.clear();
+            return Ok(());
+        }
         let eligibility = GapEligibility {
             group: exchange.group_id.clone(),
             own_slot: exchange.own_slot,
@@ -844,18 +851,6 @@ impl AppClient {
                 .copied()
                 .collect(),
         };
-        if eligible.is_empty() {
-            self.sibling_chat_gaps.sender_waiting = false;
-            self.sibling_chat_gaps.eligibility = None;
-            self.sibling_chat_gaps.due.clear();
-            self.sibling_chat_gaps
-                .claims
-                .retain(|(_, target), _| claim_target_is_valid(&exchange, target));
-            self.sibling_chat_gaps.waiting_for_stock.clear();
-            self.sibling_chat_gaps.unused_adds.clear();
-            self.sibling_chat_gaps.approver_holds.clear();
-            return Ok(());
-        }
         let changed = self
             .sibling_chat_gaps
             .schedule_eligibility(eligibility, sender_ready);
