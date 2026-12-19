@@ -430,7 +430,7 @@ fn classify_timeout_phase(
     })
 }
 
-fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, Box<dyn Error>> {
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, Box<dyn Error>> {
     let mut family = "adversarial-reliability/v1".to_owned();
     let mut seed = 7;
     let mut cases = 12;
@@ -443,55 +443,34 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, Box<dyn Error>
     let mut input = None;
     let mut capture_sensitive_replay = false;
     let mut worker = false;
-    let mut args = args.peekable();
     while let Some(arg) = args.next() {
+        let mut value = || args.next().ok_or_else(|| format!("missing {arg} value"));
         match arg.as_str() {
             "--worker" => worker = true,
-            "--family" => family = args.next().ok_or("missing --family value")?,
-            "--seed" => seed = args.next().ok_or("missing --seed value")?.parse()?,
+            "--family" => family = value()?,
+            "--seed" => seed = value()?.parse()?,
             "--cases" => {
                 cases_explicit = true;
-                cases = args.next().ok_or("missing --cases value")?.parse()?;
+                cases = value()?.parse()?;
             }
-            "--case-index" => {
-                case_indices.push(args.next().ok_or("missing --case-index value")?.parse()?)
-            }
-            "--out" => out = PathBuf::from(args.next().ok_or("missing --out value")?),
-            "--input" => input = Some(PathBuf::from(args.next().ok_or("missing --input value")?)),
+            "--case-index" => case_indices.push(value()?.parse()?),
+            "--out" => out = PathBuf::from(value()?),
+            "--input" => input = Some(PathBuf::from(value()?)),
             "--capture-sensitive-replay" => capture_sensitive_replay = true,
             "--storage" => {
-                storage = match args.next().ok_or("missing --storage value")?.as_str() {
+                storage = match value()?.as_str() {
                     "memory" => HarnessStorageMode::InMemorySqlite,
                     "file" => HarnessStorageMode::TempFileBackedSqlite,
                     other => return Err(format!("invalid storage mode {other}").into()),
                 }
             }
-            "--case-timeout-secs" => {
-                case_timeout = Duration::from_secs(
-                    args.next()
-                        .ok_or("missing --case-timeout-secs value")?
-                        .parse()?,
-                )
-            }
+            "--case-timeout-secs" => case_timeout = Duration::from_secs(value()?.parse()?),
             "--minimization-wall-time-secs" => {
-                minimization_budget.wall_clock = Duration::from_secs(
-                    args.next()
-                        .ok_or("missing --minimization-wall-time-secs value")?
-                        .parse()?,
-                )
+                minimization_budget.wall_clock = Duration::from_secs(value()?.parse()?)
             }
-            "--minimization-max-trials" => {
-                minimization_budget.max_trials = args
-                    .next()
-                    .ok_or("missing --minimization-max-trials value")?
-                    .parse()?
-            }
+            "--minimization-max-trials" => minimization_budget.max_trials = value()?.parse()?,
             "--minimization-trial-timeout-secs" => {
-                minimization_budget.per_trial_timeout = Duration::from_secs(
-                    args.next()
-                        .ok_or("missing --minimization-trial-timeout-secs value")?
-                        .parse()?,
-                )
+                minimization_budget.per_trial_timeout = Duration::from_secs(value()?.parse()?)
             }
             other => return Err(format!("unknown argument {other}").into()),
         }
@@ -773,23 +752,23 @@ mod tests {
         format!("{module}::{fixture}")
     }
 
+    fn parse<const N: usize>(args: [&str; N]) -> Result<Args, Box<dyn Error>> {
+        parse_args(args.into_iter().map(str::to_owned))
+    }
+
     #[test]
     fn selects_explicit_case_indices_without_a_prefix() {
         let out = tempfile::tempdir().unwrap();
-        let args = parse_args(
-            [
-                "--out",
-                out.path().to_str().unwrap(),
-                "--family",
-                "large-group-pressure/v1",
-                "--case-index",
-                "48",
-                "--case-index",
-                "24",
-            ]
-            .into_iter()
-            .map(str::to_owned),
-        )
+        let args = parse([
+            "--out",
+            out.path().to_str().unwrap(),
+            "--family",
+            "large-group-pressure/v1",
+            "--case-index",
+            "48",
+            "--case-index",
+            "24",
+        ])
         .expect("arguments parse");
         assert_eq!(args.case_indices, vec![24, 48]);
         let (_, planned) = preflight_campaign(&args).expect("selected cases preflight");
@@ -804,37 +783,25 @@ mod tests {
 
     #[test]
     fn rejects_mixed_prefix_and_explicit_case_selection() {
-        assert!(
-            parse_args(
-                ["--cases", "50", "--case-index", "24"]
-                    .into_iter()
-                    .map(str::to_owned)
-            )
-            .is_err()
-        );
+        assert!(parse(["--cases", "50", "--case-index", "24"]).is_err());
     }
 
     #[test]
     fn parses_per_case_timeout() {
-        let args = parse_args(["--case-timeout-secs", "17"].into_iter().map(str::to_owned))
-            .expect("arguments parse");
+        let args = parse(["--case-timeout-secs", "17"]).expect("arguments parse");
         assert_eq!(args.case_timeout, Duration::from_secs(17));
     }
 
     #[test]
     fn parses_minimization_budgets() {
-        let args = parse_args(
-            [
-                "--minimization-wall-time-secs",
-                "19",
-                "--minimization-max-trials",
-                "31",
-                "--minimization-trial-timeout-secs",
-                "4",
-            ]
-            .into_iter()
-            .map(str::to_owned),
-        )
+        let args = parse([
+            "--minimization-wall-time-secs",
+            "19",
+            "--minimization-max-trials",
+            "31",
+            "--minimization-trial-timeout-secs",
+            "4",
+        ])
         .expect("arguments parse");
         assert_eq!(
             args.minimization_budget,
@@ -874,76 +841,67 @@ mod tests {
 
     #[test]
     fn parses_family_and_sensitive_capture() {
-        let args = parse_args(
-            ["--family", "chat-journey/v1", "--capture-sensitive-replay"]
-                .into_iter()
-                .map(str::to_owned),
-        )
-        .expect("arguments parse");
+        let args = parse(["--family", "chat-journey/v1", "--capture-sensitive-replay"])
+            .expect("arguments parse");
         assert_eq!(args.family, "chat-journey/v1");
         assert!(args.capture_sensitive_replay);
     }
 
     #[test]
     fn every_report_family_generates_an_exact_case() {
-        for family in [
-            "send-leave/v1",
-            "convergence-e2e-delivery/v1",
-            "convergence-chaos/v1",
-            "admin-churn/v1",
-            "adversarial-reliability/v1",
-            "bounded-convergence-pressure/v1",
-            "large-group-pressure/v1",
-            "offline-catchup-pressure/v1",
-            "membership-reentry/v1",
-            "cross-route-exact-restart-permutations/v1",
-            "cross-route-restart-permutations/v1",
-            "chat-journey/v1",
-        ] {
+        use cgka_conformance_simulator as sim;
+        type Family = fn(u64, usize) -> Vec<GeneratedScenarioCase>;
+        let families: &[(&str, Family)] = &[
+            ("send-leave/v1", sim::generate_send_leave_family),
+            (
+                "convergence-e2e-delivery/v1",
+                sim::generate_convergence_e2e_delivery_family,
+            ),
+            (
+                "convergence-chaos/v1",
+                sim::generate_convergence_chaos_family,
+            ),
+            ("admin-churn/v1", sim::generate_admin_churn_family),
+            (
+                "adversarial-reliability/v1",
+                sim::generate_adversarial_reliability_family,
+            ),
+            (
+                "bounded-convergence-pressure/v1",
+                sim::generate_bounded_convergence_pressure_family,
+            ),
+            (
+                "large-group-pressure/v1",
+                sim::generate_large_group_pressure_family,
+            ),
+            (
+                "offline-catchup-pressure/v1",
+                sim::generate_offline_catchup_pressure_family,
+            ),
+            (
+                "membership-reentry/v1",
+                sim::generate_membership_reentry_family,
+            ),
+            (
+                "cross-route-exact-restart-permutations/v1",
+                sim::generate_cross_route_exact_restart_permutation_family,
+            ),
+            (
+                "cross-route-restart-permutations/v1",
+                sim::generate_cross_route_restart_permutation_family,
+            ),
+            (
+                "chat-journey/v1",
+                sim::generate_stateful_chat_journey_family,
+            ),
+        ];
+        for &(family, generate) in families {
             let case = generate_family_case(family, 42, 3).expect("family case generates");
             assert_eq!(case.seed, 42);
             assert_eq!(case.case_index, 3);
-            let legacy_prefix_case = match family {
-                "send-leave/v1" => cgka_conformance_simulator::generate_send_leave_family(42, 4),
-                "convergence-e2e-delivery/v1" => {
-                    cgka_conformance_simulator::generate_convergence_e2e_delivery_family(42, 4)
-                }
-                "convergence-chaos/v1" => {
-                    cgka_conformance_simulator::generate_convergence_chaos_family(42, 4)
-                }
-                "admin-churn/v1" => cgka_conformance_simulator::generate_admin_churn_family(42, 4),
-                "adversarial-reliability/v1" => {
-                    cgka_conformance_simulator::generate_adversarial_reliability_family(42, 4)
-                }
-                "bounded-convergence-pressure/v1" => {
-                    cgka_conformance_simulator::generate_bounded_convergence_pressure_family(42, 4)
-                }
-                "large-group-pressure/v1" => {
-                    cgka_conformance_simulator::generate_large_group_pressure_family(42, 4)
-                }
-                "offline-catchup-pressure/v1" => {
-                    cgka_conformance_simulator::generate_offline_catchup_pressure_family(42, 4)
-                }
-                "membership-reentry/v1" => {
-                    cgka_conformance_simulator::generate_membership_reentry_family(42, 4)
-                }
-                "cross-route-exact-restart-permutations/v1" => {
-                    cgka_conformance_simulator::generate_cross_route_exact_restart_permutation_family(
-                        42, 4,
-                    )
-                }
-                "cross-route-restart-permutations/v1" => {
-                    cgka_conformance_simulator::generate_cross_route_restart_permutation_family(
-                        42, 4,
-                    )
-                }
-                "chat-journey/v1" => {
-                    cgka_conformance_simulator::generate_stateful_chat_journey_family(42, 4)
-                }
-                _ => unreachable!("family list is exhaustive"),
-            }
-            .pop()
-            .expect("prefix contains requested case");
+            let legacy_prefix_case = generate(42, 4)
+                .pop()
+                .expect("prefix contains requested case");
             assert_eq!(case, legacy_prefix_case);
         }
     }
@@ -984,18 +942,14 @@ mod tests {
     fn preflight_rejects_an_unknown_family_without_creating_output() {
         let temp = tempfile::tempdir().expect("temporary campaign root");
         let out = temp.path().join("not-created");
-        let args = parse_args(
-            [
-                "--family",
-                "unknown/v1",
-                "--cases",
-                "1",
-                "--out",
-                out.to_str().expect("UTF-8 test path"),
-            ]
-            .into_iter()
-            .map(str::to_owned),
-        )
+        let args = parse([
+            "--family",
+            "unknown/v1",
+            "--cases",
+            "1",
+            "--out",
+            out.to_str().expect("UTF-8 test path"),
+        ])
         .expect("arguments parse");
         let error = preflight_campaign(&args)
             .err()

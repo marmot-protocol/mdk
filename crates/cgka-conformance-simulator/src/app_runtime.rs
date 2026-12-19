@@ -242,10 +242,44 @@ pub struct SupersededGroupChange {
     pub outcome: SupersededIntentOutcome,
 }
 
-#[derive(Default)]
-struct Topology {
+struct Execution {
+    settlement_quiescence_ms: Option<u64>,
+    maintenance_timing: Option<MaintenanceTiming>,
+    participant_processes: bool,
+    relay_max_event_bytes: u64,
+    enable_blossom: bool,
     relay_pair: bool,
     in_process: BTreeSet<String>,
+}
+
+impl Default for Execution {
+    fn default() -> Self {
+        Self {
+            settlement_quiescence_ms: None,
+            maintenance_timing: None,
+            participant_processes: true,
+            relay_max_event_bytes: HARNESS_RELAY_MAX_EVENT_BYTES,
+            enable_blossom: true,
+            relay_pair: false,
+            in_process: BTreeSet::new(),
+        }
+    }
+}
+
+impl Execution {
+    fn pinned() -> Self {
+        Self {
+            settlement_quiescence_ms: Some(1_000),
+            ..Self::default()
+        }
+    }
+
+    fn immediate() -> Self {
+        Self {
+            maintenance_timing: Some(MaintenanceTiming::immediate()),
+            ..Self::pinned()
+        }
+    }
 }
 
 /// Queued intents a participant's engine refused at drain and retired
@@ -309,12 +343,7 @@ impl AppRuntimeProbe {
         group: &GroupId,
         payload: &str,
     ) -> Result<usize, SubjectError> {
-        let bytes = payload.as_bytes().to_vec();
-        let receipt = self
-            .runtime
-            .send_message(&self.account_id, group, bytes)
-            .await;
-        receipt.map(|receipt| receipt.published).map_err(app_error)
+        Ok(self.send_message_receipt(group, payload).await?.0)
     }
 
     pub async fn group_recovery_status(
@@ -359,27 +388,43 @@ impl AppRuntimeProbe {
         state.await.map_err(app_error)
     }
 
+    async fn read<T: Send + 'static>(
+        &self,
+        project: impl FnOnce(&ParticipantApp, &str) -> Result<T, AppError> + Send + 'static,
+    ) -> Result<T, SubjectError> {
+        let (app, account) = (self.app.clone(), self.account_id.clone());
+        tokio::task::spawn_blocking(move || project(&app, &account))
+            .await
+            .map_err(environment_error)?
+            .map_err(app_error)
+    }
+
+    async fn project_messages<T: Send + 'static>(
+        &self,
+        group: &GroupId,
+        project: impl FnOnce(Vec<marmot_app::AppMessageRecord>) -> T + Send + 'static,
+    ) -> Result<T, SubjectError> {
+        let query = AppMessageQuery {
+            group_id_hex: Some(hex::encode(group.as_slice())),
+            kinds: None,
+            limit: None,
+        };
+        self.read(move |app, account| app.messages_with_query(account, query).map(project))
+            .await
+    }
+
     /// The account's chat list as a host shows it, archived chats left out.
     pub async fn chat_list(&self) -> Result<Vec<ChatListRow>, SubjectError> {
-        let (app, account) = (self.app.clone(), self.account_id.clone());
-        let read = tokio::task::spawn_blocking(move || app.chat_list(&account, false));
-        read.await.map_err(environment_error)?.map_err(app_error)
+        self.read(|app, account| app.chat_list(account, false))
+            .await
     }
 
     /// The inner app-event kind of every stored message of the group's chat.
     pub async fn message_kinds(&self, group: &GroupId) -> Result<Vec<u64>, SubjectError> {
-        let (app, account) = (self.app.clone(), self.account_id.clone());
-        let group_id_hex = hex::encode(group.as_slice());
-        let read = tokio::task::spawn_blocking(move || {
-            let query = AppMessageQuery {
-                group_id_hex: Some(group_id_hex),
-                kinds: None,
-                limit: None,
-            };
-            let messages = app.messages_with_query(&account, query)?;
-            Ok::<_, AppError>(messages.into_iter().map(|m| m.kind).collect())
-        });
-        read.await.map_err(environment_error)?.map_err(app_error)
+        self.project_messages(group, |messages| {
+            messages.into_iter().map(|message| message.kind).collect()
+        })
+        .await
     }
 
     /// Phases of the group's own-leaf maintenance obligations that may still
@@ -408,26 +453,25 @@ impl AppRuntimeProbe {
         group: &GroupId,
         limit: Option<usize>,
     ) -> Result<(Option<String>, Vec<String>), SubjectError> {
-        let (app, account) = (self.app.clone(), self.account_id.clone());
         let group_id_hex = hex::encode(group.as_slice());
-        let read = tokio::task::spawn_blocking(move || {
-            let name = app.group(&account, &group_id_hex)?.map(|g| g.profile.name);
+        self.read(move |app, account| {
+            let name = app.group(account, &group_id_hex)?.map(|g| g.profile.name);
             let query = AppMessageQuery {
                 group_id_hex: Some(group_id_hex),
                 kinds: None,
                 limit,
             };
             let chat = app
-                .messages_with_query(&account, query)?
+                .messages_with_query(account, query)?
                 .into_iter()
                 .filter(|m| {
                     !m.invalidated && m.kind == cgka_traits::app_event::MARMOT_APP_EVENT_KIND_CHAT
                 })
                 .map(|m| m.plaintext)
                 .collect();
-            Ok::<_, AppError>((name, chat))
-        });
-        read.await.map_err(environment_error)?.map_err(app_error)
+            Ok((name, chat))
+        })
+        .await
     }
 
     /// Send like [`Self::send_message`], returning the relay publications
@@ -473,45 +517,29 @@ impl AppRuntimeProbe {
         &self,
         group: &GroupId,
     ) -> Result<Vec<(String, String)>, SubjectError> {
-        let (app, account) = (self.app.clone(), self.account_id.clone());
-        let query = AppMessageQuery {
-            group_id_hex: Some(hex::encode(group.as_slice())),
-            kinds: None,
-            limit: None,
-        };
-        let read = tokio::task::spawn_blocking(move || {
-            let chat = app
-                .messages_with_query(&account, query)?
+        self.project_messages(group, |messages| {
+            messages
                 .into_iter()
                 .filter(|m| m.kind == cgka_traits::app_event::MARMOT_APP_EVENT_KIND_CHAT)
                 .map(|m| (m.plaintext, m.message_id_hex))
-                .collect();
-            Ok::<_, AppError>(chat)
-        });
-        read.await.map_err(environment_error)?.map_err(app_error)
+                .collect()
+        })
+        .await
     }
 
     /// Chat plaintexts that convergence keeps only as invalidated
     /// losing-branch tombstones, which [`Self::chat_view`] leaves out.
     pub async fn invalidated_chat(&self, group: &GroupId) -> Result<Vec<String>, SubjectError> {
-        let (app, account) = (self.app.clone(), self.account_id.clone());
-        let query = AppMessageQuery {
-            group_id_hex: Some(hex::encode(group.as_slice())),
-            kinds: None,
-            limit: None,
-        };
-        let read = tokio::task::spawn_blocking(move || {
-            let invalidated = app
-                .messages_with_query(&account, query)?
+        self.project_messages(group, |messages| {
+            messages
                 .into_iter()
                 .filter(|m| {
                     m.invalidated && m.kind == cgka_traits::app_event::MARMOT_APP_EVENT_KIND_CHAT
                 })
                 .map(|m| m.plaintext)
-                .collect();
-            Ok::<_, AppError>(invalidated)
-        });
-        read.await.map_err(environment_error)?.map_err(app_error)
+                .collect()
+        })
+        .await
     }
 
     /// Turn on this participant's forensic audit log. Read it back with
@@ -539,13 +567,12 @@ impl AppRuntimeProbe {
     /// The group's current Nostr routing id in lowercase hex, its `#h` on
     /// the wire; `None` for a group the account does not hold.
     pub async fn nostr_route(&self, group: &GroupId) -> Result<Option<String>, SubjectError> {
-        let (app, account) = (self.app.clone(), self.account_id.clone());
         let group_id_hex = hex::encode(group.as_slice());
-        let read = tokio::task::spawn_blocking(move || {
-            let group = app.group(&account, &group_id_hex)?;
-            Ok::<_, AppError>(group.map(|group| group.nostr_routing.nostr_group_id_hex))
-        });
-        read.await.map_err(environment_error)?.map_err(app_error)
+        self.read(move |app, account| {
+            let group = app.group(account, &group_id_hex)?;
+            Ok(group.map(|group| group.nostr_routing.nostr_group_id_hex))
+        })
+        .await
     }
 
     /// Create a group directly through `MarmotAppRuntime` (bypassing single-device
@@ -857,6 +884,37 @@ struct Participant {
 }
 
 impl Participant {
+    fn new(
+        root: TempDir,
+        app: ParticipantApp,
+        runtime: ParticipantRuntime,
+        events: Option<broadcast::Receiver<MarmotAppEvent>>,
+        account_id: String,
+        suites: ClientSuites,
+    ) -> Self {
+        Self {
+            root,
+            app,
+            runtime: Some(runtime),
+            events,
+            account_id,
+            online: true,
+            catch_up_attempts: 0,
+            history_repairs_without_coverage: 0,
+            reopen_count: 0,
+            retryable_failures: 0,
+            terminal_failures: 0,
+            last_error_kind: None,
+            background_errors: Vec::new(),
+            runtime_events_observed: 0,
+            superseded_group_changes: Vec::new(),
+            cached_members: BTreeMap::new(),
+            cached_mls: BTreeMap::new(),
+            offline_observation: None,
+            suites,
+        }
+    }
+
     fn root(&self) -> &Path {
         self.root.path()
     }
@@ -902,15 +960,24 @@ pub struct AppRuntimeHarness {
     catch_up_parallelism: usize,
 }
 
+enum GroupAction<'a> {
+    Invite(&'a [String]),
+    Remove(&'a [String]),
+    Profile(Option<&'a str>, Option<&'a str>),
+    Admins(&'a [String]),
+    Send(&'a str),
+    Leave,
+}
+
 impl AppRuntimeHarness {
     pub async fn new(clients: &[String]) -> Result<Self, SubjectError> {
-        Self::new_with_policy(clients, None, None).await
+        Self::new_with_execution(clients, false, Execution::default()).await
     }
 
     /// Build the retained-history regression harness with the protocol-pinned
     /// settlement window even when the workspace enables test-policy overrides.
     pub async fn new_with_pinned_settlement(clients: &[String]) -> Result<Self, SubjectError> {
-        Self::new_with_policy(clients, Some(1_000), None).await
+        Self::new_with_execution(clients, false, Execution::pinned()).await
     }
 
     /// Build a harness whose participants run own-leaf maintenance with every
@@ -921,7 +988,7 @@ impl AppRuntimeHarness {
     /// build the runtimes keep production maintenance windows and report the
     /// ignored knob through tracing.
     pub async fn new_with_immediate_maintenance(clients: &[String]) -> Result<Self, SubjectError> {
-        Self::new_with_policy(clients, Some(1_000), Some(MaintenanceTiming::immediate())).await
+        Self::new_with_execution(clients, false, Execution::immediate()).await
     }
 
     /// [`Self::new_with_immediate_maintenance`] with every client on
@@ -930,17 +997,7 @@ impl AppRuntimeHarness {
     pub async fn new_classical_with_immediate_maintenance(
         clients: &[String],
     ) -> Result<Self, SubjectError> {
-        Self::new_with_execution(
-            clients,
-            Some(1_000),
-            Some(MaintenanceTiming::immediate()),
-            true,
-            Topology::default(),
-            true,
-            HARNESS_RELAY_MAX_EVENT_BYTES,
-            true,
-        )
-        .await
+        Self::new_with_execution(clients, true, Execution::immediate()).await
     }
 
     /// Build a harness with an explicit relay event-size ceiling and optional
@@ -951,17 +1008,12 @@ impl AppRuntimeHarness {
         relay_max_event_bytes: u64,
         enable_blossom: bool,
     ) -> Result<Self, SubjectError> {
-        Self::new_with_execution(
-            clients,
-            Some(1_000),
-            None,
-            true,
-            Topology::default(),
-            false,
+        let execution = Execution {
             relay_max_event_bytes,
             enable_blossom,
-        )
-        .await
+            ..Execution::pinned()
+        };
+        Self::new_with_execution(clients, false, execution).await
     }
 
     /// The harness-owned loopback Blossom server, when enabled.
@@ -981,37 +1033,13 @@ impl AppRuntimeHarness {
         cfg!(feature = "test-policy-overrides")
     }
 
-    async fn new_with_policy(
-        clients: &[String],
-        settlement_quiescence_ms: Option<u64>,
-        maintenance_timing: Option<MaintenanceTiming>,
-    ) -> Result<Self, SubjectError> {
-        Self::new_with_execution(
-            clients,
-            settlement_quiescence_ms,
-            maintenance_timing,
-            true,
-            Topology::default(),
-            false,
-            HARNESS_RELAY_MAX_EVENT_BYTES,
-            true,
-        )
-        .await
-    }
-
     /// Explicit resource-contention/component diagnostic; acceptance defaults to processes.
     pub async fn new_in_process_stress(clients: &[String]) -> Result<Self, SubjectError> {
-        Self::new_with_execution(
-            clients,
-            None,
-            None,
-            false,
-            Topology::default(),
-            false,
-            HARNESS_RELAY_MAX_EVENT_BYTES,
-            true,
-        )
-        .await
+        let execution = Execution {
+            participant_processes: false,
+            ..Execution::default()
+        };
+        Self::new_with_execution(clients, false, execution).await
     }
 
     /// Production-policy measurement layout: every participant uses both
@@ -1022,38 +1050,19 @@ impl AppRuntimeHarness {
         clients: &[String],
         in_process: &[String],
     ) -> Result<Self, SubjectError> {
-        let topology = Topology {
+        let execution = Execution {
             relay_pair: true,
             in_process: in_process.iter().cloned().collect(),
+            ..Execution::default()
         };
-        Self::new_with_execution(
-            clients,
-            None,
-            None,
-            true,
-            topology,
-            false,
-            HARNESS_RELAY_MAX_EVENT_BYTES,
-            true,
-        )
-        .await
+        Self::new_with_execution(clients, false, execution).await
     }
 
     /// Build a multi-device harness where multiple participant processes can
     /// share the same Nostr account while each owning an isolated SQLCipher
     /// root and device identity, at production settlement timing.
     pub async fn new_multi_device(specs: &[AppParticipantSpec]) -> Result<Self, SubjectError> {
-        Self::new_multi_device_with_execution(
-            specs,
-            Some(1_000),
-            None,
-            true,
-            Topology::default(),
-            HARNESS_RELAY_MAX_EVENT_BYTES,
-            true,
-            true,
-        )
-        .await
+        Self::new_multi_device_with_execution(specs, Execution::pinned(), true).await
     }
 
     /// Build a multi-device harness with zeroed maintenance scheduling windows
@@ -1062,32 +1071,13 @@ impl AppRuntimeHarness {
     pub async fn new_multi_device_with_immediate_maintenance(
         specs: &[AppParticipantSpec],
     ) -> Result<Self, SubjectError> {
-        Self::new_multi_device_with_execution(
-            specs,
-            Some(1_000),
-            Some(MaintenanceTiming::immediate()),
-            true,
-            Topology::default(),
-            HARNESS_RELAY_MAX_EVENT_BYTES,
-            true,
-            true,
-        )
-        .await
+        Self::new_multi_device_with_execution(specs, Execution::immediate(), true).await
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal constructor fanning out harness execution options"
-    )]
     async fn new_with_execution(
         clients: &[String],
-        settlement_quiescence_ms: Option<u64>,
-        maintenance_timing: Option<MaintenanceTiming>,
-        participant_processes: bool,
-        topology: Topology,
         classical: bool,
-        relay_max_event_bytes: u64,
-        enable_blossom: bool,
+        execution: Execution,
     ) -> Result<Self, SubjectError> {
         let specs = clients
             .iter()
@@ -1097,33 +1087,23 @@ impl AppRuntimeHarness {
                 classical,
             })
             .collect::<Vec<_>>();
-        Self::new_multi_device_with_execution(
-            &specs,
+        Self::new_multi_device_with_execution(&specs, execution, false).await
+    }
+
+    async fn new_multi_device_with_execution(
+        specs: &[AppParticipantSpec],
+        execution: Execution,
+        retain_account_secrets: bool,
+    ) -> Result<Self, SubjectError> {
+        let Execution {
             settlement_quiescence_ms,
             maintenance_timing,
             participant_processes,
-            topology,
             relay_max_event_bytes,
             enable_blossom,
-            false,
-        )
-        .await
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal constructor fanning out multi-device harness execution options"
-    )]
-    async fn new_multi_device_with_execution(
-        specs: &[AppParticipantSpec],
-        settlement_quiescence_ms: Option<u64>,
-        maintenance_timing: Option<MaintenanceTiming>,
-        participant_processes: bool,
-        topology: Topology,
-        relay_max_event_bytes: u64,
-        enable_blossom: bool,
-        retain_account_secrets: bool,
-    ) -> Result<Self, SubjectError> {
+            relay_pair,
+            in_process,
+        } = execution;
         // Opt-in scheduling experiment; ordinary acceptance keeps its serial order.
         let catch_up_parallelism = match std::env::var("MDK_APP_CATCH_UP_PARALLELISM") {
             Ok(value) => value.parse::<usize>().ok().filter(|n| (1..=8).contains(n)),
@@ -1152,21 +1132,20 @@ impl AppRuntimeHarness {
             .collect();
         let (relay_control, relay_fault_proxy, relay, relay_url) =
             RelayBackend::start(participant_processes).await?;
-        let mut relay_urls = vec![relay_url.clone()];
-        if topology.relay_pair {
-            relay_urls = relay_control.relay_urls().await?;
-        }
-        let mut account_counts: BTreeMap<&str, usize> = BTreeMap::new();
-        for spec in specs {
-            *account_counts.entry(spec.account.as_str()).or_default() += 1;
-        }
-        let mut logical_nsecs: BTreeMap<String, String> = BTreeMap::new();
+        let mut relay_urls = if relay_pair {
+            relay_control.relay_urls().await?
+        } else {
+            vec![relay_url.clone()]
+        };
+        let mut accounts = BTreeSet::new();
         let has_multi_device =
-            retain_account_secrets || account_counts.values().any(|&count| count > 1);
-        for spec in specs {
-            if (has_multi_device || account_counts[spec.account.as_str()] > 1)
-                && !logical_nsecs.contains_key(&spec.account)
-            {
+            retain_account_secrets || specs.iter().any(|spec| !accounts.insert(&spec.account));
+        let mut logical_nsecs = BTreeMap::new();
+        if has_multi_device {
+            for spec in specs {
+                if logical_nsecs.contains_key(&spec.account) {
+                    continue;
+                }
                 let nsec = NostrKeys::generate()
                     .secret_key()
                     .to_bech32()
@@ -1183,12 +1162,8 @@ impl AppRuntimeHarness {
                     format!("duplicate participant label {}", spec.label),
                 ));
             }
-            let root = tempfile::Builder::new()
-                .prefix("marmot-app-conformance-")
-                .tempdir()
-                .map_err(environment_error)?;
-            fs_private::create_dir_all_private(root.path()).map_err(environment_error)?;
-            let in_process = !participant_processes || topology.in_process.contains(&spec.label);
+            let root = participant_root()?;
+            let seat = Seat::new(!participant_processes || in_process.contains(&spec.label));
             let initial_suites = if spec.classical {
                 ClientSuites::Classical
             } else {
@@ -1203,7 +1178,7 @@ impl AppRuntimeHarness {
                 settlement_quiescence_ms,
                 maintenance_timing,
                 initial_suites,
-                Seat::new(in_process),
+                seat,
                 true,
                 import_nsec.clone(),
             )
@@ -1214,27 +1189,7 @@ impl AppRuntimeHarness {
             }
             participants.insert(
                 spec.label.clone(),
-                Participant {
-                    root,
-                    app,
-                    runtime: Some(runtime),
-                    events,
-                    account_id,
-                    online: true,
-                    catch_up_attempts: 0,
-                    history_repairs_without_coverage: 0,
-                    reopen_count: 0,
-                    retryable_failures: 0,
-                    terminal_failures: 0,
-                    last_error_kind: None,
-                    background_errors: Vec::new(),
-                    runtime_events_observed: 0,
-                    superseded_group_changes: Vec::new(),
-                    cached_members: BTreeMap::new(),
-                    cached_mls: BTreeMap::new(),
-                    offline_observation: None,
-                    suites: initial_suites,
-                },
+                Participant::new(root, app, runtime, events, account_id, initial_suites),
             );
         }
         Ok(Self {
@@ -1246,7 +1201,7 @@ impl AppRuntimeHarness {
             relay_control,
             extra_relay_urls: relay_urls.split_off(1),
             relay_url,
-            in_process: topology.in_process,
+            in_process,
             participants,
             account_nsecs,
             scenario_groups: BTreeMap::new(),
@@ -1288,17 +1243,8 @@ impl AppRuntimeHarness {
                 )
             })?;
         let relay_urls = self.relay_urls();
-        let blossom_endpoints: Vec<String> = self
-            .blossom_server
-            .as_ref()
-            .map(|server| server.url().to_owned())
-            .into_iter()
-            .collect();
-        let root = tempfile::Builder::new()
-            .prefix("marmot-app-conformance-")
-            .tempdir()
-            .map_err(environment_error)?;
-        fs_private::create_dir_all_private(root.path()).map_err(environment_error)?;
+        let blossom_endpoints = self.blossom_endpoints();
+        let root = participant_root()?;
         let in_process = !self.participant_processes || self.in_process.contains(label);
         let suites = if classical {
             ClientSuites::Classical
@@ -1326,27 +1272,7 @@ impl AppRuntimeHarness {
         }
         self.participants.insert(
             label.to_owned(),
-            Participant {
-                root,
-                app,
-                runtime: Some(runtime),
-                events,
-                account_id,
-                online: true,
-                catch_up_attempts: 0,
-                history_repairs_without_coverage: 0,
-                reopen_count: 0,
-                retryable_failures: 0,
-                terminal_failures: 0,
-                last_error_kind: None,
-                background_errors: Vec::new(),
-                runtime_events_observed: 0,
-                superseded_group_changes: Vec::new(),
-                cached_members: BTreeMap::new(),
-                cached_mls: BTreeMap::new(),
-                offline_observation: None,
-                suites,
-            },
+            Participant::new(root, app, runtime, events, account_id, suites),
         );
         Ok(())
     }
@@ -1500,16 +1426,13 @@ impl AppRuntimeHarness {
     }
 
     async fn set_all_maintenance_paused(&self, paused: bool) -> Result<(), SubjectError> {
-        let labels = self
+        let online = self
             .participants
-            .iter()
-            .filter(|(_, participant)| participant.online && participant.runtime.is_some())
-            .map(|(label, _)| label.clone())
-            .collect::<Vec<_>>();
+            .values()
+            .filter(|p| p.online && p.runtime.is_some());
         let mut changed = Vec::new();
         let mut first_resume_error = None;
-        for label in labels {
-            let participant = self.participant(&label)?;
+        for participant in online {
             let runtime = participant.runtime()?;
             let result = if paused {
                 runtime.pause_maintenance(&participant.account_id).await
@@ -1517,10 +1440,9 @@ impl AppRuntimeHarness {
                 runtime.resume_maintenance(&participant.account_id).await
             };
             match result {
-                Ok(()) => changed.push(label),
+                Ok(()) => changed.push(participant),
                 Err(error) if paused => {
-                    for changed_label in changed.iter().rev() {
-                        let changed_participant = self.participant(changed_label)?;
+                    for changed_participant in changed.iter().rev() {
                         let _ = changed_participant
                             .runtime()?
                             .resume_maintenance(&changed_participant.account_id)
@@ -2132,15 +2054,14 @@ impl AppRuntimeHarness {
         self.refresh_cached_members(clients).await
     }
 
+    fn blossom_endpoints(&self) -> Vec<String> {
+        self.blossom_url().map(str::to_owned).into_iter().collect()
+    }
+
     pub async fn reopen(&mut self, client: &str) -> Result<(), SubjectError> {
         let relay_urls = self.relay_urls();
         let relay_max_event_bytes = self.relay_max_event_bytes;
-        let blossom_endpoints: Vec<String> = self
-            .blossom_server
-            .as_ref()
-            .map(|server| server.url().to_owned())
-            .into_iter()
-            .collect();
+        let blossom_endpoints = self.blossom_endpoints();
         let settlement_quiescence_ms = self.settlement_quiescence_ms;
         let maintenance_timing = self.maintenance_timing;
         let in_process = !self.participant_processes || self.in_process.contains(client);
@@ -2508,21 +2429,19 @@ impl AppRuntimeHarness {
         let mut seen = BTreeSet::new();
         let mut accounts = Vec::with_capacity(labels.len());
         for label in labels {
-            let account = self.participant(label)?.account_id.clone();
-            if seen.insert(account.clone()) {
-                accounts.push(account);
+            let account = &self.participant(label)?.account_id;
+            if seen.insert(account) {
+                accounts.push(account.clone());
             }
         }
         Ok(accounts)
     }
 
     fn has_shared_accounts(&self) -> bool {
+        let mut seen = BTreeSet::new();
         self.participants
             .values()
-            .map(|participant| participant.account_id.as_str())
-            .collect::<BTreeSet<_>>()
-            .len()
-            < self.participants.len()
+            .any(|p| !seen.insert(&p.account_id))
     }
 
     fn record_accepted_publication(&mut self, client: &str, publication: &str) {
@@ -2933,11 +2852,7 @@ impl ConvergenceSubject for AppRuntimeHarness {
             }
         }
         .await;
-        let resume = self.set_all_maintenance_paused(false).await;
-        match (result, resume) {
-            (Err(error), _) | (Ok(()), Err(error)) => return Err(error),
-            (Ok(()), Ok(())) => {}
-        }
+        result.and(self.set_all_maintenance_paused(false).await)?;
         self.record_accepted_publication(action.creator, action.pending);
         Ok(())
     }
@@ -2946,103 +2861,39 @@ impl ConvergenceSubject for AppRuntimeHarness {
         &mut self,
         action: SubjectInviteMembers<'_>,
     ) -> Result<(), SubjectError> {
-        // Keep maintenance publications outside this action's relay cursor.
-        self.set_all_maintenance_paused(true).await?;
-        let result = async {
-            let before = self.relay_publication_cursor().await?;
-            let group_id = self.active_group()?;
-            let invitees = self.account_ids(action.invitees)?;
-            let participant = self.participant(action.inviter)?;
-            let summary = participant
-                .runtime()?
-                .invite_members(&participant.account_id, &group_id, &invitees)
-                .await
-                .map_err(app_error)?;
-            self.record_relay_action_events(
-                action.action_id,
-                action.inviter,
-                before,
-                true,
-                summary.published,
-                &summary.message_ids,
-            )
-            .await?;
-            self.record_accepted_publication(action.inviter, action.pending);
-            Ok(())
-        }
-        .await;
-        let resume = self.set_all_maintenance_paused(false).await;
-        result.and(resume)
+        self.publish_group_action(
+            action.action_id,
+            action.inviter,
+            Some(action.pending),
+            GroupAction::Invite(action.invitees),
+        )
+        .await
     }
 
     async fn update_group_data(
         &mut self,
         action: SubjectUpdateGroupData<'_>,
     ) -> Result<(), SubjectError> {
-        // Keep maintenance publications outside this action's relay cursor.
-        self.set_all_maintenance_paused(true).await?;
-        let result = async {
-            let before = self.relay_publication_cursor().await?;
-            let group_id = self.active_group()?;
-            let participant = self.participant(action.client)?;
-            let summary = participant
-                .runtime()?
-                .update_group_profile(
-                    &participant.account_id,
-                    &group_id,
-                    action.name.map(str::to_owned),
-                    action.description.map(str::to_owned),
-                )
-                .await
-                .map_err(app_error)?;
-            self.record_relay_action_events(
-                action.action_id,
-                action.client,
-                before,
-                false,
-                summary.published,
-                &summary.message_ids,
-            )
-            .await?;
-            self.record_accepted_publication(action.client, action.pending);
-            Ok(())
-        }
-        .await;
-        let resume = self.set_all_maintenance_paused(false).await;
-        result.and(resume)
+        self.publish_group_action(
+            action.action_id,
+            action.client,
+            Some(action.pending),
+            GroupAction::Profile(action.name, action.description),
+        )
+        .await
     }
 
     async fn remove_members(
         &mut self,
         action: SubjectRemoveMembers<'_>,
     ) -> Result<(), SubjectError> {
-        // Keep maintenance publications outside this action's relay cursor.
-        self.set_all_maintenance_paused(true).await?;
-        let result = async {
-            let before = self.relay_publication_cursor().await?;
-            let group_id = self.active_group()?;
-            let members = self.account_ids(action.members)?;
-            let participant = self.participant(action.remover)?;
-            let summary = participant
-                .runtime()?
-                .remove_members(&participant.account_id, &group_id, &members)
-                .await
-                .map_err(app_error)?;
-            self.record_relay_action_events(
-                action.action_id,
-                action.remover,
-                before,
-                false,
-                summary.published,
-                &summary.message_ids,
-            )
-            .await?;
-            self.record_accepted_publication(action.remover, action.pending);
-            Ok(())
-        }
-        .await;
-        let resume = self.set_all_maintenance_paused(false).await;
-        result.and(resume)
+        self.publish_group_action(
+            action.action_id,
+            action.remover,
+            Some(action.pending),
+            GroupAction::Remove(action.members),
+        )
+        .await
     }
 
     async fn self_update(&mut self, action: SubjectSelfUpdate<'_>) -> Result<(), SubjectError> {
@@ -3061,36 +2912,16 @@ impl ConvergenceSubject for AppRuntimeHarness {
         &mut self,
         action: SubjectUpdateAdminPolicy<'_>,
     ) -> Result<(), SubjectError> {
-        if action.action_id.is_none() {
+        let Some(action_id) = action.action_id else {
             return self.probe_admin_policy_refusal(action).await;
-        }
-        // Keep maintenance publications outside this action's relay cursor.
-        self.set_all_maintenance_paused(true).await?;
-        let result = async {
-            let before = self.relay_publication_cursor().await?;
-            let group_id = self.active_group()?;
-            let message_ids = self
-                .apply_admin_set(action.client, &group_id, action.admins)
-                .await?;
-            if let Some(action_id) = action.action_id {
-                self.record_relay_action_events(
-                    action_id,
-                    action.client,
-                    before,
-                    false,
-                    message_ids.len(),
-                    &message_ids,
-                )
-                .await?;
-            }
-            if let Some(pending) = action.pending {
-                self.record_accepted_publication(action.client, pending);
-            }
-            Ok(())
-        }
-        .await;
-        let resume = self.set_all_maintenance_paused(false).await;
-        result.and(resume)
+        };
+        self.publish_group_action(
+            action_id,
+            action.client,
+            action.pending,
+            GroupAction::Admins(action.admins),
+        )
+        .await
     }
 
     fn scenario_publication_already_accepted(&self, client: &str, publication: &str) -> bool {
@@ -3135,92 +2966,18 @@ impl ConvergenceSubject for AppRuntimeHarness {
         &mut self,
         action: SubjectSendApplication<'_>,
     ) -> Result<(), SubjectError> {
-        self.set_all_maintenance_paused(true).await?;
-        let result = async {
-            let before = self.relay_publication_cursor().await?;
-            let group_id = self.active_group()?;
-            let participant = self.participant(action.sender)?;
-            let summary = participant
-                .runtime()?
-                .send_message(
-                    &participant.account_id,
-                    &group_id,
-                    action.payload.as_bytes().to_vec(),
-                )
-                .await
-                .map_err(app_error)?;
-            // SendSummary names application events. Resolve their published
-            // transport identity through the public timeline projection, which
-            // the send completes before returning. The same engine pass may
-            // also publish an older queued maintenance operation.
-            let mut transport_ids = Vec::new();
-            if summary.published > 0 {
-                for app_event_id in &summary.message_ids {
-                    let transport_id = participant
-                        .runtime()?
-                        .timeline_message(
-                            &participant.account_id,
-                            &hex::encode(group_id.as_slice()),
-                            app_event_id,
-                        )
-                        .map_err(app_error)?
-                        .and_then(|message| message.source_message_id_hex)
-                        .ok_or_else(|| {
-                            SubjectError::classified(
-                                SubjectFailureCategory::Protocol,
-                                "published_message_transport_identity_missing",
-                                "a published chat message has no public transport identity",
-                            )
-                        })?;
-                    transport_ids.push(transport_id);
-                }
-                // Queued maintenance can increase the total beyond chat ids.
-                // The recorder checks the total and every known identity.
-            }
-            self.record_relay_action_events(
-                action.action_id,
-                action.sender,
-                before,
-                false,
-                summary.published,
-                &transport_ids,
-            )
-            .await
-        }
-        .await;
-        let resume = self.set_all_maintenance_paused(false).await;
-        match (result, resume) {
-            (Err(error), _) | (Ok(()), Err(error)) => Err(error),
-            (Ok(()), Ok(())) => Ok(()),
-        }
+        self.publish_group_action(
+            action.action_id,
+            action.sender,
+            None,
+            GroupAction::Send(action.payload),
+        )
+        .await
     }
 
     async fn leave(&mut self, action_id: &str, client: &str) -> Result<(), SubjectError> {
-        // Keep maintenance publications outside this action's relay cursor.
-        self.set_all_maintenance_paused(true).await?;
-        let result = async {
-            let before = self.relay_publication_cursor().await?;
-            let group_id = self.active_group()?;
-            let participant = self.participant(client)?;
-            let summary = participant
-                .runtime()?
-                .leave_group(&participant.account_id, &group_id)
-                .await
-                .map_err(app_error)?;
-            self.record_relay_action_events(
-                action_id,
-                client,
-                before,
-                false,
-                summary.published,
-                &summary.message_ids,
-            )
-            .await?;
-            Ok(())
-        }
-        .await;
-        let resume = self.set_all_maintenance_paused(false).await;
-        result.and(resume)
+        self.publish_group_action(action_id, client, None, GroupAction::Leave)
+            .await
     }
 
     fn deliver_all(&mut self) -> Result<(), SubjectError> {
@@ -3629,6 +3386,119 @@ impl ConvergenceSubject for AppRuntimeHarness {
 }
 
 impl AppRuntimeHarness {
+    async fn publish_group_action(
+        &mut self,
+        action_id: &str,
+        actor: &str,
+        pending: Option<&str>,
+        action: GroupAction<'_>,
+    ) -> Result<(), SubjectError> {
+        // Keep maintenance publications outside this action's relay cursor.
+        self.set_all_maintenance_paused(true).await?;
+        let result = async {
+            let before = self.relay_publication_cursor().await?;
+            let group = self.active_group()?;
+            let include_welcomes = matches!(action, GroupAction::Invite(_));
+            let receipt = self.run_group_action(actor, &group, action).await?;
+            self.record_relay_action_events(
+                action_id,
+                actor,
+                before,
+                include_welcomes,
+                receipt.published,
+                &receipt.message_ids,
+            )
+            .await?;
+            if let Some(pending) = pending {
+                self.record_accepted_publication(actor, pending);
+            }
+            Ok(())
+        }
+        .await;
+        result.and(self.set_all_maintenance_paused(false).await)
+    }
+
+    async fn run_group_action(
+        &self,
+        actor: &str,
+        group: &GroupId,
+        action: GroupAction<'_>,
+    ) -> Result<process_backend::SendReceipt, SubjectError> {
+        let participant = || -> Result<_, SubjectError> {
+            let p = self.participant(actor)?;
+            Ok((p.runtime()?, p.account_id.as_str()))
+        };
+        match action {
+            GroupAction::Invite(labels) => {
+                let members = self.account_ids(labels)?;
+                let (runtime, account) = participant()?;
+                runtime
+                    .invite_members(account, group, &members)
+                    .await
+                    .map_err(app_error)
+            }
+            GroupAction::Remove(labels) => {
+                let members = self.account_ids(labels)?;
+                let (runtime, account) = participant()?;
+                runtime
+                    .remove_members(account, group, &members)
+                    .await
+                    .map_err(app_error)
+            }
+            GroupAction::Profile(name, description) => {
+                let (runtime, account) = participant()?;
+                runtime
+                    .update_group_profile(
+                        account,
+                        group,
+                        name.map(str::to_owned),
+                        description.map(str::to_owned),
+                    )
+                    .await
+                    .map_err(app_error)
+            }
+            GroupAction::Leave => {
+                let (runtime, account) = participant()?;
+                runtime.leave_group(account, group).await.map_err(app_error)
+            }
+            GroupAction::Admins(labels) => {
+                let message_ids = self.apply_admin_set(actor, group, labels).await?;
+                Ok(process_backend::SendReceipt {
+                    published: message_ids.len(),
+                    message_ids,
+                })
+            }
+            GroupAction::Send(payload) => {
+                let (runtime, account) = participant()?;
+                let mut receipt = runtime
+                    .send_message(account, group, payload.as_bytes().to_vec())
+                    .await
+                    .map_err(app_error)?;
+                // The public timeline maps app event ids to transport ids. Queued
+                // maintenance may increase the publication count beyond the chat ids.
+                if receipt.published == 0 {
+                    receipt.message_ids.clear();
+                } else {
+                    let group_hex = hex::encode(group.as_slice());
+                    for id in &mut receipt.message_ids {
+                        *id = runtime
+                            .timeline_message(account, &group_hex, id)
+                            .map_err(app_error)?
+                            .and_then(|message| message.source_message_id_hex)
+                            .ok_or_else(|| {
+                                SubjectError::classified(
+                                    SubjectFailureCategory::Protocol,
+                                    "published_message_transport_identity_missing",
+                                    "a published chat message has no public transport identity",
+                                )
+                            })?;
+                    }
+                }
+                Ok(receipt)
+            }
+        }
+    }
+
     // Expected-error steps must observe the real command's refusal, including
     // its side effects. Pause unrelated maintenance while comparing public
     // state and relay publications, and always resume before returning.
@@ -4093,14 +3963,17 @@ pub(crate) async fn accept_group_invite_retrying_busy(
     Err(last_retryable)
 }
 
+fn remote_error(error: &AppError) -> Option<&process_io::WireError> {
+    let AppError::Io(error) = error else {
+        return None;
+    };
+    error.get_ref()?.downcast_ref()
+}
+
 /// Privacy-safe classification of a public runtime error: a fixed label per
 /// variant family, never the variant's inner details.
 fn app_error_kind(error: &AppError) -> std::borrow::Cow<'_, str> {
-    if let AppError::Io(error) = error
-        && let Some(remote) = error
-            .get_ref()
-            .and_then(|e| e.downcast_ref::<process_io::WireError>())
-    {
+    if let Some(remote) = remote_error(error) {
         return std::borrow::Cow::Borrowed(&remote.kind);
     }
     if let AppError::AccountCatchUp(failure) = error {
@@ -4172,11 +4045,7 @@ fn record_failure(participant: &mut Participant, error: &AppError) {
 }
 
 fn app_error_retryable(error: &AppError) -> bool {
-    if let AppError::Io(error) = error
-        && let Some(remote) = error
-            .get_ref()
-            .and_then(|e| e.downcast_ref::<process_io::WireError>())
-    {
+    if let Some(remote) = remote_error(error) {
         return remote.retryable;
     }
     matches!(
@@ -4194,11 +4063,7 @@ fn app_error_retryable(error: &AppError) -> bool {
     )
 }
 fn app_error(error: AppError) -> SubjectError {
-    if let AppError::Io(error) = &error
-        && let Some(remote) = error
-            .get_ref()
-            .and_then(|e| e.downcast_ref::<process_io::WireError>())
-    {
+    if let Some(remote) = remote_error(&error) {
         return remote.subject();
     }
     if matches!(
@@ -4413,12 +4278,39 @@ fn walk_file_bytes(root: &Path) -> Vec<u64> {
     files
 }
 
-fn relay_endpoints(relay_urls: &[String]) -> Vec<TransportEndpoint> {
-    relay_urls
+fn participant_root() -> Result<TempDir, SubjectError> {
+    let root = tempfile::Builder::new()
+        .prefix("marmot-app-conformance-")
+        .tempdir()
+        .map_err(environment_error)?;
+    fs_private::create_dir_all_private(root.path()).map_err(environment_error)?;
+    Ok(root)
+}
+
+async fn create_participant_identity(
+    runtime: &MarmotAppRuntime,
+    relay_urls: &[String],
+    import_nsec: Option<String>,
+) -> Result<String, AppError> {
+    let endpoints = relay_urls
         .iter()
         .cloned()
         .map(TransportEndpoint::from)
-        .collect()
+        .collect::<Vec<_>>();
+    let request = AccountSetupRequest {
+        import_nsec: import_nsec.map(Into::into),
+        default_relays: endpoints.clone(),
+        bootstrap_relays: endpoints,
+        publish_missing_relay_lists: true,
+        publish_initial_key_package: true,
+        ..Default::default()
+    };
+    let setup = if request.import_nsec.is_some() {
+        runtime.create_or_import_account(request).await?
+    } else {
+        runtime.create_identity(request).await?
+    };
+    Ok(setup.account.account_id_hex)
 }
 
 /// Where one participant's runtime runs.
@@ -4502,33 +4394,7 @@ async fn make_participant(
     let runtime = MarmotAppRuntime::new(app.clone());
     runtime.start().await?;
     let account = if create_identity {
-        let endpoints = relay_endpoints(relay_urls);
-        if let Some(nsec) = import_nsec {
-            runtime
-                .create_or_import_account(AccountSetupRequest {
-                    import_nsec: Some(nsec.into()),
-                    default_relays: endpoints.clone(),
-                    bootstrap_relays: endpoints,
-                    publish_missing_relay_lists: true,
-                    publish_initial_key_package: true,
-                    ..Default::default()
-                })
-                .await?
-                .account
-                .account_id_hex
-        } else {
-            runtime
-                .create_identity(AccountSetupRequest {
-                    default_relays: endpoints.clone(),
-                    bootstrap_relays: endpoints,
-                    publish_missing_relay_lists: true,
-                    publish_initial_key_package: true,
-                    ..Default::default()
-                })
-                .await?
-                .account
-                .account_id_hex
-        }
+        create_participant_identity(&runtime, relay_urls, import_nsec).await?
     } else {
         runtime
             .accounts()

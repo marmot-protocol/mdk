@@ -363,31 +363,34 @@ mod tests {
         })
     }
 
+    fn barrier(name: &str) -> ScenarioFlow {
+        ScenarioFlow::Barrier { name: name.into() }
+    }
+
+    fn lane(name: &str, steps: Vec<ScenarioFlow>) -> ScenarioParallelLane {
+        ScenarioParallelLane {
+            name: name.into(),
+            steps,
+        }
+    }
+
     #[test]
     fn parallel_is_round_robin_and_barriers_wait_for_every_lane() {
         let expanded = expand_flow(&ScenarioFlow::Parallel {
             lanes: vec![
-                ScenarioParallelLane {
-                    name: "alice".into(),
-                    steps: vec![
+                lane(
+                    "alice",
+                    vec![
                         send("alice", "a1"),
                         send("alice", "a2"),
-                        ScenarioFlow::Barrier {
-                            name: "sent".into(),
-                        },
+                        barrier("sent"),
                         send("alice", "a3"),
                     ],
-                },
-                ScenarioParallelLane {
-                    name: "bob".into(),
-                    steps: vec![
-                        send("bob", "b1"),
-                        ScenarioFlow::Barrier {
-                            name: "sent".into(),
-                        },
-                        send("bob", "b2"),
-                    ],
-                },
+                ),
+                lane(
+                    "bob",
+                    vec![send("bob", "b1"), barrier("sent"), send("bob", "b2")],
+                ),
             ],
         })
         .expect("parallel expands");
@@ -407,16 +410,8 @@ mod tests {
 
     #[test]
     fn rate_uses_absolute_integer_deadlines_without_drift() {
-        let expanded = expand_rate(
-            3,
-            &[
-                send("alice", "0"),
-                send("alice", "1"),
-                send("alice", "2"),
-                send("alice", "3"),
-            ],
-        )
-        .expect("rate expands");
+        let steps = ["0", "1", "2", "3"].map(|payload| send("alice", payload));
+        let expanded = expand_rate(3, &steps).expect("rate expands");
         let deltas = expanded
             .iter()
             .filter_map(|item| match item {
@@ -432,28 +427,20 @@ mod tests {
         let expanded = expand_burst(3, 250, &[send("alice", "one"), send("bob", "two")])
             .expect("burst expands");
         assert_eq!(expanded.len(), 8);
-        assert!(matches!(
-            expanded[2],
-            ExpandedFlow::Action(ScenarioStep::AdvanceTime { delta_ms: 250 })
-        ));
-        assert!(matches!(
-            expanded[5],
-            ExpandedFlow::Action(ScenarioStep::AdvanceTime { delta_ms: 250 })
-        ));
+        for index in [2, 5] {
+            assert!(matches!(
+                expanded[index],
+                ExpandedFlow::Action(ScenarioStep::AdvanceTime { delta_ms: 250 })
+            ));
+        }
     }
 
     #[test]
     fn mismatched_parallel_barrier_is_a_compile_error() {
         let error = expand_flow(&ScenarioFlow::Parallel {
             lanes: vec![
-                ScenarioParallelLane {
-                    name: "one".into(),
-                    steps: vec![ScenarioFlow::Barrier { name: "a".into() }],
-                },
-                ScenarioParallelLane {
-                    name: "two".into(),
-                    steps: vec![ScenarioFlow::Barrier { name: "b".into() }],
-                },
+                lane("one", vec![barrier("a")]),
+                lane("two", vec![barrier("b")]),
             ],
         })
         .expect_err("different barriers must fail");
@@ -473,31 +460,19 @@ mod tests {
         for flow in [
             ScenarioFlow::Rate {
                 actions_per_second: 1,
-                steps: vec![advance.clone()],
+                steps: vec![advance],
             },
             ScenarioFlow::Burst {
                 count: 1,
                 every_ms: 1,
-                steps: vec![ScenarioFlow::Barrier {
-                    name: "direct".into(),
-                }],
+                steps: vec![barrier("direct")],
             },
             ScenarioFlow::Rate {
                 actions_per_second: 1,
                 steps: vec![ScenarioFlow::Parallel {
                     lanes: vec![
-                        ScenarioParallelLane {
-                            name: "one".into(),
-                            steps: vec![ScenarioFlow::Barrier {
-                                name: "nested".into(),
-                            }],
-                        },
-                        ScenarioParallelLane {
-                            name: "two".into(),
-                            steps: vec![ScenarioFlow::Barrier {
-                                name: "nested".into(),
-                            }],
-                        },
+                        lane("one", vec![barrier("nested")]),
+                        lane("two", vec![barrier("nested")]),
                     ],
                 }],
             },

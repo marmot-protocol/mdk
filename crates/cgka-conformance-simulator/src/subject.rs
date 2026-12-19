@@ -758,202 +758,108 @@ pub trait ConvergenceFaultSubject {
 /// capability; fixed-point settling composes progress, time, delivery, and
 /// optionally outbound acknowledgement without moving policy into the subject.
 pub fn required_capabilities(step: &ScenarioStep) -> Vec<SubjectCapability> {
-    if let ScenarioStep::InGroup { action, .. } = step {
-        let mut capabilities = required_capabilities(action);
-        capabilities.push(SubjectCapability::MultiGroup);
-        capabilities.sort();
-        capabilities.dedup();
-        return capabilities;
-    }
-    if matches!(step, ScenarioStep::Barrier { .. }) {
-        return Vec::new();
-    }
-    if let ScenarioStep::Assert { assertion } = step {
-        let predicate = match assertion {
-            crate::ScenarioAssertionV2::Exactly { predicate }
-            | crate::ScenarioAssertionV2::Eventually { predicate, .. }
-            | crate::ScenarioAssertionV2::Within { predicate, .. }
-            | crate::ScenarioAssertionV2::Never { predicate, .. } => Some(predicate),
-            crate::ScenarioAssertionV2::Resource { .. } => None,
-        };
-        let evaluation = if matches!(
-            assertion,
-            crate::ScenarioAssertionV2::Exactly {
-                predicate: crate::ScenarioPredicateV2::ClientState { .. }
-            } | crate::ScenarioAssertionV2::Eventually {
-                predicate: crate::ScenarioPredicateV2::ClientState { .. },
-                ..
-            }
-        ) {
-            SubjectCapability::ClientStateAssertion
-        } else {
-            SubjectCapability::AssertionEvaluation
-        };
-        let mut capabilities = match assertion {
-            crate::ScenarioAssertionV2::Exactly { .. } => {
-                vec![evaluation]
-            }
-            crate::ScenarioAssertionV2::Eventually { .. } => {
-                vec![evaluation, SubjectCapability::TransportDelivery]
-            }
-            crate::ScenarioAssertionV2::Within { .. }
-            | crate::ScenarioAssertionV2::Never { .. } => vec![
-                SubjectCapability::AssertionEvaluation,
-                SubjectCapability::TransportDelivery,
-                SubjectCapability::VirtualTime,
-            ],
-            crate::ScenarioAssertionV2::Resource { .. } => {
-                vec![SubjectCapability::StructuralProgress]
-            }
-        };
-        if matches!(
-            predicate,
-            Some(
-                crate::ScenarioPredicateV2::ClientsExactlyEquivalent { .. }
-                    | crate::ScenarioPredicateV2::NoPendingWork { .. }
-            )
-        ) {
-            capabilities.push(SubjectCapability::ExactConformanceObservation);
+    use crate::{ScenarioAssertionV2 as Assertion, ScenarioPredicateV2 as Predicate};
+    use ScenarioStep::*;
+    use SubjectCapability as C;
+
+    match step {
+        InGroup { action, .. } => {
+            let mut capabilities = required_capabilities(action);
+            capabilities.push(C::MultiGroup);
+            capabilities.sort();
+            capabilities.dedup();
+            capabilities
         }
-        if matches!(
-            predicate,
-            Some(
-                crate::ScenarioPredicateV2::PublicGroupState { .. }
-                    | crate::ScenarioPredicateV2::PublicPayloadMultiset { .. }
-            )
-        ) {
-            capabilities.push(SubjectCapability::PublicGroupStateObservation);
+        Barrier { .. } => Vec::new(),
+        Assert { assertion } => {
+            let evaluation = |predicate: &Predicate| match predicate {
+                Predicate::ClientState { .. } => C::ClientStateAssertion,
+                _ => C::AssertionEvaluation,
+            };
+            let (predicate, mut capabilities) = match assertion {
+                Assertion::Exactly { predicate } => (predicate, vec![evaluation(predicate)]),
+                Assertion::Eventually { predicate, .. } => {
+                    (predicate, vec![evaluation(predicate), C::TransportDelivery])
+                }
+                Assertion::Within { predicate, .. } | Assertion::Never { predicate, .. } => (
+                    predicate,
+                    vec![C::AssertionEvaluation, C::TransportDelivery, C::VirtualTime],
+                ),
+                Assertion::Resource { .. } => return vec![C::StructuralProgress],
+            };
+            match predicate {
+                Predicate::ClientsExactlyEquivalent { .. } | Predicate::NoPendingWork { .. } => {
+                    capabilities.push(C::ExactConformanceObservation);
+                }
+                Predicate::PublicGroupState { .. } | Predicate::PublicPayloadMultiset { .. } => {
+                    capabilities.push(C::PublicGroupStateObservation);
+                }
+                _ => {}
+            }
+            capabilities
         }
-        return capabilities;
-    }
-    if matches!(step, ScenarioStep::RaceInviteProfile { .. }) {
-        return vec![
-            SubjectCapability::ConcurrentGroupMutation,
-            SubjectCapability::GroupMutation,
-            SubjectCapability::OutboundPublication,
-            SubjectCapability::EventObservation,
-            SubjectCapability::CrashReopen,
-            SubjectCapability::TransportDelivery,
-            SubjectCapability::PublicGroupStateObservation,
-        ];
-    }
-    if let ScenarioStep::AwaitQuiescence { policy } = step {
-        let mut capabilities = vec![
-            SubjectCapability::StructuralProgress,
-            SubjectCapability::VirtualTime,
-            SubjectCapability::TransportDelivery,
-        ];
-        if policy.outbound == crate::QuiescenceOutboundPolicy::AcceptAll {
-            capabilities.push(SubjectCapability::OutboundPublication);
+        RaceInviteProfile { .. } => vec![
+            C::ConcurrentGroupMutation,
+            C::GroupMutation,
+            C::OutboundPublication,
+            C::EventObservation,
+            C::CrashReopen,
+            C::TransportDelivery,
+            C::PublicGroupStateObservation,
+        ],
+        AwaitQuiescence { policy } => {
+            let mut capabilities =
+                vec![C::StructuralProgress, C::VirtualTime, C::TransportDelivery];
+            if policy.outbound == crate::QuiescenceOutboundPolicy::AcceptAll {
+                capabilities.push(C::OutboundPublication);
+            }
+            capabilities
         }
-        capabilities
-    } else if matches!(step, ScenarioStep::SetAccountDevicesSupport { .. }) {
-        vec![
-            SubjectCapability::AccountDevices,
-            SubjectCapability::CrashReopen,
-        ]
-    } else if matches!(step, ScenarioStep::ConfigureClientCapabilities { .. }) {
-        vec![
-            SubjectCapability::CiphersuiteConfiguration,
-            SubjectCapability::CrashReopen,
-        ]
-    } else if matches!(
-        step,
-        ScenarioStep::ExchangeReinitOffers { .. }
-            | ScenarioStep::PrepareReinitCommit { .. }
-            | ScenarioStep::CompleteReinit { .. }
-    ) {
-        vec![
-            SubjectCapability::GroupReinit,
-            SubjectCapability::GroupMutation,
-        ]
-    } else if matches!(
-        step,
-        ScenarioStep::RequireAccountDevices { .. }
-            | ScenarioStep::ExpectRequireAccountDevicesError { .. }
-            | ScenarioStep::RemoveOwnAccountDevices { .. }
-    ) {
-        vec![
-            SubjectCapability::AccountDevices,
-            SubjectCapability::GroupMutation,
-        ]
-    } else if matches!(step, ScenarioStep::ExpectTickError { .. }) {
-        vec![
-            SubjectCapability::TransportDelivery,
-            SubjectCapability::ExpectedTransportErrorObservation,
-        ]
-    } else {
-        vec![match step {
-            ScenarioStep::CreateGroup { .. }
-            | ScenarioStep::InviteMembers { .. }
-            | ScenarioStep::ExpectInviteMembersError { .. }
-            | ScenarioStep::RemoveMembers { .. }
-            | ScenarioStep::SelfUpdate { .. }
-            | ScenarioStep::UpdateGroupData { .. }
-            | ScenarioStep::UpdateGroupProfile { .. }
-            | ScenarioStep::UpdateAdminPolicy { .. }
-            | ScenarioStep::ExpectUpdateAdminPolicyError { .. }
-            | ScenarioStep::Leave { .. } => SubjectCapability::GroupMutation,
-            ScenarioStep::ObserveGroupCiphersuite { .. } => {
-                SubjectCapability::CiphersuiteConfiguration
-            }
-            ScenarioStep::AcknowledgeOutbound { .. } => SubjectCapability::OutboundPublication,
-            ScenarioStep::SendAppMessage { .. } => SubjectCapability::ApplicationMessaging,
-            ScenarioStep::DeliverAll | ScenarioStep::Tick { .. } => {
-                SubjectCapability::TransportDelivery
-            }
-            ScenarioStep::AdvanceTime { .. } => SubjectCapability::VirtualTime,
-            ScenarioStep::Observe { .. } | ScenarioStep::ClearEvents { .. } => {
-                SubjectCapability::EventObservation
-            }
-            ScenarioStep::ObserveExact { .. } => SubjectCapability::ExactConformanceObservation,
-            ScenarioStep::ProbeBidirectionalDecryptability { .. } => {
-                SubjectCapability::ActiveDecryptabilityProbe
-            }
-            ScenarioStep::ObserveAdminPolicy { .. } => SubjectCapability::AdminPolicyObservation,
-            ScenarioStep::InterruptRelay { .. } => SubjectCapability::RelayInterruption,
-            ScenarioStep::RaceGroupProfiles { .. } => SubjectCapability::ConcurrentGroupMutation,
-            ScenarioStep::RestartClient { .. } => SubjectCapability::CrashReopen,
-            ScenarioStep::SetClientOffline { .. } | ScenarioStep::ReconnectClient { .. } => {
-                SubjectCapability::ParticipantConnectivity
-            }
-            ScenarioStep::SyncRelayHistory { .. } => SubjectCapability::RetainedRelayHistory,
-            ScenarioStep::ConfigureRelay { .. } => SubjectCapability::RetainedRelayConfiguration,
-            ScenarioStep::SetRelayEventVisibility { .. }
-            | ScenarioStep::ReconcileRelayHistories { .. } => {
-                SubjectCapability::RetainedRelayControl
-            }
-            ScenarioStep::CrashProcess { .. } | ScenarioStep::RestartProcess { .. } => {
-                SubjectCapability::ProcessLifecycle
-            }
-            ScenarioStep::InjectStorageFault { .. } | ScenarioStep::ClearStorageFault { .. } => {
-                SubjectCapability::StorageFaultInjection
-            }
-            ScenarioStep::SetPartition { .. } | ScenarioStep::ClearPartition => {
-                SubjectCapability::WhiteBoxTransportPartition
-            }
-            ScenarioStep::OmitMessage { .. }
-            | ScenarioStep::DuplicateMessage { .. }
-            | ScenarioStep::WithholdMessage { .. }
-            | ScenarioStep::ReleaseWithheld { .. }
-            | ScenarioStep::ReorderMessages { .. } => SubjectCapability::SemanticTransportFaults,
-            ScenarioStep::RaceInviteProfile { .. } => unreachable!("handled above"),
-            ScenarioStep::Barrier { .. } => unreachable!("handled above"),
-            ScenarioStep::Assert { .. } => unreachable!("handled above"),
-            ScenarioStep::AwaitQuiescence { .. } => unreachable!("handled above"),
-            ScenarioStep::ExpectTickError { .. } => unreachable!("handled above"),
-            ScenarioStep::SetAccountDevicesSupport { .. }
-            | ScenarioStep::RequireAccountDevices { .. }
-            | ScenarioStep::ExpectRequireAccountDevicesError { .. }
-            | ScenarioStep::RemoveOwnAccountDevices { .. }
-            | ScenarioStep::ConfigureClientCapabilities { .. }
-            | ScenarioStep::ExchangeReinitOffers { .. }
-            | ScenarioStep::PrepareReinitCommit { .. }
-            | ScenarioStep::CompleteReinit { .. } => {
-                unreachable!("handled above")
-            }
-            ScenarioStep::InGroup { .. } => unreachable!("handled above"),
-        }]
+        SetAccountDevicesSupport { .. } => vec![C::AccountDevices, C::CrashReopen],
+        ConfigureClientCapabilities { .. } => vec![C::CiphersuiteConfiguration, C::CrashReopen],
+        ExchangeReinitOffers { .. } | PrepareReinitCommit { .. } | CompleteReinit { .. } => {
+            vec![C::GroupReinit, C::GroupMutation]
+        }
+        RequireAccountDevices { .. }
+        | ExpectRequireAccountDevicesError { .. }
+        | RemoveOwnAccountDevices { .. } => vec![C::AccountDevices, C::GroupMutation],
+        ExpectTickError { .. } => vec![C::TransportDelivery, C::ExpectedTransportErrorObservation],
+        CreateGroup { .. }
+        | InviteMembers { .. }
+        | ExpectInviteMembersError { .. }
+        | RemoveMembers { .. }
+        | SelfUpdate { .. }
+        | UpdateGroupData { .. }
+        | UpdateGroupProfile { .. }
+        | UpdateAdminPolicy { .. }
+        | ExpectUpdateAdminPolicyError { .. }
+        | Leave { .. } => vec![C::GroupMutation],
+        ObserveGroupCiphersuite { .. } => vec![C::CiphersuiteConfiguration],
+        AcknowledgeOutbound { .. } => vec![C::OutboundPublication],
+        SendAppMessage { .. } => vec![C::ApplicationMessaging],
+        DeliverAll | Tick { .. } => vec![C::TransportDelivery],
+        AdvanceTime { .. } => vec![C::VirtualTime],
+        Observe { .. } | ClearEvents { .. } => vec![C::EventObservation],
+        ObserveExact { .. } => vec![C::ExactConformanceObservation],
+        ProbeBidirectionalDecryptability { .. } => vec![C::ActiveDecryptabilityProbe],
+        ObserveAdminPolicy { .. } => vec![C::AdminPolicyObservation],
+        InterruptRelay { .. } => vec![C::RelayInterruption],
+        RaceGroupProfiles { .. } => vec![C::ConcurrentGroupMutation],
+        RestartClient { .. } => vec![C::CrashReopen],
+        SetClientOffline { .. } | ReconnectClient { .. } => vec![C::ParticipantConnectivity],
+        SyncRelayHistory { .. } => vec![C::RetainedRelayHistory],
+        ConfigureRelay { .. } => vec![C::RetainedRelayConfiguration],
+        SetRelayEventVisibility { .. } | ReconcileRelayHistories { .. } => {
+            vec![C::RetainedRelayControl]
+        }
+        CrashProcess { .. } | RestartProcess { .. } => vec![C::ProcessLifecycle],
+        InjectStorageFault { .. } | ClearStorageFault { .. } => vec![C::StorageFaultInjection],
+        SetPartition { .. } | ClearPartition => vec![C::WhiteBoxTransportPartition],
+        OmitMessage { .. }
+        | DuplicateMessage { .. }
+        | WithholdMessage { .. }
+        | ReleaseWithheld { .. }
+        | ReorderMessages { .. } => vec![C::SemanticTransportFaults],
     }
 }
 
@@ -1656,36 +1562,6 @@ impl EngineHarnessSubject {
         }
     }
 
-    fn pending_confirmation_accepted(
-        &self,
-        client: &str,
-        client_incarnation: u64,
-        pending: PendingStateRef,
-    ) -> bool {
-        self.outbound_records.values().any(|candidate| {
-            candidate.artifact.client == client
-                && candidate.client_incarnation == client_incarnation
-                && candidate.pending == Some(pending)
-                && candidate.artifact.state_confirmation_required
-                && candidate.resolution == Some(SubjectOutboundOutcome::Accepted)
-        })
-    }
-
-    fn pending_non_confirmation_accepted(
-        &self,
-        client: &str,
-        client_incarnation: u64,
-        pending: PendingStateRef,
-    ) -> bool {
-        self.outbound_records.values().any(|candidate| {
-            candidate.artifact.client == client
-                && candidate.client_incarnation == client_incarnation
-                && candidate.pending == Some(pending)
-                && !candidate.artifact.state_confirmation_required
-                && candidate.resolution == Some(SubjectOutboundOutcome::Accepted)
-        })
-    }
-
     pub(crate) async fn tick_observing_capacity_refusals(
         &mut self,
         clients: &[String],
@@ -2132,20 +2008,27 @@ impl ConvergenceSubject for EngineHarnessSubject {
             };
         }
 
-        let current_client_incarnation = self.client_incarnation(client)?;
-        let pending_belongs_to_current_incarnation =
-            record.client_incarnation == current_client_incarnation;
-        let pending_already_confirmed = record.pending.is_some_and(|pending| {
-            self.pending_confirmation_accepted(client, record.client_incarnation, pending)
+        let current_incarnation = self.client_incarnation(client)?;
+        let pending = record.pending.filter(|_| {
+            record.artifact.state_confirmation_required
+                && record.client_incarnation == current_incarnation
+        });
+        let sibling = |candidate: &EngineSubjectOutboundRecord| {
+            candidate.artifact.client == client
+                && candidate.client_incarnation == current_incarnation
+                && candidate.pending == pending
+        };
+        let unconfirmed = pending.filter(|_| {
+            !self.outbound_records.values().any(|candidate| {
+                sibling(candidate)
+                    && candidate.artifact.state_confirmation_required
+                    && candidate.resolution == Some(SubjectOutboundOutcome::Accepted)
+            })
         });
 
         match outcome {
             SubjectOutboundOutcome::Accepted => {
-                if record.artifact.state_confirmation_required
-                    && pending_belongs_to_current_incarnation
-                    && !pending_already_confirmed
-                    && let Some(pending) = record.pending
-                {
+                if let Some(pending) = unconfirmed {
                     self.client_mut(client)?
                         .try_confirm(pending)
                         .await
@@ -2169,21 +2052,11 @@ impl ConvergenceSubject for EngineHarnessSubject {
                     .resolution = Some(outcome);
             }
             SubjectOutboundOutcome::ReachedNoEndpoint => {
-                if record
-                    .pending
-                    .filter(|_| record.artifact.state_confirmation_required)
-                    .is_some_and(|pending| {
-                        pending_belongs_to_current_incarnation
-                            && !self.pending_confirmation_accepted(
-                                client,
-                                record.client_incarnation,
-                                pending,
-                            )
-                            && self.pending_non_confirmation_accepted(
-                                client,
-                                record.client_incarnation,
-                                pending,
-                            )
+                if unconfirmed.is_some()
+                    && self.outbound_records.values().any(|candidate| {
+                        sibling(candidate)
+                            && !candidate.artifact.state_confirmation_required
+                            && candidate.resolution == Some(SubjectOutboundOutcome::Accepted)
                     })
                 {
                     return Err(SubjectError::new(
@@ -2193,36 +2066,15 @@ impl ConvergenceSubject for EngineHarnessSubject {
                         ),
                     ));
                 }
-                let should_roll_back_pending = record
-                    .pending
-                    .filter(|_| record.artifact.state_confirmation_required)
-                    .is_some_and(|pending| {
-                        if !pending_belongs_to_current_incarnation {
-                            return false;
-                        }
-                        let another_confirmation_is_unresolved =
-                            self.outbound_records
-                                .iter()
-                                .any(|(candidate_sequence, candidate)| {
-                                    *candidate_sequence != outbound_sequence
-                                        && candidate.artifact.client == client
-                                        && candidate.client_incarnation == record.client_incarnation
-                                        && candidate.pending == Some(pending)
-                                        && candidate.artifact.state_confirmation_required
-                                        && candidate.resolution.is_none()
-                                });
-                        let confirmation_was_accepted = self.pending_confirmation_accepted(
-                            client,
-                            record.client_incarnation,
-                            pending,
-                        );
-                        !another_confirmation_is_unresolved && !confirmation_was_accepted
-                    });
-
-                if should_roll_back_pending {
-                    let pending = record
-                        .pending
-                        .expect("rollback decision requires pending state");
+                let rollback = unconfirmed.filter(|_| {
+                    !self.outbound_records.iter().any(|(sequence, candidate)| {
+                        *sequence != outbound_sequence
+                            && sibling(candidate)
+                            && candidate.artifact.state_confirmation_required
+                            && candidate.resolution.is_none()
+                    })
+                });
+                if let Some(pending) = rollback {
                     // `try_fail` validates the complete commit/Welcome
                     // exposure set before retracting any artifact. Do not
                     // retract this one first: an exposed sibling must leave
@@ -3011,16 +2863,91 @@ mod tests {
         QuiescenceStatus, drive_subject_to_quiescence,
     };
 
+    fn memory_subject(labels: &[String], profile: ProtocolProfile) -> EngineHarnessSubject {
+        EngineHarnessSubject::new(labels, profile, HarnessStorageMode::InMemorySqlite)
+            .expect("engine subject constructs")
+    }
+
+    async fn joined_pair() -> (Vec<String>, EngineHarnessSubject) {
+        let labels = vec!["alice".to_owned(), "bob".to_owned()];
+        let mut subject = memory_subject(&labels, ProtocolProfile::Current);
+        create_current_group_and_join(&mut subject, "alice", &labels[1..]).await;
+        (labels, subject)
+    }
+
+    async fn send_from_alice(subject: &mut EngineHarnessSubject, action_id: &str, payload: &str) {
+        subject
+            .send_application(SubjectSendApplication {
+                action_id,
+                sender: "alice",
+                payload,
+            })
+            .await
+            .expect("application send succeeds");
+    }
+
+    async fn invite_carol(
+        subject: &mut EngineHarnessSubject,
+        invitees: &[String],
+    ) -> Vec<SubjectOutboundArtifact> {
+        subject
+            .invite_members(SubjectInviteMembers {
+                action_id: "invite-carol",
+                inviter: "alice",
+                invitees,
+                pending: "invite-carol-pending",
+            })
+            .await
+            .expect("invite produces outbound work");
+        subject
+            .poll_outbound("alice")
+            .expect("invite artifacts are pollable")
+    }
+
+    fn commit_artifact(outbound: &[SubjectOutboundArtifact]) -> &SubjectOutboundArtifact {
+        outbound
+            .iter()
+            .find(|artifact| artifact.state_confirmation_required)
+            .expect("commit requires state confirmation")
+    }
+
+    fn snapshot(subject: &EngineHarnessSubject, client: &str) -> ConformanceCanonicalStateSnapshot {
+        subject
+            .client(client)
+            .expect("client exists")
+            .canonical_state_snapshot()
+    }
+
+    async fn open_disband_pass(subject: &mut EngineHarnessSubject, label: &str) {
+        let client = subject.client_mut(label).expect("client exists");
+        client.request_disband().await.expect("request disband");
+        client
+            .advance_convergence()
+            .await
+            .expect("prepare disband commit");
+        let outbound = subject
+            .poll_outbound(label)
+            .expect("disband commit is pollable");
+        assert!(!outbound.is_empty(), "disband emits outbound work");
+        for artifact in outbound {
+            subject
+                .acknowledge_outbound(label, &artifact.outbound_id, Accepted)
+                .await
+                .expect("accept disband publication");
+        }
+        subject
+            .client_mut(label)
+            .expect("client exists")
+            .advance_convergence()
+            .await
+            .expect("open collecting pass");
+    }
+
+    use SubjectOutboundOutcome::{Accepted, ReachedNoEndpoint};
+
     #[tokio::test]
     async fn decryptability_probe_observes_queued_publication_and_delivery() {
-        let labels = vec!["alice".to_owned(), "bob".to_owned()];
-        let mut subject = EngineHarnessSubject::new(
-            &labels,
-            ProtocolProfile::Current,
-            HarnessStorageMode::InMemorySqlite,
-        )
-        .unwrap();
-        create_current_group_and_join(&mut subject, "alice", &labels[1..]).await;
+        let (labels, mut subject) = joined_pair().await;
         let pending = subject
             .client_mut("alice")
             .unwrap()
@@ -3059,14 +2986,7 @@ mod tests {
 
     #[tokio::test]
     async fn decryptability_probe_rejects_queued_but_unpublished_messages() {
-        let labels = vec!["alice".to_owned(), "bob".to_owned()];
-        let mut subject = EngineHarnessSubject::new(
-            &labels,
-            ProtocolProfile::Current,
-            HarnessStorageMode::InMemorySqlite,
-        )
-        .unwrap();
-        create_current_group_and_join(&mut subject, "alice", &labels[1..]).await;
+        let (labels, mut subject) = joined_pair().await;
         // Hold Alice's state-change acknowledgement: accepting a queued probe
         // must not be mistaken for publishing it while that change is pending.
         let _pending = subject
@@ -3175,11 +3095,7 @@ mod tests {
             assert_eq!(welcome.kind, SubjectOutboundKind::Welcome);
             assert!(!welcome.state_confirmation_required);
             subject
-                .acknowledge_outbound(
-                    creator,
-                    &welcome.outbound_id,
-                    SubjectOutboundOutcome::Accepted,
-                )
+                .acknowledge_outbound(creator, &welcome.outbound_id, Accepted)
                 .await
                 .expect("founding welcome publication is accepted");
         }
@@ -3208,12 +3124,7 @@ mod tests {
         // carry no category. An admin key with no member leaf used to surface
         // as `Protocol`/`other` instead of `ExpectedRefusal`/`unknown_member`.
         let labels = vec!["alice".to_owned(), "bob".to_owned(), "carol".to_owned()];
-        let mut subject = EngineHarnessSubject::new(
-            &labels,
-            ProtocolProfile::Current,
-            HarnessStorageMode::InMemorySqlite,
-        )
-        .expect("engine subject constructs");
+        let mut subject = memory_subject(&labels, ProtocolProfile::Current);
         // carol stays out of the group.
         create_current_group_and_join(&mut subject, "alice", &labels[1..2]).await;
 
@@ -3304,12 +3215,7 @@ mod tests {
     #[tokio::test]
     async fn outbound_poll_is_non_destructive_and_acknowledgement_is_idempotent() {
         let labels = vec!["alice".to_owned(), "bob".to_owned()];
-        let mut subject = EngineHarnessSubject::new(
-            &labels,
-            ProtocolProfile::Current,
-            HarnessStorageMode::InMemorySqlite,
-        )
-        .expect("engine subject constructs");
+        let mut subject = memory_subject(&labels, ProtocolProfile::Current);
         assert!(
             subject
                 .descriptor()
@@ -3317,14 +3223,7 @@ mod tests {
         );
         create_current_group_and_join(&mut subject, "alice", &labels[1..]).await;
 
-        subject
-            .send_application(SubjectSendApplication {
-                action_id: "app-1",
-                sender: "alice",
-                payload: "hello",
-            })
-            .await
-            .expect("application send succeeds");
+        send_from_alice(&mut subject, "app-1", "hello").await;
         let first = subject
             .poll_outbound("alice")
             .expect("application publication is pollable");
@@ -3337,27 +3236,15 @@ mod tests {
         assert!(!first[0].state_confirmation_required);
 
         subject
-            .acknowledge_outbound(
-                "alice",
-                &first[0].outbound_id,
-                SubjectOutboundOutcome::Accepted,
-            )
+            .acknowledge_outbound("alice", &first[0].outbound_id, Accepted)
             .await
             .expect("application publication is accepted");
         subject
-            .acknowledge_outbound(
-                "alice",
-                &first[0].outbound_id,
-                SubjectOutboundOutcome::Accepted,
-            )
+            .acknowledge_outbound("alice", &first[0].outbound_id, Accepted)
             .await
             .expect("same acknowledgement is idempotent");
         let contradiction = subject
-            .acknowledge_outbound(
-                "alice",
-                &first[0].outbound_id,
-                SubjectOutboundOutcome::ReachedNoEndpoint,
-            )
+            .acknowledge_outbound("alice", &first[0].outbound_id, ReachedNoEndpoint)
             .await
             .expect_err("contradictory acknowledgement is rejected");
         assert_eq!(contradiction.code, "outbound_already_resolved");
@@ -3384,24 +3271,15 @@ mod tests {
 
     #[tokio::test]
     async fn outbound_poll_preserves_emission_order_past_single_digit_handles() {
-        let labels = vec!["alice".to_owned(), "bob".to_owned()];
-        let mut subject = EngineHarnessSubject::new(
-            &labels,
-            ProtocolProfile::Current,
-            HarnessStorageMode::InMemorySqlite,
-        )
-        .expect("engine subject constructs");
-        create_current_group_and_join(&mut subject, "alice", &labels[1..]).await;
+        let (_, mut subject) = joined_pair().await;
 
         for index in 0..12 {
-            subject
-                .send_application(SubjectSendApplication {
-                    action_id: &format!("app-{index}"),
-                    sender: "alice",
-                    payload: &format!("payload-{index}"),
-                })
-                .await
-                .expect("application send succeeds");
+            send_from_alice(
+                &mut subject,
+                &format!("app-{index}"),
+                &format!("payload-{index}"),
+            )
+            .await;
         }
 
         let outbound = subject
@@ -3420,12 +3298,7 @@ mod tests {
     #[tokio::test]
     async fn pending_publication_identity_is_scoped_by_client() {
         let labels = vec!["alice".to_owned(), "bob".to_owned()];
-        let mut subject = EngineHarnessSubject::new(
-            &labels,
-            ProtocolProfile::Legacy,
-            HarnessStorageMode::InMemorySqlite,
-        )
-        .expect("engine subject constructs");
+        let mut subject = memory_subject(&labels, ProtocolProfile::Legacy);
         for label in &labels {
             subject
                 .create_group(SubjectCreateGroup {
@@ -3471,19 +3344,11 @@ mod tests {
             .pop()
             .expect("bob commit exists");
         subject
-            .acknowledge_outbound(
-                "bob",
-                &bob_first.outbound_id,
-                SubjectOutboundOutcome::Accepted,
-            )
+            .acknowledge_outbound("bob", &bob_first.outbound_id, Accepted)
             .await
             .expect("bob confirms only bob's staged state");
         subject
-            .acknowledge_outbound(
-                "alice",
-                &alice_first.outbound_id,
-                SubjectOutboundOutcome::Accepted,
-            )
+            .acknowledge_outbound("alice", &alice_first.outbound_id, Accepted)
             .await
             .expect("bob's equal pending counter cannot suppress alice confirmation");
         assert_eq!(
@@ -3526,11 +3391,7 @@ mod tests {
             .pop()
             .expect("bob second commit exists");
         subject
-            .acknowledge_outbound(
-                "alice",
-                &alice_second.outbound_id,
-                SubjectOutboundOutcome::ReachedNoEndpoint,
-            )
+            .acknowledge_outbound("alice", &alice_second.outbound_id, ReachedNoEndpoint)
             .await
             .expect("alice rolls back only alice's staged state");
         assert_eq!(
@@ -3540,11 +3401,7 @@ mod tests {
             vec![bob_second.clone()]
         );
         subject
-            .acknowledge_outbound(
-                "bob",
-                &bob_second.outbound_id,
-                SubjectOutboundOutcome::Accepted,
-            )
+            .acknowledge_outbound("bob", &bob_second.outbound_id, Accepted)
             .await
             .expect("bob publication remains acknowledgeable");
         assert_eq!(
@@ -3586,11 +3443,7 @@ mod tests {
             assert_eq!(outbound.len(), 1);
             assert!(outbound[0].state_confirmation_required);
             subject
-                .acknowledge_outbound(
-                    "alice",
-                    &outbound[0].outbound_id,
-                    SubjectOutboundOutcome::Accepted,
-                )
+                .acknowledge_outbound("alice", &outbound[0].outbound_id, Accepted)
                 .await
                 .expect("accepted publication confirms staged state");
         }
@@ -3616,32 +3469,13 @@ mod tests {
     #[tokio::test]
     async fn evolution_commit_acknowledgement_and_welcome_outcome_are_independent() {
         let labels = vec!["alice".to_owned(), "bob".to_owned(), "carol".to_owned()];
-        let mut subject = EngineHarnessSubject::new(
-            &labels,
-            ProtocolProfile::Current,
-            HarnessStorageMode::InMemorySqlite,
-        )
-        .expect("engine subject constructs");
+        let mut subject = memory_subject(&labels, ProtocolProfile::Current);
         create_current_group_and_join(&mut subject, "alice", &labels[1..2]).await;
         let prior_epoch = subject.client("alice").expect("alice exists").epoch().0;
 
-        subject
-            .invite_members(SubjectInviteMembers {
-                action_id: "invite-carol",
-                inviter: "alice",
-                invitees: &labels[2..],
-                pending: "invite-carol-pending",
-            })
-            .await
-            .expect("invite produces outbound work");
-        let outbound = subject
-            .poll_outbound("alice")
-            .expect("invite artifacts are pollable");
+        let outbound = invite_carol(&mut subject, &labels[2..]).await;
         assert_eq!(outbound.len(), 2);
-        let commit = outbound
-            .iter()
-            .find(|artifact| artifact.state_confirmation_required)
-            .expect("commit requires state confirmation");
+        let commit = commit_artifact(&outbound);
         let welcome = outbound
             .iter()
             .find(|artifact| artifact.kind == SubjectOutboundKind::Welcome)
@@ -3649,11 +3483,7 @@ mod tests {
         assert!(!welcome.state_confirmation_required);
 
         subject
-            .acknowledge_outbound(
-                "alice",
-                &commit.outbound_id,
-                SubjectOutboundOutcome::Accepted,
-            )
+            .acknowledge_outbound("alice", &commit.outbound_id, Accepted)
             .await
             .expect("accepted commit confirms local state");
         assert_eq!(
@@ -3668,11 +3498,7 @@ mod tests {
         );
 
         subject
-            .acknowledge_outbound(
-                "alice",
-                &welcome.outbound_id,
-                SubjectOutboundOutcome::ReachedNoEndpoint,
-            )
+            .acknowledge_outbound("alice", &welcome.outbound_id, ReachedNoEndpoint)
             .await
             .expect("failed welcome does not roll back an accepted commit");
         assert_eq!(
@@ -3690,55 +3516,23 @@ mod tests {
     #[tokio::test]
     async fn accepted_welcome_blocks_later_definite_commit_failure() {
         let labels = vec!["alice".to_owned(), "bob".to_owned(), "carol".to_owned()];
-        let mut subject = EngineHarnessSubject::new(
-            &labels,
-            ProtocolProfile::Current,
-            HarnessStorageMode::InMemorySqlite,
-        )
-        .expect("engine subject constructs");
+        let mut subject = memory_subject(&labels, ProtocolProfile::Current);
         create_current_group_and_join(&mut subject, "alice", &labels[1..2]).await;
 
-        subject
-            .invite_members(SubjectInviteMembers {
-                action_id: "invite-carol",
-                inviter: "alice",
-                invitees: &labels[2..],
-                pending: "invite-carol-pending",
-            })
-            .await
-            .expect("invite produces outbound work");
-        let outbound = subject
-            .poll_outbound("alice")
-            .expect("invite artifacts are pollable");
-        let commit = outbound
-            .iter()
-            .find(|artifact| artifact.state_confirmation_required)
-            .expect("commit requires state confirmation")
-            .clone();
+        let outbound = invite_carol(&mut subject, &labels[2..]).await;
+        let commit = commit_artifact(&outbound);
         let welcome = outbound
             .iter()
             .find(|artifact| artifact.kind == SubjectOutboundKind::Welcome)
-            .expect("invite produces a Welcome")
-            .clone();
-        let pending_snapshot = subject
-            .client("alice")
-            .expect("alice exists")
-            .canonical_state_snapshot();
+            .expect("invite produces a Welcome");
+        let pending_snapshot = snapshot(&subject, "alice");
 
         subject
-            .acknowledge_outbound(
-                "alice",
-                &welcome.outbound_id,
-                SubjectOutboundOutcome::Accepted,
-            )
+            .acknowledge_outbound("alice", &welcome.outbound_id, Accepted)
             .await
             .expect("Welcome publication is accepted independently");
         let failure = subject
-            .acknowledge_outbound(
-                "alice",
-                &commit.outbound_id,
-                SubjectOutboundOutcome::ReachedNoEndpoint,
-            )
+            .acknowledge_outbound("alice", &commit.outbound_id, ReachedNoEndpoint)
             .await
             .expect_err("accepted sibling prevents definite publication rollback");
         assert_eq!(failure.code, "outbound_already_exposed");
@@ -3748,27 +3542,13 @@ mod tests {
                 .expect("commit remains unresolved"),
             vec![commit.clone()]
         );
-        assert_eq!(
-            subject
-                .client("alice")
-                .expect("alice exists")
-                .canonical_state_snapshot(),
-            pending_snapshot
-        );
+        assert_eq!(snapshot(&subject, "alice"), pending_snapshot);
         subject
-            .acknowledge_outbound(
-                "alice",
-                &commit.outbound_id,
-                SubjectOutboundOutcome::Accepted,
-            )
+            .acknowledge_outbound("alice", &commit.outbound_id, Accepted)
             .await
             .expect("commit remains acceptably acknowledgeable");
         subject
-            .acknowledge_outbound(
-                "alice",
-                &welcome.outbound_id,
-                SubjectOutboundOutcome::Accepted,
-            )
+            .acknowledge_outbound("alice", &welcome.outbound_id, Accepted)
             .await
             .expect("the accepted Welcome outcome remains idempotent");
     }
@@ -3776,38 +3556,15 @@ mod tests {
     #[tokio::test]
     async fn no_endpoint_commit_outcome_rolls_back_the_complete_unexposed_publication() {
         let labels = vec!["alice".to_owned(), "bob".to_owned(), "carol".to_owned()];
-        let mut subject = EngineHarnessSubject::new(
-            &labels,
-            ProtocolProfile::Current,
-            HarnessStorageMode::InMemorySqlite,
-        )
-        .expect("engine subject constructs");
+        let mut subject = memory_subject(&labels, ProtocolProfile::Current);
         create_current_group_and_join(&mut subject, "alice", &labels[1..2]).await;
         let prior_epoch = subject.client("alice").expect("alice exists").epoch().0;
 
-        subject
-            .invite_members(SubjectInviteMembers {
-                action_id: "invite-carol",
-                inviter: "alice",
-                invitees: &labels[2..],
-                pending: "invite-carol-pending",
-            })
-            .await
-            .expect("invite produces outbound work");
-        let outbound = subject
-            .poll_outbound("alice")
-            .expect("invite artifacts are pollable");
-        let commit = outbound
-            .iter()
-            .find(|artifact| artifact.state_confirmation_required)
-            .expect("commit requires state confirmation");
+        let outbound = invite_carol(&mut subject, &labels[2..]).await;
+        let commit = commit_artifact(&outbound);
 
         subject
-            .acknowledge_outbound(
-                "alice",
-                &commit.outbound_id,
-                SubjectOutboundOutcome::ReachedNoEndpoint,
-            )
+            .acknowledge_outbound("alice", &commit.outbound_id, ReachedNoEndpoint)
             .await
             .expect("unexposed commit failure rolls back");
         assert_eq!(
@@ -3833,43 +3590,17 @@ mod tests {
     #[tokio::test]
     async fn exposed_welcome_prevents_partial_commit_retraction_and_rollback() {
         let labels = vec!["alice".to_owned(), "bob".to_owned(), "carol".to_owned()];
-        let mut subject = EngineHarnessSubject::new(
-            &labels,
-            ProtocolProfile::Current,
-            HarnessStorageMode::InMemorySqlite,
-        )
-        .expect("engine subject constructs");
+        let mut subject = memory_subject(&labels, ProtocolProfile::Current);
         create_current_group_and_join(&mut subject, "alice", &labels[1..2]).await;
-        subject
-            .invite_members(SubjectInviteMembers {
-                action_id: "invite-carol",
-                inviter: "alice",
-                invitees: &labels[2..],
-                pending: "invite-carol-pending",
-            })
-            .await
-            .expect("invite produces outbound work");
-        let outbound = subject
-            .poll_outbound("alice")
-            .expect("invite artifacts are pollable");
-        let commit = outbound
-            .iter()
-            .find(|artifact| artifact.state_confirmation_required)
-            .expect("commit requires state confirmation");
-        let pending_snapshot = subject
-            .client("alice")
-            .expect("alice exists")
-            .canonical_state_snapshot();
+        let outbound = invite_carol(&mut subject, &labels[2..]).await;
+        let commit = commit_artifact(&outbound);
+        let pending_snapshot = snapshot(&subject, "alice");
         subject
             .deliver_all()
             .expect("commit and welcome reach recipient mailboxes");
 
         let error = subject
-            .acknowledge_outbound(
-                "alice",
-                &commit.outbound_id,
-                SubjectOutboundOutcome::ReachedNoEndpoint,
-            )
+            .acknowledge_outbound("alice", &commit.outbound_id, ReachedNoEndpoint)
             .await
             .expect_err("exposed sibling prevents definite rollback");
         assert_eq!(error.code, "outbound_already_exposed");
@@ -3879,24 +3610,13 @@ mod tests {
                 .expect("failed rollback leaves every obligation pending"),
             outbound
         );
-        assert_eq!(
-            subject
-                .client("alice")
-                .expect("alice exists")
-                .canonical_state_snapshot(),
-            pending_snapshot
-        );
+        assert_eq!(snapshot(&subject, "alice"), pending_snapshot);
     }
 
     #[tokio::test]
     async fn no_endpoint_outcome_is_rejected_after_recipient_exposure() {
         let labels = vec!["alice".to_owned(), "bob".to_owned()];
-        let mut subject = EngineHarnessSubject::new(
-            &labels,
-            ProtocolProfile::Current,
-            HarnessStorageMode::InMemorySqlite,
-        )
-        .expect("engine subject constructs");
+        let mut subject = memory_subject(&labels, ProtocolProfile::Current);
         subject
             .create_group(SubjectCreateGroup {
                 action_id: "create-exposed-welcome",
@@ -3916,11 +3636,7 @@ mod tests {
             .expect("welcome exists");
         subject.deliver_all().expect("expose welcome to bob");
         let error = subject
-            .acknowledge_outbound(
-                "alice",
-                &welcome.outbound_id,
-                SubjectOutboundOutcome::ReachedNoEndpoint,
-            )
+            .acknowledge_outbound("alice", &welcome.outbound_id, ReachedNoEndpoint)
             .await
             .expect_err("exposed artifact cannot be declared unpublished");
         assert_eq!(error.code, "outbound_already_exposed");
@@ -3935,12 +3651,7 @@ mod tests {
     #[tokio::test]
     async fn empty_creation_confirms_without_synthetic_outbound_work() {
         let labels = vec!["alice".to_owned()];
-        let mut subject = EngineHarnessSubject::new(
-            &labels,
-            ProtocolProfile::Legacy,
-            HarnessStorageMode::InMemorySqlite,
-        )
-        .expect("engine subject constructs");
+        let mut subject = memory_subject(&labels, ProtocolProfile::Legacy);
 
         subject
             .create_group(SubjectCreateGroup {
@@ -3975,12 +3686,7 @@ mod tests {
     #[tokio::test]
     async fn create_confirms_on_first_welcome_acceptance_and_keeps_other_welcomes_independent() {
         let labels = vec!["alice".to_owned(), "bob".to_owned(), "carol".to_owned()];
-        let mut subject = EngineHarnessSubject::new(
-            &labels,
-            ProtocolProfile::Legacy,
-            HarnessStorageMode::InMemorySqlite,
-        )
-        .expect("engine subject constructs");
+        let mut subject = memory_subject(&labels, ProtocolProfile::Legacy);
         subject
             .create_group(SubjectCreateGroup {
                 action_id: "create-explicit",
@@ -4004,11 +3710,7 @@ mod tests {
         );
 
         subject
-            .acknowledge_outbound(
-                "alice",
-                &outbound[0].outbound_id,
-                SubjectOutboundOutcome::Accepted,
-            )
+            .acknowledge_outbound("alice", &outbound[0].outbound_id, Accepted)
             .await
             .expect("first exposed legacy welcome confirms creation");
         assert_eq!(
@@ -4018,11 +3720,7 @@ mod tests {
             vec![outbound[1].clone()]
         );
         subject
-            .acknowledge_outbound(
-                "alice",
-                &outbound[1].outbound_id,
-                SubjectOutboundOutcome::ReachedNoEndpoint,
-            )
+            .acknowledge_outbound("alice", &outbound[1].outbound_id, ReachedNoEndpoint)
             .await
             .expect("later welcome failure cannot roll back confirmed creation");
         assert!(
@@ -4037,12 +3735,7 @@ mod tests {
     #[tokio::test]
     async fn scheduled_group_evolution_waits_for_public_outbound_acknowledgement() {
         let labels = vec!["alice".to_owned()];
-        let mut subject = EngineHarnessSubject::new(
-            &labels,
-            ProtocolProfile::Current,
-            HarnessStorageMode::InMemorySqlite,
-        )
-        .expect("engine subject constructs");
+        let mut subject = memory_subject(&labels, ProtocolProfile::Current);
         create_current_group_and_join(&mut subject, "alice", &[]).await;
         let prior_epoch = subject.client("alice").expect("alice exists").epoch().0;
 
@@ -4053,10 +3746,7 @@ mod tests {
             .await
             .expect("scheduled convergence emits terminal commit");
         assert!(matches!(
-            subject
-                .client("alice")
-                .expect("alice exists")
-                .canonical_state_snapshot(),
+            snapshot(&subject, "alice"),
             ConformanceCanonicalStateSnapshot::Live(_)
         ));
 
@@ -4066,11 +3756,7 @@ mod tests {
         assert_eq!(outbound.len(), 1);
         assert!(outbound[0].state_confirmation_required);
         subject
-            .acknowledge_outbound(
-                "alice",
-                &outbound[0].outbound_id,
-                SubjectOutboundOutcome::Accepted,
-            )
+            .acknowledge_outbound("alice", &outbound[0].outbound_id, Accepted)
             .await
             .expect("scheduled commit acknowledgement applies the evolution");
         assert_eq!(
@@ -4087,12 +3773,7 @@ mod tests {
             "carol".to_owned(),
             "david".to_owned(),
         ];
-        let mut subject = EngineHarnessSubject::new(
-            &labels,
-            ProtocolProfile::Current,
-            HarnessStorageMode::InMemorySqlite,
-        )
-        .expect("engine subject constructs");
+        let mut subject = memory_subject(&labels, ProtocolProfile::Current);
         create_current_group_and_join(&mut subject, "alice", &labels[1..3]).await;
 
         subject
@@ -4111,11 +3792,7 @@ mod tests {
             .find(|artifact| artifact.state_confirmation_required)
             .expect("invite commit requires confirmation");
         subject
-            .acknowledge_outbound(
-                "alice",
-                &invite_commit.outbound_id,
-                SubjectOutboundOutcome::Accepted,
-            )
+            .acknowledge_outbound("alice", &invite_commit.outbound_id, Accepted)
             .await
             .expect("invite commit publication is accepted");
         subject.deliver_all().expect("deliver invite artifacts");
@@ -4162,11 +3839,7 @@ mod tests {
         assert_eq!(first.len(), 1);
         assert!(first[0].regenerated_queued_intent);
         subject
-            .acknowledge_outbound(
-                "carol",
-                &first[0].outbound_id,
-                SubjectOutboundOutcome::ReachedNoEndpoint,
-            )
+            .acknowledge_outbound("carol", &first[0].outbound_id, ReachedNoEndpoint)
             .await
             .expect("definite failure re-arms the queued intent");
 
@@ -4183,11 +3856,7 @@ mod tests {
         assert!(retry[0].regenerated_queued_intent);
         assert_ne!(retry[0].outbound_id, first[0].outbound_id);
         subject
-            .acknowledge_outbound(
-                "carol",
-                &retry[0].outbound_id,
-                SubjectOutboundOutcome::Accepted,
-            )
+            .acknowledge_outbound("carol", &retry[0].outbound_id, Accepted)
             .await
             .expect("accepted retry retires the queued intent");
         subject
@@ -4207,12 +3876,7 @@ mod tests {
     #[tokio::test]
     async fn engine_subject_virtual_time_is_shared_while_participant_wakes_are_selected() {
         let labels = vec!["alice".to_owned(), "bob".to_owned()];
-        let mut subject = EngineHarnessSubject::new(
-            &labels,
-            ProtocolProfile::Current,
-            HarnessStorageMode::InMemorySqlite,
-        )
-        .expect("engine subject constructs");
+        let mut subject = memory_subject(&labels, ProtocolProfile::Current);
         assert!(
             subject
                 .descriptor()
@@ -4232,32 +3896,7 @@ mod tests {
                 })
                 .await
                 .expect("founding group is created");
-            let client = subject.client_mut(label).expect("client exists");
-            client.request_disband().await.expect("request disband");
-            client
-                .advance_convergence()
-                .await
-                .expect("prepare disband commit");
-            let outbound = subject
-                .poll_outbound(label)
-                .expect("disband commit is pollable");
-            assert!(!outbound.is_empty(), "disband emits outbound work");
-            for artifact in outbound {
-                subject
-                    .acknowledge_outbound(
-                        label,
-                        &artifact.outbound_id,
-                        SubjectOutboundOutcome::Accepted,
-                    )
-                    .await
-                    .expect("accept disband publication");
-            }
-            subject
-                .client_mut(label)
-                .expect("client exists")
-                .advance_convergence()
-                .await
-                .expect("open collecting pass");
+            open_disband_pass(&mut subject, label).await;
         }
 
         subject
@@ -4270,10 +3909,7 @@ mod tests {
             .expect("wake alice before cutoff");
         for label in &labels {
             assert!(matches!(
-                subject
-                    .client(label)
-                    .expect("client exists")
-                    .canonical_state_snapshot(),
+                snapshot(&subject, label),
                 ConformanceCanonicalStateSnapshot::Live(_)
             ));
         }
@@ -4284,17 +3920,11 @@ mod tests {
             .await
             .expect("wake alice at cutoff");
         assert!(matches!(
-            subject
-                .client("alice")
-                .expect("alice exists")
-                .canonical_state_snapshot(),
+            snapshot(&subject, "alice"),
             ConformanceCanonicalStateSnapshot::Disbanded(_)
         ));
         assert!(matches!(
-            subject
-                .client("bob")
-                .expect("bob exists")
-                .canonical_state_snapshot(),
+            snapshot(&subject, "bob"),
             ConformanceCanonicalStateSnapshot::Live(_)
         ));
 
@@ -4303,24 +3933,14 @@ mod tests {
             .await
             .expect("wake bob without advancing time again");
         assert!(matches!(
-            subject
-                .client("bob")
-                .expect("bob exists")
-                .canonical_state_snapshot(),
+            snapshot(&subject, "bob"),
             ConformanceCanonicalStateSnapshot::Disbanded(_)
         ));
     }
 
     #[tokio::test]
     async fn structural_progress_is_stable_sanitized_and_names_publication_work() {
-        let labels = vec!["alice".to_owned(), "bob".to_owned()];
-        let mut subject = EngineHarnessSubject::new(
-            &labels,
-            ProtocolProfile::Current,
-            HarnessStorageMode::InMemorySqlite,
-        )
-        .expect("engine subject constructs");
-        create_current_group_and_join(&mut subject, "alice", &labels[1..]).await;
+        let (_, mut subject) = joined_pair().await;
 
         let settled = subject.structural_progress().expect("progress snapshot");
         assert!(settled.is_quiescent(), "settled snapshot: {settled:#?}");
@@ -4333,14 +3953,7 @@ mod tests {
             "unchanged structure must have a stable token"
         );
 
-        subject
-            .send_application(SubjectSendApplication {
-                action_id: "structural-app",
-                sender: "alice",
-                payload: "pending publication",
-            })
-            .await
-            .expect("application emits outbound work");
+        send_from_alice(&mut subject, "structural-app", "pending publication").await;
         let pending = subject.structural_progress().expect("pending progress");
         assert_ne!(pending.structural_token, settled.structural_token);
         assert_eq!(pending.outbound_awaiting_acknowledgement, 1);
@@ -4364,22 +3977,8 @@ mod tests {
 
     #[tokio::test]
     async fn fixed_point_reports_manual_ack_blocker_then_settles() {
-        let labels = vec!["alice".to_owned(), "bob".to_owned()];
-        let mut subject = EngineHarnessSubject::new(
-            &labels,
-            ProtocolProfile::Current,
-            HarnessStorageMode::InMemorySqlite,
-        )
-        .expect("engine subject constructs");
-        create_current_group_and_join(&mut subject, "alice", &labels[1..]).await;
-        subject
-            .send_application(SubjectSendApplication {
-                action_id: "manual-ack-app",
-                sender: "alice",
-                payload: "manual ack",
-            })
-            .await
-            .expect("application emits outbound work");
+        let (labels, mut subject) = joined_pair().await;
+        send_from_alice(&mut subject, "manual-ack-app", "manual ack").await;
 
         let blocked = drive_subject_to_quiescence(
             &mut subject,
@@ -4418,31 +4017,7 @@ mod tests {
         )
         .expect("engine subject constructs");
         create_current_group_and_join(&mut subject, "alice", &[]).await;
-        let alice = subject.client_mut("alice").expect("alice exists");
-        alice.request_disband().await.expect("request disband");
-        alice
-            .advance_convergence()
-            .await
-            .expect("prepare disband commit");
-        for artifact in subject
-            .poll_outbound("alice")
-            .expect("disband publication is pollable")
-        {
-            subject
-                .acknowledge_outbound(
-                    "alice",
-                    &artifact.outbound_id,
-                    SubjectOutboundOutcome::Accepted,
-                )
-                .await
-                .expect("accept disband publication");
-        }
-        subject
-            .client_mut("alice")
-            .expect("alice exists")
-            .advance_convergence()
-            .await
-            .expect("open collecting pass");
+        open_disband_pass(&mut subject, "alice").await;
 
         let before = subject.structural_progress().expect("scheduled progress");
         assert_eq!(before.earliest_next_wake_monotonic_ms, Some(1_000));
@@ -4456,10 +4031,7 @@ mod tests {
             "before={before:#?}; settled={settled:#?}"
         );
         assert!(matches!(
-            subject
-                .client("alice")
-                .expect("alice exists")
-                .canonical_state_snapshot(),
+            snapshot(&subject, "alice"),
             ConformanceCanonicalStateSnapshot::Disbanded(_)
         ));
     }
@@ -4474,31 +4046,7 @@ mod tests {
         )
         .expect("file-backed engine subject constructs");
         create_current_group_and_join(&mut subject, "alice", &[]).await;
-        let alice = subject.client_mut("alice").expect("alice exists");
-        alice.request_disband().await.expect("request disband");
-        alice
-            .advance_convergence()
-            .await
-            .expect("prepare disband commit");
-        for artifact in subject
-            .poll_outbound("alice")
-            .expect("disband publication is pollable")
-        {
-            subject
-                .acknowledge_outbound(
-                    "alice",
-                    &artifact.outbound_id,
-                    SubjectOutboundOutcome::Accepted,
-                )
-                .await
-                .expect("accept disband publication");
-        }
-        subject
-            .client_mut("alice")
-            .expect("alice exists")
-            .advance_convergence()
-            .await
-            .expect("open collecting pass");
+        open_disband_pass(&mut subject, "alice").await;
         subject
             .advance_time(400)
             .await
@@ -4520,32 +4068,14 @@ mod tests {
 
     #[tokio::test]
     async fn fixed_point_names_withheld_transport_without_spinning() {
-        let labels = vec!["alice".to_owned(), "bob".to_owned()];
-        let mut subject = EngineHarnessSubject::new(
-            &labels,
-            ProtocolProfile::Current,
-            HarnessStorageMode::InMemorySqlite,
-        )
-        .expect("engine subject constructs");
-        create_current_group_and_join(&mut subject, "alice", &labels[1..]).await;
-        subject
-            .send_application(SubjectSendApplication {
-                action_id: "withheld-app",
-                sender: "alice",
-                payload: "withheld",
-            })
-            .await
-            .expect("application emits outbound work");
+        let (labels, mut subject) = joined_pair().await;
+        send_from_alice(&mut subject, "withheld-app", "withheld").await;
         for artifact in subject
             .poll_outbound("alice")
             .expect("application is pollable")
         {
             subject
-                .acknowledge_outbound(
-                    "alice",
-                    &artifact.outbound_id,
-                    SubjectOutboundOutcome::Accepted,
-                )
+                .acknowledge_outbound("alice", &artifact.outbound_id, Accepted)
                 .await
                 .expect("transport accepted the application");
         }
@@ -4862,12 +4392,15 @@ mod tests {
                 })
                 .await
                 .expect_err("profile update before create is a typed engine refusal");
-            assert_eq!(prejoin_profile.code, "other");
-            assert_eq!(prejoin_profile.category, SubjectFailureCategory::Protocol);
-            assert_eq!(prejoin_profile.message, "engine operation failed (other)");
-            assert!(!prejoin_profile.message.contains("must create or join"));
-            assert!(subject.pending_refs.is_empty());
-            assert!(subject.outbound_records.is_empty());
+            let assert_prejoin_refusal = |error: SubjectError, subject: &EngineHarnessSubject| {
+                assert_eq!(error.code, "other");
+                assert_eq!(error.category, SubjectFailureCategory::Protocol);
+                assert_eq!(error.message, "engine operation failed (other)");
+                assert!(!error.message.contains("must create or join"));
+                assert!(subject.pending_refs.is_empty());
+                assert!(subject.outbound_records.is_empty());
+            };
+            assert_prejoin_refusal(prejoin_profile, &subject);
 
             let prejoin_self_update = subject
                 .self_update(SubjectSelfUpdate {
@@ -4877,18 +4410,7 @@ mod tests {
                 })
                 .await
                 .expect_err("self-update before create is a typed engine refusal");
-            assert_eq!(prejoin_self_update.code, "other");
-            assert_eq!(
-                prejoin_self_update.category,
-                SubjectFailureCategory::Protocol
-            );
-            assert_eq!(
-                prejoin_self_update.message,
-                "engine operation failed (other)"
-            );
-            assert!(!prejoin_self_update.message.contains("must create or join"));
-            assert!(subject.pending_refs.is_empty());
-            assert!(subject.outbound_records.is_empty());
+            assert_prejoin_refusal(prejoin_self_update, &subject);
 
             create_current_group_and_join(&mut subject, "alice", &labels[1..]).await;
             let outbound_after_join = subject.outbound_records.len();
@@ -4936,20 +4458,17 @@ mod tests {
                 .await
                 .expect("member self-update succeeds after sibling refusals");
 
-            let alice_ids = subject
-                .client_mut("alice")
-                .expect("alice")
-                .scenario_input_ledger()
-                .into_iter()
-                .map(|entry| entry.scenario_id)
-                .collect::<Vec<_>>();
-            let bob_ids = subject
-                .client_mut("bob")
-                .expect("bob")
-                .scenario_input_ledger()
-                .into_iter()
-                .map(|entry| entry.scenario_id)
-                .collect::<Vec<_>>();
+            let mut ledger_ids = |label: &str| {
+                subject
+                    .client_mut(label)
+                    .expect("client exists")
+                    .scenario_input_ledger()
+                    .into_iter()
+                    .map(|entry| entry.scenario_id)
+                    .collect::<Vec<_>>()
+            };
+            let alice_ids = ledger_ids("alice");
+            let bob_ids = ledger_ids("bob");
             for refused in ["prejoin-profile", "prejoin-self-update"] {
                 assert!(
                     !alice_ids.iter().any(|id| id == refused),
