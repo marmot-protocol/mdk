@@ -15,23 +15,27 @@ fn media(
     )
 }
 
-/// A sent message whose single attachment is uploaded from a staged file,
-/// staged and then bound as the 3b send path does.
-fn staged_send(
-    store: &SqliteAccountStorage,
+fn media_store(
+    dir: &tempfile::TempDir,
+) -> (
+    SqliteAccountStorage,
+    SqliteAppStorage,
+    MediaStore<crate::SqliteMediaCatalog>,
+) {
+    let (store, app) = memory_store();
+    let files = media(dir, &app);
+    (store, app, files)
+}
+
+fn stage_unbound(
+    app: &SqliteAppStorage,
     media: &MediaStore<crate::SqliteMediaCatalog>,
-    message: &str,
-) -> (Vec<u8>, media_store::FileId) {
-    let app = store.app_storage();
-    seed(store, message);
-    let mut event = source(message);
-    event.direction = "sent".into();
-    app.record_app_event(&event).unwrap();
+) -> (Vec<u8>, StageOutcome) {
     let token = app
         .reserve_attachment_upload(GROUP, 3, 11)
         .unwrap()
         .unwrap();
-    let StageOutcome::Staged { id, digest: sealed } = media
+    let outcome = media
         .stage(
             &app.attachment_upload_stage(&token),
             Category::Retained,
@@ -40,24 +44,51 @@ fn staged_send(
             11,
             &|| false,
         )
+        .unwrap();
+    (token, outcome)
+}
+
+#[track_caller]
+fn promote(
+    app: &SqliteAppStorage,
+    media: &MediaStore<crate::SqliteMediaCatalog>,
+    message: &str,
+    token: &[u8],
+    file: media_store::FileId,
+) -> PromoteOutcome {
+    media
+        .promote(
+            &app.attachment_upload_promotion(GROUP, message, token, || 12),
+            file,
+        )
         .unwrap()
-    else {
+}
+
+/// A sent message whose single attachment is uploaded from a staged file,
+/// staged and then bound as the 3b send path does.
+fn staged_send(
+    store: &SqliteAccountStorage,
+    media: &MediaStore<crate::SqliteMediaCatalog>,
+    message: &str,
+) -> (Vec<u8>, media_store::FileId) {
+    let app = sent(store, message);
+    let (token, StageOutcome::Staged { id, digest: sealed }) = stage_unbound(&app, media) else {
         panic!("staged");
     };
     assert_eq!(sealed, digest());
-    app.bind_attachment_uploads(
-        std::slice::from_ref(&token),
-        &[(selected(message).slot, digest())],
-    )
-    .unwrap();
+    bind_upload(&app, std::slice::from_ref(&token), message);
     (token, id)
 }
 
-fn count(store: &SqliteAccountStorage, query: &str, id: &media_store::FileId) -> i64 {
+fn file_refs(store: &SqliteAccountStorage, id: &media_store::FileId) -> i64 {
     store
         .lock()
         .unwrap()
-        .query_row(query, [id.as_bytes().as_slice()], |row| row.get(0))
+        .query_row(
+            "SELECT count(*) FROM media_file_refs WHERE file_id=?1",
+            [id.as_bytes().as_slice()],
+            |row| row.get(0),
+        )
         .unwrap()
 }
 
@@ -66,29 +97,15 @@ fn count(store: &SqliteAccountStorage, query: &str, id: &media_store::FileId) ->
 #[test]
 fn a_promoted_upload_is_consumed_and_its_file_retained() {
     let dir = tempfile::tempdir().unwrap();
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    let media = media(&dir, &app);
+    let (store, app, media) = media_store(&dir);
     let (token, id) = staged_send(&store, &media, "sent");
     assert_eq!(app.attachment_upload_file(&token).unwrap(), Some(id));
     assert_eq!(
-        media
-            .promote(
-                &app.attachment_upload_promotion(GROUP, "sent", &token, || 12),
-                id
-            )
-            .unwrap(),
+        promote(&app, &media, "sent", &token, id),
         PromoteOutcome::Ready
     );
     assert_eq!(media.file_state(&id).unwrap(), Some(FileState::Ready));
-    assert_eq!(
-        count(
-            &store,
-            "SELECT count(*) FROM media_file_refs WHERE file_id=?1",
-            &id
-        ),
-        1
-    );
+    assert_eq!(file_refs(&store, &id), 1);
     assert_eq!(
         app.attachment_upload_file(&token).unwrap(),
         None,
@@ -105,18 +122,11 @@ fn a_promoted_upload_is_consumed_and_its_file_retained() {
 #[test]
 fn a_removed_slot_refuses_promotion() {
     let dir = tempfile::tempdir().unwrap();
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    let media = media(&dir, &app);
+    let (store, app, media) = media_store(&dir);
     let (token, id) = staged_send(&store, &media, "removed");
     app.remove_local_attachment(GROUP, "removed", 0).unwrap();
     assert_eq!(
-        media
-            .promote(
-                &app.attachment_upload_promotion(GROUP, "removed", &token, || 12),
-                id
-            )
-            .unwrap(),
+        promote(&app, &media, "removed", &token, id),
         PromoteOutcome::Superseded
     );
     assert_eq!(media.file_state(&id).unwrap(), Some(FileState::Staged));
@@ -127,25 +137,9 @@ fn a_removed_slot_refuses_promotion() {
 #[test]
 fn an_expired_upload_releases_its_staged_file() {
     let dir = tempfile::tempdir().unwrap();
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    let media = media(&dir, &app);
+    let (store, app, media) = media_store(&dir);
     seed(&store, "orphan");
-    let token = app
-        .reserve_attachment_upload(GROUP, 3, 11)
-        .unwrap()
-        .unwrap();
-    let StageOutcome::Staged { id, .. } = media
-        .stage(
-            &app.attachment_upload_stage(&token),
-            Category::Retained,
-            &mut std::io::Cursor::new(BODY),
-            BODY.len() as u64,
-            11,
-            &|| false,
-        )
-        .unwrap()
-    else {
+    let (_, StageOutcome::Staged { id, .. }) = stage_unbound(&app, &media) else {
         panic!("staged");
     };
     assert_eq!(
@@ -162,9 +156,7 @@ fn an_expired_upload_releases_its_staged_file() {
 #[test]
 fn legacy_promotion_skips_file_backed_uploads() {
     let dir = tempfile::tempdir().unwrap();
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let media = media(&dir, &store.app_storage());
-    let app = store.app_storage();
+    let (store, app, media) = media_store(&dir);
     let (token, id) = staged_send(&store, &media, "legacy");
     assert_eq!(
         app.promote_attachment_uploads(GROUP, "legacy", 12, u64::MAX)
@@ -186,12 +178,7 @@ fn legacy_promotion_skips_file_backed_uploads() {
         .unwrap();
     assert_eq!(untouched, (0, 0));
     assert_eq!(
-        media
-            .promote(
-                &app.attachment_upload_promotion(GROUP, "legacy", &token, || 12),
-                id
-            )
-            .unwrap(),
+        promote(&app, &media, "legacy", &token, id),
         PromoteOutcome::Ready
     );
 }
@@ -201,18 +188,14 @@ fn legacy_promotion_skips_file_backed_uploads() {
 #[test]
 fn a_store_reset_clears_staged_files_and_their_upload_references() {
     let dir = tempfile::tempdir().unwrap();
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let media = media(&dir, &store.app_storage());
+    let (store, app, media) = media_store(&dir);
     let (token, id) = staged_send(&store, &media, "reset");
     sql(
         &store,
         "UPDATE chat_presentation_meta SET store_epoch=randomblob(16) WHERE id=1",
     );
     assert_eq!(media.file_state(&id).unwrap(), None);
-    assert_eq!(
-        store.app_storage().attachment_upload_file(&token).unwrap(),
-        None
-    );
+    assert_eq!(app.attachment_upload_file(&token).unwrap(), None);
 }
 
 /// Releasing a staged upload clears its reference and deletes the staged
@@ -220,9 +203,7 @@ fn a_store_reset_clears_staged_files_and_their_upload_references() {
 #[test]
 fn releasing_a_staged_upload_keeps_the_upload_row() {
     let dir = tempfile::tempdir().unwrap();
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    let media = media(&dir, &app);
+    let (store, app, media) = media_store(&dir);
     let (token, id) = staged_send(&store, &media, "release");
     assert!(
         media
@@ -232,16 +213,11 @@ fn releasing_a_staged_upload_keeps_the_upload_row() {
     assert_eq!(media.file_state(&id).unwrap(), None);
     assert_eq!(app.attachment_upload_file(&token).unwrap(), None);
     assert!(!media.path(&id).exists());
-    let uploads: i64 = store
-        .lock()
-        .unwrap()
-        .query_row(
-            "SELECT count(*) FROM outgoing_attachment_uploads WHERE token=?1",
-            [&token],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(uploads, 1, "the send path still settles the upload");
+    assert_eq!(
+        upload_count(&store, &token),
+        1,
+        "the send path still settles the upload"
+    );
 }
 
 /// Stage `BODY` into a fresh upload bound to `message`'s slot.
@@ -250,30 +226,17 @@ fn stage_upload(
     media: &MediaStore<crate::SqliteMediaCatalog>,
     message: &str,
 ) -> (Vec<u8>, media_store::FileId) {
-    let token = store
-        .reserve_attachment_upload(GROUP, 3, 11)
-        .unwrap()
-        .unwrap();
-    let StageOutcome::Staged { id, .. } = media
-        .stage(
-            &store.attachment_upload_stage(&token),
-            Category::Retained,
-            &mut std::io::Cursor::new(BODY),
-            BODY.len() as u64,
-            11,
-            &|| false,
-        )
-        .unwrap()
-    else {
+    let (token, StageOutcome::Staged { id, .. }) = stage_unbound(store, media) else {
         panic!("staged");
     };
-    store
-        .bind_attachment_uploads(
-            std::slice::from_ref(&token),
-            &[(selected(message).slot, digest())],
-        )
-        .unwrap();
+    bind_upload(store, std::slice::from_ref(&token), message);
     (token, id)
+}
+
+fn bind_upload(store: &SqliteAppStorage, tokens: &[Vec<u8>], message: &str) {
+    store
+        .bind_attachment_uploads(tokens, &[(selected(message).slot, digest())])
+        .unwrap();
 }
 
 /// An upload two messages share keeps its promoted file while the second
@@ -283,21 +246,12 @@ fn stage_upload(
 #[test]
 fn a_shared_upload_keeps_its_file_for_the_message_still_waiting() {
     let dir = tempfile::tempdir().unwrap();
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    let media = media(&dir, &app);
+    let (store, app, media) = media_store(&dir);
     let (token, id) = staged_send(&store, &media, "first");
-    let mut second = source("second");
-    second.direction = "sent".into();
-    app.record_app_event(&second).unwrap();
+    app.record_app_event(&outgoing_event("second")).unwrap();
 
     assert_eq!(
-        media
-            .promote(
-                &app.attachment_upload_promotion(GROUP, "first", &token, || 12),
-                id
-            )
-            .unwrap(),
+        promote(&app, &media, "first", &token, id),
         PromoteOutcome::Ready
     );
     assert_eq!(
@@ -309,12 +263,7 @@ fn a_shared_upload_keeps_its_file_for_the_message_still_waiting() {
     assert_eq!(media.file_state(&id).unwrap(), Some(FileState::Ready));
 
     assert_eq!(
-        media
-            .promote(
-                &app.attachment_upload_promotion(GROUP, "second", &token, || 12),
-                id
-            )
-            .unwrap(),
+        promote(&app, &media, "second", &token, id),
         PromoteOutcome::Ready
     );
     assert_eq!(
@@ -336,27 +285,15 @@ fn a_shared_upload_keeps_its_file_for_the_message_still_waiting() {
 #[test]
 fn an_upload_whose_slots_are_already_filled_is_released() {
     let dir = tempfile::tempdir().unwrap();
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    let media = media(&dir, &app);
+    let (store, app, media) = media_store(&dir);
     let (first, first_id) = staged_send(&store, &media, "filled");
     assert_eq!(
-        media
-            .promote(
-                &app.attachment_upload_promotion(GROUP, "filled", &first, || 12),
-                first_id
-            )
-            .unwrap(),
+        promote(&app, &media, "filled", &first, first_id),
         PromoteOutcome::Ready
     );
     let (token, id) = stage_upload(&app, &media, "filled");
     assert_eq!(
-        media
-            .promote(
-                &app.attachment_upload_promotion(GROUP, "filled", &token, || 12),
-                id
-            )
-            .unwrap(),
+        promote(&app, &media, "filled", &token, id),
         PromoteOutcome::Released
     );
     assert_eq!(app.attachment_upload_file(&token).unwrap(), None);
@@ -379,24 +316,9 @@ fn protect(store: &SqliteAppStorage, message: &str) {
 #[test]
 fn owned_file_backed_uploads_are_paged_for_promotion() {
     let dir = tempfile::tempdir().unwrap();
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    let media = media(&dir, &app);
+    let (store, app, media) = media_store(&dir);
     seed(&store, "unbound");
-    let unbound = app
-        .reserve_attachment_upload(GROUP, 3, 11)
-        .unwrap()
-        .unwrap();
-    media
-        .stage(
-            &app.attachment_upload_stage(&unbound),
-            Category::Retained,
-            &mut std::io::Cursor::new(BODY),
-            BODY.len() as u64,
-            11,
-            &|| false,
-        )
-        .unwrap();
+    stage_unbound(&app, &media);
     assert!(
         app.attachment_upload_owners(None, 8).unwrap().is_empty(),
         "an upload not yet bound to a descriptor is never promoted"
@@ -439,9 +361,7 @@ fn owned_file_backed_uploads_are_paged_for_promotion() {
 #[test]
 fn an_upload_with_a_lost_file_is_dropped() {
     let dir = tempfile::tempdir().unwrap();
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    let media = media(&dir, &app);
+    let (store, app, media) = media_store(&dir);
     let (token, id) = staged_send(&store, &media, "lost");
     protect(&app, "lost");
     assert!(!app.drop_lost_attachment_upload(&token, id).unwrap());
@@ -449,12 +369,7 @@ fn an_upload_with_a_lost_file_is_dropped() {
     // must mark it lost, not record the slot as retained.
     std::fs::remove_file(media.path(&id)).unwrap();
     assert_eq!(
-        media
-            .promote(
-                &app.attachment_upload_promotion(GROUP, "lost", &token, || 12),
-                id
-            )
-            .unwrap(),
+        promote(&app, &media, "lost", &token, id),
         PromoteOutcome::Superseded
     );
     assert_eq!(media.file_state(&id).unwrap(), Some(FileState::Lost));
@@ -489,57 +404,14 @@ fn ownerless_file_backed_uploads_survive_abandonment_and_promote() {
     let files = media(&dir, &store.app_storage());
     seed(&store, "seed");
     for (id, pending) in [("pending-ownerless", true), ("confirmed-ownerless", false)] {
-        let mut event = source(id);
-        event.direction = "sent".into();
-        if pending {
-            event.source_message_id_hex = None;
-            event.source_epoch = None;
-        }
+        let event = if pending {
+            pending_event(id)
+        } else {
+            outgoing_event(id)
+        };
         store.app_storage().record_app_event(&event).unwrap();
-        let token = store
-            .app_storage()
-            .reserve_attachment_upload(GROUP, 3, 11)
-            .unwrap()
-            .unwrap();
-        assert!(matches!(
-            files
-                .stage(
-                    &store.app_storage().attachment_upload_stage(&token),
-                    Category::Retained,
-                    &mut std::io::Cursor::new(BODY),
-                    BODY.len() as u64,
-                    11,
-                    &|| false,
-                )
-                .unwrap(),
-            StageOutcome::Staged { .. }
-        ));
-        store
-            .app_storage()
-            .bind_attachment_uploads(
-                std::slice::from_ref(&token),
-                &[(selected(id).slot, digest())],
-            )
-            .unwrap();
-        sql(
-            &store,
-            "CREATE TRIGGER fail_owner BEFORE INSERT ON outgoing_attachment_upload_owners BEGIN SELECT RAISE(ABORT,'generated owner fault'); END;",
-        );
-        assert_failed_with(
-            store
-                .app_storage()
-                .protect_attachment_uploads(GROUP, id, &event.tags),
-            "generated owner fault",
-        );
-        sql(&store, "DROP TRIGGER fail_owner");
-        store
-            .app_storage()
-            .abandon_attachment_uploads(&[token])
-            .unwrap();
-        store
-            .app_storage()
-            .abandon_bound_attachment_uploads(GROUP, &[selected(id).slot])
-            .unwrap();
+        let (token, _) = stage_upload(&store.app_storage(), &files, id);
+        abandon_without_owner(&store, &event, token);
     }
     let staged: i64 = store
         .lock()
@@ -556,9 +428,8 @@ fn ownerless_file_backed_uploads_survive_abandonment_and_promote() {
     let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
     let app = store.app_storage();
     let files = media(&dir, &app);
-    let mut event = source("pending-ownerless");
-    event.direction = "sent".into();
-    app.record_app_event(&event).unwrap();
+    app.record_app_event(&outgoing_event("pending-ownerless"))
+        .unwrap();
     let mut promoted = 0;
     for owner in app.attachment_upload_owners(None, 8).unwrap() {
         let target = app.attachment_upload_promotion(
@@ -603,40 +474,21 @@ fn ownerless_file_backed_uploads_survive_abandonment_and_promote() {
 #[test]
 fn promotion_attaches_only_files_that_are_present() {
     let dir = tempfile::tempdir().unwrap();
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    let media = media(&dir, &app);
+    let (store, app, media) = media_store(&dir);
     let (first, twin) = staged_send(&store, &media, "first");
     assert_eq!(
-        media
-            .promote(
-                &app.attachment_upload_promotion(GROUP, "first", &first, || 12),
-                twin
-            )
-            .unwrap(),
+        promote(&app, &media, "first", &first, twin),
         PromoteOutcome::Ready
     );
     std::fs::remove_file(media.path(&twin)).unwrap();
     let (second, own) = staged_send(&store, &media, "second");
     assert_eq!(
-        media
-            .promote(
-                &app.attachment_upload_promotion(GROUP, "second", &second, || 12),
-                own
-            )
-            .unwrap(),
+        promote(&app, &media, "second", &second, own),
         PromoteOutcome::Ready
     );
     assert_eq!(media.file_state(&twin).unwrap(), Some(FileState::Lost));
     assert_eq!(media.file_state(&own).unwrap(), Some(FileState::Ready));
-    assert_eq!(
-        count(
-            &store,
-            "SELECT count(*) FROM media_file_refs WHERE file_id=?1",
-            &own
-        ),
-        1
-    );
+    assert_eq!(file_refs(&store, &own), 1);
 
     // An upload whose media row is gone attaches nothing.
     let (gone, id) = staged_send(&store, &media, "gone");
@@ -649,22 +501,10 @@ fn promotion_attaches_only_files_that_are_present() {
         )
         .unwrap();
     assert_eq!(
-        media
-            .promote(
-                &app.attachment_upload_promotion(GROUP, "gone", &gone, || 12),
-                id
-            )
-            .unwrap(),
+        promote(&app, &media, "gone", &gone, id),
         PromoteOutcome::Superseded
     );
-    assert_eq!(
-        count(
-            &store,
-            "SELECT count(*) FROM media_file_refs WHERE file_id=?1",
-            &id
-        ),
-        0
-    );
+    assert_eq!(file_refs(&store, &id), 0);
     let retained: i64 = store
         .lock()
         .unwrap()
@@ -681,22 +521,10 @@ fn promotion_attaches_only_files_that_are_present() {
     assert!(media.open_staged_reader(&id).unwrap().is_none());
     assert_eq!(media.file_state(&id).unwrap(), Some(FileState::Lost));
     assert_eq!(
-        media
-            .promote(
-                &app.attachment_upload_promotion(GROUP, "lost", &lost, || 12),
-                id
-            )
-            .unwrap(),
+        promote(&app, &media, "lost", &lost, id),
         PromoteOutcome::Superseded
     );
-    assert_eq!(
-        count(
-            &store,
-            "SELECT count(*) FROM media_file_refs WHERE file_id=?1",
-            &id
-        ),
-        0
-    );
+    assert_eq!(file_refs(&store, &id), 0);
 }
 
 /// An upload abandoned while its body is still being read is not staged:
@@ -721,9 +549,7 @@ fn an_upload_abandoned_during_staging_keeps_nothing() {
         }
     }
     let dir = tempfile::tempdir().unwrap();
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    let media = media(&dir, &app);
+    let (store, app, media) = media_store(&dir);
     seed(&store, "abandoned");
     let token = app
         .reserve_attachment_upload(GROUP, 3, 11)
@@ -745,12 +571,7 @@ fn an_upload_abandoned_during_staging_keeps_nothing() {
         )
         .unwrap();
     assert_eq!(outcome, StageOutcome::Superseded);
-    let rows: i64 = store
-        .lock()
-        .unwrap()
-        .query_row("SELECT count(*) FROM media_files", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(rows, 0);
+    assert_eq!(count(&store, "media_files"), 0);
     let files = std::fs::read_dir(dir.path().join(media_store::MEDIA_DIRECTORY))
         .map(|shards| {
             shards

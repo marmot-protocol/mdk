@@ -6,23 +6,12 @@ use super::*;
 
 #[test]
 fn blocking_the_sender_refuses_queued_running_and_explicit_work() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
+    let (store, app) = memory_store();
     seed(&store, "running");
     seed(&store, "queued");
-    let reference = |message| {
-        automatic_request(&app, message, true)
-            .0
-            .unwrap()
-            .reference
-            .unwrap()
-    };
-    let running = reference("running");
-    let queued = reference("queued");
-    let job = app
-        .claim_attachment_acquisition(&running, 12, 100)
-        .unwrap()
-        .unwrap();
+    let running = automatic_asset(&app, "running");
+    let queued = automatic_asset(&app, "queued");
+    let job = claim(&app, &running, 12, 100);
     assert!(app.begin_attachment_network_attempt(&job, 12).unwrap());
 
     sql(
