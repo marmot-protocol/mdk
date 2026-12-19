@@ -10,12 +10,21 @@ pub mod raw_inbox;
 
 use std::sync::Arc;
 
-use cgka_engine::OsEntropy;
 use cgka_engine::account_identity_proof::{
     AccountIdentityProofRequest, AccountIdentityProofSigner, AccountIdentityProofV3Request,
     AccountIdentityProofV3Signer, MlDsa44ProofKeyPair,
 };
+use cgka_engine::{EngineBuilder, OsEntropy};
 use cgka_traits::app_components::{ML_DSA_44_PUBLIC_KEY_LEN, ML_DSA_44_SIGNATURE_LEN};
+use cgka_traits::error::PeelerError;
+use cgka_traits::group_context::GroupContextSnapshot;
+use cgka_traits::ingest::{PeeledContent, PeeledMessage};
+use cgka_traits::peeler::TransportPeeler;
+use cgka_traits::storage::StorageProvider;
+use cgka_traits::transport::{
+    EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage, TransportSource,
+};
+use cgka_traits::types::MessageId;
 use k256::schnorr::{SigningKey, signature::hazmat::PrehashSigner};
 use sha2::{Digest, Sha256};
 
@@ -100,5 +109,62 @@ impl AccountIdentityProofSigner for TestAccountIdentityProofSigner {
             .sign_prehash(&request.proof_event_id()?)
             .map_err(|e| e.to_string())?;
         Ok(signature.to_bytes())
+    }
+}
+
+pub fn pad32(seed: &[u8]) -> Vec<u8> {
+    signing_key(seed).verifying_key().to_bytes().to_vec()
+}
+
+pub fn signed_builder<S: StorageProvider>(storage: S, seed: &[u8]) -> EngineBuilder<S> {
+    let key = signing_key(seed);
+    EngineBuilder::new(storage)
+        .identity(key.verifying_key().to_bytes().to_vec())
+        .account_identity_proof_signer(Arc::new(TestAccountIdentityProofSigner(key)))
+}
+
+pub struct MockPeeler;
+
+pub fn hash_id(bytes: &[u8]) -> MessageId {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let mut h = DefaultHasher::new();
+    bytes.hash(&mut h);
+    MessageId::new(h.finish().to_be_bytes().to_vec())
+}
+
+impl TransportPeeler for MockPeeler {
+    fn peel_group_message(
+        &self,
+        msg: &cgka_traits::peeler::PreparedGroupMessage<'_>,
+        _ctx: &GroupContextSnapshot,
+    ) -> Result<PeeledMessage, PeelerError> {
+        Ok(PeeledMessage {
+            id: msg.message.id.clone(),
+            group_id: None,
+            sender: None,
+            content: PeeledContent::MlsMessage {
+                bytes: msg.message.payload.clone(),
+            },
+            origin: msg.message.clone(),
+        })
+    }
+
+    fn wrap_group_message(
+        &self,
+        payload: &EncryptedPayload,
+        _ctx: &GroupContextSnapshot,
+    ) -> Result<TransportMessage, PeelerError> {
+        Ok(TransportMessage {
+            id: hash_id(&payload.ciphertext),
+            payload: payload.ciphertext.clone(),
+            timestamp: Timestamp(0),
+            causal_deps: vec![],
+            source: TransportSource("mock".into()),
+            envelope: TransportEnvelope::GroupMessage {
+                transport_group_id: vec![],
+            },
+        })
     }
 }
