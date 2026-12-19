@@ -636,6 +636,106 @@ fn configure_v5_audit_tracker(runtime: &MarmotAppRuntime, addr: SocketAddr, toke
         .unwrap();
 }
 
+fn create_runtime_group<'a>(
+    runtime: &'a MarmotAppRuntime,
+    creator: &'a str,
+    name: &'a str,
+    members: &'a [String],
+) -> BoxFuture<'a, GroupId> {
+    Box::pin(async move {
+        runtime
+            .create_group(creator, name, members, None)
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members")
+    })
+}
+
+fn create_pair_group<'a>(
+    runtime: &'a MarmotAppRuntime,
+    name: &'a str,
+    alice: &'a AccountSetupResult,
+    bob: &'a AccountSetupResult,
+) -> BoxFuture<'a, GroupId> {
+    create_runtime_group(
+        runtime,
+        &alice.account.account_id_hex,
+        name,
+        std::slice::from_ref(&bob.account.account_id_hex),
+    )
+}
+
+fn create_client_group<'a>(
+    creator: &'a mut marmot_app::AppClient,
+    name: &'a str,
+    members: &'a [&str],
+) -> BoxFuture<'a, GroupId> {
+    Box::pin(async move {
+        creator
+            .create_group(name, members)
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members")
+    })
+}
+
+fn invite_member<'a>(
+    runtime: &'a MarmotAppRuntime,
+    sender: &'a str,
+    group: &'a GroupId,
+    member: &'a String,
+) -> BoxFuture<'a, ()> {
+    Box::pin(async move {
+        runtime
+            .invite_members(sender, group, std::slice::from_ref(member))
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members");
+    })
+}
+
+fn spawn_invite(
+    runtime: &MarmotAppRuntime,
+    sender: String,
+    group: &GroupId,
+    recipient: String,
+) -> tokio::task::JoinHandle<Result<marmot_app::GroupMemberResult<marmot_app::SendSummary>, AppError>>
+{
+    let runtime = runtime.clone();
+    let group = group.clone();
+    tokio::spawn(async move { runtime.invite_members(&sender, &group, &[recipient]).await })
+}
+
+fn send_and_receive<'a>(
+    runtime: &'a MarmotAppRuntime,
+    events: &'a mut tokio::sync::broadcast::Receiver<MarmotAppEvent>,
+    sender: &'a str,
+    recipient: &'a str,
+    group: &'a GroupId,
+    text: &'a str,
+) -> BoxFuture<'a, marmot_app::RuntimeMessageReceived> {
+    Box::pin(async move {
+        runtime
+            .send_message(sender, group, text.as_bytes().to_vec())
+            .await
+            .unwrap();
+        let event = wait_for_event(events, |event| {
+            matches!(event, MarmotAppEvent::MessageReceived(message)
+                if message.account_id_hex == recipient
+                    && &message.message.group_id == group
+                    && message.message.plaintext == text)
+        })
+        .await;
+        let MarmotAppEvent::MessageReceived(received) = event else {
+            unreachable!()
+        };
+        received
+    })
+}
+
 async fn accept_group_invite_retrying_busy(
     runtime: &MarmotAppRuntime,
     account_ref: &str,
@@ -3419,14 +3519,7 @@ async fn app_runtime_executes_group_and_message_intents_on_managed_accounts() {
         );
         sleep(Duration::from_millis(25)).await;
     }
-    wait_for_event(&mut events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::GroupJoined { account_id_hex, group_id: joined_group, .. }
-                if account_id_hex == &bob_id && joined_group == &group_id
-        )
-    })
-    .await;
+    wait_for_group_join(&mut events, &bob_id, &group_id).await;
     let bob_group = app
         .groups(&bob.account.label)
         .unwrap()
@@ -3435,23 +3528,14 @@ async fn app_runtime_executes_group_and_message_intents_on_managed_accounts() {
         .expect("joiner projected the founding Welcome");
     assert_eq!(bob_group.profile.description, "initial description");
 
-    runtime
-        .send_message(
-            &alice.account.account_id_hex,
-            &group_id,
-            b"hello through runtime intents".to_vec(),
-        )
-        .await
-        .unwrap();
-    wait_for_event(&mut events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::MessageReceived(message)
-                if message.account_id_hex == bob_id
-                    && message.message.group_id == group_id
-                    && message.message.plaintext == "hello through runtime intents"
-        )
-    })
+    send_and_receive(
+        &runtime,
+        &mut events,
+        &alice.account.account_id_hex,
+        &bob_id,
+        &group_id,
+        "hello through runtime intents",
+    )
     .await;
 
     runtime.shutdown().await;
@@ -3522,15 +3606,9 @@ async fn app_component_lifecycle() {
         .account
         .account_id_hex;
     let mut events = runtime.subscribe();
-    let group = runtime
-        .create_group(&alice, "components", std::slice::from_ref(&bob), None)
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    wait_for_event(&mut events, |event| matches!(event,
-        MarmotAppEvent::GroupJoined { account_id_hex, group_id, .. } if account_id_hex == &bob && group_id == &group
-    )).await;
+    let group =
+        create_runtime_group(&runtime, &alice, "components", std::slice::from_ref(&bob)).await;
+    wait_for_group_join(&mut events, &bob, &group).await;
     accept_group_invite_retrying_busy(&runtime, &bob, &group)
         .await
         .unwrap();
@@ -3591,15 +3669,8 @@ async fn app_component_lifecycle() {
         )
     )).await;
 
-    runtime
-        .invite_members(&alice, &group, std::slice::from_ref(&carol))
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    wait_for_event(&mut events, |event| matches!(event,
-        MarmotAppEvent::GroupJoined { account_id_hex, group_id, .. } if account_id_hex == &carol && group_id == &group
-    )).await;
+    invite_member(&runtime, &alice, &group, &carol).await;
+    wait_for_group_join(&mut events, &carol, &group).await;
     accept_group_invite_retrying_busy(&runtime, &carol, &group)
         .await
         .unwrap();
@@ -3713,30 +3784,10 @@ async fn app_runtime_custom_events_roundtrip_and_filter_by_kind() {
     };
     let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
     let bob = create_network_ready_identity(&runtime, setup).await;
-    let alice_id = alice.account.account_id_hex.clone();
-    let bob_id = bob.account.account_id_hex.clone();
-    let bob_label = bob.account.label.clone();
-    let mut events = runtime.subscribe();
-
-    let group_id = runtime
-        .create_group(
-            &alice_id,
-            "custom events",
-            std::slice::from_ref(&bob_id),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    wait_for_event(&mut events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::GroupJoined { account_id_hex, group_id: joined_group, .. }
-                if account_id_hex == &bob_id && joined_group == &group_id
-        )
-    })
-    .await;
+    let (group_id, mut events) = create_joined_group(&runtime, "custom events", &alice, &bob).await;
+    let alice_id = alice.account.account_id_hex;
+    let bob_id = bob.account.account_id_hex;
+    let bob_label = bob.account.label;
     accept_group_invite_retrying_busy(&runtime, &bob_id, &group_id)
         .await
         .unwrap();
@@ -4273,25 +4324,8 @@ async fn app_runtime_delete_group_local_removes_projection_without_publishing_le
     };
     let (first_key_packages, _) = bob_key_packages();
 
-    let group_id = runtime
-        .create_group(
-            &alice_id,
-            "local delete",
-            std::slice::from_ref(&bob_id),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    wait_for_event(&mut events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::GroupJoined { account_id_hex, group_id: joined_group, .. }
-                if account_id_hex == &bob_id && joined_group == &group_id
-        )
-    })
-    .await;
+    let group_id = create_pair_group(&runtime, "local delete", &alice, &bob).await;
+    wait_for_group_join(&mut events, &bob_id, &group_id).await;
     accept_group_invite_retrying_busy(&runtime, &bob_id, &group_id)
         .await
         .unwrap();
@@ -4305,25 +4339,8 @@ async fn app_runtime_delete_group_local_removes_projection_without_publishing_le
     assert_eq!(replaced.len(), first_key_packages.len());
     assert_ne!(replaced, first_key_packages);
 
-    let second_group_id = runtime
-        .create_group(
-            &alice_id,
-            "second local delete",
-            std::slice::from_ref(&bob_id),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    wait_for_event(&mut events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::GroupJoined { account_id_hex, group_id: joined_group, .. }
-                if account_id_hex == &bob_id && joined_group == &second_group_id
-        )
-    })
-    .await;
+    let second_group_id = create_pair_group(&runtime, "second local delete", &alice, &bob).await;
+    wait_for_group_join(&mut events, &bob_id, &second_group_id).await;
     accept_group_invite_retrying_busy(&runtime, &bob_id, &second_group_id)
         .await
         .unwrap();
@@ -4343,19 +4360,14 @@ async fn app_runtime_delete_group_local_removes_projection_without_publishing_le
             .any(|group| group.group_id_hex == second_group_id_hex)
     );
 
-    runtime
-        .send_message(&alice_id, &group_id, b"local rows must be wiped".to_vec())
-        .await
-        .unwrap();
-    wait_for_event(&mut events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::MessageReceived(message)
-                if message.account_id_hex == bob_id
-                    && message.message.group_id == group_id
-                    && message.message.plaintext == "local rows must be wiped"
-        )
-    })
+    send_and_receive(
+        &runtime,
+        &mut events,
+        &alice_id,
+        &bob_id,
+        &group_id,
+        "local rows must be wiped",
+    )
     .await;
 
     runtime
@@ -4493,23 +4505,14 @@ async fn app_runtime_delete_group_local_removes_projection_without_publishing_le
     // A causally newer chat message is the explicit resurrection edge. It may
     // arrive in the same wall-clock second because the frontier is the engine's
     // durable ingress order, not a sender-controlled timestamp.
-    runtime
-        .send_message(
-            &alice_id,
-            &group_id,
-            b"fresh activity restores the projection".to_vec(),
-        )
-        .await
-        .unwrap();
-    wait_for_event(&mut events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::MessageReceived(message)
-                if message.account_id_hex == bob_id
-                    && message.message.group_id == group_id
-                    && message.message.plaintext == "fresh activity restores the projection"
-        )
-    })
+    send_and_receive(
+        &runtime,
+        &mut events,
+        &alice_id,
+        &bob_id,
+        &group_id,
+        "fresh activity restores the projection",
+    )
     .await;
     assert!(
         app.group(&bob_label, &group_id_hex).unwrap().is_some(),
@@ -4555,25 +4558,9 @@ async fn app_runtime_serves_member_reads_during_scheduled_convergence() {
     };
     let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
     let bob = create_network_ready_identity(&runtime, setup).await;
+    let (group_id, _events) = create_joined_group(&runtime, "scheduled reads", &alice, &bob).await;
     let alice_id = alice.account.account_id_hex;
     let bob_id = bob.account.account_id_hex;
-    let mut events = runtime.subscribe();
-    let group_id = runtime
-        .create_group(
-            &alice_id,
-            "scheduled reads",
-            std::slice::from_ref(&bob_id),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    wait_for_event(&mut events, |event| {
-        matches!(event, MarmotAppEvent::GroupJoined { account_id_hex, group_id: joined, .. }
-            if account_id_hex == &bob_id && joined == &group_id)
-    })
-    .await;
     runtime.catch_up_accounts().await.unwrap();
     let group_id_hex = hex::encode(group_id.as_slice());
     let mut group_state = runtime
@@ -4656,25 +4643,10 @@ async fn app_runtime_serves_member_reads_before_initial_catch_up_completes() {
     };
     let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
     let bob = create_network_ready_identity(&runtime, setup).await;
-    let alice_id = alice.account.account_id_hex.clone();
-    let bob_id = bob.account.account_id_hex.clone();
-    let mut events = runtime.subscribe();
-
     // Establish a real group over the relay before restarting Bob's worker.
-    let group_id = runtime
-        .create_group(&alice_id, "fast reads", std::slice::from_ref(&bob_id), None)
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    wait_for_event(&mut events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::GroupJoined { account_id_hex, group_id: joined, .. }
-                if account_id_hex == &bob_id && joined == &group_id
-        )
-    })
-    .await;
+    let (group_id, _events) = create_joined_group(&runtime, "fast reads", &alice, &bob).await;
+    let alice_id = alice.account.account_id_hex;
+    let bob_id = bob.account.account_id_hex;
 
     // Finish the existing workers' startup before arming the one-shot gate.
     // A global sync counter includes Alice and detached post-create work, and
@@ -4783,12 +4755,7 @@ async fn group_conversation_snapshot_is_internally_consistent_around_mutation() 
         .await
         .unwrap();
     let alice_id = alice.account.account_id_hex;
-    let group_id = runtime
-        .create_group(&alice_id, "before snapshot", &[], None)
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_runtime_group(&runtime, &alice_id, "before snapshot", &[]).await;
 
     let before = runtime
         .group_conversation_snapshot(&alice_id, &group_id)
@@ -4865,29 +4832,8 @@ async fn group_roster_reports_left_after_local_leave_without_worker_restart() {
     };
     let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
     let bob = create_network_ready_identity(&runtime, setup).await;
-    let alice_id = alice.account.account_id_hex.clone();
-    let bob_id = bob.account.account_id_hex.clone();
-    let mut events = runtime.subscribe();
-
-    let group_id = runtime
-        .create_group(
-            &alice_id,
-            "roster leave",
-            std::slice::from_ref(&bob_id),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    wait_for_event(&mut events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::GroupJoined { account_id_hex, group_id: joined, .. }
-                if account_id_hex == &bob_id && joined == &group_id
-        )
-    })
-    .await;
+    let (group_id, _events) = create_joined_group(&runtime, "roster leave", &alice, &bob).await;
+    let bob_id = bob.account.account_id_hex;
 
     let revision_before_leave = runtime
         .group_roster(&bob_id, &group_id)
@@ -4924,29 +4870,10 @@ async fn group_roster_reports_removed_after_admin_eviction_without_worker_restar
     };
     let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
     let bob = create_network_ready_identity(&runtime, setup).await;
-    let alice_id = alice.account.account_id_hex.clone();
-    let bob_id = bob.account.account_id_hex.clone();
-    let mut events = runtime.subscribe();
-
-    let group_id = runtime
-        .create_group(
-            &alice_id,
-            "roster eviction",
-            std::slice::from_ref(&bob_id),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    wait_for_event(&mut events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::GroupJoined { account_id_hex, group_id: joined, .. }
-                if account_id_hex == &bob_id && joined == &group_id
-        )
-    })
-    .await;
+    let (group_id, mut events) =
+        create_joined_group(&runtime, "roster eviction", &alice, &bob).await;
+    let alice_id = alice.account.account_id_hex;
+    let bob_id = bob.account.account_id_hex;
 
     let revision_before_eviction = runtime
         .group_roster(&bob_id, &group_id)
@@ -5006,17 +4933,7 @@ async fn app_runtime_schedules_audit_tracker_update_after_managed_send() {
     };
     let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
     let bob = create_network_ready_identity(&runtime, setup).await;
-    let group_id = runtime
-        .create_group(
-            &alice.account.account_id_hex,
-            "runtime audit tracker",
-            std::slice::from_ref(&bob.account.account_id_hex),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_pair_group(&runtime, "runtime audit tracker", &alice, &bob).await;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -5145,20 +5062,14 @@ async fn app_runtime_schedules_audit_tracker_update_after_inbound_welcome() {
     configure_v5_audit_tracker(&runtime, addr, "audit_inbound_secret");
     runtime.start().await.unwrap();
 
-    let group_id = runtime
-        .create_group("alice", "runtime inbound audit", &["bob".to_owned()], None)
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    wait_for_event(&mut events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::GroupJoined { account_id_hex, group_id: joined_group, .. }
-                if account_id_hex == &bob_id && joined_group == &group_id
-        )
-    })
+    let group_id = create_runtime_group(
+        &runtime,
+        "alice",
+        "runtime inbound audit",
+        &["bob".to_owned()],
+    )
     .await;
+    wait_for_group_join(&mut events, &bob_id, &group_id).await;
 
     let captured = timeout(AUDIT_TRACKER_REQUEST_TIMEOUT, rx)
         .await
@@ -5214,25 +5125,14 @@ async fn app_runtime_uploads_armed_backfill_row_without_visible_activity() {
 
     // bob's managed worker joins the group so it holds a live subscription on
     // which the undecryptable probes below are delivered.
-    let group_id = runtime
-        .create_group(
-            "alice",
-            "runtime epoch backfill arm",
-            &["bob".to_owned()],
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    wait_for_event(&mut events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::GroupJoined { account_id_hex, group_id: joined_group, .. }
-                if account_id_hex == &bob_id && joined_group == &group_id
-        )
-    })
+    let group_id = create_runtime_group(
+        &runtime,
+        "alice",
+        "runtime epoch backfill arm",
+        &["bob".to_owned()],
+    )
     .await;
+    wait_for_group_join(&mut events, &bob_id, &group_id).await;
 
     let group_id_hex = hex::encode(group_id.as_slice());
     let nostr_group_id_hex = app
@@ -5446,6 +5346,74 @@ fn assert_push_share_complete(outcome: marmot_app::PushRegistrationShareOutcome)
     );
 }
 
+fn register_and_share_fcm<'a>(
+    app: &'a MarmotApp,
+    runtime: &'a MarmotAppRuntime,
+    account: &'a str,
+    group: &'a GroupId,
+    token: &'a str,
+    server: &'a str,
+    relay: String,
+) -> BoxFuture<'a, (marmot_app::PushRegistration, String)> {
+    Box::pin(async move {
+        let registration = app
+            .upsert_push_registration(account, PushPlatform::Fcm, token, server, Some(relay))
+            .unwrap();
+        let share = runtime.share_push_registration(account).await.unwrap();
+        assert_push_share_complete(share);
+        runtime.catch_up_accounts().await.unwrap();
+        let fingerprint = marmot_app::push_token_fingerprint(
+            group.as_slice(),
+            account,
+            PushPlatform::Fcm,
+            token.as_bytes(),
+        )
+        .unwrap();
+        (registration, fingerprint)
+    })
+}
+
+fn share_wake_token<'a>(
+    app: &'a MarmotApp,
+    runtime: &'a MarmotAppRuntime,
+    alice: &'a AccountSetupResult,
+    bob: &'a AccountSetupResult,
+    group: &'a GroupId,
+    token: &'a str,
+    relay: String,
+) -> BoxFuture<'a, ()> {
+    Box::pin(async move {
+        let server = Keys::generate().public_key().to_hex();
+        let bob_id = &bob.account.account_id_hex;
+        app.set_native_push_enabled(bob_id, true).unwrap();
+        let (_, fingerprint) =
+            register_and_share_fcm(app, runtime, bob_id, group, token, &server, relay).await;
+        wait_for_group_push_registration(
+            runtime,
+            &alice.account.account_id_hex,
+            group,
+            Some(&fingerprint),
+        )
+        .await;
+    })
+}
+
+fn notification_group<'a>(
+    app: &'a MarmotApp,
+    runtime: &'a MarmotAppRuntime,
+    name: &'a str,
+    alice: &'a AccountSetupResult,
+    bob: &'a AccountSetupResult,
+) -> BoxFuture<'a, (GroupId, RuntimeNotificationsSubscription)> {
+    Box::pin(async move {
+        let group = create_pair_group(runtime, name, alice, bob).await;
+        app.set_local_notifications_enabled(&bob.account.account_id_hex, true)
+            .unwrap();
+        runtime.catch_up_accounts().await.unwrap();
+        (group, runtime.subscribe_notifications().unwrap())
+    })
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn push_token_gossip_register_replace_and_remove_lifecycle() {
     let dir = tempfile::tempdir().unwrap();
@@ -5459,44 +5427,22 @@ async fn push_token_gossip_register_replace_and_remove_lifecycle() {
     };
     let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
     let bob = create_network_ready_identity(&runtime, setup).await;
-    let group_id = runtime
-        .create_group(
-            &alice.account.account_id_hex,
-            "push lifecycle",
-            std::slice::from_ref(&bob.account.account_id_hex),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_pair_group(&runtime, "push lifecycle", &alice, &bob).await;
     wait_for_push_group_member(&app, &bob.account.label, &group_id).await;
     let server_pubkey = nostr::prelude::Keys::generate().public_key().to_hex();
 
     app.set_native_push_enabled(&bob.account.account_id_hex, true)
         .unwrap();
-    let first = app
-        .upsert_push_registration(
-            &bob.account.account_id_hex,
-            PushPlatform::Fcm,
-            "first-fcm-token",
-            &server_pubkey,
-            Some(url.clone()),
-        )
-        .unwrap();
-    let share = runtime
-        .share_push_registration(&bob.account.account_id_hex)
-        .await
-        .unwrap();
-    assert_push_share_complete(share);
-    runtime.catch_up_accounts().await.unwrap();
-    let first_group_fp = marmot_app::push_token_fingerprint(
-        group_id.as_slice(),
+    let (first, first_group_fp) = register_and_share_fcm(
+        &app,
+        &runtime,
         &bob.account.account_id_hex,
-        PushPlatform::Fcm,
-        b"first-fcm-token",
+        &group_id,
+        "first-fcm-token",
+        &server_pubkey,
+        url.clone(),
     )
-    .unwrap();
+    .await;
     assert_ne!(first_group_fp, first.token_fingerprint);
     let alice_view = wait_for_group_push_registration(
         &runtime,
@@ -5508,28 +5454,16 @@ async fn push_token_gossip_register_replace_and_remove_lifecycle() {
     assert_eq!(alice_view.active_token_count, 1);
     assert_eq!(alice_view.tokens[0].token_fingerprint, first_group_fp);
 
-    let second = app
-        .upsert_push_registration(
-            &bob.account.account_id_hex,
-            PushPlatform::Fcm,
-            "second-fcm-token",
-            &server_pubkey,
-            Some(url),
-        )
-        .unwrap();
-    let share = runtime
-        .share_push_registration(&bob.account.account_id_hex)
-        .await
-        .unwrap();
-    assert_push_share_complete(share);
-    runtime.catch_up_accounts().await.unwrap();
-    let second_group_fp = marmot_app::push_token_fingerprint(
-        group_id.as_slice(),
+    let (second, second_group_fp) = register_and_share_fcm(
+        &app,
+        &runtime,
         &bob.account.account_id_hex,
-        PushPlatform::Fcm,
-        b"second-fcm-token",
+        &group_id,
+        "second-fcm-token",
+        &server_pubkey,
+        url,
     )
-    .unwrap();
+    .await;
     assert_ne!(second_group_fp, second.token_fingerprint);
     let alice_view = wait_for_group_push_registration(
         &runtime,
@@ -5622,17 +5556,7 @@ async fn push_registration_before_join_is_automatically_shared_without_catch_up(
         "the pre-group no-op must not claim that a token was published"
     );
 
-    let group = runtime
-        .create_group(
-            &alice.account.account_id_hex,
-            "automatic push after join",
-            std::slice::from_ref(&bob.account.account_id_hex),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group = create_pair_group(&runtime, "automatic push after join", &alice, &bob).await;
     // No host retry/share/catch-up follows creation: the worker-owned receive
     // tail must discover and drain the new group's durable push outbox itself.
     wait_for_push_group_member(&app, &bob.account.label, &group).await;
@@ -5731,17 +5655,7 @@ async fn removed_member_triggers_local_push_token_cleanup() {
         )
         .unwrap();
     }
-    let group_id = runtime
-        .create_group(
-            &alice.account.account_id_hex,
-            "removal cleanup",
-            std::slice::from_ref(&bob.account.account_id_hex),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_pair_group(&runtime, "removal cleanup", &alice, &bob).await;
     // Bob's token reaches Alice before Carol is added, so only Bob's re-share
     // after the add can bring it to Carol (mdk#2604).
     wait_for_member_push_token(
@@ -5751,16 +5665,13 @@ async fn removed_member_triggers_local_push_token_cleanup() {
         &bob.account.account_id_hex,
     )
     .await;
-    runtime
-        .invite_members(
-            &alice.account.account_id_hex,
-            &group_id,
-            std::slice::from_ref(&carol.account.account_id_hex),
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    invite_member(
+        &runtime,
+        &alice.account.account_id_hex,
+        &group_id,
+        &carol.account.account_id_hex,
+    )
+    .await;
     wait_for_member_push_token(
         &runtime,
         &carol.account.account_id_hex,
@@ -5879,24 +5790,9 @@ async fn push_debug_info_reads_real_leaves_after_a_removal() {
         .unwrap();
     }
     // Bob joins in the founding Commit (leaf 1) and Carol after him (leaf 2).
-    let group_id = runtime
-        .create_group(
-            alice_id,
-            "leaf positions",
-            std::slice::from_ref(bob_id),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_pair_group(&runtime, "leaf positions", &alice, &bob).await;
     wait_for_member_push_token(&runtime, alice_id, &group_id, bob_id).await;
-    runtime
-        .invite_members(alice_id, &group_id, std::slice::from_ref(carol_id))
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    invite_member(&runtime, alice_id, &group_id, carol_id).await;
     wait_for_member_push_token(&runtime, carol_id, &group_id, bob_id).await;
     wait_for_member_push_token(&runtime, carol_id, &group_id, carol_id).await;
     wait_for_member_push_token(&runtime, alice_id, &group_id, carol_id).await;
@@ -5948,22 +5844,8 @@ async fn eviction_projects_removed_from_group_notification() {
     };
     let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
     let bob = create_network_ready_identity(&runtime, setup).await;
-    let group_id = runtime
-        .create_group(
-            &alice.account.account_id_hex,
-            "eviction notify",
-            std::slice::from_ref(&bob.account.account_id_hex),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    app.set_local_notifications_enabled(&bob.account.account_id_hex, true)
-        .unwrap();
-    runtime.catch_up_accounts().await.unwrap();
-
-    let mut subscription = runtime.subscribe_notifications().unwrap();
+    let (group_id, mut subscription) =
+        notification_group(&app, &runtime, "eviction notify", &alice, &bob).await;
     let bob_id = bob.account.account_id_hex.clone();
     runtime
         .remove_members(
@@ -6002,22 +5884,8 @@ async fn admin_grant_projects_made_admin_notification() {
     };
     let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
     let bob = create_network_ready_identity(&runtime, setup).await;
-    let group_id = runtime
-        .create_group(
-            &alice.account.account_id_hex,
-            "admin notify",
-            std::slice::from_ref(&bob.account.account_id_hex),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    app.set_local_notifications_enabled(&bob.account.account_id_hex, true)
-        .unwrap();
-    runtime.catch_up_accounts().await.unwrap();
-
-    let mut subscription = runtime.subscribe_notifications().unwrap();
+    let (group_id, mut subscription) =
+        notification_group(&app, &runtime, "admin notify", &alice, &bob).await;
     let bob_id = bob.account.account_id_hex.clone();
     runtime
         .promote_admin(&alice.account.account_id_hex, &group_id, &bob_id)
@@ -6047,22 +5915,8 @@ async fn admin_revoke_projects_removed_as_admin_notification() {
     };
     let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
     let bob = create_network_ready_identity(&runtime, setup).await;
-    let group_id = runtime
-        .create_group(
-            &alice.account.account_id_hex,
-            "admin revoke notify",
-            std::slice::from_ref(&bob.account.account_id_hex),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    app.set_local_notifications_enabled(&bob.account.account_id_hex, true)
-        .unwrap();
-    runtime.catch_up_accounts().await.unwrap();
-
-    let mut subscription = runtime.subscribe_notifications().unwrap();
+    let (group_id, mut subscription) =
+        notification_group(&app, &runtime, "admin revoke notify", &alice, &bob).await;
     let bob_id = bob.account.account_id_hex.clone();
     runtime
         .promote_admin(&alice.account.account_id_hex, &group_id, &bob_id)
@@ -6109,52 +5963,26 @@ async fn remove_members_sends_context_free_wake_from_snapshotted_tokens() {
     let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
     let bob = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
     let carol = create_network_ready_identity(&runtime, setup).await;
-    let group_id = runtime
-        .create_group(
-            &alice.account.account_id_hex,
-            "eviction wake",
-            &[
-                bob.account.account_id_hex.clone(),
-                carol.account.account_id_hex.clone(),
-            ],
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    wait_for_push_group_member(&app, &bob.account.label, &group_id).await;
-    wait_for_push_group_member(&app, &carol.account.label, &group_id).await;
-    let server_pubkey = nostr::prelude::Keys::generate().public_key().to_hex();
-    app.set_native_push_enabled(&bob.account.account_id_hex, true)
-        .unwrap();
-    let _registration = app
-        .upsert_push_registration(
-            &bob.account.account_id_hex,
-            PushPlatform::Fcm,
-            "bob-wake-token",
-            &server_pubkey,
-            Some(url.clone()),
-        )
-        .unwrap();
-    let share = runtime
-        .share_push_registration(&bob.account.account_id_hex)
-        .await
-        .unwrap();
-    assert_push_share_complete(share);
-    runtime.catch_up_accounts().await.unwrap();
-    let expected_group_fp = marmot_app::push_token_fingerprint(
-        group_id.as_slice(),
-        &bob.account.account_id_hex,
-        PushPlatform::Fcm,
-        b"bob-wake-token",
-    )
-    .unwrap();
-    wait_for_group_push_registration(
+    let group_id = create_runtime_group(
         &runtime,
         &alice.account.account_id_hex,
+        "eviction wake",
+        &[
+            bob.account.account_id_hex.clone(),
+            carol.account.account_id_hex.clone(),
+        ],
+    )
+    .await;
+    wait_for_push_group_member(&app, &bob.account.label, &group_id).await;
+    wait_for_push_group_member(&app, &carol.account.label, &group_id).await;
+    share_wake_token(
+        &app,
+        &runtime,
+        &alice,
+        &bob,
         &group_id,
-        Some(&expected_group_fp),
+        "bob-wake-token",
+        url,
     )
     .await;
 
@@ -6199,48 +6027,16 @@ async fn remove_members_succeeds_when_wake_publish_fails() {
     };
     let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
     let bob = create_network_ready_identity(&runtime, setup).await;
-    let group_id = runtime
-        .create_group(
-            &alice.account.account_id_hex,
-            "wake failure",
-            std::slice::from_ref(&bob.account.account_id_hex),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_pair_group(&runtime, "wake failure", &alice, &bob).await;
     wait_for_push_group_member(&app, &bob.account.label, &group_id).await;
-    let server_pubkey = nostr::prelude::Keys::generate().public_key().to_hex();
-    app.set_native_push_enabled(&bob.account.account_id_hex, true)
-        .unwrap();
-    let _registration = app
-        .upsert_push_registration(
-            &bob.account.account_id_hex,
-            PushPlatform::Fcm,
-            "failing-wake-token",
-            &server_pubkey,
-            Some("not-a-relay-url".to_owned()),
-        )
-        .unwrap();
-    let share = runtime
-        .share_push_registration(&bob.account.account_id_hex)
-        .await
-        .unwrap();
-    assert_push_share_complete(share);
-    runtime.catch_up_accounts().await.unwrap();
-    let expected_group_fp = marmot_app::push_token_fingerprint(
-        group_id.as_slice(),
-        &bob.account.account_id_hex,
-        PushPlatform::Fcm,
-        b"failing-wake-token",
-    )
-    .unwrap();
-    wait_for_group_push_registration(
+    share_wake_token(
+        &app,
         &runtime,
-        &alice.account.account_id_hex,
+        &alice,
+        &bob,
         &group_id,
-        Some(&expected_group_fp),
+        "failing-wake-token",
+        "not-a-relay-url".to_owned(),
     )
     .await;
 
@@ -6270,17 +6066,7 @@ async fn unauthorized_remove_and_self_demotion_send_no_wake() {
     };
     let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
     let bob = create_network_ready_identity(&runtime, setup).await;
-    let group_id = runtime
-        .create_group(
-            &alice.account.account_id_hex,
-            "no wake",
-            std::slice::from_ref(&bob.account.account_id_hex),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_pair_group(&runtime, "no wake", &alice, &bob).await;
     wait_for_push_group_member(&app, &bob.account.label, &group_id).await;
     let wraps_before = gate.count();
     let unauthorized = runtime
@@ -6300,36 +6086,14 @@ async fn unauthorized_remove_and_self_demotion_send_no_wake() {
         "unauthorized removal must not publish a wake"
     );
 
-    let server_pubkey = nostr::prelude::Keys::generate().public_key().to_hex();
-    app.set_native_push_enabled(&bob.account.account_id_hex, true)
-        .unwrap();
-    let _registration = app
-        .upsert_push_registration(
-            &bob.account.account_id_hex,
-            PushPlatform::Fcm,
-            "bob-admin-token",
-            &server_pubkey,
-            Some(url.clone()),
-        )
-        .unwrap();
-    let share = runtime
-        .share_push_registration(&bob.account.account_id_hex)
-        .await
-        .unwrap();
-    assert_push_share_complete(share);
-    runtime.catch_up_accounts().await.unwrap();
-    let expected_group_fp = marmot_app::push_token_fingerprint(
-        group_id.as_slice(),
-        &bob.account.account_id_hex,
-        PushPlatform::Fcm,
-        b"bob-admin-token",
-    )
-    .unwrap();
-    wait_for_group_push_registration(
+    share_wake_token(
+        &app,
         &runtime,
-        &alice.account.account_id_hex,
+        &alice,
+        &bob,
         &group_id,
-        Some(&expected_group_fp),
+        "bob-admin-token",
+        url,
     )
     .await;
 
@@ -6378,17 +6142,13 @@ async fn live_muted_chat_notifies_direct_mentions_but_not_ordinary_messages() {
     let bob = create_network_ready_identity(&runtime, setup).await;
     let alice_id = alice.account.account_id_hex;
     let bob_id = bob.account.account_id_hex;
-    let group_id = runtime
-        .create_group(
-            &alice_id,
-            "muted mention",
-            std::slice::from_ref(&bob_id),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_runtime_group(
+        &runtime,
+        &alice_id,
+        "muted mention",
+        std::slice::from_ref(&bob_id),
+    )
+    .await;
     // The create's Welcome wave runs beside the worker (mdk#3466): wait for
     // it to publish before Bob catches up, so his join notification comes
     // before the subscription.
@@ -6528,17 +6288,7 @@ async fn concurrent_wake_collection_and_foreground_subscription_share_notificati
     };
     let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
     let bob = create_network_ready_identity(&runtime, setup).await;
-    let group_id = runtime
-        .create_group(
-            &alice.account.account_id_hex,
-            "concurrent wake",
-            std::slice::from_ref(&bob.account.account_id_hex),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_pair_group(&runtime, "concurrent wake", &alice, &bob).await;
     // The create's Welcome wave runs beside the worker (mdk#3466): wait for
     // it to publish before Bob catches up and mutes the chat.
     timeout(Duration::from_secs(10), runtime.drain_in_flight_work())
@@ -6644,17 +6394,7 @@ async fn message_send_succeeds_when_notification_trigger_publish_fails() {
     };
     let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
     let bob = create_network_ready_identity(&runtime, setup).await;
-    let group_id = runtime
-        .create_group(
-            &alice.account.account_id_hex,
-            "push failure",
-            std::slice::from_ref(&bob.account.account_id_hex),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_pair_group(&runtime, "push failure", &alice, &bob).await;
     let server_pubkey = nostr::prelude::Keys::generate().public_key().to_hex();
 
     app.set_native_push_enabled(&bob.account.account_id_hex, true)
@@ -6695,46 +6435,20 @@ async fn overlapping_reciprocal_invites_deliver_both_incoming_welcomes() {
     let (alice, bob) = create_pair(&runtime, &url).await;
     let alice_id = alice.account.account_id_hex.clone();
     let bob_id = bob.account.account_id_hex.clone();
-    let alice_group = runtime
-        .create_group(&alice_id, "alice reciprocal invite", &[], None)
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    let bob_group = runtime
-        .create_group(&bob_id, "bob reciprocal invite", &[], None)
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let alice_group =
+        create_runtime_group(&runtime, &alice_id, "alice reciprocal invite", &[]).await;
+    let bob_group = create_runtime_group(&runtime, &bob_id, "bob reciprocal invite", &[]).await;
     let mut alice_events = runtime.subscribe();
     let mut bob_events = runtime.subscribe();
 
     gate.arm(2);
-    let alice_runtime = runtime.clone();
-    let alice_group_for_invite = alice_group.clone();
-    let bob_id_for_invite = bob_id.clone();
-    let alice_invite = tokio::spawn(async move {
-        alice_runtime
-            .invite_members(
-                &alice_id,
-                &alice_group_for_invite,
-                std::slice::from_ref(&bob_id_for_invite),
-            )
-            .await
-    });
-    let bob_runtime = runtime.clone();
-    let bob_group_for_invite = bob_group.clone();
-    let alice_id_for_invite = alice.account.account_id_hex.clone();
-    let bob_invite = tokio::spawn(async move {
-        bob_runtime
-            .invite_members(
-                &bob_id,
-                &bob_group_for_invite,
-                std::slice::from_ref(&alice_id_for_invite),
-            )
-            .await
-    });
+    let alice_invite = spawn_invite(&runtime, alice_id, &alice_group, bob_id.clone());
+    let bob_invite = spawn_invite(
+        &runtime,
+        bob_id,
+        &bob_group,
+        alice.account.account_id_hex.clone(),
+    );
     timeout(Duration::from_secs(10), gate.wait_for_blocked(2))
         .await
         .expect("both reciprocal invites should overlap at commit publication");
@@ -6748,22 +6462,8 @@ async fn overlapping_reciprocal_invites_deliver_both_incoming_welcomes() {
         .expect("bob invite task should not panic")
         .expect("bob invite should succeed");
 
-    wait_for_event(&mut alice_events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::GroupJoined { account_id_hex, group_id, .. }
-                if account_id_hex == &alice.account.account_id_hex && group_id == &bob_group
-        )
-    })
-    .await;
-    wait_for_event(&mut bob_events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::GroupJoined { account_id_hex, group_id, .. }
-                if account_id_hex == &bob.account.account_id_hex && group_id == &alice_group
-        )
-    })
-    .await;
+    wait_for_group_join(&mut alice_events, &alice.account.account_id_hex, &bob_group).await;
+    wait_for_group_join(&mut bob_events, &bob.account.account_id_hex, &alice_group).await;
 
     runtime.shutdown().await;
 }
@@ -6777,33 +6477,12 @@ async fn successful_invite_delivers_while_overlapping_invite_fails() {
     let missing_key_package_member = nostr::prelude::Keys::generate().public_key().to_hex();
     let alice_id = alice.account.account_id_hex.clone();
     let bob_id = bob.account.account_id_hex.clone();
-    let alice_group = runtime
-        .create_group(&alice_id, "successful overlap", &[], None)
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    let bob_group = runtime
-        .create_group(&bob_id, "failed overlap", &[], None)
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let alice_group = create_runtime_group(&runtime, &alice_id, "successful overlap", &[]).await;
+    let bob_group = create_runtime_group(&runtime, &bob_id, "failed overlap", &[]).await;
     let mut bob_events = runtime.subscribe();
 
     gate.arm(1);
-    let alice_runtime = runtime.clone();
-    let alice_group_for_invite = alice_group.clone();
-    let bob_id_for_invite = bob_id.clone();
-    let successful_invite = tokio::spawn(async move {
-        alice_runtime
-            .invite_members(
-                &alice_id,
-                &alice_group_for_invite,
-                std::slice::from_ref(&bob_id_for_invite),
-            )
-            .await
-    });
+    let successful_invite = spawn_invite(&runtime, alice_id, &alice_group, bob_id.clone());
     timeout(Duration::from_secs(10), gate.wait_for_blocked(1))
         .await
         .expect("successful invite should remain in flight at commit publication");
@@ -6829,14 +6508,7 @@ async fn successful_invite_delivers_while_overlapping_invite_fails() {
         .expect("successful invite task should not panic")
         .expect("alice invite should succeed");
 
-    wait_for_event(&mut bob_events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::GroupJoined { account_id_hex, group_id, .. }
-                if account_id_hex == &bob.account.account_id_hex && group_id == &alice_group
-        )
-    })
-    .await;
+    wait_for_group_join(&mut bob_events, &bob.account.account_id_hex, &alice_group).await;
 
     runtime.shutdown().await;
 }
@@ -6854,29 +6526,8 @@ async fn app_runtime_marks_welcome_joined_groups_pending_until_accepted() {
     };
     let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
     let bob = create_network_ready_identity(&runtime, setup).await;
-    let bob_id = bob.account.account_id_hex.clone();
-    let bob_label = bob.account.label.clone();
-    let mut events = runtime.subscribe();
-
-    let group_id = runtime
-        .create_group(
-            &alice.account.account_id_hex,
-            "pending invite",
-            std::slice::from_ref(&bob.account.account_id_hex),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    wait_for_event(&mut events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::GroupJoined { account_id_hex, group_id: joined_group, .. }
-                if account_id_hex == &bob_id && joined_group == &group_id
-        )
-    })
-    .await;
+    let (group_id, _events) = create_joined_group(&runtime, "pending invite", &alice, &bob).await;
+    let bob_label = bob.account.label;
 
     let group_id_hex = hex::encode(group_id.as_slice());
     let pending = app.group(&bob_label, &group_id_hex).unwrap().unwrap();
@@ -6952,31 +6603,12 @@ async fn app_runtime_readd_after_remove_resurfaces_removed_member_group() {
     };
     let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
     let bob = create_network_ready_identity(&runtime, setup).await;
-    let alice_id = alice.account.account_id_hex.clone();
-    let bob_id = bob.account.account_id_hex.clone();
-    let alice_label = alice.account.label.clone();
-    let bob_label = bob.account.label.clone();
-    let mut events = runtime.subscribe();
-
-    let group_id = runtime
-        .create_group(
-            &alice_id,
-            "readd after remove",
-            std::slice::from_ref(&bob_id),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    wait_for_event(&mut events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::GroupJoined { account_id_hex, group_id: joined_group, .. }
-                if account_id_hex == &bob_id && joined_group == &group_id
-        )
-    })
-    .await;
+    let (group_id, mut events) =
+        create_joined_group(&runtime, "readd after remove", &alice, &bob).await;
+    let alice_id = alice.account.account_id_hex;
+    let bob_id = bob.account.account_id_hex;
+    let alice_label = alice.account.label;
+    let bob_label = bob.account.label;
 
     let group_id_hex = hex::encode(group_id.as_slice());
     let first_pending = app.group(&bob_label, &group_id_hex).unwrap().unwrap();
@@ -7094,20 +6726,8 @@ async fn app_runtime_readd_after_remove_resurfaces_removed_member_group() {
         .expect("restart must publish a fresh key package before a genuine re-invite");
     let mut events = runtime.subscribe();
 
-    runtime
-        .invite_members(&alice_id, &group_id, std::slice::from_ref(&bob_id))
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    wait_for_event(&mut events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::GroupJoined { account_id_hex, group_id: joined_group, .. }
-                if account_id_hex == &bob_id && joined_group == &group_id
-        )
-    })
-    .await;
+    invite_member(&runtime, &alice_id, &group_id, &bob_id).await;
+    wait_for_group_join(&mut events, &bob_id, &group_id).await;
 
     let readded = app.group(&bob_label, &group_id_hex).unwrap().unwrap();
     assert!(readded.pending_confirmation);
@@ -7162,19 +6782,14 @@ async fn app_runtime_readd_after_remove_resurfaces_removed_member_group() {
     assert_eq!(accepted.self_membership, SelfMembership::Member);
     assert!(!accepted.pending_confirmation);
     assert!(!accepted.archived);
-    runtime
-        .send_message(&bob_id, &group_id, b"hello after re-add".to_vec())
-        .await
-        .unwrap();
-    wait_for_event(&mut events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::MessageReceived(message)
-                if message.account_id_hex == alice_id
-                    && message.message.group_id == group_id
-                    && message.message.plaintext == "hello after re-add"
-        )
-    })
+    send_and_receive(
+        &runtime,
+        &mut events,
+        &bob_id,
+        &alice_id,
+        &group_id,
+        "hello after re-add",
+    )
     .await;
 
     runtime.shutdown().await;
@@ -7222,36 +6837,17 @@ async fn app_runtime_archive_survives_subsequent_inbound_delivery() {
     };
     let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
     let bob = create_network_ready_identity(&runtime, setup).await;
-    let bob_id = bob.account.account_id_hex.clone();
-    let bob_label = bob.account.label.clone();
-    let mut events = runtime.subscribe();
-
-    let group_id = runtime
-        .create_group(
-            &alice.account.account_id_hex,
-            "archive persistence",
-            std::slice::from_ref(&bob.account.account_id_hex),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    wait_for_event(&mut events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::GroupJoined { account_id_hex, group_id: joined_group, .. }
-                if account_id_hex == &bob_id && joined_group == &group_id
-        )
-    })
-    .await;
+    let (group_id, mut events) =
+        create_joined_group(&runtime, "archive persistence", &alice, &bob).await;
+    let bob_id = bob.account.account_id_hex;
+    let bob_label = bob.account.label;
 
     let group_id_hex = hex::encode(group_id.as_slice());
 
     // Bob archives the chat. This must update the worker's authoritative
     // in-memory state, not just the database.
     let archived = runtime
-        .set_group_archived(&bob.account.account_id_hex, &group_id_hex, true)
+        .set_group_archived(&bob_id, &group_id_hex, true)
         .await
         .unwrap();
     assert!(archived.archived);
@@ -7265,23 +6861,14 @@ async fn app_runtime_archive_survives_subsequent_inbound_delivery() {
     // A subsequent inbound delivery causes Bob's worker to re-persist its
     // in-memory snapshot via `save_state`. Before the fix, the stale snapshot
     // (archived = false) would clobber the archive flag.
-    runtime
-        .send_message(
-            &alice.account.account_id_hex,
-            &group_id,
-            b"delivery after archive".to_vec(),
-        )
-        .await
-        .unwrap();
-    wait_for_event(&mut events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::MessageReceived(message)
-                if message.account_id_hex == bob_id
-                    && message.message.group_id == group_id
-                    && message.message.plaintext == "delivery after archive"
-        )
-    })
+    send_and_receive(
+        &runtime,
+        &mut events,
+        &alice.account.account_id_hex,
+        &bob_id,
+        &group_id,
+        "delivery after archive",
+    )
     .await;
 
     // The archive flag must survive the delivery.
@@ -7322,33 +6909,13 @@ async fn app_runtime_archive_does_not_direct_write_when_worker_unavailable() {
     };
     let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
     let bob = create_network_ready_identity(&runtime, setup).await;
-    let bob_id = bob.account.account_id_hex.clone();
-    let bob_label = bob.account.label.clone();
     assert!(
         bob.account.local_signing,
         "this regression requires a local-signing account that owns a worker"
     );
-    let mut events = runtime.subscribe();
-
-    let group_id = runtime
-        .create_group(
-            &alice.account.account_id_hex,
-            "archive bypass guard",
-            std::slice::from_ref(&bob.account.account_id_hex),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    wait_for_event(&mut events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::GroupJoined { account_id_hex, group_id: joined_group, .. }
-                if account_id_hex == &bob_id && joined_group == &group_id
-        )
-    })
-    .await;
+    let (group_id, _events) =
+        create_joined_group(&runtime, "archive bypass guard", &alice, &bob).await;
+    let bob_label = bob.account.label;
 
     let group_id_hex = hex::encode(group_id.as_slice());
     assert!(
@@ -7629,36 +7196,17 @@ async fn app_runtime_declines_pending_invite_by_leaving_and_archiving() {
     };
     let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
     let bob = create_network_ready_identity(&runtime, setup).await;
-    let bob_id = bob.account.account_id_hex.clone();
-    let bob_label = bob.account.label.clone();
-    let mut events = runtime.subscribe();
-
-    let group_id = runtime
-        .create_group(
-            &alice.account.account_id_hex,
-            "declined invite",
-            std::slice::from_ref(&bob.account.account_id_hex),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    wait_for_event(&mut events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::GroupJoined { account_id_hex, group_id: joined_group, .. }
-                if account_id_hex == &bob_id && joined_group == &group_id
-        )
-    })
-    .await;
+    let (group_id, mut events) =
+        create_joined_group(&runtime, "declined invite", &alice, &bob).await;
+    let bob_id = bob.account.account_id_hex;
+    let bob_label = bob.account.label;
 
     let group_id_hex = hex::encode(group_id.as_slice());
     let pending = app.group(&bob_label, &group_id_hex).unwrap().unwrap();
     assert!(pending.pending_confirmation);
 
     let declined = runtime
-        .decline_group_invite(&bob.account.account_id_hex, &group_id)
+        .decline_group_invite(&bob_id, &group_id)
         .await
         .unwrap();
     assert_eq!(declined.summary.published, 1);
@@ -7737,43 +7285,18 @@ async fn app_runtime_emits_live_messages_for_local_accounts_without_manual_sync(
     let mut events = runtime.subscribe();
     runtime.start().await.unwrap();
 
-    let group_id = runtime
-        .create_group("alice", "live", &["bob".to_owned()], None)
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    wait_for_event(&mut events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::GroupJoined { account_id_hex, group_id: joined_group, .. }
-                if account_id_hex == &bob_id && joined_group == &group_id
-        )
-    })
-    .await;
+    let group_id = create_runtime_group(&runtime, "alice", "live", &["bob".to_owned()]).await;
+    wait_for_group_join(&mut events, &bob_id, &group_id).await;
 
-    runtime
-        .send_message(
-            "alice",
-            &group_id,
-            b"hello through the app runtime".to_vec(),
-        )
-        .await
-        .unwrap();
-    let received = wait_for_event(&mut events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::MessageReceived(message)
-                if message.account_id_hex == bob_id
-                    && message.message.group_id == group_id
-                    && message.message.plaintext == "hello through the app runtime"
-        )
-    })
+    let received = send_and_receive(
+        &runtime,
+        &mut events,
+        "alice",
+        &bob_id,
+        &group_id,
+        "hello through the app runtime",
+    )
     .await;
-
-    let MarmotAppEvent::MessageReceived(received) = received else {
-        unreachable!()
-    };
     let group_hex = hex::encode(group_id.as_slice());
     let stored = runtime
         .message_by_id(
@@ -7818,20 +7341,8 @@ async fn app_runtime_carries_agent_items_and_requests() {
     let runtime = MarmotAppRuntime::new(app.clone());
     let mut events = runtime.subscribe();
     runtime.start().await.unwrap();
-    let group_id = runtime
-        .create_group("alice", "agent", &["bob".to_owned()], None)
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    wait_for_event(&mut events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::GroupJoined { account_id_hex, group_id: joined_group, .. }
-                if account_id_hex == &bob_id && joined_group == &group_id
-        )
-    })
-    .await;
+    let group_id = create_runtime_group(&runtime, "alice", "agent", &["bob".to_owned()]).await;
+    wait_for_group_join(&mut events, &bob_id, &group_id).await;
     let group_hex = hex::encode(group_id.as_slice());
     let tag = |parts: &[&str]| {
         parts
@@ -8130,52 +7641,24 @@ async fn app_runtime_message_subscription_returns_snapshot_then_live_updates() {
     };
     let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
     let bob = create_network_ready_identity(&runtime, setup).await;
-    let bob_id = bob.account.account_id_hex.clone();
-    let mut events = runtime.subscribe();
+    let (group_id, mut events) =
+        create_joined_group(&runtime, "message subscriptions", &alice, &bob).await;
+    let bob_id = bob.account.account_id_hex;
 
-    let group_id = runtime
-        .create_group(
-            &alice.account.account_id_hex,
-            "message subscriptions",
-            std::slice::from_ref(&bob.account.account_id_hex),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    wait_for_event(&mut events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::GroupJoined { account_id_hex, group_id: joined_group, .. }
-                if account_id_hex == &bob_id && joined_group == &group_id
-        )
-    })
-    .await;
-
-    runtime
-        .send_message(
-            &alice.account.account_id_hex,
-            &group_id,
-            b"already projected".to_vec(),
-        )
-        .await
-        .unwrap();
-    wait_for_event(&mut events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::MessageReceived(message)
-                if message.account_id_hex == bob_id
-                    && message.message.group_id == group_id
-                    && message.message.plaintext == "already projected"
-        )
-    })
+    send_and_receive(
+        &runtime,
+        &mut events,
+        &alice.account.account_id_hex,
+        &bob_id,
+        &group_id,
+        "already projected",
+    )
     .await;
 
     let group_id_hex = hex::encode(group_id.as_slice());
     let mut subscription = runtime
         .subscribe_messages(
-            &bob.account.account_id_hex,
+            &bob_id,
             AppMessageQuery {
                 group_id_hex: Some(group_id_hex),
                 kinds: None,
@@ -8222,34 +7705,15 @@ async fn app_runtime_message_subscription_kinds_filter_applies_to_live_updates()
     };
     let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
     let bob = create_network_ready_identity(&runtime, setup).await;
-    let bob_id = bob.account.account_id_hex.clone();
-    let mut events = runtime.subscribe();
-
-    let group_id = runtime
-        .create_group(
-            &alice.account.account_id_hex,
-            "kind-filtered subscription",
-            std::slice::from_ref(&bob.account.account_id_hex),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    wait_for_event(&mut events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::GroupJoined { account_id_hex, group_id: joined_group, .. }
-                if account_id_hex == &bob_id && joined_group == &group_id
-        )
-    })
-    .await;
+    let (group_id, mut events) =
+        create_joined_group(&runtime, "kind-filtered subscription", &alice, &bob).await;
+    let bob_id = bob.account.account_id_hex;
 
     const CUSTOM_KIND: u64 = 30100;
     let group_id_hex = hex::encode(group_id.as_slice());
     let mut subscription = runtime
         .subscribe_messages(
-            &bob.account.account_id_hex,
+            &bob_id,
             AppMessageQuery {
                 group_id_hex: Some(group_id_hex),
                 kinds: Some(vec![CUSTOM_KIND]),
@@ -8262,23 +7726,14 @@ async fn app_runtime_message_subscription_kinds_filter_applies_to_live_updates()
 
     // A chat message (kind 9) does not match the filter and must not reach
     // the subscriber.
-    runtime
-        .send_message(
-            &alice.account.account_id_hex,
-            &group_id,
-            b"filtered out chat".to_vec(),
-        )
-        .await
-        .unwrap();
-    wait_for_event(&mut events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::MessageReceived(message)
-                if message.account_id_hex == bob_id
-                    && message.message.group_id == group_id
-                    && message.message.plaintext == "filtered out chat"
-        )
-    })
+    send_and_receive(
+        &runtime,
+        &mut events,
+        &alice.account.account_id_hex,
+        &bob_id,
+        &group_id,
+        "filtered out chat",
+    )
     .await;
 
     runtime
@@ -8420,17 +7875,7 @@ async fn app_runtime_chat_and_group_state_subscriptions_stream_projection_update
         .unwrap();
     assert!(bob_chats.snapshot.is_empty());
 
-    let group_id = runtime
-        .create_group(
-            &alice.account.account_id_hex,
-            "runtime chats",
-            std::slice::from_ref(&bob.account.account_id_hex),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_pair_group(&runtime, "runtime chats", &alice, &bob).await;
     let group_id_hex = hex::encode(group_id.as_slice());
     let chat = wait_for_chat_update(&mut bob_chats, |chat| chat.group_id_hex == group_id_hex).await;
     assert_eq!(chat.profile.name, "runtime chats");
@@ -8630,17 +8075,7 @@ async fn app_runtime_timeline_subscription_reopen_keeps_local_sent_message() {
     let bob = create_network_ready_identity(&runtime, setup).await;
     let alice_id = alice.account.account_id_hex.clone();
 
-    let group_id = runtime
-        .create_group(
-            &alice_id,
-            "runtime timeline",
-            std::slice::from_ref(&bob.account.account_id_hex),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_pair_group(&runtime, "runtime timeline", &alice, &bob).await;
     let group_id_hex = hex::encode(group_id.as_slice());
     let query = TimelineMessageQuery {
         group_id_hex: Some(group_id_hex.clone()),
@@ -8703,17 +8138,7 @@ async fn app_runtime_timeline_subscription_paginates_backwards_through_real_stor
     let bob = create_network_ready_identity(&runtime, setup).await;
     let alice_id = alice.account.account_id_hex.clone();
 
-    let group_id = runtime
-        .create_group(
-            &alice_id,
-            "runtime pagination",
-            std::slice::from_ref(&bob.account.account_id_hex),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_pair_group(&runtime, "runtime pagination", &alice, &bob).await;
     let group_id_hex = hex::encode(group_id.as_slice());
 
     // Five messages, oldest to newest. (Intra-second `timeline_at` ties are
@@ -8897,20 +8322,9 @@ async fn accepted_disband_finishes_for_both_members_without_followup_commands() 
     };
     let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
     let bob = create_network_ready_identity(&runtime, setup).await;
+    let (group_id, _events) = create_joined_group(&runtime, "closure", &alice, &bob).await;
     let alice_id = alice.account.account_id_hex;
     let bob_id = bob.account.account_id_hex;
-    let mut events = runtime.subscribe();
-    let group_id = runtime
-        .create_group(&alice_id, "closure", std::slice::from_ref(&bob_id), None)
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    wait_for_event(&mut events, |event| {
-        matches!(event, MarmotAppEvent::GroupJoined { account_id_hex, group_id: joined, .. }
-            if account_id_hex == &bob_id && joined == &group_id)
-    })
-    .await;
     runtime.catch_up_accounts().await.unwrap();
     let group_id_hex = hex::encode(group_id.as_slice());
     let mut alice_state = runtime
@@ -8983,12 +8397,7 @@ async fn relay_app_runtime_exchanges_messages_without_lab() {
     bob.publish_key_package().await.unwrap();
 
     let mut alice = app.client("alice").await.unwrap();
-    let group_id = alice
-        .create_group("general", &["bob"])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_client_group(&mut alice, "general", &["bob"]).await;
 
     let joined = bob.sync().await.unwrap();
     assert_eq!(joined.joined_groups, vec![group_id.clone()]);
@@ -9027,12 +8436,7 @@ async fn self_removal_suppresses_account_unread_while_peer_removal_advances_it()
     carol.publish_key_package().await.unwrap();
 
     let mut alice = app.client("alice").await.unwrap();
-    let group_id = alice
-        .create_group("departures", &["bob", "carol"])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_client_group(&mut alice, "departures", &["bob", "carol"]).await;
     bob.sync().await.unwrap();
     carol.sync().await.unwrap();
 
@@ -9144,12 +8548,7 @@ async fn local_leave_suppresses_account_unread_total() {
     bob.publish_key_package().await.unwrap();
 
     let mut alice = app.client("alice").await.unwrap();
-    let group_id = alice
-        .create_group("departures", &["bob"])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_client_group(&mut alice, "departures", &["bob"]).await;
     bob.sync().await.unwrap();
 
     // Account attention excludes invitations until explicitly accepted.
@@ -9235,12 +8634,7 @@ async fn pending_leave_request_survives_a_cold_launch() {
     bob.publish_key_package().await.unwrap();
 
     let mut alice = app.client("alice").await.unwrap();
-    let group_id = alice
-        .create_group("pending departures", &["bob"])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_client_group(&mut alice, "pending departures", &["bob"]).await;
     bob.sync().await.unwrap();
     let group_id_hex = hex::encode(group_id.as_slice());
 
@@ -9341,12 +8735,7 @@ async fn open_backfill_preserves_unread_for_still_member_account() {
     bob.publish_key_package().await.unwrap();
 
     let mut alice = app.client("alice").await.unwrap();
-    let group_id = alice
-        .create_group("backfill", &["bob"])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_client_group(&mut alice, "backfill", &["bob"]).await;
     bob.sync().await.unwrap();
 
     // Account attention excludes invitations until explicitly accepted.
@@ -9424,12 +8813,7 @@ async fn unresolved_send_keeps_local_message_read_marker_and_inbound_unread() {
     bob.publish_key_package().await.unwrap();
 
     let mut alice = app.client("alice").await.unwrap();
-    let group_id = alice
-        .create_group("markers", &["bob"])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_client_group(&mut alice, "markers", &["bob"]).await;
     bob.sync().await.unwrap();
 
     // Account attention excludes invitations until explicitly accepted.
@@ -9578,12 +8962,7 @@ async fn relay_app_runtime_publishes_member_leave() {
     bob.publish_key_package().await.unwrap();
 
     let mut alice = app.client("alice").await.unwrap();
-    let group_id = alice
-        .create_group("departures", &["bob"])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_client_group(&mut alice, "departures", &["bob"]).await;
     bob.sync().await.unwrap();
 
     let leave = bob.leave_group(&group_id).await.unwrap();
@@ -9647,12 +9026,7 @@ async fn relay_app_runtime_synthesizes_system_row_for_own_invite() {
     carol.publish_key_package().await.unwrap();
 
     let mut alice = app.client("alice").await.unwrap();
-    let group_id = alice
-        .create_group("ops", &["bob"])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_client_group(&mut alice, "ops", &["bob"]).await;
 
     // Own action: alice invites carol post-creation. The confirmed commit
     // synthesizes a kind-1210 member_added row in alice's own timeline.
@@ -9696,12 +9070,7 @@ async fn relay_app_runtime_synthesizes_system_row_for_retention_change() {
 
     let alice_id = home.account("alice").unwrap().account_id_hex;
     let mut alice = app.client("alice").await.unwrap();
-    let group_id = alice
-        .create_group("ops", &["bob"])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_client_group(&mut alice, "ops", &["bob"]).await;
     bob.sync().await.unwrap();
 
     alice.update_message_retention(&group_id, 60).await.unwrap();
@@ -9795,12 +9164,7 @@ async fn app_runtime_retention_sweep_prunes_with_the_supplied_clock() {
     bob.publish_key_package().await.unwrap();
 
     let mut alice = app.client("alice").await.unwrap();
-    let group_id = alice
-        .create_group("retention sweep", &["bob"])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_client_group(&mut alice, "retention sweep", &["bob"]).await;
     alice.update_message_retention(&group_id, 60).await.unwrap();
     alice
         .send(&group_id, b"expire through runtime")
@@ -9843,12 +9207,7 @@ async fn relay_app_runtime_synthesizes_initial_retention_row_on_join() {
 
     let alice_id = home.account("alice").unwrap().account_id_hex;
     let mut alice = app.client("alice").await.unwrap();
-    let group_id = alice
-        .create_group("ops", &["bob"])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_client_group(&mut alice, "ops", &["bob"]).await;
     bob.sync().await.unwrap();
     alice.update_message_retention(&group_id, 60).await.unwrap();
     bob.sync().await.unwrap();
@@ -9912,12 +9271,7 @@ async fn relay_app_runtime_synthesizes_rows_for_multi_member_invite() {
     }
 
     let mut alice = app.client("alice").await.unwrap();
-    let group_id = alice
-        .create_group("ops", &["bob"])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_client_group(&mut alice, "ops", &["bob"]).await;
 
     // One commit invites two members, so two member_added rows must both persist
     // — previously they collided on the unique source index and one was dropped.
@@ -9971,12 +9325,7 @@ async fn relay_app_runtime_projects_typed_reactions_and_deletes() {
     bob.publish_key_package().await.unwrap();
 
     let mut alice = app.client("alice").await.unwrap();
-    let group_id = alice
-        .create_group("updates", &["bob"])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_client_group(&mut alice, "updates", &["bob"]).await;
     bob.sync().await.unwrap();
 
     let sent = alice
@@ -10125,12 +9474,7 @@ async fn new_groups_omit_the_retired_agent_text_stream_component() {
     bob.publish_key_package().await.unwrap();
 
     let mut alice = app.client("alice").await.unwrap();
-    let group_id = alice
-        .create_group("agent", &["bob"])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_client_group(&mut alice, "agent", &["bob"]).await;
     let group_id_hex = hex::encode(group_id.as_slice());
     bob.sync().await.unwrap();
 
@@ -10176,13 +9520,8 @@ async fn download_media_refuses_a_blocked_senders_message() {
     let a = &alice.account_id_hex;
     let b = &bob.account_id_hex;
     let mut events = runtime.subscribe();
-    let group = runtime
-        .create_group(a, "blocked media", std::slice::from_ref(b), None)
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    wait_for_event(&mut events, |event| matches!(event, MarmotAppEvent::GroupJoined { account_id_hex, group_id, .. } if account_id_hex == b && group_id == &group)).await;
+    let group = create_runtime_group(&runtime, a, "blocked media", std::slice::from_ref(b)).await;
+    wait_for_group_join(&mut events, b, &group).await;
     accept_group_invite_retrying_busy(&runtime, b, &group)
         .await
         .unwrap();
@@ -10342,13 +9681,8 @@ async fn tagged_upload_and_text_reach_peer() {
     let a = &alice.account_id_hex;
     let b = &bob.account_id_hex;
     let mut events = runtime.subscribe();
-    let group = runtime
-        .create_group(a, "tagged", std::slice::from_ref(b), None)
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    wait_for_event(&mut events, |event| matches!(event, MarmotAppEvent::GroupJoined { account_id_hex, group_id, .. } if account_id_hex == b && group_id == &group)).await;
+    let group = create_runtime_group(&runtime, a, "tagged", std::slice::from_ref(b)).await;
+    wait_for_group_join(&mut events, b, &group).await;
     accept_group_invite_retrying_busy(&runtime, b, &group)
         .await
         .unwrap();
@@ -10623,12 +9957,7 @@ async fn encrypted_media_upload_sends_ciphertext_and_download_decrypts_plaintext
     bob.publish_key_package().await.unwrap();
 
     let mut alice = app.client("alice").await.unwrap();
-    let group_id = alice
-        .create_group("media", &["bob"])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_client_group(&mut alice, "media", &["bob"]).await;
     bob.sync().await.unwrap();
     let group_state = alice.group_mls_state(&group_id).unwrap();
     assert!(
@@ -10882,12 +10211,7 @@ async fn retained_media_rehydrates_a_retired_current_epoch_before_the_group_adva
     bob.publish_key_package().await.unwrap();
 
     let mut alice = app.client("alice").await.unwrap();
-    let group_id = alice
-        .create_group("retired media epoch", &["bob"])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_client_group(&mut alice, "retired media epoch", &["bob"]).await;
     let group_id_hex = hex::encode(group_id.as_slice());
     bob.sync().await.unwrap();
     // Keep automatic wall-clock pruning out of this regression: relay sync
@@ -11027,12 +10351,7 @@ async fn sweep_keeps_unread_message_in_read_marker_wall_second() {
     let mut bob = app.client("bob").await.unwrap();
     bob.publish_key_package().await.unwrap();
     let mut alice = app.client("alice").await.unwrap();
-    let group_id = alice
-        .create_group("read cursor retention", &["bob"])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_client_group(&mut alice, "read cursor retention", &["bob"]).await;
     let group_id_hex = hex::encode(group_id.as_slice());
     bob.sync().await.unwrap();
     alice
@@ -11204,12 +10523,7 @@ async fn sweep_prunes_expired_messages_after_policy_turns_off() {
     let mut bob = app.client("bob").await.unwrap();
     bob.publish_key_package().await.unwrap();
     let mut alice = app.client("alice").await.unwrap();
-    let group_id = alice
-        .create_group("policy zero retention", &["bob"])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_client_group(&mut alice, "policy zero retention", &["bob"]).await;
     let group_id_hex = hex::encode(group_id.as_slice());
     bob.sync().await.unwrap();
 
@@ -11313,12 +10627,7 @@ async fn encrypted_media_endpoint_updates_are_full_replacement_and_admin_only() 
     bob.publish_key_package().await.unwrap();
 
     let mut alice = app.client("alice").await.unwrap();
-    let group_id = alice
-        .create_group("media endpoints", &["bob"])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_client_group(&mut alice, "media endpoints", &["bob"]).await;
     let group_id_hex = hex::encode(group_id.as_slice());
     bob.sync().await.unwrap();
 
@@ -11407,12 +10716,7 @@ async fn a_neutral_deployment_creates_text_only_groups_and_refuses_group_images(
     bob.publish_key_package().await.unwrap();
 
     let mut alice = app.client("alice").await.unwrap();
-    let group_id = alice
-        .create_group("text only", &["bob"])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_client_group(&mut alice, "text only", &["bob"]).await;
     let group = app
         .group("alice", &hex::encode(group_id.as_slice()))
         .unwrap()
@@ -11474,12 +10778,7 @@ async fn upload_media_errors_when_policy_has_no_blossom_endpoint() {
     bob.publish_key_package().await.unwrap();
 
     let mut alice = app.client("alice").await.unwrap();
-    let group_id = alice
-        .create_group("non-blossom media", &["bob"])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_client_group(&mut alice, "non-blossom media", &["bob"]).await;
     bob.sync().await.unwrap();
 
     // Replace the default Blossom policy with one that serves only a non-Blossom
@@ -11538,12 +10837,7 @@ async fn relay_app_runtime_reopens_account_state() {
     bob.publish_key_package().await.unwrap();
 
     let mut alice = app.client("alice").await.unwrap();
-    let group_id = alice
-        .create_group("restart", &["bob"])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_client_group(&mut alice, "restart", &["bob"]).await;
     assert!(bob.sync().await.unwrap().joined_groups.contains(&group_id));
     drop(alice);
     drop(bob);
@@ -12411,13 +11705,8 @@ async fn nip30_emoji_media_and_reaction_reach_peer() {
         );
     }
     let mut events = runtime.subscribe();
-    let group = runtime
-        .create_group(a, "emoji", std::slice::from_ref(b), None)
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    wait_for_event(&mut events, |event| matches!(event, MarmotAppEvent::GroupJoined { account_id_hex, group_id, .. } if account_id_hex == b && group_id == &group)).await;
+    let group = create_runtime_group(&runtime, a, "emoji", std::slice::from_ref(b)).await;
+    wait_for_group_join(&mut events, b, &group).await;
     accept_group_invite_retrying_busy(&runtime, b, &group)
         .await
         .unwrap();
@@ -12991,12 +12280,7 @@ async fn account_storage_records_received_messages() {
     bob.publish_key_package().await.unwrap();
 
     let mut alice = app.client("alice").await.unwrap();
-    let group_id = alice
-        .create_group("messages", &["bob"])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_client_group(&mut alice, "messages", &["bob"]).await;
     let alice_groups = app.groups("alice").unwrap();
     assert_eq!(alice_groups[0].profile.component_id, 0x8001);
     assert_eq!(alice_groups[0].profile.component, "marmot.group.profile.v1");
@@ -13503,30 +12787,10 @@ async fn app_runtime_sign_out_and_wipe_leaves_pending_confirmation_groups() {
     };
     let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
     let bob = create_network_ready_identity(&runtime, setup).await;
-    let bob_id = bob.account.account_id_hex.clone();
-    let bob_label = bob.account.label.clone();
-    let mut events = runtime.subscribe();
-
     // Alice invites Bob; Bob's runtime auto-joins the MLS group on the Welcome.
-    let group_id = runtime
-        .create_group(
-            &alice.account.account_id_hex,
-            "pending wipe",
-            std::slice::from_ref(&bob.account.account_id_hex),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    wait_for_event(&mut events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::GroupJoined { account_id_hex, group_id: joined_group, .. }
-                if account_id_hex == &bob_id && joined_group == &group_id
-        )
-    })
-    .await;
+    let (group_id, _events) = create_joined_group(&runtime, "pending wipe", &alice, &bob).await;
+    let bob_id = bob.account.account_id_hex;
+    let bob_label = bob.account.label;
 
     // Bob has never accepted, so the projection is still pending confirmation,
     // yet the group is a real committed MLS membership.
@@ -14443,23 +13707,8 @@ async fn runtime_records_app_checkpoint_and_separate_broadcast_outcomes_for_rece
     };
     let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
     let bob = create_network_ready_identity(&runtime, setup).await;
-    let mut events = runtime.subscribe();
-    let group_id = runtime
-        .create_group(
-            &alice.account.account_id_hex,
-            "app outcome boundary",
-            std::slice::from_ref(&bob.account.account_id_hex),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    wait_for_event(&mut events, |event| {
-        matches!(event, MarmotAppEvent::GroupJoined { account_id_hex, group_id: joined, .. }
-            if account_id_hex == &bob.account.account_id_hex && joined == &group_id)
-    })
-    .await;
+    let (group_id, mut events) =
+        create_joined_group(&runtime, "app outcome boundary", &alice, &bob).await;
     runtime
         .send_message(
             &alice.account.account_id_hex,
@@ -14768,14 +14017,7 @@ async fn create_group_returns_before_blocked_founding_welcome() {
     assert_eq!(alice_group.profile.name, "canonical create before welcome");
 
     gate.release();
-    wait_for_event(&mut events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::GroupJoined { account_id_hex, group_id: joined_group, .. }
-                if account_id_hex == &bob_id && joined_group == &group_id
-        )
-    })
-    .await;
+    wait_for_group_join(&mut events, &bob_id, &group_id).await;
     runtime.shutdown().await;
 }
 
@@ -14886,14 +14128,7 @@ async fn direct_start_is_shared() {
     );
     assert_eq!(direct_retention(&app, &alice.account.label, &group_id), 300);
 
-    wait_for_event(&mut events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::GroupJoined { account_id_hex, group_id: joined, .. }
-                if account_id_hex == bob_id && joined == &group_id
-        )
-    })
-    .await;
+    wait_for_group_join(&mut events, bob_id, &group_id).await;
     assert_eq!(
         direct_roles(&runtime, bob_id, &group_id).await,
         (1, expected.clone())
@@ -14938,20 +14173,8 @@ async fn direct_reuse_preserves_roles() {
     let mut events = runtime.subscribe();
     let mut group_ids = Vec::new();
     for name in ["generic named group", "", ""] {
-        let group_id = runtime
-            .create_group(alice_id, name, std::slice::from_ref(bob_id), None)
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
-        wait_for_event(&mut events, |event| {
-            matches!(
-                event,
-                MarmotAppEvent::GroupJoined { account_id_hex, group_id: joined, .. }
-                    if account_id_hex == bob_id && joined == &group_id
-            )
-        })
-        .await;
+        let group_id = create_pair_group(&runtime, name, &alice, &bob).await;
+        wait_for_group_join(&mut events, bob_id, &group_id).await;
         // Publish Bob's replacement KeyPackage before the next invite so
         // Alice's lookup does not race with the shared directory journal fence
         // and report Bob `Incomplete` (mdk#3951).
@@ -15115,14 +14338,7 @@ async fn direct_retry_survives_restart() {
         .redeliver_welcome(alice_id, &pending[0].message_id_hex)
         .await
         .unwrap();
-    wait_for_event(&mut events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::GroupJoined { account_id_hex, group_id: joined, .. }
-                if account_id_hex == bob_id && joined == &group_id
-        )
-    })
-    .await;
+    wait_for_group_join(&mut events, bob_id, &group_id).await;
     assert_eq!(
         direct_roles(&runtime, bob_id, &group_id).await,
         (1, expected.clone())
@@ -15360,17 +14576,7 @@ fn create_joined_group<'a>(
 ) -> BoxFuture<'a, (GroupId, tokio::sync::broadcast::Receiver<MarmotAppEvent>)> {
     Box::pin(async move {
         let mut events = runtime.subscribe();
-        let group_id = runtime
-            .create_group(
-                &alice.account.account_id_hex,
-                name,
-                std::slice::from_ref(&bob.account.account_id_hex),
-                None,
-            )
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let group_id = create_pair_group(runtime, name, alice, bob).await;
         wait_for_group_join(&mut events, &bob.account.account_id_hex, &group_id).await;
         (group_id, events)
     })
@@ -15741,22 +14947,11 @@ async fn founding_welcome_resumes_exactly_once_after_restart() {
     };
     let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
     let bob = create_network_ready_identity(&runtime, setup).await;
-    let alice_id = alice.account.account_id_hex.clone();
-    let alice_label = alice.account.label.clone();
-    let bob_id = bob.account.account_id_hex.clone();
 
     rejecting.store(true, Ordering::Relaxed);
-    let group_id = runtime
-        .create_group(
-            &alice_id,
-            "resume founding welcome",
-            std::slice::from_ref(&bob_id),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_pair_group(&runtime, "resume founding welcome", &alice, &bob).await;
+    let alice_id = alice.account.account_id_hex;
+    let alice_label = alice.account.label;
     let pending = timeout(Duration::from_secs(5), async {
         loop {
             let pending = runtime.pending_welcome_deliveries(&alice_id).await.unwrap();
@@ -15841,12 +15036,7 @@ async fn confirmed_invite_welcome_resumes_after_restart() {
     } = InviteGroup::new(&runtime, &url, "resume confirmed invite welcome").await;
 
     welcome_policy.block();
-    runtime
-        .invite_members(&alice_id, &group_id, std::slice::from_ref(&carol_id))
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    invite_member(&runtime, &alice_id, &group_id, &carol_id).await;
     // Also takes the relay's notice of this first attempt, so the wait after
     // the restart sees only the startup pass's.
     timeout(Duration::from_secs(5), welcome_policy.wait_until_blocked())
@@ -16128,12 +15318,7 @@ fn assert_invite_after_restart<'a>(
         let runtime = MarmotAppRuntime::new(app);
         let mut restarted_events = runtime.subscribe();
         runtime.reconcile_accounts().await.unwrap();
-        runtime
-            .invite_members(&alice_id, &group_id, std::slice::from_ref(&carol_id))
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        invite_member(&runtime, &alice_id, &group_id, &carol_id).await;
         wait_for_group_join(&mut restarted_events, &carol_id, &group_id).await;
 
         let members = runtime.group_members(&alice_id, &group_id).await.unwrap();
@@ -16276,19 +15461,14 @@ async fn independent_sender_outbox_invite_survives_restart(stale_discovery: bool
     let alice =
         create_network_ready_identity(&sender_runtime, sender_setup.relay_options_only()).await;
     let bob = create_network_ready_identity(&sender_runtime, sender_setup).await;
-    let alice_id = alice.account.account_id_hex.clone();
-    let bob_id = bob.account.account_id_hex.clone();
-    let group_id = sender_runtime
-        .create_group(
-            &alice_id,
-            "independent outbox invitation",
-            std::slice::from_ref(&bob_id),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_pair_group(
+        &sender_runtime,
+        "independent outbox invitation",
+        &alice,
+        &bob,
+    )
+    .await;
+    let alice_id = alice.account.account_id_hex;
     assert!(
         sender
             .directory()
@@ -16350,17 +15530,8 @@ async fn independent_sender_outbox_invite_survives_restart(stale_discovery: bool
     let mut receiver_events = receiver_runtime.subscribe();
     receiver_runtime.reconcile_accounts().await.unwrap();
     sender_runtime.reconcile_accounts().await.unwrap();
-    sender_runtime
-        .invite_members(&alice_id, &group_id, std::slice::from_ref(&carol_id))
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    wait_for_event(&mut receiver_events, |event| {
-        matches!(event, MarmotAppEvent::GroupJoined { account_id_hex, group_id: joined_group, .. }
-            if account_id_hex == &carol_id && joined_group == &group_id)
-    })
-    .await;
+    invite_member(&sender_runtime, &alice_id, &group_id, &carol_id).await;
+    wait_for_group_join(&mut receiver_events, &carol_id, &group_id).await;
     let group_id_hex = hex::encode(group_id.as_slice());
     let pending = receiver
         .group(&carol_label, &group_id_hex)
@@ -16433,17 +15604,7 @@ async fn app_runtime_exposes_welcome_redelivery_surface() {
     let bob = create_network_ready_identity(&runtime, setup).await;
 
     let mut events = runtime.subscribe();
-    let _group = runtime
-        .create_group(
-            &alice.account.account_id_hex,
-            "welcome redelivery surface",
-            std::slice::from_ref(&bob.account.account_id_hex),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let _group = create_pair_group(&runtime, "welcome redelivery surface", &alice, &bob).await;
 
     // The create's Welcome wave runs beside the worker (mdk#3466): until it
     // settles, its Welcome is still outstanding. Wait for it.
@@ -16504,24 +15665,9 @@ async fn concurrent_leaves_report_already_requested_not_an_opaque_error() {
     };
     let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
     let bob = create_network_ready_identity(&runtime, setup).await;
-    let alice_id = alice.account.account_id_hex.clone();
-    let bob_id = bob.account.account_id_hex.clone();
-    let mut events = runtime.subscribe();
-
-    let group_id = runtime
-        .create_group(&alice_id, "double tap", std::slice::from_ref(&bob_id), None)
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    wait_for_event(&mut events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::GroupJoined { account_id_hex, group_id: joined, .. }
-                if account_id_hex == &bob_id && joined == &group_id
-        )
-    })
-    .await;
+    let (group_id, _events) = create_joined_group(&runtime, "double tap", &alice, &bob).await;
+    let alice_id = alice.account.account_id_hex;
+    let bob_id = bob.account.account_id_hex;
 
     // Keep the only remaining committer offline while inspecting the pending
     // request. A live Alice can now apply SelfRemove before the command replies
@@ -16596,29 +15742,10 @@ async fn convergence_settles_across_generations_with_mid_window_queued_sends() {
     };
     let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
     let bob = create_network_ready_identity(&runtime, setup).await;
-    let alice_id = alice.account.account_id_hex.clone();
-    let bob_id = bob.account.account_id_hex.clone();
-    let mut events = runtime.subscribe();
-
-    let group_id = runtime
-        .create_group(
-            &alice_id,
-            "settling liveness",
-            std::slice::from_ref(&bob_id),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    wait_for_event(&mut events, |event| {
-        matches!(
-            event,
-            MarmotAppEvent::GroupJoined { account_id_hex, group_id: joined, .. }
-                if account_id_hex == &bob_id && joined == &group_id
-        )
-    })
-    .await;
+    let (group_id, mut events) =
+        create_joined_group(&runtime, "settling liveness", &alice, &bob).await;
+    let alice_id = alice.account.account_id_hex;
+    let bob_id = bob.account.account_id_hex;
     let group_id_hex = hex::encode(group_id.as_slice());
 
     const ROUNDS: u32 = 3;
@@ -18250,17 +17377,13 @@ async fn race_two_admin_profile_edits(
     let bob_id = bob.account.account_id_hex.clone();
     let carol_id = carol.account.account_id_hex.clone();
     let mut events = runtime.subscribe();
-    let group_id = runtime
-        .create_group(
-            &alice_id,
-            "before",
-            &[bob_id.clone(), carol_id.clone()],
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_runtime_group(
+        &runtime,
+        &alice_id,
+        "before",
+        &[bob_id.clone(), carol_id.clone()],
+    )
+    .await;
     // Both invitees join concurrently, in either order: waiting for one at a
     // time would consume and drop the other's `GroupJoined`.
     let mut awaiting_join: std::collections::HashSet<String> =
@@ -18485,17 +17608,13 @@ async fn peer_leave_is_committed_by_remaining_runtimes_without_manual_retry() {
     let carol_id = carol.account.account_id_hex.clone();
     let mut events = runtime.subscribe();
 
-    let group_id = runtime
-        .create_group(
-            &alice_id,
-            "departures without manual retry",
-            &[bob_id.clone(), carol_id.clone()],
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_runtime_group(
+        &runtime,
+        &alice_id,
+        "departures without manual retry",
+        &[bob_id.clone(), carol_id.clone()],
+    )
+    .await;
     // Either recipient can join first; do not discard the other recipient's event.
     let mut awaiting = std::collections::HashSet::from([bob_id.clone(), carol_id.clone()]);
     while !awaiting.is_empty() {
@@ -18660,12 +17779,7 @@ async fn user_blocks_dm_history_send_gate_and_invite_admission() {
         .await
         .account
         .account_id_hex;
-    let group = runtime
-        .create_group(&alice, "", std::slice::from_ref(&bob), None)
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group = create_runtime_group(&runtime, &alice, "", std::slice::from_ref(&bob)).await;
     accept_group_invite_retrying_busy(&runtime, &bob, &group)
         .await
         .unwrap();
@@ -18685,17 +17799,13 @@ async fn user_blocks_dm_history_send_gate_and_invite_admission() {
     })
     .await
     .unwrap();
-    let pending = runtime
-        .create_group(
-            &bob,
-            "retained invitation",
-            std::slice::from_ref(&alice),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let pending = create_runtime_group(
+        &runtime,
+        &bob,
+        "retained invitation",
+        std::slice::from_ref(&alice),
+    )
+    .await;
     timeout(Duration::from_secs(5), async {
         while runtime
             .chat_list_row(&alice, &hex::encode(pending.as_slice()))
@@ -18777,17 +17887,13 @@ async fn user_blocks_dm_history_send_gate_and_invite_admission() {
     ));
     // A fresh authenticated gift-wrap uses a random outer key. Its real inviter
     // remains blocked and must never create an invitation or MLS group for Alice.
-    let rejected = runtime
-        .create_group(
-            &bob,
-            "blocked invitation",
-            std::slice::from_ref(&alice),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let rejected = create_runtime_group(
+        &runtime,
+        &bob,
+        "blocked invitation",
+        std::slice::from_ref(&alice),
+    )
+    .await;
     // The create's Welcome wave runs beside the worker (mdk#3466): wait for
     // it to publish while Alice's block applies.
     timeout(Duration::from_secs(10), runtime.drain_in_flight_work())
@@ -18875,12 +17981,7 @@ async fn user_blocks_shared_group_keeps_protocol_and_other_participants_live() {
         );
     }
     let (alice, bob, carol) = (&accounts[0], &accounts[1], &accounts[2]);
-    let group = runtime
-        .create_group(alice, "shared group", &accounts[1..], None)
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group = create_runtime_group(&runtime, alice, "shared group", &accounts[1..]).await;
     accept_group_invite_retrying_busy(&runtime, bob, &group)
         .await
         .unwrap();
@@ -18989,12 +18090,7 @@ async fn moderation_report_wraps_reach_only_the_reports_relay_and_leave_group_re
     let mut bob = app.client("bob").await.unwrap();
     bob.publish_key_package().await.unwrap();
     let mut alice = app.client("alice").await.unwrap();
-    let group = alice
-        .create_group("review room", &["bob"])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group = create_client_group(&mut alice, "review room", &["bob"]).await;
     bob.sync().await.unwrap();
     let sent = bob.send(&group, b"content under review").await.unwrap();
     let target = &sent.message_ids[0];
@@ -19102,12 +18198,7 @@ async fn encrypted_reports_and_individual_dismissals_do_not_create_chat_rows() {
     let mut bob = app.client("bob").await.unwrap();
     bob.publish_key_package().await.unwrap();
     let mut alice = app.client("alice").await.unwrap();
-    let group = alice
-        .create_group("review room", &["bob"])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group = create_client_group(&mut alice, "review room", &["bob"]).await;
     bob.sync().await.unwrap();
     let sent = bob.send(&group, b"content under review").await.unwrap();
     let target = &sent.message_ids[0];
@@ -19263,16 +18354,9 @@ async fn live_report_indicator_uses_existing_timeline_subscription() {
     };
     let alice = create_network_ready_identity(&runtime, setup().relay_options_only()).await;
     let bob = create_network_ready_identity(&runtime, setup()).await;
+    let (group, mut events) = create_joined_group(&runtime, "reports", &alice, &bob).await;
     let a = alice.account.account_id_hex;
     let b = bob.account.account_id_hex;
-    let mut events = runtime.subscribe();
-    let group = runtime
-        .create_group(&a, "reports", std::slice::from_ref(&b), None)
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    wait_for_event(&mut events,|e|matches!(e,MarmotAppEvent::GroupJoined{account_id_hex,group_id,..} if account_id_hex==&b && group_id==&group)).await;
     accept_group_invite_retrying_busy(&runtime, &b, &group)
         .await
         .unwrap();
@@ -19365,12 +18449,7 @@ async fn offline_member_recovers_dismissal_label_after_admin_demotion() {
         .account_id_hex;
     let mut bob_events = bob.subscribe();
     let mut carol_events = carol.subscribe();
-    let group = alice
-        .create_group(&a, "review room", &[b.clone(), c.clone()], None)
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group = create_runtime_group(&alice, &a, "review room", &[b.clone(), c.clone()]).await;
     wait_for_event(
         &mut bob_events,
         |event| matches!(event,MarmotAppEvent::GroupJoined{group_id,..} if group_id==&group),
@@ -19499,12 +18578,7 @@ async fn delete_message_scrubs_locally_immediately_and_peer_scrubs_past_rollback
     let mut bob = app.client("bob").await.unwrap();
     bob.publish_key_package().await.unwrap();
     let mut alice = app.client("alice").await.unwrap();
-    let group_id = alice
-        .create_group("delete scrub horizon", &["bob"])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group_id = create_client_group(&mut alice, "delete scrub horizon", &["bob"]).await;
     bob.sync().await.unwrap();
 
     // Bob (non-admin) sends a chat and a tagged custom event carrying `imeta`,
