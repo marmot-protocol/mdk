@@ -41,11 +41,10 @@ keyring-core.workspace = true
 marmot-account.workspace = true
 marmot-forensics.workspace = true
 marmot-session = { workspace = true, features = ["test-support"] }
-media-store = { workspace = true, features = ["catalog-conformance", "test-support"] }
 nostr.workspace = true
 nostr-directory = { workspace = true, features = ["test-support"] }
 nostr-memory.workspace = true
-nostr-sdk.workspace = true
+nostr-sdk = { workspace = true, features = ["local-relay"] }
 opentelemetry-proto.workspace = true
 prost.workspace = true
 rusqlite.workspace = true

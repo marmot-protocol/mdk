@@ -30,7 +30,7 @@ media-benchmarks = []
 # client; the lower-stack error table that host crates check their
 # classifiers against; and the diagnostics test fixtures and hooks. Hosts
 # reach accounts through `MarmotAppRuntime`. Enable only as a dev-dependency.
-test-support = ["marmot-observability/test-support", "transport-nostr/test-support"]
+test-support = ["marmot-observability/test-support", "nostr-sdk/local-relay", "transport-nostr/test-support"]
 
 [dependencies]
 async-trait.workspace = true
@@ -54,7 +54,7 @@ marmot-markdown.workspace = true
 marmot-observability.workspace = true
 marmot-pairing.workspace = true
 nostr-directory.workspace = true
-nostr = { workspace = true, features = ["nip04"] }
+nostr.workspace = true
 nostr-sdk.workspace = true
 openssl.workspace = true
 psl.workspace = true
@@ -89,8 +89,9 @@ transport-nostr-adapter = { workspace = true, features = ["test-support"] }
 marmot-session = { workspace = true, features = ["test-support"] }
 criterion.workspace = true
 fs4.workspace = true
-media-store = { workspace = true, features = ["catalog-conformance", "test-support"] }
+media-store = { workspace = true, features = ["test-support"] }
 nostr-directory = { workspace = true, features = ["test-support"] }
+nostr-sdk = { workspace = true, features = ["local-relay"] }
 storage-sqlite = { workspace = true, features = ["test-support"] }
 tokio-tungstenite.workspace = true
 marmot-forensics.workspace = true

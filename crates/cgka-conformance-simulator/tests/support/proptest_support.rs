@@ -29,7 +29,7 @@
 //! invariant tests use this to assert convergence holds whether
 //! intermittent publishes succeed or fail.
 
-use crate::bus::DeliveryPolicy;
+use cgka_conformance_simulator::bus::DeliveryPolicy;
 use proptest::prelude::*;
 
 /// Multi-client group intent alphabet generated for property-based

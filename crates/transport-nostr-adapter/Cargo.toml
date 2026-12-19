@@ -44,6 +44,7 @@ socket2 = { version = "0.6", features = ["all"], optional = true }
 
 [dev-dependencies]
 nostr-memory.workspace = true
+nostr-sdk = { workspace = true, features = ["local-relay"] }
 openssl.workspace = true
 tokio = { workspace = true, features = ["net", "test-util"] }
 workspace-hack.workspace = true

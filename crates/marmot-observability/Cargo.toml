@@ -42,7 +42,7 @@ url.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-nostr-sdk.workspace = true
+nostr-sdk = { workspace = true, features = ["local-relay"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 transport-nostr = { workspace = true, features = ["test-support"] }

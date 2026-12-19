@@ -40,7 +40,8 @@ database, which this crate reaches through a catalog trait implemented by `stora
 - **The catalog traits**: `MediaCatalog` (store-wide rows), `PublishTarget` (one publication's commit),
   `CheckpointTarget` (one download checkpoint's row), `StageTarget` (one staged body's owner) and `PromoteTarget` (one
   promotion into a published message's slots), implemented on the account database by `storage-sqlite`. The `catalog-conformance` feature exports the suite every
-  implementation must pass, and an in-memory catalog.
+  implementation must pass, and an in-memory catalog. Tests that need the catalog without the suite can enable
+  `test-support` instead.
 
 Retained attachments use the `Retained` category and are never deleted automatically. Avatars and group images use
 the `Cache` category (mdk#2314 step 9): they can always be fetched again, so the account's cache budget evicts them.
